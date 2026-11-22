@@ -4478,9 +4478,10 @@ fn warm_accent() -> Color {
     }
 }
 
-/// Columns the launch checklist's bar, percentage and ETA may take beyond its
-/// label, held back so the logo beside it stays put as they change length.
-const WARM_LIST_RESERVE: usize = 56;
+/// Columns a launch checklist row may take beyond its label at the widest:
+/// marker, 32-cell bar, `99999t/s`, `100%` and `~99h 59m left`. Held back so
+/// nothing beside the list moves as they change length.
+const WARM_LIST_RESERVE: usize = 72;
 
 /// Minimal pre-UI screen shown while the KV cache is (re)built at launch: a
 /// centered checklist with one row per cache tier, all visible from the first
@@ -4518,12 +4519,11 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
     let list_width =
         u16::try_from(lines.iter().map(Line::width).max().unwrap_or(0)).unwrap_or(u16::MAX);
     let gap: u16 = if logo_width > 0 { 3 } else { 0 };
-    // The logo's column comes from a reserved list width, not the live one:
-    // the bar, percentage and ETA change length with the tok/sec speed, and
-    // centring on them would slide the logo about. The list hangs off the
-    // logo's right edge instead.
-    let reserved = usize::from(list_width).max(label_width + WARM_LIST_RESERVE);
-    let reserved = u16::try_from(reserved).unwrap_or(u16::MAX);
+    // Every position comes from the list's widest possible row, never from
+    // the live one: the bar, tok/sec, percentage and time left change length
+    // from frame to frame, and anything centred on them would slide. The
+    // list hangs off the logo's right edge, left-aligned.
+    let reserved = u16::try_from(label_width + WARM_LIST_RESERVE).unwrap_or(u16::MAX);
     let width = logo_width.saturating_add(gap).saturating_add(reserved);
     let area = frame.area();
     let rows = Layout::vertical([
@@ -4543,11 +4543,10 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
         .centered(),
         rows[1],
     );
-    // On a terminal too narrow for the reserve, the live list width is all
-    // that must fit.
-    let needed = logo_width.saturating_add(gap).saturating_add(list_width);
-    let span = width.min(rows[2].width).max(needed);
-    let left = rows[2].x + rows[2].width.saturating_sub(span) / 2;
+    // The logo is shown only where the widest possible row fits beside it, so
+    // it appears or goes with a resize alone, never with the progress text.
+    let needed = width;
+    let left = rows[2].x + rows[2].width.saturating_sub(width) / 2;
     // The narrower of logo and list is centred against the taller one.
     let centred = |h: u16| rows[2].y + count.saturating_sub(h) / 2;
     if logo_width > 0 && rows[2].width >= needed {
@@ -4562,7 +4561,7 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
     let list_x = if logo_width > 0 && rows[2].width >= needed {
         left + logo_width + gap
     } else {
-        rows[2].x + rows[2].width.saturating_sub(list_width) / 2
+        rows[2].x + rows[2].width.saturating_sub(reserved) / 2
     };
     let list = Rect {
         x: list_x,
