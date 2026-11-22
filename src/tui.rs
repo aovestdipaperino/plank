@@ -4543,6 +4543,21 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
         .centered(),
         rows[1],
     );
+    // Ctrl-C does not quit on the first press; say what does.
+    if crate::interrupt::launch_hint_active() && rows[1].height > 1 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "Press Ctrl-C again to quit.",
+                Style::default().fg(Color::Indexed(240)),
+            )))
+            .centered(),
+            Rect {
+                y: rows[1].y + 1,
+                height: 1,
+                ..rows[1]
+            },
+        );
+    }
     // The logo is shown only where the widest possible row fits beside it, so
     // it appears or goes with a resize alone, never with the progress text.
     let needed = width;

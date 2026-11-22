@@ -15944,6 +15944,25 @@ impl Agent<'_> {
     /// checklist lists every tier at once, and the caller renders the real UI
     /// over it.
     fn tui_warm(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<(), String> {
+        // The engine blocks inside its prefill and nothing reads keys, so a
+        // double Ctrl-C is caught by a watcher thread instead. Raw mode turned
+        // Ctrl-C into a key, and the keyboard protocol into an escape code;
+        // both are put back for the duration so it is a SIGINT again.
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        crate::interrupt::set_signal_keys(true);
+        let watcher = crate::interrupt::guard_launch(|| {}, quit_while_warming);
+        let result = self.tui_warm_inner(terminal);
+        drop(watcher);
+        crate::interrupt::set_signal_keys(false);
+        let _ = ratatui::crossterm::execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        result
+    }
+
+    /// [`Self::tui_warm`] without the launch Ctrl-C watch around it.
+    fn tui_warm_inner(&mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<(), String> {
         if self.skip_warm_after_restore() {
             return Ok(());
         }
@@ -21264,6 +21283,32 @@ fn force_quit_site(status: &str, interrupt_at: Option<Instant>) -> String {
     format!(
         "unacknowledged interrupt for {waited:.1}s; status line: {status:?}; last KV event: {last_kv}"
     )
+}
+
+/// First Ctrl-C while the model loads: the terminal is still the shell's, so
+/// a line on stderr is the hint.
+pub fn loading_quit_hint() {
+    eprintln!("\nplank: press Ctrl-C again to quit.");
+}
+
+/// Second Ctrl-C while the model loads: leaves the process. Nothing of the
+/// terminal has been switched yet, and no session exists to save.
+pub fn quit_while_loading() {
+    crate::stderrline::disarm_exit_report();
+    eprintln!("plank: quit while loading.");
+    std::process::exit(130);
+}
+
+/// Second Ctrl-C on the warm screen: restores the terminal and leaves. The
+/// cache being warmed is written only once complete, so the half-done pass
+/// leaves nothing behind to distrust.
+fn quit_while_warming() {
+    crate::stderrline::disarm_exit_report();
+    crate::buddy::hide_for_exit();
+    crate::logo::hide_for_exit();
+    restore_terminal();
+    eprintln!("plank: quit while warming the context caches.");
+    std::process::exit(130);
 }
 
 /// Last resort when the worker will not stop: restore the terminal and leave.

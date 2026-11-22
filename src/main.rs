@@ -1238,7 +1238,7 @@ fn main() -> ExitCode {
     plank::interrupt::install();
     plank::gpuyield::sweep_stray_signals();
     arm_panic_dump();
-    let engine = match make_engine(&cfg, &plugins) {
+    let engine = match make_engine_guarded(&cfg, &plugins) {
         Ok(engine) => engine,
         Err(e) => {
             eprintln!("plank: {e}");
@@ -1431,6 +1431,17 @@ fn make_engine(cfg: &AgentConfig, plugins: &plank::plugins::PluginSet) -> Result
         eprintln!("plank: connecting to remote engine {url}...");
         plank::status::set_engine_origin(&plank::status::url_host(url));
         let engine = RemoteDs4Engine::connect(url, cfg.remote_token.clone())
+/// [`make_engine`] with a double Ctrl-C able to quit meanwhile: loading the
+/// model blocks for a while with no event loop to read the key.
+fn make_engine_guarded(
+    cfg: &AgentConfig,
+    plugins: &plank::plugins::PluginSet,
+) -> Result<Engines, String> {
+    let _launching =
+        plank::interrupt::guard_launch(plank::ui::loading_quit_hint, plank::ui::quit_while_loading);
+    make_engine(cfg, plugins)
+}
+
             .map_err(|e| format!("remote connect: {e}"))?;
         eprintln!("plank: remote engine ready: {}", engine.model_name());
         return Ok(Engines {
