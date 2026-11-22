@@ -498,6 +498,18 @@ pub fn active_logo(width: u32) -> Logo {
     }
 }
 
+/// The active logo as plain ANSI art, `width` columns wide before the
+/// profile's `logoScale`: the running profile's `logo`, else plank's own.
+/// Never the kitty picture, for screens (the warm screen) that redraw through
+/// ratatui and cannot send the picture's escapes ahead of the frame.
+#[must_use]
+pub fn active_art(width: u32) -> String {
+    let active = crate::profile::active();
+    let spec = active.map(|a| &a.spec);
+    let scale = spec.map_or(1, |s| s.logo_scale.max(1));
+    art_from_path(spec.and_then(|s| s.logo.as_deref()), (width * scale).max(1))
+}
+
 /// The banner's text label: the version alone for plain plank, or the
 /// profile's display name followed by the version when `profile_name` is
 /// `Some`. Split out from [`banner`] so the name+version composition can be

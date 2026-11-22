@@ -4469,6 +4469,10 @@ fn warm_row_line(r: &crate::warmscreen::Row, label_width: usize) -> Line<'static
     }
 }
 
+/// Columns the launch checklist's bar, percentage and ETA may take beyond its
+/// label, held back so the logo beside it stays put as they change length.
+const WARM_LIST_RESERVE: usize = 56;
+
 /// Minimal pre-UI screen shown while the KV cache is (re)built at launch: a
 /// centered checklist with one row per cache tier, all visible from the first
 /// frame. A cached or finished tier shows a checkmark, the tier prefilling
@@ -4476,6 +4480,7 @@ fn warm_row_line(r: &crate::warmscreen::Row, label_width: usize) -> Line<'static
 /// can see how many prefills are ahead. The full UI is withheld until warming
 /// finishes. `notice` is the rebuild reason, drawn under the list.
 pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, notice: Option<&str>) {
+    static LOGO: std::sync::OnceLock<Vec<Line<'static>>> = std::sync::OnceLock::new();
     let label_width = screen
         .rows()
         .iter()
@@ -4487,8 +4492,30 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
         .iter()
         .map(|r| warm_row_line(r, label_width))
         .collect();
-    let count = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let width = u16::try_from(lines.iter().map(Line::width).max().unwrap_or(0)).unwrap_or(u16::MAX);
+    // The same logo the banner shows, kitty picture included: chosen once
+    // since the screen redraws often, its transmit sequence sent on that first
+    // draw, ahead of the frame that flushes the cells showing it.
+    let logo = LOGO.get_or_init(|| {
+        let logo = crate::logo::active_logo(crate::logo::DEFAULT_WIDTH);
+        if let Some(seq) = &logo.transmit {
+            let _ = crate::buddy::write_to_terminal(seq);
+        }
+        ansi_to_lines(&logo.art)
+    });
+    let logo_height = u16::try_from(logo.len()).unwrap_or(u16::MAX);
+    let logo_width = u16::try_from(logo.iter().map(Line::width).max().unwrap_or(0)).unwrap_or(0);
+    let list_height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let count = list_height.max(logo_height);
+    let list_width =
+        u16::try_from(lines.iter().map(Line::width).max().unwrap_or(0)).unwrap_or(u16::MAX);
+    let gap: u16 = if logo_width > 0 { 3 } else { 0 };
+    // The logo's column comes from a reserved list width, not the live one:
+    // the bar, percentage and ETA change length with the tok/sec speed, and
+    // centring on them would slide the logo about. The list hangs off the
+    // logo's right edge instead.
+    let reserved = usize::from(list_width).max(label_width + WARM_LIST_RESERVE);
+    let reserved = u16::try_from(reserved).unwrap_or(u16::MAX);
+    let width = logo_width.saturating_add(gap).saturating_add(reserved);
     let area = frame.area();
     let rows = Layout::vertical([
         Constraint::Percentage(40),
@@ -4507,49 +4534,74 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
         .centered(),
         rows[1],
     );
+    // On a terminal too narrow for the reserve, the live list width is all
+    // that must fit.
+    let needed = logo_width.saturating_add(gap).saturating_add(list_width);
+    let span = width.min(rows[2].width).max(needed);
+    let left = rows[2].x + rows[2].width.saturating_sub(span) / 2;
+    // The narrower of logo and list is centred against the taller one.
+    let centred = |h: u16| rows[2].y + count.saturating_sub(h) / 2;
+    if logo_width > 0 && rows[2].width >= needed {
+        let logo_area = Rect {
+            x: left,
+            y: centred(logo_height),
+            width: logo_width,
+            height: logo_height.min(rows[2].height),
+        };
+        frame.render_widget(Paragraph::new(Text::from(logo.clone())), logo_area);
+    }
+    let list_x = if logo_width > 0 && rows[2].width >= needed {
+        left + logo_width + gap
+    } else {
+        rows[2].x + rows[2].width.saturating_sub(list_width) / 2
+    };
     let list = Rect {
-        x: rows[2].x + rows[2].width.saturating_sub(width) / 2,
-        y: rows[2].y,
-        width: width.min(rows[2].width),
-        height: rows[2].height,
+        x: list_x,
+        y: centred(list_height),
+        width: list_width.min(rows[2].right().saturating_sub(list_x)),
+        height: list_height.min(rows[2].height),
     };
     frame.render_widget(Paragraph::new(Text::from(lines)), list);
-    // Reason for the rebuild (cache missing / prompt changed + diff), below the
-    // progress bar in the reserved region.
     if let Some(notice) = notice {
-        // First line (the reason) is centered yellow; diff rows below use the
-        // same red/green backgrounds as the code-diff cards (del bg 52 / fg 224,
-        // add bg 22 / fg 194) so a `-`/`+` diff reads the same everywhere. The
-        // elision summary is dimmed.
-        let lines: Vec<Line> = notice
-            .lines()
-            .enumerate()
-            .map(|(i, l)| {
-                if i == 0 {
-                    return Line::from(Span::styled(
-                        l.to_owned(),
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                    .centered();
-                }
-                let style = if l.starts_with("- ") {
-                    Style::default()
-                        .bg(Color::Indexed(52))
-                        .fg(Color::Indexed(224))
-                } else if l.starts_with("+ ") {
-                    Style::default()
-                        .bg(Color::Indexed(22))
-                        .fg(Color::Indexed(194))
-                } else {
-                    Style::default().fg(Color::Indexed(240))
-                };
-                Line::from(Span::styled(l.to_owned(), style))
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(Text::from(lines)), rows[3]);
+        draw_warm_notice(frame, notice, rows[3]);
     }
+}
+
+/// Reason for the rebuild (cache missing / prompt changed + diff), drawn into
+/// `area` below the progress bar.
+fn draw_warm_notice(frame: &mut Frame, notice: &str, area: Rect) {
+    // First line (the reason) is centered yellow; diff rows below use the
+    // same red/green backgrounds as the code-diff cards (del bg 52 / fg 224,
+    // add bg 22 / fg 194) so a `-`/`+` diff reads the same everywhere. The
+    // elision summary is dimmed.
+    let lines: Vec<Line> = notice
+        .lines()
+        .enumerate()
+        .map(|(i, l)| {
+            if i == 0 {
+                return Line::from(Span::styled(
+                    l.to_owned(),
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .centered();
+            }
+            let style = if l.starts_with("- ") {
+                Style::default()
+                    .bg(Color::Indexed(52))
+                    .fg(Color::Indexed(224))
+            } else if l.starts_with("+ ") {
+                Style::default()
+                    .bg(Color::Indexed(22))
+                    .fg(Color::Indexed(194))
+            } else {
+                Style::default().fg(Color::Indexed(240))
+            };
+            Line::from(Span::styled(l.to_owned(), style))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(lines)), area);
 }
 
 /// The rectangle a centered modal paints into: `lines` rows plus a border, at
