@@ -4443,13 +4443,13 @@ fn warm_row_line(r: &crate::warmscreen::Row, label_width: usize) -> Line<'static
                 Span::styled(
                     "▸ ",
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(warm_accent())
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{}{pad}", r.label),
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(warm_accent())
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(format!("  {bar}  {pct}%{eta}")),
@@ -4466,6 +4466,15 @@ fn warm_row_line(r: &crate::warmscreen::Row, label_width: usize) -> Line<'static
                 Style::default().fg(Color::Indexed(240)),
             ),
         ]),
+    }
+}
+
+/// The launch screen's highlight: the running profile's `accent` when it
+/// declares one, else the yellow the screen has always used.
+fn warm_accent() -> Color {
+    match crate::profile::active().and_then(|a| a.spec.accent) {
+        Some(_) => theme_accent(),
+        None => Color::Yellow,
     }
 }
 
@@ -4528,7 +4537,7 @@ pub fn draw_warm(frame: &mut Frame, screen: &crate::warmscreen::WarmScreen, noti
         Paragraph::new(Line::from(Span::styled(
             "Preparing context caches…",
             Style::default()
-                .fg(Color::Yellow)
+                .fg(warm_accent())
                 .add_modifier(Modifier::BOLD),
         )))
         .centered(),
@@ -4582,7 +4591,7 @@ fn draw_warm_notice(frame: &mut Frame, notice: &str, area: Rect) {
                 return Line::from(Span::styled(
                     l.to_owned(),
                     Style::default()
-                        .fg(Color::Yellow)
+                        .fg(warm_accent())
                         .add_modifier(Modifier::BOLD),
                 ))
                 .centered();
