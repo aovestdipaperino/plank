@@ -140,11 +140,16 @@ impl InklingConfig {
         }
         let uniform = |name: &str| -> Result<usize> {
             let values = array(name)?;
+            let count = |item: &Value| match item {
+                Value::U32(v) => Some(*v),
+                Value::I32(v) => u32::try_from(*v).ok(),
+                _ => None,
+            };
             let first = values
                 .first()
-                .and_then(Value::as_u32)
+                .and_then(count)
                 .ok_or_else(|| err(format!("{prefix}.{name} is empty")))?;
-            if values.iter().any(|item| item.as_u32() != Some(first)) {
+            if values.iter().any(|item| count(item) != Some(first)) {
                 return Err(err(format!(
                     "{prefix}.{name} varies per layer, which this engine does not read"
                 )));
@@ -198,8 +203,9 @@ mod tests {
     fn f(v: f32) -> Value {
         Value::F32(v)
     }
+    /// The real files store the per-layer head counts as `I32`.
     fn arr_u(n: usize, v: u32) -> Value {
-        Value::Array(vec![u(v); n])
+        Value::Array(vec![Value::I32(i32::try_from(v).unwrap()); n])
     }
 
     fn swa_pattern() -> Value {
