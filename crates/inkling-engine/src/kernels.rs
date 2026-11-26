@@ -119,20 +119,35 @@ impl std::fmt::Debug for Enc {
 }
 
 impl Enc {
+    /// Binds `p` for the dispatches that follow.
     pub fn pipeline(&self, p: &ComputePipeline) {
         self.0.setComputePipelineState(p.as_ref());
     }
 
-    pub fn buffer(&self, index: usize, b: &Buffer, offset: usize) {
+    /// Binds `b` at byte `offset` to buffer slot `index`.
+    ///
+    /// # Errors
+    /// `offset` lies past the end of `b`.
+    pub fn buffer(&self, index: usize, b: &Buffer, offset: usize) -> Result<()> {
+        if offset > b.length() {
+            return Err(err(format!(
+                "buffer offset {offset} is past the end of a {} byte buffer",
+                b.length()
+            )));
+        }
         // SAFETY: the caller keeps `b` alive until the command buffer
-        // completes (`Queue::run` waits for it), and `offset` is inside it.
+        // completes (`Queue::run` waits for it), and `offset` was just
+        // checked to be inside it.
         unsafe {
             self.0
                 .setBuffer_offset_atIndex(Some(b.as_ref()), offset, index);
         }
+        Ok(())
     }
 
-    pub fn bytes<T>(&self, index: usize, v: &T) {
+    /// Copies `v` into the kernel's constant slot `index`. `T` must be
+    /// `repr(C)` without padding bytes, mirroring the kernel's struct.
+    pub fn bytes<T: Copy>(&self, index: usize, v: &T) {
         // SAFETY: Metal copies `size_of::<T>()` bytes from `v` during this
         // call; `v` is a live reference for that long.
         unsafe {
@@ -141,6 +156,8 @@ impl Enc {
         }
     }
 
+    /// Dispatches `groups` threadgroups of `threads` threads of the bound
+    /// pipeline. Neither may be empty: Metal rejects a zero-size dispatch.
     pub fn dispatch(&self, groups: MTLSize, threads: MTLSize) {
         self.0
             .dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
@@ -245,33 +262,57 @@ pub fn zeros_f32(dev: &MetalDevice, n: usize) -> Result<Buffer> {
     shared_bytes(dev, &vec![0u8; n.max(1) * 4])
 }
 
+/// The byte range of `n` f32 from element `off` of `b`, checked against its
+/// length.
+fn f32_range(b: &Buffer, off: usize, n: usize) -> Result<usize> {
+    let end = off
+        .checked_add(n)
+        .and_then(|e| e.checked_mul(4))
+        .filter(|e| *e <= b.length())
+        .ok_or_else(|| {
+            err(format!(
+                "{n} floats at element {off} do not fit a {} byte buffer",
+                b.length()
+            ))
+        })?;
+    Ok(end)
+}
+
 /// `n` f32 from `b` starting at element `off`. The caller has waited for
 /// every GPU write to `b`.
-#[must_use]
+///
+/// # Errors
+/// The range lies outside `b`.
 #[expect(clippy::cast_ptr_alignment, reason = "Metal buffers are page aligned")]
-pub fn read_f32(b: &Buffer, off: usize, n: usize) -> Vec<f32> {
+pub fn read_f32(b: &Buffer, off: usize, n: usize) -> Result<Vec<f32>> {
+    f32_range(b, off, n)?;
     let mut v = vec![0f32; n];
-    // SAFETY: `b` is shared storage at least `off + n` floats long (callers
-    // size it), no GPU work is in flight on it (`Queue::run` waited), and
-    // its contents pointer is page aligned.
+    // SAFETY: the range was checked inside `b`, no GPU work is in flight on
+    // it (`Queue::run` waited), and its contents pointer is page aligned.
     unsafe {
         std::ptr::copy_nonoverlapping(b.contents().cast::<f32>().add(off), v.as_mut_ptr(), n);
     }
-    v
+    Ok(v)
 }
 
 /// Writes `v` into `b` from element `off`. No GPU work may be in flight on
 /// `b`.
+///
+/// # Errors
+/// The range lies outside `b`.
 #[expect(clippy::cast_ptr_alignment, reason = "Metal buffers are page aligned")]
-pub fn write_f32(b: &Buffer, off: usize, v: &[f32]) {
+pub fn write_f32(b: &Buffer, off: usize, v: &[f32]) -> Result<()> {
+    f32_range(b, off, v.len())?;
     // SAFETY: as `read_f32`, writing instead of reading.
     unsafe {
         std::ptr::copy_nonoverlapping(v.as_ptr(), b.contents().cast::<f32>().add(off), v.len());
     }
+    Ok(())
 }
 
 /// Mirrors `IkMv` in `kernels.metal`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct IkMv {
     k: u32,
     n: u32,
@@ -295,7 +336,9 @@ pub struct DevMat {
 /// stride `rows`); `x` and `y` are `(buffer, byte offset)`.
 ///
 /// # Errors
-/// A weight type without a kernel, or a size that does not fit a u32.
+/// A weight type without a kernel, a size that does not fit a u32, a
+/// misaligned offset, or a weight, input or output range that runs past its
+/// buffer. No tokens or no rows encodes nothing.
 pub fn matvec(
     k: &Kernels,
     enc: &Enc,
@@ -312,6 +355,48 @@ pub fn matvec(
     };
     let row_bytes =
         usize::try_from(tensor_len(w.ty, w.cols as u64)?).map_err(|_| err("row too large"))?;
+    let (align, what) = match w.ty {
+        GGML_F32 => (4, "f32"),
+        _ => (2, "bf16/q8_0"),
+    };
+    if !w.off.is_multiple_of(align) || !x.1.is_multiple_of(4) || !y.1.is_multiple_of(4) {
+        return Err(err(format!(
+            "matvec offsets are not aligned (weight {} for {what}, input {}, output {})",
+            w.off, x.1, y.1
+        )));
+    }
+    if tokens == 0 || w.rows == 0 {
+        return Ok(());
+    }
+    let fits = |off: usize, n: usize, unit: usize, buf: &Buffer| {
+        n.checked_mul(unit)
+            .and_then(|b| b.checked_add(off))
+            .is_some_and(|end| end <= buf.length())
+    };
+    if !fits(w.off, w.rows, row_bytes, &w.buf) {
+        return Err(err(format!(
+            "weight of {} rows x {row_bytes} bytes at offset {} overruns its {} byte buffer",
+            w.rows,
+            w.off,
+            w.buf.length()
+        )));
+    }
+    if !fits(x.1, tokens, w.cols * 4, x.0) {
+        return Err(err(format!(
+            "input of {tokens} x {} floats at offset {} overruns its {} byte buffer",
+            w.cols,
+            x.1,
+            x.0.length()
+        )));
+    }
+    if !fits(y.1, tokens, w.rows * 4, y.0) {
+        return Err(err(format!(
+            "output of {tokens} x {} floats at offset {} overruns its {} byte buffer",
+            w.rows,
+            y.1,
+            y.0.length()
+        )));
+    }
     let params = IkMv {
         k: u32_of(w.cols)?,
         n: u32_of(w.rows)?,
@@ -320,9 +405,9 @@ pub fn matvec(
         y_stride: u32_of(w.rows)?,
     };
     enc.pipeline(k.get(name)?);
-    enc.buffer(0, &w.buf, w.off);
-    enc.buffer(1, x.0, x.1);
-    enc.buffer(2, y.0, y.1);
+    enc.buffer(0, &w.buf, w.off)?;
+    enc.buffer(1, x.0, x.1)?;
+    enc.buffer(2, y.0, y.1)?;
     enc.bytes(3, &params);
     enc.dispatch(grid(w.rows, tokens), grid(SIMD, 1));
     Ok(())
@@ -403,7 +488,7 @@ pub(crate) mod tests {
         let yb = zeros_f32(&g.dev, rows * tokens).unwrap();
         g.q.run(|enc| matvec(&g.k, enc, &w, (&xb, 0), (&yb, 0), tokens))
             .unwrap();
-        read_f32(&yb, 0, rows * tokens)
+        read_f32(&yb, 0, rows * tokens).unwrap()
     }
 
     fn host(m: &[f32], rows: usize, cols: usize, x: &[f32], tokens: usize) -> Vec<f32> {
@@ -508,6 +593,217 @@ pub(crate) mod tests {
             g.q.run(|enc| matvec(&g.k, enc, &w, (&x, 0), (&x, 0), 1))
                 .unwrap_err();
         assert!(e.0.contains("ggml type 99"), "{e}");
+    }
+
+    /// A weight of `ty` with `rows` x `cols` of seeded values, as device
+    /// bytes plus the dequantized floats the scalar op sees.
+    fn weight(ty: u32, rows: usize, cols: usize, seed: u64) -> (Vec<u8>, Vec<f32>) {
+        let m = vals(rows * cols, seed);
+        match ty {
+            GGML_Q8_0 => {
+                let m: Vec<f32> = m.iter().map(|v| v * 0.2).collect();
+                let bytes = quantize_q8_0(&m).unwrap();
+                let deq = read_rows(&bytes, ty, cols, 0..rows).unwrap();
+                (bytes, deq)
+            }
+            GGML_BF16 => {
+                let bytes: Vec<u8> = m
+                    .iter()
+                    .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+                    .collect();
+                let deq = read_rows(&bytes, ty, cols, 0..rows).unwrap();
+                (bytes, deq)
+            }
+            _ => (m.iter().flat_map(|v| v.to_le_bytes()).collect(), m),
+        }
+    }
+
+    /// Runs the matvec with the weight at byte `w_off`, `x` at byte `x_off`
+    /// and `y` at byte `y_off`, every surrounding byte a sentinel, and checks
+    /// the output against the scalar op and the sentinels untouched.
+    fn edge(
+        ty: u32,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        offs: (usize, usize, usize),
+        tol: f64,
+    ) {
+        let Some(g) = Gpu::new() else { return };
+        let (w_off, x_off, y_off) = offs;
+        let (bytes, deq) = weight(ty, rows, cols, 61);
+        let x = vals(tokens * cols, 62);
+        let want = host(&deq, rows, cols, &x, tokens);
+        let mut wb = vec![0x7fu8; w_off];
+        wb.extend_from_slice(&bytes);
+        wb.extend_from_slice(&[0x7f; 8]);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &wb).unwrap(),
+            off: w_off,
+            ty,
+            cols,
+            rows,
+        };
+        let mut xs = vec![f32::NAN; x_off / 4];
+        xs.extend_from_slice(&x);
+        let xb = shared_f32(&g.dev, &xs).unwrap();
+        let n = rows * tokens;
+        let sentinel = 12345.0f32;
+        let total = y_off / 4 + n + 3;
+        let yb = shared_f32(&g.dev, &vec![sentinel; total]).unwrap();
+        g.q.run(|enc| matvec(&g.k, enc, &w, (&xb, x_off), (&yb, y_off), tokens))
+            .unwrap();
+        let all = read_f32(&yb, 0, total).unwrap();
+        assert!(
+            all[..y_off / 4]
+                .iter()
+                .all(|v| v.to_bits() == sentinel.to_bits())
+                && all[y_off / 4 + n..]
+                    .iter()
+                    .all(|v| v.to_bits() == sentinel.to_bits()),
+            "the kernel wrote outside y"
+        );
+        check(
+            &format!("edge ty {ty} rows {rows} cols {cols} tokens {tokens} offs {offs:?}"),
+            &all[y_off / 4..y_off / 4 + n],
+            &want,
+            tol,
+        );
+    }
+
+    #[test]
+    fn q8_0_with_an_offset_weight_and_one_row() {
+        edge(GGML_Q8_0, 1, 96, 1, (34, 8, 12), TOL_MV_Q8);
+    }
+
+    #[test]
+    fn bf16_with_cols_not_a_multiple_of_32() {
+        edge(GGML_BF16, 1, 100, 1, (6, 8, 12), TOL_MV_BF16);
+        edge(GGML_BF16, 3, 100, 2, (6, 8, 12), TOL_MV_BF16);
+    }
+
+    #[test]
+    fn f32_with_cols_not_a_multiple_of_32() {
+        edge(GGML_F32, 1, 100, 1, (8, 8, 12), TOL_MV_F32);
+        edge(GGML_F32, 3, 100, 2, (8, 8, 12), TOL_MV_F32);
+    }
+
+    /// Each token's output block is its own input's product: distinct inputs
+    /// per token, the blocks compared one by one (ties the `x` stride to
+    /// `cols` and the `y` stride to `rows`).
+    #[test]
+    fn each_tokens_output_block_is_its_own_product() {
+        let Some(g) = Gpu::new() else { return };
+        let (cols, rows, tokens) = (100, 5, 3);
+        let (bytes, deq) = weight(GGML_F32, rows, cols, 63);
+        let x = vals(tokens * cols, 64);
+        let got = run_mv(&g, GGML_F32, &bytes, cols, rows, &x, tokens);
+        for t in 0..tokens {
+            let want = host_matvec(&deq, rows, cols, &x[t * cols..(t + 1) * cols]);
+            check(
+                &format!("token {t}"),
+                &got[t * rows..(t + 1) * rows],
+                &want,
+                TOL_MV_F32,
+            );
+        }
+    }
+
+    /// Runs a matvec of a 4 x 8 f32 weight (128 bytes) with the given
+    /// buffers, offsets and token count.
+    fn try_mv(
+        (wbytes, w_off): (usize, usize),
+        ty: u32,
+        (xbytes, x_off): (usize, usize),
+        (ybytes, y_off): (usize, usize),
+        tokens: usize,
+    ) -> (Result<()>, Vec<f32>) {
+        let g = Gpu::new().expect("these tests need a Metal device");
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &vec![0u8; wbytes]).unwrap(),
+            off: w_off,
+            ty,
+            cols: 8,
+            rows: 4,
+        };
+        let xb = zeros_f32(&g.dev, xbytes / 4).unwrap();
+        let yb = shared_f32(&g.dev, &vec![7.0; ybytes / 4]).unwrap();
+        let r =
+            g.q.run(|enc| matvec(&g.k, enc, &w, (&xb, x_off), (&yb, y_off), tokens));
+        (r, read_f32(&yb, 0, ybytes / 4).unwrap())
+    }
+
+    #[test]
+    fn a_weight_buffer_too_small_is_an_error() {
+        // 128 bytes needed; 124 present, then 128 present at offset 4.
+        let (r, _) = try_mv((124, 0), GGML_F32, (64, 0), (64, 0), 2);
+        assert!(r.unwrap_err().0.contains("weight"));
+        let (r, _) = try_mv((128, 4), GGML_F32, (64, 0), (64, 0), 2);
+        assert!(r.unwrap_err().0.contains("weight"));
+        let (r, _) = try_mv((132, 4), GGML_F32, (64, 0), (64, 0), 2);
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn an_input_buffer_too_small_is_an_error() {
+        // 2 tokens x 8 floats = 64 bytes needed.
+        let (r, _) = try_mv((128, 0), GGML_F32, (60, 0), (64, 0), 2);
+        assert!(r.unwrap_err().0.contains("input"));
+        let (r, _) = try_mv((128, 0), GGML_F32, (64, 4), (64, 0), 2);
+        assert!(r.unwrap_err().0.contains("input"));
+    }
+
+    #[test]
+    fn an_output_buffer_too_small_is_an_error() {
+        // 2 tokens x 4 rows = 32 bytes needed.
+        let (r, _) = try_mv((128, 0), GGML_F32, (64, 0), (28, 0), 2);
+        assert!(r.unwrap_err().0.contains("output"));
+        let (r, _) = try_mv((128, 0), GGML_F32, (64, 0), (32, 4), 2);
+        assert!(r.unwrap_err().0.contains("output"));
+    }
+
+    #[test]
+    fn a_misaligned_offset_is_an_error() {
+        let (r, _) = try_mv((256, 2), GGML_F32, (64, 0), (64, 0), 1);
+        assert!(r.unwrap_err().0.contains("aligned"));
+        let (r, _) = try_mv((256, 1), GGML_BF16, (64, 0), (64, 0), 1);
+        assert!(r.unwrap_err().0.contains("aligned"));
+        let (r, _) = try_mv((256, 0), GGML_F32, (64, 2), (64, 0), 1);
+        assert!(r.unwrap_err().0.contains("aligned"));
+        let (r, _) = try_mv((256, 0), GGML_F32, (64, 0), (64, 2), 1);
+        assert!(r.unwrap_err().0.contains("aligned"));
+        // BF16 only needs an even offset
+        let (r, _) = try_mv((256, 2), GGML_BF16, (64, 0), (64, 0), 1);
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn zero_tokens_dispatch_nothing() {
+        let (r, y) = try_mv((128, 0), GGML_F32, (64, 0), (64, 0), 0);
+        assert!(r.is_ok());
+        assert!(y.iter().all(|v| v.to_bits() == 7.0f32.to_bits()));
+    }
+
+    #[test]
+    fn a_buffer_offset_past_the_end_is_an_error() {
+        let Some(g) = Gpu::new() else { return };
+        let b = zeros_f32(&g.dev, 4).unwrap();
+        let r = g.q.run(|enc| enc.buffer(0, &b, 20));
+        assert!(r.unwrap_err().0.contains("offset"));
+    }
+
+    #[test]
+    fn host_reads_and_writes_outside_the_buffer_are_errors() {
+        let Some(g) = Gpu::new() else { return };
+        let b = zeros_f32(&g.dev, 4).unwrap();
+        assert!(read_f32(&b, 0, 4).is_ok());
+        assert!(read_f32(&b, 1, 4).is_err());
+        assert!(read_f32(&b, 5, 0).is_err());
+        assert!(read_f32(&b, usize::MAX, 2).is_err());
+        assert!(write_f32(&b, 3, &[1.0, 2.0]).is_err());
+        assert!(write_f32(&b, usize::MAX, &[1.0]).is_err());
+        write_f32(&b, 2, &[1.0, 2.0]).unwrap();
+        assert_eq!(read_f32(&b, 0, 4).unwrap(), vec![0.0, 0.0, 1.0, 2.0]);
     }
 
     /// Our `SiTU` `MOE_ACT` comes before flint's `#ifndef` default, so the

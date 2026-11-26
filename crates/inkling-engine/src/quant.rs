@@ -154,7 +154,8 @@ pub fn f32_to_f16_bits(x: f32) -> u16 {
 
 /// ggml's `Q8_0` encoding of `x` (whole blocks of 32): per block
 /// `d = amax / 127` stored as f16, then `round(x / d)` as i8. For synthetic
-/// test weights; rounds ties to even like the activation emulation.
+/// test weights (a test-only helper): it rounds ties to even where ggml
+/// rounds them away from zero.
 ///
 /// # Errors
 /// A length that is not whole blocks.
