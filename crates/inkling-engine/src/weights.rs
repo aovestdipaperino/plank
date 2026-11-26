@@ -6,9 +6,9 @@ use crate::config::InklingConfig;
 use crate::layout::{Global, LayerTensor, global_name, name};
 use crate::{Result, err};
 
-/// Every per-layer tensor the resolver checks.
-pub const ALL_LAYER_TENSORS: &[LayerTensor] = &[
-    LayerTensor::AttnNorm,
+/// The per-layer tensors every layer holds (layer 0 lacks `AttnResQuery`; see
+/// [`layer_tensors`]).
+const COMMON_LAYER_TENSORS: &[LayerTensor] = &[
     LayerTensor::AttnQ,
     LayerTensor::AttnK,
     LayerTensor::AttnV,
@@ -32,6 +32,30 @@ pub const ALL_LAYER_TENSORS: &[LayerTensor] = &[
     LayerTensor::FfnPostConv,
 ];
 
+/// The tensors `layer` holds. A sliding-window layer has `attn_norm`; a
+/// full-attention layer has no `attn_norm` but per-projection input norms and
+/// two conv projections instead (llama.cpp `inkling2.cpp`, `load_arch_tensors`).
+#[must_use]
+pub fn layer_tensors(c: &InklingConfig, layer: usize) -> Vec<LayerTensor> {
+    let mut v: Vec<LayerTensor> = COMMON_LAYER_TENSORS
+        .iter()
+        .copied()
+        .filter(|t| layer != 0 || *t != LayerTensor::AttnResQuery)
+        .collect();
+    if c.swa[layer] {
+        v.push(LayerTensor::AttnNorm);
+    } else {
+        v.extend([
+            LayerTensor::AttnQInpNorm,
+            LayerTensor::AttnKInpNorm,
+            LayerTensor::AttnVInpNorm,
+            LayerTensor::AttnKConvProj,
+            LayerTensor::AttnVConvProj,
+        ]);
+    }
+    v
+}
+
 /// The dims (`ne0` first) the GGUF must hold for `t` in `layer`.
 #[must_use]
 pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Vec<u64> {
@@ -44,8 +68,14 @@ pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Vec<u64
         c.relative_extent
     };
     match t {
-        LayerTensor::AttnNorm | LayerTensor::FfnNorm | LayerTensor::FfnResQuery => {
-            vec![d(c.hidden)]
+        LayerTensor::AttnNorm
+        | LayerTensor::AttnQInpNorm
+        | LayerTensor::AttnKInpNorm
+        | LayerTensor::AttnVInpNorm
+        | LayerTensor::FfnNorm
+        | LayerTensor::FfnResQuery => vec![d(c.hidden)],
+        LayerTensor::AttnKConvProj | LayerTensor::AttnVConvProj => {
+            vec![d(c.hidden), d(c.conv_len * c.kv_heads)]
         }
         LayerTensor::AttnQ | LayerTensor::AttnGate => vec![d(c.hidden), d(q)],
         LayerTensor::AttnK | LayerTensor::AttnV => vec![d(c.hidden), d(kv)],
@@ -117,12 +147,9 @@ impl Weights {
             }
         }
         for layer in 0..c.physical_layers {
-            for t in ALL_LAYER_TENSORS {
-                if layer == 0 && *t == LayerTensor::AttnResQuery {
-                    continue;
-                }
-                let info = self.header.tensor(&name(c.layout, layer, *t))?;
-                let want = expected_dims(c, layer, *t);
+            for t in layer_tensors(c, layer) {
+                let info = self.header.tensor(&name(c.layout, layer, t))?;
+                let want = expected_dims(c, layer, t);
                 if info.dims != want {
                     return Err(err(format!(
                         "tensor {} has dims {:?}, want {want:?}",
@@ -225,14 +252,14 @@ mod tests {
     fn with_layers(mut b: Builder, skip: Option<(usize, LayerTensor)>) -> Builder {
         let cfg = InklingConfig::from_header(&Header::parse(&b.clone().bytes()).unwrap()).unwrap();
         for layer in 0..cfg.physical_layers {
-            for t in ALL_LAYER_TENSORS {
-                if Some((layer, *t)) == skip || (layer == 0 && *t == LayerTensor::AttnResQuery) {
+            for t in layer_tensors(&cfg, layer) {
+                if Some((layer, t)) == skip {
                     continue;
                 }
-                let dims = expected_dims(&cfg, layer, *t);
+                let dims = expected_dims(&cfg, layer, t);
                 let n = usize::try_from(dims.iter().product::<u64>()).unwrap();
                 b = b.tensor(
-                    &crate::layout::name(cfg.layout, layer, *t),
+                    &crate::layout::name(cfg.layout, layer, t),
                     &dims,
                     GGML_F32,
                     &vec![0u8; n * 4],
@@ -272,6 +299,35 @@ mod tests {
             e.0.contains("blk.0.attn_k.weight") && e.0.contains("99"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn full_attention_layers_have_input_norms_not_attn_norm_and_sliding_the_reverse() {
+        let b = with_layers(tiny_builder(), None);
+        let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
+        // tiny model: layer 0 sliding, layer 1 full attention
+        assert!(w.info(0, LayerTensor::AttnNorm).is_ok());
+        assert!(w.info(0, LayerTensor::AttnQInpNorm).is_err());
+        assert!(w.info(0, LayerTensor::AttnKConvProj).is_err());
+        assert!(w.info(1, LayerTensor::AttnNorm).is_err());
+        for t in [
+            LayerTensor::AttnQInpNorm,
+            LayerTensor::AttnKInpNorm,
+            LayerTensor::AttnVInpNorm,
+        ] {
+            assert_eq!(w.info(1, t).unwrap().dims, vec![8]);
+        }
+        assert_eq!(
+            w.info(1, LayerTensor::AttnVConvProj).unwrap().dims,
+            vec![8, 4]
+        );
+    }
+
+    #[test]
+    fn a_full_attention_layer_missing_its_q_input_norm_is_named() {
+        let b = with_layers(tiny_builder(), Some((1, LayerTensor::AttnQInpNorm)));
+        let e = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap_err();
+        assert!(e.0.contains("blk.1.attn_q_inp_norm.weight"), "{e}");
     }
 
     #[test]
@@ -375,6 +431,16 @@ mod tests {
         );
 
         // Full-attention layer 5.
+        for t in [
+            LayerTensor::AttnQInpNorm,
+            LayerTensor::AttnKInpNorm,
+            LayerTensor::AttnVInpNorm,
+        ] {
+            assert_eq!(expected_dims(&c, 5, t), vec![2304]);
+        }
+        for t in [LayerTensor::AttnKConvProj, LayerTensor::AttnVConvProj] {
+            assert_eq!(expected_dims(&c, 5, t), vec![2304, 32]);
+        }
         assert_eq!(
             expected_dims(&c, 5, LayerTensor::AttnResQuery),
             vec![2304, 3]

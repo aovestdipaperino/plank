@@ -7,7 +7,15 @@ use crate::config::Layout;
 /// (layers 6..18) are listed so the resolver can check them; layer 0 has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerTensor {
+    /// Sliding-window layers only.
     AttnNorm,
+    /// Full-attention layers only, in place of `AttnNorm`.
+    AttnQInpNorm,
+    AttnKInpNorm,
+    AttnVInpNorm,
+    /// Full-attention layers only.
+    AttnKConvProj,
+    AttnVConvProj,
     AttnQ,
     AttnK,
     AttnV,
@@ -58,6 +66,11 @@ pub fn global_name(g: Global) -> &'static str {
 pub fn name(_layout: Layout, layer: usize, t: LayerTensor) -> String {
     let leaf = match t {
         LayerTensor::AttnNorm => "attn_norm.weight",
+        LayerTensor::AttnQInpNorm => "attn_q_inp_norm.weight",
+        LayerTensor::AttnKInpNorm => "attn_k_inp_norm.weight",
+        LayerTensor::AttnVInpNorm => "attn_v_inp_norm.weight",
+        LayerTensor::AttnKConvProj => "attn_k_conv_proj.weight",
+        LayerTensor::AttnVConvProj => "attn_v_conv_proj.weight",
         LayerTensor::AttnQ => "attn_q.weight",
         LayerTensor::AttnK => "attn_k.weight",
         LayerTensor::AttnV => "attn_v.weight",
