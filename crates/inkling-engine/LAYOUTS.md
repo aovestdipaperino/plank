@@ -142,7 +142,11 @@ cd crates/inkling-engine
 sh tools/build_oracle_dump.sh <llama.cpp checkout>
 LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
   <llama.cpp checkout>/build/bin/oracle_dump <path>/Inkling-2-Mini-Q8_0.gguf tests/fixtures
+LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
+  <llama.cpp checkout>/build/bin/oracle_generate <path>/Inkling-2-Mini-Q8_0.gguf tests/fixtures/generate.json
 ```
+
+`oracle_dump` also writes the last prompt token's `l_out` of slots 1 to 47 and the Q/K/V rows of slots 5 and 24 (`*.last.f32`); `oracle_generate` writes 64 greedy tokens with their top-32 logits and margins (`generate.json`).
 
 The dump runs on the CPU (no GPU layers) and takes about 10 s. It refuses to
 run without `LLAMA_COMMIT`, which it records in `manifest.json`.

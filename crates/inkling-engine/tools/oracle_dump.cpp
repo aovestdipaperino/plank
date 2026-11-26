@@ -18,6 +18,7 @@
 #include "ggml-backend.h"
 
 #include <clocale>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -113,6 +114,14 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         dims = { t->ne[0] };
     }
 
+    if (key.size() > 5 && key.compare(key.size() - 5, 5, ".last") == 0) {
+        // keep only the last token: the outermost dim is the token axis
+        const int64_t n_tok = t->ne[n_dims - 1];
+        const size_t row = out.size() / (size_t) n_tok;
+        out.erase(out.begin(), out.end() - (std::ptrdiff_t) row);
+        dims.pop_back();
+    }
+
     std::ofstream f(st->tmpdir + "/" + key + ".f32", std::ios::binary);
     f.write(reinterpret_cast<const char *>(out.data()), out.size() * sizeof(float));
     if (!f) {
@@ -150,6 +159,17 @@ int main(int argc, char ** argv) {
                   {"Rcur-0", "Rcur-0"}, {"kq_b-0", "kq_b-0"}, {"ffn_inp-0", "ffn_inp-0"},
                   {"ffn_out-0", "ffn_out-0"}, {"l_out-0", "l_out-0"},
                   {"result_output", "result_output"} };
+    // Spec B: the last prompt token's row of every slot's l_out (slot 0 keeps
+    // its full tensor above), and Q/K/V/R of one full-attention slot (5) and
+    // Q/K/V of one message slot (24: pass 1 over layer 6), so a final-logits
+    // mismatch can be localised to a slot.
+    for (int il = 1; il < 48; ++il) {
+        const std::string n = "l_out-" + std::to_string(il);
+        st.wanted[n] = n + ".last";
+    }
+    for (const char * n : {"Qcur-5", "Kcur-5", "Vcur-5", "Rcur-5", "Qcur-24", "Kcur-24", "Vcur-24"}) {
+        st.wanted[n] = std::string(n) + ".last";
+    }
     st.aliases = { {"attn_out-0", "ffn_inp-0"} };
 
     if (!st.debug) {

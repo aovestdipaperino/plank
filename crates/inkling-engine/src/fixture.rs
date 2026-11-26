@@ -122,6 +122,79 @@ pub fn rel_rms(a: &[f32], b: &[f32]) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
+/// One greedy step of the generate oracle: the 32 best `(id, logit)` pairs,
+/// best first, and the top-1 minus top-2 margin.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenStep {
+    pub top: Vec<(usize, f32)>,
+    pub margin: f32,
+}
+
+/// `generate.json`: llama.cpp's 64 greedy tokens after the prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Generated {
+    pub llama_cpp_commit: String,
+    pub prompt_tokens: Vec<i32>,
+    pub generated: Vec<i32>,
+    pub steps: Vec<GenStep>,
+}
+
+impl Generated {
+    /// # Errors
+    /// A missing or malformed file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| err(e.to_string()))?;
+        let ids = |key: &str| -> Result<Vec<i32>> {
+            v[key]
+                .as_array()
+                .ok_or_else(|| err(format!("generate.json has no {key}")))?
+                .iter()
+                .map(|t| {
+                    t.as_i64()
+                        .and_then(|t| i32::try_from(t).ok())
+                        .ok_or_else(|| err(format!("{key} holds a non-integer")))
+                })
+                .collect()
+        };
+        let steps = v["steps"]
+            .as_array()
+            .ok_or_else(|| err("generate.json has no steps"))?
+            .iter()
+            .map(|s| {
+                let top = s["top"]
+                    .as_array()
+                    .ok_or_else(|| err("a step has no top"))?
+                    .iter()
+                    .map(|p| {
+                        let id = p[0].as_u64().and_then(|x| usize::try_from(x).ok());
+                        #[expect(clippy::cast_possible_truncation, reason = "the logits were f32")]
+                        let lg = p[1].as_f64().map(|x| x as f32);
+                        id.zip(lg)
+                            .ok_or_else(|| err("a top entry is not [id, logit]"))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                #[expect(clippy::cast_possible_truncation, reason = "the margin was f32")]
+                let margin = s["margin"]
+                    .as_f64()
+                    .ok_or_else(|| err("a step has no margin"))?
+                    as f32;
+                Ok(GenStep { top, margin })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            llama_cpp_commit: v["llama_cpp_commit"]
+                .as_str()
+                .ok_or_else(|| err("generate.json has no llama_cpp_commit"))?
+                .to_string(),
+            prompt_tokens: ids("prompt_tokens")?,
+            generated: ids("generated")?,
+            steps,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
