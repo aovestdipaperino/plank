@@ -18,6 +18,7 @@ pub mod reflayer;
 pub mod reflayer0;
 pub mod refmodel;
 pub mod refops;
+pub mod session;
 pub mod slots;
 pub mod state;
 #[cfg(test)]

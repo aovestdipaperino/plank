@@ -934,3 +934,61 @@ fn unsloth_logits_agree_with_mainline() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// Rung 2, incrementally: prefill the prompt, then 63 single-token decode
+/// steps feeding our own argmax; the 64 tokens must be llama.cpp's. The
+/// scalar pass is chunk-invariant bit for bit, so every step's logits must
+/// also equal the teacher-forced run's exactly; a difference is a session
+/// bug, not numerics.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF; about 5 minutes in release"]
+fn sixty_four_greedy_tokens_match_incrementally() {
+    use inkling_engine::session::{RefBackend, Session};
+    let gen_ = Generated::load(&dir().join("generate.json")).unwrap();
+    let (file, w) = open("INKLING_MAINLINE_GGUF");
+    let src = GgufSource::new(&file);
+    let forced = {
+        let model = RefModel::new(&w.cfg, &src, Emulate::default()).unwrap();
+        let mut toks = gen_.prompt_tokens.clone();
+        toks.extend(&gen_.generated[..gen_.generated.len() - 1]);
+        let mut st = State::new(&w.cfg, 128).unwrap();
+        model.forward(&mut st, &toks, Want::All, None).unwrap()
+    };
+    let p0 = gen_.prompt_tokens.len() - 1;
+    let model = RefModel::new(&w.cfg, &src, Emulate::default()).unwrap();
+    let mut sess = Session::new(RefBackend::new(model, 128).unwrap()).unwrap();
+    let mut logits = sess.prefill(&gen_.prompt_tokens).unwrap().to_vec();
+    let mut worst = 0.0f64;
+    let last = gen_.steps.len() - 1;
+    for (i, (step, want)) in gen_.steps.iter().zip(&gen_.generated).enumerate() {
+        let same = logits
+            .iter()
+            .zip(&forced[p0 + i])
+            .all(|(x, y)| x.to_bits() == y.to_bits());
+        assert!(
+            same,
+            "step {i}: incremental logits differ from teacher-forced"
+        );
+        let ours: Vec<f32> = want_ids(step).iter().map(|id| logits[*id]).collect();
+        let theirs: Vec<f32> = step.top.iter().map(|(_, v)| *v).collect();
+        worst = worst.max(rel_rms(&ours, &theirs));
+        let pick = i32::try_from(argmax(&logits)).unwrap();
+        assert_eq!(
+            pick, *want,
+            "greedy token mismatch (margin {:.4})",
+            step.margin
+        );
+        if i < last {
+            logits = sess.decode_step(pick).unwrap().to_vec();
+        }
+    }
+    println!(
+        "incremental worst top-32 rel_rms {worst:.3e}, checkpoints {:?}",
+        sess.checkpoint_positions()
+    );
+    assert!(worst <= TOL_TOP32, "{worst:.3e}");
+}
+
+fn want_ids(step: &inkling_engine::fixture::GenStep) -> Vec<usize> {
+    step.top.iter().map(|(id, _)| *id).collect()
+}

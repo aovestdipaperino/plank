@@ -1,0 +1,790 @@
+//! A sequence over a backend: prefill, decode and exact truncation.
+//!
+//! KV truncates exactly, conv history does not: the state at position `p`
+//! needs the raw conv inputs of the `conv_len - 1` positions before it, deep
+//! hidden states that cannot be recomputed without everything before them.
+//! So every slot's conv history is snapshotted at each multiple of
+//! [`CHECKPOINT_EVERY`], and `truncate(p)` restores the checkpoint at or
+//! before `p` and re-prefills the tokens after it: at most 63, or 64 when
+//! `p` is itself a positive multiple of 64, since the logits of token
+//! `p - 1` must come back too. On the real model one checkpoint is
+//! 3,833,856 bytes of f32.
+
+use std::collections::BTreeMap;
+
+use crate::config::InklingConfig;
+use crate::refmodel::{RefModel, Want};
+use crate::state::{ConvSnapshot, State};
+use crate::{Result, err};
+
+/// Positions between conv checkpoints.
+pub const CHECKPOINT_EVERY: usize = 64;
+
+/// Where the forward pass runs: the scalar reference or Metal.
+pub trait Backend {
+    fn config(&self) -> &InklingConfig;
+    /// Positions the backend's state holds.
+    fn pos(&self) -> usize;
+    /// The most positions it can hold.
+    fn cap(&self) -> usize;
+    /// Runs `tokens` at positions `pos() ..` and returns the last token's
+    /// logits (`vocab` wide, after the softcap).
+    ///
+    /// # Errors
+    /// Any failure; the state may then hold partial work past `pos()`, which
+    /// a [`Session`] discards by restoring a snapshot.
+    fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>>;
+    /// Every slot's conv history at `pos()`.
+    ///
+    /// # Errors
+    /// A device read failure.
+    fn snapshot(&self) -> Result<ConvSnapshot>;
+    /// Back to `snap.pos`: KV past it dropped, conv history replaced.
+    ///
+    /// # Errors
+    /// A snapshot past `pos()` or of another shape, or a device failure.
+    fn restore(&mut self, snap: &ConvSnapshot) -> Result<()>;
+}
+
+/// One sequence: its tokens, conv checkpoints and last logits.
+#[derive(Debug)]
+pub struct Session<B: Backend> {
+    backend: B,
+    tokens: Vec<i32>,
+    /// One conv snapshot at every multiple of [`CHECKPOINT_EVERY`] up to
+    /// `tokens.len()`, keyed by its position.
+    checkpoints: BTreeMap<usize, ConvSnapshot>,
+    logits: Option<Vec<f32>>,
+}
+
+impl<B: Backend> Session<B> {
+    /// A session over an empty backend, with the position-0 checkpoint.
+    ///
+    /// # Errors
+    /// A backend that already holds positions, or a snapshot failure.
+    pub fn new(backend: B) -> Result<Self> {
+        if backend.pos() != 0 {
+            return Err(err("a session starts on an empty backend"));
+        }
+        let mut checkpoints = BTreeMap::new();
+        checkpoints.insert(0, backend.snapshot()?);
+        Ok(Self {
+            backend,
+            tokens: Vec::new(),
+            checkpoints,
+            logits: None,
+        })
+    }
+
+    #[must_use]
+    pub fn pos(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[must_use]
+    pub fn tokens(&self) -> &[i32] {
+        &self.tokens
+    }
+
+    /// The last fed token's logits; `None` before any token and right after
+    /// `truncate(0)`.
+    #[must_use]
+    pub fn logits(&self) -> Option<&[f32]> {
+        self.logits.as_deref()
+    }
+
+    #[must_use]
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    #[must_use]
+    pub fn checkpoint_positions(&self) -> Vec<usize> {
+        self.checkpoints.keys().copied().collect()
+    }
+
+    fn check(&self, tokens: &[i32]) -> Result<()> {
+        if tokens.is_empty() {
+            return Err(err("no tokens to feed"));
+        }
+        if self.pos() + tokens.len() > self.backend.cap() {
+            return Err(err(format!(
+                "{} more tokens at position {} exceed the context of {}",
+                tokens.len(),
+                self.pos(),
+                self.backend.cap()
+            )));
+        }
+        let vocab = self.backend.config().vocab_padded;
+        if let Some(t) = tokens
+            .iter()
+            .find(|t| usize::try_from(**t).map_or(true, |t| t >= vocab))
+        {
+            return Err(err(format!("token {t} is outside the vocabulary")));
+        }
+        Ok(())
+    }
+
+    /// Feeds `tokens`, split so every multiple of 64 ends a forward call and
+    /// gets a checkpoint. Returns the last token's logits.
+    ///
+    /// # Errors
+    /// No tokens, a token outside the vocabulary, more tokens than the
+    /// context holds (all checked before any work), or a backend failure,
+    /// after which the session is as it was before the call: the conv
+    /// history at the start is snapshotted first (or is the checkpoint
+    /// there) and restored, and no forward call runs on the error path. If
+    /// that restore fails too, both errors are reported and the session
+    /// should be dropped.
+    pub fn prefill(&mut self, tokens: &[i32]) -> Result<&[f32]> {
+        self.check(tokens)?;
+        let start = self.pos();
+        // off a boundary this costs one conv copy (3.8 MB on the real model)
+        let undo = if self.checkpoints.contains_key(&start) {
+            None
+        } else {
+            Some(self.backend.snapshot()?)
+        };
+        match self.feed(tokens) {
+            Ok(logits) => Ok(self.logits.insert(logits)),
+            Err(e) => {
+                let snap = match &undo {
+                    Some(s) => s,
+                    None => &self.checkpoints[&start],
+                };
+                let restored = self.backend.restore(snap);
+                self.tokens.truncate(start);
+                self.checkpoints.retain(|k, _| *k <= start);
+                match restored {
+                    Ok(()) => Err(e),
+                    Err(r) => Err(err(format!("{e}; restoring after it failed too: {r}"))),
+                }
+            }
+        }
+    }
+
+    /// [`Self::prefill`] of one token.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn decode_step(&mut self, token: i32) -> Result<&[f32]> {
+        self.prefill(&[token])
+    }
+
+    /// Back to `p` tokens, exactly as if only `tokens[..p]` had been fed.
+    ///
+    /// Restores the checkpoint at `c = 64 * floor(p / 64)` (or `p - 64`
+    /// when `p` is a positive multiple of 64) and replays `tokens[c..p]`.
+    ///
+    /// # Errors
+    /// `p` past the current position (nothing changes), or a backend
+    /// failure. Truncation drops KV, so it cannot be undone: after a failed
+    /// replay the session stands consistent at the last checkpoint it
+    /// reached (at or after `c`), with no logits.
+    pub fn truncate(&mut self, p: usize) -> Result<()> {
+        if p > self.pos() {
+            return Err(err(format!("cannot truncate {} tokens to {p}", self.pos())));
+        }
+        if p == self.pos() {
+            return Ok(());
+        }
+        let base = if p > 0 && p.is_multiple_of(CHECKPOINT_EVERY) {
+            p - CHECKPOINT_EVERY
+        } else {
+            p / CHECKPOINT_EVERY * CHECKPOINT_EVERY
+        };
+        let snap = self
+            .checkpoints
+            .get(&base)
+            .ok_or_else(|| err(format!("no checkpoint at {base}")))?;
+        self.backend.restore(snap)?;
+        self.checkpoints.retain(|k, _| *k <= base);
+        let replay = self.tokens[base..p].to_vec();
+        self.tokens.truncate(base);
+        self.logits = None;
+        if replay.is_empty() {
+            return Ok(());
+        }
+        match self.feed(&replay) {
+            Ok(logits) => {
+                self.logits = Some(logits);
+                Ok(())
+            }
+            Err(e) => {
+                // every chunk starts on a checkpoint, so one sits at or
+                // before where the failure left the tokens
+                let (&at, snap) = self
+                    .checkpoints
+                    .range(..=self.tokens.len())
+                    .next_back()
+                    .ok_or_else(|| err(format!("{e}; and no checkpoint to fall back to")))?;
+                let restored = self.backend.restore(snap);
+                self.tokens.truncate(at);
+                self.checkpoints.retain(|key, _| *key <= at);
+                match restored {
+                    Ok(()) => Err(e),
+                    Err(r) => Err(err(format!("{e}; restoring after it failed too: {r}"))),
+                }
+            }
+        }
+    }
+
+    /// Runs `tokens` in chunks that end on every multiple of 64, committing
+    /// each chunk's tokens and the checkpoint it reaches. Returns the last
+    /// chunk's logits; `self.logits` is left to the caller. On an error the
+    /// backend may hold partial work past `pos()`.
+    fn feed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let mut i = 0;
+        let mut last = Vec::new();
+        while i < tokens.len() {
+            let pos = self.pos();
+            let next = (pos / CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY;
+            let n = (next - pos).min(tokens.len() - i);
+            last = self.backend.forward(&tokens[i..i + n])?;
+            self.tokens.extend_from_slice(&tokens[i..i + n]);
+            if self.pos().is_multiple_of(CHECKPOINT_EVERY) {
+                let snap = self.backend.snapshot()?;
+                self.checkpoints.insert(self.pos(), snap);
+            }
+            i += n;
+        }
+        Ok(last)
+    }
+}
+
+/// The scalar reference as a backend.
+#[derive(Debug)]
+pub struct RefBackend<'a> {
+    model: RefModel<'a>,
+    state: State,
+}
+
+impl<'a> RefBackend<'a> {
+    /// # Errors
+    /// `cap` zero or above the trained context.
+    pub fn new(model: RefModel<'a>, cap: usize) -> Result<Self> {
+        let state = State::new(model.config(), cap)?;
+        Ok(Self { model, state })
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+}
+
+impl Backend for RefBackend<'_> {
+    fn config(&self) -> &InklingConfig {
+        self.model.config()
+    }
+
+    fn pos(&self) -> usize {
+        self.state.pos
+    }
+
+    fn cap(&self) -> usize {
+        self.state.cap
+    }
+
+    fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        self.model
+            .forward(&mut self.state, tokens, Want::Last, None)?
+            .pop()
+            .ok_or_else(|| err("forward returned no logits"))
+    }
+
+    fn snapshot(&self) -> Result<ConvSnapshot> {
+        Ok(self.state.snapshot())
+    }
+
+    fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+        self.state.restore(snap)
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "c, s, a, b, r, f: config, synth, sessions, reference, fresh"
+)]
+mod tests {
+    use super::*;
+    use crate::reflayer0::Emulate;
+    use crate::reflayer0::tests::Synth;
+    use crate::testmodel::{synth_model, tiny_model_cfg};
+
+    fn seq(n: usize) -> Vec<i32> {
+        (0..n)
+            .map(|i| i32::try_from((i * 7 + i / 5) % 10).unwrap())
+            .collect()
+    }
+
+    fn session<'a>(c: &'a InklingConfig, s: &'a Synth) -> Session<RefBackend<'a>> {
+        let m = RefModel::new(c, s, Emulate::default()).unwrap();
+        Session::new(RefBackend::new(m, 256).unwrap()).unwrap()
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn checkpoints_sit_at_every_multiple_of_64() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let mut a = session(&c, &s);
+        a.prefill(&seq(150)).unwrap();
+        assert_eq!(a.checkpoint_positions(), vec![0, 64, 128]);
+        assert_eq!(a.pos(), 150);
+    }
+
+    #[test]
+    fn truncate_then_continue_equals_an_uninterrupted_run_bit_for_bit() {
+        // the window (3) is far shorter than every truncation distance, so a
+        // ring-buffered KV could not pass this; the conv (2 taps of history)
+        // forces the checkpoint path for every p inside an interval
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(160);
+        let mut b = session(&c, &s);
+        let want = b.prefill(&all).unwrap().to_vec();
+        for p in [0usize, 1, 2, 63, 64, 65, 100, 127, 128, 129, 149, 150] {
+            let mut a = session(&c, &s);
+            a.prefill(&all[..150]).unwrap();
+            a.truncate(p).unwrap();
+            assert_eq!(a.pos(), p);
+            if p > 0 {
+                let mut r = session(&c, &s);
+                let lp = r.prefill(&all[..p]).unwrap().to_vec();
+                assert_eq!(
+                    a.logits().unwrap(),
+                    lp.as_slice(),
+                    "logits right after truncate({p})"
+                );
+            } else {
+                assert!(a.logits().is_none());
+            }
+            let got = a.prefill(&all[p..]).unwrap().to_vec();
+            assert_eq!(got, want, "truncate({p}) then continue");
+            assert_eq!(a.tokens(), b.tokens());
+            assert_eq!(
+                a.backend().state(),
+                b.backend().state(),
+                "state after truncate({p})"
+            );
+            assert_eq!(a.checkpoint_positions(), b.checkpoint_positions());
+        }
+    }
+
+    /// Counts the tokens each forward call receives; fails every call from
+    /// `fail_from` on (1-based) until `fail_until` (exclusive), after doing
+    /// part of the work, as a real backend might.
+    struct Counting<'a> {
+        inner: RefBackend<'a>,
+        fed: Vec<usize>,
+        fail_from: Option<usize>,
+        fail_until: usize,
+    }
+
+    impl Backend for Counting<'_> {
+        fn config(&self) -> &InklingConfig {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn cap(&self) -> usize {
+            self.inner.cap()
+        }
+        fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+            self.fed.push(tokens.len());
+            let n = self.fed.len();
+            if self
+                .fail_from
+                .is_some_and(|f| n >= f && n < self.fail_until)
+            {
+                self.inner.forward(&tokens[..1])?;
+                return Err(err("injected failure"));
+            }
+            self.inner.forward(tokens)
+        }
+        fn snapshot(&self) -> Result<ConvSnapshot> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+            self.inner.restore(snap)
+        }
+    }
+
+    fn counting<'a>(
+        c: &'a InklingConfig,
+        s: &'a Synth,
+        fail_at: Option<usize>,
+    ) -> Session<Counting<'a>> {
+        // the brief's single injected failure: call `fail_at` only
+        counting_range(c, s, fail_at, fail_at.map_or(0, |f| f + 1))
+    }
+
+    fn counting_range<'a>(
+        c: &'a InklingConfig,
+        s: &'a Synth,
+        fail_from: Option<usize>,
+        fail_until: usize,
+    ) -> Session<Counting<'a>> {
+        let m = RefModel::new(c, s, Emulate::default()).unwrap();
+        let inner = RefBackend::new(m, 256).unwrap();
+        Session::new(Counting {
+            inner,
+            fed: Vec::new(),
+            fail_from,
+            fail_until,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn prefill_splits_at_checkpoints_and_truncate_replays_at_most_64() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let mut a = counting(&c, &s, None);
+        a.prefill(&seq(150)).unwrap();
+        assert_eq!(a.backend().fed, vec![64, 64, 22]);
+        for (p, replay) in [(100usize, 36usize), (64, 64), (127, 63), (65, 1)] {
+            let mut a = counting(&c, &s, None);
+            a.prefill(&seq(150)).unwrap();
+            let before = a.backend().fed.len();
+            a.truncate(p).unwrap();
+            let fed: usize = a.backend().fed[before..].iter().sum();
+            assert_eq!(fed, replay, "truncate({p})");
+        }
+    }
+
+    #[test]
+    fn a_failed_forward_leaves_the_session_as_it_was() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let mut a = counting(&c, &s, Some(3));
+        a.prefill(&seq(70)).unwrap(); // calls 1 (64) and 2 (6)
+        let (tokens, logits) = (a.tokens().to_vec(), a.logits().unwrap().to_vec());
+        let state = a.backend().inner.state().clone();
+        let e = a.prefill(&seq(5)).unwrap_err(); // call 3 fails part way
+        assert!(e.0.contains("injected"), "{e}");
+        assert_eq!(a.tokens(), tokens.as_slice());
+        assert_eq!(a.logits().unwrap(), logits.as_slice());
+        assert_eq!(a.backend().inner.state(), &state);
+        // and the session still works
+        let mut r = session(&c, &s);
+        let mut all = seq(70);
+        all.push(4);
+        let want = r.prefill(&all).unwrap().to_vec();
+        assert_eq!(a.decode_step(4).unwrap(), want.as_slice());
+    }
+
+    /// A backend that keeps failing must not be asked to replay anything:
+    /// the error path restores a snapshot and runs no forward call, so the
+    /// session is byte-identical however many calls fail, mid-interval, on
+    /// a boundary, across a boundary, and from position 0.
+    #[test]
+    fn a_persistently_failing_backend_leaves_the_session_byte_identical() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        // (tokens fed first, tokens of the failing prefill)
+        for (first, more) in [
+            (70usize, 5usize),
+            (64, 3),
+            (60, 10),
+            (60, 80),
+            (0, 1),
+            (0, 70),
+        ] {
+            let calls = if first == 0 {
+                0
+            } else {
+                first.div_ceil(CHECKPOINT_EVERY)
+            };
+            let mut a = counting_range(&c, &s, Some(calls + 1), usize::MAX);
+            if first > 0 {
+                a.prefill(&seq(first)).unwrap();
+            }
+            let tokens = a.tokens().to_vec();
+            let logits = a.logits().map(<[f32]>::to_vec);
+            let state = a.backend().inner.state().clone();
+            let cps = a.checkpoint_positions();
+            let snaps: Vec<ConvSnapshot> = a.checkpoints.values().cloned().collect();
+            let calls_before = a.backend().fed.len();
+            let e = a.prefill(&seq(more)).unwrap_err();
+            assert!(e.0.contains("injected"), "{e}");
+            assert_eq!(
+                a.backend().fed.len(),
+                calls_before + 1,
+                "({first}, {more}): one failed call, nothing replayed"
+            );
+            assert_eq!(a.tokens(), tokens.as_slice(), "({first}, {more})");
+            assert_eq!(
+                a.logits().map(bits),
+                logits.as_deref().map(bits),
+                "({first}, {more})"
+            );
+            assert_eq!(a.backend().inner.state(), &state, "({first}, {more})");
+            assert_eq!(a.checkpoint_positions(), cps, "({first}, {more})");
+            let after: Vec<ConvSnapshot> = a.checkpoints.values().cloned().collect();
+            assert_eq!(after, snaps, "({first}, {more})");
+            // decode fails the same way
+            assert!(a.decode_step(1).is_err());
+            assert_eq!(a.backend().inner.state(), &state, "({first}, {more})");
+            assert_eq!(a.tokens(), tokens.as_slice(), "({first}, {more})");
+        }
+    }
+
+    /// A failure inside the second chunk of a prefill that crossed a 64
+    /// boundary (so the first chunk already committed tokens and stored a
+    /// checkpoint) is undone too, and the session then continues exactly.
+    #[test]
+    fn a_failure_after_a_committed_chunk_is_undone() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(100);
+        // call 1: 60 tokens; prefill(40) splits 4 (call 2) + 36 (call 3, fails)
+        let mut a = counting(&c, &s, Some(3));
+        a.prefill(&all[..60]).unwrap();
+        let state = a.backend().inner.state().clone();
+        let logits = bits(a.logits().unwrap());
+        assert!(a.prefill(&all[60..]).is_err());
+        assert_eq!(a.backend().fed, vec![60, 4, 36]);
+        assert_eq!(a.pos(), 60);
+        assert_eq!(a.checkpoint_positions(), vec![0]);
+        assert_eq!(a.backend().inner.state(), &state);
+        assert_eq!(bits(a.logits().unwrap()), logits);
+        let got = bits(a.prefill(&all[60..]).unwrap());
+        let mut r = session(&c, &s);
+        assert_eq!(got, bits(r.prefill(&all).unwrap()));
+        assert_eq!(a.backend().inner.state(), r.backend().state());
+        assert_eq!(a.checkpoint_positions(), vec![0, 64]);
+    }
+
+    /// A replay that fails during `truncate` leaves the session consistent:
+    /// at the checkpoint the replay started from, its backend matching its
+    /// tokens, and still exact afterwards.
+    #[test]
+    fn a_failed_truncate_replay_leaves_a_consistent_session() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(150);
+        // calls 1..=3 prefill 150; call 4 is the replay of truncate(100)
+        let mut a = counting(&c, &s, Some(4));
+        a.prefill(&all).unwrap();
+        assert!(a.truncate(100).is_err());
+        assert_eq!(a.pos(), 64);
+        assert!(a.logits().is_none());
+        assert_eq!(a.checkpoint_positions(), vec![0, 64]);
+        let mut r = session(&c, &s);
+        r.prefill(&all[..64]).unwrap();
+        assert_eq!(a.backend().inner.state(), r.backend().state());
+        let got = bits(a.prefill(&all[64..]).unwrap());
+        let mut fresh = session(&c, &s);
+        assert_eq!(got, bits(fresh.prefill(&all).unwrap()));
+    }
+
+    #[test]
+    fn bad_calls_are_errors_and_change_nothing() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let mut a = session(&c, &s);
+        a.prefill(&seq(10)).unwrap();
+        let state = a.backend().state().clone();
+        assert!(a.truncate(11).is_err());
+        assert!(a.prefill(&[]).is_err());
+        assert!(
+            a.prefill(&[0, 12]).is_err(),
+            "token 12 is outside the vocabulary"
+        );
+        assert!(a.prefill(&[-3]).is_err());
+        assert!(a.prefill(&vec![0; 247]).is_err(), "256 positions only");
+        assert_eq!(a.backend().state(), &state);
+        assert_eq!(a.pos(), 10);
+        let m = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        assert!(RefBackend::new(m, c.context_length + 1).is_err());
+    }
+
+    /// Per-position reference logits from one all-positions forward call:
+    /// `r[i]` is the logits after token `i`.
+    fn reference(c: &InklingConfig, s: &Synth, toks: &[i32]) -> Vec<Vec<u32>> {
+        let m = RefModel::new(c, s, Emulate::default()).unwrap();
+        let mut st = State::new(c, 256).unwrap();
+        m.forward(&mut st, toks, Want::All, None)
+            .unwrap()
+            .iter()
+            .map(|l| bits(l))
+            .collect()
+    }
+
+    /// Checkpoints sit exactly at the multiples of 64 up to `pos`, each
+    /// recording its own position, all the same size.
+    fn assert_bookkeeping<B: Backend>(a: &Session<B>, what: &str) {
+        let want: Vec<usize> = (0..=a.pos()).step_by(CHECKPOINT_EVERY).collect();
+        assert_eq!(a.checkpoint_positions(), want, "{what}");
+        let size = a.checkpoints[&0].byte_len();
+        for (k, snap) in &a.checkpoints {
+            assert_eq!(snap.pos, *k, "{what}: snapshot under {k}");
+            assert_eq!(snap.byte_len(), size, "{what}");
+        }
+    }
+
+    /// One session truncated again and again, to every kind of `p` in a
+    /// shuffled order, growing back between some of them: after each, the
+    /// logits are the reference's at `p - 1` bit for bit, the state equals
+    /// a fresh prefill of `tokens[..p]`, and the checkpoints are exactly the
+    /// multiples of 64 up to `p`.
+    #[test]
+    fn repeated_truncations_to_many_positions_stay_exact() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(200);
+        let r = reference(&c, &s, &all);
+        let mut a = session(&c, &s);
+        a.prefill(&all).unwrap();
+        assert_eq!(bits(a.logits().unwrap()), r[199]);
+        let ps = [
+            199usize, 192, 191, 150, 129, 128, 127, 64, 63, 65, 1, 0, 3, 64, 2, 130, 128, 70,
+        ];
+        for (i, p) in ps.into_iter().enumerate() {
+            if p > a.pos() {
+                // grow back by decode steps, checking every one
+                for t in a.pos()..p {
+                    let got = bits(a.decode_step(all[t]).unwrap());
+                    assert_eq!(got, r[t], "decode at {t}");
+                }
+                assert_bookkeeping(&a, &format!("grown to {p}"));
+                continue;
+            }
+            a.truncate(p).unwrap();
+            let what = format!("step {i}: truncate({p})");
+            assert_eq!(a.pos(), p, "{what}");
+            assert_eq!(a.tokens(), &all[..p], "{what}");
+            match p {
+                0 => assert!(a.logits().is_none(), "{what}"),
+                _ => assert_eq!(bits(a.logits().unwrap()), r[p - 1], "{what}"),
+            }
+            assert_bookkeeping(&a, &what);
+            let mut f = session(&c, &s);
+            if p > 0 {
+                f.prefill(&all[..p]).unwrap();
+            }
+            assert_eq!(a.backend().state(), f.backend().state(), "{what}");
+        }
+    }
+
+    /// Every `p` from 0 to 140, each on a fresh 140-token session.
+    #[test]
+    fn truncate_to_every_position_matches_the_reference() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(140);
+        let r = reference(&c, &s, &all);
+        let mut base = session(&c, &s);
+        base.prefill(&all).unwrap();
+        for p in 0..=140 {
+            let mut a = Session {
+                backend: RefBackend {
+                    model: RefModel::new(&c, &s, Emulate::default()).unwrap(),
+                    state: base.backend.state.clone(),
+                },
+                tokens: base.tokens.clone(),
+                checkpoints: base.checkpoints.clone(),
+                logits: base.logits.clone(),
+            };
+            a.truncate(p).unwrap();
+            match p {
+                0 => assert!(a.logits().is_none()),
+                _ => assert_eq!(bits(a.logits().unwrap()), r[p - 1], "truncate({p})"),
+            }
+            assert_bookkeeping(&a, &format!("truncate({p})"));
+            if p < 140 {
+                let got = bits(a.decode_step(all[p]).unwrap());
+                assert_eq!(got, r[p], "truncate({p}) then decode");
+            }
+        }
+    }
+
+    /// Truncate, then continue with different tokens: equal to a fresh
+    /// session fed the kept prefix and the new tokens, logits and state.
+    #[test]
+    fn truncate_then_diverge_equals_a_fresh_run_of_the_new_sequence() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(150);
+        let other: Vec<i32> = (0..90).map(|i| (i * 3 + 1) % 10).collect();
+        for p in [0usize, 5, 63, 64, 65, 128, 140] {
+            let mut a = session(&c, &s);
+            a.prefill(&all).unwrap();
+            a.truncate(p).unwrap();
+            let got = bits(a.prefill(&other).unwrap());
+            let mut seqn = all[..p].to_vec();
+            seqn.extend(&other);
+            let mut f = session(&c, &s);
+            let want = bits(f.prefill(&seqn).unwrap());
+            assert_eq!(got, want, "truncate({p}) then other tokens");
+            assert_eq!(a.tokens(), seqn.as_slice());
+            assert_eq!(a.backend().state(), f.backend().state(), "p {p}");
+            assert_eq!(a.checkpoint_positions(), f.checkpoint_positions());
+            let cps: Vec<&ConvSnapshot> = a.checkpoints.values().collect();
+            let fcps: Vec<&ConvSnapshot> = f.checkpoints.values().collect();
+            assert_eq!(cps, fcps, "checkpoint contents, p {p}");
+        }
+    }
+
+    #[test]
+    fn truncate_to_the_current_position_is_a_no_op_and_past_it_an_error() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        for n in [0usize, 1, 64, 100] {
+            let mut a = counting(&c, &s, None);
+            if n > 0 {
+                a.prefill(&seq(n)).unwrap();
+            }
+            let calls = a.backend().fed.len();
+            let state = a.backend().inner.state().clone();
+            let logits = a.logits().map(bits);
+            a.truncate(n).unwrap();
+            assert_eq!(a.backend().fed.len(), calls, "truncate({n}) at {n}");
+            assert!(a.truncate(n + 1).is_err());
+            assert!(a.truncate(n + 64).is_err());
+            assert_eq!(a.backend().inner.state(), &state);
+            assert_eq!(a.logits().map(bits), logits);
+            assert_eq!(a.pos(), n);
+        }
+    }
+
+    /// Memory stays bounded: one conv snapshot per 64 positions, not per
+    /// token or per call, however the tokens arrive.
+    #[test]
+    fn one_checkpoint_per_64_positions_however_tokens_arrive() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(200);
+        let mut a = session(&c, &s);
+        for t in &all[..70] {
+            a.decode_step(*t).unwrap();
+        }
+        a.prefill(&all[70..130]).unwrap();
+        a.prefill(&all[130..131]).unwrap();
+        a.prefill(&all[131..]).unwrap();
+        assert_eq!(a.checkpoint_positions(), vec![0, 64, 128, 192]);
+        assert_bookkeeping(&a, "mixed feeding");
+        let mut f = session(&c, &s);
+        f.prefill(&all).unwrap();
+        let cps: Vec<&ConvSnapshot> = a.checkpoints.values().collect();
+        let fcps: Vec<&ConvSnapshot> = f.checkpoints.values().collect();
+        assert_eq!(cps, fcps);
+    }
+
+    #[test]
+    fn a_session_needs_an_empty_backend() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let m = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let mut b = RefBackend::new(m, 256).unwrap();
+        b.forward(&[1, 2]).unwrap();
+        assert!(Session::new(b).is_err());
+    }
+}
