@@ -1,0 +1,19 @@
+{
+  "llama_cpp_commit": "46f4da2",
+  "model": "Inkling-2-Mini-Q8_0.gguf",
+  "tokens": [371, 151451, 149879, 151194, 149884, 152717, 13, 149917, 151451, 149879, 165985, 149884, 169305, 13, 149917, 151451],
+  "tensors": {
+    "Kcur-0": {"file": "Kcur-0.f32", "dims": [128, 8, 16]},
+    "Qcur-0": {"file": "Qcur-0.f32", "dims": [128, 24, 16]},
+    "Rcur-0": {"file": "Rcur-0.f32", "dims": [16, 24, 16]},
+    "Vcur-0": {"file": "Vcur-0.f32", "dims": [128, 8, 16]},
+    "attn_out-0": {"file": "ffn_inp-0.f32", "dims": [2304, 16]},
+    "ffn_inp-0": {"file": "ffn_inp-0.f32", "dims": [2304, 16]},
+    "ffn_out-0": {"file": "ffn_out-0.f32", "dims": [2304, 16]},
+    "inp_embd": {"file": "inp_embd.f32", "dims": [2304, 16]},
+    "kq_b-0": {"file": "kq_b-0.f32", "dims": [256, 16, 24]},
+    "l_out-0": {"file": "l_out-0.f32", "dims": [2304, 16]},
+    "result_output": {"file": "result_output.f32", "dims": [200058]},
+    "tok_norm_out": {"file": "tok_norm_out.f32", "dims": [2304, 16]}
+  }
+}
