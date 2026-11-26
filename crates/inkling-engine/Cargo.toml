@@ -1,0 +1,27 @@
+[package]
+name = "inkling-engine"
+version = "0.1.0"
+description = "Inkling-2-Mini inference in native Rust: GGUF loading, layer reference and Metal forward pass"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+candle = ["dep:candle-core", "flint-engine/candle"]
+
+[dependencies]
+flint-engine = { path = "../flint-engine" }
+candle-core = { version = "0.9", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.9", optional = true, features = ["metal"] }
+
+[dev-dependencies]
+flint-engine = { path = "../flint-engine", features = ["testgguf"] }
+serde_json = "1"
+
+[lints]
+workspace = true

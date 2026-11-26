@@ -1,0 +1,311 @@
+//! Inkling-2-Mini hyperparameters, read from GGUF metadata in either layout.
+
+use flint_engine::gguf::{Header, Value};
+
+use crate::{Result, err};
+
+/// Which of the two known GGUF serializations a file uses, decided by
+/// `general.architecture`, never by the file name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// ggml-org: arch `inkling2_loop`, `Q8_0` weights, `loop.start/end/count`.
+    Mainline,
+    /// unsloth: arch `inkling2`, BF16 plus NVFP4 experts, `loop.core_*`.
+    Unsloth,
+}
+
+/// The model's shape. Field names follow llama.cpp's hparams where they exist.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InklingConfig {
+    pub layout: Layout,
+    /// Physical layers (the weights stored), 24.
+    pub physical_layers: usize,
+    pub hidden: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub experts: usize,
+    pub experts_used: usize,
+    pub expert_ffn: usize,
+    pub vocab_padded: usize,
+    pub vocab: usize,
+    pub rms_eps: f32,
+    pub qk_clip: f32,
+    pub relative_clip: f32,
+    pub n_relative: usize,
+    pub relative_extent: usize,
+    pub sliding_window: usize,
+    /// `true` where the layer uses the sliding window, one flag per physical layer.
+    pub swa: Vec<bool>,
+    pub conv_len: usize,
+    pub attn_res_block: usize,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub weights_scale: f32,
+    pub softcap: f32,
+    pub log_scale_floor: usize,
+    pub log_scale_alpha: f32,
+    /// First layer of the looped core.
+    pub loop_start: usize,
+    /// One past the last layer of the looped core.
+    pub loop_end: usize,
+    /// Passes over the core (3).
+    pub passes: usize,
+    pub gate_rank: usize,
+}
+
+impl InklingConfig {
+    /// Reads the configuration.
+    ///
+    /// # Errors
+    /// Another architecture, a missing or mistyped key (named in the message),
+    /// or dimensions that do not add up.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one struct literal with a line per hyperparameter; splitting it would only scatter the key names"
+    )]
+    pub fn from_header(header: &Header) -> Result<Self> {
+        let arch = header
+            .get("general.architecture")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err("the GGUF has no general.architecture"))?;
+        let layout = match arch {
+            "inkling2_loop" => Layout::Mainline,
+            "inkling2" => Layout::Unsloth,
+            other => return Err(err(format!("architecture {other} is not Inkling-2"))),
+        };
+        let prefix = arch;
+        let uint = |name: &str| -> Result<usize> {
+            let key = format!("{prefix}.{name}");
+            let value = header
+                .get(&key)
+                .and_then(Value::as_u32)
+                .ok_or_else(|| err(format!("missing or mistyped {key}")))?;
+            Ok(value as usize)
+        };
+        let float = |name: &str| -> Result<f32> {
+            let key = format!("{prefix}.{name}");
+            header
+                .get(&key)
+                .and_then(Value::as_f32)
+                .ok_or_else(|| err(format!("missing or mistyped {key}")))
+        };
+        let blocks = uint("block_count")?;
+        let (loop_start, loop_end, passes) = match layout {
+            Layout::Mainline => (uint("loop.start")?, uint("loop.end")?, uint("loop.count")?),
+            Layout::Unsloth => (
+                uint("loop.core_start")?,
+                uint("loop.core_end")?,
+                uint("num_loops")?,
+            ),
+        };
+        let core = loop_end.checked_sub(loop_start).filter(|c| *c > 0);
+        let core = core.ok_or_else(|| err("the loop core is empty"))?;
+        if passes < 2 {
+            return Err(err(format!("{prefix}.loop count {passes} is below 2")));
+        }
+        let physical_layers = match layout {
+            Layout::Mainline => blocks,
+            Layout::Unsloth => blocks
+                .checked_sub((passes - 1) * core)
+                .ok_or_else(|| err("block_count is smaller than the unrolled loop"))?,
+        };
+        if layout == Layout::Unsloth && physical_layers + (passes - 1) * core != blocks {
+            return Err(err(
+                "block_count does not equal layers plus unrolled passes",
+            ));
+        }
+        if loop_end > physical_layers {
+            return Err(err(format!(
+                "block_count {blocks} leaves {physical_layers} layers, fewer than the loop end {loop_end}"
+            )));
+        }
+        let array = |name: &str| -> Result<Vec<Value>> {
+            let key = format!("{prefix}.{name}");
+            header
+                .get(&key)
+                .and_then(Value::as_array)
+                .map(<[Value]>::to_vec)
+                .ok_or_else(|| err(format!("missing or mistyped {key}")))
+        };
+        let swa: Vec<bool> = array("attention.sliding_window_pattern")?
+            .iter()
+            .map(|item| {
+                item.as_bool()
+                    .ok_or_else(|| err("sliding_window_pattern holds a non-bool"))
+            })
+            .collect::<Result<_>>()?;
+        if swa.len() < physical_layers {
+            return Err(err("sliding_window_pattern is shorter than the layers"));
+        }
+        let uniform = |name: &str| -> Result<usize> {
+            let values = array(name)?;
+            let first = values
+                .first()
+                .and_then(Value::as_u32)
+                .ok_or_else(|| err(format!("{prefix}.{name} is empty")))?;
+            if values.iter().any(|item| item.as_u32() != Some(first)) {
+                return Err(err(format!(
+                    "{prefix}.{name} varies per layer, which this engine does not read"
+                )));
+            }
+            Ok(first as usize)
+        };
+        Ok(Self {
+            layout,
+            physical_layers,
+            hidden: uint("embedding_length")?,
+            heads: uniform("attention.head_count")?,
+            kv_heads: uniform("attention.head_count_kv")?,
+            head_dim: uint("attention.key_length")?,
+            experts: uint("expert_count")?,
+            experts_used: uint("expert_used_count")?,
+            expert_ffn: uint("expert_feed_forward_length")?,
+            vocab_padded: uint("vocab_size")?,
+            vocab: uint("vocab_size_unpadded")?,
+            rms_eps: float("attention.layer_norm_rms_epsilon")?,
+            qk_clip: float("attention.qk_clip")?,
+            relative_clip: float("attention.relative_clip")?,
+            n_relative: uint("attention.relative_length")?,
+            relative_extent: uint("attention.relative_extent")?,
+            sliding_window: uint("attention.sliding_window")?,
+            swa: swa[..physical_layers].to_vec(),
+            conv_len: uint("shortconv.l_cache")?,
+            attn_res_block: uint("attn_res.block_size")?,
+            situ_beta: float("activation.situ_beta")?,
+            situ_linear_beta: float("activation.situ_linear_beta")?,
+            weights_scale: float("expert_weights_scale")?,
+            softcap: float("final_logit_softcapping")?,
+            log_scale_floor: uint("attention.log_scale_floor")?,
+            log_scale_alpha: float("attention.log_scale_alpha")?,
+            loop_start,
+            loop_end,
+            passes,
+            gate_rank: uint("loop.gate_rank")?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flint_engine::gguf::{Header, Value};
+    use flint_engine::testgguf::Builder;
+
+    fn u(v: u32) -> Value {
+        Value::U32(v)
+    }
+    fn f(v: f32) -> Value {
+        Value::F32(v)
+    }
+    fn arr_u(n: usize, v: u32) -> Value {
+        Value::Array(vec![u(v); n])
+    }
+
+    fn swa_pattern() -> Value {
+        Value::Array((0..24).map(|i| Value::Bool(i % 6 != 5)).collect())
+    }
+
+    /// Metadata shared by both layouts under `p`.
+    fn common(b: Builder, p: &str, arch: &str, blocks: u32) -> Builder {
+        let k = |s: &str| format!("{p}.{s}");
+        b.kv("general.architecture", &Value::Str(arch.into()))
+            .kv(&k("block_count"), &u(blocks))
+            .kv(&k("context_length"), &u(1_048_576))
+            .kv(&k("embedding_length"), &u(2304))
+            .kv(&k("feed_forward_length"), &u(1152))
+            .kv(&k("attention.head_count"), &arr_u(24, 24))
+            .kv(&k("attention.head_count_kv"), &arr_u(24, 8))
+            .kv(&k("attention.layer_norm_rms_epsilon"), &f(1e-6))
+            .kv(&k("attention.key_length"), &u(128))
+            .kv(&k("attention.value_length"), &u(128))
+            .kv(&k("expert_count"), &u(128))
+            .kv(&k("expert_used_count"), &u(8))
+            .kv(&k("expert_feed_forward_length"), &u(1152))
+            .kv(&k("vocab_size"), &u(201_024))
+            .kv(&k("vocab_size_unpadded"), &u(200_058))
+            .kv(&k("attention.sliding_window"), &u(1024))
+            .kv(&k("attention.sliding_window_pattern"), &swa_pattern())
+            .kv(&k("shortconv.l_cache"), &u(4))
+            .kv(&k("expert_weights_scale"), &f(8.0))
+            .kv(&k("activation.situ_beta"), &f(4.0))
+            .kv(&k("activation.situ_linear_beta"), &f(25.0))
+            .kv(&k("attn_res.block_size"), &u(6))
+            .kv(&k("final_logit_softcapping"), &f(30.0))
+            .kv(&k("attention.relative_length"), &u(16))
+            .kv(&k("attention.relative_extent"), &u(1024))
+            .kv(&k("attention.qk_clip"), &f(22.627_417))
+            .kv(&k("attention.relative_clip"), &f(8.0))
+            .kv(&k("attention.log_scale_floor"), &u(8192))
+            .kv(&k("attention.log_scale_alpha"), &f(0.1))
+            .kv(&k("loop.gate_rank"), &u(64))
+    }
+
+    fn mainline() -> Header {
+        let b = common(Builder::new(), "inkling2_loop", "inkling2_loop", 24)
+            .kv("inkling2_loop.loop.start", &u(6))
+            .kv("inkling2_loop.loop.end", &u(18))
+            .kv("inkling2_loop.loop.count", &u(3));
+        Header::parse(&b.bytes()).unwrap()
+    }
+
+    fn unsloth() -> Header {
+        let b = common(Builder::new(), "inkling2", "inkling2", 48)
+            .kv("inkling2.loop.core_start", &u(6))
+            .kv("inkling2.loop.core_end", &u(18))
+            .kv("inkling2.num_loops", &u(3));
+        Header::parse(&b.bytes()).unwrap()
+    }
+
+    #[test]
+    fn reads_the_mainline_layout() {
+        let c = InklingConfig::from_header(&mainline()).unwrap();
+        assert_eq!(c.layout, Layout::Mainline);
+        assert_eq!(c.physical_layers, 24);
+        assert_eq!((c.loop_start, c.loop_end, c.passes), (6, 18, 3));
+        assert_eq!(
+            (c.hidden, c.heads, c.kv_heads, c.head_dim),
+            (2304, 24, 8, 128)
+        );
+        assert_eq!(c.swa.iter().filter(|s| !**s).count(), 4);
+        assert!(!c.swa[5] && c.swa[0]);
+    }
+
+    #[test]
+    fn reads_the_unsloth_layout_with_its_own_loop_keys() {
+        let c = InklingConfig::from_header(&unsloth()).unwrap();
+        assert_eq!(c.layout, Layout::Unsloth);
+        assert_eq!(
+            c.physical_layers, 24,
+            "48 slots are 24 layers plus 2 passes of 12"
+        );
+        assert_eq!((c.loop_start, c.loop_end, c.passes), (6, 18, 3));
+    }
+
+    #[test]
+    fn refuses_a_slot_count_that_does_not_add_up() {
+        let b = common(Builder::new(), "inkling2", "inkling2", 40)
+            .kv("inkling2.loop.core_start", &u(6))
+            .kv("inkling2.loop.core_end", &u(18))
+            .kv("inkling2.num_loops", &u(3));
+        let h = Header::parse(&b.bytes()).unwrap();
+        let e = InklingConfig::from_header(&h).unwrap_err();
+        assert!(e.0.contains("block_count"), "{e}");
+    }
+
+    #[test]
+    fn refuses_another_architecture() {
+        let b = Builder::new().kv("general.architecture", &Value::Str("llama".into()));
+        let h = Header::parse(&b.bytes()).unwrap();
+        let e = InklingConfig::from_header(&h).unwrap_err();
+        assert!(e.0.contains("llama"), "{e}");
+    }
+
+    #[test]
+    fn a_missing_key_is_named() {
+        let b = Builder::new().kv("general.architecture", &Value::Str("inkling2".into()));
+        let h = Header::parse(&b.bytes()).unwrap();
+        let e = InklingConfig::from_header(&h).unwrap_err();
+        assert!(e.0.contains("inkling2.block_count"), "{e}");
+    }
+}

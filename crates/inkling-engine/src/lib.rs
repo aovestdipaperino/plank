@@ -1,0 +1,48 @@
+//! Inkling-2-Mini inference in native Rust.
+//!
+//! The pure modules (config, layout tables, weight resolver, quant readers,
+//! scalar reference) compile everywhere and are tested without a model.
+//! Anything that needs candle sits behind the `candle` feature.
+
+pub mod config;
+pub mod fixture;
+pub mod layout;
+#[cfg(feature = "candle")]
+pub mod metal;
+pub mod quant;
+pub mod reflayer0;
+pub mod refops;
+pub mod weights;
+
+pub use config::{InklingConfig, Layout};
+
+/// Every failure this crate reports. A message, never a panic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Error(pub String);
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<flint_engine::Error> for Error {
+    fn from(e: flint_engine::Error) -> Self {
+        Self(e.0)
+    }
+}
+
+#[cfg(feature = "candle")]
+impl From<candle_core::Error> for Error {
+    fn from(e: candle_core::Error) -> Self {
+        Self(e.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+pub(crate) fn err(msg: impl Into<String>) -> Error {
+    Error(msg.into())
+}
