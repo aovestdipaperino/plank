@@ -99,3 +99,160 @@ kernel void ik_mv_f32(
         y[(ulong)tg.y * p.y_stride + row] = acc;
     }
 }
+
+// RMS norm of `rows` rows of `width`, optionally times a weight; in place
+// allowed. 256 threads (8 simdgroups) per row.
+struct IkRows {
+    uint width;
+    uint has_w;
+    float eps;
+};
+
+kernel void ik_rms_norm(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkRows &p [[buffer(3)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    device const float *xr = x + (ulong)r * p.width;
+    device float *yr = y + (ulong)r * p.width;
+    float s = 0.0f;
+    for (uint i = tid; i < p.width; i += 256) {
+        const float v = xr[i];
+        s += v * v;
+    }
+    s = simd_sum(s);
+    if (lane == 0) {
+        part[sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0; i < 8; ++i) {
+        tot += part[i];
+    }
+    const float inv = 1.0f / sqrt(tot / float(p.width) + p.eps);
+    for (uint i = tid; i < p.width; i += 256) {
+        float v = xr[i] * inv;
+        if (p.has_w != 0) {
+            v *= w[i];
+        }
+        yr[i] = v;
+    }
+}
+
+// Per-channel scale (row r reads scale row r % heads), then shrink the row
+// to an L2 norm of at most `threshold`, then multiply by tau; in place. One
+// simdgroup per row.
+struct IkClip {
+    uint width;
+    uint heads;
+    uint has_scale;
+    float threshold;
+    float tau;
+};
+
+kernel void ik_clip_rows(
+    device float *x [[buffer(0)]],
+    device const float *scale [[buffer(1)]],
+    constant IkClip &p [[buffer(2)]],
+    uint r [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    device float *xr = x + (ulong)r * p.width;
+    device const float *sr = scale + (ulong)(r % p.heads) * p.width;
+    float s = 0.0f;
+    for (uint i = lane; i < p.width; i += 32) {
+        float v = xr[i];
+        if (p.has_scale != 0) {
+            v *= sr[i];
+        }
+        xr[i] = v;
+        s += v * v;
+    }
+    s = simd_sum(s);
+    const float f = clamp(p.threshold / (sqrt(s) + 1e-6f), 0.0f, 1.0f);
+    for (uint i = lane; i < p.width; i += 32) {
+        xr[i] = xr[i] * f * p.tau;
+    }
+}
+
+// One token of the causal short conv with a residual, continuing `hist`
+// ((n_conv-1) rows of `channels`, oldest first) and shifting it. Static tap
+// k reads token t-(n_conv-1-k); dynamic tap (head, lag) reads token t-lag.
+// One thread per channel; each thread touches only its own column of hist.
+struct IkConv {
+    uint channels;
+    uint n_conv;
+    uint dyn_heads;  // 0: static only
+    float norm;      // sqrt(n_conv+1), or sqrt(2*n_conv+1) with dynamic taps
+};
+
+kernel void ik_conv_step(
+    device const float *c [[buffer(0)]],
+    device float *hist [[buffer(1)]],
+    device const float *taps [[buffer(2)]],
+    device const float *dyn [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant IkConv &p [[buffer(5)]],
+    uint ch [[thread_position_in_grid]])
+{
+    if (ch >= p.channels) {
+        return;
+    }
+    const uint past = p.n_conv - 1;
+    const float cur = c[ch];
+    float acc = 0.0f;
+    for (uint k = 0; k < p.n_conv; ++k) {
+        const float v = k == past ? cur : hist[(ulong)k * p.channels + ch];
+        acc += taps[(ulong)ch * p.n_conv + k] * v;
+    }
+    if (p.dyn_heads != 0) {
+        const uint h = ch / (p.channels / p.dyn_heads);
+        for (uint lag = 0; lag < p.n_conv; ++lag) {
+            const uint i = past - lag;
+            const float v = i == past ? cur : hist[(ulong)i * p.channels + ch];
+            acc += dyn[h * p.n_conv + lag] * v;
+        }
+    }
+    y[ch] = (cur + acc) / p.norm;
+    for (uint i = 0; i + 1 < past; ++i) {
+        hist[(ulong)i * p.channels + ch] = hist[(ulong)(i + 1) * p.channels + ch];
+    }
+    if (past > 0) {
+        hist[(ulong)(past - 1) * p.channels + ch] = cur;
+    }
+}
+
+// Elementwise: op 0 copy, 1 add, 2 x0 * sigmoid(x1), 3 b * tanh(x0 * a).
+// The softcap takes precise::tanh: the library builds with fast math, whose
+// tanh returns 0 at 44 and NaN from 45 up instead of saturating.
+struct IkEw {
+    uint n;
+    uint op;
+    float a;
+    float b;
+};
+
+kernel void ik_ew(
+    device const float *x0 [[buffer(0)]],
+    device const float *x1 [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkEw &p [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= p.n) {
+        return;
+    }
+    const float v = x0[i];
+    switch (p.op) {
+        case 0: y[i] = v; break;
+        case 1: y[i] = v + x1[i]; break;
+        case 2: y[i] = v * (1.0f / (1.0f + exp(-x1[i]))); break;
+        default: y[i] = precise::tanh(v * p.a) * p.b; break;
+    }
+}
