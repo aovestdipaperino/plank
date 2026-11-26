@@ -97,6 +97,54 @@ llama.cpp's own `ffn_inp` 2.67e-5. Attention alone, fed llama.cpp's own
 `Qcur`/`Kcur`/`Vcur`/`Rcur`: 6.80e-7 fully emulated (gate 1.4e-6). The clip
 counts match llama.cpp exactly (Q 0, K 0, relative 264 rows).
 
+#### Task 6, forward pass: rung 2 gating decision and near-ties
+
+Rung 2 is 64 greedy tokens against llama.cpp 46f4da2, teacher-forced. The
+gate is the plain f32 scalar path with EXACT token match on all 64 steps
+(`sixty_four_greedy_tokens_match_teacher_forced`), as in the spec's wording;
+nothing was loosened (per-slot and logits tolerances are as measured). The
+Q8_0 activation-emulated path is NOT a gate: it is a recorded measurement
+(`sixty_four_greedy_tokens_emulated_recorded_measurement`), which asserts
+only what was observed: step 0 argmax 149879, exactly one flip, at step 41.
+Emulation is bit-close only at slot 0 (1.6e-7; 2.7e-3 by slot 1, and from
+slot 6 on indistinguishable from plain), so it does not make the token
+check safer; it is the path that flipped (decision by the project owner).
+
+Fragility: plain f32 passes 64/64, but not by a safe margin. This is a
+measured fact about this model, prompt and implementation, not a robust
+bound. Metal (Task 15 onward) is held to the same exact-token rule against
+the scalar path; a flip there is reported, never absorbed by loosening.
+
+Near-ties (teacher-forced; margin = top-1 minus top-2 logit; max_abs = worst
+of the top-32 logit errors at that step):
+
+| step | llama.cpp margin | plain: margin / max_abs / token | emulated: margin / max_abs / token |
+|---|---|---|---|
+| 8 | 0.2572 | 0.3441 / 0.240 / match | 0.2788 / 0.102 / match |
+| 16 | 0.1524 | 0.0749 / 0.142 / match | 0.2976 / 0.201 / match |
+| 41 | 0.0807 | 0.0253 / 0.230 / match | -0.0147 / 0.108 / FLIP (156316, want 220) |
+| 49 | 0.0764 | 0.0270 / 0.205 / match | 0.0975 / 0.135 / match |
+| 50 | 0.0841 | 0.0288 / 0.468 / match | 0.0619 / 0.266 / match |
+
+Margin error over all 64 steps: plain median 0.070, worst 0.86 (step 60);
+emulated median 0.060, worst 0.43 (step 26). Top-32 max_abs: plain median
+0.34, worst 1.80 (step 19); emulated median 0.22, worst 1.02 (step 36). The
+full per-step table (both paths) is printed by the tests with `--nocapture`.
+
+The 9 MB per-slot depth fixtures are not committed. Generate them into a
+scratch directory and point `INKLING_DEPTH_FIXTURES` at it:
+
+```sh
+ORACLE_FULL_LOUT=1 LLAMA_COMMIT=46f4da2 <llama.cpp>/build/bin/oracle_dump \
+  $SCRATCH/oracle-model/Inkling-2-Mini-Q8_0.gguf $SCRATCH/depth
+```
+
+Without them the two depth-forced tests
+(`every_slot_matches_llama_cpp_on_its_own_inputs` and its `_emulated`
+variant) print a `SKIPPED: depth-forced ... did NOT run` line on stderr and
+return (visible with `--nocapture`, which the documented command uses); they
+do not fail and do not claim to have checked anything.
+
 ### Task 7: Metal against the scalar reference
 
 Both plain f32; they differ only in accumulation order and width (gate
@@ -182,7 +230,7 @@ Every ignored test (`real_files.rs`, `layer0_oracle.rs` and
 `--release` a few seconds; `forward_oracle.rs` is release-only in practice,
 about 40 s per prompt test and 3 minutes per 64-step test, and its two
 depth-forced tests also need `INKLING_DEPTH_FIXTURES`, above; its emulated
-64-step test currently fails at a step-41 near-tie, see its doc comment):
+64-step test is a recorded measurement, not a gate, see Task 6 above):
 
 ```sh
 INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf \
