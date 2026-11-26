@@ -16,7 +16,8 @@ use crate::quant::GGML_Q8_0;
 #[cfg(feature = "candle")]
 use crate::quant::{GGML_NVFP4, read_rows, tensor_len};
 use crate::refops::{
-    clip, conv, q8_0_roundtrip, rms_norm, round_f16, route, sigmoid, situ, softmax_with_sink,
+    clip, conv, q8_0_roundtrip, rel_index, rms_norm, round_f16, route, sigmoid, situ,
+    softmax_with_sink,
 };
 use crate::weights::Weights;
 use crate::{Result, err};
@@ -310,21 +311,21 @@ fn rows_of(v: &[f32], width: usize) -> Vec<Vec<f32>> {
 
 /// Layer 0's attention shape for `t_n` tokens, checked once.
 #[derive(Debug, Clone, Copy)]
-struct Dims {
-    t_n: usize,
-    hid: usize,
-    heads: usize,
-    kv_heads: usize,
-    hd: usize,
-    n_rel: usize,
-    n_conv: usize,
+pub(crate) struct Dims {
+    pub(crate) t_n: usize,
+    pub(crate) hid: usize,
+    pub(crate) heads: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) hd: usize,
+    pub(crate) n_rel: usize,
+    pub(crate) n_conv: usize,
     /// The sliding window, which on a SWA layer is also the number of rows
     /// of the relative-bias table (llama.cpp: `n_extent = n_swa` there).
-    extent: usize,
+    pub(crate) extent: usize,
 }
 
 impl Dims {
-    fn new(cfg: &InklingConfig, t_n: usize) -> Result<Self> {
+    pub(crate) fn new(cfg: &InklingConfig, t_n: usize) -> Result<Self> {
         if t_n == 0 {
             return Err(err("layer0 needs at least one token"));
         }
@@ -359,11 +360,11 @@ impl Dims {
         Ok(d)
     }
 
-    fn q_w(&self) -> usize {
+    pub(crate) fn q_w(&self) -> usize {
         self.heads * self.hd
     }
 
-    fn kv_w(&self) -> usize {
+    pub(crate) fn kv_w(&self) -> usize {
         self.kv_heads * self.hd
     }
 }
@@ -464,17 +465,18 @@ fn mix(states: &[&[f32]], query: &[f32]) -> Vec<f32> {
 /// the window; farther (and future) cells get only `-sink`.
 fn kq_bias(d: &Dims, table: &[f32], rcur: &[f32], sinks: &[f32]) -> Vec<f32> {
     let (t_n, heads, n_rel) = (d.t_n, d.heads, d.n_rel);
+    let idx = rel_index(t_n, t_n, d.extent);
     let mut kq_b = vec![0.0f32; heads * t_n * t_n];
     for t in 0..t_n {
         for h in 0..heads {
             let rr = &rcur[(t * heads + h) * n_rel..(t * heads + h + 1) * n_rel];
             let sink = sinks[t * heads + h];
             for kv in 0..t_n {
-                let bias = match t.checked_sub(kv) {
-                    Some(dist) if dist < d.extent => {
-                        dot(&table[dist * n_rel..(dist + 1) * n_rel], rr)
-                    }
-                    _ => 0.0,
+                let row = idx[t * t_n + kv] as usize;
+                let bias = if row < d.extent {
+                    dot(&table[row * n_rel..(row + 1) * n_rel], rr)
+                } else {
+                    0.0
                 };
                 kq_b[(h * t_n + t) * t_n + kv] = bias - sink;
             }
@@ -638,7 +640,7 @@ pub fn layer0_with(
 }
 
 /// [`layer0_with`] over a bare config, so tests can run it on a synthetic one.
-fn run(
+pub(crate) fn run(
     cfg: &InklingConfig,
     src: &dyn WeightSource,
     tokens: &[i32],
@@ -912,15 +914,15 @@ fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
 
     use super::*;
     use crate::config::Layout;
 
     /// Tensors as `(dims with ne0 first, values)`, in memory.
-    struct Synth {
-        t: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    pub(crate) struct Synth {
+        pub(crate) t: HashMap<String, (Vec<usize>, Vec<f32>)>,
     }
 
     impl Synth {
@@ -930,12 +932,12 @@ mod tests {
                 .ok_or_else(|| err(format!("no tensor {name}")))
         }
 
-        fn set(&mut self, name: &str, dims: &[usize], v: Vec<f32>) {
+        pub(crate) fn set(&mut self, name: &str, dims: &[usize], v: Vec<f32>) {
             assert_eq!(dims.iter().product::<usize>(), v.len(), "{name}");
             self.t.insert(name.to_owned(), (dims.to_vec(), v));
         }
 
-        fn set0(&mut self, t: LayerTensor, dims: &[usize], v: Vec<f32>) {
+        pub(crate) fn set0(&mut self, t: LayerTensor, dims: &[usize], v: Vec<f32>) {
             self.set(&name(Layout::Mainline, 0, t), dims, v);
         }
     }
@@ -973,7 +975,7 @@ mod tests {
     /// A tiny SWA layer 0: hidden 4, two heads of width 2 over one kv head,
     /// two relative channels, two experts (one used), conv length 2. The
     /// clip thresholds are high enough that nothing clips by default.
-    fn tiny_cfg() -> InklingConfig {
+    pub(crate) fn tiny_cfg() -> InklingConfig {
         InklingConfig {
             layout: Layout::Mainline,
             physical_layers: 1,
@@ -1018,7 +1020,7 @@ mod tests {
 
     /// Every tensor layer 0 reads, sized from `c`: norm and clip weights are
     /// ones, the rest small deterministic values.
-    fn synth(c: &InklingConfig) -> Synth {
+    pub(crate) fn synth(c: &InklingConfig) -> Synth {
         use LayerTensor as T;
         let (hid, q_w, kv_w) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let (n_rel, heads, n_conv, ex, ff) =

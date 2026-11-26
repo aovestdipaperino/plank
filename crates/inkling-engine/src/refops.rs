@@ -107,6 +107,30 @@ pub fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, 
     top.iter().map(|i| (*i, probs[*i] / sum * scale)).collect()
 }
 
+/// The relative-bias row each `[query][key]` cell reads, for `tokens`
+/// queries over `kv` keys: the distance `query - key` when it is inside the
+/// window (`0..extent`), else `extent`, the pad row (a zero row appended to
+/// the bias table), which covers both far keys and keys after the query.
+/// Row-major `[query][key]`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "distances are below the window, a few thousand at most"
+)]
+pub fn rel_index(tokens: usize, kv: usize, extent: usize) -> Vec<u32> {
+    let mut idx = Vec::with_capacity(tokens * kv);
+    for t in 0..tokens {
+        for k in 0..kv {
+            let row = match t.checked_sub(k) {
+                Some(dist) if dist < extent => dist,
+                _ => extent,
+            };
+            idx.push(row as u32);
+        }
+    }
+    idx
+}
+
 /// Softmax of `s` with one extra zero logit counted in the denominator only.
 pub fn softmax_with_sink(s: &mut [f32]) {
     let m = s.iter().copied().fold(0.0f32, f32::max); // the sink logit is 0
@@ -210,6 +234,21 @@ mod tests {
         // exactly at the threshold the 1e-6 keeps the factor just below 1
         assert!(clip_factor(&[8.0], 8.0) < 1.0);
         assert_eq!(clip_factor(&[0.0, 0.0], 8.0), 1.0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::identity_op,
+        clippy::erasing_op,
+        reason = "the brief's indexing"
+    )]
+    fn rel_index_is_distance_inside_the_extent_and_the_pad_row_outside() {
+        let idx = rel_index(3, 3, 2); // 3 queries, 3 keys, extent 2
+        // query 2: key 0 is 2 away (>= extent -> pad row 2), key 1 is 1, key 2 is 0
+        assert_eq!(&idx[2 * 3..3 * 3], &[2, 1, 0]);
+        // keys after the query (negative distance) are the pad row
+        assert_eq!(idx[0 * 3 + 1], 2);
+        assert_eq!(rel_index(3, 3, 2), vec![0, 2, 2, 1, 0, 2, 2, 1, 0]);
     }
 
     #[test]

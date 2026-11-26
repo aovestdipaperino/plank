@@ -1,6 +1,7 @@
 //! Layer 0 in scalar Rust against the llama.cpp fixtures. Needs the `Q8_0` file:
 //! `INKLING_MAINLINE_GGUF=... cargo test -p inkling-engine --features candle --test layer0_oracle -- --ignored`
 //! (about 30 s in a debug build, 3 s with `--release`; `--nocapture` prints every stage).
+//! `metal_layer0_matches_scalar` also needs a Metal device and skips without one.
 
 #![cfg(feature = "candle")]
 
@@ -347,6 +348,79 @@ fn attention_from_llama_cpp_inputs_matches() {
         assert!(
             e <= ATTN_ISOLATED_TOL,
             "{label}: attention fed llama.cpp's inputs differs by {e:.3e} (> {ATTN_ISOLATED_TOL:.1e})"
+        );
+    }
+}
+
+/// Per-field `rel_rms` ceilings for the Metal path against the scalar
+/// reference on the oracle prompt, each about 2x the measured value
+/// (identical over five runs on an M-series GPU). Measured: `inp_embd` 0,
+/// `tok_rms` 9.24e-8, `x` 1.05e-7, `qcur` 8.21e-7, `kcur` 8.09e-7, `vcur` 5.77e-7,
+/// `rcur` 5.71e-7, `kq_b` 7.23e-7, `attn_out`/`ffn_inp` 1.06e-6, `ffn_out` 1.17e-6,
+/// `l_out` 9.85e-7. Both sides are plain f32 and differ only in accumulation
+/// (the scalar reference sums projections in f64, Metal in f32 in its own
+/// order), so these are rounding level, about 3 orders of magnitude below the
+/// fixture gates: a translation bug lands far above them.
+const TOL_METAL_VS_SCALAR: [(&str, f64); 12] = [
+    ("inp_embd", 0.0),
+    ("tok_rms", 2e-7),
+    ("x", 2.2e-7),
+    ("qcur", 1.7e-6),
+    ("kcur", 1.7e-6),
+    ("vcur", 1.2e-6),
+    ("rcur", 1.2e-6),
+    ("kq_b", 1.5e-6),
+    ("attn_out", 2.2e-6),
+    ("ffn_inp", 2.2e-6),
+    ("ffn_out", 2.4e-6),
+    ("l_out", 2e-6),
+];
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and a Metal device"]
+fn metal_layer0_matches_scalar() {
+    use inkling_engine::metal::layer0_metal;
+    let Ok(dev) = candle_core::Device::new_metal(0) else {
+        eprintln!("no Metal device: skipping");
+        return;
+    };
+    let fx = fixtures();
+    let (f, w) = open();
+    let src = GgufSource::new(&f);
+    let scalar = layer0(&w, &src, &fx.tokens).unwrap();
+    let gpu = layer0_metal(&w, &src, &fx.tokens, &dev).unwrap();
+    let fields: [(&str, &Vec<f32>, &Vec<f32>); 12] = [
+        ("inp_embd", &gpu.inp_embd, &scalar.inp_embd),
+        ("tok_rms", &gpu.tok_rms, &scalar.tok_rms),
+        ("x", &gpu.x, &scalar.x),
+        ("qcur", &gpu.qcur, &scalar.qcur),
+        ("kcur", &gpu.kcur, &scalar.kcur),
+        ("vcur", &gpu.vcur, &scalar.vcur),
+        ("rcur", &gpu.rcur, &scalar.rcur),
+        ("kq_b", &gpu.kq_b, &scalar.kq_b),
+        ("attn_out", &gpu.attn_out, &scalar.attn_out),
+        ("ffn_inp", &gpu.ffn_inp, &scalar.ffn_inp),
+        ("ffn_out", &gpu.ffn_out, &scalar.ffn_out),
+        ("l_out", &gpu.l_out, &scalar.l_out),
+    ];
+    for ((name, a, b), (tname, limit)) in fields.iter().zip(TOL_METAL_VS_SCALAR) {
+        assert_eq!(*name, tname);
+        let e = rel_rms(a, b);
+        println!("{name}: Metal vs scalar rel_rms {e:.3e}");
+        assert!(
+            e <= limit,
+            "{name}: Metal differs from the scalar reference by {e:.3e} (> {limit:.1e})"
+        );
+    }
+    assert_eq!(gpu.clipped, scalar.clipped, "clip counts");
+    // the oracle, at the plain reference's per-stage gates (Metal is plain f32)
+    let want = errors(&fx, &scalar);
+    for ((name, e), (_, e_scalar)) in errors(&fx, &gpu).iter().zip(&want) {
+        let limit = TOL.iter().find(|(n, _)| n == name).unwrap().1;
+        println!("{name}: Metal vs llama.cpp {e:.3e} (scalar {e_scalar:.3e})");
+        assert!(
+            *e <= limit,
+            "{name}: Metal differs from llama.cpp by {e:.3e} (> {limit:.1e})"
         );
     }
 }
