@@ -184,7 +184,8 @@ inline void load_input_run_f32(
     }
 }
 
-// h[slot][row] = silu(gs[e] gate_e[row] . x[token]) * (us[e] up_e[row] . x[token])
+// h[slot][row] = MOE_ACT (SiLU in flint) of gs[e] gate_e[row] . x[token] and
+// us[e] up_e[row] . x[token]
 // for MOE_GU_TN rows of one tile's expert and up to MOE_TT of its slots. Each
 // simdgroup computes an 8-row strip across the MOE_TT slots, for gate and up.
 kernel void moe_mm_gate_up(
@@ -259,7 +260,7 @@ kernel void moe_mm_gate_up(
         if (tt < tile.z && n < p.f) {
             const float g = csg[c] * gs[e];
             const float u = csu[c] * us[e];
-            h[(ulong)perm[tile.y + tt] * p.f + n] = g / (1.0f + exp(-g)) * u;
+            h[(ulong)perm[tile.y + tt] * p.f + n] = MOE_ACT(g, u);
         }
     }
 }

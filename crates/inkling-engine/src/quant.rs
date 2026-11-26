@@ -121,6 +121,66 @@ pub fn read_rows(
     Ok(out)
 }
 
+/// IEEE half bits of `x` rounded to nearest, ties to even (out of range
+/// becomes infinity), the inverse of the reader's half decode on halves.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "bit-field packing of a value already rounded to a half"
+)]
+pub fn f32_to_f16_bits(x: f32) -> u16 {
+    let r = crate::refops::round_f16(x);
+    let sign = if r.is_sign_negative() { 0x8000u16 } else { 0 };
+    let a = r.abs();
+    if a == 0.0 {
+        return sign;
+    }
+    if a.is_infinite() {
+        return sign | 0x7c00;
+    }
+    if a.is_nan() {
+        return sign | 0x7e00;
+    }
+    let bits = a.to_bits();
+    let e = ((bits >> 23) & 0xff) as i32 - 127;
+    if e < -14 {
+        // subnormal half: an exact multiple of 2^-24
+        return sign | (a * 2f32.powi(24)) as u16;
+    }
+    sign | (((e + 15) as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
+}
+
+/// ggml's `Q8_0` encoding of `x` (whole blocks of 32): per block
+/// `d = amax / 127` stored as f16, then `round(x / d)` as i8. For synthetic
+/// test weights; rounds ties to even like the activation emulation.
+///
+/// # Errors
+/// A length that is not whole blocks.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "quants are clamped to the i8 range first"
+)]
+pub fn quantize_q8_0(x: &[f32]) -> Result<Vec<u8>> {
+    if !x.len().is_multiple_of(Q8_BLOCK) {
+        return Err(err(format!("{} values are not whole Q8_0 blocks", x.len())));
+    }
+    let mut out = Vec::with_capacity(x.len() / Q8_BLOCK * Q8_BYTES);
+    for block in x.chunks(Q8_BLOCK) {
+        let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let d = amax / 127.0;
+        let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+        out.extend(f32_to_f16_bits(d).to_le_bytes());
+        out.extend(
+            block
+                .iter()
+                .map(|v| ((v * id).round_ties_even().clamp(-127.0, 127.0) as i8).cast_unsigned()),
+        );
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,24 +194,6 @@ mod tests {
         let mut v = h.to_le_bytes().to_vec();
         v.extend(qs.iter().map(|q| *q as u8));
         v
-    }
-
-    /// f32 to IEEE half bits, round to nearest, enough for test scales.
-    #[expect(
-        clippy::cast_possible_wrap,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "test helper: bit-field extraction for small, known-range scales"
-    )]
-    fn f32_to_f16_bits(x: f32) -> u16 {
-        let b = x.to_bits();
-        let sign = ((b >> 16) & 0x8000) as u16;
-        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-        let man = (b >> 13) & 0x3ff;
-        if exp <= 0 {
-            return sign;
-        }
-        sign | ((exp as u16) << 10) | man as u16
     }
 
     #[test]
@@ -268,5 +310,33 @@ mod tests {
         let expected = (3.0_f32 * -(1365.0_f32 / 4096.0)).to_bits();
         assert_eq!(out.len(), 32);
         assert!(out.iter().all(|v| v.to_bits() == expected));
+    }
+
+    #[test]
+    fn quantize_q8_0_round_trips_through_read_rows() {
+        let x: Vec<f32> = (0..64u8)
+            .map(|i| (f32::from(i) * 0.37).sin() * 3.0)
+            .collect();
+        let bytes = quantize_q8_0(&x).unwrap();
+        assert_eq!(bytes.len(), 68);
+        let back = read_rows(&bytes, GGML_Q8_0, 64, 0..1).unwrap();
+        for (a, b) in x.iter().zip(&back) {
+            assert!((a - b).abs() <= 3.0 / 127.0, "{a} vs {b}");
+        }
+        assert!(quantize_q8_0(&x[..33]).is_err());
+    }
+
+    #[test]
+    fn f32_to_f16_bits_inverts_half_to_f32_on_halves() {
+        for h in [
+            0x0000u16, 0x8000, 0x0001, 0x03ff, 0x3c00, 0xbc00, 0x3555, 0x7bff, 0x7c00,
+        ] {
+            assert_eq!(f32_to_f16_bits(half_to_f32(h)), h, "{h:#06x}");
+        }
+        assert_eq!(
+            f32_to_f16_bits(1.0 + 2f32.powi(-11)),
+            0x3c00,
+            "ties to even"
+        );
     }
 }

@@ -9,6 +9,8 @@
 
 pub mod config;
 pub mod fixture;
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub mod kernels;
 pub mod layout;
 pub mod loops;
 #[cfg(feature = "candle")]

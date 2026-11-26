@@ -221,6 +221,13 @@ inline void mm_impl(
 MM_KERNEL(mm_nvfp4, half)
 MM_KERNEL(mm_nvfp4_f32, float)
 
+// The routed experts' activation of gate and up. Flint's is SiLU(gate) * up;
+// a crate that compiles these kernels into its own library (inkling-engine)
+// may define MOE_ACT before this file to use another.
+#ifndef MOE_ACT
+#define MOE_ACT(g, u) ((g) / (1.0f + exp(-(g))) * (u))
+#endif
+
 struct MoeParams {
     uint d;                 // model width (gate/up columns, down rows)
     uint f;                 // expert FFN width (gate/up rows, down columns)
@@ -233,7 +240,8 @@ struct MoeParams {
     uint down_expert_bytes;
 };
 
-// h[slot][r] = silu(gs[e] * gate_e[r].x) * (us[e] * up_e[r].x), e = ids[slot].
+// h[slot][r] = MOE_ACT (SiLU in flint) of gs[e] * gate_e[r].x and
+// us[e] * up_e[r].x, e = ids[slot].
 kernel void moe_gate_up(
     device const uchar *wg [[buffer(0)]],
     device const uchar *wu [[buffer(1)]],
@@ -274,7 +282,7 @@ kernel void moe_gate_up(
         float gr = simd_sum(g[r]) * gs[e];
         float ur = simd_sum(u[r]) * us[e];
         if (lane == 0) {
-            hs[row0 + r] = gr / (1.0f + exp(-gr)) * ur;
+            hs[row0 + r] = MOE_ACT(gr, ur);
         }
     }
 }
