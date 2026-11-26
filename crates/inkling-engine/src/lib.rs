@@ -10,11 +10,13 @@
 pub mod config;
 pub mod fixture;
 pub mod layout;
+pub mod loops;
 #[cfg(feature = "candle")]
 pub mod metal;
 pub mod quant;
 pub mod reflayer;
 pub mod reflayer0;
+pub mod refmodel;
 pub mod refops;
 pub mod slots;
 pub mod state;
