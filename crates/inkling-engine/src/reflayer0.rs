@@ -809,7 +809,31 @@ pub fn ffn0(
     )
 }
 
-fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
+/// Layer 0's router choices alone: per token, the `(expert, weight)` pairs
+/// the FFN half would use, from `x` and `ffn_inp` as in [`ffn0`]. Lets a test
+/// compare two files' expert choices before blaming their expert weights.
+///
+/// # Errors
+/// As [`ffn0`].
+pub fn router0(
+    w: &Weights,
+    src: &dyn WeightSource,
+    x: &[f32],
+    ffn_inp: &[f32],
+    emu: Emulate,
+) -> Result<Vec<Vec<(usize, f32)>>> {
+    let cx = Ctx {
+        cfg: &w.cfg,
+        src,
+        emu,
+    };
+    Ok(ffn_route(&cx, x, ffn_inp)?.1)
+}
+
+/// Steps 10 and 11: the normed FFN input per token and the router's picks.
+type Routed = (Vec<Vec<f32>>, Vec<Vec<(usize, f32)>>);
+
+fn ffn_route(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Routed> {
     let c = cx.cfg;
     let hid = c.hidden;
     if x.len() != ffn_inp.len() || hid == 0 || !x.len().is_multiple_of(hid) {
@@ -820,7 +844,6 @@ fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
         )));
     }
     let t_n = x.len() / hid;
-    let n_conv = c.conv_len;
 
     // 10. depth mix over [x, ffn_inp], then the FFN norm
     let res_q = cx.exact(LayerTensor::FfnResQuery, hid)?;
@@ -849,6 +872,15 @@ fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
         .iter()
         .map(|l| route(l, &bias, c.experts_used, c.weights_scale))
         .collect();
+    Ok((hs, picks))
+}
+
+fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
+    let c = cx.cfg;
+    let hid = c.hidden;
+    let n_conv = c.conv_len;
+    let (hs, picks) = ffn_route(cx, x, ffn_inp)?;
+    let t_n = hs.len();
 
     // 12. experts: tokens grouped by expert so each matrix is read once
     let gu_name = cx.t0(LayerTensor::FfnGateUpExps);
@@ -1285,5 +1317,59 @@ pub(crate) mod tests {
         };
         let e = attn_from_cfg(&cfg, &src, &out.x, short, Emulate::default()).unwrap_err();
         assert!(e.0.contains("vcur"), "{e}");
+    }
+
+    /// The NVFP4 branch of `GgufSource::expert_matrix`: the right expert's
+    /// rows, oriented `[rows][cols]`, with that expert's `.scale` applied
+    /// (a multiplier, as flint reads it). The unsloth file is the first real
+    /// user of this branch; Task 8 checked it there against the mainline
+    /// `Q8_0` experts, and this pins the slicing and the scale without it.
+    #[cfg(feature = "candle")]
+    #[test]
+    #[expect(clippy::cast_precision_loss, reason = "small exact integers")]
+    fn nvfp4_expert_matmul_uses_the_experts_rows_and_scale() {
+        use flint_engine::gguf::GGML_F32;
+        use flint_engine::nvfp4::block::{dequant_row, quantize_row};
+        use flint_engine::testgguf::Builder;
+
+        let (cols, rows, experts) = (64usize, 2usize, 3usize);
+        let mats: Vec<Vec<f32>> = (0..rows * experts)
+            .map(|r| {
+                (0..cols)
+                    .map(|c| ((r * 7 + c) % 13) as f32 * 0.25 - 1.5)
+                    .collect()
+            })
+            .collect();
+        let data: Vec<u8> = mats.iter().flat_map(|row| quantize_row(row)).collect();
+        let scales = [0.5f32, 3.0, -2.0];
+        let scale_bytes: Vec<u8> = scales.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes = Builder::new()
+            .tensor(
+                "e.weight",
+                &[cols as u64, rows as u64, experts as u64],
+                GGML_NVFP4,
+                &data,
+            )
+            .tensor("e.scale", &[experts as u64], GGML_F32, &scale_bytes)
+            .bytes();
+        let file = GgufFile::from_bytes(&bytes).unwrap();
+        let src = GgufSource::new(&file);
+        let x: Vec<f32> = (0..cols).map(|c| (c as f32 * 0.37).sin()).collect();
+        for (e, scale) in scales.iter().enumerate() {
+            let got = src.expert_matmul("e", e, &x).unwrap();
+            assert_eq!(got.len(), rows);
+            for (r, g) in got.iter().enumerate() {
+                let mut w = vec![0f32; cols];
+                let start = (e * rows + r) * (cols / 64) * 36;
+                dequant_row(&data[start..start + 36 * cols / 64], &mut w);
+                let want: f32 = w.iter().zip(&x).map(|(a, b)| a * b).sum::<f32>() * scale;
+                assert!(
+                    (g - want).abs() <= 1e-4 * want.abs().max(1.0),
+                    "expert {e} row {r}: {g} vs {want}"
+                );
+            }
+        }
+        assert!(src.expert_matmul("e", experts, &x).is_err());
+        assert!(src.expert_matmul("e", 0, &x[1..]).is_err());
     }
 }

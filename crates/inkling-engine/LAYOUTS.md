@@ -1,0 +1,180 @@
+# Inkling-2-Mini GGUF layouts and the layer-0 checks
+
+Two GGUF files of the same Inkling-2-Mini model exist, and this crate reads
+both. This note records how they differ, what the layer-0 checks measured
+against llama.cpp and between the files, how to regenerate and rerun all of
+it, and what Spec B still has to add.
+
+## The two layouts
+
+Both files hold 24 physical layers (`blk.0` to `blk.23`) with a 12-layer
+core (layers 6 to 17, `loop end` 18 exclusive) that runs 3 times. Every
+tensor the two files share has the same shape; they differ in the names
+and types below.
+
+| | Mainline (ggml-org `Inkling-2-Mini-Q8_0.gguf`) | Unsloth (`Inkling-2-Mini-UD-Q8_K_XL.gguf`) |
+|---|---|---|
+| `general.architecture` (and key prefix) | `inkling2_loop` | `inkling2` |
+| `block_count` | 24 (physical layers) | 48 = 24 physical + 2 extra passes over the 12-layer core |
+| Loop keys | `loop.start` 6, `loop.end` 18, `loop.count` 3, `loop.gate_rank` 64, `loop.varying` false | `loop.core_start` 6, `loop.core_end` 18, `num_loops` 3, `loop.gate_rank` 64 |
+| Per-layer loop tensors (core layers) | `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`, `loop_msg_query` `[2304, 4]`, all F32 | `loop_{attn,k,v,mlp}_{down,gain,forget}`, BF16; no per-layer message query |
+| Global loop tensors | none | `loop_res_query`, `loop_kv_res_query`, both `[2304, 24]` F32 |
+| Embedding, output, attention projections (`attn_q/k/v/output/gate/rel/sink_proj`) | `Q8_0` (ggml type 8) | BF16 (type 30) |
+| Experts (`ffn_gate_up_exps`, `ffn_down_exps`) | `Q8_0` | NVFP4 (type 40) |
+| Expert `.scale` tensors | none | `ffn_gate_up_exps.scale`, `ffn_down_exps.scale`, `[128]` F32, one multiplier per expert |
+| Norms, conv taps, router (`ffn_gate_inp`), `exp_probs_b`, residual queries, relative tables | F32 | F32 |
+
+`config::InklingConfig::from_header` picks the layout from
+`general.architecture` and derives the physical layer count from
+`block_count` (for unsloth, `block_count - (passes - 1) * core`, which must
+add back up exactly). `layout::name` returns the same name in both layouts
+for every tensor Spec A reads; the loop tensors that differ are Spec B's.
+
+llama.cpp at 46f4da2 rejects the unsloth file: the arch name `inkling2`
+selects its plain 48-layer loader, which then misses `blk.24.attn_q.weight`.
+
+### The expert `.scale` semantics
+
+flint-engine reads `<prefix>.scale` as a per-expert multiplier on the
+dequantized NVFP4 values (`NvWeight::dequant`), and `GgufSource` uses that
+path for NVFP4 experts. Task 8 confirmed it against the mainline file: for
+experts 0, 37 and 127 of both expert tensors in layer 0, the unsloth matrix
+(NVFP4 times its scale) and the mainline `Q8_0` matrix correlate at 0.99998,
+their norms agree to 0.9988 to 1.0009, and their `rel_rms` is 6.0e-3 to
+6.1e-3, the size of `Q8_0` rounding itself. The scales are around 4e-5 to
+1.1e-4, so a scale that was dropped, inverted or taken from the wrong expert
+would be off by orders of magnitude, not by a percent.
+
+## Measured tolerances
+
+All figures are `rel_rms` (root of the summed squared difference over the
+root of the summed squared reference) over the oracle prompt's 16 tokens.
+The fixtures come from llama.cpp **46f4da2**, CPU, on the mainline file.
+
+### Task 6: scalar reference against llama.cpp
+
+Plain f32 reference (gate `TOL`, 1.5x measured):
+
+| stage | measured | gate |
+|---|---|---|
+| `inp_embd`, `tok_norm_out` | 0 | 1e-6 |
+| `Qcur-0` / `Kcur-0` / `Vcur-0` / `Rcur-0` | 6.73e-3 / 5.96e-3 / 3.92e-3 / 2.15e-3 | 1.1e-2 / 9.0e-3 / 6.0e-3 / 3.3e-3 |
+| `kq_b-0` all live cells / causal cells | 1.58e-3 / 1.74e-3 | 2.4e-3 / 2.7e-3 |
+| `attn_out-0` = `ffn_inp-0` | 5.20e-3 | 8.0e-3 |
+| `ffn_out-0` | 8.70e-3 | 1.4e-2 |
+| `l_out-0` | 6.79e-3 | 1.1e-2 |
+| `ffn_out-0` from llama.cpp's `ffn_inp` | 6.89e-3 | 1.1e-2 |
+
+With llama.cpp's CPU roundings emulated (`Emulate`: `Q8_0` activations
+before every `Q8_0` matmul, f16 K, V and attention bias; gate
+`TOL_EMULATED`, about 2x measured): every stage up to `attn_out` lands at
+1.25e-7 to 1.58e-7; `ffn_out` 2.67e-5, `l_out` 1.98e-5, and `ffn_out` from
+llama.cpp's own `ffn_inp` 2.67e-5. Attention alone, fed llama.cpp's own
+`Qcur`/`Kcur`/`Vcur`/`Rcur`: 6.80e-7 fully emulated (gate 1.4e-6). The clip
+counts match llama.cpp exactly (Q 0, K 0, relative 264 rows).
+
+### Task 7: Metal against the scalar reference
+
+Both plain f32; they differ only in accumulation order and width (gate
+`TOL_METAL_VS_SCALAR`, about 2x measured, identical over five runs on one
+M-series GPU): `tok_rms` 9.24e-8, `x` 1.05e-7, `qcur` 8.21e-7, `kcur`
+8.09e-7, `vcur` 5.77e-7, `rcur` 5.71e-7, `kq_b` 7.23e-7, `attn_out` 1.06e-6,
+`ffn_out` 1.17e-6, `l_out` 9.85e-7; clip counts equal. Metal against
+llama.cpp reproduces the scalar figures above to 4 digits and is gated by
+the same `TOL` table.
+
+### Task 8: the unsloth file against the mainline file
+
+Both through the plain f32 scalar reference (gate `UNSLOTH_TOL` 0.042,
+twice the worst stage):
+
+| stage | measured |
+|---|---|
+| `attn_out` = `ffn_inp` | 4.53e-3 |
+| `ffn_out` | 2.060e-2 |
+| `l_out` | 1.537e-2 |
+| unsloth FFN fed the mainline `x` and `ffn_inp` | 4.98e-3 (gate 1.0e-2) |
+
+Router agreement (experts shared out of 8), per token:
+
+- each file on its own inputs: 8 on 14 tokens, 7 on tokens 6 and 9;
+- the unsloth router fed the mainline FFN input: 8 on every token.
+
+The two flips come from the attention half's BF16-against-`Q8_0` difference
+(4.5e-3) moving the router input, not from the experts. They account for the
+`ffn_out` tail: tokens 6 and 9 differ by 6.9e-2 and 3.9e-2, token 7 by
+1.9e-2 (token 6's flip carried by the post conv), every other token by 3e-3
+to 1.3e-2. The test asserts the same-input router agrees fully and that no
+token loses more than one expert.
+
+## Regenerating the fixtures
+
+The fixtures in `tests/fixtures/` come from `tools/oracle_dump.cpp`, built
+against a llama.cpp checkout whose `build/bin` holds its shared libraries
+(`libllama`, `libllama-common`, `libggml`, `libggml-base`):
+
+```sh
+cd crates/inkling-engine
+sh tools/build_oracle_dump.sh <llama.cpp checkout>
+LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
+  <llama.cpp checkout>/build/bin/oracle_dump <path>/Inkling-2-Mini-Q8_0.gguf tests/fixtures
+```
+
+The dump runs on the CPU (no GPU layers) and takes about 10 s. It refuses to
+run without `LLAMA_COMMIT`, which it records in `manifest.json`.
+`ORACLE_DEBUG_NAMES=1` prints every graph node name and writes nothing.
+Fixtures from another commit or another CPU architecture can move the
+emulated gates (see below); the plain gates should hold.
+
+## Running every test
+
+Model-free (unit tests, the fixture self-check, the synthetic Metal/CPU
+device tests):
+
+```sh
+cargo test -p inkling-engine
+cargo test -p inkling-engine --features candle
+```
+
+Every ignored test (`real_files.rs` and `layer0_oracle.rs`; a debug build
+takes about 30 s per oracle test, `--release` a few seconds):
+
+```sh
+INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf \
+INKLING_UNSLOTH_GGUF=<path>/Inkling-2-Mini-UD-Q8_K_XL.gguf \
+  cargo test --release -p inkling-engine --features candle -- --ignored --nocapture
+```
+
+`metal_layer0_matches_scalar` also needs a Metal device and prints a
+`SKIPPED` line without one. The two `unsloth_*` oracle tests need both
+variables; each `real_files` test needs only the variable of its file.
+
+## What Spec B must add
+
+- **Loop tensors by layout.** A per-layout name table for the core layers'
+  loop tensors: mainline `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}` and
+  `loop_msg_query`, unsloth `loop_{attn,k,v,mlp}_{down,gain,forget}`.
+- **`loop_res_query` / `loop_kv_res_query`.** Global tensors in the unsloth
+  file only, with no mainline counterpart; their semantics, and how they relate to the mainline per-layer
+  `loop_msg_query`, must be derived in Spec B.
+- **Layers 1 and up.** Full-attention layers (the three input norms and the
+  dynamic conv taps from `attn_{k,v}_conv_proj`), the residual-block depth
+  mix with `attn_res_query`, and the looped core.
+- **Decode path, KV cache and conv state.** Everything here is a single
+  prefill of one sequence from position 0.
+- **Router top-k and expert matmuls on the device.** `layer0_metal` computes
+  the router logits on the device but picks the top-k and runs every expert
+  matmul on the host (`refops::route`, `WeightSource::expert_matmul_many`),
+  two host round trips per layer; Spec B needs the grouped NVFP4 MoE on Metal.
+- **Weights resident on the device.** `layer0_metal` uploads each dense
+  weight as F32 on every call; Spec B must upload once and keep BF16/NVFP4
+  in their own types.
+- **The 2.7e-5 `ffn_out` residual under emulation.** Concentrated on token 6
+  (1.2e-4) and carried forward by the post conv, the same whether the FFN is
+  fed our `ffn_inp` or llama.cpp's, so it sits inside the FFN (likely another
+  near-tie `Q8_0` flip in the mix, router or expert input). Not chased.
+- **Platform-specific gates.** The emulated gates (about 3e-7) reproduce an
+  ARM CPU build of llama.cpp 46f4da2 (`Q8_0` rounding ties to even, as ARM's
+  `vcvtnq_s32_f32` does; ggml's scalar path uses `roundf`), and the Metal
+  gates were measured on one Apple GPU. On x86, another GPU family or new
+  fixtures they must be re-measured, not widened blindly.

@@ -2,6 +2,7 @@
 //! `INKLING_MAINLINE_GGUF=... cargo test -p inkling-engine --features candle --test layer0_oracle -- --ignored`
 //! (about 30 s in a debug build, 3 s with `--release`; `--nocapture` prints every stage).
 //! `metal_layer0_matches_scalar` also needs a Metal device and skips without one.
+//! The two `unsloth_*` tests also need `INKLING_UNSLOTH_GGUF`.
 
 #![cfg(feature = "candle")]
 
@@ -11,7 +12,7 @@ use flint_engine::file::GgufFile;
 use inkling_engine::fixture::{Fixtures, rel_rms};
 use inkling_engine::reflayer0::{
     ClipCounts, Emulate, GgufSource, Layer0Out, Qkvr, WeightSource, attn0_from, ffn0, layer0,
-    layer0_with,
+    layer0_with, router0,
 };
 use inkling_engine::weights::Weights;
 
@@ -422,5 +423,151 @@ fn metal_layer0_matches_scalar() {
             *e <= limit,
             "{name}: Metal differs from llama.cpp by {e:.3e} (> {limit:.1e})"
         );
+    }
+}
+
+fn open_unsloth() -> (GgufFile, Weights) {
+    let p = PathBuf::from(std::env::var("INKLING_UNSLOTH_GGUF").expect("set INKLING_UNSLOTH_GGUF"));
+    let f = GgufFile::open(&p).unwrap();
+    let w = Weights::new(f.header.clone()).unwrap();
+    (f, w)
+}
+
+/// Ceiling on the `rel_rms` of the unsloth file's layer 0 (BF16 dense
+/// weights, NVFP4 experts with a per-expert `.scale`) against the mainline
+/// one (`Q8_0` throughout), both through the plain f32 reference: twice the
+/// worst stage measured on the oracle prompt. Measured: `attn_out`/`ffn_inp`
+/// 4.53e-3, `ffn_out` 2.060e-2, `l_out` 1.537e-2.
+///
+/// Where the `ffn_out` gap comes from, measured: the router picks the same 8
+/// experts for 14 of 16 tokens, and 7 of 8 for tokens 6 and 9, whose
+/// `ffn_out` differs by 6.9e-2 and 3.9e-2 (token 7 by 1.9e-2, carrying token
+/// 6's flip through the post conv; every other token 3e-3 to 1.3e-2). Fed the mainline
+/// `x` and `ffn_inp`, the unsloth router agrees 8 of 8 on every token and
+/// its FFN differs by 4.98e-3. So the flips come from the attention half's
+/// BF16-vs-`Q8_0` difference, and the experts themselves agree to `Q8_0`
+/// noise (`unsloth_nvfp4_experts_match_the_mainline_q8_0_ones`).
+const UNSLOTH_TOL: f64 = 0.042;
+
+/// The unsloth FFN half fed the mainline `x` and `ffn_inp`, against the
+/// mainline `ffn_out`: twice the measured 4.98e-3. Isolates the experts
+/// (and the `.scale` reading) from router flips carried in from attention.
+const UNSLOTH_FFN_ISOLATED_TOL: f64 = 1.0e-2;
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_UNSLOTH_GGUF"]
+fn unsloth_layer0_agrees_with_mainline_within_the_quantization_gap() {
+    let fx = fixtures();
+    let (fm, wm) = open();
+    let mainline = layer0(&wm, &GgufSource::new(&fm), &fx.tokens).unwrap();
+
+    let (fu, wu) = open_unsloth();
+    let unsloth = layer0(&wu, &GgufSource::new(&fu), &fx.tokens).unwrap();
+
+    for (name, a, b) in [
+        ("attn_out", &unsloth.attn_out, &mainline.attn_out),
+        ("ffn_inp", &unsloth.ffn_inp, &mainline.ffn_inp),
+        ("ffn_out", &unsloth.ffn_out, &mainline.ffn_out),
+        ("l_out", &unsloth.l_out, &mainline.l_out),
+    ] {
+        let e = rel_rms(a, b);
+        println!("unsloth vs mainline {name}: rel_rms {e:.5}");
+        assert!(e <= UNSLOTH_TOL, "{name}: {e} > {UNSLOTH_TOL}");
+    }
+
+    // diagnostics: router agreement, and the FFN fed the same input
+    let src_m = GgufSource::new(&fm);
+    let src_u = GgufSource::new(&fu);
+    let emu = Emulate::default();
+    let pm = router0(&wm, &src_m, &mainline.x, &mainline.ffn_inp, emu).unwrap();
+    let pu = router0(&wu, &src_u, &unsloth.x, &unsloth.ffn_inp, emu).unwrap();
+    let pu_same = router0(&wu, &src_u, &mainline.x, &mainline.ffn_inp, emu).unwrap();
+    let agree = |a: &[Vec<(usize, f32)>], b: &[Vec<(usize, f32)>]| -> Vec<usize> {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| {
+                x.iter()
+                    .filter(|(e, _)| y.iter().any(|(f, _)| f == e))
+                    .count()
+            })
+            .collect()
+    };
+    let (own, same) = (agree(&pm, &pu), agree(&pm, &pu_same));
+    println!("router agreement per token (of 8), own inputs: {own:?}");
+    println!("router agreement per token (of 8), mainline inputs: {same:?}");
+    let iso = ffn0(&wu, &src_u, &mainline.x, &mainline.ffn_inp, emu).unwrap();
+    let e_iso = rel_rms(&iso, &mainline.ffn_out);
+    println!("unsloth FFN on mainline ffn_inp: rel_rms {e_iso:.5}");
+    let pt: Vec<String> = per_token(&unsloth.ffn_out, &mainline.ffn_out, wm.cfg.hidden)
+        .iter()
+        .map(|e| format!("{e:.3}"))
+        .collect();
+    println!("ffn_out per token: {}", pt.join(" "));
+    let k = wm.cfg.experts_used;
+    assert!(
+        same.iter().all(|n| *n == k),
+        "same inputs, different experts: {same:?}"
+    );
+    assert!(
+        own.iter().all(|n| *n + 1 >= k),
+        "more than one expert flipped on a token: {own:?}"
+    );
+    assert!(
+        e_iso <= UNSLOTH_FFN_ISOLATED_TOL,
+        "unsloth FFN on mainline inputs: {e_iso} > {UNSLOTH_FFN_ISOLATED_TOL}"
+    );
+}
+
+/// Pearson correlation and the norm ratio `|a| / |b|`.
+fn corr_and_ratio(a: &[f32], b: &[f32]) -> (f64, f64) {
+    let wide = |v: &[f32]| -> Vec<f64> { v.iter().map(|x| f64::from(*x)).collect() };
+    let (a, b) = (wide(a), wide(b));
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / f64::from(u32::try_from(v.len()).unwrap());
+    let (mean_a, mean_b) = (mean(&a), mean(&b));
+    let (mut cov, mut var_a, mut var_b) = (0.0, 0.0, 0.0);
+    for (da, db) in a.iter().zip(&b).map(|(x, y)| (x - mean_a, y - mean_b)) {
+        cov += da * db;
+        var_a += da * da;
+        var_b += db * db;
+    }
+    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    (cov / (var_a * var_b).sqrt(), norm(&a) / norm(&b))
+}
+
+/// One expert's NVFP4 matrix (dequantized with its `.scale`, through flint)
+/// against the same expert's `Q8_0` matrix in the mainline file. Correlation
+/// alone cannot see a wrong scale, so the norm ratio is checked too.
+/// Measured on experts 0, 37 and 127 of both tensors: correlation 0.99998,
+/// norm ratio 0.9988 to 1.0009, `rel_rms` 6.0e-3 to 6.1e-3, which is the size
+/// of `Q8_0` rounding itself: the two files carry the same expert weights.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_UNSLOTH_GGUF"]
+fn unsloth_nvfp4_experts_match_the_mainline_q8_0_ones() {
+    let (fm, wm) = open();
+    let (fu, _) = open_unsloth();
+    let src_m = GgufSource::new(&fm);
+    let c = &wm.cfg;
+    for (prefix, rows) in [
+        ("blk.0.ffn_gate_up_exps", 2 * c.expert_ffn),
+        ("blk.0.ffn_down_exps", c.hidden),
+    ] {
+        let nv = fu.nv_weight(prefix).unwrap();
+        println!("{prefix}.scale, first 4: {:?}", &nv.scales()[..4]);
+        for e in [0, 37, 127] {
+            let q8 = src_m
+                .rows(&format!("{prefix}.weight"), e * rows..(e + 1) * rows)
+                .unwrap();
+            let fp4 = nv.dequant(e);
+            let (r, ratio) = corr_and_ratio(&fp4, &q8);
+            let e_rms = rel_rms(&fp4, &q8);
+            println!(
+                "{prefix} expert {e}: correlation {r:.5}, norm ratio {ratio:.5}, rel_rms {e_rms:.4}"
+            );
+            assert!(r > 0.95, "{prefix} expert {e}: correlation {r}");
+            assert!(
+                (ratio - 1.0).abs() < 0.05,
+                "{prefix} expert {e}: norm ratio {ratio}"
+            );
+        }
     }
 }
