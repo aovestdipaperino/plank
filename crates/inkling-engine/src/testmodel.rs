@@ -2,9 +2,13 @@
 //! and 7 full attention), residual blocks of 2, a core `[2, 6)` run 3 times
 //! (16 slots; the core pushes blocks at layers 2 and 4, so the message bank
 //! holds one block plus the pass output, as in the real model), a tail of
-//! layers 6 and 7, a sliding window of 3, a relative extent of 3 and a
+//! layers 6 and 7, a sliding window of 3, a relative extent of 4 (different
+//! from the window, so a layer that reads the wrong one fails) and a
 //! log-scale floor of 2, so the window, the pad row and `tau` all engage
-//! within a few tokens. Mainline layout, every tensor F32.
+//! within a few tokens. Four heads over two kv heads, so the head grouping
+//! and the per-head clip scales are exercised, and clip thresholds of 0.5,
+//! low enough that the Q, K and R clips all fire. Mainline layout, every
+//! tensor F32.
 
 use flint_engine::gguf::{GGML_F32, Value};
 use flint_engine::testgguf::Builder;
@@ -19,8 +23,8 @@ pub(crate) fn tiny_model_cfg() -> InklingConfig {
         layout: Layout::Mainline,
         physical_layers: 8,
         hidden: 8,
-        heads: 2,
-        kv_heads: 1,
+        heads: 4,
+        kv_heads: 2,
         head_dim: 4,
         experts: 4,
         experts_used: 2,
@@ -28,10 +32,10 @@ pub(crate) fn tiny_model_cfg() -> InklingConfig {
         vocab_padded: 12,
         vocab: 10,
         rms_eps: 1e-6,
-        qk_clip: 3.0,
-        relative_clip: 2.0,
+        qk_clip: 0.5,
+        relative_clip: 0.5,
         n_relative: 2,
-        relative_extent: 3,
+        relative_extent: 4,
         sliding_window: 3,
         swa: vec![true, false, true, true, false, true, true, false],
         conv_len: 3,

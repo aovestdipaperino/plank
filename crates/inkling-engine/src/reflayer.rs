@@ -143,12 +143,20 @@ pub fn control(cx: &Ctx<'_>, phys: usize, ctrl: Ctrl, cur: &Rows, msg: &Rows) ->
         .collect()
 }
 
-/// `mix(blocks ∪ {cur}, query)` per token.
-fn mix_rows(blocks: &[Rows], cur: &Rows, query: &[f32]) -> Rows {
+/// `mix(blocks ∪ {new} ∪ {cur}, query)` per token, where `new` is a block
+/// the layer has started but not yet pushed onto the bank.
+///
+/// The states are summed in the order `[b0, .., bn, new, cur]`, while ggml's
+/// `mix` concatenates each block in front, `[bn, .., b0, cur]`, and so sums
+/// the weighted states in the other order. The two agree bit for bit with
+/// one block; once two or more blocks exist, expect last-bit differences
+/// against llama.cpp (Task 4 and 6 tolerances must allow for them).
+fn mix_rows(blocks: &[Rows], new: Option<&Rows>, cur: &Rows, query: &[f32]) -> Rows {
     (0..cur.len())
         .map(|t| {
             let states: Vec<&[f32]> = blocks
                 .iter()
+                .chain(new)
                 .map(|b| b[t].as_slice())
                 .chain(once(cur[t].as_slice()))
                 .collect();
@@ -166,6 +174,10 @@ fn norm_rows(xs: &mut Rows, w: &[f32], eps: f32) {
 /// Runs the layer of `step` over `cur` (tokens at positions `pos0 ..`),
 /// appending K and V to `st` and advancing its conv history; pushes onto
 /// `blocks` when `step.ip` starts a residual block. Returns `l_out`.
+///
+/// A layer that fails leaves `st` and `blocks` exactly as they were: every
+/// change to them is made after the last fallible step, so a caller can
+/// retry from the same `pos0` or truncate exactly.
 ///
 /// # Errors
 /// No tokens, rows of the wrong width, a state that does not hold `pos0`
@@ -213,9 +225,10 @@ pub fn layer(
             "hidden, heads, head_dim, n_relative and conv_len must be non-zero, and heads must group over kv heads",
         ));
     }
+    let bad_bank = |b: &Rows| b.len() != t_n || b.iter().any(|r| r.len() != hid);
     if cur.iter().any(|r| r.len() != hid)
-        || blocks.iter().any(|b| b.len() != t_n)
-        || messages.is_some_and(|m| m.iter().any(|r| r.len() != t_n))
+        || blocks.iter().any(bad_bank)
+        || messages.is_some_and(|m| m.iter().any(bad_bank))
     {
         return Err(err(format!(
             "layer {phys} wants {t_n} rows of {hid} in cur, every block and every message"
@@ -246,7 +259,7 @@ pub fn layer(
         let qs = cx.exact(phys, T::AttnResQuery, hid * nq)?;
         for (j, input) in inputs.iter_mut().enumerate() {
             let q = if swa { 0 } else { j };
-            *input = mix_rows(blocks, cur, &qs[q * hid..(q + 1) * hid]);
+            *input = mix_rows(blocks, None, cur, &qs[q * hid..(q + 1) * hid]);
         }
     }
     if let Some(m) = messages {
@@ -299,8 +312,9 @@ pub fn layer(
     };
     let k_taps = cx.exact(phys, T::AttnKConv, kv_w * n_conv)?;
     let v_taps = cx.exact(phys, T::AttnVConv, kv_w * n_conv)?;
-    // disjoint field borrows: the four histories here, `st.k`/`st.v` below
-    let [h_k, h_v, h_post, h_ffn] = &mut st.conv.hist;
+    // the conv histories advance on a copy, committed to `st` at the end
+    let mut hist = st.conv.hist.clone();
+    let [h_k, h_v, h_post, h_ffn] = &mut hist;
     let mut kcur = conv_cont(
         &k_raw,
         kv_w,
@@ -359,8 +373,6 @@ pub fn layer(
             }
         }
     }
-    st.k.extend_from_slice(&kcur);
-    st.v.extend_from_slice(&vcur);
 
     // the bias: relative table by distance (pad row past the extent) minus the sink
     let sinks = flat(cx.project(&wn(T::AttnSinkProj), heads, &inputs[0])?);
@@ -392,7 +404,10 @@ pub fn layer(
             v.to_vec()
         }
     };
-    let (kk, vv, bb) = (f16(&st.k), f16(&st.v), f16(&kq_b));
+    // the slot's keys and values followed by this chunk's, not yet in `st`
+    let k_all: Vec<f32> = st.k.iter().chain(&kcur).copied().collect();
+    let v_all: Vec<f32> = st.v.iter().chain(&vcur).copied().collect();
+    let (kk, vv, bb) = (f16(&k_all), f16(&v_all), f16(&kq_b));
     let group = heads / kvh;
     let scale = 1.0 / (hd as f32).sqrt();
     let mut attn = vec![0.0f32; t_n * q_w];
@@ -432,9 +447,10 @@ pub fn layer(
     let post_taps = cx.exact(phys, T::AttnPostConv, hid * n_conv)?;
     let attn_out = conv_cont(&proj, hid, &post_taps, n_conv, None, h_post)?;
 
-    // residual blocks: the first layer of a block starts a new stream
-    let ffn_inp: Rows = if step.ip.is_multiple_of(c.attn_res_block) {
-        blocks.push(cur.clone());
+    // residual blocks: the first layer of a block starts a new stream (`cur`
+    // joins the bank, pushed at the end)
+    let starts_block = step.ip.is_multiple_of(c.attn_res_block);
+    let ffn_inp: Rows = if starts_block {
         rows_of(&attn_out, hid)
     } else {
         cur.iter()
@@ -446,7 +462,7 @@ pub fn layer(
     // FFN input: mix, messages, norm
     let res_q = cx.exact(phys, T::FfnResQuery, hid)?;
     let ffn_norm = cx.exact(phys, T::FfnNorm, hid)?;
-    let mut hs = mix_rows(blocks, &ffn_inp, &res_q);
+    let mut hs = mix_rows(blocks, starts_block.then_some(cur), &ffn_inp, &res_q);
     if let Some(m) = messages {
         hs = control(cx, phys, Ctrl::Ffn, &hs, &m[Ctrl::Ffn.index()])?;
     }
@@ -528,6 +544,14 @@ pub fn layer(
         .map(|(a, b)| a.iter().zip(b).map(|(x, y)| x + y).collect())
         .collect();
 
+    // nothing below can fail: commit the slot state and the block bank
+    st.conv.hist = hist;
+    st.k.extend_from_slice(&kcur);
+    st.v.extend_from_slice(&vcur);
+    if starts_block {
+        blocks.push(cur.clone());
+    }
+
     if let Some(tr) = trace {
         *tr = LayerTrace {
             qcur,
@@ -548,7 +572,7 @@ pub fn layer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::reflayer0::tests::{synth, tiny_cfg};
+    use crate::reflayer0::tests::{Synth, synth, tiny_cfg};
     use crate::reflayer0::{embed_rows, run};
     use crate::state::{ConvState, SlotState};
     use crate::testmodel::{synth_model, tiny_model_cfg, vals};
@@ -752,6 +776,21 @@ mod tests {
         }
         let r_w = c.heads * c.n_relative;
         assert_ne!(small.rcur[4 * r_w..], big.rcur[4 * r_w..]);
+        // R takes the factor of its token (row i is token i / heads), as Q
+        assert_eq!(small.rcur[..2 * r_w], big.rcur[..2 * r_w]);
+        for t in 2..5 {
+            let f = crate::refops::tau(t, 2, c.log_scale_alpha);
+            for i in t * r_w..(t + 1) * r_w {
+                assert!(
+                    (small.rcur[i] - big.rcur[i] * f).abs() < 1e-6,
+                    "token {t}, value {i}"
+                );
+            }
+        }
+        // the tiny thresholds (0.5) make every clip fire on a full layer
+        assert!(small.clipped.q > 0, "{:?}", small.clipped);
+        assert!(small.clipped.k > 0, "{:?}", small.clipped);
+        assert!(small.clipped.rel > 0, "{:?}", small.clipped);
         assert_eq!(swa_small.qcur, swa_big.qcur);
         assert_eq!(swa_small.rcur, swa_big.rcur);
     }
@@ -796,18 +835,28 @@ mod tests {
             run(1, &orig).attn_out[7 * hid..],
             run(1, &moved).attn_out[7 * hid..]
         );
-        // distances 7 and 6 are past the extent (3): both cells read the pad
+        // distances 7 and 6 are past the extent (4): both cells read the pad
         // row, so both hold only minus the sink
         let tr = run(1, &orig);
         let (t_n, kv_n) = (8, 8);
         let key0 = tr.kq_b[7 * kv_n]; // head 0, token 7, key 0
         let key1 = tr.kq_b[7 * kv_n + 1]; // head 0, token 7, key 1
         assert_eq!(key0, key1);
+        // distance 3 reads the last real row (3) and distance 2 row 2, so a
+        // far key clamped to the last real row instead of the pad row fails
+        assert_ne!(key0, tr.kq_b[7 * kv_n + 4], "distance 3, row 3");
+        assert_ne!(key0, tr.kq_b[7 * kv_n + 5], "distance 2, row 2");
         assert_eq!(tr.kq_b.len(), c.heads * t_n * kv_n);
     }
 
     #[test]
     fn each_message_reaches_only_its_own_input() {
+        // 2: SWA core layer; 4: full-attention core layer
+        messages_reach_only_their_own_inputs(2);
+        messages_reach_only_their_own_inputs(4);
+    }
+
+    fn messages_reach_only_their_own_inputs(phys: usize) {
         let c = tiny_model_cfg();
         let s = synth_model(&c);
         let cx = Ctx {
@@ -821,9 +870,9 @@ mod tests {
             let mut tr = LayerTrace::default();
             let mut b = vec![rows(3, c.hidden, 14)];
             let st = Step {
-                slot: 8,
-                phys: 2,
-                ip: 2,
+                slot: 6 + phys,
+                phys,
+                ip: phys,
                 pass: 1,
             };
             layer(
@@ -847,6 +896,17 @@ mod tests {
             assert_eq!(t.qcur == t0.qcur, ctrl != Ctrl::Q, "{ctrl:?} vs qcur");
             assert_eq!(t.kcur == t0.kcur, ctrl != Ctrl::K, "{ctrl:?} vs kcur");
             assert_eq!(t.vcur == t0.vcur, ctrl != Ctrl::V, "{ctrl:?} vs vcur");
+            // R and the sinks (all of kq_b) read the Q input
+            assert_eq!(
+                t.rcur == t0.rcur,
+                ctrl != Ctrl::Q,
+                "{phys} {ctrl:?} vs rcur"
+            );
+            assert_eq!(
+                t.kq_b == t0.kq_b,
+                ctrl != Ctrl::Q,
+                "{phys} {ctrl:?} vs kq_b"
+            );
             if ctrl == Ctrl::Ffn {
                 assert_eq!(t.attn_out, t0.attn_out);
                 assert_ne!(t.ffn_out, t0.ffn_out);
@@ -883,5 +943,323 @@ mod tests {
         assert!(e.0.contains("layer 9"), "{e}");
         let narrow = rows(2, c.hidden - 1, 1);
         assert!(layer(&cx, step(0), &narrow, &mut b, None, &mut fresh(&c), 0, None).is_err());
+        // a block or message row of the wrong width, not just the wrong count
+        let mut short_row = vec![rows(2, c.hidden, 2)];
+        short_row[0][1].pop();
+        let e = layer(
+            &cx,
+            step(1),
+            &cur,
+            &mut short_row,
+            None,
+            &mut fresh(&c),
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("every block"), "{e}");
+        let mut msgs: [Rows; 4] = std::array::from_fn(|j| rows(2, c.hidden, 3 + j as u64));
+        msgs[2][0].push(0.0);
+        let mut bank = vec![rows(2, c.hidden, 2)];
+        let e = layer(
+            &cx,
+            step(2),
+            &cur,
+            &mut bank,
+            Some(&msgs),
+            &mut fresh(&c),
+            0,
+            None,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("every message"), "{e}");
+    }
+
+    /// Replaces the values of `phys`'s tensor `t` in place.
+    fn edit(
+        s: &mut Synth,
+        c: &InklingConfig,
+        phys: usize,
+        t: LayerTensor,
+        f: impl FnOnce(&mut [f32]),
+    ) {
+        f(&mut s.t.get_mut(&name(c.layout, phys, t)).unwrap().1);
+    }
+
+    /// `phys` over `cur` from position 0 with one block, so the residual
+    /// queries matter.
+    fn trace_of(
+        c: &InklingConfig,
+        s: &Synth,
+        phys: usize,
+        msgs: Option<&[Rows; 4]>,
+        cur: &Rows,
+        block: &Rows,
+    ) -> LayerTrace {
+        let cx = Ctx {
+            cfg: c,
+            src: s,
+            emu: Emulate::default(),
+        };
+        let mut tr = LayerTrace::default();
+        let mut b = vec![block.clone()];
+        layer(
+            &cx,
+            step(phys),
+            cur,
+            &mut b,
+            msgs,
+            &mut fresh(c),
+            0,
+            Some(&mut tr),
+        )
+        .unwrap();
+        tr
+    }
+
+    #[test]
+    fn full_attention_q_k_and_v_inputs_feed_only_their_own_paths() {
+        use LayerTensor as T;
+        // layer 1: full attention, no messages. Column j of the residual
+        // query mixes input j (inkling2.cpp: view at offset j * nb[1]); the
+        // Q input (0) also feeds R, the sinks and the gate, the K input (1)
+        // the K projection and its conv taps, the V input (2) likewise
+        let c = tiny_model_cfg();
+        let hid = c.hidden;
+        let (cur, block) = (rows(4, hid, 40), rows(4, hid, 41));
+        let t0 = trace_of(&c, &synth_model(&c), 1, None, &cur, &block);
+        let cases = [
+            (T::AttnQInpNorm, None, 0),
+            (T::AttnKInpNorm, None, 1),
+            (T::AttnVInpNorm, None, 2),
+            (T::AttnResQuery, Some(0), 0),
+            (T::AttnResQuery, Some(1), 1),
+            (T::AttnResQuery, Some(2), 2),
+            (T::AttnKConvProj, None, 1),
+            (T::AttnVConvProj, None, 2),
+        ];
+        for (i, (t, col, path)) in cases.into_iter().enumerate() {
+            let mut s = synth_model(&c);
+            edit(&mut s, &c, 1, t, |v| {
+                let r = col.map_or(0..v.len(), |j: usize| j * hid..(j + 1) * hid);
+                let d = vals(r.len(), 700 + i as u64);
+                for (x, d) in v[r].iter_mut().zip(d) {
+                    *x += 0.3 * d;
+                }
+            });
+            let tr = trace_of(&c, &s, 1, None, &cur, &block);
+            let what = format!("{t:?} column {col:?}");
+            assert_eq!(tr.qcur == t0.qcur, path != 0, "{what}: qcur");
+            assert_eq!(tr.rcur == t0.rcur, path != 0, "{what}: rcur");
+            assert_eq!(tr.kq_b == t0.kq_b, path != 0, "{what}: kq_b (R and sink)");
+            assert_eq!(tr.kcur == t0.kcur, path != 1, "{what}: kcur");
+            assert_eq!(tr.vcur == t0.vcur, path != 2, "{what}: vcur");
+            assert_ne!(tr.attn_out, t0.attn_out, "{what}: attn_out");
+        }
+    }
+
+    #[test]
+    fn the_gate_reads_the_q_input() {
+        use LayerTensor as T;
+        // with Q, R and the sink projections zero, the Q input reaches the
+        // attention output only through the gate
+        let c = tiny_model_cfg();
+        let hid = c.hidden;
+        let (cur, block) = (rows(4, hid, 42), rows(4, hid, 43));
+        let model = || {
+            let mut s = synth_model(&c);
+            for t in [T::AttnQ, T::AttnRel, T::AttnSinkProj] {
+                edit(&mut s, &c, 1, t, |v| v.fill(0.0));
+            }
+            s
+        };
+        let t0 = trace_of(&c, &model(), 1, None, &cur, &block);
+        for (t, col) in [(T::AttnQInpNorm, None), (T::AttnResQuery, Some(0))] {
+            let mut s = model();
+            edit(&mut s, &c, 1, t, |v| {
+                let r = col.map_or(0..v.len(), |j: usize| j * hid..(j + 1) * hid);
+                let d = vals(r.len(), 800);
+                for (x, d) in v[r].iter_mut().zip(d) {
+                    *x += 0.3 * d;
+                }
+            });
+            let tr = trace_of(&c, &s, 1, None, &cur, &block);
+            assert!(tr.qcur.iter().all(|v| *v == 0.0));
+            assert_eq!(
+                (&tr.qcur, &tr.kcur, &tr.vcur, &tr.rcur, &tr.kq_b),
+                (&t0.qcur, &t0.kcur, &t0.vcur, &t0.rcur, &t0.kq_b),
+                "{t:?}"
+            );
+            assert_ne!(tr.attn_out, t0.attn_out, "{t:?}: only the gate moves it");
+        }
+    }
+
+    #[test]
+    fn messages_enter_before_the_input_norms() {
+        use LayerTensor as T;
+        // a zero norm weight zeroes the normed input; a message controlled
+        // in after the norm would bring it back
+        let c = tiny_model_cfg();
+        let hid = c.hidden;
+        let (cur, block) = (rows(3, hid, 44), rows(3, hid, 45));
+        let m: [Rows; 4] = std::array::from_fn(|j| rows(3, hid, 46 + j as u64));
+        // 4: full attention, the V input's own norm
+        let mut s = synth_model(&c);
+        edit(&mut s, &c, 4, T::AttnVInpNorm, |v| v.fill(0.0));
+        let tr = trace_of(&c, &s, 4, Some(&m), &cur, &block);
+        assert!(tr.vcur.iter().all(|v| *v == 0.0), "{:?}", tr.vcur);
+        assert!(tr.kcur.iter().any(|v| *v != 0.0));
+        // 3: SWA core layer, the one norm of all three inputs
+        let mut s = synth_model(&c);
+        edit(&mut s, &c, 3, T::AttnNorm, |v| v.fill(0.0));
+        let tr = trace_of(&c, &s, 3, Some(&m), &cur, &block);
+        for (n, v) in [("q", &tr.qcur), ("k", &tr.kcur), ("v", &tr.vcur)] {
+            assert!(v.iter().all(|x| *x == 0.0), "{n}: {v:?}");
+        }
+    }
+
+    #[test]
+    fn control_forgets_by_forget_and_gains_by_gain() {
+        // (cur - tanh(forget) * cur) + tanh(gain) * msg
+        let c = tiny_model_cfg();
+        let hid = c.hidden;
+        let part = |p| loop_ctrl_name(c.layout, 2, Ctrl::K, p);
+        let go = |s: &Synth, cur: &Rows, msg: &Rows| {
+            let cx = Ctx {
+                cfg: &c,
+                src: s,
+                emu: Emulate::default(),
+            };
+            control(&cx, 2, Ctrl::K, cur, msg).unwrap()
+        };
+        // gain zero: where cur is zero the output is zero, whatever the message
+        let mut s = synth_model(&c);
+        s.t.get_mut(&part(LoopPart::Gain)).unwrap().1.fill(0.0);
+        let mut cur = rows(3, hid, 60);
+        let msg = rows(3, hid, 61);
+        for r in &mut cur {
+            r[3] = 0.0;
+        }
+        for out in go(&s, &cur, &msg) {
+            assert_eq!(out[3], 0.0, "{out:?}");
+        }
+        // forget zero: where the message is zero the output is cur
+        let mut s = synth_model(&c);
+        s.t.get_mut(&part(LoopPart::Forget)).unwrap().1.fill(0.0);
+        let cur = rows(3, hid, 62);
+        let mut msg = rows(3, hid, 63);
+        for r in &mut msg {
+            r[5] = 0.0;
+        }
+        for (out, x) in go(&s, &cur, &msg).iter().zip(&cur) {
+            assert_eq!(out[5], x[5], "{out:?} vs {x:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_layer_leaves_state_and_blocks_untouched() {
+        use LayerTensor as T;
+        fn cx<'a>(c: &'a InklingConfig, s: &'a Synth) -> Ctx<'a> {
+            Ctx {
+                cfg: c,
+                src: s,
+                emu: Emulate::default(),
+            }
+        }
+        // layer 4: full attention, core (messages), starts a block; the
+        // failing chunk continues a slot that already holds 3 positions
+        let c = tiny_model_cfg();
+        let hid = c.hidden;
+        let full = synth_model(&c);
+        let cur = rows(7, hid, 70);
+        let block = rows(7, hid, 71);
+        let m: [Rows; 4] = std::array::from_fn(|j| rows(7, hid, 72 + j as u64));
+        let part = |r: std::ops::Range<usize>| -> (Rows, Vec<Rows>, [Rows; 4]) {
+            (
+                cur[r.clone()].to_vec(),
+                vec![block[r.clone()].to_vec()],
+                std::array::from_fn(|j| m[j][r.clone()].to_vec()),
+            )
+        };
+        let mut st0 = fresh(&c);
+        let (c1, mut b1, m1) = part(0..3);
+        layer(
+            &cx(&c, &full),
+            step(4),
+            &c1,
+            &mut b1,
+            Some(&m1),
+            &mut st0,
+            0,
+            None,
+        )
+        .unwrap();
+        let bits = |st: &SlotState| -> Vec<u32> {
+            st.k.iter()
+                .chain(&st.v)
+                .chain(st.conv.hist.iter().flatten())
+                .map(|v| v.to_bits())
+                .collect()
+        };
+        let block_bits = |b: &Vec<Rows>| -> Vec<u32> {
+            b.iter().flatten().flatten().map(|v| v.to_bits()).collect()
+        };
+        let (c2, b2, m2) = part(3..7);
+        let mut st_clean = st0.clone();
+        let mut b_clean = b2.clone();
+        let want = layer(
+            &cx(&c, &full),
+            step(4),
+            &c2,
+            &mut b_clean,
+            Some(&m2),
+            &mut st_clean,
+            3,
+            None,
+        )
+        .unwrap();
+        for late in [T::FfnPostConv, T::FfnDownExps, T::FfnNorm, T::AttnPostConv] {
+            let mut broken = synth_model(&c);
+            broken.t.remove(&name(c.layout, 4, late)).unwrap();
+            let mut st = st0.clone();
+            let mut b = b2.clone();
+            assert!(
+                layer(
+                    &cx(&c, &broken),
+                    step(4),
+                    &c2,
+                    &mut b,
+                    Some(&m2),
+                    &mut st,
+                    3,
+                    None
+                )
+                .is_err(),
+                "{late:?}"
+            );
+            assert_eq!(bits(&st), bits(&st0), "{late:?}: slot state");
+            assert_eq!(st.k.len(), st0.k.len(), "{late:?}: positions");
+            assert_eq!(b.len(), b2.len(), "{late:?}: block count");
+            assert_eq!(block_bits(&b), block_bits(&b2), "{late:?}: blocks");
+            // the retry at the same position equals a clean run
+            let got = layer(
+                &cx(&c, &full),
+                step(4),
+                &c2,
+                &mut b,
+                Some(&m2),
+                &mut st,
+                3,
+                None,
+            )
+            .unwrap();
+            assert_eq!(got, want, "{late:?}: retry output");
+            assert_eq!(bits(&st), bits(&st_clean), "{late:?}: retry state");
+            assert_eq!(
+                block_bits(&b),
+                block_bits(&b_clean),
+                "{late:?}: retry blocks"
+            );
+        }
     }
 }
