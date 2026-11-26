@@ -77,3 +77,19 @@ fn the_unsloth_file_is_not_the_mainline_layout_and_says_so() {
     assert!(f.header.tensor("blk.6.loop_attn_down.weight").is_ok());
     assert!(f.header.tensor("loop_res_query.weight").is_ok());
 }
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn every_mainline_tensor_is_mapped() {
+    let (_f, w) = open("INKLING_MAINLINE_GGUF");
+    assert_eq!(w.cfg.slots, 48);
+    assert!(w.unmapped().is_empty(), "unmapped: {:?}", w.unmapped());
+}
+
+#[test]
+#[ignore = "needs INKLING_UNSLOTH_GGUF"]
+fn every_unsloth_tensor_is_mapped() {
+    let (_f, w) = open("INKLING_UNSLOTH_GGUF");
+    assert_eq!(w.cfg.slots, 48);
+    assert!(w.unmapped().is_empty(), "unmapped: {:?}", w.unmapped());
+}

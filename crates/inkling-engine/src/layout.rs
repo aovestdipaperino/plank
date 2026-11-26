@@ -47,6 +47,11 @@ pub enum Global {
     Output,
     OutputNorm,
     OutputResQuery,
+    /// Unsloth only: the Q and FFN message queries of every core layer,
+    /// `[hidden, 2 * core]`.
+    LoopResQuery,
+    /// Unsloth only: the K and V message queries, `[hidden, 2 * core]`.
+    LoopKvResQuery,
 }
 
 #[must_use]
@@ -57,6 +62,8 @@ pub fn global_name(g: Global) -> &'static str {
         Global::Output => "output.weight",
         Global::OutputNorm => "output_norm.weight",
         Global::OutputResQuery => "output_res_query.weight",
+        Global::LoopResQuery => "loop_res_query.weight",
+        Global::LoopKvResQuery => "loop_kv_res_query.weight",
     }
 }
 
@@ -94,4 +101,89 @@ pub fn name(_layout: Layout, layer: usize, t: LayerTensor) -> String {
         LayerTensor::FfnPostConv => "ffn_post_conv.weight",
     };
     format!("blk.{layer}.{leaf}")
+}
+
+/// The four message controllers of a looped layer, in llama.cpp's order
+/// (`LOOP_CTRL_Q`, `_K`, `_V`, `_FFN`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ctrl {
+    Q,
+    K,
+    V,
+    Ffn,
+}
+
+impl Ctrl {
+    pub const ALL: [Ctrl; 4] = [Ctrl::Q, Ctrl::K, Ctrl::V, Ctrl::Ffn];
+
+    /// The controller's index, the column of mainline's `loop_msg_query`.
+    #[must_use]
+    pub fn index(self) -> usize {
+        match self {
+            Ctrl::Q => 0,
+            Ctrl::K => 1,
+            Ctrl::V => 2,
+            Ctrl::Ffn => 3,
+        }
+    }
+}
+
+/// The three low-rank projections of one controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopPart {
+    /// `[2*hidden, gate_rank]`.
+    Down,
+    /// `[gate_rank, hidden]`.
+    Gain,
+    /// `[gate_rank, hidden]`.
+    Forget,
+}
+
+impl LoopPart {
+    pub const ALL: [LoopPart; 3] = [LoopPart::Down, LoopPart::Gain, LoopPart::Forget];
+}
+
+/// The control tensor `part` of controller `c` in core layer `layer`.
+/// Mainline: `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`; unsloth:
+/// `loop_{attn,k,v,mlp}_{down,gain,forget}` (same values, verified
+/// tensor for tensor in this plan's Facts).
+#[must_use]
+pub fn loop_ctrl_name(layout: Layout, layer: usize, c: Ctrl, part: LoopPart) -> String {
+    let p = match part {
+        LoopPart::Down => "down",
+        LoopPart::Gain => "gain",
+        LoopPart::Forget => "forget",
+    };
+    match layout {
+        Layout::Mainline => {
+            let k = match c {
+                Ctrl::Q => "q",
+                Ctrl::K => "k",
+                Ctrl::V => "v",
+                Ctrl::Ffn => "ffn",
+            };
+            format!("blk.{layer}.loop_{k}_ctrl_{p}.weight")
+        }
+        Layout::Unsloth => {
+            let k = match c {
+                Ctrl::Q => "attn",
+                Ctrl::K => "k",
+                Ctrl::V => "v",
+                Ctrl::Ffn => "mlp",
+            };
+            format!("blk.{layer}.loop_{k}_{p}.weight")
+        }
+    }
+}
+
+/// Mainline's per-layer message queries, `[hidden, 4]`.
+#[must_use]
+pub fn loop_msg_query_name(layer: usize) -> String {
+    format!("blk.{layer}.loop_msg_query.weight")
+}
+
+/// The per-expert multiplier of an NVFP4 expert tensor (unsloth only).
+#[must_use]
+pub fn expert_scale_name(layer: usize, t: LayerTensor) -> String {
+    name(Layout::Unsloth, layer, t).replace(".weight", ".scale")
 }

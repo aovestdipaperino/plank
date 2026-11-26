@@ -2,8 +2,11 @@
 
 use flint_engine::gguf::{Header, TensorInfo};
 
-use crate::config::InklingConfig;
-use crate::layout::{Global, LayerTensor, global_name, name};
+use crate::config::{InklingConfig, Layout};
+use crate::layout::{
+    Ctrl, Global, LayerTensor, LoopPart, expert_scale_name, global_name, loop_ctrl_name,
+    loop_msg_query_name, name,
+};
 use crate::{Result, err};
 
 /// The per-layer tensors every layer holds (layer 0 lacks `AttnResQuery`; see
@@ -119,6 +122,31 @@ pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Result<
     })
 }
 
+/// The loop tensors core layer `layer` holds, with their dims, in the
+/// file's layout (mainline adds `loop_msg_query`; unsloth's message
+/// queries are global, see [`Weights::check`]). Empty outside the core.
+#[must_use]
+pub fn loop_tensors(c: &InklingConfig, layer: usize) -> Vec<(String, Vec<u64>)> {
+    if !(c.loop_start..c.loop_end).contains(&layer) {
+        return Vec::new();
+    }
+    let (h, r) = (c.hidden as u64, c.gate_rank as u64);
+    let mut v = Vec::new();
+    for ctrl in Ctrl::ALL {
+        for part in LoopPart::ALL {
+            let dims = match part {
+                LoopPart::Down => vec![2 * h, r],
+                LoopPart::Gain | LoopPart::Forget => vec![r, h],
+            };
+            v.push((loop_ctrl_name(c.layout, layer, ctrl, part), dims));
+        }
+    }
+    if c.layout == Layout::Mainline {
+        v.push((loop_msg_query_name(layer), vec![h, 4]));
+    }
+    v
+}
+
 /// A validated tensor directory.
 #[derive(Debug)]
 pub struct Weights {
@@ -173,7 +201,73 @@ impl Weights {
                 }
             }
         }
+        for (n, want) in self.expected_extra() {
+            let info = self.header.tensor(&n)?;
+            if info.dims != want {
+                return Err(err(format!(
+                    "tensor {} has dims {:?}, want {want:?}",
+                    info.name, info.dims
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// The tensors Spec A's check skipped: loop tensors, unsloth's global
+    /// message queries, and the per-expert scales of NVFP4 expert tensors.
+    fn expected_extra(&self) -> Vec<(String, Vec<u64>)> {
+        let c = &self.cfg;
+        let mut v = Vec::new();
+        for layer in 0..c.physical_layers {
+            v.extend(loop_tensors(c, layer));
+            for t in [LayerTensor::FfnGateUpExps, LayerTensor::FfnDownExps] {
+                let is_nv = self
+                    .header
+                    .tensor(&name(c.layout, layer, t))
+                    .is_ok_and(|i| i.ggml_type == crate::quant::GGML_NVFP4);
+                if is_nv {
+                    v.push((expert_scale_name(layer, t), vec![c.experts as u64]));
+                }
+            }
+        }
+        if c.layout == Layout::Unsloth {
+            let core2 = 2 * (c.loop_end - c.loop_start) as u64;
+            for g in [Global::LoopResQuery, Global::LoopKvResQuery] {
+                v.push((global_name(g).to_string(), vec![c.hidden as u64, core2]));
+            }
+        }
+        v
+    }
+
+    /// Every tensor in the file that no table above maps: the spec's "every
+    /// tensor maps or is listed as intentionally unused" check. Empty for
+    /// both real files (Task 1's ignored test).
+    #[must_use]
+    pub fn unmapped(&self) -> Vec<String> {
+        let c = &self.cfg;
+        let mut known: std::collections::HashSet<String> = [
+            Global::TokenEmbd,
+            Global::TokenEmbdNorm,
+            Global::Output,
+            Global::OutputNorm,
+            Global::OutputResQuery,
+        ]
+        .iter()
+        .map(|g| global_name(*g).to_string())
+        .collect();
+        for layer in 0..c.physical_layers {
+            if let Ok(ts) = layer_tensors(c, layer) {
+                known.extend(ts.into_iter().map(|t| name(c.layout, layer, t)));
+            }
+        }
+        known.extend(self.expected_extra().into_iter().map(|(n, _)| n));
+        // `Header::tensors` is a `BTreeMap`, so the names come out sorted
+        self.header
+            .tensors
+            .keys()
+            .filter(|n| !known.contains(*n))
+            .cloned()
+            .collect()
     }
 
     /// The tensor `t` of `layer`.
@@ -249,6 +343,7 @@ mod tests {
             .kv("inkling2_loop.loop.end", &u(2))
             .kv("inkling2_loop.loop.count", &u(2))
             .kv("inkling2_loop.loop.gate_rank", &u(2))
+            .kv("inkling2_loop.context_length", &u(64))
             .kv("inkling2_loop.feed_forward_length", &u(6));
         let z = |n: usize| vec![0u8; n * 4];
         for g in [Global::TokenEmbd, Global::Output] {
@@ -286,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_complete_tiny_model_resolves() {
-        let b = with_layers(tiny_builder(), None);
+        let b = with_loop(with_layers(tiny_builder(), None));
         let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
         assert_eq!(w.cfg.physical_layers, 2);
         let t = w.info(0, LayerTensor::AttnQ).unwrap();
@@ -318,7 +413,7 @@ mod tests {
 
     #[test]
     fn full_attention_layers_have_input_norms_not_attn_norm_and_sliding_the_reverse() {
-        let b = with_layers(tiny_builder(), None);
+        let b = with_loop(with_layers(tiny_builder(), None));
         let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
         // tiny model: layer 0 sliding, layer 1 full attention
         assert!(w.info(0, LayerTensor::AttnNorm).is_ok());
@@ -347,7 +442,7 @@ mod tests {
 
     #[test]
     fn layer_zero_has_no_attention_residual_query_but_later_layers_do() {
-        let cfg_b = with_layers(tiny_builder(), None);
+        let cfg_b = with_loop(with_layers(tiny_builder(), None));
         let w = Weights::new(Header::parse(&cfg_b.bytes()).unwrap()).unwrap();
         assert!(w.info(0, LayerTensor::AttnResQuery).is_err());
         assert!(w.info(1, LayerTensor::AttnResQuery).is_ok());
@@ -393,6 +488,8 @@ mod tests {
             loop_end: 2,
             passes: 3,
             gate_rank: 2,
+            context_length: 1_048_576,
+            slots: 26,
         };
 
         // Sliding-window layer 6.
@@ -508,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_layer_outside_the_pattern_is_an_error_not_a_panic() {
-        let b = with_layers(tiny_builder(), None);
+        let b = with_loop(with_layers(tiny_builder(), None));
         let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
         assert!(layer_tensors(&w.cfg, 2).is_err());
         assert!(expected_dims(&w.cfg, 99, LayerTensor::AttnQ).is_err());
@@ -516,5 +613,67 @@ mod tests {
         short.swa.truncate(1);
         let e = layer_tensors(&short, 1).unwrap_err();
         assert!(e.0.contains("layer 1"), "{e}");
+    }
+
+    /// The tiny builder plus the loop tensors of its one core layer (layer 1)
+    /// in the mainline layout.
+    fn with_loop(mut b: Builder) -> Builder {
+        let cfg = InklingConfig::from_header(&Header::parse(&b.clone().bytes()).unwrap()).unwrap();
+        for layer in cfg.loop_start..cfg.loop_end {
+            for (n, dims) in loop_tensors(&cfg, layer) {
+                let count = usize::try_from(dims.iter().product::<u64>()).unwrap();
+                b = b.tensor(&n, &dims, GGML_F32, &vec![0u8; count * 4]);
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn mainline_loop_tensors_are_checked_and_named_when_missing() {
+        let b = with_loop(with_layers(tiny_builder(), None));
+        let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
+        assert!(w.unmapped().is_empty(), "{:?}", w.unmapped());
+        // the same model without its loop tensors is refused by name
+        let b = with_layers(tiny_builder(), None);
+        let e = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap_err();
+        assert!(e.0.contains("blk.1.loop_"), "{e}");
+    }
+
+    #[test]
+    fn a_stray_tensor_is_reported_as_unmapped() {
+        let b = with_loop(with_layers(tiny_builder(), None)).tensor(
+            "blk.0.mystery.weight",
+            &[8],
+            GGML_F32,
+            &[0u8; 32],
+        );
+        let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
+        assert_eq!(w.unmapped(), vec!["blk.0.mystery.weight".to_string()]);
+    }
+
+    #[test]
+    fn loop_tensor_names_follow_the_layout() {
+        use crate::config::Layout;
+        use crate::layout::{Ctrl, LoopPart, loop_ctrl_name};
+        assert_eq!(
+            loop_ctrl_name(Layout::Mainline, 6, Ctrl::Q, LoopPart::Down),
+            "blk.6.loop_q_ctrl_down.weight"
+        );
+        assert_eq!(
+            loop_ctrl_name(Layout::Unsloth, 6, Ctrl::Q, LoopPart::Down),
+            "blk.6.loop_attn_down.weight"
+        );
+        assert_eq!(
+            loop_ctrl_name(Layout::Mainline, 17, Ctrl::Ffn, LoopPart::Forget),
+            "blk.17.loop_ffn_ctrl_forget.weight"
+        );
+        assert_eq!(
+            loop_ctrl_name(Layout::Unsloth, 17, Ctrl::Ffn, LoopPart::Forget),
+            "blk.17.loop_mlp_forget.weight"
+        );
+        assert_eq!(
+            loop_ctrl_name(Layout::Unsloth, 9, Ctrl::V, LoopPart::Gain),
+            "blk.9.loop_v_gain.weight"
+        );
     }
 }

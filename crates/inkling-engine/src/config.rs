@@ -52,6 +52,11 @@ pub struct InklingConfig {
     /// Passes over the core (3).
     pub passes: usize,
     pub gate_rank: usize,
+    /// The trained context, the largest a session may reserve.
+    pub context_length: usize,
+    /// Cache slots: the physical layers plus one per extra pass over the core
+    /// (48 for Inkling-2-Mini).
+    pub slots: usize,
 }
 
 impl InklingConfig {
@@ -115,6 +120,31 @@ impl InklingConfig {
                 "block_count {blocks} leaves {physical_layers} layers, fewer than the loop end {loop_end}"
             )));
         }
+        let gate_rank = uint("loop.gate_rank")?;
+        if gate_rank == 0 {
+            return Err(err(format!("{prefix}.loop.gate_rank is 0")));
+        }
+        if loop_start == 0 {
+            return Err(err(
+                "the loop core starts at layer 0; it must follow a prelude",
+            ));
+        }
+        let block = uint("attn_res.block_size")?;
+        if block == 0 || !loop_start.is_multiple_of(block) || !loop_end.is_multiple_of(block) {
+            return Err(err(format!(
+                "the loop core [{loop_start}, {loop_end}) is not aligned to the residual block size {block}"
+            )));
+        }
+        if header
+            .get(&format!("{prefix}.loop.varying"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return Err(err(format!(
+                "{prefix}.loop.varying is true; this engine runs a fixed number of passes"
+            )));
+        }
+        let slots = physical_layers + (passes - 1) * core;
         let array = |name: &str| -> Result<Vec<Value>> {
             let key = format!("{prefix}.{name}");
             header
@@ -185,7 +215,9 @@ impl InklingConfig {
             loop_start,
             loop_end,
             passes,
-            gate_rank: uint("loop.gate_rank")?,
+            gate_rank,
+            context_length: uint("context_length")?,
+            slots,
         })
     }
 }
@@ -336,5 +368,63 @@ mod tests {
             );
         }
         assert_eq!(mainline_with_heads(Value::I32(24)).unwrap().heads, 24);
+    }
+
+    #[test]
+    fn slots_and_context_length_are_read() {
+        let c = InklingConfig::from_header(&mainline()).unwrap();
+        assert_eq!(c.slots, 48);
+        assert_eq!(c.context_length, 1_048_576);
+        let u = InklingConfig::from_header(&unsloth()).unwrap();
+        assert_eq!(u.slots, 48);
+    }
+
+    fn mainline_with(extra: &[(&str, Value)]) -> Result<InklingConfig> {
+        let mut b = common(Builder::new(), "inkling2_loop", "inkling2_loop", 24)
+            .kv("inkling2_loop.loop.start", &u(6))
+            .kv("inkling2_loop.loop.end", &u(18))
+            .kv("inkling2_loop.loop.count", &u(3));
+        for (k, v) in extra {
+            b = b.kv(k, v);
+        }
+        InklingConfig::from_header(&Header::parse(&b.bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_core_not_aligned_to_the_residual_block_is_refused() {
+        let e = mainline_with(&[("inkling2_loop.loop.start", u(7))]).unwrap_err();
+        assert!(e.0.contains("block"), "{e}");
+        let e = mainline_with(&[("inkling2_loop.loop.end", u(17))]).unwrap_err();
+        assert!(e.0.contains("block"), "{e}");
+    }
+
+    #[test]
+    fn a_zero_gate_rank_or_core_start_is_refused() {
+        let e = mainline_with(&[("inkling2_loop.loop.gate_rank", u(0))]).unwrap_err();
+        assert!(e.0.contains("gate_rank"), "{e}");
+        let e = mainline_with(&[("inkling2_loop.loop.start", u(0))]).unwrap_err();
+        assert!(e.0.contains("core"), "{e}");
+    }
+
+    #[test]
+    fn a_varying_loop_is_refused_and_a_fixed_one_accepted() {
+        let e = mainline_with(&[("inkling2_loop.loop.varying", Value::Bool(true))]).unwrap_err();
+        assert!(e.0.contains("varying"), "{e}");
+        let c = mainline_with(&[("inkling2_loop.loop.varying", Value::Bool(false))]).unwrap();
+        assert_eq!(c.passes, 3);
+    }
+
+    #[test]
+    fn a_missing_context_length_is_named() {
+        let b = Builder::new()
+            .kv("general.architecture", &Value::Str("inkling2_loop".into()))
+            .kv("inkling2_loop.block_count", &u(24))
+            .kv("inkling2_loop.loop.start", &u(6))
+            .kv("inkling2_loop.loop.end", &u(18))
+            .kv("inkling2_loop.loop.count", &u(3));
+        let e = InklingConfig::from_header(&Header::parse(&b.bytes()).unwrap()).unwrap_err();
+        // block_count is read first, then the loop keys; the next missing key
+        // must be named, whichever it is
+        assert!(e.0.contains("missing or mistyped inkling2_loop."), "{e}");
     }
 }

@@ -1051,6 +1051,8 @@ pub(crate) mod tests {
             loop_end: 1,
             passes: 1,
             gate_rank: 1,
+            context_length: 64,
+            slots: 1,
         }
     }
 
