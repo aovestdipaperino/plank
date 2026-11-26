@@ -702,3 +702,235 @@ fn unsloth_loop_tensors_equal_mainline_bit_for_bit() {
         wm.cfg.loop_end - wm.cfg.loop_start
     );
 }
+
+/// `v` as `[hidden, n]` columns, reordered so output column `j` is input
+/// column `from(j)`.
+fn permute_columns(v: &[f32], hidden: usize, from: impl Fn(usize) -> usize) -> Vec<f32> {
+    let n = v.len() / hidden;
+    (0..n)
+        .flat_map(|j| {
+            let s = from(j);
+            v[s * hidden..(s + 1) * hidden].iter().copied()
+        })
+        .collect()
+}
+
+#[test]
+fn permute_columns_moves_whole_columns() {
+    let v: Vec<f32> = (0..8u8).map(f32::from).collect(); // 4 columns of 2
+    assert_eq!(
+        permute_columns(&v, 2, |j| j ^ 1),
+        [2.0, 3.0, 0.0, 1.0, 6.0, 7.0, 4.0, 5.0]
+    );
+    assert_eq!(
+        permute_columns(&v, 2, |j| (j + 2) % 4),
+        [4.0, 5.0, 6.0, 7.0, 0.0, 1.0, 2.0, 3.0]
+    );
+}
+
+/// A wrong derivation of the unsloth message queries, for the
+/// discrimination check.
+#[derive(Clone, Copy, Debug)]
+enum WrongMapping {
+    /// K and V swapped (`loop_kv_res_query` columns `2c` and `2c+1`).
+    SwapKv,
+    /// Q and FFN swapped (`loop_res_query` columns `2c` and `2c+1`).
+    SwapQFfn,
+    /// Off by one core layer: layer `c` reads layer `c+1`'s columns (the last
+    /// wraps to the first), in both globals.
+    ShiftLayer,
+}
+
+/// The unsloth source with its two query globals reordered by a
+/// [`WrongMapping`]; every other tensor passes through.
+struct Remapped<'a> {
+    src: &'a GgufSource<'a>,
+    wrong: WrongMapping,
+    hidden: usize,
+}
+
+impl inkling_engine::reflayer0::WeightSource for Remapped<'_> {
+    fn rows(&self, n: &str, r: std::ops::Range<usize>) -> inkling_engine::Result<Vec<f32>> {
+        self.src.rows(n, r)
+    }
+    fn f32s(&self, n: &str) -> inkling_engine::Result<Vec<f32>> {
+        use inkling_engine::layout::{Global, global_name};
+        let v = self.src.f32s(n)?;
+        let res = n == global_name(Global::LoopResQuery);
+        let kv = n == global_name(Global::LoopKvResQuery);
+        let cols = v.len() / self.hidden;
+        Ok(match self.wrong {
+            WrongMapping::SwapKv if kv => permute_columns(&v, self.hidden, |j| j ^ 1),
+            WrongMapping::SwapQFfn if res => permute_columns(&v, self.hidden, |j| j ^ 1),
+            WrongMapping::ShiftLayer if res || kv => {
+                permute_columns(&v, self.hidden, |j| (j + 2) % cols)
+            }
+            _ => v,
+        })
+    }
+    fn expert_matmul(&self, p: &str, e: usize, x: &[f32]) -> inkling_engine::Result<Vec<f32>> {
+        self.src.expert_matmul(p, e, x)
+    }
+    fn expert_matmul_many(
+        &self,
+        p: &str,
+        e: usize,
+        xs: &[Vec<f32>],
+    ) -> inkling_engine::Result<Vec<Vec<f32>>> {
+        self.src.expert_matmul_many(p, e, xs)
+    }
+    fn ggml_type(&self, n: &str) -> Option<u32> {
+        self.src.ggml_type(n)
+    }
+    fn has(&self, n: &str) -> bool {
+        self.src.has(n)
+    }
+}
+
+/// Per prompt position, the bound on the unsloth logits' `rel_rms` against
+/// the mainline file's, both through the plain f32 scalar pass with the
+/// derived mapping: about 2x measured (2026-11-26). Measured, position
+/// 0..15: 2.602e-3 8.863e-3 5.251e-3 6.039e-3 1.063e-2 4.790e-3 2.921e-2
+/// 1.596e-2 3.090e-2 1.168e-2 2.457e-2 2.031e-2 2.746e-2 2.840e-2 5.958e-2
+/// 3.181e-2; argmax equal on all 16. Quantization noise (BF16 dense and
+/// NVFP4 experts against `Q8_0`): mainline alone is 2.98e-2 from llama.cpp
+/// at the last position, and the unsloth file 2.64e-2.
+const UNSLOTH_LOGITS_TOL: [f64; 16] = [
+    5.3e-3, 1.8e-2, 1.1e-2, 1.3e-2, 2.2e-2, 9.6e-3, 5.9e-2, 3.2e-2, 6.2e-2, 2.4e-2, 5.0e-2, 4.1e-2,
+    5.5e-2, 5.7e-2, 1.2e-1, 6.4e-2,
+];
+
+/// The early prompt positions, the only ones where a wrong mapping is told
+/// apart. From position 6 on the right mapping's own error is dominated by
+/// router near-tie flips (1.2e-2 to 6.0e-2), which hide a wrong mapping (the
+/// K/V swap measured 0.96x the right mapping at position 6, 1.37x at the
+/// last). This is NOT a general bound on how far a wrong mapping lands: the
+/// proof of the mapping is the bit-exact column test above, and these logits
+/// gates are consistency checks.
+const EARLY: std::ops::RangeInclusive<usize> = 0..=5;
+
+/// One `rel_rms` over the logits of positions [`EARLY`] concatenated (all
+/// six rows, one statistic), unsloth against mainline: the bound the right
+/// mapping must stay under and every [`WrongMapping`] must exceed by at
+/// least [`EARLY_MARGIN`]. Measured (2026-11-26): right mapping 6.171e-3,
+/// gate about 2x; K/V swapped 3.113e-2 (2.49x the gate), Q/FFN swapped
+/// 3.433e-2 (2.75x), shifted one layer 3.226e-2 (2.58x).
+///
+/// Chosen after seeing the per-position data, so reviewers can judge it:
+/// per position the wrong mappings overlap the right one's 2x bounds (Q/FFN
+/// swapped at position 1, 0.85x; shifted one layer at position 0, 0.84x),
+/// so no single position separates all of them, and the aggregate over the
+/// early positions was picked instead. Measured per position 0..=5
+/// (2026-11-26), `rel_rms` against mainline:
+/// right 2.602e-3 8.863e-3 5.251e-3 6.039e-3 1.063e-2 4.790e-3;
+/// K/V swapped 1.819e-2 3.461e-2 1.665e-2 2.281e-2 5.144e-2 4.413e-2;
+/// Q/FFN swapped 8.198e-3 1.534e-2 1.466e-2 2.546e-2 7.891e-2 4.251e-2;
+/// shifted one layer 4.474e-3 3.041e-2 2.575e-2 2.615e-2 5.517e-2 4.687e-2.
+const UNSLOTH_EARLY_TOL: f64 = 1.25e-2;
+
+/// How far above [`UNSLOTH_EARLY_TOL`] every wrong mapping must land.
+const EARLY_MARGIN: f64 = 1.5;
+
+/// The rows `EARLY` of `rows`, concatenated.
+fn early_rows(rows: &[Vec<f32>]) -> Vec<f32> {
+    rows[EARLY].concat()
+}
+
+/// The unsloth logits against mainline's: (A) agreement on every position
+/// with the derived mapping (per-position bound and argmax), and (B) over
+/// the early positions only, as one statistic, every [`WrongMapping`] lands
+/// at least [`EARLY_MARGIN`] times above the bound the right mapping meets.
+/// (B) is a consistency check limited to the early positions (see
+/// [`EARLY`]); the column test is the proof of the mapping.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_UNSLOTH_GGUF"]
+fn unsloth_logits_agree_with_mainline() {
+    let fx = Fixtures::load(&dir()).unwrap();
+    let (fm, wm) = open("INKLING_MAINLINE_GGUF");
+    let (fu, wu) = open("INKLING_UNSLOTH_GGUF");
+    let (sm, su) = (GgufSource::new(&fm), GgufSource::new(&fu));
+    let run = |cfg: &inkling_engine::InklingConfig,
+               src: &dyn inkling_engine::reflayer0::WeightSource| {
+        let m = RefModel::new(cfg, src, Emulate::default()).unwrap();
+        let mut st = State::new(cfg, 64).unwrap();
+        m.forward(&mut st, &fx.tokens, Want::All, None).unwrap()
+    };
+    // Per position: rel_rms against mainline and whether the argmax agrees.
+    let compare = |what: &str, got: &[Vec<f32>], want: &[Vec<f32>]| -> Vec<(f64, bool)> {
+        assert_eq!(got.len(), UNSLOTH_LOGITS_TOL.len(), "16 prompt positions");
+        let out: Vec<(f64, bool)> = got
+            .iter()
+            .zip(want)
+            .map(|(g, w)| (rel_rms(g, w), argmax(g) == argmax(w)))
+            .collect();
+        for (t, (e, same)) in out.iter().enumerate() {
+            println!(
+                "{what} position {t:2}: rel_rms {e:.3e} ({:.2}x the bound {:.1e}){}",
+                e / UNSLOTH_LOGITS_TOL[t],
+                UNSLOTH_LOGITS_TOL[t],
+                if *same { "" } else { "  ARGMAX DIFFERS" }
+            );
+        }
+        out
+    };
+    let a = run(&wm.cfg, &sm);
+    let early_a = early_rows(&a);
+    let b = run(&wu.cfg, &su);
+    let right = compare("unsloth", &b, &a);
+    let oracle = &fx.tensor("result_output").unwrap().data;
+    let (lb, la) = (b.last().unwrap(), a.last().unwrap());
+    println!(
+        "last position: unsloth vs mainline {:.3e}, unsloth vs llama.cpp {:.3e}, argmax {} / {}",
+        rel_rms(lb, la),
+        rel_rms(lb, oracle),
+        argmax(lb),
+        argmax(la)
+    );
+    let e_right = rel_rms(&early_rows(&b), &early_a);
+    println!(
+        "unsloth positions 0..=5 aggregate: {e_right:.3e} ({:.2}x the bound {UNSLOTH_EARLY_TOL:.1e})",
+        e_right / UNSLOTH_EARLY_TOL
+    );
+    let mut fails = Vec::new();
+    for (t, (e, same)) in right.iter().enumerate() {
+        if !same {
+            fails.push(format!("unsloth position {t}: argmax differs"));
+        }
+        if *e > UNSLOTH_LOGITS_TOL[t] {
+            fails.push(format!("unsloth position {t}: {e:.3e} over its bound"));
+        }
+    }
+    if e_right > UNSLOTH_EARLY_TOL {
+        fails.push(format!(
+            "unsloth positions 0..=5: {e_right:.3e} over the bound"
+        ));
+    }
+    let core = wu.cfg.loop_end - wu.cfg.loop_start;
+    assert_eq!(2 * core, 24, "two columns per core layer");
+    for wrong in [
+        WrongMapping::SwapKv,
+        WrongMapping::SwapQFfn,
+        WrongMapping::ShiftLayer,
+    ] {
+        let src = Remapped {
+            src: &su,
+            wrong,
+            hidden: wu.cfg.hidden,
+        };
+        let c = run(&wu.cfg, &src);
+        compare(&format!("{wrong:?}"), &c, &a);
+        let ew = rel_rms(&early_rows(&c), &early_a);
+        println!(
+            "{wrong:?} positions 0..=5 aggregate: {ew:.3e}, {:.2}x the bound, {:.2}x the right mapping",
+            ew / UNSLOTH_EARLY_TOL,
+            ew / e_right
+        );
+        if ew < EARLY_MARGIN * UNSLOTH_EARLY_TOL {
+            fails.push(format!(
+                "{wrong:?} positions 0..=5: {ew:.3e} is under {EARLY_MARGIN}x the bound, not \
+                 rejected with margin"
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}

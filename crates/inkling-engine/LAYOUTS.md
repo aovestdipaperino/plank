@@ -187,6 +187,42 @@ The two flips come from the attention half's BF16-against-`Q8_0` difference
 to 1.3e-2. The test asserts the same-input router agrees fully and that no
 token loses more than one expert.
 
+### Spec B Task 7: the unsloth message queries
+
+The unsloth file has no per-layer `loop_msg_query`. For core layer `c`
+(physical layer minus 6), Q is `loop_res_query[:, 2c]`, K is
+`loop_kv_res_query[:, 2c]`, V is `loop_kv_res_query[:, 2c+1]` and FFN is
+`loop_res_query[:, 2c+1]` (`loops::message_queries`).
+
+**The proof is the column test**
+(`forward_oracle.rs::unsloth_loop_tensors_equal_mainline_bit_for_bit`).
+On all 12 core layers, the 48 queries and the 144 control tensors are
+bit-identical to mainline's. Each mainline query column also matches
+exactly one of the 48 unsloth columns, and no two queries of a layer are
+equal.
+
+The logits gates (`unsloth_logits_agree_with_mainline`) are consistency
+checks, not the proof. Both files run through the plain f32 scalar pass:
+
+- **Agreement:** with the derived mapping, the unsloth logits are within
+  about 2x measured of mainline's at every one of the 16 prompt positions
+  (2.6e-3 at position 0 up to 5.96e-2 at position 14; 3.181e-2 at the
+  last, 2.640e-2 from llama.cpp), and argmax agrees on all 16.
+- **Discrimination:** over positions 0..=5 only, as one `rel_rms` of the
+  concatenated rows, the right mapping is 6.171e-3 (gate 1.25e-2). Each of
+  three wrong mappings must land at least 1.5x above that gate. Measured:
+  K/V swapped 3.113e-2 (2.49x), Q/FFN swapped 3.433e-2 (2.75x), shifted
+  one layer 3.226e-2 (2.58x).
+
+The discrimination is limited on purpose. From position 6 on, router
+near-tie flips dominate the right mapping's own error and hide a wrong one:
+the K/V swap is 0.96x the right mapping at position 6 and 1.37x at the
+last. Taken one position at a time, the early positions also overlap: Q/FFN
+swapped is 0.85x the per-position gate at position 1, and the one-layer
+shift 0.84x at position 0. The aggregate statistic was therefore chosen
+after seeing the per-position data. It is not a general bound on how far a
+wrong mapping lands.
+
 ## Regenerating the fixtures
 
 The fixtures in `tests/fixtures/` come from `tools/oracle_dump.cpp`, built
@@ -257,9 +293,9 @@ variables; each `real_files` test needs only the variable of its file.
 - **Loop tensors by layout.** A per-layout name table for the core layers'
   loop tensors: mainline `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}` and
   `loop_msg_query`, unsloth `loop_{attn,k,v,mlp}_{down,gain,forget}`.
-- **`loop_res_query` / `loop_kv_res_query`.** Global tensors in the unsloth
-  file only, with no mainline counterpart; their semantics, and how they relate to the mainline per-layer
-  `loop_msg_query`, must be derived in Spec B.
+- **`loop_res_query` / `loop_kv_res_query`.** Global tensors found only in
+  the unsloth file. Derived in Spec B Task 7 (above) as the mainline
+  per-layer `loop_msg_query` columns, two per core layer.
 - **Layers 1 and up.** Full-attention layers (the three input norms and the
   dynamic conv taps from `attn_{k,v}_conv_proj`), the residual-block depth
   mix with `attn_res_query`, and the looped core.
