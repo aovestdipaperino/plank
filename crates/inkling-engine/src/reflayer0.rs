@@ -10,6 +10,7 @@ use std::ops::Range;
 #[cfg(feature = "candle")]
 use flint_engine::file::GgufFile;
 
+use crate::config::InklingConfig;
 use crate::layout::{Global, LayerTensor, global_name, name};
 use crate::quant::GGML_Q8_0;
 #[cfg(feature = "candle")]
@@ -63,6 +64,13 @@ pub trait WeightSource {
     fn ggml_type(&self, _name: &str) -> Option<u32> {
         None
     }
+
+    /// Whether the source holds `name` at all, for the one optional tensor
+    /// (`exp_probs_b`). The default reads the tensor, so a source that can
+    /// answer without reading should override it.
+    fn has(&self, name: &str) -> bool {
+        self.f32s(name).is_ok()
+    }
 }
 
 /// llama.cpp CPU roundings to reproduce, for measuring how much of a
@@ -73,8 +81,11 @@ pub struct Emulate {
     /// Round-trip every activation multiplied with a `Q8_0` weight through
     /// `Q8_0`, as ggml's CPU `mul_mat` does (the weight's `vec_dot_type`).
     pub q8_activations: bool,
-    /// Round Q, K, V and the attention bias to f16, as llama.cpp's CPU flash
-    /// attention sees them (an f16 KV cache and an f16 mask).
+    /// Round K, V and the attention bias to f16, as llama.cpp's CPU flash
+    /// attention sees them: an f16 KV cache and the bias-plus-mask cast to
+    /// f16 (`kq_mask_rel_pos`). Q stays f32: at the fixtures' llama.cpp
+    /// commit F16's CPU `vec_dot_type` is F32 (`ggml_vec_dot_f16_f32`, which
+    /// widens K and sums in f32 on ARM).
     pub f16_attention: bool,
 }
 
@@ -187,6 +198,22 @@ impl WeightSource for GgufSource<'_> {
     fn ggml_type(&self, name: &str) -> Option<u32> {
         self.file.header.tensor(name).ok().map(|t| t.ggml_type)
     }
+
+    fn has(&self, name: &str) -> bool {
+        self.file.header.tensor(name).is_ok()
+    }
+}
+
+/// How many rows each clip actually shrank (factor < 1), so a test can tell
+/// whether a run exercised the clip at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClipCounts {
+    /// Of the `tokens * heads` Q rows.
+    pub q: usize,
+    /// Of the `tokens * kv_heads` K rows.
+    pub k: usize,
+    /// Of the `tokens * heads` relative-bias query rows.
+    pub rel: usize,
 }
 
 /// Layer 0's outputs, row-major in the flattening order of the matching ggml
@@ -211,6 +238,8 @@ pub struct Layer0Out {
     pub vcur: Vec<f32>,
     /// `[token][head][n_relative]`, after the clip.
     pub rcur: Vec<f32>,
+    /// Rows of `qcur`, `kcur` and `rcur` the clip shrank.
+    pub clipped: ClipCounts,
     /// `[head][token][kv]` over the `tokens.len()` live kv cells: ggml's
     /// `kq_b` without the padding cells. Masked cells hold `-sink[t, h]`, as
     /// in llama.cpp; the causal mask is applied only inside the softmax.
@@ -223,6 +252,29 @@ pub struct Layer0Out {
     pub ffn_out: Vec<f32>,
     /// `[token][hidden]`.
     pub l_out: Vec<f32>,
+}
+
+/// The post-clip Q, K, V and relative-bias rows that steps 6 to 8 read,
+/// laid out as in [`Layer0Out`].
+#[derive(Debug, Clone, Copy)]
+pub struct Qkvr<'a> {
+    pub qcur: &'a [f32],
+    pub kcur: &'a [f32],
+    pub vcur: &'a [f32],
+    pub rcur: &'a [f32],
+    /// A `[head][token][kv]` bias to use in place of the one built from
+    /// `rcur` and the sinks (for feeding llama.cpp's own `kq_b`); `None` in
+    /// the layer itself.
+    pub kq_b: Option<&'a [f32]>,
+}
+
+/// What [`attn0_from`] returns: the attention bias and the attention output
+/// (after the gate, `attn_output` and the post conv), laid out as in
+/// [`Layer0Out`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attn0Out {
+    pub kq_b: Vec<f32>,
+    pub attn_out: Vec<f32>,
 }
 
 /// `out[r] = sum_c m[r][c] * x[c]` for a `[rows][cols]` matrix.
@@ -256,16 +308,76 @@ fn rows_of(v: &[f32], width: usize) -> Vec<Vec<f32>> {
     v.chunks(width).map(<[f32]>::to_vec).collect()
 }
 
+/// Layer 0's attention shape for `t_n` tokens, checked once.
+#[derive(Debug, Clone, Copy)]
+struct Dims {
+    t_n: usize,
+    hid: usize,
+    heads: usize,
+    kv_heads: usize,
+    hd: usize,
+    n_rel: usize,
+    n_conv: usize,
+    /// The sliding window, which on a SWA layer is also the number of rows
+    /// of the relative-bias table (llama.cpp: `n_extent = n_swa` there).
+    extent: usize,
+}
+
+impl Dims {
+    fn new(cfg: &InklingConfig, t_n: usize) -> Result<Self> {
+        if t_n == 0 {
+            return Err(err("layer0 needs at least one token"));
+        }
+        let d = Self {
+            t_n,
+            hid: cfg.hidden,
+            heads: cfg.heads,
+            kv_heads: cfg.kv_heads,
+            hd: cfg.head_dim,
+            n_rel: cfg.n_relative,
+            n_conv: cfg.conv_len,
+            extent: cfg.sliding_window,
+        };
+        if [d.hid, d.heads, d.hd, d.n_rel, d.n_conv].contains(&0) {
+            return Err(err(
+                "hidden, heads, head_dim, n_relative and conv_len must be non-zero",
+            ));
+        }
+        if d.kv_heads == 0 || !d.heads.is_multiple_of(d.kv_heads) {
+            return Err(err(format!(
+                "{} heads do not group over {} kv heads",
+                d.heads, d.kv_heads
+            )));
+        }
+        // full-attention layers take three input norms and dynamic conv taps
+        if !cfg.swa.first().copied().unwrap_or(false) {
+            return Err(err("layer 0 is expected to be a sliding-window layer"));
+        }
+        if d.extent == 0 {
+            return Err(err("the sliding window is empty"));
+        }
+        Ok(d)
+    }
+
+    fn q_w(&self) -> usize {
+        self.heads * self.hd
+    }
+
+    fn kv_w(&self) -> usize {
+        self.kv_heads * self.hd
+    }
+}
+
 /// The weight source, the layer's config and the roundings to emulate.
 struct Ctx<'a> {
-    w: &'a Weights,
+    cfg: &'a InklingConfig,
     src: &'a dyn WeightSource,
     emu: Emulate,
 }
 
 impl Ctx<'_> {
     fn t0(&self, t: LayerTensor) -> String {
-        name(self.w.cfg.layout, 0, t)
+        name(self.cfg.layout, 0, t)
     }
 
     /// Whether the activation multiplied with `wname` is Q8_0-rounded.
@@ -347,6 +459,162 @@ fn mix(states: &[&[f32]], query: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Step 6: the relative bias gathered by distance minus the sink,
+/// `[head][token][kv]`. `table` is `[distance][n_rel]` for distances below
+/// the window; farther (and future) cells get only `-sink`.
+fn kq_bias(d: &Dims, table: &[f32], rcur: &[f32], sinks: &[f32]) -> Vec<f32> {
+    let (t_n, heads, n_rel) = (d.t_n, d.heads, d.n_rel);
+    let mut kq_b = vec![0.0f32; heads * t_n * t_n];
+    for t in 0..t_n {
+        for h in 0..heads {
+            let rr = &rcur[(t * heads + h) * n_rel..(t * heads + h + 1) * n_rel];
+            let sink = sinks[t * heads + h];
+            for kv in 0..t_n {
+                let bias = match t.checked_sub(kv) {
+                    Some(dist) if dist < d.extent => {
+                        dot(&table[dist * n_rel..(dist + 1) * n_rel], rr)
+                    }
+                    _ => 0.0,
+                };
+                kq_b[(h * t_n + t) * t_n + kv] = bias - sink;
+            }
+        }
+    }
+    kq_b
+}
+
+/// Step 7, weight free: causal sliding-window attention with a zero-logit
+/// sink. Token `t` attends to `kv` in `t - (extent - 1) ..= t`; the bias is
+/// added unscaled. Returns `[token][head][head_dim]`.
+#[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
+fn attend(d: &Dims, q: &[f32], k: &[f32], v: &[f32], bias: &[f32]) -> Vec<f32> {
+    let (t_n, heads, kv_heads, hd) = (d.t_n, d.heads, d.kv_heads, d.hd);
+    let group = heads / kv_heads;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut attn = vec![0.0f32; t_n * heads * hd];
+    for t in 0..t_n {
+        for h in 0..heads {
+            let kh = h / group;
+            let qv = &q[(t * heads + h) * hd..(t * heads + h + 1) * hd];
+            let lo = t.saturating_sub(d.extent - 1);
+            let mut scores: Vec<f32> = (lo..=t)
+                .map(|kv| {
+                    let kk = &k[(kv * kv_heads + kh) * hd..(kv * kv_heads + kh + 1) * hd];
+                    dot(qv, kk) * scale + bias[(h * t_n + t) * t_n + kv]
+                })
+                .collect();
+            softmax_with_sink(&mut scores);
+            let out = &mut attn[(t * heads + h) * hd..(t * heads + h + 1) * hd];
+            for (p, kv) in scores.iter().zip(lo..=t) {
+                let vv = &v[(kv * kv_heads + kh) * hd..(kv * kv_heads + kh + 1) * hd];
+                for (oi, vi) in out.iter_mut().zip(vv) {
+                    *oi += p * vi;
+                }
+            }
+        }
+    }
+    attn
+}
+
+/// Step 2: the attention input norm (one input for Q, K and V on a SWA layer).
+fn attn_input(cx: &Ctx<'_>, d: &Dims, x: &[Vec<f32>]) -> Result<Vec<Vec<f32>>> {
+    let attn_norm = cx.exact(LayerTensor::AttnNorm, d.hid)?;
+    Ok(x.iter()
+        .map(|r| {
+            let mut v = r.clone();
+            rms_norm(&mut v, Some(&attn_norm), cx.cfg.rms_eps);
+            v
+        })
+        .collect())
+}
+
+/// Steps 3 to 5's outputs, laid out as in [`Layer0Out`].
+struct Projected {
+    qcur: Vec<f32>,
+    kcur: Vec<f32>,
+    vcur: Vec<f32>,
+    rcur: Vec<f32>,
+    clipped: ClipCounts,
+}
+
+/// Steps 3 to 5: projections, convs, clips and the V norm.
+fn qkvr_stage(cx: &Ctx<'_>, d: &Dims, attn_in: &[Vec<f32>]) -> Result<Projected> {
+    let cfg = cx.cfg;
+    let (heads, hd, n_rel, n_conv) = (d.heads, d.hd, d.n_rel, d.n_conv);
+    let (q_w, kv_w) = (d.q_w(), d.kv_w());
+    let mut qcur = flat(cx.project(LayerTensor::AttnQ, q_w, attn_in)?);
+    let k_raw = flat(cx.project(LayerTensor::AttnK, kv_w, attn_in)?);
+    let v_raw = flat(cx.project(LayerTensor::AttnV, kv_w, attn_in)?);
+    let mut rcur = flat(cx.project(LayerTensor::AttnRel, n_rel * heads, attn_in)?);
+    let k_taps = cx.exact(LayerTensor::AttnKConv, kv_w * n_conv)?;
+    let v_taps = cx.exact(LayerTensor::AttnVConv, kv_w * n_conv)?;
+    let mut kcur = conv(&k_raw, kv_w, d.t_n, &k_taps, n_conv);
+    let mut vcur = conv(&v_raw, kv_w, d.t_n, &v_taps, n_conv);
+    let q_clip = cx.exact(LayerTensor::AttnQClip, q_w)?;
+    let rel_clip = cx.exact(LayerTensor::AttnRelClip, n_rel * heads)?;
+    let mut clipped = ClipCounts::default();
+    for (i, row) in qcur.chunks_mut(hd).enumerate() {
+        let h = i % heads;
+        if clip(row, Some(&q_clip[h * hd..(h + 1) * hd]), cfg.qk_clip) < 1.0 {
+            clipped.q += 1;
+        }
+    }
+    for row in kcur.chunks_mut(hd) {
+        if clip(row, None, cfg.qk_clip) < 1.0 {
+            clipped.k += 1;
+        }
+    }
+    for row in vcur.chunks_mut(hd) {
+        rms_norm(row, None, cfg.rms_eps);
+    }
+    for (i, row) in rcur.chunks_mut(n_rel).enumerate() {
+        let h = i % heads;
+        let scale = &rel_clip[h * n_rel..(h + 1) * n_rel];
+        if clip(row, Some(scale), cfg.relative_clip) < 1.0 {
+            clipped.rel += 1;
+        }
+    }
+    Ok(Projected {
+        qcur,
+        kcur,
+        vcur,
+        rcur,
+        clipped,
+    })
+}
+
+/// Steps 6 to 8: the bias (with the sink projection), the attention, the
+/// output gate, `attn_output` and the post conv. Shared by [`layer0_with`]
+/// and [`attn0_from`], so the isolated check runs the same code.
+fn attn_stage(cx: &Ctx<'_>, d: &Dims, attn_in: &[Vec<f32>], r: Qkvr<'_>) -> Result<Attn0Out> {
+    let (heads, hid, n_rel) = (d.heads, d.hid, d.n_rel);
+    let q_w = d.q_w();
+    let sinks = flat(cx.project(LayerTensor::AttnSinkProj, heads, attn_in)?);
+    let table = cx.exact(LayerTensor::AttnRelBias, n_rel * d.extent)?;
+    let kq_b = match r.kq_b {
+        Some(b) => b.to_vec(),
+        None => kq_bias(d, &table, r.rcur, &sinks),
+    };
+
+    let f16 = |v: &[f32]| -> Vec<f32> {
+        if cx.emu.f16_attention {
+            v.iter().map(|x| round_f16(*x)).collect()
+        } else {
+            v.to_vec()
+        }
+    };
+    let mut attn = attend(d, r.qcur, &f16(r.kcur), &f16(r.vcur), &f16(&kq_b));
+
+    let gate = flat(cx.project(LayerTensor::AttnGate, q_w, attn_in)?);
+    for (oi, g) in attn.iter_mut().zip(&gate) {
+        *oi *= sigmoid(*g);
+    }
+    let proj = flat(cx.project(LayerTensor::AttnOutput, hid, &rows_of(&attn, q_w))?);
+    let post_taps = cx.exact(LayerTensor::AttnPostConv, hid * d.n_conv)?;
+    let attn_out = conv(&proj, hid, d.t_n, &post_taps, d.n_conv);
+    Ok(Attn0Out { kq_b, attn_out })
+}
+
 /// Runs layer 0 over `tokens` (one sequence starting at position 0).
 ///
 /// # Errors
@@ -360,50 +628,28 @@ pub fn layer0(w: &Weights, src: &dyn WeightSource, tokens: &[i32]) -> Result<Lay
 ///
 /// # Errors
 /// As [`layer0`].
-#[expect(
-    clippy::too_many_lines,
-    reason = "one straight pass over the attention steps of the layer reads best unsplit"
-)]
-#[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
 pub fn layer0_with(
     w: &Weights,
     src: &dyn WeightSource,
     tokens: &[i32],
     emu: Emulate,
 ) -> Result<Layer0Out> {
-    let cx = Ctx { w, src, emu };
-    let cfg = &w.cfg;
-    let t_n = tokens.len();
-    if t_n == 0 {
-        return Err(err("layer0 needs at least one token"));
-    }
-    let hid = cfg.hidden;
-    let (heads, kv_heads, hd) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
-    if [hid, heads, hd, cfg.n_relative, cfg.conv_len].contains(&0) {
-        return Err(err(
-            "hidden, heads, head_dim, n_relative and conv_len must be non-zero",
-        ));
-    }
-    if kv_heads == 0 || heads % kv_heads != 0 {
-        return Err(err(format!(
-            "{heads} heads do not group over {kv_heads} kv heads"
-        )));
-    }
-    let group = heads / kv_heads;
-    let (q_w, kv_w) = (heads * hd, kv_heads * hd);
-    let n_rel = cfg.n_relative;
-    let n_conv = cfg.conv_len;
-    // full-attention layers take three input norms and dynamic conv taps
-    if !cfg.swa.first().copied().unwrap_or(false) {
-        return Err(err("layer 0 is expected to be a sliding-window layer"));
-    }
-    let extent = cfg.sliding_window;
-    if extent == 0 {
-        return Err(err("the sliding window is empty"));
-    }
+    run(&w.cfg, src, tokens, emu)
+}
+
+/// [`layer0_with`] over a bare config, so tests can run it on a synthetic one.
+fn run(
+    cfg: &InklingConfig,
+    src: &dyn WeightSource,
+    tokens: &[i32],
+    emu: Emulate,
+) -> Result<Layer0Out> {
+    let cx = Ctx { cfg, src, emu };
+    let d = Dims::new(cfg, tokens.len())?;
+    let hid = d.hid;
 
     // 1. embedding rows, then the token-embedding norm
-    let mut embd = Vec::with_capacity(t_n);
+    let mut embd = Vec::with_capacity(d.t_n);
     for &tok in tokens {
         let id = usize::try_from(tok)
             .ok()
@@ -432,109 +678,29 @@ pub fn layer0_with(
         .map(|r| r.iter().zip(&tok_norm_w).map(|(v, g)| v * g).collect())
         .collect();
 
-    // 2. the attention input norm (one input for Q, K and V on a SWA layer)
-    let attn_norm = cx.exact(LayerTensor::AttnNorm, hid)?;
-    let attn_in: Vec<Vec<f32>> = x
-        .iter()
-        .map(|r| {
-            let mut v = r.clone();
-            rms_norm(&mut v, Some(&attn_norm), cfg.rms_eps);
-            v
-        })
-        .collect();
+    // 2-5
+    let attn_in = attn_input(&cx, &d, &x)?;
+    let Projected {
+        qcur,
+        kcur,
+        vcur,
+        rcur,
+        clipped,
+    } = qkvr_stage(&cx, &d, &attn_in)?;
 
-    // 3-5. projections, convs, clips and the V norm
-    let mut qcur = flat(cx.project(LayerTensor::AttnQ, q_w, &attn_in)?);
-    let k_raw = flat(cx.project(LayerTensor::AttnK, kv_w, &attn_in)?);
-    let v_raw = flat(cx.project(LayerTensor::AttnV, kv_w, &attn_in)?);
-    let mut rcur = flat(cx.project(LayerTensor::AttnRel, n_rel * heads, &attn_in)?);
-    let sinks = flat(cx.project(LayerTensor::AttnSinkProj, heads, &attn_in)?);
-    let k_taps = cx.exact(LayerTensor::AttnKConv, kv_w * n_conv)?;
-    let v_taps = cx.exact(LayerTensor::AttnVConv, kv_w * n_conv)?;
-    let mut kcur = conv(&k_raw, kv_w, t_n, &k_taps, n_conv);
-    let mut vcur = conv(&v_raw, kv_w, t_n, &v_taps, n_conv);
-    let q_clip = cx.exact(LayerTensor::AttnQClip, q_w)?;
-    let rel_clip = cx.exact(LayerTensor::AttnRelClip, n_rel * heads)?;
-    for (i, row) in qcur.chunks_mut(hd).enumerate() {
-        let h = i % heads;
-        clip(row, Some(&q_clip[h * hd..(h + 1) * hd]), cfg.qk_clip);
-    }
-    for row in kcur.chunks_mut(hd) {
-        clip(row, None, cfg.qk_clip);
-    }
-    for row in vcur.chunks_mut(hd) {
-        rms_norm(row, None, cfg.rms_eps);
-    }
-    for (i, row) in rcur.chunks_mut(n_rel).enumerate() {
-        let h = i % heads;
-        clip(
-            row,
-            Some(&rel_clip[h * n_rel..(h + 1) * n_rel]),
-            cfg.relative_clip,
-        );
-    }
-
-    // 6. relative bias table (row `extent` is the zero pad) minus the sink,
-    //    gathered by distance
-    let rel_bias = cx.exact(LayerTensor::AttnRelBias, n_rel * extent)?;
-    let mut kq_b = vec![0.0f32; heads * t_n * t_n];
-    for t in 0..t_n {
-        for h in 0..heads {
-            let rr = &rcur[(t * heads + h) * n_rel..(t * heads + h + 1) * n_rel];
-            let sink = sinks[t * heads + h];
-            for kv in 0..t_n {
-                let bias = match t.checked_sub(kv) {
-                    Some(dist) if dist < extent => {
-                        dot(&rel_bias[dist * n_rel..(dist + 1) * n_rel], rr)
-                    }
-                    _ => 0.0,
-                };
-                kq_b[(h * t_n + t) * t_n + kv] = bias - sink;
-            }
-        }
-    }
-
-    // 7. attention with the zero-logit sink; the bias is not scaled
-    let f16 = |v: &[f32]| -> Vec<f32> {
-        if emu.f16_attention {
-            v.iter().map(|x| round_f16(*x)).collect()
-        } else {
-            v.to_vec()
-        }
-    };
-    let (qa, ka, va, ba) = (f16(&qcur), f16(&kcur), f16(&vcur), f16(&kq_b));
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut attn = vec![0.0f32; t_n * q_w];
-    for t in 0..t_n {
-        for h in 0..heads {
-            let kh = h / group;
-            let qv = &qa[(t * heads + h) * hd..(t * heads + h + 1) * hd];
-            let lo = t.saturating_sub(extent - 1);
-            let mut scores: Vec<f32> = (lo..=t)
-                .map(|kv| {
-                    let kk = &ka[(kv * kv_heads + kh) * hd..(kv * kv_heads + kh + 1) * hd];
-                    dot(qv, kk) * scale + ba[(h * t_n + t) * t_n + kv]
-                })
-                .collect();
-            softmax_with_sink(&mut scores);
-            let out = &mut attn[(t * heads + h) * hd..(t * heads + h + 1) * hd];
-            for (p, kv) in scores.iter().zip(lo..=t) {
-                let vv = &va[(kv * kv_heads + kh) * hd..(kv * kv_heads + kh + 1) * hd];
-                for (oi, vi) in out.iter_mut().zip(vv) {
-                    *oi += p * vi;
-                }
-            }
-        }
-    }
-
-    // 8. output gate, output projection, post conv
-    let gate = flat(cx.project(LayerTensor::AttnGate, q_w, &attn_in)?);
-    for (oi, g) in attn.iter_mut().zip(&gate) {
-        *oi *= sigmoid(*g);
-    }
-    let proj = flat(cx.project(LayerTensor::AttnOutput, hid, &rows_of(&attn, q_w))?);
-    let post_taps = cx.exact(LayerTensor::AttnPostConv, hid * n_conv)?;
-    let attn_out = conv(&proj, hid, t_n, &post_taps, n_conv);
+    // 6-8
+    let Attn0Out { kq_b, attn_out } = attn_stage(
+        &cx,
+        &d,
+        &attn_in,
+        Qkvr {
+            qcur: &qcur,
+            kcur: &kcur,
+            vcur: &vcur,
+            rcur: &rcur,
+            kq_b: None,
+        },
+    )?;
 
     // 9. layer 0 starts residual block 0: no residual add
     let ffn_inp = attn_out.clone();
@@ -542,11 +708,7 @@ pub fn layer0_with(
 
     // 10-13. the FFN half
     let ffn_out = ffn_stage(&cx, &x, &ffn_inp)?;
-    let l_out: Vec<f32> = ffn_inp
-        .iter()
-        .zip(&ffn_out)
-        .map(|(attn_in, b)| attn_in + b)
-        .collect();
+    let l_out: Vec<f32> = ffn_inp.iter().zip(&ffn_out).map(|(a, b)| a + b).collect();
 
     Ok(Layer0Out {
         inp_embd: flat(embd),
@@ -556,12 +718,68 @@ pub fn layer0_with(
         kcur,
         vcur,
         rcur,
+        clipped,
         kq_b,
         attn_out,
         ffn_inp,
         ffn_out,
         l_out,
     })
+}
+
+/// Layer 0's steps 6 to 8 alone, from the first residual block `x`
+/// (`[token][hidden]`, which the gate and sink projections read through the
+/// attention norm) and given post-clip Q, K, V and relative rows. Lets a test
+/// feed llama.cpp's own `Qcur`/`Kcur`/`Vcur`/`Rcur` to tell attention error
+/// from error carried in from the projections.
+///
+/// # Errors
+/// Inputs whose lengths do not match `x`'s token count and the config, a
+/// non-SWA layer 0, a missing tensor, or a tensor of the wrong size.
+pub fn attn0_from(
+    w: &Weights,
+    src: &dyn WeightSource,
+    x: &[f32],
+    r: Qkvr<'_>,
+    emu: Emulate,
+) -> Result<Attn0Out> {
+    attn_from_cfg(&w.cfg, src, x, r, emu)
+}
+
+fn attn_from_cfg(
+    cfg: &InklingConfig,
+    src: &dyn WeightSource,
+    x: &[f32],
+    r: Qkvr<'_>,
+    emu: Emulate,
+) -> Result<Attn0Out> {
+    let hid = cfg.hidden;
+    if hid == 0 || !x.len().is_multiple_of(hid) {
+        return Err(err(format!(
+            "attn0_from wants a [token][{hid}] x, got {} values",
+            x.len()
+        )));
+    }
+    let d = Dims::new(cfg, x.len() / hid)?;
+    let want = [
+        ("qcur", r.qcur.len(), d.t_n * d.q_w()),
+        ("kcur", r.kcur.len(), d.t_n * d.kv_w()),
+        ("vcur", r.vcur.len(), d.t_n * d.kv_w()),
+        ("rcur", r.rcur.len(), d.t_n * d.heads * d.n_rel),
+        (
+            "kq_b",
+            r.kq_b.map_or(d.heads * d.t_n * d.t_n, <[f32]>::len),
+            d.heads * d.t_n * d.t_n,
+        ),
+    ];
+    for (label, got, len) in want {
+        if got != len {
+            return Err(err(format!("{label} holds {got} values, want {len}")));
+        }
+    }
+    let cx = Ctx { cfg, src, emu };
+    let attn_in = attn_input(&cx, &d, &rows_of(x, hid))?;
+    attn_stage(&cx, &d, &attn_in, r)
 }
 
 /// Layer 0's FFN half alone: `ffn_out` from the first residual block `x`
@@ -578,11 +796,19 @@ pub fn ffn0(
     ffn_inp: &[f32],
     emu: Emulate,
 ) -> Result<Vec<f32>> {
-    ffn_stage(&Ctx { w, src, emu }, x, ffn_inp)
+    ffn_stage(
+        &Ctx {
+            cfg: &w.cfg,
+            src,
+            emu,
+        },
+        x,
+        ffn_inp,
+    )
 }
 
 fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
-    let c = &cx.w.cfg;
+    let c = cx.cfg;
     let hid = c.hidden;
     if x.len() != ffn_inp.len() || hid == 0 || !x.len().is_multiple_of(hid) {
         return Err(err(format!(
@@ -606,9 +832,17 @@ fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
         })
         .collect();
 
-    // 11. router
+    // 11. router. `exp_probs_b` is optional in llama.cpp
+    //     (`TENSOR_NOT_REQUIRED`) and `route` counts a missing entry as 0, so
+    //     an absent tensor means the unbiased router, the same as all zeros.
+    //     A tensor that is present must still hold one value per expert.
     let router = cx.project(LayerTensor::FfnGateInp, c.experts, &hs)?;
-    let bias = cx.exact(LayerTensor::ExpProbsBias, c.experts)?;
+    let bias_name = cx.t0(LayerTensor::ExpProbsBias);
+    let bias = if cx.src.has(&bias_name) {
+        cx.exact_named(&bias_name, c.experts)?
+    } else {
+        Vec::new()
+    };
     let picks: Vec<Vec<(usize, f32)>> = router
         .iter()
         .map(|l| route(l, &bias, c.experts_used, c.weights_scale))
@@ -675,4 +909,379 @@ fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
     // 13. the post conv
     let ffn_taps = cx.exact(LayerTensor::FfnPostConv, hid * n_conv)?;
     Ok(conv(&moe, hid, t_n, &ffn_taps, n_conv))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::config::Layout;
+
+    /// Tensors as `(dims with ne0 first, values)`, in memory.
+    struct Synth {
+        t: HashMap<String, (Vec<usize>, Vec<f32>)>,
+    }
+
+    impl Synth {
+        fn get(&self, name: &str) -> Result<&(Vec<usize>, Vec<f32>)> {
+            self.t
+                .get(name)
+                .ok_or_else(|| err(format!("no tensor {name}")))
+        }
+
+        fn set(&mut self, name: &str, dims: &[usize], v: Vec<f32>) {
+            assert_eq!(dims.iter().product::<usize>(), v.len(), "{name}");
+            self.t.insert(name.to_owned(), (dims.to_vec(), v));
+        }
+
+        fn set0(&mut self, t: LayerTensor, dims: &[usize], v: Vec<f32>) {
+            self.set(&name(Layout::Mainline, 0, t), dims, v);
+        }
+    }
+
+    impl WeightSource for Synth {
+        fn rows(&self, name: &str, rows: Range<usize>) -> Result<Vec<f32>> {
+            let (dims, data) = self.get(name)?;
+            let cols = dims[0];
+            data.get(rows.start * cols..rows.end * cols)
+                .map(<[f32]>::to_vec)
+                .ok_or_else(|| err(format!("{name}: rows {rows:?} out of range")))
+        }
+
+        fn f32s(&self, name: &str) -> Result<Vec<f32>> {
+            Ok(self.get(name)?.1.clone())
+        }
+
+        fn expert_matmul(&self, prefix: &str, expert: usize, x: &[f32]) -> Result<Vec<f32>> {
+            let (dims, data) = self.get(&format!("{prefix}.weight"))?;
+            let [cols, rows, experts] = dims[..] else {
+                return Err(err("want a 3-D expert tensor"));
+            };
+            if expert >= experts || x.len() != cols {
+                return Err(err("expert or input out of range"));
+            }
+            let m = &data[expert * rows * cols..(expert + 1) * rows * cols];
+            Ok(matvec(m, rows, cols, x))
+        }
+
+        fn has(&self, name: &str) -> bool {
+            self.t.contains_key(name)
+        }
+    }
+
+    /// A tiny SWA layer 0: hidden 4, two heads of width 2 over one kv head,
+    /// two relative channels, two experts (one used), conv length 2. The
+    /// clip thresholds are high enough that nothing clips by default.
+    fn tiny_cfg() -> InklingConfig {
+        InklingConfig {
+            layout: Layout::Mainline,
+            physical_layers: 1,
+            hidden: 4,
+            heads: 2,
+            kv_heads: 1,
+            head_dim: 2,
+            experts: 2,
+            experts_used: 1,
+            expert_ffn: 2,
+            vocab_padded: 4,
+            vocab: 4,
+            rms_eps: 1e-6,
+            qk_clip: 100.0,
+            relative_clip: 50.0,
+            n_relative: 2,
+            relative_extent: 8,
+            sliding_window: 8,
+            swa: vec![true],
+            conv_len: 2,
+            attn_res_block: 1,
+            situ_beta: 4.0,
+            situ_linear_beta: 25.0,
+            weights_scale: 1.0,
+            softcap: 30.0,
+            log_scale_floor: 8192,
+            log_scale_alpha: 0.1,
+            loop_start: 0,
+            loop_end: 1,
+            passes: 1,
+            gate_rank: 1,
+        }
+    }
+
+    /// Small deterministic values in [-0.5, 0.5].
+    #[expect(clippy::cast_precision_loss, reason = "tiny indices")]
+    fn vals(n: usize, salt: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| ((i * 37 + salt * 11) % 17) as f32 / 16.0 - 0.5)
+            .collect()
+    }
+
+    /// Every tensor layer 0 reads, sized from `c`: norm and clip weights are
+    /// ones, the rest small deterministic values.
+    fn synth(c: &InklingConfig) -> Synth {
+        use LayerTensor as T;
+        let (hid, q_w, kv_w) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let (n_rel, heads, n_conv, ex, ff) =
+            (c.n_relative, c.heads, c.conv_len, c.experts, c.expert_ffn);
+        let mut s = Synth { t: HashMap::new() };
+        s.set(
+            global_name(Global::TokenEmbd),
+            &[hid, c.vocab_padded],
+            vals(hid * c.vocab_padded, 1),
+        );
+        s.set(global_name(Global::TokenEmbdNorm), &[hid], vec![1.0; hid]);
+        let ones = [
+            (T::AttnNorm, hid),
+            (T::FfnNorm, hid),
+            (T::AttnQClip, q_w),
+            (T::AttnRelClip, n_rel * heads),
+        ];
+        for (t, n) in ones {
+            s.set0(t, &[n], vec![1.0; n]);
+        }
+        let mats = [
+            (T::AttnQ, hid, q_w),
+            (T::AttnK, hid, kv_w),
+            (T::AttnV, hid, kv_w),
+            (T::AttnRel, hid, n_rel * heads),
+            (T::AttnSinkProj, hid, heads),
+            (T::AttnGate, hid, q_w),
+            (T::AttnOutput, q_w, hid),
+            (T::FfnGateInp, hid, ex),
+        ];
+        for (salt, (t, cols, rows)) in mats.into_iter().enumerate() {
+            s.set0(t, &[cols, rows], vals(cols * rows, salt + 2));
+        }
+        let vecs = [
+            (T::AttnKConv, kv_w * n_conv),
+            (T::AttnVConv, kv_w * n_conv),
+            (T::AttnPostConv, hid * n_conv),
+            (T::AttnRelBias, n_rel * c.sliding_window),
+            (T::FfnResQuery, hid),
+            (T::ExpProbsBias, ex),
+            (T::FfnPostConv, hid * n_conv),
+        ];
+        for (salt, (t, n)) in vecs.into_iter().enumerate() {
+            s.set0(t, &[n], vals(n, salt + 20));
+        }
+        s.set0(
+            T::FfnGateUpExps,
+            &[hid, 2 * ff, ex],
+            vals(hid * 2 * ff * ex, 30),
+        );
+        s.set0(T::FfnDownExps, &[ff, hid, ex], vals(ff * hid * ex, 31));
+        s
+    }
+
+    fn close(a: &[f32], b: &[f32], tol: f32) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
+    }
+
+    #[test]
+    fn mix_weights_the_normalised_states_by_a_softmax_of_scaled_scores() {
+        // [3, 0] and [0, 4] normalise to [sqrt 2, 0] and [0, sqrt 2]; with
+        // the 1/sqrt(2) scale the scores are q0 and q1, so q = [ln 3, 0]
+        // weights them 3/4 and 1/4
+        let out = mix(&[&[3.0, 0.0], &[0.0, 4.0]], &[3f32.ln(), 0.0]);
+        let r2 = 2f32.sqrt();
+        assert!(close(&out, &[0.75 * r2, 0.25 * r2], 1e-5), "{out:?}");
+    }
+
+    #[test]
+    fn matvec_multiplies_each_row_with_the_input() {
+        let m = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_eq!(matvec(&m, 3, 2, &[2.0, 1.0]), vec![4.0, 10.0, 16.0]);
+    }
+
+    fn one_channel(t_n: usize, extent: usize) -> Dims {
+        Dims {
+            t_n,
+            hid: 1,
+            heads: 1,
+            kv_heads: 1,
+            hd: 1,
+            n_rel: 1,
+            n_conv: 1,
+            extent,
+        }
+    }
+
+    #[test]
+    fn attend_with_a_window_of_two_sees_only_the_last_two_tokens() {
+        // zero logits everywhere: each visible kv and the sink weigh the same
+        let v = [1.0f32, 2.0, 3.0, 4.0];
+        let (q, bias) = ([0.0f32; 4], [0.0f32; 16]);
+        let out = attend(&one_channel(4, 2), &q, &v, &v, &bias);
+        assert!(
+            close(&out, &[0.5, 1.0, 5.0 / 3.0, 7.0 / 3.0], 1e-6),
+            "{out:?}"
+        );
+        // the whole prompt in the window: token 3 averages all four
+        let out = attend(&one_channel(4, 4), &q, &v, &v, &bias);
+        assert!((out[3] - 2.0).abs() < 1e-6, "{out:?}");
+    }
+
+    #[test]
+    fn kq_bias_gathers_by_distance_and_leaves_far_cells_with_only_the_sink() {
+        // window 2: distance 0 -> 10 * r, distance 1 -> 20 * r, farther or
+        // future -> 0; then minus the token's sink
+        let d = one_channel(3, 2);
+        let b = kq_bias(&d, &[10.0, 20.0], &[1.0, 2.0, 3.0], &[0.5, 1.0, 1.5]);
+        #[rustfmt::skip]
+        let want = [
+            10.0 - 0.5, -0.5, -0.5,
+            40.0 - 1.0, 20.0 - 1.0, -1.0,
+            -1.5, 60.0 - 1.5, 30.0 - 1.5,
+        ];
+        assert_eq!(b, want);
+    }
+
+    #[test]
+    fn layer0_window_of_two_changes_only_the_tokens_past_it() {
+        let wide = tiny_cfg();
+        let mut narrow = tiny_cfg();
+        narrow.sliding_window = 2;
+        let mut src_w = synth(&wide);
+        let mut src_n = synth(&narrow);
+        // a zero relative table so the two configs differ only in the window
+        src_w.set0(LayerTensor::AttnRelBias, &[2 * 8], vec![0.0; 16]);
+        src_n.set0(LayerTensor::AttnRelBias, &[2 * 2], vec![0.0; 4]);
+        let toks = [0, 1, 2, 3];
+        let a = run(&wide, &src_w, &toks, Emulate::default()).unwrap();
+        let b = run(&narrow, &src_n, &toks, Emulate::default()).unwrap();
+        assert_eq!(a.qcur, b.qcur);
+        // tokens 0 and 1 see at most two kv cells either way (post conv
+        // reaches one token back, still inside)
+        assert_eq!(a.attn_out[..8], b.attn_out[..8]);
+        for t in 2..4 {
+            assert!(
+                !close(
+                    &a.attn_out[t * 4..t * 4 + 4],
+                    &b.attn_out[t * 4..t * 4 + 4],
+                    1e-6
+                ),
+                "token {t} should lose kv cells under a window of 2"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_embedding_gives_all_zero_outputs() {
+        let c = tiny_cfg();
+        let mut s = synth(&c);
+        s.set(global_name(Global::TokenEmbd), &[4, 4], vec![0.0; 16]);
+        let out = run(&c, &s, &[0, 3], Emulate::default()).unwrap();
+        // a zero row normalises to zero, so every projection, the sinks, the
+        // attention, the router input and the experts stay at zero
+        let fields = [
+            &out.x,
+            &out.qcur,
+            &out.kcur,
+            &out.vcur,
+            &out.rcur,
+            &out.kq_b,
+            &out.attn_out,
+            &out.ffn_out,
+            &out.l_out,
+        ];
+        for f in fields {
+            assert!(f.iter().all(|v| *v == 0.0), "{f:?}");
+        }
+        assert_eq!(out.clipped, ClipCounts::default());
+        assert_eq!(out.kq_b.len(), 2 * 2 * 2);
+    }
+
+    #[test]
+    fn clip_thresholds_and_per_head_scales_reach_the_right_rows() {
+        let mut c = tiny_cfg();
+        // distinct thresholds, so swapping them fails
+        c.qk_clip = 1.5;
+        c.relative_clip = 0.75;
+        let mut s = synth(&c);
+        // positive embeddings and constant weights: every raw row is large
+        let embd: Vec<f32> = (0..16u8).map(|i| 1.0 + f32::from(i)).collect();
+        s.set(global_name(Global::TokenEmbd), &[4, 4], embd);
+        s.set0(LayerTensor::AttnQ, &[4, 4], vec![10.0; 16]);
+        s.set0(LayerTensor::AttnK, &[4, 2], vec![10.0; 8]);
+        s.set0(LayerTensor::AttnRel, &[4, 4], vec![10.0; 16]);
+        s.set0(LayerTensor::AttnKConv, &[4], vec![0.0; 4]);
+        // head 0 keeps its Q rows, head 1's scale zeroes them (factor 1)
+        s.set0(LayerTensor::AttnQClip, &[4], vec![1.0, 1.0, 0.0, 0.0]);
+        let out = run(&c, &s, &[0, 1, 2], Emulate::default()).unwrap();
+        let norm = |r: &[f32]| r.iter().map(|v| v * v).sum::<f32>().sqrt();
+        for t in 0..3 {
+            let q = &out.qcur[t * 4..t * 4 + 4];
+            assert!((norm(&q[..2]) - 1.5).abs() < 1e-4, "{q:?}");
+            assert_eq!(&q[2..], &[0.0, 0.0]);
+            assert!((norm(&out.kcur[t * 2..t * 2 + 2]) - 1.5).abs() < 1e-4);
+            for h in 0..2 {
+                let r = &out.rcur[(t * 2 + h) * 2..(t * 2 + h + 1) * 2];
+                assert!((norm(r) - 0.75).abs() < 1e-4, "{r:?}");
+            }
+        }
+        assert_eq!(out.clipped, ClipCounts { q: 3, k: 3, rel: 6 });
+    }
+
+    #[test]
+    fn layer0_reports_bad_configs_and_tokens_as_errors() {
+        let c = tiny_cfg();
+        let s = synth(&c);
+        let e = |c: &InklingConfig, toks: &[i32]| run(c, &s, toks, Emulate::default()).unwrap_err();
+        let mut full = c.clone();
+        full.swa[0] = false;
+        assert!(e(&full, &[0]).0.contains("sliding-window"));
+        let mut zero = c.clone();
+        zero.hidden = 0;
+        assert!(e(&zero, &[0]).0.contains("non-zero"));
+        let mut zero = c.clone();
+        zero.head_dim = 0;
+        assert!(e(&zero, &[0]).0.contains("non-zero"));
+        let mut empty = c.clone();
+        empty.sliding_window = 0;
+        assert!(e(&empty, &[0]).0.contains("window"));
+        assert!(e(&c, &[4]).0.contains("token 4"));
+        assert!(e(&c, &[-1]).0.contains("token -1"));
+        assert!(e(&c, &[]).0.contains("at least one token"));
+    }
+
+    #[test]
+    fn a_missing_exp_probs_b_is_the_unbiased_router_and_a_short_one_an_error() {
+        let c = tiny_cfg();
+        let bias = name(Layout::Mainline, 0, LayerTensor::ExpProbsBias);
+        let mut zeros = synth(&c);
+        zeros.set(&bias, &[2], vec![0.0; 2]);
+        let mut missing = synth(&c);
+        missing.t.remove(&bias);
+        let toks = [0, 1, 2];
+        let a = run(&c, &zeros, &toks, Emulate::default()).unwrap();
+        let b = run(&c, &missing, &toks, Emulate::default()).unwrap();
+        assert_eq!(a.ffn_out, b.ffn_out);
+        let mut short = synth(&c);
+        short.set(&bias, &[1], vec![0.0]);
+        let e = run(&c, &short, &toks, Emulate::default()).unwrap_err();
+        assert!(e.0.contains("exp_probs_b"), "{e}");
+    }
+
+    #[test]
+    fn attn_from_given_rows_runs_the_same_steps_as_the_layer() {
+        let cfg = tiny_cfg();
+        let src = synth(&cfg);
+        let out = run(&cfg, &src, &[2, 0, 1], Emulate::default()).unwrap();
+        let rows = Qkvr {
+            qcur: &out.qcur,
+            kcur: &out.kcur,
+            vcur: &out.vcur,
+            rcur: &out.rcur,
+            kq_b: None,
+        };
+        let got = attn_from_cfg(&cfg, &src, &out.x, rows, Emulate::default()).unwrap();
+        assert_eq!(got.attn_out, out.attn_out);
+        assert_eq!(got.kq_b, out.kq_b);
+        let short = Qkvr {
+            vcur: &out.vcur[1..],
+            ..rows
+        };
+        let e = attn_from_cfg(&cfg, &src, &out.x, short, Emulate::default()).unwrap_err();
+        assert!(e.0.contains("vcur"), "{e}");
+    }
 }

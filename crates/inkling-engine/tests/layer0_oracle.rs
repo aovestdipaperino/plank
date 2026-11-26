@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 
 use flint_engine::file::GgufFile;
 use inkling_engine::fixture::{Fixtures, rel_rms};
-use inkling_engine::reflayer0::{Emulate, GgufSource, Layer0Out, ffn0, layer0, layer0_with};
+use inkling_engine::reflayer0::{
+    ClipCounts, Emulate, GgufSource, Layer0Out, Qkvr, WeightSource, attn0_from, ffn0, layer0,
+    layer0_with,
+};
 use inkling_engine::weights::Weights;
 
 fn fixtures() -> Fixtures {
@@ -46,6 +49,17 @@ fn kq_b_views(fx: &Fixtures, got: &[f32]) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
         }
     }
     (live, want_c, got_c)
+}
+
+/// The fixture's live `kq_b` cells as `[head][token][kv]`.
+fn live_kq_b(fx: &Fixtures) -> Vec<f32> {
+    let t = fx.tensor("kq_b-0").unwrap();
+    let [cells, tokens, heads] = t.dims[..] else {
+        panic!("kq_b-0 dims {:?}", t.dims)
+    };
+    (0..heads * tokens)
+        .flat_map(|row| t.data[row * cells..row * cells + tokens].iter().copied())
+        .collect()
 }
 
 /// Every compared stage with its `rel_rms` against the fixture.
@@ -107,7 +121,7 @@ fn fixtures_are_self_consistent() {
 ///   `attn_out`/`ffn_inp` 5.20e-3, `ffn_out` 8.70e-3, `l_out` 6.79e-3.
 /// The gap is llama.cpp's rounding, not the math: see
 /// `llama_cpp_roundings_explain_the_gap`, which reproduces those roundings and
-/// gets the projections to ~1e-4 and an FFN fed llama.cpp's own input to ~3e-5.
+/// gets everything through `attn_out` to ~2e-7 and `ffn_out` to ~3e-5.
 const TOL: [(&str, f64); 13] = [
     ("inp_embd", 1e-6),
     ("tok_norm_out", 1e-6),
@@ -125,24 +139,27 @@ const TOL: [(&str, f64); 13] = [
 ];
 
 /// Ceilings with llama.cpp's roundings emulated (`Emulate` all on), each
-/// about 2x the measured value. Measured: `Qcur` 1.42e-4, `Kcur` 1.36e-4,
-/// `Vcur` 8.99e-5, `Rcur` 4.27e-5, `kq_b` 2.55e-5 / 2.69e-5, `attn_out` 6.46e-4,
-/// `ffn_out` from llama.cpp's `ffn_inp` 2.67e-5. The whole-layer `ffn_out`
-/// (4.24e-3) is not gated here: once its input differs from llama.cpp's by
-/// even 6e-4 the `Q8_0` rounding of the expert inputs no longer lines up, so it
-/// falls back to plain `Q8_0` noise.
-const TOL_EMULATED: [(&str, f64); 11] = [
+/// about 2x the measured value. Measured: `Qcur` 1.50e-7, `Kcur` 1.57e-7,
+/// `Vcur` 1.29e-7, `Rcur` 1.25e-7, `kq_b` 1.45e-7 / 1.58e-7, `attn_out` 1.52e-7,
+/// `ffn_out` 2.67e-5, `l_out` 1.98e-5, `ffn_out` from llama.cpp's `ffn_inp`
+/// 2.67e-5. Everything up to `attn_out` is bit-close (f32 rounding); the FFN
+/// keeps a 2.7e-5 residual, concentrated on token 6 (1.2e-4) and carried to the
+/// next tokens by the post conv, whether fed our `ffn_inp` or llama.cpp's.
+/// Platform dependent: the emulation reproduces an ARM CPU run.
+const TOL_EMULATED: [(&str, f64); 13] = [
     ("inp_embd", 1e-6),
     ("tok_norm_out", 1e-6),
-    ("Qcur-0", 3e-4),
-    ("Kcur-0", 3e-4),
-    ("Vcur-0", 2e-4),
-    ("Rcur-0", 1e-4),
-    ("kq_b-0 (all live cells)", 6e-5),
-    ("kq_b-0 (causal cells)", 6e-5),
-    ("attn_out-0", 1.3e-3),
-    ("ffn_inp-0", 1.3e-3),
-    ("ffn_out-0 from llama.cpp's ffn_inp", 6e-5),
+    ("Qcur-0", 3e-7),
+    ("Kcur-0", 3.2e-7),
+    ("Vcur-0", 2.6e-7),
+    ("Rcur-0", 2.5e-7),
+    ("kq_b-0 (all live cells)", 2.9e-7),
+    ("kq_b-0 (causal cells)", 3.2e-7),
+    ("attn_out-0", 3.1e-7),
+    ("ffn_inp-0", 3.1e-7),
+    ("ffn_out-0", 5.4e-5),
+    ("l_out-0", 4e-5),
+    ("ffn_out-0 from llama.cpp's ffn_inp", 5.4e-5),
 ];
 
 /// Runs layer 0 with `emu` and checks every stage named in `tol`, printing
@@ -200,5 +217,129 @@ fn llama_cpp_roundings_explain_the_gap() {
             f16_attention: true,
         },
         &TOL_EMULATED,
+    );
+}
+
+/// Rows of a fixture tensor whose L2 norm sits at `threshold` (to 1e-4
+/// relative): the rows llama.cpp's clip shrank, since a clipped row leaves
+/// with norm `threshold * n / (n + 1e-6)` and an unclipped one below it.
+fn clipped_rows(data: &[f32], width: usize, threshold: f32) -> (usize, f32) {
+    let mut n = 0;
+    let mut max_ratio = 0.0f32;
+    for row in data.chunks(width) {
+        let norm = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+        max_ratio = max_ratio.max(norm / threshold);
+        if norm >= threshold * (1.0 - 1e-4) {
+            n += 1;
+        }
+    }
+    (n, max_ratio)
+}
+
+/// How much of the fixture the clip covers. If no row were clipped, a wrong
+/// clip constant would pass every other oracle check, so the model-free
+/// tests in `refops` and `reflayer0` pin the clip on synthetic rows; this
+/// test asserts that the reference clips exactly the rows llama.cpp did and
+/// prints how many that is.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn clip_coverage_matches_llama_cpp() {
+    let fx = fixtures();
+    let (file, w) = open();
+    let src = GgufSource::new(&file);
+    let out = layer0(&w, &src, &fx.tokens).unwrap();
+    let cfg = &w.cfg;
+    let rows = |name: &str, width: usize, threshold: f32| {
+        clipped_rows(&fx.tensor(name).unwrap().data, width, threshold)
+    };
+    let (q, q_max) = rows("Qcur-0", cfg.head_dim, cfg.qk_clip);
+    let (k, k_max) = rows("Kcur-0", cfg.head_dim, cfg.qk_clip);
+    let (rel, rel_max) = rows("Rcur-0", cfg.n_relative, cfg.relative_clip);
+    let tokens = fx.tokens.len();
+    println!(
+        "clipped rows (ours / llama.cpp): Q {}/{q} of {}, K {}/{k} of {}, Rel {}/{rel} of {}",
+        out.clipped.q,
+        tokens * cfg.heads,
+        out.clipped.k,
+        tokens * cfg.kv_heads,
+        out.clipped.rel,
+        tokens * cfg.heads
+    );
+    println!(
+        "largest post-clip norm / threshold in the fixture: Q {q_max:.4}, K {k_max:.4}, Rel {rel_max:.4}"
+    );
+    assert_eq!(out.clipped, ClipCounts { q, k, rel });
+}
+
+/// Steps 6 to 8 fed llama.cpp's own post-clip `Qcur`/`Kcur`/`Vcur`/`Rcur`,
+/// with `x` rebuilt exactly from the fixture `tok_norm_out` (which matches at
+/// 0). Measured `rel_rms` of `attn_out` (which includes the post conv)
+/// against the fixture, by emulation: plain 4.54e-3; `Q8_0` activations
+/// 1.06e-3; + f16 K/V/mask 6.80e-7; the same with llama.cpp's own `kq_b`
+/// 6.80e-7. Gate: about 2x the fully emulated value.
+const ATTN_ISOLATED_TOL: f64 = 1.4e-6;
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn attention_from_llama_cpp_inputs_matches() {
+    let fx = fixtures();
+    let (file, w) = open();
+    let src = GgufSource::new(&file);
+    let hid = w.cfg.hidden;
+    let norm_w = src.f32s("token_embd_norm.weight").unwrap();
+    let x: Vec<f32> = fx
+        .tensor("tok_norm_out")
+        .unwrap()
+        .data
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v * norm_w[i % hid])
+        .collect();
+    let data = |name: &str| &fx.tensor(name).unwrap().data;
+    let rows = Qkvr {
+        qcur: data("Qcur-0"),
+        kcur: data("Kcur-0"),
+        vcur: data("Vcur-0"),
+        rcur: data("Rcur-0"),
+        kq_b: None,
+    };
+    let live = live_kq_b(&fx);
+    let want = data("attn_out-0");
+    let full = Emulate {
+        q8_activations: true,
+        f16_attention: true,
+    };
+    let q8_only = Emulate {
+        q8_activations: true,
+        ..Emulate::default()
+    };
+    let fixture_bias = Qkvr {
+        kq_b: Some(&live),
+        ..rows
+    };
+    let runs = [
+        ("plain", Emulate::default(), rows),
+        ("q8", q8_only, rows),
+        ("q8 + f16 K/V/mask", full, rows),
+        ("q8 + f16, llama.cpp's own kq_b", full, fixture_bias),
+    ];
+    let mut last = f64::INFINITY;
+    for (label, emu, rows) in runs {
+        let got = attn0_from(&w, &src, &x, rows, emu).unwrap();
+        let (_, want_c, got_c) = kq_b_views(&fx, &got.kq_b);
+        last = rel_rms(&got.attn_out, want);
+        println!(
+            "{label}: attn_out {last:.3e}, kq_b (causal) {:.3e}",
+            rel_rms(&got_c, &want_c)
+        );
+        let pt: Vec<String> = per_token(&got.attn_out, want, hid)
+            .iter()
+            .map(|e| format!("{e:.1e}"))
+            .collect();
+        println!("  attn_out per token: {}", pt.join(" "));
+    }
+    assert!(
+        last <= ATTN_ISOLATED_TOL,
+        "attention fed llama.cpp's inputs differs by {last:.3e} (> {ATTN_ISOLATED_TOL:.1e})"
     );
 }

@@ -6,9 +6,13 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// Sum of squares in f64, so long rows do not lose precision.
+/// Sum of squares accumulated in f64, so long rows do not lose precision.
+/// Each square is taken in f32 first, as ggml's CPU `rms_norm` does
+/// (`sum += (ggml_float)(x*x)`): squaring in f64 instead moves the norm by an
+/// ulp now and then, which was enough to flip one `Q8_0` activation code of
+/// the attention input on two fixture tokens (see the task 6 report).
 fn sum_sq(x: &[f32]) -> f64 {
-    x.iter().map(|v| f64::from(*v).powi(2)).sum()
+    x.iter().map(|v| f64::from(v * v)).sum()
 }
 
 /// RMS norm of one row in place, then the optional per-channel weight.
@@ -28,22 +32,34 @@ pub fn rms_norm(x: &mut [f32], weight: Option<&[f32]>, eps: f32) {
     }
 }
 
-/// Per-channel scale, then shrink the row to an L2 norm of at most `threshold`.
+/// The factor [`clip`] multiplies an (already scaled) row by:
+/// `clamp(threshold / (|x| + 1e-6), 0, 1)`, as llama.cpp's `inkling2.cpp`
+/// `clip` computes it. Below 1 exactly when the row is longer than the
+/// threshold (less the 1e-6).
+#[must_use]
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the norm is narrowed to f32 as ggml does"
 )]
-pub fn clip(x: &mut [f32], scale: Option<&[f32]>, threshold: f32) {
+pub fn clip_factor(x: &[f32], threshold: f32) -> f32 {
+    let norm = sum_sq(x).sqrt() as f32 + 1e-6;
+    (threshold / norm).clamp(0.0, 1.0)
+}
+
+/// Per-channel scale, then shrink the row to an L2 norm of at most
+/// `threshold`. Returns the factor applied after the scale, so a caller can
+/// count the rows that were actually shrunk (factor < 1).
+pub fn clip(x: &mut [f32], scale: Option<&[f32]>, threshold: f32) -> f32 {
     if let Some(s) = scale {
         for (v, s) in x.iter_mut().zip(s) {
             *v *= s;
         }
     }
-    let norm = sum_sq(x).sqrt() as f32 + 1e-6;
-    let factor = (threshold / norm).clamp(0.0, 1.0);
+    let factor = clip_factor(x, threshold);
     for v in x.iter_mut() {
         *v *= factor;
     }
+    factor
 }
 
 /// Causal depthwise conv with a residual. `c` is `[token][channel]`,
@@ -78,6 +94,8 @@ pub fn situ(gate: f32, up: f32, beta: f32, lb: f32) -> f32 {
 
 /// Sigmoid router: top `k` by `sigmoid(logit) + bias`, weights from the
 /// unbiased probabilities, divided by their sum plus 1e-20, times `scale`.
+/// A missing bias entry counts as 0, so an empty `bias` is the unbiased
+/// router (llama.cpp's `exp_probs_b` is `TENSOR_NOT_REQUIRED`).
 #[must_use]
 pub fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, f32)> {
     let probs: Vec<f32> = logits.iter().map(|l| sigmoid(*l)).collect();
@@ -127,6 +145,11 @@ pub fn round_f16(x: f32) -> f32 {
 /// values: `d = amax / 127` stored as f16, `q = round(x / d)`), which is what
 /// llama.cpp's CPU path multiplies a `Q8_0` weight with. Used only to measure
 /// how much of a mismatch that quantization explains.
+///
+/// The rounding is ties-to-even, as the ARM NEON `quantize_row_q8_0` does
+/// (`vcvtnq_s32_f32`), which is what produced the fixtures. That is platform
+/// dependent: AVX also rounds ties to even (`_MM_ROUND_NEAREST`), but ggml's
+/// scalar `quantize_row_q8_0_ref` uses `roundf`, ties away from zero.
 pub fn q8_0_roundtrip(x: &mut [f32]) {
     for block in x.chunks_mut(32) {
         let amax = block.iter().fold(0.0f32, |m, v| m.max(v.abs()));
@@ -160,6 +183,42 @@ mod tests {
         let mut short = vec![0.3f32, 0.4];
         clip(&mut short, None, 5.0);
         assert_eq!(short, vec![0.3, 0.4]);
+    }
+
+    #[test]
+    fn clip_above_the_threshold_returns_the_hand_computed_factor() {
+        // the Q threshold 22.627417 (sqrt 512); a row of norm 50 after a
+        // per-channel scale of 2 on [15, 20] -> [30, 40]
+        let mut x = vec![15.0f32, 20.0];
+        let f = clip(&mut x, Some(&[2.0, 2.0]), 22.627_417);
+        let want = 22.627_417 / (50.0 + 1e-6);
+        assert!((f - want).abs() < 1e-7, "{f} vs {want}");
+        assert!((x[0] - 30.0 * want).abs() < 1e-5 && (x[1] - 40.0 * want).abs() < 1e-5);
+        // the relative threshold 8 on a norm-10 row: factor 0.8
+        let mut r = vec![6.0f32, 8.0];
+        let f = clip(&mut r, None, 8.0);
+        assert!((f - 8.0 / (10.0 + 1e-6)).abs() < 1e-7, "{f}");
+        assert!(f < 1.0);
+    }
+
+    #[test]
+    fn clip_below_the_threshold_has_factor_one_and_leaves_the_scaled_row() {
+        let mut x = vec![3.0f32, 4.0]; // norm 5, scaled to norm 2.5
+        let f = clip(&mut x, Some(&[0.5, 0.5]), 8.0);
+        assert_eq!(f, 1.0);
+        assert_eq!(x, vec![1.5, 2.0]);
+        // exactly at the threshold the 1e-6 keeps the factor just below 1
+        assert!(clip_factor(&[8.0], 8.0) < 1.0);
+        assert_eq!(clip_factor(&[0.0, 0.0], 8.0), 1.0);
+    }
+
+    #[test]
+    fn route_with_an_empty_bias_is_the_unbiased_router() {
+        let logits = [0.0f32, 2.0, 1.0, -3.0];
+        assert_eq!(
+            route(&logits, &[], 2, 8.0),
+            route(&logits, &[0.0; 4], 2, 8.0)
+        );
     }
 
     #[test]
