@@ -339,6 +339,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one flat list of pinned literals")]
     fn expected_dims_pin_the_real_model_shapes() {
         use crate::config::{InklingConfig, Layout};
 
