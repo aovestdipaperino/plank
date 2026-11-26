@@ -57,7 +57,16 @@ pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Vec<u64
         LayerTensor::AttnRelClip => vec![d(c.n_relative), d(c.heads)],
         LayerTensor::AttnKConv | LayerTensor::AttnVConv => vec![d(c.conv_len), d(kv)],
         LayerTensor::AttnPostConv | LayerTensor::FfnPostConv => vec![d(c.conv_len), d(c.hidden)],
-        LayerTensor::AttnResQuery => vec![d(c.hidden), if c.swa[layer] { 1 } else { 3 }],
+        // GGUF drops a trailing size-1 dimension, so the width-1 sliding-window
+        // tensor is stored one-dimensional; only full-attention layers keep
+        // the `[hidden, 3]` shape.
+        LayerTensor::AttnResQuery => {
+            if c.swa[layer] {
+                vec![d(c.hidden)]
+            } else {
+                vec![d(c.hidden), 3]
+            }
+        }
         LayerTensor::FfnGateInp => vec![d(c.hidden), d(c.experts)],
         LayerTensor::ExpProbsBias => vec![d(c.experts)],
         LayerTensor::FfnGateUpExps => vec![d(c.hidden), d(2 * c.expert_ffn), d(c.experts)],
@@ -271,5 +280,108 @@ mod tests {
         let w = Weights::new(Header::parse(&cfg_b.bytes()).unwrap()).unwrap();
         assert!(w.info(0, LayerTensor::AttnResQuery).is_err());
         assert!(w.info(1, LayerTensor::AttnResQuery).is_ok());
+    }
+
+    #[test]
+    fn expected_dims_pin_the_real_model_shapes() {
+        use crate::config::{InklingConfig, Layout};
+
+        // Real Inkling-2-Mini hyperparameters, written out as literals so the
+        // expectations below do not come from the code under test. Layers
+        // 5, 11, 17 and 23 are full attention; the rest use the sliding window.
+        let full: [usize; 4] = [5, 11, 17, 23];
+        let c = InklingConfig {
+            layout: Layout::Mainline,
+            physical_layers: 24,
+            hidden: 2304,
+            heads: 24,
+            kv_heads: 8,
+            head_dim: 128,
+            experts: 128,
+            experts_used: 8,
+            expert_ffn: 1152,
+            vocab_padded: 201_024,
+            vocab: 200_058,
+            rms_eps: 1e-6,
+            qk_clip: 22.6,
+            relative_clip: 8.0,
+            n_relative: 16,
+            relative_extent: 1024,
+            sliding_window: 1024,
+            swa: (0..24).map(|l| !full.contains(&l)).collect(),
+            conv_len: 4,
+            attn_res_block: 1,
+            situ_beta: 4.0,
+            situ_linear_beta: 25.0,
+            weights_scale: 8.0,
+            softcap: 30.0,
+            log_scale_floor: 8192,
+            log_scale_alpha: 0.1,
+            loop_start: 1,
+            loop_end: 2,
+            passes: 3,
+            gate_rank: 2,
+        };
+
+        // Sliding-window layer 6.
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnNorm), vec![2304]);
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnQ), vec![2304, 3072]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnGate),
+            vec![2304, 3072]
+        );
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnK), vec![2304, 1024]);
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnV), vec![2304, 1024]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnOutput),
+            vec![3072, 2304]
+        );
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnQClip), vec![128, 24]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnSinkProj),
+            vec![2304, 24]
+        );
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnRel), vec![2304, 384]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnRelBias),
+            vec![16, 1024]
+        );
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnRelClip), vec![16, 24]);
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnKConv), vec![4, 1024]);
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnVConv), vec![4, 1024]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnPostConv),
+            vec![4, 2304]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnPostConv),
+            vec![4, 2304]
+        );
+        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnResQuery), vec![2304]);
+        assert_eq!(expected_dims(&c, 6, LayerTensor::FfnResQuery), vec![2304]);
+        assert_eq!(expected_dims(&c, 6, LayerTensor::FfnNorm), vec![2304]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnGateInp),
+            vec![2304, 128]
+        );
+        assert_eq!(expected_dims(&c, 6, LayerTensor::ExpProbsBias), vec![128]);
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnGateUpExps),
+            vec![2304, 2304, 128]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnDownExps),
+            vec![1152, 2304, 128]
+        );
+
+        // Full-attention layer 5.
+        assert_eq!(
+            expected_dims(&c, 5, LayerTensor::AttnResQuery),
+            vec![2304, 3]
+        );
+        assert_eq!(
+            expected_dims(&c, 5, LayerTensor::AttnRelBias),
+            vec![16, 1024]
+        );
     }
 }
