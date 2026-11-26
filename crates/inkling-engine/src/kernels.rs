@@ -658,14 +658,17 @@ pub fn conv_step(
         no_overlap("conv_step history", hist, hn, d, dn, false)?;
         no_overlap("conv_step", y, channels, d, dn, false)?;
     }
+    // Checked before the norm, so a huge tap count is an error, not an
+    // integer overflow; exact in f32 for any real tap count.
+    let nc = u32_of(n_conv)?;
     let norm = if heads > 0 {
-        ((2 * n_conv + 1) as f32).sqrt()
+        (2.0 * nc as f32 + 1.0).sqrt()
     } else {
-        ((n_conv + 1) as f32).sqrt()
+        (nc as f32 + 1.0).sqrt()
     };
     let p = IkConv {
         channels: u32_of(channels)?,
-        n_conv: u32_of(n_conv)?,
+        n_conv: nc,
         dyn_heads: u32_of(heads)?,
         norm,
     };
@@ -1894,6 +1897,13 @@ pub(crate) mod tests {
             TOL_CONV,
         ),
         (
+            "conv: 1/sqrt(2 n_conv + 1) scale dropped",
+            "y[ch] = (cur + acc) / p.norm;",
+            "y[ch] = cur + acc;",
+            conv_dynamic,
+            TOL_CONV,
+        ),
+        (
             "ew: add subtracts",
             "case 1: y[i] = v + x1[i];",
             "case 1: y[i] = v - x1[i];",
@@ -2067,6 +2077,21 @@ pub(crate) mod tests {
         let (h2, y2) = (buf(&g, 24), buf(&g, 8));
         assert!(run((&c, 0), (&h2, 0), (&t, 0), None, (&y2, 0), 0, 4).is_ok());
         assert!(untouched(&h2, 24) && untouched(&y2, 8));
+        // a huge tap count with no channels is an error, not an overflow
+        assert!(run((&c, 0), (&h2, 0), (&t, 0), None, (&y2, 0), 0, usize::MAX).is_err());
+        assert!(
+            run(
+                (&c, 0),
+                (&h2, 0),
+                (&t, 0),
+                Some(((&d, 0), 1)),
+                (&y2, 0),
+                0,
+                usize::MAX
+            )
+            .is_err()
+        );
+        assert!(run((&c, 0), (&h2, 0), (&t, 0), None, (&y2, 0), 0, 1 << 33).is_err());
     }
 
     #[test]
