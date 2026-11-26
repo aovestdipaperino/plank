@@ -189,8 +189,9 @@ impl WeightSource for GgufSource<'_> {
     }
 }
 
-/// Layer 0's outputs, each `[token][...]` row-major in the flattening order of
-/// the matching ggml tensor (`ne0` fastest), which is what the fixtures hold.
+/// Layer 0's outputs, row-major in the flattening order of the matching ggml
+/// tensor (`ne0` fastest), which is what the fixtures hold: `[token][...]` for
+/// every field except `kq_b`, which is `[head][token][kv]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layer0Out {
     /// The raw embedding rows, `[token][hidden]` (fixture `inp_embd`).
@@ -378,6 +379,11 @@ pub fn layer0_with(
     }
     let hid = cfg.hidden;
     let (heads, kv_heads, hd) = (cfg.heads, cfg.kv_heads, cfg.head_dim);
+    if [hid, heads, hd, cfg.n_relative, cfg.conv_len].contains(&0) {
+        return Err(err(
+            "hidden, heads, head_dim, n_relative and conv_len must be non-zero",
+        ));
+    }
     if kv_heads == 0 || heads % kv_heads != 0 {
         return Err(err(format!(
             "{heads} heads do not group over {kv_heads} kv heads"
