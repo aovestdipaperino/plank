@@ -1,0 +1,864 @@
+//! The single-token decode graph: the whole forward of one token, all 48
+//! slots, in one command buffer with one serial encoder, over scratch
+//! buffers allocated once, writing K and V straight into the device state
+//! (the flint pattern). The router's top-k runs on the GPU (`ik_route`), so
+//! a token needs no host round trip until its logits.
+//! The block bank and the message bank live in two small depth buffers; the
+//! host tracks which rows hold what while it encodes, since the schedule is
+//! the same for every token.
+//!
+//! A step is failure-atomic: the graph never writes the live conv history.
+//! It copies every slot's history into a spare set of tensors at the start
+//! of the command buffer, advances the spares, and swaps them into the state
+//! only after the command buffer completed without error and the logits were
+//! read. On any failure the state's conv history and position are as before
+//! the call; the only other state write, K and V row `pos`, lies past the
+//! state's position and is overwritten by the next step there.
+
+#![expect(
+    clippy::many_single_char_names,
+    reason = "reflayer's names: c config, k kernels, s scratch, m model, l layer, h hidden"
+)]
+
+use std::sync::{Arc, Mutex};
+
+use candle_core::{DType, Device, MetalDevice, Tensor};
+use candle_metal_kernels::metal::Buffer;
+
+use crate::config::InklingConfig;
+use crate::devweights::{DevLayer, DevModel, tensor_at};
+use crate::kernels::{
+    At, AttnArgs, CtrlScratch, Enc, Ew, Kernels, MIX_MAX_STATES, MoeArgs, Queue, attn_decode,
+    clip_rows, control, conv_step, ew, kernels, matvec, mix, moe_slots, read_f32, rms_norm, route,
+    write_f32, zeros_f32,
+};
+use crate::prefill::DevState;
+use crate::refops::tau;
+use crate::slots::{Step, slot_of};
+use crate::state::STREAMS;
+use crate::{Result, err};
+
+/// Scratch buffers, sized for the model.
+#[derive(Debug)]
+struct Scratch {
+    x: Buffer,
+    cur: Buffer,
+    inpsa: Buffer,
+    ffn_inp: Buffer,
+    prelude: Buffer,
+    /// Blocks then the current stream: `[MIX_MAX_STATES][hidden]`.
+    depth: Buffer,
+    /// The previous pass's bank blocks then its output.
+    bank: Buffer,
+    msgs: Buffer,
+    mixed: Buffer,
+    in3: Buffer,
+    ctrl: CtrlScratch,
+    q: Buffer,
+    kraw: Buffer,
+    vraw: Buffer,
+    kd: Buffer,
+    vd: Buffer,
+    k: Buffer,
+    v: Buffer,
+    r: Buffer,
+    sinks: Buffer,
+    gate: Buffer,
+    ctx: Buffer,
+    proj: Buffer,
+    attn_out: Buffer,
+    h: Buffer,
+    rlog: Buffer,
+    ids: Buffer,
+    route_w: Buffer,
+    moe_h: Buffer,
+    ys: Buffer,
+    moe: Buffer,
+    ffn_out: Buffer,
+    logits: Buffer,
+    scores: Buffer,
+}
+
+/// The device buffers of one slot's state: its live K and V, and the spare
+/// conv history the step advances.
+struct SlotBufs {
+    k: (Buffer, usize),
+    v: (Buffer, usize),
+    conv: [(Buffer, usize); STREAMS],
+}
+
+/// A deliberate failure, for the atomicity tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailAt {
+    /// While encoding, after part of the graph was encoded (nothing runs).
+    Encode,
+    /// After the command buffer completed, before the state is committed.
+    AfterRun,
+}
+
+/// A deliberate bug at one site of the graph, so a test can show its gate
+/// sees that site.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    /// Full-attention layers scale Q and R by 1 instead of tau.
+    NoTau,
+    /// The bank starts at the first core block instead of after it.
+    BankFirst,
+    /// An SWA layer with messages norms the Q input once and copies it to
+    /// K and V, as one without messages does.
+    SwaSharedNormWithMessages,
+    /// No layer starts a residual block (no stream reset, nothing pushed).
+    NoBlocks,
+    /// K and V go into the row before `pos` (row 0 at position 0).
+    KvRowBefore,
+    /// The spare conv history is advanced without the live one copied in.
+    SpareNotRefreshed,
+    /// The FFN controller reads the Q message.
+    FfnReadsQMessage,
+}
+
+/// The decode graph of one model on one Metal device.
+#[derive(Debug)]
+pub struct DecodeGraph {
+    cfg: InklingConfig,
+    k: Arc<Kernels>,
+    q: Queue,
+    model: DevModel,
+    s: Scratch,
+    cap: usize,
+    /// The conv history the next step advances, `[slot][stream]`, swapped
+    /// with the state's after a step succeeds.
+    spare: Mutex<Vec<[Tensor; STREAMS]>>,
+    #[cfg(test)]
+    pub(crate) fail: Mutex<Option<FailAt>>,
+    #[cfg(test)]
+    pub(crate) mutation: Mutex<Option<Mutation>>,
+}
+
+const F: usize = 4; // bytes per f32
+
+fn row(b: &Buffer, i: usize, width: usize) -> At<'_> {
+    (b, i * width * F)
+}
+
+/// A slot state buffer as an [`At`].
+fn at(b: &(Buffer, usize)) -> At<'_> {
+    (&b.0, b.1)
+}
+
+/// The conv history widths of the four streams: K, V, the attention output
+/// and the FFN output.
+fn stream_widths(c: &InklingConfig) -> [usize; STREAMS] {
+    let kv_w = c.kv_heads * c.head_dim;
+    [kv_w, kv_w, c.hidden, c.hidden]
+}
+
+impl DecodeGraph {
+    /// # Errors
+    /// A model of another layer count or without a core layer's
+    /// controllers, more depth states than the mix kernel takes, a context
+    /// outside the trained one, or an allocation failure.
+    pub fn new(
+        cfg: &InklingConfig,
+        model: DevModel,
+        dev: &MetalDevice,
+        cap: usize,
+    ) -> Result<Self> {
+        let c = cfg;
+        if cap == 0 || cap > c.context_length {
+            return Err(err(format!(
+                "a context of {cap} positions is outside 1..={}, the trained context",
+                c.context_length
+            )));
+        }
+        if model.layers.len() != c.physical_layers
+            || model
+                .layers
+                .iter()
+                .enumerate()
+                .any(|(i, l)| l.ctrl.is_some() != (c.loop_start..c.loop_end).contains(&i))
+        {
+            return Err(err(
+                "decode graph: the device model does not match the config's layers",
+            ));
+        }
+        if c.attn_res_block == 0 {
+            return Err(err("decode graph: residual blocks of 0 layers"));
+        }
+        let blocks = c.physical_layers.div_ceil(c.attn_res_block) + 1;
+        if blocks > MIX_MAX_STATES {
+            return Err(err(format!(
+                "{blocks} depth states exceed the mix kernel's {MIX_MAX_STATES}"
+            )));
+        }
+        let (h, q_w, kv_w) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
+        let z = |n: usize| zeros_f32(dev, n);
+        let s = Scratch {
+            x: z(h)?,
+            cur: z(h)?,
+            inpsa: z(h)?,
+            ffn_inp: z(h)?,
+            prelude: z(h)?,
+            depth: z(MIX_MAX_STATES * h)?,
+            bank: z(MIX_MAX_STATES * h)?,
+            msgs: z(4 * h)?,
+            mixed: z(3 * h)?,
+            in3: z(3 * h)?,
+            ctrl: CtrlScratch::new(dev, h, c.gate_rank)?,
+            q: z(q_w)?,
+            kraw: z(kv_w)?,
+            vraw: z(kv_w)?,
+            kd: z(c.conv_len * c.kv_heads)?,
+            vd: z(c.conv_len * c.kv_heads)?,
+            k: z(kv_w)?,
+            v: z(kv_w)?,
+            r: z(c.heads * c.n_relative)?,
+            sinks: z(c.heads)?,
+            gate: z(q_w)?,
+            ctx: z(q_w)?,
+            proj: z(h)?,
+            attn_out: z(h)?,
+            h: z(h)?,
+            rlog: z(c.experts)?,
+            ids: z(c.experts_used)?,
+            route_w: z(c.experts_used)?,
+            moe_h: z(c.experts_used * c.expert_ffn)?,
+            ys: z(c.experts_used * h)?,
+            moe: z(h)?,
+            ffn_out: z(h)?,
+            logits: z(c.vocab_padded)?,
+            scores: z(c.heads * cap)?,
+        };
+        let cdev = Device::Metal(dev.clone());
+        let past = c.conv_len.saturating_sub(1);
+        let w = stream_widths(c);
+        let spare = (0..c.slots)
+            .map(|_| {
+                Ok([
+                    Tensor::zeros((past, w[0]), DType::F32, &cdev)?,
+                    Tensor::zeros((past, w[1]), DType::F32, &cdev)?,
+                    Tensor::zeros((past, w[2]), DType::F32, &cdev)?,
+                    Tensor::zeros((past, w[3]), DType::F32, &cdev)?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            cfg: c.clone(),
+            k: kernels(dev, c.situ_beta, c.situ_linear_beta)?,
+            q: Queue::new(dev)?,
+            model,
+            s,
+            cap,
+            spare: Mutex::new(spare),
+            #[cfg(test)]
+            fail: Mutex::new(None),
+            #[cfg(test)]
+            mutation: Mutex::new(None),
+        })
+    }
+
+    /// Whether the weights sit on the whole-file no-copy buffer.
+    #[must_use]
+    pub fn no_copy(&self) -> bool {
+        self.model.no_copy
+    }
+
+    #[cfg(test)]
+    fn fails_at(&self, at: FailAt) -> bool {
+        self.fail.lock().is_ok_and(|f| *f == Some(at))
+    }
+
+    #[cfg(test)]
+    fn mutated(&self, m: Mutation) -> bool {
+        self.mutation.lock().is_ok_and(|f| *f == Some(m))
+    }
+
+    fn copy(&self, enc: &Enc, src: At<'_>, dst: At<'_>, n: usize) -> Result<()> {
+        ew(&self.k, enc, Ew::Copy, src, src, dst, n)
+    }
+
+    /// One token at `st.pos` from its raw embedding row.
+    ///
+    /// # Errors
+    /// A full context, a state on another device or of another shape, or a
+    /// GPU failure. On every error the state's position and conv history
+    /// are as before the call.
+    pub fn step(&self, st: &mut DevState, embed: &[f32]) -> Result<Vec<f32>> {
+        let c = &self.cfg;
+        if st.pos >= st.cap || st.pos >= self.cap {
+            return Err(err(format!(
+                "position {} is past the context of {}",
+                st.pos,
+                st.cap.min(self.cap)
+            )));
+        }
+        let kv_w = c.kv_heads * c.head_dim;
+        let past = c.conv_len.saturating_sub(1);
+        let w = stream_widths(c);
+        if embed.len() != c.hidden
+            || st.k.len() != c.slots
+            || st.v.len() != c.slots
+            || st.conv.len() != c.slots
+        {
+            return Err(err("decode step: bad embedding row or state"));
+        }
+        for i in 0..c.slots {
+            for t in [&st.k[i], &st.v[i]] {
+                if t.dims2()? != (st.cap, kv_w) {
+                    return Err(err(format!("decode step: slot {i} K/V of another shape")));
+                }
+            }
+            for (j, t) in st.conv[i].iter().enumerate() {
+                if t.dims2()? != (past, w[j]) {
+                    return Err(err(format!(
+                        "decode step: slot {i} conv stream {j} of another shape"
+                    )));
+                }
+            }
+        }
+        let mut spare = self
+            .spare
+            .lock()
+            .map_err(|_| err("decode graph: spare conv lock poisoned"))?;
+        // candle work on the state (a prefill, a restore) must land first
+        if let Some(t) = st.k.first() {
+            t.device().synchronize()?;
+        }
+        let bufs: Vec<SlotBufs> = (0..c.slots)
+            .map(|i| {
+                Ok(SlotBufs {
+                    k: tensor_at(&st.k[i])?,
+                    v: tensor_at(&st.v[i])?,
+                    conv: [
+                        tensor_at(&spare[i][0])?,
+                        tensor_at(&spare[i][1])?,
+                        tensor_at(&spare[i][2])?,
+                        tensor_at(&spare[i][3])?,
+                    ],
+                })
+            })
+            .collect::<Result<_>>()?;
+        let live: Vec<[(Buffer, usize); STREAMS]> = (0..c.slots)
+            .map(|i| {
+                Ok([
+                    tensor_at(&st.conv[i][0])?,
+                    tensor_at(&st.conv[i][1])?,
+                    tensor_at(&st.conv[i][2])?,
+                    tensor_at(&st.conv[i][3])?,
+                ])
+            })
+            .collect::<Result<_>>()?;
+        write_f32(&self.s.x, 0, embed)?;
+        let pos = st.pos;
+        #[cfg(test)]
+        let live = if self.mutated(Mutation::SpareNotRefreshed) {
+            Vec::new()
+        } else {
+            live
+        };
+        self.q.run(|enc| {
+            // the live history into the spares, which the graph advances
+            for (lv, sb) in live.iter().zip(&bufs) {
+                for j in 0..STREAMS {
+                    self.copy(enc, at(&lv[j]), at(&sb.conv[j]), past * w[j])?;
+                }
+            }
+            self.encode(enc, &bufs, pos)
+        })?;
+        #[cfg(test)]
+        if self.fails_at(FailAt::AfterRun) {
+            return Err(err("decode step: injected failure after the run"));
+        }
+        let mut logits = read_f32(&self.s.logits, 0, c.vocab_padded)?;
+        logits.truncate(c.vocab);
+        // nothing below can fail: commit the advanced history and the token
+        std::mem::swap(&mut st.conv, &mut *spare);
+        st.pos += 1;
+        Ok(logits)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the slot schedule of RefModel::forward in one place"
+    )]
+    fn encode(&self, enc: &Enc, bufs: &[SlotBufs], pos: usize) -> Result<()> {
+        let (c, k, s, m) = (&self.cfg, &*self.k, &self.s, &self.model);
+        let h = c.hidden;
+        rms_norm(
+            k,
+            enc,
+            (&s.x, 0),
+            Some(m.tok_norm.at()),
+            (&s.cur, 0),
+            h,
+            1,
+            c.rms_eps,
+        )?;
+        let mut nb = 0usize;
+        let step0 = |ip: usize| Step {
+            slot: ip,
+            phys: ip,
+            ip,
+            pass: 0,
+        };
+        for ip in 0..c.loop_start {
+            self.layer(enc, bufs, step0(ip), &mut nb, false, pos)?;
+        }
+        self.copy(enc, (&s.cur, 0), (&s.prelude, 0), h)?;
+        let prelude_nb = nb;
+        for pass in 0..c.passes {
+            let mut nbank = 0;
+            if pass > 0 {
+                // the bank: the previous pass's blocks after the prelude's
+                // and the first core block (`refmodel::pass_bank`), then its
+                // output
+                let first = prelude_nb + 1;
+                #[cfg(test)]
+                let first = if self.mutated(Mutation::BankFirst) {
+                    prelude_nb
+                } else {
+                    first
+                };
+                if nb < first {
+                    return Err(err(format!(
+                        "the previous pass left {nb} blocks, but the bank skips the prelude's {prelude_nb} and the first core block"
+                    )));
+                }
+                for i in first..nb {
+                    self.copy(enc, row(&s.depth, i, h), row(&s.bank, i - first, h), h)?;
+                }
+                nbank = nb - first;
+                self.copy(enc, (&s.cur, 0), row(&s.bank, nbank, h), h)?;
+                nbank += 1;
+                self.copy(enc, (&s.prelude, 0), (&s.cur, 0), h)?;
+                nb = prelude_nb;
+            }
+            for ip in c.loop_start..c.loop_end {
+                if pass > 0 {
+                    let Some((_, q)) = &m.layers[ip].ctrl else {
+                        return Err(err(format!("core layer {ip} has no message queries")));
+                    };
+                    mix(k, enc, (&s.bank, 0), nbank, q.at(), 4, (&s.msgs, 0), h)?;
+                }
+                let step = Step {
+                    slot: slot_of(c, pass, ip)?,
+                    phys: ip,
+                    ip,
+                    pass,
+                };
+                self.layer(enc, bufs, step, &mut nb, pass > 0, pos)?;
+            }
+        }
+        for ip in c.loop_end..c.physical_layers {
+            self.layer(enc, bufs, step0(ip), &mut nb, false, pos)?;
+        }
+        self.copy(enc, (&s.cur, 0), row(&s.depth, nb, h), h)?;
+        mix(
+            k,
+            enc,
+            (&s.depth, 0),
+            nb + 1,
+            m.out_res_query.at(),
+            1,
+            (&s.h, 0),
+            h,
+        )?;
+        rms_norm(
+            k,
+            enc,
+            (&s.h, 0),
+            Some(m.out_norm.at()),
+            (&s.h, 0),
+            h,
+            1,
+            c.rms_eps,
+        )?;
+        matvec(k, enc, &m.output, (&s.h, 0), (&s.logits, 0), 1)?;
+        // a cap of 0 means no cap, as in llama.cpp `build_output`
+        if c.softcap != 0.0 {
+            ew(
+                k,
+                enc,
+                Ew::Softcap(c.softcap),
+                (&s.logits, 0),
+                (&s.logits, 0),
+                (&s.logits, 0),
+                c.vocab_padded,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one function per llama.cpp build_layer, as reflayer::layer"
+    )]
+    fn layer(
+        &self,
+        enc: &Enc,
+        bufs: &[SlotBufs],
+        step: Step,
+        nb: &mut usize,
+        msgs: bool,
+        pos: usize,
+    ) -> Result<()> {
+        let (c, k, s) = (&self.cfg, &*self.k, &self.s);
+        let l: &DevLayer = &self.model.layers[step.phys];
+        let sb = bufs
+            .get(step.slot)
+            .ok_or_else(|| err(format!("no state for slot {}", step.slot)))?;
+        let (h, heads, kvh, hd, n_rel, n_conv) = (
+            c.hidden,
+            c.heads,
+            c.kv_heads,
+            c.head_dim,
+            c.n_relative,
+            c.conv_len,
+        );
+        let (q_w, kv_w) = (heads * hd, kvh * hd);
+
+        #[cfg(test)]
+        if self.fails_at(FailAt::Encode) && step.slot == c.slots / 2 {
+            return Err(err("decode step: injected failure while encoding"));
+        }
+
+        // attention inputs: mix (all but layer 0), messages, input norms
+        self.copy(enc, (&s.cur, 0), (&s.inpsa, 0), h)?;
+        if let Some(qs) = &l.attn_res_query {
+            self.copy(enc, (&s.cur, 0), row(&s.depth, *nb, h), h)?;
+            let nq = if l.swa { 1 } else { 3 };
+            mix(
+                k,
+                enc,
+                (&s.depth, 0),
+                *nb + 1,
+                qs.at(),
+                nq,
+                (&s.mixed, 0),
+                h,
+            )?;
+            for j in 0..3 {
+                self.copy(
+                    enc,
+                    row(&s.mixed, if l.swa { 0 } else { j }, h),
+                    row(&s.in3, j, h),
+                    h,
+                )?;
+            }
+        } else {
+            for j in 0..3 {
+                self.copy(enc, (&s.cur, 0), row(&s.in3, j, h), h)?;
+            }
+        }
+        let ctrl = if msgs {
+            let Some((mats, _)) = &l.ctrl else {
+                return Err(err(format!("layer {} has no controllers", step.phys)));
+            };
+            Some(mats)
+        } else {
+            None
+        };
+        if let Some(mats) = ctrl {
+            for (j, mat) in mats.iter().enumerate().take(3) {
+                control(
+                    k,
+                    enc,
+                    mat,
+                    &s.ctrl,
+                    row(&s.in3, j, h),
+                    row(&s.msgs, j, h),
+                    row(&s.in3, j, h),
+                    h,
+                )?;
+            }
+        }
+        let shared_norm = l.swa && !msgs;
+        #[cfg(test)]
+        let shared_norm =
+            shared_norm || (l.swa && self.mutated(Mutation::SwaSharedNormWithMessages));
+        if shared_norm {
+            rms_norm(
+                k,
+                enc,
+                row(&s.in3, 0, h),
+                Some(l.norms[0].at()),
+                row(&s.in3, 0, h),
+                h,
+                1,
+                c.rms_eps,
+            )?;
+            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 1, h), h)?;
+            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 2, h), h)?;
+        } else {
+            for j in 0..3 {
+                rms_norm(
+                    k,
+                    enc,
+                    row(&s.in3, j, h),
+                    Some(l.norms[j].at()),
+                    row(&s.in3, j, h),
+                    h,
+                    1,
+                    c.rms_eps,
+                )?;
+            }
+        }
+
+        // projections, convs (dynamic taps on full attention)
+        let (in0, in1, in2) = (row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h));
+        matvec(k, enc, &l.wq, in0, (&s.q, 0), 1)?;
+        matvec(k, enc, &l.wk, in1, (&s.kraw, 0), 1)?;
+        matvec(k, enc, &l.wv, in2, (&s.vraw, 0), 1)?;
+        matvec(k, enc, &l.wrel, in0, (&s.r, 0), 1)?;
+        matvec(k, enc, &l.wsink, in0, (&s.sinks, 0), 1)?;
+        matvec(k, enc, &l.wgate, in0, (&s.gate, 0), 1)?;
+        let (kd, vd) = match (&l.kconv_proj, &l.vconv_proj) {
+            (Some(pk), Some(pv)) => {
+                matvec(k, enc, pk, in1, (&s.kd, 0), 1)?;
+                matvec(k, enc, pv, in2, (&s.vd, 0), 1)?;
+                (Some(((&s.kd, 0), kvh)), Some(((&s.vd, 0), kvh)))
+            }
+            _ => (None, None),
+        };
+        conv_step(
+            k,
+            enc,
+            (&s.kraw, 0),
+            at(&sb.conv[0]),
+            l.k_conv.at(),
+            kd,
+            (&s.k, 0),
+            kv_w,
+            n_conv,
+        )?;
+        conv_step(
+            k,
+            enc,
+            (&s.vraw, 0),
+            at(&sb.conv[1]),
+            l.v_conv.at(),
+            vd,
+            (&s.v, 0),
+            kv_w,
+            n_conv,
+        )?;
+
+        // clips, the V norm, tau on full attention
+        let t = if l.swa {
+            1.0
+        } else {
+            tau(pos, c.log_scale_floor, c.log_scale_alpha)
+        };
+        #[cfg(test)]
+        let t = if self.mutated(Mutation::NoTau) {
+            1.0
+        } else {
+            t
+        };
+        clip_rows(
+            k,
+            enc,
+            (&s.q, 0),
+            Some(l.q_clip.at()),
+            hd,
+            heads,
+            heads,
+            c.qk_clip,
+            t,
+        )?;
+        clip_rows(k, enc, (&s.k, 0), None, hd, kvh, kvh, c.qk_clip, 1.0)?;
+        rms_norm(k, enc, (&s.v, 0), None, (&s.v, 0), hd, kvh, c.rms_eps)?;
+        clip_rows(
+            k,
+            enc,
+            (&s.r, 0),
+            Some(l.rel_clip.at()),
+            n_rel,
+            heads,
+            heads,
+            c.relative_clip,
+            t,
+        )?;
+
+        // this token's K and V into row `pos` of the slot's cache
+        let kv_row = pos;
+        #[cfg(test)]
+        let kv_row = if self.mutated(Mutation::KvRowBefore) {
+            pos.saturating_sub(1)
+        } else {
+            kv_row
+        };
+        self.copy(enc, (&s.k, 0), (&sb.k.0, sb.k.1 + kv_row * kv_w * F), kv_w)?;
+        self.copy(enc, (&s.v, 0), (&sb.v.0, sb.v.1 + kv_row * kv_w * F), kv_w)?;
+        let extent = if l.swa {
+            c.sliding_window
+        } else {
+            c.relative_extent
+        };
+        let a = AttnArgs {
+            q: (&s.q, 0),
+            k: at(&sb.k),
+            v: at(&sb.v),
+            r: (&s.r, 0),
+            sinks: (&s.sinks, 0),
+            table: l.rel_bias.at(),
+            scores: (&s.scores, 0),
+            out: (&s.ctx, 0),
+        };
+        attn_decode(
+            k,
+            enc,
+            &a,
+            pos,
+            heads,
+            kvh,
+            hd,
+            n_rel,
+            extent,
+            l.swa.then_some(c.sliding_window),
+            self.cap,
+        )?;
+
+        // gate, output projection, post conv
+        ew(
+            k,
+            enc,
+            Ew::SigmoidMul,
+            (&s.ctx, 0),
+            (&s.gate, 0),
+            (&s.ctx, 0),
+            q_w,
+        )?;
+        matvec(k, enc, &l.wo, (&s.ctx, 0), (&s.proj, 0), 1)?;
+        conv_step(
+            k,
+            enc,
+            (&s.proj, 0),
+            at(&sb.conv[2]),
+            l.post_conv.at(),
+            None,
+            (&s.attn_out, 0),
+            h,
+            n_conv,
+        )?;
+
+        // residual blocks: the first layer of a block starts a new stream,
+        // and the layer's input joins the bank
+        let starts_block = step.ip.is_multiple_of(c.attn_res_block);
+        #[cfg(test)]
+        let starts_block = starts_block && !self.mutated(Mutation::NoBlocks);
+        if starts_block {
+            self.copy(enc, (&s.inpsa, 0), row(&s.depth, *nb, h), h)?;
+            *nb += 1;
+            self.copy(enc, (&s.attn_out, 0), (&s.ffn_inp, 0), h)?;
+        } else {
+            ew(
+                k,
+                enc,
+                Ew::Add,
+                (&s.inpsa, 0),
+                (&s.attn_out, 0),
+                (&s.ffn_inp, 0),
+                h,
+            )?;
+        }
+
+        // FFN input: mix, messages, norm
+        self.copy(enc, (&s.ffn_inp, 0), row(&s.depth, *nb, h), h)?;
+        mix(
+            k,
+            enc,
+            (&s.depth, 0),
+            *nb + 1,
+            l.ffn_res_query.at(),
+            1,
+            (&s.h, 0),
+            h,
+        )?;
+        if let Some(mats) = ctrl {
+            let m_row = 3;
+            #[cfg(test)]
+            let m_row = if self.mutated(Mutation::FfnReadsQMessage) {
+                0
+            } else {
+                m_row
+            };
+            control(
+                k,
+                enc,
+                &mats[3],
+                &s.ctrl,
+                (&s.h, 0),
+                row(&s.msgs, m_row, h),
+                (&s.h, 0),
+                h,
+            )?;
+        }
+        rms_norm(
+            k,
+            enc,
+            (&s.h, 0),
+            Some(l.ffn_norm.at()),
+            (&s.h, 0),
+            h,
+            1,
+            c.rms_eps,
+        )?;
+
+        // router on the GPU, routed experts, post conv, residual
+        matvec(k, enc, &l.router, (&s.h, 0), (&s.rlog, 0), 1)?;
+        route(
+            k,
+            enc,
+            (&s.rlog, 0),
+            l.exp_bias.as_ref().map(super::devweights::DevVec::at),
+            (&s.ids, 0),
+            (&s.route_w, 0),
+            c.experts,
+            c.experts_used,
+            c.weights_scale,
+            1,
+        )?;
+        let ma = MoeArgs {
+            x: (&s.h, 0),
+            ids: (&s.ids, 0),
+            route: (&s.route_w, 0),
+            h: (&s.moe_h, 0),
+            ys: (&s.ys, 0),
+            out: (&s.moe, 0),
+        };
+        moe_slots(
+            k,
+            enc,
+            &l.gate_up,
+            &l.down,
+            &ma,
+            1,
+            c.experts_used,
+            c.situ_beta,
+            c.situ_linear_beta,
+        )?;
+        conv_step(
+            k,
+            enc,
+            (&s.moe, 0),
+            at(&sb.conv[3]),
+            l.ffn_post_conv.at(),
+            None,
+            (&s.ffn_out, 0),
+            h,
+            n_conv,
+        )?;
+        ew(
+            k,
+            enc,
+            Ew::Add,
+            (&s.ffn_inp, 0),
+            (&s.ffn_out, 0),
+            (&s.cur, 0),
+            h,
+        )
+    }
+}

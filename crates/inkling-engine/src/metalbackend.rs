@@ -1,0 +1,455 @@
+//! The Metal backend: the candle prefill for chunks of two or more tokens,
+//! the decode graph for single tokens, both over one [`DevState`].
+
+use candle_core::Device;
+use flint_engine::file::GgufFile;
+
+use crate::config::InklingConfig;
+use crate::decode::DecodeGraph;
+use crate::devweights::DevModel;
+use crate::prefill::{DevState, PrefillModel};
+use crate::reflayer0::{GgufSource, embed_rows};
+use crate::session::Backend;
+use crate::state::ConvSnapshot;
+use crate::{Result, err};
+
+/// Inkling on the first Metal device.
+#[derive(Debug)]
+pub struct MetalBackend<'a> {
+    cfg: InklingConfig,
+    file: &'a GgufFile,
+    prefill: PrefillModel<'a>,
+    graph: DecodeGraph,
+    state: DevState,
+}
+
+impl<'a> MetalBackend<'a> {
+    /// # Errors
+    /// No Metal device, `cap` outside the trained context, or a weight or
+    /// device failure.
+    pub fn new(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
+        Self::build(file, cfg, cap, false)
+    }
+
+    /// [`Self::new`] with the decode graph's weights copied tensor by
+    /// tensor, as for a file larger than one Metal buffer.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_copied(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
+        Self::build(file, cfg, cap, true)
+    }
+
+    fn build(file: &'a GgufFile, cfg: &InklingConfig, cap: usize, copied: bool) -> Result<Self> {
+        let dev = Device::new_metal(0).map_err(|e| err(format!("no Metal device: {e}")))?;
+        let Device::Metal(md) = &dev else {
+            return Err(err("Device::new_metal returned another device"));
+        };
+        let state = DevState::new(cfg, cap, &dev)?;
+        let model = if copied {
+            DevModel::new_copied(file, cfg, md)?
+        } else {
+            DevModel::new(file, cfg, md)?
+        };
+        let graph = DecodeGraph::new(cfg, model, md, cap)?;
+        let prefill = PrefillModel::new(file, cfg, &dev)?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            file,
+            prefill,
+            graph,
+            state,
+        })
+    }
+
+    /// The device state, for tests and tools that read K/V back.
+    #[must_use]
+    pub fn state(&self) -> &DevState {
+        &self.state
+    }
+
+    /// The decode graph, for tests and tools.
+    #[must_use]
+    pub fn graph(&self) -> &DecodeGraph {
+        &self.graph
+    }
+}
+
+impl Backend for MetalBackend<'_> {
+    fn config(&self) -> &InklingConfig {
+        &self.cfg
+    }
+
+    fn pos(&self) -> usize {
+        self.state.pos
+    }
+
+    fn cap(&self) -> usize {
+        self.state.cap
+    }
+
+    fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        match tokens {
+            [] => Err(err("forward needs at least one token")),
+            [t] => {
+                let row = embed_rows(&self.cfg, &GgufSource::new(self.file), &[*t])?
+                    .pop()
+                    .ok_or_else(|| err("no embedding row"))?;
+                self.graph.step(&mut self.state, &row)
+            }
+            _ => self.prefill.forward(&mut self.state, tokens),
+        }
+    }
+
+    fn snapshot(&self) -> Result<ConvSnapshot> {
+        self.state.snapshot()
+    }
+
+    fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+        self.state.restore(snap)
+    }
+
+    /// One token runs the decode graph, which never writes the live conv
+    /// history and commits only after the command buffer succeeded
+    /// (`DecodeGraph::step`); the embedding lookup before it touches no
+    /// state.
+    fn one_token_forward_is_atomic(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "c, s, m, r, a, b: config, synth, metal, reference, the two runs"
+)]
+mod tests {
+    use objc2_metal::MTLDevice;
+
+    use super::*;
+    use crate::decode::{FailAt, Mutation};
+    use crate::fixture::rel_rms;
+    use crate::reflayer0::Emulate;
+    use crate::refmodel::RefModel;
+    use crate::session::{RefBackend, Session};
+    use crate::state::STREAMS;
+    use crate::testmodel::{gguf_bytes, gguf_bytes_q8, synth_model, tiny_model_cfg, tiny_q8_cfg};
+
+    /// The decode graph's logits and state (K, V, conv) against the scalar
+    /// session on the tiny model, every step, worst of all the runs below:
+    /// measured 5.882e-6 (F32 file, graph only from position 0, K/V and
+    /// conv; its logits 5.576e-6 at position 48; prefill-then-9-decode
+    /// 3.689e-6 logits and 3.990e-6 state; `Q8_0` file 1.268e-6), identical
+    /// over three runs on one Apple GPU (M5 Max), 2026-11-27; gate about 2x.
+    /// The size of `prefill::tests::TOL_PREFILL`'s measured 4.5e-6: f32
+    /// summation order through 48 slots.
+    const TOL_DECODE: f64 = 1.2e-5;
+
+    fn argmax(v: &[f32]) -> usize {
+        v.iter()
+            .enumerate()
+            .fold(
+                (0, f32::NEG_INFINITY),
+                |b, (i, x)| if *x > b.1 { (i, *x) } else { b },
+            )
+            .0
+    }
+
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    /// Prints the Metal device the test runs on, or `SKIPPED` and `false`.
+    fn metal() -> bool {
+        if let Ok(Device::Metal(d)) = candle_core::Device::new_metal(0) {
+            let raw: &objc2::runtime::ProtocolObject<dyn MTLDevice> = d.device().as_ref();
+            println!("running on Metal device {}", raw.name());
+            true
+        } else {
+            eprintln!("SKIPPED: no Metal device");
+            false
+        }
+    }
+
+    fn seq(n: usize) -> Vec<i32> {
+        (0..n)
+            .map(|i| i32::try_from((i * 7 + i / 5) % 10).unwrap())
+            .collect()
+    }
+
+    /// The worst `rel_rms` over every slot's K, V (rows `0..pos`) and conv
+    /// stream between the Metal session and the scalar one.
+    fn state_err(m: &Session<MetalBackend<'_>>, r: &Session<RefBackend<'_>>) -> f64 {
+        let mut worst = 0f64;
+        let rs = r.backend().state();
+        for (slot, want) in rs.slots.iter().enumerate() {
+            let (k, v) = m.backend().state().kv_host(slot).unwrap();
+            worst = worst.max(rel_rms(&k, &want.k)).max(rel_rms(&v, &want.v));
+        }
+        let ms = m.backend().snapshot().unwrap();
+        let rsnap = r.backend().snapshot().unwrap();
+        for (x, y) in ms.slots.iter().zip(&rsnap.slots) {
+            for st in 0..STREAMS {
+                worst = worst.max(rel_rms(&x.hist[st], &y.hist[st]));
+            }
+        }
+        worst
+    }
+
+    #[test]
+    fn metal_prefill_then_decode_matches_the_scalar_session_step_for_step() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let mut m = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+        let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
+        let prompt = [3, 1, 4, 1, 5];
+        let a = m.prefill(&prompt).unwrap().to_vec();
+        let b = sref.prefill(&prompt).unwrap().to_vec();
+        assert!(
+            rel_rms(&a, &b) <= TOL_DECODE,
+            "prefill {:.3e}",
+            rel_rms(&a, &b)
+        );
+        let mut worst = 0.0f64;
+        let mut tok = i32::try_from(argmax(&b)).unwrap();
+        // 9 decode steps: past the window (3), the relative extent (3) and
+        // the log-scale floor (2), through all 16 slots and the messages
+        for _ in 0..9 {
+            let a = m.decode_step(tok).unwrap().to_vec();
+            let b = sref.decode_step(tok).unwrap().to_vec();
+            worst = worst.max(rel_rms(&a, &b));
+            assert_eq!(argmax(&a), argmax(&b), "greedy token");
+            tok = i32::try_from(argmax(&b)).unwrap();
+        }
+        let es = state_err(&m, &sref);
+        println!("decode graph vs scalar, worst step {worst:.3e}, K/V and conv {es:.3e}");
+        assert!(worst <= TOL_DECODE, "{worst:.3e}");
+        assert!(es <= TOL_DECODE, "state {es:.3e}");
+    }
+
+    /// Every token through the graph from position 0 (no prefill at all),
+    /// past the first checkpoint at 64, on the F32 file and on the file
+    /// with `Q8_0` dense weights (the reference reads the same file).
+    #[test]
+    fn the_graph_alone_matches_the_scalar_from_position_zero_past_a_checkpoint() {
+        if !metal() {
+            return;
+        }
+        for (label, c) in [("f32", tiny_model_cfg()), ("q8_0", tiny_q8_cfg())] {
+            let s = synth_model(&c);
+            let bytes = if label == "f32" {
+                gguf_bytes(&c, &s)
+            } else {
+                gguf_bytes_q8(&c, &s)
+            };
+            let file = GgufFile::from_bytes(&bytes).unwrap();
+            if label == "q8_0" {
+                // the file really holds Q8_0 dense weights
+                let t = file.header.tensor("blk.1.attn_q.weight").unwrap();
+                assert_eq!(t.ggml_type, crate::quant::GGML_Q8_0);
+            }
+            let src = GgufSource::new(&file);
+            let mut m = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+            let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
+            let mut sref = Session::new(RefBackend::new(r, 128).unwrap()).unwrap();
+            let (mut worst, mut at) = (0f64, 0);
+            for (p, t) in seq(70).into_iter().enumerate() {
+                let a = m.decode_step(t).unwrap().to_vec();
+                let b = sref.decode_step(t).unwrap().to_vec();
+                let e = rel_rms(&a, &b);
+                if e > worst {
+                    (worst, at) = (e, p);
+                }
+                assert_eq!(argmax(&a), argmax(&b), "{label}: greedy token at {p}");
+            }
+            assert_eq!(m.checkpoint_positions(), vec![0, 64]);
+            let es = state_err(&m, &sref);
+            println!(
+                "{label}: graph-only vs scalar over 70 positions, worst logits {worst:.3e} at {at}, K/V and conv {es:.3e}"
+            );
+            assert!(worst <= TOL_DECODE, "{label}: logits {worst:.3e} at {at}");
+            assert!(es <= TOL_DECODE, "{label}: state {es:.3e}");
+        }
+    }
+
+    #[test]
+    fn copied_weights_run_the_graph_bit_for_bit_like_the_no_copy_buffer() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let mut a = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+        let mut b = Session::new(MetalBackend::new_copied(&file, &c, 64).unwrap()).unwrap();
+        assert!(a.backend().graph().no_copy());
+        assert_eq!(file.metal_no_copy(), Some(true));
+        assert!(!b.backend().graph().no_copy());
+        for t in seq(12) {
+            let x = bits(a.decode_step(t).unwrap());
+            assert_eq!(x, bits(b.decode_step(t).unwrap()));
+        }
+    }
+
+    /// A step that fails while encoding (nothing runs) or after the command
+    /// buffer ran (the spares advanced, K/V row `pos` written) leaves the
+    /// conv history and position bit-identical, and the run then continues
+    /// bit for bit like one that never failed.
+    #[test]
+    fn a_failed_decode_step_changes_nothing_and_the_run_continues_exactly() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let all = seq(14);
+        let mut want = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+        want.prefill(&all[..5]).unwrap();
+        let mut want_logits = Vec::new();
+        for t in &all[5..] {
+            want_logits.push(bits(want.decode_step(*t).unwrap()));
+        }
+        for fail in [FailAt::Encode, FailAt::AfterRun] {
+            let mut a = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+            a.prefill(&all[..5]).unwrap();
+            for t in &all[5..8] {
+                a.decode_step(*t).unwrap();
+            }
+            let before = a.backend().snapshot().unwrap();
+            let kv: Vec<_> = (0..c.slots)
+                .map(|i| a.backend().state().kv_host(i).unwrap())
+                .collect();
+            let logits = bits(a.logits().unwrap());
+            *a.backend().graph().fail.lock().unwrap() = Some(fail);
+            let e = a.decode_step(all[8]).unwrap_err();
+            assert!(e.0.contains("injected"), "{fail:?}: {e}");
+            *a.backend().graph().fail.lock().unwrap() = None;
+            assert_eq!(a.pos(), 8, "{fail:?}");
+            assert_eq!(a.backend().pos(), 8, "{fail:?}");
+            assert_eq!(a.backend().snapshot().unwrap(), before, "{fail:?}");
+            for (i, x) in kv.iter().enumerate() {
+                assert_eq!(&a.backend().state().kv_host(i).unwrap(), x, "{fail:?}");
+            }
+            assert_eq!(bits(a.logits().unwrap()), logits, "{fail:?}");
+            for (i, t) in all[8..].iter().enumerate() {
+                assert_eq!(
+                    bits(a.decode_step(*t).unwrap()),
+                    want_logits[3 + i],
+                    "{fail:?}: step {i} after the failure"
+                );
+            }
+        }
+    }
+
+    /// Each deliberate bug in the graph moves the run past the gate by more
+    /// than 10x, and the unmutated run stays inside it.
+    #[test]
+    fn every_graph_mutation_moves_the_decode_gate() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let run = |mutation: Option<Mutation>| {
+            let mut m = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+            let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+            let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
+            m.prefill(&[3, 1, 4, 1, 5]).unwrap();
+            sref.prefill(&[3, 1, 4, 1, 5]).unwrap();
+            *m.backend().graph().mutation.lock().unwrap() = mutation;
+            let mut worst = 0f64;
+            for t in seq(9) {
+                // a mutation the graph refuses outright is seen too
+                let a = m.decode_step(t)?.to_vec();
+                let b = sref.decode_step(t).unwrap().to_vec();
+                worst = worst.max(rel_rms(&a, &b));
+            }
+            Ok::<f64, crate::Error>(worst.max(state_err(&m, &sref)))
+        };
+        let clean = run(None).unwrap();
+        println!("unmutated: {clean:.3e}");
+        assert!(clean <= TOL_DECODE, "{clean:.3e}");
+        for mutation in [
+            Mutation::NoTau,
+            Mutation::BankFirst,
+            Mutation::SwaSharedNormWithMessages,
+            Mutation::NoBlocks,
+            Mutation::KvRowBefore,
+            Mutation::SpareNotRefreshed,
+            Mutation::FfnReadsQMessage,
+        ] {
+            let e = match run(Some(mutation)) {
+                Ok(e) => e,
+                Err(e) => {
+                    println!("{mutation:?} (mutated): refused: {e}");
+                    continue;
+                }
+            };
+            println!("{mutation:?} (mutated): {e:.3e}");
+            assert!(
+                e.is_nan() || e > 10.0 * TOL_DECODE,
+                "{mutation:?}: the gate {TOL_DECODE:.1e} cannot see it ({e:.3e})"
+            );
+        }
+    }
+
+    #[test]
+    fn metal_truncation_continues_like_an_uninterrupted_metal_run() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let seq = seq(80);
+        let mut base = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+        let want = base.prefill(&seq).unwrap().to_vec();
+        let mut worst = 0f64;
+        for p in [1usize, 63, 64, 70] {
+            let mut a = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+            a.prefill(&seq[..75]).unwrap();
+            a.truncate(p).unwrap();
+            let got = a.prefill(&seq[p..]).unwrap().to_vec();
+            // not bit-exact: the replay may run a chunk through other
+            // kernels (graph vs candle) than the uninterrupted run did
+            let e = rel_rms(&got, &want);
+            worst = worst.max(e);
+            assert!(e <= TOL_DECODE, "truncate({p}) {e:.3e}");
+            assert_eq!(argmax(&got), argmax(&want));
+        }
+        println!("truncate then continue vs uninterrupted, worst {worst:.3e}");
+    }
+
+    #[test]
+    fn bad_tokens_and_a_full_context_are_errors() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let mut m = Session::new(MetalBackend::new(&file, &c, 4).unwrap()).unwrap();
+        assert!(m.decode_step(12).is_err());
+        assert!(m.prefill(&[0; 5]).is_err());
+        m.prefill(&[0; 4]).unwrap();
+        assert!(m.decode_step(0).is_err(), "context full");
+        assert!(MetalBackend::new(&file, &c, c.context_length + 1).is_err());
+        // the graph itself refuses a full state, a bad row and a short state
+        let mut b = MetalBackend::new(&file, &c, 4).unwrap();
+        let row = vec![0.0; c.hidden];
+        b.state.pos = 4;
+        assert!(b.graph.step(&mut b.state, &row).is_err());
+        b.state.pos = 0;
+        assert!(b.graph.step(&mut b.state, &row[1..]).is_err());
+        b.state.conv.pop();
+        assert!(b.graph.step(&mut b.state, &row).is_err());
+        assert_eq!(b.state.pos, 0);
+    }
+}

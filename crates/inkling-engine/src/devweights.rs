@@ -1,0 +1,409 @@
+//! The model's weights as device references for the decode graph: every
+//! tensor bound to flint's whole-file no-copy buffer when Metal accepts one
+//! that large (no copy, the pages stay the mapping's), else copied tensor by
+//! tensor; NVFP4 scales and unsloth's message queries are small owned
+//! buffers.
+//!
+//! Every tensor's dims are checked against the config before it is bound:
+//! on the whole-file buffer the kernels' range checks only see the end of
+//! the file, so a tensor of the wrong size would silently read its
+//! neighbour.
+
+#![expect(
+    clippy::many_single_char_names,
+    reason = "b binder, l layout, h hidden, r rank, n name: the brief's names"
+)]
+
+use std::sync::Arc;
+
+use candle_core::{DType, MetalDevice, Storage, Tensor};
+use candle_metal_kernels::metal::Buffer;
+use flint_engine::file::GgufFile;
+use flint_engine::nvfp4::kernels::file_buffer;
+
+use crate::config::InklingConfig;
+use crate::kernels::{At, CtrlMats, DevExperts, DevMat, shared_bytes, shared_f32};
+use crate::layout::{
+    Ctrl, Global, LayerTensor, LoopPart, expert_scale_name, global_name, loop_ctrl_name, name,
+};
+use crate::loops::message_queries;
+use crate::quant::{GGML_F32, GGML_NVFP4};
+use crate::reflayer0::{GgufSource, WeightSource};
+use crate::weights::expected_dims;
+use crate::{Result, err};
+
+/// An f32 vector on the device.
+#[derive(Debug, Clone)]
+pub struct DevVec {
+    pub buf: Buffer,
+    pub off: usize,
+    pub len: usize,
+}
+
+impl DevVec {
+    #[must_use]
+    pub fn at(&self) -> At<'_> {
+        (&self.buf, self.off)
+    }
+}
+
+/// One physical layer on the device.
+#[derive(Debug)]
+pub struct DevLayer {
+    pub swa: bool,
+    /// SWA: `attn_norm` three times; full attention: the Q, K, V input norms.
+    pub norms: [DevVec; 3],
+    pub wq: DevMat,
+    pub wk: DevMat,
+    pub wv: DevMat,
+    pub wo: DevMat,
+    pub wgate: DevMat,
+    pub wrel: DevMat,
+    pub wsink: DevMat,
+    pub kconv_proj: Option<DevMat>,
+    pub vconv_proj: Option<DevMat>,
+    pub q_clip: DevVec,
+    pub rel_clip: DevVec,
+    pub rel_bias: DevVec,
+    pub k_conv: DevVec,
+    pub v_conv: DevVec,
+    pub post_conv: DevVec,
+    pub ffn_post_conv: DevVec,
+    pub attn_res_query: Option<DevVec>,
+    pub ffn_res_query: DevVec,
+    pub ffn_norm: DevVec,
+    pub router: DevMat,
+    pub exp_bias: Option<DevVec>,
+    pub gate_up: DevExperts,
+    pub down: DevExperts,
+    /// Core layers: the Q, K, V, FFN controllers and the four message
+    /// queries `[4][hidden]`.
+    pub ctrl: Option<(Vec<CtrlMats>, DevVec)>,
+}
+
+/// The whole model on the device.
+#[derive(Debug)]
+pub struct DevModel {
+    pub layers: Vec<DevLayer>,
+    pub tok_norm: DevVec,
+    pub out_norm: DevVec,
+    pub out_res_query: DevVec,
+    pub output: DevMat,
+    /// Whether the tensors were bound to the whole-file no-copy buffer
+    /// (else each was copied into a buffer of its own).
+    pub no_copy: bool,
+}
+
+struct Binder<'a> {
+    file: &'a GgufFile,
+    src: GgufSource<'a>,
+    dev: &'a MetalDevice,
+    whole: Option<Arc<Buffer>>,
+}
+
+impl Binder<'_> {
+    /// Tensor `n`'s buffer, byte offset and type, after checking its dims
+    /// are exactly `want` (`ne0` first).
+    fn raw(&self, n: &str, want: &[u64]) -> Result<(Buffer, usize, u32, Vec<usize>)> {
+        let (bytes, ty, dims) = self.src.info(n)?;
+        if dims.len() != want.len() || dims.iter().zip(want).any(|(d, w)| *d as u64 != *w) {
+            return Err(err(format!(
+                "{n} has dims {dims:?}, the config wants {want:?}"
+            )));
+        }
+        let info = self.file.header.tensor(n)?;
+        Ok(match &self.whole {
+            Some(b) => {
+                let off = usize::try_from(info.offset).map_err(|_| err(format!("{n} offset")))?;
+                (b.as_ref().clone(), off, ty, dims)
+            }
+            None => (shared_bytes(self.dev, bytes)?, 0, ty, dims),
+        })
+    }
+
+    fn mat(&self, n: &str, want: &[u64]) -> Result<DevMat> {
+        let (buf, off, ty, dims) = self.raw(n, want)?;
+        let [cols, rows] = dims[..] else {
+            return Err(err(format!("{n} is not 2-D: {dims:?}")));
+        };
+        Ok(DevMat {
+            buf,
+            off,
+            ty,
+            cols,
+            rows,
+        })
+    }
+
+    fn vec(&self, n: &str, want: &[u64]) -> Result<DevVec> {
+        let (buf, off, ty, dims) = self.raw(n, want)?;
+        if ty != GGML_F32 {
+            return Err(err(format!(
+                "{n} is ggml type {ty}, the graph reads it as F32"
+            )));
+        }
+        Ok(DevVec {
+            buf,
+            off,
+            len: dims.iter().product(),
+        })
+    }
+
+    fn experts(&self, cfg: &InklingConfig, layer: usize, t: LayerTensor) -> Result<DevExperts> {
+        let n = name(cfg.layout, layer, t);
+        let (buf, off, ty, dims) = self.raw(&n, &expected_dims(cfg, layer, t)?)?;
+        let [cols, rows, experts] = dims[..] else {
+            return Err(err(format!("{n} is not 3-D: {dims:?}")));
+        };
+        // the kernels read the scales from the start of their buffer, so
+        // they are copied out of the file into one of their own
+        let scales = if ty == GGML_NVFP4 {
+            let s = self.src.f32s(&expert_scale_name(layer, t))?;
+            if s.len() != experts {
+                return Err(err(format!(
+                    "{n}: {} scales for {experts} experts",
+                    s.len()
+                )));
+            }
+            Some(shared_f32(self.dev, &s)?)
+        } else {
+            None
+        };
+        Ok(DevExperts {
+            buf,
+            off,
+            ty,
+            cols,
+            rows,
+            experts,
+            scales,
+        })
+    }
+}
+
+impl DevModel {
+    /// Binds every tensor the graph reads, on the whole-file buffer when
+    /// Metal accepts one.
+    ///
+    /// # Errors
+    /// A missing tensor, an unexpected type or shape, or a device failure.
+    pub fn new(file: &GgufFile, cfg: &InklingConfig, dev: &MetalDevice) -> Result<Self> {
+        Self::bind(file, cfg, dev, file_buffer(dev, file.mapped_file())?)
+    }
+
+    /// [`Self::new`] with every tensor copied into a buffer of its own, the
+    /// path a file too large for one Metal buffer takes.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn new_copied(file: &GgufFile, cfg: &InklingConfig, dev: &MetalDevice) -> Result<Self> {
+        Self::bind(file, cfg, dev, None)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one binding per tensor")]
+    fn bind(
+        file: &GgufFile,
+        cfg: &InklingConfig,
+        dev: &MetalDevice,
+        whole: Option<Arc<Buffer>>,
+    ) -> Result<Self> {
+        use LayerTensor as T;
+        let no_copy = whole.is_some();
+        let b = Binder {
+            file,
+            src: GgufSource::new(file),
+            dev,
+            whole,
+        };
+        let l = cfg.layout;
+        let (h, r) = (cfg.hidden as u64, cfg.gate_rank as u64);
+        let mut layers = Vec::with_capacity(cfg.physical_layers);
+        for i in 0..cfg.physical_layers {
+            let n = |t| name(l, i, t);
+            let dims = |t| expected_dims(cfg, i, t);
+            let mat = |t| b.mat(&n(t), &dims(t)?);
+            let vec = |t| b.vec(&n(t), &dims(t)?);
+            let swa = *cfg
+                .swa
+                .get(i)
+                .ok_or_else(|| err(format!("layer {i} is outside the swa pattern")))?;
+            let norms = if swa {
+                let w = vec(T::AttnNorm)?;
+                [w.clone(), w.clone(), w]
+            } else {
+                [
+                    vec(T::AttnQInpNorm)?,
+                    vec(T::AttnKInpNorm)?,
+                    vec(T::AttnVInpNorm)?,
+                ]
+            };
+            let ctrl = if (cfg.loop_start..cfg.loop_end).contains(&i) {
+                let mats = Ctrl::ALL
+                    .iter()
+                    .map(|c| {
+                        let part = |p| loop_ctrl_name(l, i, *c, p);
+                        Ok(CtrlMats {
+                            down: b.mat(&part(LoopPart::Down), &[2 * h, r])?,
+                            gain: b.mat(&part(LoopPart::Gain), &[r, h])?,
+                            forget: b.mat(&part(LoopPart::Forget), &[r, h])?,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let q = message_queries(cfg, &b.src, i)?.concat();
+                if q.len() != 4 * cfg.hidden {
+                    return Err(err(format!(
+                        "layer {i}: {} message query values, want {}",
+                        q.len(),
+                        4 * cfg.hidden
+                    )));
+                }
+                let len = q.len();
+                Some((
+                    mats,
+                    DevVec {
+                        buf: shared_f32(dev, &q)?,
+                        off: 0,
+                        len,
+                    },
+                ))
+            } else {
+                None
+            };
+            let has = |t| b.src.has(&n(t));
+            layers.push(DevLayer {
+                swa,
+                norms,
+                wq: mat(T::AttnQ)?,
+                wk: mat(T::AttnK)?,
+                wv: mat(T::AttnV)?,
+                wo: mat(T::AttnOutput)?,
+                wgate: mat(T::AttnGate)?,
+                wrel: mat(T::AttnRel)?,
+                wsink: mat(T::AttnSinkProj)?,
+                kconv_proj: if swa {
+                    None
+                } else {
+                    Some(mat(T::AttnKConvProj)?)
+                },
+                vconv_proj: if swa {
+                    None
+                } else {
+                    Some(mat(T::AttnVConvProj)?)
+                },
+                q_clip: vec(T::AttnQClip)?,
+                rel_clip: vec(T::AttnRelClip)?,
+                rel_bias: vec(T::AttnRelBias)?,
+                k_conv: vec(T::AttnKConv)?,
+                v_conv: vec(T::AttnVConv)?,
+                post_conv: vec(T::AttnPostConv)?,
+                ffn_post_conv: vec(T::FfnPostConv)?,
+                attn_res_query: if i == 0 {
+                    None
+                } else {
+                    Some(vec(T::AttnResQuery)?)
+                },
+                ffn_res_query: vec(T::FfnResQuery)?,
+                ffn_norm: vec(T::FfnNorm)?,
+                router: mat(T::FfnGateInp)?,
+                exp_bias: if has(T::ExpProbsBias) {
+                    Some(vec(T::ExpProbsBias)?)
+                } else {
+                    None
+                },
+                gate_up: b.experts(cfg, i, T::FfnGateUpExps)?,
+                down: b.experts(cfg, i, T::FfnDownExps)?,
+                ctrl,
+            });
+        }
+        Ok(Self {
+            layers,
+            tok_norm: b.vec(global_name(Global::TokenEmbdNorm), &[h])?,
+            out_norm: b.vec(global_name(Global::OutputNorm), &[h])?,
+            out_res_query: b.vec(global_name(Global::OutputResQuery), &[h])?,
+            output: b.mat(global_name(Global::Output), &[h, cfg.vocab_padded as u64])?,
+            no_copy,
+        })
+    }
+}
+
+/// A contiguous f32 Metal tensor's buffer and the byte offset its data
+/// starts at. The caller keeps the tensor alive while the buffer is used.
+///
+/// # Errors
+/// Not f32, not contiguous, or not on Metal.
+pub fn tensor_at(t: &Tensor) -> Result<(Buffer, usize)> {
+    if t.dtype() != DType::F32 || !t.is_contiguous() {
+        return Err(err("decode graph: a state tensor is not contiguous f32"));
+    }
+    let (store, layout) = t.storage_and_layout();
+    let Storage::Metal(m) = &*store else {
+        return Err(err("decode graph: a state tensor is not on Metal"));
+    };
+    Ok((m.buffer().clone(), layout.start_offset() * 4))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::{Ew, Gpu, ew, read_f32, zeros_f32};
+    use crate::testmodel::{gguf_bytes, synth_model, tiny_model_cfg};
+
+    #[test]
+    fn a_tensor_of_the_wrong_size_is_refused_on_both_binding_paths() {
+        let Some(g) = Gpu::new() else { return };
+        let c = tiny_model_cfg();
+        let good = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        assert!(DevModel::new(&good, &c, &g.dev).unwrap().no_copy);
+        assert!(!DevModel::new_copied(&good, &c, &g.dev).unwrap().no_copy);
+        // layer 1 (full attention) with one relative-bias row too many, and
+        // layer 2's router one expert short: either would read a neighbour
+        // on the whole-file buffer
+        let rel = name(c.layout, 1, LayerTensor::AttnRelBias);
+        let router = name(c.layout, 2, LayerTensor::FfnGateInp);
+        for (n, dims) in [
+            (&rel, vec![c.n_relative, c.relative_extent + 1]),
+            (&router, vec![c.hidden, c.experts - 1]),
+        ] {
+            let mut s = synth_model(&c);
+            s.set(n, &dims, vec![0.1; dims.iter().product()]);
+            let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+            for copied in [false, true] {
+                let r = if copied {
+                    DevModel::new_copied(&file, &c, &g.dev)
+                } else {
+                    DevModel::new(&file, &c, &g.dev)
+                };
+                let e = r.unwrap_err().0;
+                assert!(e.contains(n.as_str()) && e.contains("dims"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn tensor_at_gives_the_buffer_and_offset_and_refuses_other_tensors() {
+        let Some(g) = Gpu::new() else { return };
+        let d = candle_core::Device::Metal(g.dev.clone());
+        let t = Tensor::arange(0f32, 12.0, &d)
+            .unwrap()
+            .reshape((3, 4))
+            .unwrap();
+        let rows = t.narrow(0, 1, 2).unwrap();
+        d.synchronize().unwrap();
+        for (x, want) in [(&t, 0usize..12), (&rows, 4..12)] {
+            let (b, off) = tensor_at(x).unwrap();
+            let n = x.elem_count();
+            let out = zeros_f32(&g.dev, n).unwrap();
+            g.q.run(|e| ew(&g.k, e, Ew::Copy, (&b, off), (&b, off), (&out, 0), n))
+                .unwrap();
+            let got = read_f32(&out, 0, n).unwrap();
+            #[expect(clippy::cast_precision_loss, reason = "small integers")]
+            let want: Vec<f32> = want.map(|i| i as f32).collect();
+            assert_eq!(got, want);
+        }
+        assert_eq!(tensor_at(&rows).unwrap().1, 16);
+        assert!(tensor_at(&t.t().unwrap()).is_err(), "not contiguous");
+        assert!(tensor_at(&t.to_dtype(DType::F16).unwrap()).is_err(), "f16");
+        let cpu = Tensor::zeros((2, 2), DType::F32, &candle_core::Device::Cpu).unwrap();
+        assert!(tensor_at(&cpu).is_err(), "on the CPU");
+    }
+}

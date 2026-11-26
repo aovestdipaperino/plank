@@ -44,6 +44,26 @@ pub trait Backend {
     /// # Errors
     /// A snapshot past `pos()` or of another shape, or a device failure.
     fn restore(&mut self, snap: &ConvSnapshot) -> Result<()>;
+    /// Whether a one-token [`Self::forward`] that fails leaves the state
+    /// exactly as it was (position and conv history; K/V rows past `pos()`
+    /// do not count). A [`Session`] then skips the undo snapshot before a
+    /// single-token step that ends off a checkpoint, which on a device
+    /// backend is a readback of every slot's conv history per token.
+    /// Claim it only when every error path of such a call guarantees it.
+    fn one_token_forward_is_atomic(&self) -> bool {
+        false
+    }
+}
+
+/// How a failed [`Session::prefill`] gets back to where it started.
+enum Undo {
+    /// The checkpoint at the start position.
+    Checkpoint,
+    /// A snapshot taken before the call.
+    Snapshot(ConvSnapshot),
+    /// Nothing to undo: one atomic single-token forward call is the only
+    /// fallible step (no checkpoint follows it).
+    Atomic,
 }
 
 /// One sequence: its tokens, conv checkpoints and last logits.
@@ -133,26 +153,39 @@ impl<B: Backend> Session<B> {
     /// context holds (all checked before any work), or a backend failure,
     /// after which the session is as it was before the call: the conv
     /// history at the start is snapshotted first (or is the checkpoint
-    /// there) and restored, and no forward call runs on the error path. If
+    /// there) and restored, and no forward call runs on the error path; a
+    /// single token on a backend whose one-token forward is atomic (see
+    /// [`Backend::one_token_forward_is_atomic`]) and that reaches no
+    /// checkpoint needs neither, as its failure changed nothing. If
     /// that restore fails too, both errors are reported and the session
     /// should be dropped.
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<&[f32]> {
         self.check(tokens)?;
         let start = self.pos();
-        // off a boundary this costs one conv copy (3.8 MB on the real model)
+        // off a boundary this costs one conv copy (3.8 MB on the real model),
+        // unless the backend guarantees a failed single token changes nothing
+        // and no checkpoint snapshot follows that token
         let undo = if self.checkpoints.contains_key(&start) {
-            None
+            Undo::Checkpoint
+        } else if tokens.len() == 1
+            && !(start + 1).is_multiple_of(CHECKPOINT_EVERY)
+            && self.backend.one_token_forward_is_atomic()
+        {
+            Undo::Atomic
         } else {
-            Some(self.backend.snapshot()?)
+            Undo::Snapshot(self.backend.snapshot()?)
         };
         match self.feed(tokens) {
             Ok(logits) => Ok(self.logits.insert(logits)),
             Err(e) => {
-                let snap = match &undo {
-                    Some(s) => s,
-                    None => &self.checkpoints[&start],
+                let restored = match &undo {
+                    Undo::Snapshot(s) => self.backend.restore(s),
+                    Undo::Checkpoint => match self.checkpoints.get(&start) {
+                        Some(s) => self.backend.restore(s),
+                        None => Err(err(format!("no checkpoint at {start}"))),
+                    },
+                    Undo::Atomic => Ok(()),
                 };
-                let restored = self.backend.restore(snap);
                 self.tokens.truncate(start);
                 self.checkpoints.retain(|k, _| *k <= start);
                 match restored {
@@ -786,5 +819,124 @@ mod tests {
         let mut b = RefBackend::new(m, 256).unwrap();
         b.forward(&[1, 2]).unwrap();
         assert!(Session::new(b).is_err());
+    }
+
+    /// The scalar backend, counting snapshots, optionally claiming an atomic
+    /// one-token forward, and failing forward call `fail_at` (1-based)
+    /// without touching the state (as an atomic backend must).
+    struct Snapping<'a> {
+        inner: RefBackend<'a>,
+        atomic: bool,
+        snaps: std::cell::Cell<usize>,
+        calls: usize,
+        fail_at: Option<usize>,
+    }
+
+    impl Backend for Snapping<'_> {
+        fn config(&self) -> &InklingConfig {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn cap(&self) -> usize {
+            self.inner.cap()
+        }
+        fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+            self.calls += 1;
+            if self.fail_at == Some(self.calls) {
+                return Err(err("injected atomic failure"));
+            }
+            self.inner.forward(tokens)
+        }
+        fn snapshot(&self) -> Result<ConvSnapshot> {
+            self.snaps.set(self.snaps.get() + 1);
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+            self.inner.restore(snap)
+        }
+        fn one_token_forward_is_atomic(&self) -> bool {
+            self.atomic
+        }
+    }
+
+    fn snapping<'a>(
+        c: &'a InklingConfig,
+        s: &'a Synth,
+        atomic: bool,
+        fail_at: Option<usize>,
+    ) -> Session<Snapping<'a>> {
+        let m = RefModel::new(c, s, Emulate::default()).unwrap();
+        Session::new(Snapping {
+            inner: RefBackend::new(m, 256).unwrap(),
+            atomic,
+            snaps: std::cell::Cell::new(0),
+            calls: 0,
+            fail_at,
+        })
+        .unwrap()
+    }
+
+    /// Snapshots taken by each of the decode steps at positions `from..to`.
+    fn snaps_per_step(a: &mut Session<Snapping<'_>>, from: usize, to: usize) -> Vec<usize> {
+        let all = seq(to);
+        a.prefill(&all[..from]).unwrap();
+        (from..to)
+            .map(|p| {
+                let before = a.backend().snaps.get();
+                a.decode_step(all[p]).unwrap();
+                a.backend().snaps.get() - before
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_an_atomic_backend_skips_the_undo_snapshot_and_only_off_checkpoints() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        // decode steps from positions 61..=65: 62, 63, 64 (ends on a
+        // checkpoint), 65 (starts on one), 66
+        let mut plain = snapping(&c, &s, false, None);
+        assert_eq!(snaps_per_step(&mut plain, 61, 66), vec![1, 1, 2, 0, 1]);
+        let mut atomic = snapping(&c, &s, true, None);
+        assert_eq!(snaps_per_step(&mut atomic, 61, 66), vec![0, 0, 2, 0, 0]);
+        // the same results either way
+        assert_eq!(plain.logits(), atomic.logits());
+        assert_eq!(
+            plain.backend().inner.state(),
+            atomic.backend().inner.state()
+        );
+        // a multi-token prefill off a checkpoint still snapshots first
+        let before = atomic.backend().snaps.get();
+        atomic.prefill(&seq(3)).unwrap();
+        assert_eq!(atomic.backend().snaps.get() - before, 1);
+    }
+
+    #[test]
+    fn a_failed_atomic_step_leaves_the_session_as_it_was_and_it_continues_exactly() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(80);
+        // call 1 prefills 70 (calls 1: 64, 2: 6); call 3 is the failing step
+        let mut a = snapping(&c, &s, true, Some(3));
+        a.prefill(&all[..70]).unwrap();
+        let (tokens, logits) = (a.tokens().to_vec(), bits(a.logits().unwrap()));
+        let state = a.backend().inner.state().clone();
+        let cps = a.checkpoint_positions();
+        let snaps = a.backend().snaps.get();
+        let e = a.decode_step(all[70]).unwrap_err();
+        assert!(e.0.contains("injected atomic"), "{e}");
+        assert_eq!(a.backend().snaps.get(), snaps, "no snapshot, no restore");
+        assert_eq!(a.tokens(), tokens.as_slice());
+        assert_eq!(bits(a.logits().unwrap()), logits);
+        assert_eq!(a.backend().inner.state(), &state);
+        assert_eq!(a.checkpoint_positions(), cps);
+        for t in &all[70..] {
+            a.decode_step(*t).unwrap();
+        }
+        let mut r = session(&c, &s);
+        assert_eq!(bits(a.logits().unwrap()), bits(r.prefill(&all).unwrap()));
+        assert_eq!(a.backend().inner.state(), r.backend().state());
     }
 }

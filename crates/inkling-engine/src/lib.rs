@@ -8,6 +8,10 @@
 //! candle.
 
 pub mod config;
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub mod decode;
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub mod devweights;
 pub mod fixture;
 #[cfg(all(feature = "candle", target_os = "macos"))]
 pub mod kernels;
@@ -15,6 +19,8 @@ pub mod layout;
 pub mod loops;
 #[cfg(feature = "candle")]
 pub mod metal;
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub mod metalbackend;
 #[cfg(feature = "candle")]
 pub mod prefill;
 pub mod quant;
