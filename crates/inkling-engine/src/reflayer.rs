@@ -53,6 +53,9 @@ pub struct LayerTrace {
     pub ffn_inp: Vec<f32>,
     pub ffn_out: Vec<f32>,
     pub l_out: Vec<f32>,
+    /// The messages this visit was handed, in `Ctrl::index` order, each
+    /// `[token][hidden]` flattened; empty outside a looped pass.
+    pub messages: Vec<Vec<f32>>,
 }
 
 impl Ctx<'_> {
@@ -564,6 +567,7 @@ pub fn layer(
             ffn_inp: ffn_inp.concat(),
             ffn_out,
             l_out: l_out.concat(),
+            messages: messages.map_or_else(Vec::new, |m| m.iter().map(|r| r.concat()).collect()),
         };
     }
     Ok(l_out)

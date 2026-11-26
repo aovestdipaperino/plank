@@ -144,6 +144,14 @@ impl InklingConfig {
                 "{prefix}.loop.varying is true; this engine runs a fixed number of passes"
             )));
         }
+        // 0 means no cap (llama.cpp `build_output`); a negative or
+        // non-finite cap is no meaningful setting
+        let softcap = float("final_logit_softcapping")?;
+        if !softcap.is_finite() || softcap < 0.0 {
+            return Err(err(format!(
+                "{prefix}.final_logit_softcapping is {softcap}; it must be finite and not negative (0 means no cap)"
+            )));
+        }
         let slots = physical_layers + (passes - 1) * core;
         let array = |name: &str| -> Result<Vec<Value>> {
             let key = format!("{prefix}.{name}");
@@ -209,7 +217,7 @@ impl InklingConfig {
             situ_beta: float("activation.situ_beta")?,
             situ_linear_beta: float("activation.situ_linear_beta")?,
             weights_scale: float("expert_weights_scale")?,
-            softcap: float("final_logit_softcapping")?,
+            softcap,
             log_scale_floor: uint("attention.log_scale_floor")?,
             log_scale_alpha: float("attention.log_scale_alpha")?,
             loop_start,
@@ -412,6 +420,17 @@ mod tests {
         assert!(e.0.contains("varying"), "{e}");
         let c = mainline_with(&[("inkling2_loop.loop.varying", Value::Bool(false))]).unwrap();
         assert_eq!(c.passes, 3);
+    }
+
+    #[test]
+    fn a_negative_or_non_finite_softcap_is_refused_and_zero_accepted() {
+        let key = "inkling2_loop.final_logit_softcapping";
+        for bad in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let e = mainline_with(&[(key, f(bad))]).unwrap_err();
+            assert!(e.0.contains("final_logit_softcapping"), "{bad}: {e}");
+        }
+        assert_eq!(mainline_with(&[(key, f(0.0))]).unwrap().softcap, 0.0);
+        assert_eq!(mainline_with(&[]).unwrap().softcap, 30.0);
     }
 
     #[test]

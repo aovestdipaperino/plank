@@ -69,6 +69,26 @@ fn mix_rows(blocks: &[Rows], cur: &Rows, query: &[f32]) -> Rows {
         .collect()
 }
 
+/// The message bank a looped pass reads from the previous pass's blocks:
+/// those after the first core block (the prelude's blocks, then the one the
+/// first core layer pushed), as `blocks.begin() + prelude_blocks.size() + 1`
+/// in llama.cpp `inkling2-loop.cpp`. An empty bank (a core of one block) is
+/// defined; fewer blocks than that is undefined in the C and an error here.
+/// `InklingConfig::from_header` refuses a core not aligned to the block size,
+/// which is what guarantees the first core layer pushes a block, so only a
+/// hand-built config reaches the error.
+///
+/// # Errors
+/// `blocks` holds no block past the prelude's.
+pub(crate) fn pass_bank(blocks: &[Rows], prelude_len: usize) -> Result<&[Rows]> {
+    blocks.get(prelude_len + 1..).ok_or_else(|| {
+        err(format!(
+            "the previous pass left {} blocks, but the bank skips the prelude's {prelude_len} and the first core block; the core does not start a residual block",
+            blocks.len()
+        ))
+    })
+}
+
 impl<'a> RefModel<'a> {
     /// # Errors
     /// The message queries do not read.
@@ -180,19 +200,27 @@ impl<'a> RefModel<'a> {
             lo = hi;
         }
         for out in &mut logits {
-            softcap(out, c.softcap);
+            // a cap of 0 means no cap, as in llama.cpp `build_output`
+            if c.softcap != 0.0 {
+                softcap(out, c.softcap);
+            }
             out.truncate(c.vocab);
         }
         Ok(logits)
     }
 
-    /// Runs `tokens` at positions `st.pos ..`, advancing `st`. On an error
-    /// the state may hold partial work for this call's positions and must be
-    /// restored by the caller (a `Session` does).
+    /// Runs `tokens` at positions `st.pos ..`, advancing `st`.
+    ///
+    /// The checks before the first layer leave `st` untouched. On any error
+    /// after the first layer runs (a layer, the message bank, or the output
+    /// head and `output_norm`), every slot visited so far may hold this
+    /// call's positions and the taps may be partial; `st.pos` is unchanged.
+    /// The caller must restore `st` from a snapshot taken before the call.
     ///
     /// # Errors
     /// No tokens, more than the state has room for, a token outside the
-    /// vocabulary, a state of another slot count, or any layer error.
+    /// vocabulary, a state of another slot count, a core that does not start
+    /// a residual block (see [`pass_bank`]), or any layer or output error.
     pub fn forward(
         &self,
         st: &mut State,
@@ -242,10 +270,7 @@ impl<'a> RefModel<'a> {
         let prelude_blocks = blocks.clone();
         for pass in 0..c.passes {
             let bank = if pass > 0 {
-                let b = blocks
-                    .get(prelude_blocks.len() + 1..)
-                    .unwrap_or(&[])
-                    .to_vec();
+                let b = pass_bank(&blocks, prelude_blocks.len())?.to_vec();
                 let out = std::mem::replace(&mut cur, prelude.clone());
                 blocks.clone_from(&prelude_blocks);
                 Some((b, out))
@@ -404,5 +429,137 @@ mod tests {
         let mut wrong = State::new(&c, 4).unwrap();
         wrong.slots.pop();
         assert!(m.forward(&mut wrong, &[0], Want::Last, None).is_err());
+    }
+
+    /// A one-row, one-wide block holding `id`, so a bank reads as its ids.
+    fn tagged(id: u8) -> Rows {
+        vec![vec![f32::from(id)]]
+    }
+
+    fn ids(bank: &[Rows]) -> Vec<f32> {
+        bank.iter().map(|b| b[0][0]).collect()
+    }
+
+    #[test]
+    fn the_bank_is_the_blocks_after_the_first_core_block() {
+        // the tiny layout: the prelude pushes the input of layer 0, the core
+        // [2, 6) pushes the inputs of layers 2 and 4, so the bank is exactly
+        // the input of layer 4
+        let tiny = [tagged(0), tagged(2), tagged(4)];
+        assert_eq!(ids(pass_bank(&tiny, 1).unwrap()), vec![4.0]);
+        // two prelude blocks, then a core of four blocks
+        let more: Vec<Rows> = (0..6).map(tagged).collect();
+        assert_eq!(ids(pass_bank(&more, 2).unwrap()), vec![3.0, 4.0, 5.0]);
+        // a core of one block leaves an empty bank, which is defined
+        assert!(pass_bank(&more[..3], 2).unwrap().is_empty());
+        // no core block at all is the C's undefined case
+        assert!(pass_bank(&more[..2], 2).is_err());
+        assert!(pass_bank(&[], 0).is_err());
+    }
+
+    #[test]
+    fn a_core_that_starts_no_block_is_an_error_not_an_empty_bank() {
+        // from_header refuses this; a hand-built config can still say it
+        let mut c = tiny_model_cfg();
+        c.attn_res_block = 8;
+        let s = synth_model(&c);
+        let m = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let mut st = State::new(&c, 8).unwrap();
+        let e = m
+            .forward(&mut st, &TOKS[..1], Want::Last, None)
+            .unwrap_err();
+        assert!(e.0.contains("residual block"), "{e}");
+        assert_eq!(st.pos, 0);
+    }
+
+    #[test]
+    fn each_looped_layer_reads_the_previous_pass_bank_through_its_own_queries() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let m = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let core = c.loop_start..c.loop_end;
+        let mut taps = Taps {
+            trace_slots: (0..c.slots).collect(),
+            ..Taps::default()
+        };
+        // one token, so every row is the last row and `l_out_last` holds the
+        // whole of each layer's output
+        m.forward(
+            &mut State::new(&c, 8).unwrap(),
+            &TOKS[..1],
+            Want::Last,
+            Some(&mut taps),
+        )
+        .unwrap();
+        let out = |pass: usize, ip: usize| taps.l_out_last[&slot_of(&c, pass, ip).unwrap()].clone();
+        let queries: Vec<[Vec<f32>; 4]> = core
+            .clone()
+            .map(|ip| message_queries(&c, &s, ip).unwrap())
+            .collect();
+
+        // the test is only as sharp as the synthetic queries are distinct
+        for (a, qa) in queries.iter().enumerate() {
+            for j in 0..4 {
+                for k in j + 1..4 {
+                    assert_ne!(qa[j], qa[k], "layer {a} columns {j} {k}");
+                }
+                for qb in &queries[a + 1..] {
+                    assert_ne!(qa[j], qb[j], "column {j}");
+                }
+            }
+        }
+        // the gain is live: a looped pass changes what a core layer outputs
+        assert_ne!(out(1, 3), out(0, 3));
+        assert_ne!(out(2, 3), out(1, 3));
+
+        for ip in core.clone() {
+            let slot = slot_of(&c, 0, ip).unwrap();
+            assert!(taps.traces[&slot].messages.is_empty(), "pass 0 layer {ip}");
+        }
+        for pass in 1..c.passes {
+            // the previous pass's bank: the input of its second core block
+            // (the output of layer 3) and its output (that of layer 5)
+            let bank = [out(pass - 1, 3), out(pass - 1, 5)];
+            let states: Vec<&[f32]> = bank.iter().map(Vec::as_slice).collect();
+            let mut seen: Vec<&Vec<Vec<f32>>> = Vec::new();
+            for ip in core.clone() {
+                let q = &queries[ip - c.loop_start];
+                let want: Vec<Vec<f32>> = q.iter().map(|qj| mix(&states, qj)).collect();
+                let got = &taps.traces[&slot_of(&c, pass, ip).unwrap()].messages;
+                assert_eq!(got, &want, "pass {pass} layer {ip}");
+                for other in &seen {
+                    assert_ne!(*other, got, "pass {pass}: layers share messages");
+                }
+                seen.push(got);
+            }
+        }
+    }
+
+    #[test]
+    fn a_softcap_of_zero_means_no_cap() {
+        let c = tiny_model_cfg();
+        let mut open = c.clone();
+        open.softcap = 0.0;
+        let s = synth_model(&c);
+        let capped = RefModel::new(&c, &s, Emulate::default())
+            .unwrap()
+            .forward(&mut State::new(&c, 8).unwrap(), &TOKS[..3], Want::All, None)
+            .unwrap();
+        let raw = RefModel::new(&open, &s, Emulate::default())
+            .unwrap()
+            .forward(
+                &mut State::new(&open, 8).unwrap(),
+                &TOKS[..3],
+                Want::All,
+                None,
+            )
+            .unwrap();
+        assert!(raw.iter().flatten().all(|v| v.is_finite()));
+        assert_ne!(raw, capped);
+        for (r, k) in raw.iter().zip(&capped) {
+            let mut r = r.clone();
+            softcap(&mut r, c.softcap);
+            assert_eq!(&r, k, "capping the uncapped logits gives the capped ones");
+        }
     }
 }
