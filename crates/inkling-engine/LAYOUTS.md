@@ -160,8 +160,8 @@ ORACLE_FULL_LOUT=1 LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short 
 The dump runs on the CPU (no GPU layers) and takes about 10 s. It refuses to
 run without `LLAMA_COMMIT`, which it records in `manifest.json`.
 `ORACLE_DEBUG_NAMES=1` prints every graph node name and writes nothing; it
-still requires `LLAMA_COMMIT`. `result_output.f32` is dumped but no Rust test
-reads it today; it is reserved for Spec B's end-to-end logits check.
+still requires `LLAMA_COMMIT`. `result_output.f32` is read by Spec B's end-to-end logits check,
+`tests/forward_oracle.rs`.
 Fixtures from another commit or another CPU architecture can move the
 emulated gates (see below); the plain gates should hold.
 
@@ -177,8 +177,12 @@ cargo test -p inkling-engine
 cargo test -p inkling-engine --features candle
 ```
 
-Every ignored test (`real_files.rs` and `layer0_oracle.rs`; a debug build
-takes about 30 s per oracle test, `--release` a few seconds):
+Every ignored test (`real_files.rs`, `layer0_oracle.rs` and
+`forward_oracle.rs`; a debug build takes about 30 s per layer-0 oracle test,
+`--release` a few seconds; `forward_oracle.rs` is release-only in practice,
+about 40 s per prompt test and 3 minutes per 64-step test, and its two
+depth-forced tests also need `INKLING_DEPTH_FIXTURES`, above; its emulated
+64-step test currently fails at a step-41 near-tie, see its doc comment):
 
 ```sh
 INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf \

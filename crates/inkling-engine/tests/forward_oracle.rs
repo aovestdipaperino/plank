@@ -109,9 +109,12 @@ const TOL_SLOT_FORCED: [f64; 48] = [
 /// 2.15e-4 9.59e-4 1.14e-3 1.06e-3 6.66e-4 3.20e-3 6.33e-4 1.95e-3 9.55e-4
 /// 1.60e-3 6.78e-4 7.51e-4 8.56e-4 6.30e-4 7.65e-4 1.09e-3 7.24e-4 2.70e-3
 /// 1.65e-3 7.77e-4 1.49e-3 2.05e-3 8.46e-4. No router flip on any token.
-/// Most tokens of most slots are bit-close (median token 1e-7 to 1e-4); the
-/// rest carry 1e-3-sized single-token deviations, the same kind as Spec A's
-/// unexplained token-6 `ffn_out` residual at slot 0 (8.7e-5 there).
+/// Not bit-close: the median token is above 1e-4 in 30 slots and above
+/// 1e-3 in 13 (3.3e-3 at slot 30). A `Q8_0` rounding seed at one token, like
+/// Spec A's unexplained token-6 `ffn_out` residual at slot 0 (8.7e-5 there),
+/// reaches every later token of the slot through K/V and the convs and is
+/// re-rounded to `Q8_0` noise; only slots 0, 2, 4, 8, 12, 15 and 25 keep
+/// the median token under 1e-5.
 const TOL_SLOT_FORCED_EMULATED: [f64; 48] = [
     4.0e-5, 2.1e-3, 8.2e-6, 1.1e-3, 2.3e-4, 8.4e-4, 2.1e-3, 1.5e-3, 5.1e-4, 1.9e-3, 2.0e-3, 2.5e-3,
     4.2e-3, 1.4e-3, 3.5e-3, 7.4e-4, 1.8e-3, 9.6e-4, 2.2e-3, 2.0e-3, 2.5e-3, 1.7e-3, 6.0e-4, 1.3e-3,
@@ -392,7 +395,7 @@ fn teacher_forced(emu: Emulate) -> (f64, Vec<usize>) {
 /// Passes on all 64 steps, but not by a safe margin: at the three near-ties
 /// (steps 41, 49 and 50, llama.cpp margins 0.081, 0.076 and 0.084) our
 /// margin is 0.025 to 0.029, while the top-32 logits there are off by up to
-/// 0.23 to 0.47. Measured 2026-11-26 against llama.cpp 46f4da2.
+/// 0.21 to 0.47. Measured 2026-11-26 against llama.cpp 46f4da2.
 #[test]
 #[ignore = "needs INKLING_MAINLINE_GGUF"]
 fn sixty_four_greedy_tokens_match_teacher_forced() {
