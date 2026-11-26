@@ -61,14 +61,22 @@ fn half_to_f32(h: u16) -> f32 {
 /// Dequantizes `rows` of a 2-D tensor whose rows hold `cols` values.
 ///
 /// # Errors
-/// An unsupported type, `cols` that is not whole blocks, or bytes that do not
-/// cover the rows.
+/// NVFP4 and any other type this function does not dequantize (`tensor_len`
+/// sizes NVFP4, but only `F32`, `F16`, `BF16` and `Q8_0` are read here), `cols` that is
+/// not whole blocks, a reversed `rows` range (`end < start`), or bytes that do
+/// not cover the rows.
 pub fn read_rows(
     bytes: &[u8],
     ggml_type: u32,
     cols: usize,
     rows: Range<usize>,
 ) -> Result<Vec<f32>> {
+    if rows.end < rows.start {
+        return Err(err(format!(
+            "row range {}..{} is reversed",
+            rows.start, rows.end
+        )));
+    }
     let row_bytes =
         usize::try_from(tensor_len(ggml_type, cols as u64)?).map_err(|_| err("row too large"))?;
     let start = rows
@@ -202,5 +210,63 @@ mod tests {
     #[test]
     fn a_short_buffer_is_an_error_not_a_panic() {
         assert!(read_rows(&[0u8; 10], GGML_Q8_0, 32, 0..1).is_err());
+    }
+
+    #[test]
+    fn a_reversed_row_range_is_an_error_not_a_panic() {
+        // Built by hand: a `5..3` literal trips clippy's reversed_empty_ranges.
+        let reversed = std::ops::Range { start: 5, end: 3 };
+        assert!(read_rows(&[0u8; 8], GGML_F32, 0, reversed.clone()).is_err());
+        assert!(read_rows(&[0u8; 8], GGML_F32, 2, reversed).is_err());
+    }
+
+    #[test]
+    fn half_floats_decode_subnormals_signs_infinities_and_nan() {
+        // Smallest positive subnormal: 2^-24.
+        assert_eq!(
+            half_to_f32(0x0001).to_bits(),
+            f32::from_bits(0x3380_0000).to_bits()
+        );
+        // Largest subnormal: 1023 * 2^-24.
+        assert_eq!(
+            half_to_f32(0x03ff).to_bits(),
+            (1023.0 * f32::from_bits(0x3380_0000)).to_bits()
+        );
+        // Negative zero keeps its sign bit.
+        let neg_zero = half_to_f32(0x8000);
+        assert!(neg_zero.is_sign_negative());
+        assert_eq!(neg_zero.to_bits(), (-0.0_f32).to_bits());
+        assert_eq!(half_to_f32(0xbc00).to_bits(), (-1.0_f32).to_bits());
+        // A normal value with a non-zero mantissa, exact in f32.
+        // 1365 / 4096 = 0.333_251_953_125, exact in f32.
+        assert_eq!(
+            half_to_f32(0x3555).to_bits(),
+            (1365.0_f32 / 4096.0).to_bits()
+        );
+        assert_eq!(half_to_f32(0x7c00).to_bits(), f32::INFINITY.to_bits());
+        assert_eq!(half_to_f32(0xfc00).to_bits(), f32::NEG_INFINITY.to_bits());
+        assert!(half_to_f32(0x7e00).is_nan());
+    }
+
+    #[test]
+    fn f16_rows_widen_little_endian() {
+        let bytes: Vec<u8> = [0x3c00_u16, 0xc000]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        let out = read_rows(&bytes, GGML_F16, 2, 0..1).unwrap();
+        let bits: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(bits, vec![1.0_f32.to_bits(), (-2.0_f32).to_bits()]);
+    }
+
+    #[test]
+    fn q8_0_negative_non_power_of_two_scale_is_exact() {
+        let mut bytes = 0xb555_u16.to_le_bytes().to_vec();
+        bytes.extend([3u8; 32]);
+        let out = read_rows(&bytes, GGML_Q8_0, 32, 0..1).unwrap();
+        // Scale 0xb555 is -1365 / 4096 = -0.333_251_953_125.
+        let expected = (3.0_f32 * -(1365.0_f32 / 4096.0)).to_bits();
+        assert_eq!(out.len(), 32);
+        assert!(out.iter().all(|v| v.to_bits() == expected));
     }
 }
