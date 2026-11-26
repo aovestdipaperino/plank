@@ -1237,6 +1237,11 @@ pub fn route(
 /// `cols` values (ggml `[cols, rows, experts]`) from byte `off` of `buf`;
 /// NVFP4 carries its per-expert `.scale` (`experts` f32 from the start of
 /// `scales`).
+///
+/// `scales` has no byte offset: it is read from the start of its buffer, so
+/// an NVFP4 `.scale` tensor that lives inside a mapped file buffer must be
+/// copied into its own buffer (or an offset field added) by the task that
+/// loads real weights.
 #[derive(Debug, Clone)]
 pub struct DevExperts {
     pub buf: Buffer,
@@ -1342,6 +1347,11 @@ const _: () = assert!(size_of::<NvMoe>() == size_of::<MoeParams>());
 /// written buffer (`h`, `ys`, `out`) overlapping another one or anything
 /// read, or a size that does not fit a u32. No tokens or a zero `hidden`
 /// encodes nothing.
+///
+/// The slot outputs are summed in pick order (descending selection score, as
+/// llama.cpp does), whereas `reflayer0::ffn_stage` sums by ascending expert
+/// id: a few ulps apart, so a layer-level GPU-vs-scalar gate must allow for
+/// it on top of the per-kernel `TOL_MOE_*` gates measured in the tests.
 #[expect(
     clippy::too_many_arguments,
     reason = "two weights, the buffers and the SiTU constants"
@@ -4092,9 +4102,9 @@ pub(crate) mod tests {
 
     /// Pins the behaviour at constructed exact ties (which the clear-margin
     /// tests above exclude): the lower expert first, as the scalar's stable
-    /// sort. llama.cpp's CPU top-k (`std::partial_sort`, then a swap of the
-    /// first two) leaves the order at ties unspecified, so the scalar is the
-    /// reference here.
+    /// sort. llama.cpp's `ggml_argsort_top_k` (a full unstable sort, then a
+    /// view of the first k) leaves the order at ties undefined, so the scalar
+    /// is the reference here and the lower-index tie-break is a choice.
     #[test]
     fn the_router_breaks_exact_ties_toward_the_lower_expert() {
         let Some(g) = Gpu::new() else { return };
@@ -4131,6 +4141,53 @@ pub(crate) mod tests {
                 assert_eq!((p[0] % 2, p[1]), (0, p[0] + 1), "{t:?}");
             }
         }
+    }
+
+    /// NaN and infinite logits: the picks are still `k` distinct valid ids
+    /// (the first-unused seed guarantees it). The scalar's `total_cmp` would
+    /// rank +NaN highest while the GPU never prefers NaN, so they differ on
+    /// NaN input by design and only the id invariants are asserted.
+    #[test]
+    fn the_router_picks_distinct_valid_ids_for_nan_and_infinite_logits() {
+        let Some(g) = Gpu::new() else { return };
+        let (experts, k) = (16usize, 8usize);
+        let ord = |e: usize| f32::from(u8::try_from(e).unwrap()) * 0.37 - 2.0;
+        // per token, the special value at each `e % 5` (None keeps an
+        // ordinary one); token 2 is all NaN
+        let special = [
+            [
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                Some(f32::NEG_INFINITY),
+                None,
+                None,
+            ],
+            [
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                None,
+                Some(f32::NAN),
+                None,
+            ],
+            [Some(f32::NAN); 5],
+            [None, None, None, None, Some(f32::NEG_INFINITY)],
+        ];
+        let logits: Vec<f32> = special
+            .iter()
+            .flat_map(|row| (0..experts).map(|e| row[e % 5].unwrap_or_else(|| ord(e))))
+            .collect();
+        let (ids, _) = gpu_route(&g, &logits, None, experts, k, 1.0, 1);
+        for (t, row) in ids.chunks(k).enumerate() {
+            let mut seen = std::collections::HashSet::new();
+            for &e in row {
+                assert!(
+                    (e as usize) < experts,
+                    "token {t}: id {e} out of range: {row:?}"
+                );
+                assert!(seen.insert(e), "token {t}: duplicate id {e}: {row:?}");
+            }
+        }
+        println!("route of NaN/inf logits: ids {ids:?}");
     }
 
     #[test]

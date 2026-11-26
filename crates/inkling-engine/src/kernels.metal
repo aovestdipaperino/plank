@@ -454,8 +454,11 @@ kernel void ik_control_mix(
 
 // Sigmoid router with a selection bias: the top k by sigmoid(logit) + bias,
 // picked one at a time, a strictly greater score winning, so an exact tie
-// goes to the lower expert as refops::route's stable sort does (llama.cpp's
-// ggml top-k uses an unstable partial_sort and defines no tie order). The
+// goes to the lower expert as refops::route's stable sort does. llama.cpp's
+// op is ggml_argsort_top_k (llama-graph.cpp:2442), a full unstable
+// std::sort descending and a view of the first k, so its pick order is
+// descending score with an undefined order at exact ties: the lower-index
+// tie-break is a valid choice, not a llama.cpp match. The
 // weights are the unbiased sigmoids over their sum (in pick order) plus
 // 1e-20, times the scale. The sigmoid takes precise::exp, the library being
 // fast math. One thread per token does the whole pick (k * experts
@@ -680,7 +683,12 @@ kernel void ik_moe_f32_down(
     ik_moe_down_at<false>(w, h, ids, route, ys, p, tg, lane);
 }
 
-// out[t][i] = the sum over the k_used slots of token t, in pick order.
+// out[t][i] = the sum over the k_used slots of token t, in pick order
+// (descending selection score, as llama.cpp's llama-graph.cpp:2719-2722
+// sums). reflayer0::ffn_stage sums the routed experts in ascending expert id
+// order instead, a few ulps apart, so a layer-level GPU-vs-scalar gate must
+// allow for it on top of the per-kernel gates (the TOL_MOE_* constants in
+// kernels.rs, measured per kernel).
 kernel void ik_moe_sum(
     device const float *ys [[buffer(0)]],
     device float *out [[buffer(1)]],
