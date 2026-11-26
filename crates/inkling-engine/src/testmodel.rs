@@ -123,10 +123,70 @@ pub(crate) fn synth_model(c: &InklingConfig) -> Synth {
     s
 }
 
+/// [`tiny_model_cfg`] widened so the dense weights can be `Q8_0` (whole
+/// blocks of 32 per row): hidden 32 and four heads of 8 (`heads * head_dim`
+/// 32). The loop gain and forget weights (`gate_rank` 2 columns) stay F32.
+pub(crate) fn tiny_q8_cfg() -> InklingConfig {
+    InklingConfig {
+        hidden: 32,
+        head_dim: 8,
+        ..tiny_model_cfg()
+    }
+}
+
+/// The dense weights the prefill multiplies with (`prefill::MATS`, the loop
+/// controls and the output head) whose rows are whole `Q8_0` blocks.
+fn q8_dense(c: &InklingConfig, s: &Synth) -> std::collections::HashSet<String> {
+    use LayerTensor as T;
+    let mut out = std::collections::HashSet::new();
+    for layer in 0..c.physical_layers {
+        for t in [
+            T::AttnQ,
+            T::AttnK,
+            T::AttnV,
+            T::AttnOutput,
+            T::AttnGate,
+            T::AttnSinkProj,
+            T::AttnRel,
+            T::AttnKConvProj,
+            T::AttnVConvProj,
+            T::FfnGateInp,
+        ] {
+            out.insert(name(c.layout, layer, t));
+        }
+        for (n, _) in loop_tensors(c, layer) {
+            if !n.ends_with("loop_msg_query.weight") {
+                out.insert(n);
+            }
+        }
+    }
+    out.insert(global_name(Global::Output).to_string());
+    out.retain(|n| {
+        s.t.get(n)
+            .is_some_and(|(d, _)| d.len() == 2 && d[0] % 32 == 0)
+    });
+    out
+}
+
 /// A GGUF holding `c` as metadata and every tensor of `s` as F32, so the
 /// config reader, `Weights::new` and `GgufFile` see the tiny model as they
 /// see a real one.
 pub(crate) fn gguf_bytes(c: &InklingConfig, s: &Synth) -> Vec<u8> {
+    gguf_bytes_with(c, s, false)
+}
+
+/// [`gguf_bytes`] with every dense weight that fits stored as `Q8_0`
+/// (see [`q8_dense`]); the rest stay F32.
+pub(crate) fn gguf_bytes_q8(c: &InklingConfig, s: &Synth) -> Vec<u8> {
+    gguf_bytes_with(c, s, true)
+}
+
+fn gguf_bytes_with(c: &InklingConfig, s: &Synth, q8: bool) -> Vec<u8> {
+    let quantized = if q8 {
+        q8_dense(c, s)
+    } else {
+        std::collections::HashSet::new()
+    };
     let arch = "inkling2_loop";
     let key = |leaf: &str| format!("{arch}.{leaf}");
     let int = |n: usize| Value::U32(u32::try_from(n).unwrap());
@@ -182,10 +242,46 @@ pub(crate) fn gguf_bytes(c: &InklingConfig, s: &Synth) -> Vec<u8> {
     for tname in names {
         let (dims, values) = &s.t[tname];
         let dims: Vec<u64> = dims.iter().map(|d| *d as u64).collect();
-        let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
-        builder = builder.tensor(tname, &dims, GGML_F32, &bytes);
+        builder = if quantized.contains(tname) {
+            let bytes = crate::quant::quantize_q8_0(values).unwrap();
+            builder.tensor(tname, &dims, crate::quant::GGML_Q8_0, &bytes)
+        } else {
+            let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            builder.tensor(tname, &dims, GGML_F32, &bytes)
+        };
     }
     builder.bytes()
+}
+
+#[test]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "config, synth, set, header, weights"
+)]
+fn the_q8_tiny_model_round_trips_and_quantizes_the_dense_weights() {
+    use flint_engine::gguf::Header;
+    let c = tiny_q8_cfg();
+    let s = synth_model(&c);
+    let q = q8_dense(&c, &s);
+    // ten per layer less the two conv projections of each SWA layer, the
+    // four loop downs per core layer (gain and forget have 2 columns), the head
+    let swa = c.swa.iter().filter(|s| **s).count();
+    assert_eq!(
+        q.len(),
+        10 * c.physical_layers - 2 * swa + 4 * (c.loop_end - c.loop_start) + 1
+    );
+    let bytes = gguf_bytes_q8(&c, &s);
+    let h = Header::parse(&bytes).unwrap();
+    for n in &q {
+        assert_eq!(
+            h.tensor(n).unwrap().ggml_type,
+            crate::quant::GGML_Q8_0,
+            "{n}"
+        );
+    }
+    let w = crate::weights::Weights::new(h).unwrap();
+    assert_eq!(w.cfg, c);
+    assert!(w.unmapped().is_empty(), "{:?}", w.unmapped());
 }
 
 #[test]

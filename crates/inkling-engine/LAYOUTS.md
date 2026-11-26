@@ -223,6 +223,35 @@ shift 0.84x at position 0. The aggregate statistic was therefore chosen
 after seeing the per-position data. It is not a general bound on how far a
 wrong mapping lands.
 
+### Spec B Task 14: the prefill against the scalar reference
+
+The candle prefill (`prefill.rs`) multiplies `Q8_0` dense weights with this
+crate's f32 `ik_mv_q8_0` kernel, not candle's `QMatMul`. In candle 0.9.2,
+`QMatMul` has three problems:
+
+- Its multi-token Metal matmul (`kernel_mul_mm_q8_0_f32`) dequantizes the
+  weights to half: 2.6e-5 per product on a synthetic matrix, against 4.8e-8
+  one token at a time.
+- The same kernel ignores the input layout's start offset.
+- Its CPU path quantizes the activations to `Q8_0`.
+
+With the half-rounded weights, the real-file prefill sat at 1.5e-4 to
+2.6e-4 per slot K/V against the scalar pass, with spikes at slot 22 (1.5e-3,
+token 7) and slot 23 (6.0e-4), and its logits were 9.9e-5 off. With f32
+weights (2026-11-27, M-series GPU):
+
+| measurement | result |
+|---|---|
+| logits vs scalar | 6.5e-7 |
+| logits vs `result_output` | 2.980e-2 |
+| worst token K/V vs scalar | 2.35e-6 (every slot at most 1.1e-6) |
+| router picks | identical to the scalar pass on every `(slot, token)`; smallest 8th-to-9th score gap 6.9e-6 |
+| `DenseMode::F32` (host-dequantized) vs native | 2.3e-6 |
+
+Only the mainline file is run (`tests/session_oracle.rs`). The unsloth BF16
+prefill path is covered by a synthetic unit test only, not by a real-file
+run.
+
 ## Regenerating the fixtures
 
 The fixtures in `tests/fixtures/` come from `tools/oracle_dump.cpp`, built

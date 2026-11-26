@@ -2,33 +2,71 @@
 //! [`DevState`]: a translation of `reflayer::layer` and `RefModel::forward`,
 //! step for step and in the same order, so the scalar reference is its
 //! oracle (the same pattern as Spec A's `metal.rs`). Dense weights are
-//! resident candle tensors (`Q8_0` as `QMatMul`, BF16 widened at each use,
-//! F32 as is). The router's top-k and the experts run on the host here;
-//! Task 17 moves the experts to the grouped kernels. Nothing is Metal
-//! specific, so the tests also run it on candle's CPU device.
+//! resident on the device (`Q8_0` through this crate's f32 matvec kernel on
+//! Metal, see `Q8Mat`; BF16 widened at each use; F32 as is), so the
+//! prefill holds f32 weights like the scalar pass and the decode. The
+//! router's top-k and the experts run on the host here; Task 17 moves the
+//! experts to the grouped kernels. Only the `Q8_0` matvec is Metal
+//! specific (the CPU dequantizes `Q8_0` to F32 at load), so the tests also
+//! run the prefill on candle's CPU device.
 
 use std::collections::HashMap;
 
-use candle_core::quantized::ggml_file::qtensor_from_ggml;
-use candle_core::quantized::{GgmlDType, QMatMul};
-use candle_core::{D, DType, Device, Module, Tensor};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+
+use candle_core::{D, DType, Device, Tensor};
 use flint_engine::file::GgufFile;
 
 use crate::config::InklingConfig;
+#[cfg(target_os = "macos")]
+use crate::kernels::{DevMat, Kernels, Queue, kernels, matvec, shared_bytes};
 use crate::layout::{Ctrl, Global, LayerTensor, LoopPart, global_name, loop_ctrl_name, name};
 use crate::loops::message_queries;
-use crate::quant::{GGML_BF16, GGML_F32, GGML_Q8_0};
+use crate::quant::{GGML_BF16, GGML_F32, GGML_Q8_0, read_rows, tensor_len};
 use crate::reflayer::{Ctx, Rows, experts_host};
 use crate::reflayer0::{Emulate, GgufSource, WeightSource, embed_rows};
-use crate::refops::{rel_index_at, route, tau};
+use crate::refops::{rel_index_at, route, sigmoid as ref_sigmoid, tau};
 use crate::slots::{Step, slot_of};
 use crate::state::{ConvSnapshot, ConvState, STREAMS, stream_widths};
 use crate::weights::{layer_tensors, loop_tensors};
 use crate::{Result, err};
 
+/// The most tokens one prefill chunk carries; `forward` splits longer
+/// inputs. A chunk of `t` tokens over `kv = pos + t` keys holds, per layer,
+/// the gathered bias table `t * n_relative * kv`, the scores and
+/// probabilities `heads * t * (kv + 1)` (a few copies), K and V expanded
+/// to every head `2 * heads * kv * head_dim`, and the mask `t * kv` on the
+/// host and the device, all f32. With the real model's 24 heads, 16
+/// relative rows and head dim 128, 256 tokens at 8192 keys is about 134 MB
+/// of gathered bias, 200 MB per score copy and 200 MB of expanded K/V, and
+/// each grows linearly with the keys. A token's results do not depend on
+/// the chunking beyond f32 summation order (`q8_0_prefill_is_independent_of_chunking`).
+pub const PREFILL_CHUNK: usize = 256;
+
+/// One chunk's start position and the optional router trace.
+struct Chunk<'t> {
+    pos0: usize,
+    trace: Option<&'t mut PrefillTrace>,
+}
+
+/// The device router's decisions of one prefill (`forward_traced`).
+#[derive(Debug, Default, Clone)]
+pub struct PrefillTrace {
+    /// `routes[slot][token]`: the routed experts and their weights, in
+    /// `refops::route` order (the scalar `LayerTrace::routes`).
+    pub routes: Vec<Vec<Vec<(usize, f32)>>>,
+    /// `scores[slot][token][expert]`: the biased score `sigmoid(logit) +
+    /// bias` the router sorts by.
+    pub scores: Vec<Vec<Vec<f32>>>,
+}
+
 /// Every slot's KV and conv history as candle tensors, so the prefill
 /// writes them with `slice_set` and the decode graph binds their buffers.
-/// All `cap` rows are kept for every slot (see `state::State`).
+/// All `cap` rows are kept for every slot (see `state::State`), allocated
+/// up front: `cap * slots * 2 * kv_heads * head_dim * 4` bytes, about
+/// 393 KB per position on the real model (48 slots, 8 kv heads of 128), so
+/// a `Session` sizes `cap` deliberately.
 #[derive(Debug)]
 pub struct DevState {
     pub pos: usize,
@@ -97,9 +135,12 @@ impl DevState {
     }
 
     /// Back to `snap.pos`; KV rows past it are simply overwritten later.
+    /// Every size is checked before anything is written, so a refused
+    /// snapshot leaves the state as it was (as `State::restore`).
     ///
     /// # Errors
-    /// A snapshot past `pos` or of another shape, or a device failure.
+    /// A snapshot past `pos` or of another shape (nothing written), or a
+    /// device failure.
     pub fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
         if snap.pos > self.pos || snap.slots.len() != self.conv.len() {
             return Err(err("cannot restore this snapshot into the device state"));
@@ -110,6 +151,11 @@ impl DevState {
                 if h.len() != rows * cols {
                     return Err(err("a snapshot's conv history has another size"));
                 }
+            }
+        }
+        for (streams, c) in self.conv.iter().zip(&snap.slots) {
+            for (t, h) in streams.iter().zip(&c.hist) {
+                let (rows, cols) = t.dims2()?;
                 t.slice_set(
                     &Tensor::from_vec(h.clone(), (rows, cols), t.device())?,
                     0,
@@ -138,27 +184,207 @@ impl DevState {
     }
 }
 
+/// How the prefill holds its dense weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DenseMode {
+    /// Each weight in its own type: `Q8_0` through this crate's f32
+    /// `ik_mv_q8_0` kernel on Metal (dequantized to F32 on the CPU), BF16
+    /// widened at each use, F32 as is.
+    #[default]
+    Native,
+    /// Every weight dequantized to F32 on the host at load (about 4x the
+    /// `Q8_0` upload): the counter-experiment for the native path.
+    F32,
+}
+
+/// What a dense weight is loaded with: the device, the mode and, on Metal,
+/// the compiled kernels and a queue of our own for the `Q8_0` matvec.
+pub struct DenseCtx {
+    dev: Device,
+    mode: DenseMode,
+    #[cfg(target_os = "macos")]
+    mv: Option<(Arc<Kernels>, Arc<Queue>)>,
+}
+
+impl std::fmt::Debug for DenseCtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DenseCtx")
+            .field("dev", &self.dev)
+            .field("mode", &self.mode)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DenseCtx {
+    /// # Errors
+    /// The Metal kernels do not compile, or the device makes no queue.
+    pub fn new(dev: &Device, cfg: &InklingConfig, mode: DenseMode) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        let mv = match dev {
+            Device::Metal(m) => Some((
+                kernels(m, cfg.situ_beta, cfg.situ_linear_beta)?,
+                Arc::new(Queue::new(m)?),
+            )),
+            _ => None,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = cfg;
+        Ok(Self {
+            dev: dev.clone(),
+            mode,
+            #[cfg(target_os = "macos")]
+            mv,
+        })
+    }
+}
+
+/// A `Q8_0` weight resident in a Metal buffer, multiplied by this crate's
+/// `ik_mv_q8_0` (Task 9): each `(row, token)` is one f32 dot product over
+/// f32-dequantized blocks, so a token's result does not depend on how many
+/// tokens share the call. candle's own multi-token `Q8_0` matmul
+/// (`kernel_mul_mm_q8_0_f32`) dequantizes the weights to half and, in
+/// candle 0.9.2, ignores the input's start offset; its one-token path is
+/// f32. See `q8_0_dense_weight_is_f32_exact_for_any_token_count`.
+#[cfg(target_os = "macos")]
+pub struct Q8Mat {
+    w: DevMat,
+    k: Arc<Kernels>,
+    q: Arc<Queue>,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for Q8Mat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Q8Mat")
+            .field("rows", &self.w.rows)
+            .field("cols", &self.w.cols)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl candle_core::CustomOp1 for Q8Mat {
+    fn name(&self) -> &'static str {
+        "ik_mv_q8_0"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _: &candle_core::CpuStorage,
+        _: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::CpuStorage, candle_core::Shape)> {
+        candle_core::bail!("a Metal Q8_0 weight cannot multiply a CPU tensor")
+    }
+
+    fn metal_fwd(
+        &self,
+        s: &candle_core::MetalStorage,
+        l: &candle_core::Layout,
+    ) -> candle_core::Result<(candle_core::MetalStorage, candle_core::Shape)> {
+        use candle_core::backend::BackendStorage as _;
+        let (t_n, cols) = l.shape().dims2()?;
+        if cols != self.w.cols || !l.is_contiguous() || s.dtype() != DType::F32 {
+            candle_core::bail!(
+                "Q8_0 matvec wants contiguous f32 (tokens, {}), got {:?} {l:?}",
+                self.w.cols,
+                s.dtype()
+            );
+        }
+        let dev = s.device();
+        // our queue is not candle's: let candle finish writing the input
+        dev.wait_until_completed()?;
+        let n = t_n * self.w.rows;
+        let out = dev.new_buffer(n, DType::F32, "ik_mv_q8_0")?;
+        self.q
+            .run(|enc| {
+                matvec(
+                    &self.k,
+                    enc,
+                    &self.w,
+                    (s.buffer(), l.start_offset() * 4),
+                    (&out, 0),
+                    t_n,
+                )
+            })
+            .map_err(candle_core::Error::msg)?;
+        Ok((
+            candle_core::MetalStorage::new(out, dev.clone(), n, DType::F32),
+            candle_core::Shape::from((t_n, self.w.rows)),
+        ))
+    }
+}
+
 /// A dense weight for candle.
 #[derive(Debug)]
 pub enum PMat {
-    Q(QMatMul),
+    /// `Q8_0` on Metal, see [`Q8Mat`].
+    #[cfg(target_os = "macos")]
+    Q(Q8Mat),
     Bf16(Tensor),
     F32(Tensor),
 }
 
 impl PMat {
-    fn load(src: &GgufSource<'_>, n: &str, dev: &Device) -> Result<Self> {
+    fn load(src: &GgufSource<'_>, n: &str, cx: &DenseCtx) -> Result<Self> {
         let (bytes, ty, dims) = src.info(n)?;
         let [cols, rows] = dims[..] else {
             return Err(err(format!("{n} is not 2-D: {dims:?}")));
         };
+        Self::from_bytes(bytes, ty, rows, cols, cx).map_err(|e| err(format!("{n}: {e}")))
+    }
+
+    /// A `rows x cols` weight from its raw GGUF bytes of ggml type `ty`.
+    ///
+    /// # Errors
+    /// A type that is not a dense prefill weight, bytes of another size, or
+    /// a device failure.
+    pub fn from_bytes(
+        bytes: &[u8],
+        ty: u32,
+        rows: usize,
+        cols: usize,
+        cx: &DenseCtx,
+    ) -> Result<Self> {
+        let dev = &cx.dev;
+        let want = rows
+            .checked_mul(cols)
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or_else(|| err("weight too large"))
+            .and_then(|n| tensor_len(ty, n))
+            .and_then(|n| usize::try_from(n).map_err(|_| err("weight too large")))?;
+        if bytes.len() != want {
+            return Err(err(format!(
+                "{rows} x {cols} of ggml type {ty} is {want} bytes, got {}",
+                bytes.len()
+            )));
+        }
+        let host_f32 = || -> Result<Self> {
+            let v = read_rows(bytes, ty, cols, 0..rows)?;
+            Ok(Self::F32(Tensor::from_vec(v, (rows, cols), dev)?))
+        };
+        if cx.mode == DenseMode::F32 && ty != GGML_F32 {
+            return host_f32();
+        }
         Ok(match ty {
-            GGML_Q8_0 => Self::Q(QMatMul::from_qtensor(qtensor_from_ggml(
-                GgmlDType::Q8_0,
-                bytes,
-                vec![rows, cols],
-                dev,
-            )?)?),
+            GGML_Q8_0 => {
+                #[cfg(target_os = "macos")]
+                if let (Device::Metal(m), Some((k, q))) = (dev, &cx.mv) {
+                    return Ok(Self::Q(Q8Mat {
+                        w: DevMat {
+                            buf: shared_bytes(m, bytes)?,
+                            off: 0,
+                            ty,
+                            cols,
+                            rows,
+                        },
+                        k: Arc::clone(k),
+                        q: Arc::clone(q),
+                    }));
+                }
+                // candle's CPU Q8_0 matmul quantizes the activations to
+                // Q8_0, which the scalar pass does not: F32 instead
+                return host_f32();
+            }
             GGML_BF16 => Self::Bf16(Tensor::from_raw_buffer(
                 bytes,
                 DType::BF16,
@@ -172,9 +398,7 @@ impl PMat {
                 dev,
             )?),
             t => {
-                return Err(err(format!(
-                    "{n}: ggml type {t} is not a dense prefill weight"
-                )));
+                return Err(err(format!("ggml type {t} is not a dense prefill weight")));
             }
         })
     }
@@ -185,7 +409,8 @@ impl PMat {
     /// A shape mismatch or device failure.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(match self {
-            Self::Q(q) => q.forward(x)?,
+            #[cfg(target_os = "macos")]
+            Self::Q(q) => x.apply_op1_no_bwd(q)?,
             Self::Bf16(w) => {
                 // widen at most BF16_ROWS rows at a time: the 201024-row
                 // unsloth head would otherwise need 1.85 GB of f32 at once
@@ -340,12 +565,27 @@ const MATS: [LayerTensor; 10] = [
 ];
 
 impl<'a> PrefillModel<'a> {
-    /// Loads every dense weight and vector onto `dev`.
+    /// Loads every dense weight and vector onto `dev`, each weight in its
+    /// own type ([`DenseMode::Native`]).
     ///
     /// # Errors
     /// A missing tensor, an unreadable type, or a device failure.
     pub fn new(file: &'a GgufFile, cfg: &InklingConfig, dev: &Device) -> Result<Self> {
+        Self::with_dense(file, cfg, dev, DenseMode::Native)
+    }
+
+    /// [`PrefillModel::new`] with the dense weights held as `mode` says.
+    ///
+    /// # Errors
+    /// As [`PrefillModel::new`].
+    pub fn with_dense(
+        file: &'a GgufFile,
+        cfg: &InklingConfig,
+        dev: &Device,
+        mode: DenseMode,
+    ) -> Result<Self> {
         let src = GgufSource::new(file);
+        let cx = DenseCtx::new(dev, cfg, mode)?;
         let mut mats = HashMap::new();
         let mut vecs = HashMap::new();
         let vec_of = |n: &str, vecs: &mut HashMap<String, Tensor>| -> Result<()> {
@@ -361,14 +601,14 @@ impl<'a> PrefillModel<'a> {
                 }
                 let n = name(cfg.layout, layer, t);
                 if MATS.contains(&t) {
-                    mats.insert(n.clone(), PMat::load(&src, &n, dev)?);
+                    mats.insert(n.clone(), PMat::load(&src, &n, &cx)?);
                 } else {
                     vec_of(&n, &mut vecs)?;
                 }
             }
             for (n, _) in loop_tensors(cfg, layer) {
                 if !n.ends_with("loop_msg_query.weight") {
-                    mats.insert(n.clone(), PMat::load(&src, &n, dev)?);
+                    mats.insert(n.clone(), PMat::load(&src, &n, &cx)?);
                 }
             }
         }
@@ -380,7 +620,7 @@ impl<'a> PrefillModel<'a> {
             vec_of(global_name(g), &mut vecs)?;
         }
         let out = global_name(Global::Output);
-        mats.insert(out.to_string(), PMat::load(&src, out, dev)?);
+        mats.insert(out.to_string(), PMat::load(&src, out, &cx)?);
         let msg = (cfg.loop_start..cfg.loop_end)
             .map(|p| {
                 let q = message_queries(cfg, &src, p)?;
@@ -464,9 +704,10 @@ impl<'a> PrefillModel<'a> {
         cur: &Tensor,
         blocks: &mut Vec<Tensor>,
         msgs: Option<&[Tensor; 4]>,
-        pos0: usize,
+        chunk: &mut Chunk<'_>,
     ) -> Result<Tensor> {
         use LayerTensor as T;
+        let pos0 = chunk.pos0;
         let c = &self.cfg;
         let phys = step.phys;
         let swa = c.swa[phys];
@@ -674,6 +915,18 @@ impl<'a> PrefillModel<'a> {
             .iter()
             .map(|l| route(l, &bias, c.experts_used, c.weights_scale))
             .collect();
+        if let Some(tr) = chunk.trace.as_deref_mut() {
+            for (l, p) in logits.iter().zip(&picks) {
+                tr.routes[slot].push(p.clone());
+                // the score `route` sorts by
+                tr.scores[slot].push(
+                    l.iter()
+                        .enumerate()
+                        .map(|(i, x)| ref_sigmoid(*x) + bias.get(i).copied().unwrap_or(0.0))
+                        .collect(),
+                );
+            }
+        }
         let hs: Rows = h.to_vec2()?;
         let cx = Ctx {
             cfg: c,
@@ -692,16 +945,61 @@ impl<'a> PrefillModel<'a> {
     }
 
     /// Runs `tokens` at positions `st.pos ..` over every slot and returns the
-    /// last token's logits.
+    /// last token's logits, in chunks of at most [`PREFILL_CHUNK`] tokens.
     ///
     /// # Errors
     /// No tokens, no room, a token outside the vocabulary, a state of
-    /// another slot count, or a device failure (the state may then hold
-    /// partial work; a `Session` restores a checkpoint).
+    /// another slot count (all checked before any work, leaving `st`
+    /// untouched), or a device failure (the state may then hold partial
+    /// work; a `Session` restores a checkpoint).
     pub fn forward(&self, st: &mut DevState, tokens: &[i32]) -> Result<Vec<f32>> {
+        self.run(st, tokens, PREFILL_CHUNK, None)
+    }
+
+    /// [`PrefillModel::forward`] in chunks of at most `chunk` tokens.
+    ///
+    /// # Errors
+    /// As [`PrefillModel::forward`], or a zero `chunk`.
+    pub fn forward_chunked(
+        &self,
+        st: &mut DevState,
+        tokens: &[i32],
+        chunk: usize,
+    ) -> Result<Vec<f32>> {
+        self.run(st, tokens, chunk, None)
+    }
+
+    /// [`PrefillModel::forward`] that also records the device router's
+    /// decisions for every slot and token.
+    ///
+    /// # Errors
+    /// As [`PrefillModel::forward`].
+    pub fn forward_traced(
+        &self,
+        st: &mut DevState,
+        tokens: &[i32],
+    ) -> Result<(Vec<f32>, PrefillTrace)> {
+        let mut tr = PrefillTrace {
+            routes: vec![Vec::new(); self.cfg.slots],
+            scores: vec![Vec::new(); self.cfg.slots],
+        };
+        let logits = self.run(st, tokens, PREFILL_CHUNK, Some(&mut tr))?;
+        Ok((logits, tr))
+    }
+
+    fn run(
+        &self,
+        st: &mut DevState,
+        tokens: &[i32],
+        chunk: usize,
+        mut trace: Option<&mut PrefillTrace>,
+    ) -> Result<Vec<f32>> {
         let c = &self.cfg;
         if tokens.is_empty() {
             return Err(err("forward needs at least one token"));
+        }
+        if chunk == 0 {
+            return Err(err("a prefill chunk holds at least one token"));
         }
         if st.pos + tokens.len() > st.cap {
             return Err(err(format!(
@@ -714,7 +1012,30 @@ impl<'a> PrefillModel<'a> {
         if st.k.len() != c.slots {
             return Err(err("the device state has another slot count"));
         }
-        let pos0 = st.pos;
+        if let Some(t) = tokens
+            .iter()
+            .find(|t| usize::try_from(**t).map_or(true, |id| id >= c.vocab_padded))
+        {
+            return Err(err(format!("token {t} is outside the vocabulary")));
+        }
+        let mut logits = Vec::new();
+        for part in tokens.chunks(chunk) {
+            let mut ch = Chunk {
+                pos0: st.pos,
+                trace: trace.as_deref_mut(),
+            };
+            logits = self.forward_chunk(st, part, &mut ch)?;
+        }
+        Ok(logits)
+    }
+
+    fn forward_chunk(
+        &self,
+        st: &mut DevState,
+        tokens: &[i32],
+        ch: &mut Chunk<'_>,
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
         let t_n = tokens.len();
         let rows = embed_rows(c, &self.src, tokens)?;
         let x = Tensor::from_vec(rows.concat(), (t_n, c.hidden), &self.dev)?;
@@ -728,7 +1049,7 @@ impl<'a> PrefillModel<'a> {
         let mut cur = x;
         let mut blocks: Vec<Tensor> = Vec::new();
         for ip in 0..c.loop_start {
-            cur = self.layer(st, step0(ip), &cur, &mut blocks, None, pos0)?;
+            cur = self.layer(st, step0(ip), &cur, &mut blocks, None, ch)?;
         }
         let prelude = cur.clone();
         let prelude_blocks = blocks.clone();
@@ -758,11 +1079,11 @@ impl<'a> PrefillModel<'a> {
                     ip,
                     pass,
                 };
-                cur = self.layer(st, step, &cur, &mut blocks, msgs.as_ref(), pos0)?;
+                cur = self.layer(st, step, &cur, &mut blocks, msgs.as_ref(), ch)?;
             }
         }
         for ip in c.loop_end..c.physical_layers {
-            cur = self.layer(st, step0(ip), &cur, &mut blocks, None, pos0)?;
+            cur = self.layer(st, step0(ip), &cur, &mut blocks, None, ch)?;
         }
         let oq = self
             .v(global_name(Global::OutputResQuery))?
@@ -798,6 +1119,28 @@ mod tests {
     /// (Metal), identical over three runs (2026-11-26, M-series GPU); gate
     /// about 2x.
     const TOL_PREFILL: f64 = 1e-5;
+
+    /// A dense weight's `x W^T` against the f64 scalar matvec over the
+    /// host-dequantized weight, `Q8_0` and BF16, both modes, CPU and Metal.
+    /// Measured worst 2.535e-7 (CPU multi-token vs one-token, BF16; f32
+    /// accumulation order only), identical over runs (2026-11-27, M-series
+    /// GPU); gate about 2x.
+    const TOL_DENSE_EXACT: f64 = 5e-7;
+
+    /// The `Q8_0` tiny model against the scalar pass reading the same file,
+    /// worst of logits, K, V and conv: measured 1.084e-6 (Metal; CPU
+    /// 9.28e-7), identical over three runs (2026-11-27, M-series GPU); gate
+    /// about 2x.
+    const TOL_Q8_PREFILL: f64 = 2.2e-6;
+
+    /// One chunking against another on the `Q8_0` tiny model, worst of
+    /// logits, K, V and conv: measured 1.033e-6 (CPU, seven single tokens;
+    /// Metal `[6, 1]` 1.029e-6), identical over three runs (2026-11-27);
+    /// gate about 2x. The dense `Q8_0` products are bit-identical per token
+    /// (`q8_0_dense_weight_is_f32_exact_for_any_token_count`); what is left
+    /// is candle's f32 summation order in the attention and mix products,
+    /// whose shapes follow the chunk.
+    const TOL_CHUNKS: f64 = 2.1e-6;
 
     fn devices() -> Vec<Device> {
         let mut v = vec![Device::Cpu];
@@ -861,6 +1204,207 @@ mod tests {
         }
     }
 
+    /// `x W^T` per token of `x` `(t_n, cols)`, against the f64 scalar matvec
+    /// over the host-dequantized weight: one call over every token of a
+    /// fresh tensor, the same on a narrowed input (a nonzero start offset in
+    /// its buffer), and one call per token.
+    fn dense_case(ty: u32, bytes: &[u8], rows: usize, cols: usize) -> Vec<(String, f64)> {
+        use crate::quant::read_rows;
+        use crate::reflayer0::matvec;
+        use crate::testmodel::vals;
+        let t_n = 5;
+        let deq = read_rows(bytes, ty, cols, 0..rows).unwrap();
+        let xs: Vec<f32> = (0..=t_n).flat_map(|t| vals(cols, 78 + t as u64)).collect();
+        let want: Vec<f32> = xs[cols..]
+            .chunks(cols)
+            .flat_map(|x| matvec(&deq, rows, cols, x))
+            .collect();
+        let host = |t: &Tensor| -> Vec<f32> { t.flatten_all().unwrap().to_vec1().unwrap() };
+        let mut out = Vec::new();
+        let modes = [DenseMode::Native, DenseMode::F32];
+        for (dev, mode) in devices()
+            .into_iter()
+            .flat_map(|d| modes.map(|m| (d.clone(), m)))
+        {
+            let cx = DenseCtx::new(&dev, &tiny_model_cfg(), mode).unwrap();
+            let m = PMat::from_bytes(bytes, ty, rows, cols, &cx).unwrap();
+            let fresh = Tensor::from_vec(xs[cols..].to_vec(), (t_n, cols), &dev).unwrap();
+            let all = Tensor::from_vec(xs.clone(), (t_n + 1, cols), &dev).unwrap();
+            let offset = all.narrow(0, 1, t_n).unwrap();
+            let multi = host(&m.forward(&fresh).unwrap());
+            let multi_off = host(&m.forward(&offset).unwrap());
+            let single: Vec<f32> = (0..t_n)
+                .flat_map(|t| host(&m.forward(&offset.narrow(0, t, 1).unwrap()).unwrap()))
+                .collect();
+            for (what, e) in [
+                ("multi-token vs scalar", rel_rms(&multi, &want)),
+                (
+                    "multi-token offset input vs scalar",
+                    rel_rms(&multi_off, &want),
+                ),
+                ("one-token vs scalar", rel_rms(&single, &want)),
+                ("multi-token vs one-token", rel_rms(&multi, &single)),
+            ] {
+                println!("ggml type {ty} {mode:?} {what} on {dev:?}: {e:.3e}");
+                out.push((format!("{mode:?} {what} on {dev:?}"), e));
+            }
+        }
+        out
+    }
+
+    /// A `Q8_0` dense weight is f32 exact for any token count: the weights
+    /// are dequantized in f32 and the activations stay f32, as in the scalar
+    /// pass, so the only difference is f32 accumulation order, and on Metal
+    /// a token's result is bit-identical however many tokens share the call.
+    /// Before the fix, with candle's `QMatMul` (2026-11-27, M-series GPU):
+    /// Metal multi-token 2.617e-5 (`kernel_mul_mm_q8_0_f32` dequantizes the
+    /// weights to half) against one token at a time 4.8e-8; the same call
+    /// on a narrowed input 1.55e0 (it reads from the buffer's start, not the
+    /// layout's offset); the CPU 6.70e-4 for any token count (it quantizes
+    /// the activations to `Q8_0`). See [`TOL_DENSE_EXACT`].
+    #[test]
+    fn q8_0_dense_weight_is_f32_exact_for_any_token_count() {
+        use crate::quant::quantize_q8_0;
+        use crate::testmodel::vals;
+        let (rows, cols) = (96, 256);
+        let bytes = quantize_q8_0(&vals(rows * cols, 77)).unwrap();
+        for (what, e) in dense_case(GGML_Q8_0, &bytes, rows, cols) {
+            assert!(e <= TOL_DENSE_EXACT, "Q8_0 {what}: {e:.3e}");
+            if what.starts_with("Native multi-token vs one-token on Metal") {
+                assert!(e == 0.0, "Q8_0 {what}: {e:.3e}, want bit-identical");
+            }
+        }
+    }
+
+    /// A BF16 dense weight, widened to f32: exact as the `Q8_0` one.
+    #[test]
+    fn bf16_dense_weight_is_f32_exact_for_any_token_count() {
+        use crate::testmodel::vals;
+        let (rows, cols) = (96, 256);
+        let bytes: Vec<u8> = vals(rows * cols, 79)
+            .iter()
+            .flat_map(|x| {
+                let b = u16::try_from(x.to_bits() >> 16).unwrap();
+                b.to_le_bytes()
+            })
+            .collect();
+        for (what, e) in dense_case(GGML_BF16, &bytes, rows, cols) {
+            assert!(e <= TOL_DENSE_EXACT, "BF16 {what}: {e:.3e}");
+        }
+    }
+
+    /// Logits, every slot's K and V, and the conv snapshot after one run.
+    type Run = (Vec<f32>, Vec<(Vec<f32>, Vec<f32>)>, ConvSnapshot);
+
+    fn run_cuts(p: &PrefillModel<'_>, c: &InklingConfig, dev: &Device, cuts: &[usize]) -> Run {
+        let mut ds = DevState::new(c, 32, dev).unwrap();
+        let mut got = Vec::new();
+        let mut t0 = 0;
+        for &t1 in cuts {
+            got = p.forward(&mut ds, &TOKS[t0..t1]).unwrap();
+            t0 = t1;
+        }
+        let kv = (0..c.slots).map(|s| ds.kv_host(s).unwrap()).collect();
+        (got, kv, ds.snapshot().unwrap())
+    }
+
+    /// The worst of logits, K, V and conv between two runs.
+    fn worst(a: &Run, b: &Run) -> f64 {
+        let mut e = rel_rms(&a.0, &b.0);
+        for ((ka, va), (kb, vb)) in a.1.iter().zip(&b.1) {
+            e = e.max(rel_rms(ka, kb)).max(rel_rms(va, vb));
+        }
+        for (sa, sb) in a.2.slots.iter().zip(&b.2.slots) {
+            for (ha, hb) in sa.hist.iter().zip(&sb.hist) {
+                e = e.max(rel_rms(ha, hb));
+            }
+        }
+        e
+    }
+
+    /// The tiny model with `Q8_0` dense weights: the prefill against the
+    /// scalar pass reading the same quantized file, and chunk independence:
+    /// `[7]`, `[6, 1]` and seven single tokens give the same logits, K, V
+    /// and conv. See [`TOL_Q8_PREFILL`] and [`TOL_CHUNKS`].
+    #[test]
+    fn q8_0_prefill_matches_the_scalar_model_and_is_independent_of_chunking() {
+        use crate::testmodel::{gguf_bytes_q8, tiny_q8_cfg};
+        let c = tiny_q8_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes_q8(&c, &synth_model(&c))).unwrap();
+        let src = GgufSource::new(&file);
+        let r = RefModel::new(&c, &src, crate::reflayer0::Emulate::default()).unwrap();
+        let mut st = State::new(&c, 32).unwrap();
+        let logits = r
+            .forward(&mut st, &TOKS, Want::Last, None)
+            .unwrap()
+            .remove(0);
+        let kv = st
+            .slots
+            .iter()
+            .map(|s| {
+                (
+                    s.k[..TOKS.len() * c.kv_heads * c.head_dim].to_vec(),
+                    s.v[..TOKS.len() * c.kv_heads * c.head_dim].to_vec(),
+                )
+            })
+            .collect();
+        let want: Run = (logits, kv, st.snapshot());
+        for dev in devices() {
+            let p = PrefillModel::new(&file, &c, &dev).unwrap();
+            #[cfg(target_os = "macos")]
+            if dev.is_metal() {
+                assert!(
+                    p.mats.values().any(|m| matches!(m, PMat::Q(_))),
+                    "the Metal prefill holds no Q8_0 weight"
+                );
+            }
+            let whole = run_cuts(&p, &c, &dev, &[7]);
+            let e_scalar = worst(&whole, &want);
+            let e_split = worst(&run_cuts(&p, &c, &dev, &[6, 7]), &whole);
+            let e_ones = worst(&run_cuts(&p, &c, &dev, &[1, 2, 3, 4, 5, 6, 7]), &whole);
+            println!(
+                "Q8_0 prefill on {dev:?}: vs scalar {e_scalar:.3e}, [6, 1] vs [7] {e_split:.3e}, ones vs [7] {e_ones:.3e}"
+            );
+            assert!(e_scalar <= TOL_Q8_PREFILL, "vs scalar {e_scalar:.3e}");
+            assert!(e_split <= TOL_CHUNKS, "[6, 1] vs [7] {e_split:.3e}");
+            assert!(e_ones <= TOL_CHUNKS, "ones vs [7] {e_ones:.3e}");
+        }
+    }
+
+    /// `forward_chunked` with a chunk of 3 equals the cuts `[3, 6, 7]`.
+    #[test]
+    fn internal_chunks_equal_the_same_cuts_by_hand() {
+        let c = tiny_model_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        for dev in devices() {
+            let p = PrefillModel::new(&file, &c, &dev).unwrap();
+            let by_hand = run_cuts(&p, &c, &dev, &[3, 6, 7]);
+            let mut ds = DevState::new(&c, 32, &dev).unwrap();
+            let got = p.forward_chunked(&mut ds, &TOKS, 3).unwrap();
+            assert_eq!(got, by_hand.0, "on {dev:?}");
+            assert_eq!(ds.snapshot().unwrap(), by_hand.2, "on {dev:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_restore_writes_nothing() {
+        let c = tiny_model_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        let dev = Device::Cpu;
+        let p = PrefillModel::new(&file, &c, &dev).unwrap();
+        let mut a = DevState::new(&c, 32, &dev).unwrap();
+        p.forward(&mut a, &TOKS[..3]).unwrap();
+        let mut bad = a.snapshot().unwrap();
+        p.forward(&mut a, &TOKS[3..]).unwrap();
+        let before = a.snapshot().unwrap();
+        // the early slots differ, so writing them before the late check shows
+        assert_ne!(bad.slots[0], before.slots[0]);
+        bad.slots.last_mut().unwrap().hist[3].pop();
+        assert!(a.restore(&bad).is_err());
+        assert_eq!(a.snapshot().unwrap(), before);
+        assert_eq!(a.pos, TOKS.len());
+    }
+
     #[test]
     fn restore_then_prefill_equals_prefill_on_the_device_state() {
         let c = tiny_model_cfg();
@@ -888,7 +1432,15 @@ mod tests {
         assert!(p.forward(&mut st, &[]).is_err());
         assert!(p.forward(&mut st, &[0; 5]).is_err());
         assert!(p.forward(&mut st, &[99]).is_err());
+        assert!(p.forward(&mut st, &[-1]).is_err());
+        // a bad token in a later chunk is refused before the first chunk runs
+        assert!(p.forward_chunked(&mut st, &[1, 2, 99], 1).is_err());
+        assert!(p.forward_chunked(&mut st, &[1], 0).is_err());
         assert_eq!(st.pos, 0);
+        assert_eq!(
+            st.snapshot().unwrap(),
+            DevState::new(&c, 4, &dev).unwrap().snapshot().unwrap()
+        );
         assert!(DevState::new(&c, 0, &dev).is_err());
         assert!(DevState::new(&c, c.context_length + 1, &dev).is_err());
     }
