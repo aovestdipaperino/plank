@@ -16,6 +16,7 @@ pub mod quant;
 pub mod reflayer0;
 pub mod refops;
 pub mod slots;
+pub mod state;
 pub mod weights;
 
 pub use config::{InklingConfig, Layout};

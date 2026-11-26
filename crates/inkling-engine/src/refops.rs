@@ -1,6 +1,8 @@
 //! Scalar f32 reference ops for Inkling layers. Slow and obvious on purpose:
 //! this is what the Metal path is checked against.
 
+use crate::{Result, err};
+
 #[must_use]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -121,22 +123,8 @@ pub fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, 
 /// `reflayer0::tests::attend_with_a_window_of_two_sees_only_the_last_two_tokens`
 /// (a far key is left out of the softmax).
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "distances are below the window, a few thousand at most"
-)]
 pub fn rel_index(tokens: usize, kv: usize, extent: usize) -> Vec<u32> {
-    let mut idx = Vec::with_capacity(tokens * kv);
-    for t in 0..tokens {
-        for k in 0..kv {
-            let row = match t.checked_sub(k) {
-                Some(dist) if dist < extent => dist,
-                _ => extent,
-            };
-            idx.push(row as u32);
-        }
-    }
-    idx
+    rel_index_at(0, tokens, kv, extent)
 }
 
 /// Softmax of `s` with one extra zero logit counted in the denominator only.
@@ -192,6 +180,174 @@ pub fn q8_0_roundtrip(x: &mut [f32]) {
             *v = (*v * id).round_ties_even() * dh;
         }
     }
+}
+
+/// Input-dependent conv taps (full-attention layers' K and V): per token,
+/// `heads * n_conv` values, lag-fastest, lag 0 on the current token (the
+/// reverse of the static taps). Head `h` owns channels
+/// `h * channels / heads ..`.
+#[derive(Debug, Clone, Copy)]
+pub struct DynTaps<'a> {
+    pub taps: &'a [f32],
+    pub heads: usize,
+}
+
+/// [`conv`] continued from `hist`, the last `n_conv - 1` raw inputs
+/// (`[(n_conv-1)][channels]`, oldest first), which it then replaces with the
+/// last `n_conv - 1` inputs of `history ++ c`. With dynamic taps the term
+/// `sum_l taps[t][h][l] * x[t - l]` joins the static sum and the result is
+/// divided by `sqrt(2 * n_conv + 1)` instead of `sqrt(n_conv + 1)`, as
+/// llama.cpp's `convolve` does. Static sum first, then the dynamic lags in
+/// order, then the residual: the order llama.cpp adds them in.
+///
+/// # Errors
+/// `channels` or `n_conv` zero, `c`, `taps`, `hist` or the dynamic taps of
+/// the wrong length, or channels that do not split over the heads.
+#[expect(clippy::cast_precision_loss, reason = "n_conv is a small tap count")]
+pub fn conv_cont(
+    c: &[f32],
+    channels: usize,
+    taps: &[f32],
+    n_conv: usize,
+    dynamic: Option<DynTaps<'_>>,
+    hist: &mut [f32],
+) -> Result<Vec<f32>> {
+    if channels == 0 || n_conv == 0 || !c.len().is_multiple_of(channels) {
+        return Err(err(format!(
+            "conv over {} values does not split into {channels} channels",
+            c.len()
+        )));
+    }
+    let tokens = c.len() / channels;
+    let past = n_conv - 1;
+    if taps.len() != channels * n_conv || hist.len() != past * channels {
+        return Err(err(format!(
+            "conv wants {} taps and {} history values, got {} and {}",
+            channels * n_conv,
+            past * channels,
+            taps.len(),
+            hist.len()
+        )));
+    }
+    if let Some(d) = dynamic
+        && (d.heads == 0
+            || !channels.is_multiple_of(d.heads)
+            || d.taps.len() != tokens * d.heads * n_conv)
+    {
+        return Err(err(format!(
+            "dynamic conv wants {} taps over {} heads, got {}",
+            tokens * d.heads * n_conv,
+            d.heads,
+            d.taps.len()
+        )));
+    }
+    // x is history ++ c; index i < past reads the history
+    let x = |i: usize, ch: usize| -> f32 {
+        if i < past {
+            hist[i * channels + ch]
+        } else {
+            c[(i - past) * channels + ch]
+        }
+    };
+    let norm = if dynamic.is_some() {
+        ((2 * n_conv + 1) as f32).sqrt()
+    } else {
+        ((n_conv + 1) as f32).sqrt()
+    };
+    let mut out = vec![0.0f32; c.len()];
+    for t in 0..tokens {
+        for ch in 0..channels {
+            let mut acc = 0.0f32;
+            for k in 0..n_conv {
+                // tap k reads token t - (n_conv - 1 - k), x index t + k
+                acc += taps[ch * n_conv + k] * x(t + k, ch);
+            }
+            if let Some(d) = dynamic {
+                let h = ch / (channels / d.heads);
+                for lag in 0..n_conv {
+                    let w = d.taps[(t * d.heads + h) * n_conv + lag];
+                    // x index past + t - lag; before the history it is zero
+                    if let Some(i) = (past + t).checked_sub(lag) {
+                        acc += w * x(i, ch);
+                    }
+                }
+            }
+            out[t * channels + ch] = (c[t * channels + ch] + acc) / norm;
+        }
+    }
+    let new_hist: Vec<f32> = (tokens..tokens + past)
+        .flat_map(|i| (0..channels).map(move |ch| (i, ch)))
+        .map(|(i, ch)| x(i, ch))
+        .collect();
+    hist.copy_from_slice(&new_hist);
+    Ok(out)
+}
+
+/// The full-attention layers' position factor on Q and R:
+/// `1 + alpha * ln(max(1, (pos + 1) * (1 / floor)))`, in f32 and in
+/// llama.cpp's order (it multiplies by the reciprocal of the floor).
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "positions and the floor are far below 2^24 in practice; ggml casts them to f32 too"
+)]
+pub fn tau(pos: usize, floor: usize, alpha: f32) -> f32 {
+    let s = (pos as f32 + 1.0) * (1.0 / floor as f32);
+    s.max(1.0).ln() * alpha + 1.0
+}
+
+/// `cap * tanh(x / cap)` in place, as llama.cpp's final softcap
+/// (`scale(tanh(scale(x, 1/cap)), cap)`).
+pub fn softcap(x: &mut [f32], cap: f32) {
+    let inv = 1.0 / cap;
+    for v in x {
+        *v = (*v * inv).tanh() * cap;
+    }
+}
+
+/// [`rel_index`] for queries at positions `q_pos0 ..` over keys at
+/// positions `0 .. kv`: the distance when it is in `0..extent`, else
+/// `extent` (the pad row). Row-major `[query][key]`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "distances below the extent fit a u32"
+)]
+pub fn rel_index_at(q_pos0: usize, tokens: usize, kv: usize, extent: usize) -> Vec<u32> {
+    let mut idx = Vec::with_capacity(tokens * kv);
+    for t in 0..tokens {
+        for k in 0..kv {
+            let row = match (q_pos0 + t).checked_sub(k) {
+                Some(dist) if dist < extent => dist,
+                _ => extent,
+            };
+            idx.push(row as u32);
+        }
+    }
+    idx
+}
+
+/// The input of a controller's down projection:
+/// `concat(rms_norm(cur), rms_norm(msg))`, both eps 1e-6 without a weight.
+#[must_use]
+pub fn control_input(cur: &[f32], msg: &[f32]) -> Vec<f32> {
+    let mut a = cur.to_vec();
+    rms_norm(&mut a, None, 1e-6);
+    let mut b = msg.to_vec();
+    rms_norm(&mut b, None, 1e-6);
+    a.extend(b);
+    a
+}
+
+/// `cur - tanh(forget_pre) * cur + tanh(gain_pre) * msg`, in llama.cpp's
+/// order (`add(sub(cur, mul(forget, cur)), mul(gain, msg))`).
+#[must_use]
+pub fn control_mix(cur: &[f32], msg: &[f32], gain_pre: &[f32], forget_pre: &[f32]) -> Vec<f32> {
+    cur.iter()
+        .zip(msg)
+        .zip(gain_pre.iter().zip(forget_pre))
+        .map(|((c, m), (g, f))| (c - f.tanh() * c) + g.tanh() * m)
+        .collect()
 }
 
 #[cfg(test)]
@@ -335,5 +491,135 @@ mod tests {
         let mut z = vec![0.0f32; 32];
         q8_0_roundtrip(&mut z);
         assert!(z.iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn conv_cont_from_a_zero_history_is_conv_bit_for_bit() {
+        let c: Vec<f32> = (0..12u8).map(|i| f32::from(i) * 0.37 - 1.0).collect();
+        let taps = [0.5f32, -0.25, 0.75, 1.0, 0.1, 0.2, -0.3, 0.4];
+        let want = conv(&c, 2, 6, &taps, 4);
+        let mut hist = vec![0.0f32; 3 * 2];
+        let got = conv_cont(&c, 2, &taps, 4, None, &mut hist).unwrap();
+        assert_eq!(got, want);
+        // the history now holds the last three inputs, oldest first
+        assert_eq!(hist, c[6..12].to_vec());
+    }
+
+    #[test]
+    fn conv_cont_in_pieces_equals_conv_cont_at_once() {
+        // 10 tokens of 4 channels, two dynamic heads of 2 channels each
+        let c: Vec<f32> = (0..40u8).map(|i| (f32::from(i) * 0.71).sin()).collect();
+        let taps: Vec<f32> = (0..16u8).map(|i| f32::from(i) * 0.1 - 0.5).collect();
+        let dyn_taps: Vec<f32> = (0..10 * 2 * 4u8)
+            .map(|i| (f32::from(i) * 0.13).cos())
+            .collect();
+        for dynamic in [false, true] {
+            let d = |t0: usize, t1: usize| {
+                dynamic.then(|| DynTaps {
+                    taps: &dyn_taps[t0 * 8..t1 * 8],
+                    heads: 2,
+                })
+            };
+            let mut h_all = vec![0.0f32; 3 * 4];
+            let all = conv_cont(&c, 4, &taps, 4, d(0, 10), &mut h_all).unwrap();
+            let mut h = vec![0.0f32; 3 * 4];
+            let mut pieces = Vec::new();
+            for (t0, t1) in [(0, 1), (1, 4), (4, 5), (5, 10)] {
+                pieces
+                    .extend(conv_cont(&c[t0 * 4..t1 * 4], 4, &taps, 4, d(t0, t1), &mut h).unwrap());
+            }
+            assert_eq!(pieces, all, "dynamic {dynamic}");
+            assert_eq!(h, h_all);
+        }
+    }
+
+    #[test]
+    fn dynamic_taps_read_lag_zero_on_the_current_token_and_rescale() {
+        // one channel per head, two heads, static taps zero, n_conv 2:
+        // head 0 lag 0 = 1 (current token), head 1 lag 1 = 1 (previous)
+        let c = [1.0f32, 10.0, 2.0, 20.0]; // [token][channel]
+        let d = [1.0f32, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0]; // [token][head][lag]
+        let mut hist = vec![0.0f32; 2];
+        let out = conv_cont(
+            &c,
+            2,
+            &[0.0; 4],
+            2,
+            Some(DynTaps { taps: &d, heads: 2 }),
+            &mut hist,
+        )
+        .unwrap();
+        let s = 5.0f32.sqrt(); // sqrt(2 * 2 + 1)
+        // token 0: ch0 = (1 + 1) / s, ch1 = (10 + 0 [no previous]) / s
+        // token 1: ch0 = (2 + 2) / s, ch1 = (20 + 10) / s
+        let want = [2.0 / s, 10.0 / s, 4.0 / s, 30.0 / s];
+        for (g, w) in out.iter().zip(want) {
+            assert!((g - w).abs() < 1e-6, "{out:?}");
+        }
+    }
+
+    #[test]
+    fn conv_cont_refuses_bad_lengths() {
+        let mut h = vec![0.0f32; 3];
+        assert!(conv_cont(&[0.0; 5], 2, &[0.0; 8], 4, None, &mut h).is_err());
+        assert!(conv_cont(&[0.0; 4], 2, &[0.0; 7], 4, None, &mut h).is_err());
+        let mut short = vec![0.0f32; 2];
+        assert!(conv_cont(&[0.0; 4], 2, &[0.0; 8], 4, None, &mut short).is_err());
+        let d = DynTaps {
+            taps: &[0.0; 3],
+            heads: 2,
+        };
+        let mut h = vec![0.0f32; 6];
+        assert!(conv_cont(&[0.0; 4], 2, &[0.0; 8], 4, Some(d), &mut h).is_err());
+    }
+
+    #[test]
+    fn tau_is_one_below_the_floor_and_logarithmic_above() {
+        assert_eq!(tau(0, 8192, 0.1), 1.0);
+        assert_eq!(tau(8190, 8192, 0.1), 1.0);
+        let t = tau(16383, 8192, 0.1); // (pos + 1) / floor = 2
+        assert!((t - (1.0 + 0.1 * 2f32.ln())).abs() < 1e-6, "{t}");
+        assert!(tau(3, 2, 0.5) > 1.0);
+        assert_eq!(tau(100, 2, 0.0), 1.0);
+    }
+
+    #[test]
+    fn softcap_squashes_large_values_and_keeps_small_ones() {
+        let mut x = vec![0.0f32, 1.0, 300.0, -300.0];
+        softcap(&mut x, 30.0);
+        assert_eq!(x[0], 0.0);
+        assert!((x[1] - 30.0 * (1.0f32 / 30.0).tanh()).abs() < 1e-7);
+        // tanh(10) rounds to exactly 1.0 in f32, so a far value lands on the cap
+        assert!(x[2] <= 30.0 && x[2] > 29.99 && x[3] >= -30.0);
+        let mut y = vec![60.0f32];
+        softcap(&mut y, 30.0);
+        assert!(
+            (y[0] - 30.0 * 2.0f32.tanh()).abs() < 1e-5 && y[0] < 29.0,
+            "{y:?}"
+        );
+    }
+
+    #[test]
+    fn rel_index_at_offsets_the_query_positions() {
+        // queries at positions 2 and 3 over keys 0..4, extent 2
+        assert_eq!(rel_index_at(2, 2, 4, 2), vec![2, 1, 0, 2, 2, 2, 1, 0]);
+        assert_eq!(rel_index_at(0, 3, 3, 2), rel_index(3, 3, 2));
+    }
+
+    #[test]
+    fn control_mix_is_cur_minus_forget_cur_plus_gain_msg() {
+        let out = control_mix(&[2.0, -1.0], &[4.0, 3.0], &[0.0, 100.0], &[100.0, 0.0]);
+        // first: forget tanh(100)=1 drops cur, gain tanh(0)=0 adds nothing
+        // second: forget 0 keeps cur, gain 1 adds msg
+        assert!(
+            (out[0] - 0.0).abs() < 1e-6 && (out[1] - 2.0).abs() < 1e-6,
+            "{out:?}"
+        );
+        let ci = control_input(&[3.0, 4.0], &[0.0, 2.0]);
+        assert_eq!(ci.len(), 4);
+        let r = (12.5f32 + 1e-6).sqrt();
+        assert!(
+            (ci[0] - 3.0 / r).abs() < 1e-6 && (ci[3] - 2.0 / (2.0f32 + 1e-6).sqrt()).abs() < 1e-6
+        );
     }
 }
