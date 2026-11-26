@@ -104,7 +104,7 @@ impl<'a> GgufSource<'a> {
         Self { file }
     }
 
-    fn info(&self, name: &str) -> Result<(&[u8], u32, Vec<usize>)> {
+    pub(crate) fn info(&self, name: &str) -> Result<(&[u8], u32, Vec<usize>)> {
         let t = self.file.header.tensor(name)?;
         let dims = t
             .dims

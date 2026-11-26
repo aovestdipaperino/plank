@@ -258,6 +258,81 @@ pub(crate) fn attend(
     attn
 }
 
+/// The routed experts on the host, grouped by expert so each expert's
+/// matrices are read once: `sum_e w_e * down_e(situ(gate_up_e(h)))` per
+/// token, `[token][hidden]`, before the post conv.
+///
+/// # Errors
+/// A missing expert tensor or one of the wrong size.
+pub(crate) fn experts_host(
+    cx: &Ctx<'_>,
+    phys: usize,
+    hs: &Rows,
+    picks: &[Vec<(usize, f32)>],
+) -> Result<Vec<f32>> {
+    use LayerTensor as T;
+    let c = cx.cfg;
+    let hid = c.hidden;
+    let t_n = hs.len();
+    let gu_name = cx.t(phys, T::FfnGateUpExps);
+    let down_name = cx.t(phys, T::FfnDownExps);
+    let (q8_gu, q8_down) = (cx.q8(&gu_name), cx.q8(&down_name));
+    let gu_prefix = gu_name.trim_end_matches(".weight");
+    let down_prefix = down_name.trim_end_matches(".weight");
+    let ff = c.expert_ffn;
+    let mut moe = vec![0.0f32; t_n * hid];
+    for e in 0..c.experts {
+        let users: Vec<(usize, f32)> = picks
+            .iter()
+            .enumerate()
+            .filter_map(|(t, p)| p.iter().find(|(id, _)| *id == e).map(|(_, w)| (t, *w)))
+            .collect();
+        if users.is_empty() {
+            continue;
+        }
+        let ins: Vec<Vec<f32>> = users
+            .iter()
+            .map(|(t, _)| {
+                let mut v = hs[*t].clone();
+                if q8_gu {
+                    q8_0_roundtrip(&mut v);
+                }
+                v
+            })
+            .collect();
+        let gus = cx.src.expert_matmul_many(gu_prefix, e, &ins)?;
+        let acts = gus
+            .iter()
+            .map(|gu| {
+                if gu.len() != 2 * ff {
+                    return Err(err(format!(
+                        "{gu_name} gives {}, want {}",
+                        gu.len(),
+                        2 * ff
+                    )));
+                }
+                let mut act: Vec<f32> = (0..ff)
+                    .map(|i| situ(gu[i], gu[ff + i], c.situ_beta, c.situ_linear_beta))
+                    .collect();
+                if q8_down {
+                    q8_0_roundtrip(&mut act);
+                }
+                Ok(act)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let downs = cx.src.expert_matmul_many(down_prefix, e, &acts)?;
+        for ((t, w), d) in users.iter().zip(&downs) {
+            if d.len() != hid {
+                return Err(err(format!("{down_name} gives {}, want {hid}", d.len())));
+            }
+            for (m, v) in moe[t * hid..(t + 1) * hid].iter_mut().zip(d) {
+                *m += w * v;
+            }
+        }
+    }
+    Ok(moe)
+}
+
 /// Runs the layer of `step` over `cur` (tokens at positions `pos0 ..`),
 /// appending K and V to `st` and advancing its conv history; pushes onto
 /// `blocks` when `step.ip` starts a residual block. Returns `l_out`.
@@ -532,62 +607,7 @@ pub fn layer(
         .iter()
         .map(|l| route(l, &bias, c.experts_used, c.weights_scale))
         .collect();
-    let gu_name = wn(T::FfnGateUpExps);
-    let down_name = wn(T::FfnDownExps);
-    let (q8_gu, q8_down) = (cx.q8(&gu_name), cx.q8(&down_name));
-    let gu_prefix = gu_name.trim_end_matches(".weight");
-    let down_prefix = down_name.trim_end_matches(".weight");
-    let ff = c.expert_ffn;
-    let mut moe = vec![0.0f32; t_n * hid];
-    for e in 0..c.experts {
-        let users: Vec<(usize, f32)> = picks
-            .iter()
-            .enumerate()
-            .filter_map(|(t, p)| p.iter().find(|(id, _)| *id == e).map(|(_, w)| (t, *w)))
-            .collect();
-        if users.is_empty() {
-            continue;
-        }
-        let ins: Vec<Vec<f32>> = users
-            .iter()
-            .map(|(t, _)| {
-                let mut v = hs[*t].clone();
-                if q8_gu {
-                    q8_0_roundtrip(&mut v);
-                }
-                v
-            })
-            .collect();
-        let gus = cx.src.expert_matmul_many(gu_prefix, e, &ins)?;
-        let acts = gus
-            .iter()
-            .map(|gu| {
-                if gu.len() != 2 * ff {
-                    return Err(err(format!(
-                        "{gu_name} gives {}, want {}",
-                        gu.len(),
-                        2 * ff
-                    )));
-                }
-                let mut act: Vec<f32> = (0..ff)
-                    .map(|i| situ(gu[i], gu[ff + i], c.situ_beta, c.situ_linear_beta))
-                    .collect();
-                if q8_down {
-                    q8_0_roundtrip(&mut act);
-                }
-                Ok(act)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let downs = cx.src.expert_matmul_many(down_prefix, e, &acts)?;
-        for ((t, w), d) in users.iter().zip(&downs) {
-            if d.len() != hid {
-                return Err(err(format!("{down_name} gives {}, want {hid}", d.len())));
-            }
-            for (m, v) in moe[t * hid..(t + 1) * hid].iter_mut().zip(d) {
-                *m += w * v;
-            }
-        }
-    }
+    let moe = experts_host(cx, phys, &hs, &picks)?;
     let ffn_taps = cx.exact(phys, T::FfnPostConv, hid * n_conv)?;
     let ffn_out = conv_cont(&moe, hid, &ffn_taps, n_conv, None, h_ffn)?;
     let l_out: Rows = ffn_inp

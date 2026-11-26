@@ -15,6 +15,8 @@ pub mod layout;
 pub mod loops;
 #[cfg(feature = "candle")]
 pub mod metal;
+#[cfg(feature = "candle")]
+pub mod prefill;
 pub mod quant;
 pub mod reflayer;
 pub mod reflayer0;
