@@ -451,3 +451,251 @@ kernel void ik_control_mix(
     const float c = cur[i];
     out[i] = (c - precise::tanh(fp[i]) * c) + precise::tanh(gp[i]) * msg[i];
 }
+
+// Sigmoid router with a selection bias: the top k by sigmoid(logit) + bias,
+// picked one at a time, a strictly greater score winning, so an exact tie
+// goes to the lower expert as refops::route's stable sort does (llama.cpp's
+// ggml top-k uses an unstable partial_sort and defines no tie order). The
+// weights are the unbiased sigmoids over their sum (in pick order) plus
+// 1e-20, times the scale. The sigmoid takes precise::exp, the library being
+// fast math. One thread per token does the whole pick (k * experts
+// compares): correct first. At most 256 experts (kernels.rs
+// ROUTE_MAX_EXPERTS).
+struct IkRoute {
+    uint experts;
+    uint k;
+    uint has_bias;
+    float scale;
+};
+
+kernel void ik_route(
+    device const float *logits [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device uint *ids [[buffer(2)]],
+    device float *w [[buffer(3)]],
+    constant IkRoute &p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (tid != 0) {
+        return;
+    }
+    device const float *lg = logits + (ulong)t * p.experts;
+    device uint *it = ids + (ulong)t * p.k;
+    device float *wt = w + (ulong)t * p.k;
+    float pr[256];
+    bool used[256];
+    for (uint e = 0; e < p.experts; ++e) {
+        pr[e] = 1.0f / (1.0f + precise::exp(-lg[e]));
+        used[e] = false;
+    }
+    float sum = 0.0f;
+    for (uint i = 0; i < p.k; ++i) {
+        // seeded from the first unused expert, so a NaN or -inf score can
+        // never pick an expert twice
+        uint at = p.experts;
+        float best = 0.0f;
+        for (uint e = 0; e < p.experts; ++e) {
+            if (used[e]) {
+                continue;
+            }
+            const float s = pr[e] + (p.has_bias != 0 ? bias[e] : 0.0f);
+            if (at == p.experts || s > best) {
+                best = s;
+                at = e;
+            }
+        }
+        used[at] = true;
+        it[i] = at;
+        wt[i] = pr[at];
+        sum += pr[at];
+    }
+    sum += 1e-20f;
+    for (uint i = 0; i < p.k; ++i) {
+        wt[i] = wt[i] / sum * p.scale;
+    }
+}
+
+// The routed experts slot by slot (slot = token * k_used + pick). gate_up
+// holds per expert the gate rows 0..f then the up rows f..2f, each `row_gu`
+// bytes, `expert_gu` bytes per expert; down holds d rows of `row_dn` bytes.
+// The activation is MOE_ACT, the SiTU define kernels.rs puts before flint's
+// source, so the Q8_0, F32 and NVFP4 paths share one definition. An expert
+// id at or past `experts` contributes zeros.
+struct IkMoe {
+    uint d;
+    uint f;
+    uint k_used;
+    uint experts;
+    uint row_gu;
+    uint expert_gu;
+    uint row_dn;
+    uint expert_dn;
+};
+
+// Q8_0: blocks of 34 bytes, an f16 scale then 32 int8 quants.
+inline float ik_q8_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    float acc = 0.0f;
+    for (uint b = lane; b < k / 32; b += 32) {
+        device const uchar *blk = wr + b * 34;
+        const float d = float(*(device const half *)blk);
+        device const char *q = (device const char *)(blk + 2);
+        float s = 0.0f;
+        for (uint i = 0; i < 32; ++i) {
+            s += float(q[i]) * x[b * 32 + i];
+        }
+        acc += s * d;
+    }
+    return acc;
+}
+
+// F32 (synthetic test models only).
+inline float ik_f32_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    device const float *wf = (device const float *)wr;
+    float acc = 0.0f;
+    for (uint i = lane; i < k; i += 32) {
+        acc += wf[i] * x[i];
+    }
+    return acc;
+}
+
+template <bool Q8>
+inline float ik_row_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    return Q8 ? ik_q8_dot(wr, x, k, lane) : ik_f32_dot(wr, x, k, lane);
+}
+
+// h[s][r] = MOE_ACT(gate_e[r] . x[s / k_used], up_e[r] . x[s / k_used]);
+// one simdgroup per (r, s).
+template <bool Q8>
+inline void ik_moe_gate_up_at(
+    device const uchar *w,
+    device const float *x,
+    device const uint *ids,
+    device float *h,
+    constant IkMoe &p,
+    uint2 tg,
+    uint lane)
+{
+    const uint r = tg.x;
+    const uint s = tg.y;
+    if (r >= p.f) {
+        return;
+    }
+    const uint e = ids[s];
+    device float *hs = h + (ulong)s * p.f;
+    if (e >= p.experts) {
+        if (lane == 0) {
+            hs[r] = 0.0f;
+        }
+        return;
+    }
+    device const uchar *base = w + (ulong)e * p.expert_gu;
+    device const float *xt = x + (ulong)(s / p.k_used) * p.d;
+    const float g = simd_sum(ik_row_dot<Q8>(base + (ulong)r * p.row_gu, xt, p.d, lane));
+    const float u = simd_sum(ik_row_dot<Q8>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));
+    if (lane == 0) {
+        hs[r] = MOE_ACT(g, u);
+    }
+}
+
+// ys[s][r] = (down_e[r] . h[s]) * route[s]; one simdgroup per (r, s).
+template <bool Q8>
+inline void ik_moe_down_at(
+    device const uchar *w,
+    device const float *h,
+    device const uint *ids,
+    device const float *route,
+    device float *ys,
+    constant IkMoe &p,
+    uint2 tg,
+    uint lane)
+{
+    const uint r = tg.x;
+    const uint s = tg.y;
+    if (r >= p.d) {
+        return;
+    }
+    const uint e = ids[s];
+    device float *yo = ys + (ulong)s * p.d;
+    if (e >= p.experts) {
+        if (lane == 0) {
+            yo[r] = 0.0f;
+        }
+        return;
+    }
+    device const uchar *wr = w + (ulong)e * p.expert_dn + (ulong)r * p.row_dn;
+    const float a = simd_sum(ik_row_dot<Q8>(wr, h + (ulong)s * p.f, p.f, lane));
+    if (lane == 0) {
+        yo[r] = a * route[s];
+    }
+}
+
+kernel void ik_moe_q8_gate_up(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device float *h [[buffer(3)]],
+    constant IkMoe &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    ik_moe_gate_up_at<true>(w, x, ids, h, p, tg, lane);
+}
+
+kernel void ik_moe_f32_gate_up(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device float *h [[buffer(3)]],
+    constant IkMoe &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    ik_moe_gate_up_at<false>(w, x, ids, h, p, tg, lane);
+}
+
+kernel void ik_moe_q8_down(
+    device const uchar *w [[buffer(0)]],
+    device const float *h [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device const float *route [[buffer(3)]],
+    device float *ys [[buffer(4)]],
+    constant IkMoe &p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    ik_moe_down_at<true>(w, h, ids, route, ys, p, tg, lane);
+}
+
+kernel void ik_moe_f32_down(
+    device const uchar *w [[buffer(0)]],
+    device const float *h [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device const float *route [[buffer(3)]],
+    device float *ys [[buffer(4)]],
+    constant IkMoe &p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    ik_moe_down_at<false>(w, h, ids, route, ys, p, tg, lane);
+}
+
+// out[t][i] = the sum over the k_used slots of token t, in pick order.
+kernel void ik_moe_sum(
+    device const float *ys [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant IkMoe &p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    const uint i = gid.x;
+    const uint t = gid.y;
+    if (i >= p.d) {
+        return;
+    }
+    device const float *yt = ys + (ulong)t * p.k_used * p.d;
+    float acc = 0.0f;
+    for (uint j = 0; j < p.k_used; ++j) {
+        acc += yt[(ulong)j * p.d + i];
+    }
+    out[(ulong)t * p.d + i] = acc;
+}

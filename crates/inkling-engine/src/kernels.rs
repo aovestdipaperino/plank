@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use candle_core::MetalDevice;
 use candle_metal_kernels::metal::{Buffer, ComputePipeline, Library};
-use flint_engine::nvfp4::kernels::shader_source;
+use flint_engine::nvfp4::kernels::{MV_ROWS_PER_TG, MV_THREADS, MoeParams, shader_source};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -18,7 +18,7 @@ use objc2_metal::{
     MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSize,
 };
 
-use crate::quant::{GGML_BF16, GGML_F32, GGML_Q8_0, tensor_len};
+use crate::quant::{GGML_BF16, GGML_F32, GGML_NVFP4, GGML_Q8_0, tensor_len};
 use crate::{Result, err};
 
 const OWN: &str = include_str!("kernels.metal");
@@ -36,10 +36,16 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_attn_decode", 256),
     ("ik_mix", 256),
     ("ik_control_mix", 256),
+    ("ik_route", 32),
+    ("ik_moe_q8_gate_up", 32),
+    ("ik_moe_q8_down", 32),
+    ("ik_moe_f32_gate_up", 32),
+    ("ik_moe_f32_down", 32),
+    ("ik_moe_sum", 256),
 ];
 
-/// Flint kernels inkling dispatches (Tasks 13 and 17 fill it).
-const FLINT_KERNELS: &[(&str, usize)] = &[];
+/// Flint kernels inkling dispatches (Task 17 adds to it).
+const FLINT_KERNELS: &[(&str, usize)] = &[("moe_gate_up", MV_THREADS), ("moe_down", MV_THREADS)];
 
 /// The simdgroup width every kernel assumes.
 const SIMD: usize = 32;
@@ -48,6 +54,8 @@ const SIMD: usize = 32;
 #[derive(Debug)]
 pub struct Kernels {
     pipes: HashMap<&'static str, ComputePipeline>,
+    /// The `SiTU` `(beta, linear beta)` compiled into `MOE_ACT`.
+    situ: (f32, f32),
 }
 
 impl Kernels {
@@ -60,21 +68,31 @@ impl Kernels {
             .get(name)
             .ok_or_else(|| err(format!("no Metal kernel {name}")))
     }
+
+    /// The `SiTU` `(beta, linear beta)` compiled into the routed kernels.
+    #[must_use]
+    pub fn situ(&self) -> (f32, f32) {
+        self.situ
+    }
 }
 
 type CacheEntry = (u64, u32, u32, Arc<Kernels>);
 static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
 
 /// The library source: `SiTU` as flint's `MoE` activation, flint's NVFP4
-/// source, then ours.
+/// source, then ours. The define takes `precise::tanh` and `precise::exp`:
+/// the library builds with fast math, whose `tanh` returns 0 at 44 and NaN
+/// from 45 up, and gate and up pre-activations reach the thousands. Flint's
+/// own `SiLU` default, used only when nothing defines `MOE_ACT`, is
+/// untouched.
 fn source(beta: f32, lb: f32) -> String {
     let up = if lb > 0.0 {
-        format!("{lb:?}f * tanh((u) / {lb:?}f)")
+        format!("{lb:?}f * precise::tanh((u) / {lb:?}f)")
     } else {
         "(u)".to_string()
     };
     format!(
-        "#define MOE_ACT(g, u) ({beta:?}f * tanh((g) / {beta:?}f) / (1.0f + exp(-(g))) * {up})\n\
+        "#define MOE_ACT(g, u) ({beta:?}f * precise::tanh((g) / {beta:?}f) / (1.0f + precise::exp(-(g))) * {up})\n\
          {}\n#line 1 \"kernels.metal\"\n{OWN}",
         shader_source()
     )
@@ -92,14 +110,18 @@ pub fn kernels(dev: &MetalDevice, situ_beta: f32, situ_lb: f32) -> Result<Arc<Ke
     if let Some(e) = cache.iter().find(|e| (e.0, e.1, e.2) == key) {
         return Ok(Arc::clone(&e.3));
     }
-    let k = Arc::new(compile(dev, &source(situ_beta, situ_lb))?);
+    let k = Arc::new(compile(
+        dev,
+        &source(situ_beta, situ_lb),
+        (situ_beta, situ_lb),
+    )?);
     cache.push((key.0, key.1, key.2, Arc::clone(&k)));
     Ok(k)
 }
 
 /// Compiles `src` and builds a pipeline for every listed kernel (uncached;
 /// the tests also compile deliberately patched sources through it).
-fn compile(dev: &MetalDevice, src: &str) -> Result<Kernels> {
+fn compile(dev: &MetalDevice, src: &str, situ: (f32, f32)) -> Result<Kernels> {
     let raw: &ProtocolObject<dyn MTLDevice> = dev.device().as_ref();
     let lib = raw
         .newLibraryWithSource_options_error(&NSString::from_str(src), None)
@@ -123,7 +145,7 @@ fn compile(dev: &MetalDevice, src: &str) -> Result<Kernels> {
         }
         pipes.insert(*name, ComputePipeline::new(pipe));
     }
-    Ok(Kernels { pipes })
+    Ok(Kernels { pipes, situ })
 }
 
 /// A serial compute encoder: each dispatch sees the previous one's writes.
@@ -1127,6 +1149,395 @@ pub fn control(
     Ok(())
 }
 
+/// Mirrors `IkRoute` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkRoute {
+    experts: u32,
+    k: u32,
+    has_bias: u32,
+    scale: f32,
+}
+
+/// The most experts `ik_route` takes (its per-thread arrays).
+pub const ROUTE_MAX_EXPERTS: usize = 256;
+
+/// GPU top-k routing (llama.cpp `build_moe_ffn` with a sigmoid gate and
+/// `exp_probs_b`, as `refops::route`): per token, the `k_used` experts of
+/// highest `sigmoid(logit) + bias`, an exact tie going to the lower expert,
+/// into `ids` (u32 `[tokens][k_used]`) in pick order, and their unbiased
+/// sigmoids over the sum plus 1e-20, times `scale`, into `weights` (f32
+/// likewise). `logits` holds `[tokens][experts]`, `bias` `experts` values.
+///
+/// # Errors
+/// No experts or more than [`ROUTE_MAX_EXPERTS`], `k_used` zero or above
+/// `experts`, a misaligned offset, a range that runs past its buffer, `ids`
+/// and `weights` overlapping each other or an input, or a size that does not
+/// fit a u32. No tokens encodes nothing.
+#[expect(clippy::too_many_arguments, reason = "mirrors the kernel")]
+pub fn route(
+    k: &Kernels,
+    enc: &Enc,
+    logits: At<'_>,
+    bias: Option<At<'_>>,
+    ids: At<'_>,
+    weights: At<'_>,
+    experts: usize,
+    k_used: usize,
+    scale: f32,
+    tokens: usize,
+) -> Result<()> {
+    if experts == 0 || experts > ROUTE_MAX_EXPERTS || k_used == 0 || k_used > experts {
+        return Err(err(format!(
+            "cannot route {k_used} of {experts} experts on the GPU (1..={ROUTE_MAX_EXPERTS} experts, 1..=experts picks)"
+        )));
+    }
+    let n_logits = tokens
+        .checked_mul(experts)
+        .ok_or_else(|| err("route: tokens x experts overflows"))?;
+    let picks = tokens
+        .checked_mul(k_used)
+        .ok_or_else(|| err("route: tokens x k_used overflows"))?;
+    span("route logits", logits, n_logits)?;
+    if let Some(b) = bias {
+        span("route bias", b, experts)?;
+    }
+    span("route ids", ids, picks)?;
+    span("route weights", weights, picks)?;
+    no_overlap("route ids", ids, picks, weights, picks, false)?;
+    for (what, at) in [("route ids", ids), ("route weights", weights)] {
+        no_overlap(what, at, picks, logits, n_logits, false)?;
+        if let Some(b) = bias {
+            no_overlap(what, at, picks, b, experts, false)?;
+        }
+    }
+    u32_of(picks)?;
+    let p = IkRoute {
+        experts: u32_of(experts)?,
+        k: u32_of(k_used)?,
+        has_bias: u32::from(bias.is_some()),
+        scale,
+    };
+    if tokens == 0 {
+        return Ok(());
+    }
+    enc.pipeline(k.get("ik_route")?);
+    enc.buffer(0, logits.0, logits.1)?;
+    // without a bias the kernel never reads slot 1; bind the logits there
+    let b = bias.unwrap_or(logits);
+    enc.buffer(1, b.0, b.1)?;
+    enc.buffer(2, ids.0, ids.1)?;
+    enc.buffer(3, weights.0, weights.1)?;
+    enc.bytes(4, &p);
+    enc.dispatch(grid(tokens, 1), grid(SIMD, 1));
+    Ok(())
+}
+
+/// A 3-D expert tensor on the device: `experts` matrices of `rows` rows of
+/// `cols` values (ggml `[cols, rows, experts]`) from byte `off` of `buf`;
+/// NVFP4 carries its per-expert `.scale` (`experts` f32 from the start of
+/// `scales`).
+#[derive(Debug, Clone)]
+pub struct DevExperts {
+    pub buf: Buffer,
+    pub off: usize,
+    pub ty: u32,
+    pub cols: usize,
+    pub rows: usize,
+    pub experts: usize,
+    pub scales: Option<Buffer>,
+}
+
+impl DevExperts {
+    /// Bytes of one row.
+    ///
+    /// # Errors
+    /// A type the size table does not know, or `cols` not whole blocks.
+    pub fn row_bytes(&self) -> Result<usize> {
+        usize::try_from(tensor_len(self.ty, self.cols as u64)?).map_err(|_| err("row too large"))
+    }
+
+    /// Bytes of one expert (`rows` rows).
+    ///
+    /// # Errors
+    /// As [`Self::row_bytes`], or an overflow.
+    pub fn expert_bytes(&self) -> Result<usize> {
+        self.row_bytes()?
+            .checked_mul(self.rows)
+            .ok_or_else(|| err("expert size overflows"))
+    }
+
+    /// Bytes of all the experts.
+    fn total_bytes(&self) -> Result<usize> {
+        self.expert_bytes()?
+            .checked_mul(self.experts)
+            .ok_or_else(|| err("expert tensor size overflows"))
+    }
+}
+
+/// The buffers of one routed-expert pass: `x` `[tokens][hidden]`, `ids` (u32)
+/// and `route` `[slots]`, the scratch `h` `[slots][ffn]` and `ys`
+/// `[slots][hidden]`, and `out` `[tokens][hidden]`, slot `token * k_used +
+/// pick`.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeArgs<'a> {
+    pub x: At<'a>,
+    pub ids: At<'a>,
+    pub route: At<'a>,
+    pub h: At<'a>,
+    pub ys: At<'a>,
+    pub out: At<'a>,
+}
+
+/// Mirrors `IkMoe` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkMoe {
+    d: u32,
+    f: u32,
+    k_used: u32,
+    experts: u32,
+    row_gu: u32,
+    expert_gu: u32,
+    row_dn: u32,
+    expert_dn: u32,
+}
+
+/// Mirrors flint's `MoeParams` (which is not `Copy`, so not bindable through
+/// [`Enc::bytes`]); the size check below keeps the two in step.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NvMoe {
+    d: u32,
+    f: u32,
+    slots: u32,
+    k_used: u32,
+    experts: u32,
+    gu_row_bytes: u32,
+    gu_expert_bytes: u32,
+    down_row_bytes: u32,
+    down_expert_bytes: u32,
+}
+
+const _: () = assert!(size_of::<NvMoe>() == size_of::<MoeParams>());
+
+/// The routed experts slot by slot: gate/up with `SiTU` into `h`, down
+/// weighted by the route into `ys`, then the `k_used` slots of each token
+/// summed in pick order into `out`. `Q8_0` (and F32, which only synthetic
+/// test models use) runs our kernels; NVFP4 runs flint's
+/// `moe_gate_up`/`moe_down` (`SiTU` through `MOE_ACT`, each expert's
+/// `.scale` applied), with gate and up both read from the one fused tensor.
+/// `beta` and `lb` must be the constants `k` was compiled with.
+///
+/// The expert ids are read on the device (they are usually written by
+/// [`route`] in the same command buffer), so they cannot be checked here: an
+/// id at or past `experts` contributes zeros.
+///
+/// # Errors
+/// Shapes that do not fit together (`gu` `2*ffn` rows of `hidden`, `down`
+/// `hidden` rows of `ffn`, one type and expert count), a type without a
+/// kernel, columns that are not whole blocks, `k_used` zero, scales missing
+/// on NVFP4 or present on another type, `SiTU` constants other than the
+/// compiled ones, a misaligned offset, a range that runs past its buffer, a
+/// written buffer (`h`, `ys`, `out`) overlapping another one or anything
+/// read, or a size that does not fit a u32. No tokens or a zero `hidden`
+/// encodes nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two weights, the buffers and the SiTU constants"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the checks, then three dispatch paths"
+)]
+#[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
+pub fn moe_slots(
+    k: &Kernels,
+    enc: &Enc,
+    gu: &DevExperts,
+    down: &DevExperts,
+    a: &MoeArgs<'_>,
+    tokens: usize,
+    k_used: usize,
+    beta: f32,
+    lb: f32,
+) -> Result<()> {
+    let (d, f) = (gu.cols, down.cols);
+    let two_f = f
+        .checked_mul(2)
+        .ok_or_else(|| err("moe_slots: 2 x ffn overflows"))?;
+    if gu.ty != down.ty || gu.rows != two_f || down.rows != d || gu.experts != down.experts {
+        return Err(err(format!(
+            "moe_slots: gate_up (type {}, {} experts of {}x{}) and down (type {}, {} experts of {}x{}) do not fit together (rows x cols)",
+            gu.ty, gu.experts, gu.rows, gu.cols, down.ty, down.experts, down.rows, down.cols
+        )));
+    }
+    if k_used == 0 {
+        return Err(err("moe_slots: k_used is zero"));
+    }
+    if (beta.to_bits(), lb.to_bits()) != (k.situ.0.to_bits(), k.situ.1.to_bits()) {
+        return Err(err(format!(
+            "moe_slots: SiTU constants ({beta}, {lb}) differ from the compiled ({}, {})",
+            k.situ.0, k.situ.1
+        )));
+    }
+    let align = match gu.ty {
+        GGML_Q8_0 => 2,
+        // flint reads NVFP4 codes as 32-bit words
+        GGML_F32 | GGML_NVFP4 => 4,
+        t => return Err(err(format!("no MoE kernel for ggml type {t}"))),
+    };
+    let nv = gu.ty == GGML_NVFP4;
+    if gu.scales.is_some() != nv || down.scales.is_some() != nv {
+        return Err(err(
+            "moe_slots: an NVFP4 expert tensor needs its .scale, and only NVFP4 takes one",
+        ));
+    }
+    for (what, w) in [("gate_up", gu), ("down", down)] {
+        if !w.off.is_multiple_of(align) {
+            return Err(err(format!(
+                "moe_slots: {what} weight offset {} is not aligned to {align}",
+                w.off
+            )));
+        }
+        let total = w.total_bytes()?;
+        if w.off.checked_add(total).is_none_or(|e| e > w.buf.length()) {
+            return Err(err(format!(
+                "moe_slots: {what} weight of {total} bytes at offset {} overruns its {} byte buffer",
+                w.off,
+                w.buf.length()
+            )));
+        }
+        if let Some(s) = &w.scales {
+            span(&format!("moe_slots {what} scales"), (s, 0), w.experts)?;
+        }
+    }
+    let slots = tokens
+        .checked_mul(k_used)
+        .ok_or_else(|| err("moe_slots: tokens x k_used overflows"))?;
+    let mul = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .ok_or_else(|| err("moe_slots: a buffer size overflows"))
+    };
+    let (n_x, n_h, n_ys) = (mul(tokens, d)?, mul(slots, f)?, mul(slots, d)?);
+    let reads = [
+        ("moe_slots x", a.x, n_x),
+        ("moe_slots ids", a.ids, slots),
+        ("moe_slots route", a.route, slots),
+    ];
+    let written = [
+        ("moe_slots h", a.h, n_h),
+        ("moe_slots ys", a.ys, n_ys),
+        ("moe_slots out", a.out, n_x),
+    ];
+    for (what, at, n) in reads.iter().chain(&written) {
+        span(what, *at, *n)?;
+    }
+    let mut weights = vec![((&gu.buf, gu.off), gu.total_bytes()?)];
+    weights.push(((&down.buf, down.off), down.total_bytes()?));
+    for w in [gu, down] {
+        if let Some(s) = &w.scales {
+            weights.push(((s, 0), w.experts * 4));
+        }
+    }
+    for (i, (what, at, n)) in written.iter().enumerate() {
+        for (_, other, on) in written[i + 1..].iter().chain(&reads) {
+            no_overlap(what, *at, *n, *other, *on, false)?;
+        }
+        for (wat, wn) in &weights {
+            if bytes_overlap(*at, n * 4, *wat, *wn) {
+                return Err(err(format!("{what}: the output overlaps a weight")));
+            }
+        }
+    }
+    let ik = IkMoe {
+        d: u32_of(d)?,
+        f: u32_of(f)?,
+        k_used: u32_of(k_used)?,
+        experts: u32_of(gu.experts)?,
+        row_gu: u32_of(gu.row_bytes()?)?,
+        expert_gu: u32_of(gu.expert_bytes()?)?,
+        row_dn: u32_of(down.row_bytes()?)?,
+        expert_dn: u32_of(down.expert_bytes()?)?,
+    };
+    let n_slots = u32_of(slots)?;
+    if slots == 0 || d == 0 {
+        return Ok(());
+    }
+    if nv {
+        let (Some(gs), Some(ds)) = (&gu.scales, &down.scales) else {
+            return Err(err("an NVFP4 expert tensor needs its .scale"));
+        };
+        let p = NvMoe {
+            d: ik.d,
+            f: ik.f,
+            slots: n_slots,
+            k_used: ik.k_used,
+            experts: ik.experts,
+            gu_row_bytes: ik.row_gu,
+            gu_expert_bytes: ik.expert_gu,
+            down_row_bytes: ik.row_dn,
+            down_expert_bytes: ik.expert_dn,
+        };
+        if f > 0 {
+            enc.pipeline(k.get("moe_gate_up")?);
+            enc.buffer(0, &gu.buf, gu.off)?;
+            // the up rows follow the f gate rows of each expert; the expert
+            // stride stays the fused 2f-row one
+            let up_off = gu
+                .off
+                .checked_add(mul(f, gu.row_bytes()?)?)
+                .ok_or_else(|| err("moe_slots: up offset overflows"))?;
+            enc.buffer(1, &gu.buf, up_off)?;
+            enc.buffer(2, a.x.0, a.x.1)?;
+            enc.buffer(3, a.ids.0, a.ids.1)?;
+            enc.buffer(4, gs, 0)?;
+            enc.buffer(5, gs, 0)?;
+            enc.buffer(6, a.h.0, a.h.1)?;
+            enc.bytes(7, &p);
+            enc.dispatch(grid(f.div_ceil(MV_ROWS_PER_TG), slots), grid(MV_THREADS, 1));
+        }
+        enc.pipeline(k.get("moe_down")?);
+        enc.buffer(0, &down.buf, down.off)?;
+        enc.buffer(1, a.h.0, a.h.1)?;
+        enc.buffer(2, a.ids.0, a.ids.1)?;
+        enc.buffer(3, ds, 0)?;
+        enc.buffer(4, a.route.0, a.route.1)?;
+        enc.buffer(5, a.ys.0, a.ys.1)?;
+        enc.bytes(6, &p);
+        enc.dispatch(grid(d.div_ceil(MV_ROWS_PER_TG), slots), grid(MV_THREADS, 1));
+    } else {
+        let (gu_k, dn_k) = if gu.ty == GGML_Q8_0 {
+            ("ik_moe_q8_gate_up", "ik_moe_q8_down")
+        } else {
+            ("ik_moe_f32_gate_up", "ik_moe_f32_down")
+        };
+        if f > 0 {
+            enc.pipeline(k.get(gu_k)?);
+            enc.buffer(0, &gu.buf, gu.off)?;
+            enc.buffer(1, a.x.0, a.x.1)?;
+            enc.buffer(2, a.ids.0, a.ids.1)?;
+            enc.buffer(3, a.h.0, a.h.1)?;
+            enc.bytes(4, &ik);
+            enc.dispatch(grid(f, slots), grid(SIMD, 1));
+        }
+        enc.pipeline(k.get(dn_k)?);
+        enc.buffer(0, &down.buf, down.off)?;
+        enc.buffer(1, a.h.0, a.h.1)?;
+        enc.buffer(2, a.ids.0, a.ids.1)?;
+        enc.buffer(3, a.route.0, a.route.1)?;
+        enc.buffer(4, a.ys.0, a.ys.1)?;
+        enc.bytes(5, &ik);
+        enc.dispatch(grid(d, slots), grid(SIMD, 1));
+    }
+    enc.pipeline(k.get("ik_moe_sum")?);
+    enc.buffer(0, a.ys.0, a.ys.1)?;
+    enc.buffer(1, a.out.0, a.out.1)?;
+    enc.bytes(2, &ik);
+    enc.dispatch(grid(d.div_ceil(ROW_THREADS), tokens), grid(ROW_THREADS, 1));
+    Ok(())
+}
+
 /// A Metal device, its kernels (Inkling's `SiTU` constants) and a queue, for
 /// kernel tests. `None`, after a `SKIPPED` line, without a Metal device.
 #[cfg(test)]
@@ -1148,10 +1559,11 @@ impl Gpu {
         Some(Self { dev, k, q })
     }
 
-    /// As [`Gpu::new`], but with the kernels compiled from our source with
-    /// `from` (which must occur exactly once in the whole library source,
-    /// inside `kernels.metal`) replaced by `to`: a deliberately broken
-    /// kernel, to show a test can see the break.
+    /// As [`Gpu::new`], but with the kernels compiled from the library
+    /// source with `from` (which must occur exactly once in the whole
+    /// library source: in `kernels.metal`, in the `MOE_ACT` define `source`
+    /// writes, or in flint's NVFP4 source) replaced by `to`: a deliberately
+    /// broken kernel, to show a test can see the break.
     pub fn patched(from: &str, to: &str) -> Option<Self> {
         let Ok(candle_core::Device::Metal(dev)) = candle_core::Device::new_metal(0) else {
             eprintln!("SKIPPED: no Metal device");
@@ -1159,17 +1571,14 @@ impl Gpu {
         };
         let src = source(4.0, 25.0);
         assert_eq!(
-            OWN.matches(from).count(),
-            1,
-            "patch site {from:?} in kernels.metal"
-        );
-        assert_eq!(
             src.matches(from).count(),
             1,
             "patch site {from:?} in the library"
         );
-        let k =
-            Arc::new(compile(&dev, &src.replacen(from, to, 1)).expect("patched kernels compile"));
+        let k = Arc::new(
+            compile(&dev, &src.replacen(from, to, 1), (4.0, 25.0))
+                .expect("patched kernels compile"),
+        );
         let q = Queue::new(&dev).expect("queue");
         Some(Self { dev, k, q })
     }
@@ -3423,6 +3832,1023 @@ pub(crate) mod tests {
         );
     }
 
+    /// Measured at most 7.498e-8 (8 of 128 x 3 tokens, bias, offsets) on
+    /// one Apple GPU (M5 Max), 2026-11-26; gate ~2x. The ids are compared
+    /// exactly.
+    const TOL_ROUTE_W: f64 = 1.5e-7;
+    /// Measured at most 4.828e-7 (`Q8_0` 96x160, 3 tokens x 3 of 7) on one
+    /// Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MOE_Q8: f64 = 1.0e-6;
+    /// Measured at most 3.496e-7 (route then NVFP4 experts, 8 of 128 x 3
+    /// tokens) on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MOE_NV: f64 = 7.0e-7;
+    /// Measured at most 2.385e-7 (F32 70x37, 3 tokens x 2 of 5) on one
+    /// Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MOE_F32: f64 = 5.0e-7;
+    /// Measured 5.805e-8 (`Q8_0`, input x 8000) on one Apple GPU (M5 Max),
+    /// 2026-11-26; gate ~2x.
+    const TOL_MOE_HUGE_Q8: f64 = 1.2e-7;
+    /// Measured 3.806e-7 (NVFP4, input x 8000) on one Apple GPU (M5 Max),
+    /// 2026-11-26; gate ~2x.
+    const TOL_MOE_HUGE_NV: f64 = 8.0e-7;
+    /// Measured 4.383e-6 (F32, input x 8000) on one Apple GPU (M5 Max),
+    /// 2026-11-26; gate ~2x. Larger than the others because a few gate dots
+    /// land near 0 (one at 2.99) from terms in the hundreds: the f32
+    /// cancellation error (~1e-4 absolute, partial sums near 1000 have
+    /// 6e-5 ulps) moves `SiTU`'s steep middle, against the f64 host dot. An
+    /// f32 sequential host dot misses the f64 one on the same rows too
+    /// (3.4e-7 on `h`, the GPU's lane-strided order 2.6e-6).
+    const TOL_MOE_HUGE_F32: f64 = 9.0e-6;
+
+    /// The smallest score gap the router tests that compare ids exactly
+    /// accept between adjacent scores of the top `k + 1`: far above the few
+    /// f32 ulps (6e-8 near 1) by which the GPU and scalar sigmoids may
+    /// differ, so no rounding difference can flip a pick or the pick order.
+    const ROUTE_MARGIN: f32 = 2e-6;
+
+    /// The smallest gap between adjacent scalar scores among the top
+    /// `k + 1` of every token (all of them when `k == experts`).
+    fn route_margin(logits: &[f32], bias: &[f32], experts: usize, k: usize) -> f32 {
+        let mut m = f32::INFINITY;
+        for row in logits.chunks(experts) {
+            let mut s: Vec<f32> = row
+                .iter()
+                .enumerate()
+                .map(|(e, l)| crate::refops::sigmoid(*l) + bias.get(e).copied().unwrap_or(0.0))
+                .collect();
+            s.sort_by(|a, b| b.total_cmp(a));
+            for w in s[..(k + 1).min(experts)].windows(2) {
+                m = m.min(w[0] - w[1]);
+            }
+        }
+        m
+    }
+
+    /// The scalar router over every token: ids and weights, flattened.
+    fn want_route(
+        logits: &[f32],
+        bias: &[f32],
+        experts: usize,
+        k: usize,
+        scale: f32,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let (mut ids, mut w) = (Vec::new(), Vec::new());
+        for row in logits.chunks(experts) {
+            for (e, wt) in crate::refops::route(row, bias, k, scale) {
+                ids.push(u32::try_from(e).unwrap());
+                w.push(wt);
+            }
+        }
+        (ids, w)
+    }
+
+    /// `route` with every buffer `off` floats in, sentinels around the
+    /// outputs checked; ids and weights.
+    fn gpu_route(
+        g: &Gpu,
+        logits: &[f32],
+        bias: Option<&[f32]>,
+        experts: usize,
+        k: usize,
+        scale: f32,
+        off: usize,
+    ) -> (Vec<u32>, Vec<f32>) {
+        let tokens = logits.len() / experts;
+        let n = tokens * k;
+        let lb = padded(g, logits, off);
+        let bb = bias.map(|b| padded(g, b, off + 1));
+        let (ib, wb) = (
+            padded(g, &vec![0.0; n], off + 2),
+            padded(g, &vec![0.0; n], off + 3),
+        );
+        g.q.run(|e| {
+            route(
+                &g.k,
+                e,
+                (&lb, off * 4),
+                bb.as_ref().map(|b| (b, (off + 1) * 4)),
+                (&ib, (off + 2) * 4),
+                (&wb, (off + 3) * 4),
+                experts,
+                k,
+                scale,
+                tokens,
+            )
+        })
+        .unwrap();
+        let ids = unpad(&ib, off + 2, n, "route ids")
+            .iter()
+            .map(|f| f.to_bits())
+            .collect();
+        (ids, unpad(&wb, off + 3, n, "route weights"))
+    }
+
+    #[test]
+    fn the_gpu_router_picks_and_weighs_like_the_scalar_one() {
+        let Some(g) = Gpu::new() else { return };
+        let (experts, kk, tokens) = (128usize, 8usize, 3usize);
+        let logits: Vec<f32> = vals(experts * tokens, 100)
+            .iter()
+            .map(|v| v * 8.0)
+            .collect();
+        let bias: Vec<f32> = vals(experts, 101).iter().map(|v| v * 0.5).collect();
+        let margin = route_margin(&logits, &bias, experts, kk);
+        println!(
+            "router main: smallest top-{} score gap {margin:.3e}",
+            kk + 1
+        );
+        assert!(
+            margin > ROUTE_MARGIN,
+            "near-tie {margin:e}: change the salt"
+        );
+        let run = |with_bias: bool| {
+            let (lb, bb) = (
+                shared_f32(&g.dev, &logits).unwrap(),
+                shared_f32(&g.dev, &bias).unwrap(),
+            );
+            let (ib, wb) = (
+                zeros_f32(&g.dev, tokens * kk).unwrap(),
+                zeros_f32(&g.dev, tokens * kk).unwrap(),
+            );
+            g.q.run(|e| {
+                route(
+                    &g.k,
+                    e,
+                    (&lb, 0),
+                    with_bias.then_some((&bb, 0)),
+                    (&ib, 0),
+                    (&wb, 0),
+                    experts,
+                    kk,
+                    8.0,
+                    tokens,
+                )
+            })
+            .unwrap();
+            let ids: Vec<usize> = read_f32(&ib, 0, tokens * kk)
+                .unwrap()
+                .iter()
+                .map(|f| f.to_bits() as usize)
+                .collect();
+            (ids, read_f32(&wb, 0, tokens * kk).unwrap())
+        };
+        let (ids, w) = run(true);
+        let mut want_w = Vec::new();
+        for t in 0..tokens {
+            let r = crate::refops::route(&logits[t * experts..(t + 1) * experts], &bias, kk, 8.0);
+            assert_eq!(
+                &ids[t * kk..(t + 1) * kk],
+                r.iter().map(|p| p.0).collect::<Vec<_>>().as_slice(),
+                "token {t}"
+            );
+            want_w.extend(r.iter().map(|p| p.1));
+        }
+        check("route weights", &w, &want_w, TOL_ROUTE_W);
+        assert_ne!(
+            run(false).0,
+            ids,
+            "the selection bias must matter on these logits"
+        );
+    }
+
+    #[test]
+    fn the_router_matches_over_expert_counts_picks_offsets_and_scales() {
+        let Some(g) = Gpu::new() else { return };
+        // (experts, k, tokens, bias, scale, salt)
+        let cases = [
+            (128usize, 8usize, 3usize, true, 8.0f32, 130u64),
+            (128, 8, 3, false, 8.0, 131),
+            (37, 5, 4, true, 2.5, 132),
+            (256, 8, 2, true, 8.0, 133),
+            (8, 1, 5, false, 1.0, 134),
+            (6, 6, 2, true, 0.75, 135),
+            (13, 12, 3, true, 8.0, 136),
+        ];
+        for (experts, kk, tokens, with_bias, scale, salt) in cases {
+            let logits: Vec<f32> = vals(experts * tokens, salt)
+                .iter()
+                .map(|v| v * 8.0)
+                .collect();
+            let bias: Vec<f32> = if with_bias {
+                vals(experts, salt + 100).iter().map(|v| v * 0.5).collect()
+            } else {
+                Vec::new()
+            };
+            let margin = route_margin(&logits, &bias, experts, kk);
+            let label = format!("route {kk} of {experts} x {tokens} (bias {with_bias})");
+            println!("{label}: smallest score gap {margin:.3e}");
+            assert!(margin > ROUTE_MARGIN, "{label}: near-tie, change the salt");
+            let (want_ids, want_w) = want_route(&logits, &bias, experts, kk, scale);
+            let (ids, w) = gpu_route(
+                &g,
+                &logits,
+                with_bias.then_some(&bias[..]),
+                experts,
+                kk,
+                scale,
+                3,
+            );
+            assert_eq!(ids, want_ids, "{label}");
+            check(&label, &w, &want_w, TOL_ROUTE_W);
+        }
+    }
+
+    /// Experts `2j` and `2j + 1` share a logit and a bias, so their scores
+    /// tie exactly on both sides whatever the rounding; `k` odd cuts through
+    /// a tied pair at the boundary.
+    fn tied_pairs(experts: usize, tokens: usize) -> (Vec<f32>, Vec<f32>) {
+        let base = vals(experts / 2 * tokens, 140);
+        let bb = vals(experts / 2, 141);
+        let logits = (0..experts * tokens)
+            .map(|i| base[(i / experts) * (experts / 2) + (i % experts) / 2] * 8.0)
+            .collect();
+        let bias = (0..experts).map(|e| bb[e / 2] * 0.5).collect();
+        (logits, bias)
+    }
+
+    /// The tied-pair router: GPU ids against the scalar ones, as f32.
+    fn route_ties_ids(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (experts, kk, tokens) = (64, 7, 3);
+        let (logits, bias) = tied_pairs(experts, tokens);
+        let (want, _) = want_route(&logits, &bias, experts, kk, 8.0);
+        let (got, _) = gpu_route(g, &logits, Some(&bias), experts, kk, 8.0, 1);
+        #[expect(clippy::cast_precision_loss, reason = "ids below 2^24")]
+        let f = |v: Vec<u32>| v.into_iter().map(|i| i as f32).collect();
+        (f(got), f(want))
+    }
+
+    /// The main router's weights (bias and scale 8): GPU against scalar.
+    fn route_weights(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (experts, kk, tokens) = (128, 8, 3);
+        let logits: Vec<f32> = vals(experts * tokens, 100)
+            .iter()
+            .map(|v| v * 8.0)
+            .collect();
+        let bias: Vec<f32> = vals(experts, 101).iter().map(|v| v * 0.5).collect();
+        let (_, want) = want_route(&logits, &bias, experts, kk, 8.0);
+        let (_, got) = gpu_route(g, &logits, Some(&bias), experts, kk, 8.0, 2);
+        (got, want)
+    }
+
+    /// Pins the behaviour at constructed exact ties (which the clear-margin
+    /// tests above exclude): the lower expert first, as the scalar's stable
+    /// sort. llama.cpp's CPU top-k (`std::partial_sort`, then a swap of the
+    /// first two) leaves the order at ties unspecified, so the scalar is the
+    /// reference here.
+    #[test]
+    fn the_router_breaks_exact_ties_toward_the_lower_expert() {
+        let Some(g) = Gpu::new() else { return };
+        // all scores equal: the first k experts, in order
+        let flat = vec![0.3f32; 16 * 2];
+        let (ids, w) = gpu_route(&g, &flat, None, 16, 5, 8.0, 0);
+        assert_eq!(ids, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
+        check("route all tied", &w, &[1.6; 10], TOL_ROUTE_W);
+        // saturated sigmoids (exactly 1.0 in f32) tie too
+        let sat: Vec<f32> = (0..12)
+            .map(|e| if e % 3 == 0 { -200.0 } else { 100.0 })
+            .collect();
+        let (ids, _) = gpu_route(&g, &sat, None, 12, 4, 1.0, 0);
+        assert_eq!(ids, [1, 2, 4, 5]);
+        // equal logits, distinct biases: the bias orders them
+        let bias: Vec<f32> = (0..8)
+            .map(|e| [0.1f32, 0.4, 0.2, 0.4, 0.0, 0.3, 0.4, 0.05][e])
+            .collect();
+        let (ids, _) = gpu_route(&g, &[1.0; 8], Some(&bias), 8, 5, 8.0, 0);
+        assert_eq!(ids, [1, 3, 6, 5, 2]);
+        // tied pairs, k cutting through one: the scalar's picks, the lower
+        // of each tied pair first
+        let (experts, kk, tokens) = (64, 7, 3);
+        let (logits, bias) = tied_pairs(experts, tokens);
+        let (want_ids, want_w) = want_route(&logits, &bias, experts, kk, 8.0);
+        let (ids, w) = gpu_route(&g, &logits, Some(&bias), experts, kk, 8.0, 1);
+        assert_eq!(ids, want_ids);
+        check("route tied pairs", &w, &want_w, TOL_ROUTE_W);
+        for t in ids.chunks(kk) {
+            // k odd: the last pick's partner is left out, and it is the
+            // higher of the two
+            assert_eq!(t[kk - 1] % 2, 0, "{t:?}");
+            for p in t.chunks(2).filter(|p| p.len() == 2) {
+                assert_eq!((p[0] % 2, p[1]), (0, p[0] + 1), "{t:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_router_stays_finite_for_huge_logits() {
+        let Some(g) = Gpu::new() else { return };
+        let logits = [
+            1e4f32, -1e4, 3e38, -3e38, 45.0, -45.0, 88.0, -88.0, 0.5, -0.5, 100.0, -104.0,
+        ];
+        let (want_ids, want_w) = want_route(&logits, &[], 12, 6, 8.0);
+        let (ids, w) = gpu_route(&g, &logits, None, 12, 6, 8.0, 1);
+        println!("route of huge logits: ids {ids:?} weights {w:?}");
+        assert!(w.iter().all(|v| v.is_finite()), "{w:?}");
+        assert_eq!(ids, want_ids);
+        check("route huge", &w, &want_w, TOL_ROUTE_W);
+    }
+
+    /// `experts` expert matrices of `rows x cols` from `vals`, as `Q8_0`,
+    /// F32 or NVFP4 bytes with their dequantized values (NVFP4 times its
+    /// scale).
+    fn experts(
+        ty: u32,
+        cols: usize,
+        rows: usize,
+        n: usize,
+        salt: u64,
+        scales: &[f32],
+    ) -> (Vec<u8>, Vec<f32>) {
+        let m: Vec<f32> = vals(n * rows * cols, salt)
+            .iter()
+            .map(|v| v * 0.3)
+            .collect();
+        if ty == crate::quant::GGML_Q8_0 {
+            let b = quantize_q8_0(&m).unwrap();
+            let d = read_rows(&b, ty, cols, 0..n * rows).unwrap();
+            (b, d)
+        } else if ty == crate::quant::GGML_F32 {
+            (m.iter().flat_map(|v| v.to_le_bytes()).collect(), m)
+        } else {
+            use flint_engine::nvfp4::block::{dequant_row, quantize_row};
+            let b: Vec<u8> = m.chunks(cols).flat_map(quantize_row).collect();
+            let rb = cols / 64 * 36;
+            let mut d = Vec::with_capacity(m.len());
+            for (r, chunk) in b.chunks(rb).enumerate() {
+                let mut row = vec![0f32; cols];
+                dequant_row(chunk, &mut row);
+                d.extend(row.iter().map(|v| v * scales[r / rows]));
+            }
+            (b, d)
+        }
+    }
+
+    fn host_moe(
+        gu: &[f32],
+        dn: &[f32],
+        d: usize,
+        f: usize,
+        x: &[f32],
+        picks: &[(usize, f32)],
+    ) -> Vec<f32> {
+        let mut out = vec![0f32; d];
+        for (e, w) in picks {
+            let g = host_matvec(&gu[e * 2 * f * d..(e + 1) * 2 * f * d], 2 * f, d, x);
+            let act: Vec<f32> = (0..f)
+                .map(|i| crate::refops::situ(g[i], g[f + i], 4.0, 25.0))
+                .collect();
+            let y = host_matvec(&dn[e * d * f..(e + 1) * d * f], d, f, &act);
+            for (o, v) in out.iter_mut().zip(y) {
+                *o += w * v;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn per_slot_moe_matches_the_scalar_experts_in_q8_0_and_nvfp4() {
+        let Some(g) = Gpu::new() else { return };
+        let (d, f, n, kk) = (256usize, 128usize, 6usize, 3usize);
+        let scales = [0.5f32, 2.0, 1.5, 0.25, 3.0, 1.0];
+        let x = vals(d, 110);
+        let picks = [(4usize, 1.25f32), (1, 0.5), (0, 2.0)];
+        for ty in [
+            crate::quant::GGML_Q8_0,
+            crate::quant::GGML_NVFP4,
+            crate::quant::GGML_F32,
+        ] {
+            let (gub, gud) = experts(ty, d, 2 * f, n, 111, &scales);
+            let (dnb, dnd) = experts(ty, f, d, n, 112, &scales);
+            let want = host_moe(&gud, &dnd, d, f, &x, &picks);
+            let run = |ids: &[usize]| {
+                let sc =
+                    (ty == crate::quant::GGML_NVFP4).then(|| shared_f32(&g.dev, &scales).unwrap());
+                let gu = DevExperts {
+                    buf: shared_bytes(&g.dev, &gub).unwrap(),
+                    off: 0,
+                    ty,
+                    cols: d,
+                    rows: 2 * f,
+                    experts: n,
+                    scales: sc.clone(),
+                };
+                let dn = DevExperts {
+                    buf: shared_bytes(&g.dev, &dnb).unwrap(),
+                    off: 0,
+                    ty,
+                    cols: f,
+                    rows: d,
+                    experts: n,
+                    scales: sc,
+                };
+                let idb: Vec<u8> = ids
+                    .iter()
+                    .flat_map(|i| u32::try_from(*i).unwrap().to_le_bytes())
+                    .collect();
+                let wv: Vec<f32> = picks.iter().map(|p| p.1).collect();
+                let (xb, ib, rb) = (
+                    shared_f32(&g.dev, &x).unwrap(),
+                    shared_bytes(&g.dev, &idb).unwrap(),
+                    shared_f32(&g.dev, &wv).unwrap(),
+                );
+                let (hb, yb, ob) = (
+                    zeros_f32(&g.dev, kk * f).unwrap(),
+                    zeros_f32(&g.dev, kk * d).unwrap(),
+                    zeros_f32(&g.dev, d).unwrap(),
+                );
+                let a = MoeArgs {
+                    x: (&xb, 0),
+                    ids: (&ib, 0),
+                    route: (&rb, 0),
+                    h: (&hb, 0),
+                    ys: (&yb, 0),
+                    out: (&ob, 0),
+                };
+                g.q.run(|e| moe_slots(&g.k, e, &gu, &dn, &a, 1, kk, 4.0, 25.0))
+                    .unwrap();
+                read_f32(&ob, 0, d).unwrap()
+            };
+            let ids: Vec<usize> = picks.iter().map(|p| p.0).collect();
+            let tol = if ty == crate::quant::GGML_NVFP4 {
+                TOL_MOE_NV
+            } else {
+                TOL_MOE_Q8
+            };
+            check(&format!("moe type {ty}"), &run(&ids), &want, tol);
+            sensitive(&format!("moe type {ty}"), &run(&[4, 2, 0]), &want, tol);
+        }
+    }
+
+    /// One routed-expert test shape: hidden `d`, expert FFN `f`, `n`
+    /// experts, `tokens` tokens of `kk` picks.
+    #[derive(Clone, Copy)]
+    struct MoeShape {
+        d: usize,
+        f: usize,
+        n: usize,
+        tokens: usize,
+        kk: usize,
+    }
+
+    /// `Q8_0`: 3 and 5 blocks a row, so most lanes of a dot sit idle.
+    const MOE_Q8: MoeShape = MoeShape {
+        d: 96,
+        f: 160,
+        n: 7,
+        tokens: 3,
+        kk: 3,
+    };
+    /// NVFP4: 3 and 2 blocks a row.
+    const MOE_NV: MoeShape = MoeShape {
+        d: 192,
+        f: 128,
+        n: 5,
+        tokens: 2,
+        kk: 4,
+    };
+    /// F32: neither width a multiple of the simdgroup width.
+    const MOE_F32: MoeShape = MoeShape {
+        d: 70,
+        f: 37,
+        n: 5,
+        tokens: 3,
+        kk: 2,
+    };
+
+    /// The expert weights' byte offset in their buffer: `Q8_0` 2-aligned
+    /// but not 4, NVFP4 and F32 4-aligned.
+    fn w_off(ty: u32) -> usize {
+        match ty {
+            GGML_Q8_0 => 34,
+            GGML_NVFP4 => 36,
+            _ => 12,
+        }
+    }
+
+    fn moe_scales(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|e| [0.5f32, 2.0, 1.5, 0.25, 3.0, 1.0][e % 6])
+            .collect()
+    }
+
+    /// Distinct picks within each token (`n` not a multiple of 3), the last
+    /// expert among them, distinct weights.
+    #[expect(clippy::cast_precision_loss, reason = "small counts")]
+    fn moe_picks(s: MoeShape) -> Vec<(usize, f32)> {
+        (0..s.tokens)
+            .flat_map(|t| {
+                (0..s.kk).map(move |j| {
+                    (
+                        (t * 2 + j * 3 + 1) % s.n,
+                        0.25 + 0.5 * j as f32 + 0.125 * t as f32,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Expert bytes placed at [`w_off`] in a buffer with trailing bytes.
+    fn dev_experts(
+        g: &Gpu,
+        ty: u32,
+        bytes: &[u8],
+        (cols, rows, n): (usize, usize, usize),
+        scales: &[f32],
+    ) -> DevExperts {
+        let off = w_off(ty);
+        let mut all = vec![0x5Au8; off];
+        all.extend_from_slice(bytes);
+        all.extend_from_slice(&[0x5A; 8]);
+        DevExperts {
+            buf: shared_bytes(&g.dev, &all).unwrap(),
+            off,
+            ty,
+            cols,
+            rows,
+            experts: n,
+            scales: (ty == GGML_NVFP4).then(|| shared_f32(&g.dev, scales).unwrap()),
+        }
+    }
+
+    /// The scratch `moe_slots` writes besides `out`.
+    struct MoeRun {
+        out: Vec<f32>,
+        h: Vec<f32>,
+        ys: Vec<f32>,
+    }
+
+    /// `moe_slots` with every activation buffer at its own nonzero offset,
+    /// checking the sentinels around `h`, `ys` and `out`.
+    #[expect(clippy::too_many_arguments, reason = "the pass's operands")]
+    fn gpu_moe(
+        g: &Gpu,
+        gu: &DevExperts,
+        dn: &DevExperts,
+        x: &[f32],
+        ids: &[u32],
+        route_w: &[f32],
+        tokens: usize,
+        kk: usize,
+    ) -> MoeRun {
+        let (d, f, slots) = (gu.cols, dn.cols, tokens * kk);
+        let idf: Vec<f32> = ids.iter().map(|i| f32::from_bits(*i)).collect();
+        let (xb, ib, rb) = (padded(g, x, 1), padded(g, &idf, 2), padded(g, route_w, 3));
+        let hb = padded(g, &vec![SENTINEL; slots * f], 5);
+        let yb = padded(g, &vec![SENTINEL; slots * d], 7);
+        let ob = padded(g, &vec![SENTINEL; tokens * d], 4);
+        let a = MoeArgs {
+            x: (&xb, 4),
+            ids: (&ib, 8),
+            route: (&rb, 12),
+            h: (&hb, 20),
+            ys: (&yb, 28),
+            out: (&ob, 16),
+        };
+        g.q.run(|e| moe_slots(&g.k, e, gu, dn, &a, tokens, kk, 4.0, 25.0))
+            .unwrap();
+        MoeRun {
+            h: unpad(&hb, 5, slots * f, "moe h"),
+            ys: unpad(&yb, 7, slots * d, "moe ys"),
+            out: unpad(&ob, 4, tokens * d, "moe out"),
+        }
+    }
+
+    /// The extremes of the gate and up pre-activations the picks see.
+    fn preact_extremes(gu: &[f32], s: MoeShape, x: &[f32], picks: &[(usize, f32)]) -> [f32; 4] {
+        let (d, f) = (s.d, s.f);
+        let mut m = [
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for (slot, (e, _)) in picks.iter().enumerate() {
+            let xt = &x[slot / s.kk * d..(slot / s.kk + 1) * d];
+            let gv = host_matvec(&gu[e * 2 * f * d..(e + 1) * 2 * f * d], 2 * f, d, xt);
+            for (i, v) in gv.iter().enumerate() {
+                let o = if i < f { 0 } else { 2 };
+                m[o] = m[o].min(*v);
+                m[o + 1] = m[o + 1].max(*v);
+            }
+        }
+        m
+    }
+
+    /// GPU against scalar routed experts for shape `s` in `ty`; `huge`
+    /// scales the input so gate pre-activations pass +-180 and up ones
+    /// +-1125 (where fast-math `tanh` of g/4 and u/25 is NaN).
+    fn moe_case(g: &Gpu, ty: u32, s: MoeShape, huge: bool) -> (Vec<f32>, Vec<f32>) {
+        let scales = moe_scales(s.n);
+        let (gub, gud) = experts(ty, s.d, 2 * s.f, s.n, 120, &scales);
+        let (dnb, dnd) = experts(ty, s.f, s.d, s.n, 121, &scales);
+        let k = if huge { 8000.0 } else { 1.0 };
+        let x: Vec<f32> = vals(s.tokens * s.d, 122).iter().map(|v| v * k).collect();
+        let picks = moe_picks(s);
+        let mut want = Vec::with_capacity(s.tokens * s.d);
+        for t in 0..s.tokens {
+            want.extend(host_moe(
+                &gud,
+                &dnd,
+                s.d,
+                s.f,
+                &x[t * s.d..(t + 1) * s.d],
+                &picks[t * s.kk..(t + 1) * s.kk],
+            ));
+        }
+        if huge {
+            let m = preact_extremes(&gud, s, &x, &picks);
+            assert!(
+                m[0] < -180.0 && m[1] > 180.0 && m[2] < -1125.0 && m[3] > 1125.0,
+                "type {ty}: pre-activations gate {}..{}, up {}..{} are not huge",
+                m[0],
+                m[1],
+                m[2],
+                m[3]
+            );
+        }
+        let gu = dev_experts(g, ty, &gub, (s.d, 2 * s.f, s.n), &scales);
+        let dn = dev_experts(g, ty, &dnb, (s.f, s.d, s.n), &scales);
+        let ids: Vec<u32> = picks.iter().map(|p| u32::try_from(p.0).unwrap()).collect();
+        let rw: Vec<f32> = picks.iter().map(|p| p.1).collect();
+        (
+            gpu_moe(g, &gu, &dn, &x, &ids, &rw, s.tokens, s.kk).out,
+            want,
+        )
+    }
+
+    fn moe_q8(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_Q8_0, MOE_Q8, false)
+    }
+
+    fn moe_nv(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_NVFP4, MOE_NV, false)
+    }
+
+    fn moe_f32(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_F32, MOE_F32, false)
+    }
+
+    fn moe_q8_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_Q8_0, MOE_Q8, true)
+    }
+
+    fn moe_nv_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_NVFP4, MOE_NV, true)
+    }
+
+    fn moe_f32_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_F32, MOE_F32, true)
+    }
+
+    #[test]
+    fn moe_slots_matches_over_formats_shapes_tokens_and_offsets() {
+        let Some(g) = Gpu::new() else { return };
+        let cases: [(&str, Case, f64); 3] = [
+            ("moe q8_0 96x160, 3 tokens x 3 of 7", moe_q8, TOL_MOE_Q8),
+            ("moe nvfp4 192x128, 2 tokens x 4 of 5", moe_nv, TOL_MOE_NV),
+            ("moe f32 70x37, 3 tokens x 2 of 5", moe_f32, TOL_MOE_F32),
+        ];
+        for (label, case, tol) in cases {
+            let (got, want) = case(&g);
+            check(label, &got, &want, tol);
+        }
+    }
+
+    #[test]
+    fn moe_slots_stays_finite_for_huge_preactivations() {
+        let Some(g) = Gpu::new() else { return };
+        let cases: [(&str, Case, f64); 3] = [
+            ("moe q8_0 huge", moe_q8_huge, TOL_MOE_HUGE_Q8),
+            ("moe nvfp4 huge", moe_nv_huge, TOL_MOE_HUGE_NV),
+            ("moe f32 huge", moe_f32_huge, TOL_MOE_HUGE_F32),
+        ];
+        for (label, case, tol) in cases {
+            let (got, want) = case(&g);
+            assert!(got.iter().all(|v| v.is_finite()), "{label}: {got:?}");
+            check(label, &got, &want, tol);
+        }
+    }
+
+    /// The router's ids and weights feed the experts inside one command
+    /// buffer, 8 of 128 experts over 3 tokens, against the scalar router
+    /// and experts.
+    #[test]
+    fn route_then_moe_slots_matches_the_scalar_router_and_experts() {
+        let Some(g) = Gpu::new() else { return };
+        let (ne, kk, tokens, d, f) = (128usize, 8usize, 3usize, 64usize, 64usize);
+        let logits: Vec<f32> = vals(ne * tokens, 150).iter().map(|v| v * 8.0).collect();
+        let bias: Vec<f32> = vals(ne, 151).iter().map(|v| v * 0.5).collect();
+        let margin = route_margin(&logits, &bias, ne, kk);
+        println!("route + moe: smallest score gap {margin:.3e}");
+        assert!(margin > ROUTE_MARGIN, "near-tie: change the salt");
+        let x = vals(tokens * d, 152);
+        let scales = moe_scales(ne);
+        for (ty, tol) in [(GGML_Q8_0, TOL_MOE_Q8), (GGML_NVFP4, TOL_MOE_NV)] {
+            let (gub, gud) = experts(ty, d, 2 * f, ne, 153, &scales);
+            let (dnb, dnd) = experts(ty, f, d, ne, 154, &scales);
+            let mut want = Vec::new();
+            for t in 0..tokens {
+                let picks = crate::refops::route(&logits[t * ne..(t + 1) * ne], &bias, kk, 8.0);
+                want.extend(host_moe(&gud, &dnd, d, f, &x[t * d..(t + 1) * d], &picks));
+            }
+            let gu = dev_experts(&g, ty, &gub, (d, 2 * f, ne), &scales);
+            let dn = dev_experts(&g, ty, &dnb, (f, d, ne), &scales);
+            let slots = tokens * kk;
+            let (lb, bb, xb) = (
+                shared_f32(&g.dev, &logits).unwrap(),
+                shared_f32(&g.dev, &bias).unwrap(),
+                shared_f32(&g.dev, &x).unwrap(),
+            );
+            let (ib, rb) = (
+                zeros_f32(&g.dev, slots).unwrap(),
+                zeros_f32(&g.dev, slots).unwrap(),
+            );
+            let (hb, yb, ob) = (
+                zeros_f32(&g.dev, slots * f).unwrap(),
+                zeros_f32(&g.dev, slots * d).unwrap(),
+                zeros_f32(&g.dev, tokens * d).unwrap(),
+            );
+            let a = MoeArgs {
+                x: (&xb, 0),
+                ids: (&ib, 0),
+                route: (&rb, 0),
+                h: (&hb, 0),
+                ys: (&yb, 0),
+                out: (&ob, 0),
+            };
+            g.q.run(|e| {
+                route(
+                    &g.k,
+                    e,
+                    (&lb, 0),
+                    Some((&bb, 0)),
+                    (&ib, 0),
+                    (&rb, 0),
+                    ne,
+                    kk,
+                    8.0,
+                    tokens,
+                )?;
+                moe_slots(&g.k, e, &gu, &dn, &a, tokens, kk, 4.0, 25.0)
+            })
+            .unwrap();
+            check(
+                &format!("route + moe type {ty}, 8 of 128 x 3 tokens"),
+                &read_f32(&ob, 0, tokens * d).unwrap(),
+                &want,
+                tol,
+            );
+        }
+    }
+
+    /// Ids the host cannot check (they are written on the device) are
+    /// guarded in the kernels: an id at or past `experts` contributes zeros
+    /// to `h`, `ys` and `out`, in every format.
+    #[test]
+    fn out_of_range_expert_ids_contribute_nothing() {
+        let Some(g) = Gpu::new() else { return };
+        for (ty, s, tol) in [
+            (GGML_Q8_0, MOE_Q8, TOL_MOE_Q8),
+            (GGML_NVFP4, MOE_NV, TOL_MOE_NV),
+            (GGML_F32, MOE_F32, TOL_MOE_F32),
+        ] {
+            let scales = moe_scales(s.n);
+            let (gub, gud) = experts(ty, s.d, 2 * s.f, s.n, 160, &scales);
+            let (dnb, dnd) = experts(ty, s.f, s.d, s.n, 161, &scales);
+            let x = vals(s.d, 162);
+            let gu = dev_experts(&g, ty, &gub, (s.d, 2 * s.f, s.n), &scales);
+            let dn = dev_experts(&g, ty, &dnb, (s.f, s.d, s.n), &scales);
+            let n = u32::try_from(s.n).unwrap();
+            let ids = [n, u32::MAX, 1];
+            let rw = [0.5f32, 0.75, 1.25];
+            let r = gpu_moe(&g, &gu, &dn, &x, &ids, &rw, 1, 3);
+            let want = host_moe(&gud, &dnd, s.d, s.f, &x, &[(1, 1.25)]);
+            check(
+                &format!("moe type {ty} with ids {ids:?}"),
+                &r.out,
+                &want,
+                tol,
+            );
+            assert!(r.h[..2 * s.f].iter().all(|v| *v == 0.0), "type {ty}: h");
+            assert!(r.ys[..2 * s.d].iter().all(|v| *v == 0.0), "type {ty}: ys");
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one setup, every refusal")]
+    fn moe_slots_rejects_bad_shapes_ranges_and_overlaps() {
+        let Some(g) = Gpu::new() else { return };
+        // F32: hidden 8, ffn 4, 3 experts, 2 tokens of 2 picks (4 slots)
+        let (d, f, n) = (8usize, 4usize, 3usize);
+        let w = |cols: usize, rows: usize| DevExperts {
+            buf: shared_f32(&g.dev, &vec![0.1; cols * rows * n]).unwrap(),
+            off: 0,
+            ty: GGML_F32,
+            cols,
+            rows,
+            experts: n,
+            scales: None,
+        };
+        let (gu, dn) = (w(d, 2 * f), w(f, d));
+        let (x, ids, rt) = (
+            buf(&g, 16),
+            shared_f32(&g.dev, &[0.0; 4]).unwrap(),
+            buf(&g, 4),
+        );
+        let (h, ys, out) = (buf(&g, 16), buf(&g, 32), buf(&g, 16));
+        let args = MoeArgs {
+            x: (&x, 0),
+            ids: (&ids, 0),
+            route: (&rt, 0),
+            h: (&h, 0),
+            ys: (&ys, 0),
+            out: (&out, 0),
+        };
+        let run = |gu: &DevExperts, dn: &DevExperts, a: &MoeArgs<'_>, tokens: usize, kk: usize| {
+            g.q.run(|e| moe_slots(&g.k, e, gu, dn, a, tokens, kk, 4.0, 25.0))
+        };
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run(&gu, &dn, &args, 2, 2).is_ok());
+        // shapes and types
+        assert!(e(run(&w(d, 2 * f + 1), &dn, &args, 2, 2)).contains("do not fit"));
+        assert!(e(run(&gu, &w(f, d + 1), &args, 2, 2)).contains("do not fit"));
+        let mut bf = gu.clone();
+        bf.ty = GGML_BF16;
+        assert!(e(run(&bf, &dn, &args, 2, 2)).contains("do not fit"));
+        let mut dbf = dn.clone();
+        dbf.ty = GGML_BF16;
+        assert!(e(run(&bf, &dbf, &args, 2, 2)).contains("no MoE kernel"));
+        let mut few = dn.clone();
+        few.experts = 2;
+        assert!(e(run(&gu, &few, &args, 2, 2)).contains("do not fit"));
+        assert!(e(run(&gu, &dn, &args, 2, 0)).contains("k_used"));
+        assert!(
+            e(g.q.run(|en| moe_slots(&g.k, en, &gu, &dn, &args, 2, 2, 4.0, 24.0))).contains("SiTU")
+        );
+        // Q8_0 needs whole blocks
+        let q8 = |cols: usize, rows: usize| {
+            let mut m = w(cols, rows);
+            m.ty = GGML_Q8_0;
+            m
+        };
+        assert!(e(run(&q8(d, 2 * f), &q8(f, d), &args, 2, 2)).contains("blocks"));
+        // scales: required on NVFP4, refused elsewhere, long enough
+        let nv = |cols: usize, rows: usize, sc: usize| DevExperts {
+            buf: shared_bytes(&g.dev, &vec![0u8; cols / 64 * 36 * rows * n]).unwrap(),
+            off: 0,
+            ty: GGML_NVFP4,
+            cols,
+            rows,
+            experts: n,
+            scales: (sc > 0).then(|| shared_f32(&g.dev, &vec![1.0; sc]).unwrap()),
+        };
+        let x64 = buf(&g, 2 * 64);
+        let (h64, ys64, out64) = (buf(&g, 4 * 64), buf(&g, 4 * 64), buf(&g, 2 * 64));
+        let a64 = MoeArgs {
+            x: (&x64, 0),
+            ids: (&ids, 0),
+            route: (&rt, 0),
+            h: (&h64, 0),
+            ys: (&ys64, 0),
+            out: (&out64, 0),
+        };
+        assert!(run(&nv(64, 128, n), &nv(64, 64, n), &a64, 2, 2).is_ok());
+        assert!(e(run(&nv(64, 128, 0), &nv(64, 64, n), &a64, 2, 2)).contains(".scale"));
+        assert!(e(run(&nv(64, 128, n - 1), &nv(64, 64, n), &a64, 2, 2)).contains("scales"));
+        let mut scaled = gu.clone();
+        scaled.scales = Some(buf(&g, n));
+        assert!(e(run(&scaled, &dn, &args, 2, 2)).contains(".scale"));
+        // weight offsets and extents
+        let mut odd = gu.clone();
+        odd.off = 2;
+        assert!(e(run(&odd, &dn, &args, 2, 2)).contains("aligned"));
+        let mut past = gu.clone();
+        past.off = 4;
+        assert!(e(run(&past, &dn, &args, 2, 2)).contains("overruns"));
+        let mut more = dn.clone();
+        more.experts = 4;
+        let mut more_gu = gu.clone();
+        more_gu.experts = 4;
+        assert!(e(run(&more_gu, &more, &args, 2, 2)).contains("overruns"));
+        // activation ranges
+        let with = |a: MoeArgs<'_>| e(run(&gu, &dn, &a, 2, 2));
+        assert!(with(MoeArgs { x: (&x, 4), ..args }).contains("moe_slots x"));
+        assert!(
+            with(MoeArgs {
+                ids: (&ids, 4),
+                ..args
+            })
+            .contains("moe_slots ids")
+        );
+        assert!(
+            with(MoeArgs {
+                route: (&rt, 4),
+                ..args
+            })
+            .contains("moe_slots route")
+        );
+        assert!(with(MoeArgs { h: (&h, 4), ..args }).contains("moe_slots h"));
+        assert!(
+            with(MoeArgs {
+                ys: (&ys, 4),
+                ..args
+            })
+            .contains("moe_slots ys")
+        );
+        assert!(
+            with(MoeArgs {
+                out: (&out, 4),
+                ..args
+            })
+            .contains("moe_slots out")
+        );
+        assert!(with(MoeArgs { x: (&x, 2), ..args }).contains("aligned"));
+        // overlaps: written buffers against each other, the inputs and the
+        // weights
+        let big = buf(&g, 256);
+        let over = |a: MoeArgs<'_>| assert!(with(a).contains("overlap"));
+        over(MoeArgs {
+            h: (&big, 0),
+            ys: (&big, 32),
+            ..args
+        });
+        over(MoeArgs {
+            out: (&big, 0),
+            x: (&big, 0),
+            ..args
+        });
+        over(MoeArgs {
+            h: (&big, 0),
+            ids: (&big, 60),
+            ..args
+        });
+        assert!(
+            with(MoeArgs {
+                ys: (&dn.buf, 0),
+                ..args
+            })
+            .contains("weight")
+        );
+        assert!(
+            with(MoeArgs {
+                out: (&gu.buf, 64),
+                ..args
+            })
+            .contains("weight")
+        );
+        let sc = buf(&g, 256);
+        let mut nv_gu = nv(64, 128, 0);
+        nv_gu.scales = Some(sc.clone());
+        let mut nv_dn = nv(64, 64, 0);
+        nv_dn.scales = Some(sc.clone());
+        let mut a = a64;
+        a.ys = (&sc, 0);
+        assert!(e(run(&nv_gu, &nv_dn, &a, 2, 2)).contains("weight"));
+        // sizes
+        assert!(e(run(&gu, &dn, &args, usize::MAX, 2)).contains("overflow"));
+        // no tokens or no hidden: nothing written
+        let out2 = buf(&g, 16);
+        let mut a = args;
+        a.out = (&out2, 0);
+        assert!(run(&gu, &dn, &a, 0, 2).is_ok());
+        assert!(run(&w(0, 2 * f), &w(f, 0), &a, 2, 2).is_ok());
+        assert!(untouched(&out2, 16));
+        // no FFN width: the experts add nothing
+        assert!(run(&w(d, 0), &w(0, d), &a, 2, 2).is_ok());
+        assert!(read_f32(&out2, 0, 16).unwrap().iter().all(|v| *v == 0.0));
+    }
+
+    #[test]
+    fn route_rejects_bad_shapes_ranges_and_overlaps() {
+        let Some(g) = Gpu::new() else { return };
+        // 8 experts, 3 picks, 2 tokens
+        let (l, b, i, w) = (buf(&g, 16), buf(&g, 8), buf(&g, 6), buf(&g, 6));
+        let run = |l: At<'_>, b: Option<At<'_>>, i: At<'_>, w: At<'_>, experts, kk, tokens| {
+            g.q.run(|e| route(&g.k, e, l, b, i, w, experts, kk, 8.0, tokens))
+        };
+        let e = |r: Result<()>| r.unwrap_err().0;
+        let ok = |l, b, i, w| run(l, b, i, w, 8, 3, 2);
+        assert!(ok((&l, 0), Some((&b, 0)), (&i, 0), (&w, 0)).is_ok());
+        for (experts, kk) in [(0, 1), (257, 8), (8, 0), (8, 9)] {
+            assert!(
+                e(run((&l, 0), None, (&i, 0), (&w, 0), experts, kk, 1)).contains("cannot route")
+            );
+        }
+        assert!(e(ok((&l, 4), None, (&i, 0), (&w, 0))).contains("logits"));
+        assert!(e(ok((&l, 0), Some((&b, 4)), (&i, 0), (&w, 0))).contains("bias"));
+        assert!(e(ok((&l, 0), None, (&i, 4), (&w, 0))).contains("ids"));
+        assert!(e(ok((&l, 0), None, (&i, 0), (&w, 4))).contains("weights"));
+        assert!(e(ok((&l, 2), None, (&i, 0), (&w, 0))).contains("aligned"));
+        let big = buf(&g, 64);
+        assert!(e(ok((&l, 0), None, (&big, 0), (&big, 20))).contains("overlap"));
+        assert!(e(ok((&big, 0), None, (&big, 60), (&w, 0))).contains("overlap"));
+        assert!(e(ok((&l, 0), Some((&big, 0)), (&i, 0), (&big, 28))).contains("overlap"));
+        assert!(e(run((&l, 0), None, (&i, 0), (&w, 0), 8, 3, usize::MAX)).contains("overflow"));
+        // no tokens: nothing written
+        let (i2, w2) = (buf(&g, 6), buf(&g, 6));
+        assert!(run((&l, 0), None, (&i2, 0), (&w2, 0), 8, 3, 0).is_ok());
+        assert!(untouched(&i2, 6) && untouched(&w2, 6));
+    }
+
     type Case = fn(&Gpu) -> (Vec<f32>, Vec<f32>);
 
     /// Each entry breaks one kernel with a one-line source patch; the test
@@ -3716,6 +5142,139 @@ pub(crate) mod tests {
             ctrl_main,
             TOL_CTRL,
         ),
+        (
+            "route: an exact tie goes to the higher expert",
+            "s > best)",
+            "s >= best)",
+            route_ties_ids,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the bias added to the weights, not only the selection",
+            "wt[i] = pr[at];",
+            "wt[i] = pr[at] + (p.has_bias != 0 ? bias[at] : 0.0f);",
+            route_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the weight scale dropped",
+            "wt[i] / sum * p.scale",
+            "wt[i] / sum",
+            route_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the normalisation dropped",
+            "wt[i] / sum * p.scale",
+            "wt[i] * p.scale",
+            route_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "moe: gate_up expert stride of f rows, not 2f",
+            "(ulong)e * p.expert_gu",
+            "(ulong)e * p.row_gu * p.f",
+            moe_q8,
+            TOL_MOE_Q8,
+        ),
+        (
+            "moe: down expert stride one row short",
+            "(ulong)e * p.expert_dn",
+            "(ulong)e * p.row_dn * (p.d - 1)",
+            moe_f32,
+            TOL_MOE_F32,
+        ),
+        (
+            "moe: gate and up swapped",
+            "const float g = simd_sum(ik_row_dot<Q8>(base + (ulong)r * p.row_gu, xt, p.d, lane));\n    const float u = simd_sum(ik_row_dot<Q8>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));",
+            "const float u = simd_sum(ik_row_dot<Q8>(base + (ulong)r * p.row_gu, xt, p.d, lane));\n    const float g = simd_sum(ik_row_dot<Q8>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));",
+            moe_q8,
+            TOL_MOE_Q8,
+        ),
+        (
+            "moe: every slot reads token 0's row",
+            "(s / p.k_used) * p.d",
+            "(s / (p.k_used * 64)) * p.d",
+            moe_f32,
+            TOL_MOE_F32,
+        ),
+        (
+            "moe: SiTU linear coefficient 2.5, not 25 (q8_0)",
+            "(u) / 25.0f",
+            "(u) / 2.5f",
+            moe_q8,
+            TOL_MOE_Q8,
+        ),
+        (
+            "moe: SiTU linear coefficient 2.5, not 25 (nvfp4)",
+            "(u) / 25.0f",
+            "(u) / 2.5f",
+            moe_nv,
+            TOL_MOE_NV,
+        ),
+        (
+            "moe: SiTU gate on fast-math tanh",
+            "precise::tanh((g) / 4.0f)",
+            "tanh((g) / 4.0f)",
+            moe_q8_huge,
+            TOL_MOE_HUGE_Q8,
+        ),
+        (
+            "moe: SiTU up on fast-math tanh",
+            "precise::tanh((u) / 25.0f)",
+            "tanh((u) / 25.0f)",
+            moe_nv_huge,
+            TOL_MOE_HUGE_NV,
+        ),
+        (
+            "moe: SiTU on fast-math tanh (f32 experts)",
+            "precise::tanh((g) / 4.0f)",
+            "tanh((g) / 4.0f)",
+            moe_f32_huge,
+            TOL_MOE_HUGE_F32,
+        ),
+        (
+            "moe: nvfp4 gate scale not applied",
+            "simd_sum(g[r]) * gs[e]",
+            "simd_sum(g[r])",
+            moe_nv,
+            TOL_MOE_NV,
+        ),
+        (
+            "moe: nvfp4 down scale not applied",
+            "a * ds[e] * route[slot]",
+            "a * route[slot]",
+            moe_nv,
+            TOL_MOE_NV,
+        ),
+        (
+            "moe: nvfp4 route weight not applied",
+            "a * ds[e] * route[slot]",
+            "a * ds[e]",
+            moe_nv,
+            TOL_MOE_NV,
+        ),
+        (
+            "moe: route weight not applied",
+            "yo[r] = a * route[s];",
+            "yo[r] = a;",
+            moe_q8,
+            TOL_MOE_Q8,
+        ),
+        (
+            "moe: the sum drops the last pick",
+            "for (uint j = 0; j < p.k_used; ++j) {\n        acc += yt[",
+            "for (uint j = 0; j + 1 < p.k_used; ++j) {\n        acc += yt[",
+            moe_nv,
+            TOL_MOE_NV,
+        ),
+        (
+            "moe: the sum reads token t's slots from slot t, not t * k_used",
+            "ys + (ulong)t * p.k_used * p.d",
+            "ys + (ulong)t * p.d",
+            moe_q8,
+            TOL_MOE_Q8,
+        ),
     ];
 
     #[test]
@@ -3948,14 +5507,19 @@ pub(crate) mod tests {
         let guard = src.find("#ifndef MOE_ACT").expect("flint's guard");
         assert!(ours < guard, "MOE_ACT is defined after flint's default");
         assert!(
-            src[..guard].contains("4.0f * tanh((g) / 4.0f)"),
+            src[..guard].contains("4.0f * precise::tanh((g) / 4.0f)"),
             "{}",
             &src[..200]
         );
-        assert!(src[..guard].contains("25.0f * tanh((u) / 25.0f)"));
+        assert!(src[..guard].contains("25.0f * precise::tanh((u) / 25.0f)"));
+        assert!(src[..guard].contains("(1.0f + precise::exp(-(g)))"));
         assert!(src.contains("MOE_ACT(gr, ur)") && src.contains("MOE_ACT(g, u);"));
         assert!(source(4.0, 0.0).starts_with(
-            "#define MOE_ACT(g, u) (4.0f * tanh((g) / 4.0f) / (1.0f + exp(-(g))) * (u))\n"
+            "#define MOE_ACT(g, u) (4.0f * precise::tanh((g) / 4.0f) / (1.0f + precise::exp(-(g))) * (u))\n"
+        ));
+        // flint's own SiLU default is left as it was
+        assert!(src.contains(
+            "#ifndef MOE_ACT\n#define MOE_ACT(g, u) ((g) / (1.0f + exp(-(g))) * (u))\n#endif"
         ));
     }
 }
