@@ -323,13 +323,13 @@ fn attention_from_llama_cpp_inputs_matches() {
         ("q8 + f16 K/V/mask", full, rows),
         ("q8 + f16, llama.cpp's own kq_b", full, fixture_bias),
     ];
-    let mut last = f64::INFINITY;
+    let mut gated = Vec::new();
     for (label, emu, rows) in runs {
         let got = attn0_from(&w, &src, &x, rows, emu).unwrap();
         let (_, want_c, got_c) = kq_b_views(&fx, &got.kq_b);
-        last = rel_rms(&got.attn_out, want);
+        let e = rel_rms(&got.attn_out, want);
         println!(
-            "{label}: attn_out {last:.3e}, kq_b (causal) {:.3e}",
+            "{label}: attn_out {e:.3e}, kq_b (causal) {:.3e}",
             rel_rms(&got_c, &want_c)
         );
         let pt: Vec<String> = per_token(&got.attn_out, want, hid)
@@ -337,9 +337,16 @@ fn attention_from_llama_cpp_inputs_matches() {
             .map(|e| format!("{e:.1e}"))
             .collect();
         println!("  attn_out per token: {}", pt.join(" "));
+        if emu == full {
+            gated.push((label, e));
+        }
     }
-    assert!(
-        last <= ATTN_ISOLATED_TOL,
-        "attention fed llama.cpp's inputs differs by {last:.3e} (> {ATTN_ISOLATED_TOL:.1e})"
-    );
+    // both fully emulated runs: our own bias from llama.cpp's Rcur, and its kq_b
+    assert_eq!(gated.len(), 2);
+    for (label, e) in gated {
+        assert!(
+            e <= ATTN_ISOLATED_TOL,
+            "{label}: attention fed llama.cpp's inputs differs by {e:.3e} (> {ATTN_ISOLATED_TOL:.1e})"
+        );
+    }
 }
