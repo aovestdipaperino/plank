@@ -642,3 +642,63 @@ fn sixty_four_greedy_tokens_emulated_recorded_measurement() {
         );
     }
 }
+
+/// Gate 1 of the unsloth derivation: every message query and every control
+/// tensor of the unsloth file equals the mainline file's bit for bit (both
+/// are F32 copies of the same BF16 checkpoint values). Each mainline query
+/// column must also match exactly one of the 48 unsloth global columns, and
+/// the four queries of a layer must be distinct and non-zero, so the bit
+/// match pins the mapping instead of passing on repeated columns.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_UNSLOTH_GGUF"]
+fn unsloth_loop_tensors_equal_mainline_bit_for_bit() {
+    use inkling_engine::layout::{Ctrl, Global, LoopPart, global_name, loop_ctrl_name};
+    use inkling_engine::loops::message_queries;
+    use inkling_engine::reflayer0::WeightSource;
+    let (fm, wm) = open("INKLING_MAINLINE_GGUF");
+    let (fu, wu) = open("INKLING_UNSLOTH_GGUF");
+    let (sm, su) = (GgufSource::new(&fm), GgufSource::new(&fu));
+    let hidden = wu.cfg.hidden;
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let globals: Vec<Vec<u32>> = [Global::LoopResQuery, Global::LoopKvResQuery]
+        .iter()
+        .flat_map(|g| {
+            let v = su.f32s(global_name(*g)).unwrap();
+            v.chunks(hidden).map(bits).collect::<Vec<_>>()
+        })
+        .collect();
+    let mut controls = 0usize;
+    for ip in wm.cfg.loop_start..wm.cfg.loop_end {
+        let a = message_queries(&wm.cfg, &sm, ip).unwrap();
+        let b = message_queries(&wu.cfg, &su, ip).unwrap();
+        for (i, x) in a.iter().enumerate() {
+            assert!(x.iter().any(|v| *v != 0.0), "layer {ip} query {i} is zero");
+            for y in &a[i + 1..] {
+                assert_ne!(bits(x), bits(y), "layer {ip}: two equal queries");
+            }
+            let hits = globals.iter().filter(|g| **g == bits(x)).count();
+            assert_eq!(hits, 1, "layer {ip} query {i}: unsloth columns matching");
+        }
+        for ctrl in Ctrl::ALL {
+            assert_eq!(
+                bits(&a[ctrl.index()]),
+                bits(&b[ctrl.index()]),
+                "layer {ip} {ctrl:?} query"
+            );
+            for part in LoopPart::ALL {
+                let x = sm
+                    .f32s(&loop_ctrl_name(wm.cfg.layout, ip, ctrl, part))
+                    .unwrap();
+                let y = su
+                    .f32s(&loop_ctrl_name(wu.cfg.layout, ip, ctrl, part))
+                    .unwrap();
+                assert_eq!(bits(&x), bits(&y), "layer {ip} {ctrl:?} {part:?}");
+                controls += 1;
+            }
+        }
+    }
+    println!(
+        "{} layers: 4 queries each and {controls} control tensors equal bit for bit",
+        wm.cfg.loop_end - wm.cfg.loop_start
+    );
+}
