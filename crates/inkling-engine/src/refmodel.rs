@@ -25,11 +25,19 @@ pub enum Want {
 
 /// Optional diagnostics: the last token's `l_out` of every slot, and full
 /// traces of the slots in `trace_slots`.
+///
+/// `force` teacher-forces across depth: a slot listed there still runs (its
+/// own `l_out` lands in the taps), but the rows given replace its output for
+/// everything after it, the next slot, the block bank and the pass bank. Fed
+/// an oracle's per-slot outputs, each slot's error is then its own rather
+/// than everything upstream carried in, which is how the Task 6 oracle test
+/// localises a mismatch to one slot.
 #[derive(Debug, Clone, Default)]
 pub struct Taps {
     pub trace_slots: Vec<usize>,
     pub traces: BTreeMap<usize, LayerTrace>,
     pub l_out_last: BTreeMap<usize, Vec<f32>>,
+    pub force: BTreeMap<usize, Rows>,
 }
 
 /// Rows of the output head read at once, so the 201024-row head is never
@@ -154,6 +162,17 @@ impl<'a> RefModel<'a> {
             }
             if want_trace {
                 t.traces.insert(step.slot, tr);
+            }
+            if let Some(f) = t.force.get(&step.slot) {
+                if f.len() != out.len() || f.iter().any(|r| r.len() != self.cx.cfg.hidden) {
+                    return Err(err(format!(
+                        "the forced output of slot {} is not {} rows of {}",
+                        step.slot,
+                        out.len(),
+                        self.cx.cfg.hidden
+                    )));
+                }
+                return Ok(f.clone());
             }
         }
         Ok(out)
@@ -343,6 +362,70 @@ mod tests {
         let rest = m.forward(&mut st2, &TOKS[4..], Want::Last, None).unwrap();
         assert_eq!(first[3], all[3]);
         assert_eq!(rest[0], all[8]);
+    }
+
+    #[test]
+    fn forcing_every_slot_to_its_own_output_changes_nothing_and_forcing_one_slot_moves_the_logits()
+    {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let m = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let mut taps = Taps {
+            trace_slots: (0..c.slots).collect(),
+            ..Taps::default()
+        };
+        let mut st = State::new(&c, 64).unwrap();
+        let free = m
+            .forward(&mut st, &TOKS, Want::All, Some(&mut taps))
+            .unwrap();
+        let own: BTreeMap<usize, Rows> = taps
+            .traces
+            .iter()
+            .map(|(slot, tr)| {
+                (
+                    *slot,
+                    tr.l_out.chunks(c.hidden).map(<[f32]>::to_vec).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(own.len(), c.slots);
+        // every trace records each token's routed experts
+        for tr in taps.traces.values() {
+            assert_eq!(tr.routes.len(), TOKS.len());
+            assert!(tr.routes.iter().all(|r| r.len() == c.experts_used));
+        }
+        let mut forced = Taps {
+            force: own.clone(),
+            ..Taps::default()
+        };
+        let mut st = State::new(&c, 64).unwrap();
+        let same = m
+            .forward(&mut st, &TOKS, Want::All, Some(&mut forced))
+            .unwrap();
+        assert_eq!(same, free);
+        // one slot forced to other rows: its own l_out is still recorded, the
+        // logits move
+        let slot = c.loop_start + 1;
+        let mut moved = own[&slot].clone();
+        for v in moved.iter_mut().flatten() {
+            *v = -*v;
+        }
+        let mut one = Taps::default();
+        one.force.insert(slot, moved);
+        let mut st = State::new(&c, 64).unwrap();
+        let other = m
+            .forward(&mut st, &TOKS, Want::All, Some(&mut one))
+            .unwrap();
+        assert_eq!(one.l_out_last[&slot], *own[&slot].last().unwrap());
+        assert_ne!(other, free);
+        // a forced output of the wrong shape is an error
+        let mut bad = Taps::default();
+        bad.force.insert(0, vec![vec![0.0; c.hidden]]);
+        let mut st = State::new(&c, 64).unwrap();
+        assert!(
+            m.forward(&mut st, &TOKS, Want::All, Some(&mut bad))
+                .is_err()
+        );
     }
 
     #[test]

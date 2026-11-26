@@ -1,0 +1,427 @@
+//! The whole scalar forward pass against llama.cpp 46f4da2 (CPU, ARM) on the
+//! mainline file. Ignored: needs `INKLING_MAINLINE_GGUF`; the two
+//! depth-forced tests also need `INKLING_DEPTH_FIXTURES`, a directory written
+//! by `ORACLE_FULL_LOUT=1 oracle_dump` (every slot's `l_out` for all 16
+//! tokens, about 9 MB, kept out of the repository; see `LAYOUTS.md`).
+//! Release builds only in practice (a debug build takes tens of minutes per
+//! test; in release the prompt tests take about 40 s each and the 64-step
+//! tests about 3 minutes each):
+//! `INKLING_MAINLINE_GGUF=... INKLING_DEPTH_FIXTURES=... cargo test --release -p inkling-engine --features candle --test forward_oracle -- --ignored --nocapture --test-threads 1`
+//!
+//! How to read the gates. Free-running, each slot's error is everything
+//! upstream carried in, and it is dominated by `MoE` router flips: an expert
+//! whose `sigmoid + bias` score sits within ~1e-3 of the 8th/9th boundary in
+//! llama.cpp lands on the other side in ours (measured 2026-11-26 against a
+//! llama.cpp dump of `ffn_moe_topk`: slot 7 token 15 llama.cpp gap 7.7e-4,
+//! slot 5 token 7 gap 8.7e-5, slot 13 token 15, ...), which moves that
+//! token's `l_out` by 1e-1 and then spreads. The free-running jumps at slots
+//! 7 and 13 are exactly those flips on the last token, in both paths. The
+//! depth-forced tests replace every slot's output by llama.cpp's, so each
+//! slot is measured on llama.cpp's own inputs: there no slot stands out (the
+//! emulated path stays at or under 3.2e-3 everywhere, including the message
+//! slots 24..48, the pass resets and the tail, and the head reproduces
+//! `result_output` to 1.5e-7). Those are the gates that would catch a bug in
+//! one slot; the free-running ones only catch a gross one.
+
+#![cfg(feature = "candle")]
+
+use std::path::{Path, PathBuf};
+
+use flint_engine::file::GgufFile;
+use inkling_engine::fixture::{Fixtures, Generated, rel_rms};
+use inkling_engine::reflayer0::{Emulate, GgufSource};
+use inkling_engine::refmodel::{RefModel, Taps, Want};
+use inkling_engine::state::State;
+use inkling_engine::weights::Weights;
+
+/// `result_output` (last prompt token, all 201024 logits), plain f32 against
+/// llama.cpp: measured 2.980e-2 (2026-11-26, llama.cpp 46f4da2), gate about
+/// 2x. Flip-dominated (see the module comment).
+const TOL_LOGITS: f64 = 6.0e-2;
+
+/// As [`TOL_LOGITS`] with `Emulate` all on: measured 2.951e-2 (2026-11-26,
+/// llama.cpp 46f4da2), gate about 2x. Emulation does not help free-running:
+/// it is bit-close through slot 0 only, and the router flips downstream are
+/// the same.
+const TOL_LOGITS_EMULATED: f64 = 6.0e-2;
+
+/// The worst slot's last-token `l_out`, free-running, plain f32: measured
+/// 1.925e-1 at slot 14 (2026-11-26, llama.cpp 46f4da2), gate about 2x. The
+/// per-slot gates are [`TOL_SLOT_FREE`].
+const TOL_SLOT: f64 = 3.9e-1;
+
+/// Free-running last-token `l_out` per slot, plain f32, each about 2x its
+/// measured value (2026-11-26, llama.cpp 46f4da2). Measured, slot 0..47:
+/// 6.80e-3 6.13e-3 6.41e-3 5.73e-3 4.63e-3 5.40e-3 5.37e-3 6.30e-2 4.56e-2
+/// 3.91e-2 2.99e-2 2.89e-2 3.61e-2 1.75e-1 1.93e-1 1.42e-1 9.48e-2 5.22e-2
+/// 5.90e-2 4.12e-2 2.90e-2 4.54e-2 3.45e-2 2.74e-2 2.95e-2 3.02e-2 2.91e-2
+/// 2.74e-2 6.22e-2 9.01e-2 6.31e-2 6.96e-2 1.20e-1 1.21e-1 9.14e-2 6.06e-2
+/// 4.27e-2 4.90e-2 5.46e-2 6.40e-2 6.33e-2 6.72e-2 1.47e-1 1.78e-1 1.38e-1
+/// 1.19e-1 8.74e-2 6.66e-2. The steps at 7 and 13 are last-token router
+/// flips (slot 7: ours picks expert 127, llama.cpp expert 6; slot 13: 73
+/// against 90), not slot bugs: forced, both slots sit at the noise floor.
+const TOL_SLOT_FREE: [f64; 48] = [
+    1.4e-2, 1.3e-2, 1.3e-2, 1.2e-2, 9.3e-3, 1.1e-2, 1.1e-2, 1.3e-1, 9.2e-2, 7.9e-2, 6.0e-2, 5.8e-2,
+    7.3e-2, 3.6e-1, 3.9e-1, 2.9e-1, 1.9e-1, 1.1e-1, 1.2e-1, 8.3e-2, 5.8e-2, 9.1e-2, 7.0e-2, 5.5e-2,
+    5.9e-2, 6.1e-2, 5.9e-2, 5.5e-2, 1.3e-1, 1.9e-1, 1.3e-1, 1.4e-1, 2.5e-1, 2.5e-1, 1.9e-1, 1.3e-1,
+    8.6e-2, 9.9e-2, 1.1e-1, 1.3e-1, 1.3e-1, 1.4e-1, 3.0e-1, 3.6e-1, 2.8e-1, 2.4e-1, 1.8e-1, 1.4e-1,
+];
+
+/// [`TOL_SLOT_FREE`] with `Emulate` all on, each about 2x measured
+/// (2026-11-26, llama.cpp 46f4da2, ARM). Measured, slot 0..47: 1.58e-7
+/// 2.69e-3 4.52e-3 4.02e-3 3.85e-3 4.22e-3 5.40e-3 6.28e-2 4.58e-2 3.99e-2
+/// 2.97e-2 2.74e-2 2.35e-2 1.72e-1 1.90e-1 1.41e-1 9.34e-2 5.15e-2 3.21e-2
+/// 2.36e-2 1.94e-2 3.50e-2 4.06e-2 2.62e-2 2.87e-2 3.11e-2 3.07e-2 2.88e-2
+/// 6.22e-2 8.97e-2 5.91e-2 6.31e-2 1.15e-1 1.15e-1 8.16e-2 6.40e-2 3.48e-2
+/// 6.56e-2 6.75e-2 7.21e-2 6.87e-2 9.16e-2 6.45e-2 6.52e-2 6.02e-2 5.40e-2
+/// 4.74e-2 4.07e-2. Asserted on aarch64 only (slot 0's 3.2e-7 reproduces an
+/// ARM build's `Q8_0` rounding; elsewhere they are printed).
+const TOL_SLOT_FREE_EMULATED: [f64; 48] = [
+    3.2e-7, 5.4e-3, 9.1e-3, 8.1e-3, 7.7e-3, 8.5e-3, 1.1e-2, 1.3e-1, 9.2e-2, 8.0e-2, 6.0e-2, 5.5e-2,
+    4.8e-2, 3.5e-1, 3.8e-1, 2.9e-1, 1.9e-1, 1.1e-1, 6.5e-2, 4.8e-2, 3.9e-2, 7.1e-2, 8.2e-2, 5.3e-2,
+    5.8e-2, 6.3e-2, 6.2e-2, 5.8e-2, 1.3e-1, 1.8e-1, 1.2e-1, 1.3e-1, 2.3e-1, 2.3e-1, 1.7e-1, 1.3e-1,
+    7.0e-2, 1.4e-1, 1.4e-1, 1.5e-1, 1.4e-1, 1.9e-1, 1.3e-1, 1.4e-1, 1.3e-1, 1.1e-1, 9.5e-2, 8.2e-2,
+];
+
+/// Depth-forced (every slot fed llama.cpp's previous `l_out`), each slot's
+/// `l_out` over all 16 tokens, plain f32, each about 2x measured (2026-11-26,
+/// llama.cpp 46f4da2). Measured, slot 0..47: 6.79e-3 4.95e-3 4.03e-3 3.60e-3
+/// 3.13e-3 3.15e-3 3.88e-3 1.27e-2 8.25e-3 4.31e-3 4.00e-3 3.65e-3 8.17e-3
+/// 5.43e-3 4.58e-3 2.36e-2 4.94e-3 2.58e-3 6.51e-3 3.23e-3 3.76e-3 2.98e-3
+/// 2.71e-3 1.60e-2 3.10e-3 2.97e-3 3.48e-3 3.08e-3 3.39e-3 2.96e-3 1.10e-2
+/// 4.79e-3 4.07e-3 4.00e-3 4.21e-3 2.76e-3 3.21e-3 1.39e-2 3.11e-3 2.90e-3
+/// 3.18e-3 2.98e-3 6.32e-3 4.08e-3 3.81e-3 4.58e-3 5.21e-3 1.66e-2. Every
+/// value above 1e-2 is one token's router flip (slot 7 token 15, 15 t10,
+/// 23 t6, 30 t0, 37 t2, 47 t8; that token alone is 2e-2 to 8e-2, every other
+/// token of the slot stays at 3e-3 to 9e-3).
+const TOL_SLOT_FORCED: [f64; 48] = [
+    1.4e-2, 9.9e-3, 8.1e-3, 7.3e-3, 6.3e-3, 6.4e-3, 7.8e-3, 2.6e-2, 1.7e-2, 8.7e-3, 8.1e-3, 7.4e-3,
+    1.7e-2, 1.1e-2, 9.2e-3, 4.8e-2, 9.9e-3, 5.2e-3, 1.4e-2, 6.5e-3, 7.6e-3, 6.0e-3, 5.5e-3, 3.2e-2,
+    6.2e-3, 6.0e-3, 7.0e-3, 6.2e-3, 6.8e-3, 6.0e-3, 2.2e-2, 9.6e-3, 8.2e-3, 8.1e-3, 8.5e-3, 5.6e-3,
+    6.5e-3, 2.8e-2, 6.3e-3, 5.8e-3, 6.4e-3, 6.0e-3, 1.3e-2, 8.2e-3, 7.7e-3, 9.2e-3, 1.1e-2, 3.4e-2,
+];
+
+/// [`TOL_SLOT_FORCED`] with `Emulate` all on, each about 2x measured
+/// (2026-11-26, llama.cpp 46f4da2, ARM; asserted on aarch64 only). Measured,
+/// slot 0..47: 1.98e-5 1.04e-3 4.10e-6 5.08e-4 1.14e-4 4.16e-4 1.03e-3
+/// 7.01e-4 2.52e-4 9.04e-4 9.94e-4 1.22e-3 2.05e-3 6.82e-4 1.72e-3 3.69e-4
+/// 8.64e-4 4.76e-4 1.06e-3 9.74e-4 1.25e-3 8.47e-4 3.00e-4 6.20e-4 7.81e-4
+/// 2.15e-4 9.59e-4 1.14e-3 1.06e-3 6.66e-4 3.20e-3 6.33e-4 1.95e-3 9.55e-4
+/// 1.60e-3 6.78e-4 7.51e-4 8.56e-4 6.30e-4 7.65e-4 1.09e-3 7.24e-4 2.70e-3
+/// 1.65e-3 7.77e-4 1.49e-3 2.05e-3 8.46e-4. No router flip on any token.
+/// Most tokens of most slots are bit-close (median token 1e-7 to 1e-4); the
+/// rest carry 1e-3-sized single-token deviations, the same kind as Spec A's
+/// unexplained token-6 `ffn_out` residual at slot 0 (8.7e-5 there).
+const TOL_SLOT_FORCED_EMULATED: [f64; 48] = [
+    4.0e-5, 2.1e-3, 8.2e-6, 1.1e-3, 2.3e-4, 8.4e-4, 2.1e-3, 1.5e-3, 5.1e-4, 1.9e-3, 2.0e-3, 2.5e-3,
+    4.2e-3, 1.4e-3, 3.5e-3, 7.4e-4, 1.8e-3, 9.6e-4, 2.2e-3, 2.0e-3, 2.5e-3, 1.7e-3, 6.0e-4, 1.3e-3,
+    1.6e-3, 4.3e-4, 2.0e-3, 2.3e-3, 2.2e-3, 1.4e-3, 6.5e-3, 1.3e-3, 4.0e-3, 2.0e-3, 3.2e-3, 1.4e-3,
+    1.6e-3, 1.8e-3, 1.3e-3, 1.6e-3, 2.2e-3, 1.5e-3, 5.4e-3, 3.4e-3, 1.6e-3, 3.0e-3, 4.2e-3, 1.7e-3,
+];
+
+/// `result_output` from the depth-forced run (the output mix, norm and head
+/// fed llama.cpp's slot outputs), plain f32: measured 4.713e-3 (2026-11-26,
+/// llama.cpp 46f4da2), gate about 2x.
+const TOL_LOGITS_FORCED: f64 = 9.5e-3;
+
+/// As [`TOL_LOGITS_FORCED`] with `Emulate` all on: measured 1.456e-7
+/// (2026-11-26, llama.cpp 46f4da2, ARM; asserted on aarch64 only), gate
+/// about 2x. The output mix, norm, `Q8_0` head and softcap are bit-close.
+const TOL_LOGITS_FORCED_EMULATED: f64 = 3.0e-7;
+
+/// Teacher-forced 64 greedy steps, the worst step's `rel_rms` over
+/// llama.cpp's top 32 logits, plain f32: measured 9.822e-2 at step 19
+/// (2026-11-26, llama.cpp 46f4da2), gate about 2x. The largest absolute
+/// error on one of those logits is 1.80 (step 19), the median step's 0.34;
+/// the worst error on a top-1/top-2 margin is 0.86 (step 60), the median
+/// 0.070, and the near-tie margins are 0.076 to 0.084 (steps 49, 41, 50).
+const TOL_TOP32: f64 = 2.0e-1;
+
+/// As [`TOL_TOP32`] with `Emulate` all on: measured 6.468e-2 at step 36
+/// (2026-11-26, llama.cpp 46f4da2), gate about 2x. Largest absolute top-32
+/// error 1.02 (step 36), median step 0.22; worst margin error 0.43 (step
+/// 26), median 0.060.
+const TOL_TOP32_EMULATED: f64 = 1.3e-1;
+
+const EMULATED: Emulate = Emulate {
+    q8_activations: true,
+    f16_attention: true,
+};
+
+const HIDDEN: usize = 2304;
+
+fn dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn open(var: &str) -> (GgufFile, Weights) {
+    let p = PathBuf::from(std::env::var(var).unwrap_or_else(|_| panic!("set {var}")));
+    let f = GgufFile::open(&p).unwrap();
+    let w = Weights::new(f.header.clone()).unwrap();
+    (f, w)
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .fold(
+            (0, f32::NEG_INFINITY),
+            |b, (i, x)| if *x > b.1 { (i, *x) } else { b },
+        )
+        .0
+}
+
+/// Slots in execution order: prelude 0..6, pass 0 core 6..18, passes 1
+/// and 2 in slots 24..36 and 36..48, then the tail 18..24.
+fn execution_order() -> Vec<usize> {
+    (0..18).chain(24..48).chain(18..24).collect()
+}
+
+/// Checks `got[slot]` against `tol[slot]` for every slot, printing each in
+/// execution order; asserts only when `strict`.
+fn check_slots(what: &str, got: &[f64; 48], tol: &[f64; 48], strict: bool) {
+    let mut over = Vec::new();
+    for slot in execution_order() {
+        let mark = if got[slot] > tol[slot] {
+            over.push(slot);
+            "  OVER"
+        } else {
+            ""
+        };
+        println!(
+            "{what} slot {slot:2}: {:.3e} (gate {:.1e}){mark}",
+            got[slot], tol[slot]
+        );
+    }
+    if strict {
+        assert!(over.is_empty(), "{what}: slots over their gate: {over:?}");
+    }
+}
+
+/// Runs the prompt free-running with `emu`; prints every slot's last-token
+/// `l_out` and the Q/K/V/R taps of slots 5 and 24 against llama.cpp. Returns
+/// the per-slot errors and the `result_output` error.
+fn prompt_check(emu: Emulate) -> ([f64; 48], f64) {
+    let fx = Fixtures::load(&dir()).unwrap();
+    let want = &fx.tensor("result_output").unwrap().data;
+    let (f, w) = open("INKLING_MAINLINE_GGUF");
+    let src = GgufSource::new(&f);
+    let m = RefModel::new(&w.cfg, &src, emu).unwrap();
+    let mut st = State::new(&w.cfg, 64).unwrap();
+    let mut taps = Taps {
+        trace_slots: vec![5, 24],
+        ..Taps::default()
+    };
+    let got = m
+        .forward(&mut st, &fx.tokens, Want::Last, Some(&mut taps))
+        .unwrap()
+        .remove(0);
+    println!("--- {emu:?}");
+    let mut errs = [0.0f64; 48];
+    for (slot, e) in errs.iter_mut().enumerate() {
+        let want_row: Vec<f32> = if slot == 0 {
+            let l0 = &fx.tensor("l_out-0").unwrap().data;
+            l0[l0.len() - HIDDEN..].to_vec()
+        } else {
+            fx.tensor(&format!("l_out-{slot}.last"))
+                .unwrap()
+                .data
+                .clone()
+        };
+        *e = rel_rms(&taps.l_out_last[&slot], &want_row);
+    }
+    for (slot, name) in [
+        (5, "Qcur-5.last"),
+        (5, "Kcur-5.last"),
+        (5, "Vcur-5.last"),
+        (5, "Rcur-5.last"),
+        (24, "Qcur-24.last"),
+        (24, "Kcur-24.last"),
+        (24, "Vcur-24.last"),
+    ] {
+        let tr = &taps.traces[&slot];
+        let v = match &name[..1] {
+            "Q" => &tr.qcur,
+            "K" => &tr.kcur,
+            "V" => &tr.vcur,
+            _ => &tr.rcur,
+        };
+        let want_row = &fx.tensor(name).unwrap().data;
+        let row = &v[v.len() - want_row.len()..];
+        println!("{name}: {:.3e}", rel_rms(row, want_row));
+    }
+    let e = rel_rms(&got, want);
+    println!(
+        "result_output: {e:.3e}, argmax {} (llama.cpp 149879)",
+        argmax(&got)
+    );
+    assert_eq!(argmax(&got), 149_879, "argmax must be \" of\"");
+    (errs, e)
+}
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn the_prompt_logits_match_result_output() {
+    let (errs, e) = prompt_check(Emulate::default());
+    check_slots("free", &errs, &TOL_SLOT_FREE, true);
+    let worst = errs.iter().copied().fold(0.0, f64::max);
+    assert!(worst <= TOL_SLOT, "worst slot l_out {worst:.3e}");
+    assert!(e <= TOL_LOGITS, "result_output rel_rms {e:.3e}");
+}
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn the_prompt_logits_match_result_output_with_cpu_roundings_emulated() {
+    let (errs, e) = prompt_check(EMULATED);
+    check_slots(
+        "free emulated",
+        &errs,
+        &TOL_SLOT_FREE_EMULATED,
+        cfg!(target_arch = "aarch64"),
+    );
+    assert!(e <= TOL_LOGITS_EMULATED, "{e:.3e}");
+}
+
+/// Teacher-forced across depth: every slot runs on llama.cpp's previous
+/// `l_out` (all 16 tokens), so each slot's error is its own. Returns the
+/// per-slot errors over all tokens and the `result_output` error.
+fn depth_forced(emu: Emulate) -> ([f64; 48], f64) {
+    let fx = Fixtures::load(&dir()).unwrap();
+    let depth =
+        PathBuf::from(std::env::var("INKLING_DEPTH_FIXTURES").expect("set INKLING_DEPTH_FIXTURES"));
+    let dfx = Fixtures::load(&depth).unwrap();
+    assert_eq!(dfx.llama_cpp_commit, fx.llama_cpp_commit);
+    assert_eq!(dfx.tokens, fx.tokens);
+    let (f, w) = open("INKLING_MAINLINE_GGUF");
+    let src = GgufSource::new(&f);
+    let m = RefModel::new(&w.cfg, &src, emu).unwrap();
+    let mut st = State::new(&w.cfg, 64).unwrap();
+    let llama: Vec<Vec<f32>> = (0..48)
+        .map(|s| dfx.tensor(&format!("l_out-{s}")).unwrap().data.clone())
+        .collect();
+    let mut taps = Taps {
+        trace_slots: (0..48).collect(),
+        ..Taps::default()
+    };
+    for (s, l) in llama.iter().enumerate() {
+        taps.force
+            .insert(s, l.chunks(HIDDEN).map(<[f32]>::to_vec).collect());
+    }
+    let got = m
+        .forward(&mut st, &fx.tokens, Want::Last, Some(&mut taps))
+        .unwrap()
+        .remove(0);
+    println!("--- depth-forced {emu:?}");
+    let mut errs = [0.0f64; 48];
+    for (s, e) in errs.iter_mut().enumerate() {
+        *e = rel_rms(&taps.traces[&s].l_out, &llama[s]);
+    }
+    let e = rel_rms(&got, &fx.tensor("result_output").unwrap().data);
+    println!("result_output from llama.cpp's slot outputs: {e:.3e}");
+    (errs, e)
+}
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_DEPTH_FIXTURES"]
+fn every_slot_matches_llama_cpp_on_its_own_inputs() {
+    let (errs, e) = depth_forced(Emulate::default());
+    check_slots("forced", &errs, &TOL_SLOT_FORCED, true);
+    assert!(e <= TOL_LOGITS_FORCED, "result_output {e:.3e}");
+}
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_DEPTH_FIXTURES"]
+fn every_slot_matches_llama_cpp_on_its_own_inputs_with_cpu_roundings_emulated() {
+    let (errs, e) = depth_forced(EMULATED);
+    let arm = cfg!(target_arch = "aarch64");
+    check_slots("forced emulated", &errs, &TOL_SLOT_FORCED_EMULATED, arm);
+    if arm {
+        assert!(e <= TOL_LOGITS_FORCED_EMULATED, "result_output {e:.3e}");
+    }
+}
+
+/// Teacher-forced: one prefill of the prompt plus the first 63 generated
+/// tokens (the scalar model is row-independent, so this equals llama.cpp's
+/// prefill-then-decode position by position); the argmax at every position
+/// from the last prompt token on must be llama.cpp's next token, and the
+/// logits of its top 32 must agree. Returns the worst top-32 `rel_rms` and
+/// the steps whose argmax differs.
+fn teacher_forced(emu: Emulate) -> (f64, Vec<usize>) {
+    let gen_ = Generated::load(&dir().join("generate.json")).unwrap();
+    let all = {
+        let (file, w) = open("INKLING_MAINLINE_GGUF");
+        let src = GgufSource::new(&file);
+        let model = RefModel::new(&w.cfg, &src, emu).unwrap();
+        let mut toks = gen_.prompt_tokens.clone();
+        toks.extend(&gen_.generated[..gen_.generated.len() - 1]);
+        let mut st = State::new(&w.cfg, 128).unwrap();
+        model.forward(&mut st, &toks, Want::All, None).unwrap()
+    };
+    let p0 = gen_.prompt_tokens.len() - 1;
+    println!("--- {emu:?}");
+    let mut worst = 0.0f64;
+    let mut misses = Vec::new();
+    for (s, step) in gen_.steps.iter().enumerate() {
+        let l = &all[p0 + s];
+        let ours: Vec<f32> = step.top.iter().map(|(id, _)| l[*id]).collect();
+        let theirs: Vec<f32> = step.top.iter().map(|(_, v)| *v).collect();
+        let e = rel_rms(&ours, &theirs);
+        let max_abs = ours
+            .iter()
+            .zip(&theirs)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let our_margin = ours[0] - ours[1];
+        worst = worst.max(e);
+        let a = argmax(l);
+        let ok = i32::try_from(a).unwrap() == gen_.generated[s];
+        println!(
+            "step {s:2}: argmax {a:6} want {:6} margin {:.4} ours {our_margin:.4} top32 rel {e:.3e} max_abs {max_abs:.3e}{}",
+            gen_.generated[s],
+            step.margin,
+            if ok { "" } else { "  MISMATCH" }
+        );
+        if !ok {
+            misses.push(s);
+        }
+    }
+    println!("worst top-32 rel_rms {worst:.3e}, mismatched steps {misses:?}");
+    (worst, misses)
+}
+
+/// Passes on all 64 steps, but not by a safe margin: at the three near-ties
+/// (steps 41, 49 and 50, llama.cpp margins 0.081, 0.076 and 0.084) our
+/// margin is 0.025 to 0.029, while the top-32 logits there are off by up to
+/// 0.23 to 0.47. Measured 2026-11-26 against llama.cpp 46f4da2.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn sixty_four_greedy_tokens_match_teacher_forced() {
+    let (worst, misses) = teacher_forced(Emulate::default());
+    assert_eq!(
+        misses,
+        Vec::<usize>::new(),
+        "greedy tokens must match exactly"
+    );
+    assert!(worst <= TOL_TOP32, "worst top-32 rel_rms {worst:.3e}");
+}
+
+/// FAILS as of 2026-11-26 (llama.cpp 46f4da2): step 41 picks 156316 over
+/// llama.cpp's 220, a near-tie (llama.cpp margin 0.0807, ours -0.0147, top-32
+/// logits off by up to 0.108 there). Kept strict on purpose: the emulation
+/// is not bit-close past slot 0, so it does not make this path closer to
+/// llama.cpp than plain f32, and whether to drop or reshape this gate is an
+/// open decision, not something a tolerance should hide.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF; fails at the step-41 near-tie, see the doc comment"]
+fn sixty_four_greedy_tokens_match_teacher_forced_with_cpu_roundings_emulated() {
+    let (worst, misses) = teacher_forced(EMULATED);
+    assert_eq!(
+        misses,
+        Vec::<usize>::new(),
+        "greedy tokens must match exactly"
+    );
+    assert!(
+        worst <= TOL_TOP32_EMULATED,
+        "worst top-32 rel_rms {worst:.3e}"
+    );
+}

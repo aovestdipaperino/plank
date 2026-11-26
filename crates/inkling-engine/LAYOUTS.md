@@ -148,6 +148,15 @@ LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
 
 `oracle_dump` also writes the last prompt token's `l_out` of slots 1 to 47 and the Q/K/V rows of slots 5 and 24 (`*.last.f32`); `oracle_generate` writes 64 greedy tokens with their top-32 logits and margins (`generate.json`).
 
+The depth-forced tests of `tests/forward_oracle.rs` need every slot's
+`l_out` for all 16 tokens (about 9 MB, not committed). Write them to a
+directory of their own and point `INKLING_DEPTH_FIXTURES` at it:
+
+```sh
+ORACLE_FULL_LOUT=1 LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
+  <llama.cpp checkout>/build/bin/oracle_dump <path>/Inkling-2-Mini-Q8_0.gguf <depth dir>
+```
+
 The dump runs on the CPU (no GPU layers) and takes about 10 s. It refuses to
 run without `LLAMA_COMMIT`, which it records in `manifest.json`.
 `ORACLE_DEBUG_NAMES=1` prints every graph node name and writes nothing; it

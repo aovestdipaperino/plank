@@ -9,6 +9,9 @@
 //
 // Usage: oracle_dump <model.gguf> <outdir>   (LLAMA_COMMIT names the checkout)
 //        ORACLE_DEBUG_NAMES=1 prints every tensor name seen and writes nothing.
+//        ORACLE_FULL_LOUT=1 writes every slot's l_out for all 16 tokens
+//        (`l_out-N.f32` instead of `.last`, about 7 MB): the depth-forced
+//        fixtures of `tests/forward_oracle.rs`, kept out of the repository.
 
 #include "arg.h"
 #include "common.h"
@@ -163,9 +166,10 @@ int main(int argc, char ** argv) {
     // its full tensor above), and Q/K/V/R of one full-attention slot (5) and
     // Q/K/V of one message slot (24: pass 1 over layer 6), so a final-logits
     // mismatch can be localised to a slot.
+    const bool full_lout = std::getenv("ORACLE_FULL_LOUT") != nullptr;
     for (int il = 1; il < 48; ++il) {
         const std::string n = "l_out-" + std::to_string(il);
-        st.wanted[n] = n + ".last";
+        st.wanted[n] = full_lout ? n : n + ".last";
     }
     for (const char * n : {"Qcur-5", "Kcur-5", "Vcur-5", "Rcur-5", "Qcur-24", "Kcur-24", "Vcur-24"}) {
         st.wanted[n] = std::string(n) + ".last";
