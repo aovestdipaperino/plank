@@ -34,6 +34,8 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_conv_step", 256),
     ("ik_ew", 256),
     ("ik_attn_decode", 256),
+    ("ik_mix", 256),
+    ("ik_control_mix", 256),
 ];
 
 /// Flint kernels inkling dispatches (Tasks 13 and 17 fill it).
@@ -721,9 +723,9 @@ struct IkEw {
 /// ops that do not read it. `y` may be exactly `x0` or `x1`.
 ///
 /// # Errors
-/// A misaligned offset, a range that runs past its buffer, `y` partly
-/// overlapping an input, or a size that does not fit a u32. `n` zero encodes
-/// nothing.
+/// A softcap whose cap is not positive and finite, a misaligned offset, a
+/// range that runs past its buffer, `y` partly overlapping an input, or a
+/// size that does not fit a u32. `n` zero encodes nothing.
 #[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
 pub fn ew(
     k: &Kernels,
@@ -734,6 +736,13 @@ pub fn ew(
     y: At<'_>,
     n: usize,
 ) -> Result<()> {
+    if let Ew::Softcap(cap) = op
+        && !(cap > 0.0 && cap.is_finite())
+    {
+        return Err(err(format!(
+            "ew: softcap cap {cap} is not positive and finite"
+        )));
+    }
     let (code, a, b) = match op {
         Ew::Copy => (0, 0.0, 0.0),
         Ew::Add => (1, 0.0, 0.0),
@@ -890,6 +899,231 @@ pub fn attn_decode(
     }
     enc.bytes(8, &p);
     enc.dispatch(grid(heads, 1), grid(ROW_THREADS, 1));
+    Ok(())
+}
+
+/// The most states `mix` takes (blocks plus the current stream); the
+/// kernel's `IK_MIX_MAX`. Inkling's 24 physical layers in residual blocks of
+/// 6 push at most 4 blocks, so its mixes see at most 5 states.
+pub const MIX_MAX_STATES: usize = 8;
+
+/// Mirrors `IkMix` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkMix {
+    hidden: u32,
+    n_states: u32,
+    eps: f32,
+}
+
+/// `out[j] = mix(states, queries[j])` for `n_queries` queries, as
+/// `reflayer0::mix`: each of the `n_states` states (`[n_states][hidden]`
+/// contiguous) RMS-normalised (eps 1e-6), scored against the query scaled by
+/// `1/sqrt(hidden)`, softmaxed over the states and summed in their order.
+/// `queries` and `out` are `[n_queries][hidden]`.
+///
+/// # Errors
+/// No states or more than [`MIX_MAX_STATES`], a misaligned offset, a range
+/// that runs past its buffer, `out` overlapping the states or the queries,
+/// or a size that does not fit a u32. No queries or a zero `hidden` encodes
+/// nothing.
+#[expect(clippy::too_many_arguments, reason = "two arrays with their counts")]
+pub fn mix(
+    k: &Kernels,
+    enc: &Enc,
+    states: At<'_>,
+    n_states: usize,
+    queries: At<'_>,
+    n_queries: usize,
+    out: At<'_>,
+    hidden: usize,
+) -> Result<()> {
+    if n_states == 0 || n_states > MIX_MAX_STATES {
+        return Err(err(format!(
+            "mix over {n_states} states; 1..={MIX_MAX_STATES} supported"
+        )));
+    }
+    let big = || err("mix: sizes overflow");
+    let sn = n_states.checked_mul(hidden).ok_or_else(big)?;
+    let qn = n_queries.checked_mul(hidden).ok_or_else(big)?;
+    span("mix states", states, sn)?;
+    span("mix queries", queries, qn)?;
+    span("mix out", out, qn)?;
+    // every query group reads every state and its whole query row: no
+    // output may alias them, not even exactly
+    no_overlap("mix", out, qn, states, sn, false)?;
+    no_overlap("mix", out, qn, queries, qn, false)?;
+    let p = IkMix {
+        hidden: u32_of(hidden)?,
+        n_states: u32_of(n_states)?,
+        eps: 1e-6,
+    };
+    u32_of(n_queries)?;
+    if n_queries == 0 || hidden == 0 {
+        return Ok(());
+    }
+    enc.pipeline(k.get("ik_mix")?);
+    enc.buffer(0, states.0, states.1)?;
+    enc.buffer(1, queries.0, queries.1)?;
+    enc.buffer(2, out.0, out.1)?;
+    enc.bytes(3, &p);
+    enc.dispatch(grid(n_queries, 1), grid(ROW_THREADS, 1));
+    Ok(())
+}
+
+/// One controller's three projections on the device.
+#[derive(Debug, Clone)]
+pub struct CtrlMats {
+    /// ggml `[2*hidden, rank]`: `rank` rows of `2*hidden`.
+    pub down: DevMat,
+    /// ggml `[rank, hidden]`: `hidden` rows of `rank`.
+    pub gain: DevMat,
+    /// ggml `[rank, hidden]`: `hidden` rows of `rank`.
+    pub forget: DevMat,
+}
+
+/// Scratch for one `control`: the normed concat (`2*hidden`), the
+/// rank-wide gate (`rank`), and the gain and forget pre-activations
+/// (`hidden` each). One scratch serves any number of serial `control`s.
+#[derive(Debug)]
+pub struct CtrlScratch {
+    pub cat: Buffer,
+    pub g: Buffer,
+    pub gp: Buffer,
+    pub fp: Buffer,
+}
+
+impl CtrlScratch {
+    /// # Errors
+    /// A size that overflows, or an allocation failure.
+    pub fn new(dev: &MetalDevice, hidden: usize, rank: usize) -> Result<Self> {
+        let cat = hidden
+            .checked_mul(2)
+            .ok_or_else(|| err("control scratch: 2 x hidden overflows"))?;
+        Ok(Self {
+            cat: zeros_f32(dev, cat)?,
+            g: zeros_f32(dev, rank)?,
+            gp: zeros_f32(dev, hidden)?,
+            fp: zeros_f32(dev, hidden)?,
+        })
+    }
+}
+
+/// The bytes of `w` from its offset (rows of whole rows).
+fn weight_bytes(w: &DevMat) -> Result<usize> {
+    let row =
+        usize::try_from(tensor_len(w.ty, w.cols as u64)?).map_err(|_| err("row too large"))?;
+    row.checked_mul(w.rows)
+        .ok_or_else(|| err("weight size overflows"))
+}
+
+/// Whether the byte ranges `[a.1, a.1 + an)` and `[b.1, b.1 + bn)` share a
+/// byte of the same buffer.
+fn bytes_overlap(a: At<'_>, an: usize, b: At<'_>, bn: usize) -> bool {
+    std::ptr::addr_eq(
+        std::ptr::from_ref(a.0.as_ref()),
+        std::ptr::from_ref(b.0.as_ref()),
+    ) && an > 0
+        && bn > 0
+        && a.1 < b.1.saturating_add(bn)
+        && b.1 < a.1.saturating_add(an)
+}
+
+/// `out = control(cur, msg)` (llama.cpp `control`): `concat(rms(cur),
+/// rms(msg))` (eps 1e-6) into `s.cat`, the down projection into `s.g`, the
+/// gain and forget projections into `s.gp` and `s.fp`, then
+/// `out = (cur - tanh(fp) * cur) + tanh(gp) * msg`. `cur`, `msg` and `out`
+/// hold `hidden` floats; `out` may be exactly `cur`.
+///
+/// # Errors
+/// Weight shapes that do not match `hidden` and one rank (zero rank
+/// included), a weight type without a matvec kernel, a misaligned offset, a
+/// range that runs past its buffer, a scratch buffer overlapping another
+/// scratch buffer, a row, or a weight, `out` overlapping `msg`, a weight or
+/// anything of `cur` but exactly `cur`, or a size that does not fit a u32. A
+/// zero `hidden` encodes nothing.
+#[expect(clippy::too_many_arguments, reason = "weights, scratch and three rows")]
+pub fn control(
+    k: &Kernels,
+    enc: &Enc,
+    m: &CtrlMats,
+    s: &CtrlScratch,
+    cur: At<'_>,
+    msg: At<'_>,
+    out: At<'_>,
+    hidden: usize,
+) -> Result<()> {
+    let rank = m.down.rows;
+    let two = hidden
+        .checked_mul(2)
+        .ok_or_else(|| err("control: 2 x hidden overflows"))?;
+    if rank == 0
+        || m.down.cols != two
+        || [&m.gain, &m.forget]
+            .iter()
+            .any(|w| w.cols != rank || w.rows != hidden)
+    {
+        return Err(err(format!(
+            "control: weight shapes down {}x{}, gain {}x{}, forget {}x{} (rows x cols) do not fit hidden {hidden} and one nonzero rank",
+            m.down.rows, m.down.cols, m.gain.rows, m.gain.cols, m.forget.rows, m.forget.cols
+        )));
+    }
+    span("control cur", cur, hidden)?;
+    span("control msg", msg, hidden)?;
+    span("control out", out, hidden)?;
+    let scratch = [
+        ("control scratch cat", (&s.cat, 0), two),
+        ("control scratch g", (&s.g, 0), rank),
+        ("control scratch gp", (&s.gp, 0), hidden),
+        ("control scratch fp", (&s.fp, 0), hidden),
+    ];
+    for (what, at, n) in scratch {
+        span(what, at, n)?;
+    }
+    no_overlap("control out", out, hidden, cur, hidden, true)?;
+    no_overlap("control out", out, hidden, msg, hidden, false)?;
+    for (i, (what, at, n)) in scratch.iter().enumerate() {
+        for (_, other, on) in &scratch[i + 1..] {
+            no_overlap(what, *at, *n, *other, *on, false)?;
+        }
+        for (row, rn) in [(cur, hidden), (msg, hidden), (out, hidden)] {
+            no_overlap(what, *at, *n, row, rn, false)?;
+        }
+    }
+    // the written ranges (scratch and out) against the weights, in bytes
+    let written = scratch
+        .iter()
+        .map(|(what, at, n)| (*what, *at, n * 4))
+        .chain(std::iter::once(("control out", out, hidden * 4)));
+    let mut weights = Vec::with_capacity(3);
+    for w in [&m.down, &m.gain, &m.forget] {
+        weights.push(((&w.buf, w.off), weight_bytes(w)?));
+    }
+    for (what, at, n) in written {
+        for (wat, wn) in &weights {
+            if bytes_overlap(at, n, *wat, *wn) {
+                return Err(err(format!("{what}: the output overlaps a weight")));
+            }
+        }
+    }
+    let n = u32_of(hidden)?;
+    u32_of(two)?;
+    if hidden == 0 {
+        return Ok(());
+    }
+    rms_norm(k, enc, cur, None, (&s.cat, 0), hidden, 1, 1e-6)?;
+    rms_norm(k, enc, msg, None, (&s.cat, hidden * 4), hidden, 1, 1e-6)?;
+    matvec(k, enc, &m.down, (&s.cat, 0), (&s.g, 0), 1)?;
+    matvec(k, enc, &m.gain, (&s.g, 0), (&s.gp, 0), 1)?;
+    matvec(k, enc, &m.forget, (&s.g, 0), (&s.fp, 0), 1)?;
+    enc.pipeline(k.get("ik_control_mix")?);
+    enc.buffer(0, cur.0, cur.1)?;
+    enc.buffer(1, msg.0, msg.1)?;
+    enc.buffer(2, &s.gp, 0)?;
+    enc.buffer(3, &s.fp, 0)?;
+    enc.buffer(4, out.0, out.1)?;
+    enc.bytes(5, &n);
+    enc.dispatch(grid(hidden.div_ceil(ROW_THREADS), 1), grid(ROW_THREADS, 1));
     Ok(())
 }
 
@@ -2411,6 +2645,784 @@ pub(crate) mod tests {
         assert!(untouched(&sc2, 16) && untouched(&o2, 32));
     }
 
+    // The mix gates against the scalar `reflayer0::mix` are set by the
+    // reference's own f32 rounding (its scores come from a sequential f32
+    // dot over `hidden` terms), not by the kernel's: against an f64 mix the
+    // kernel is several times closer than the scalar reference is (see
+    // `mix_tracks_an_f64_mix_closer_than_the_scalar_reference`), and the
+    // two `_F64` gates hold the kernel itself.
+    /// Scores a few units apart (queries x1). Measured at most 1.951e-6 (5
+    /// states, 1 query) on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MIX: f64 = 4.0e-6;
+    /// Scores in the hundreds with near ties (queries x16). Measured at
+    /// most 7.208e-6 (7 states, 4 queries; the scalar reference alone is
+    /// 7.090e-6 off an f64 mix there) on one Apple GPU (M5 Max),
+    /// 2026-11-26; gate ~2x. Its own gate so it cannot loosen `TOL_MIX`.
+    const TOL_MIX_SHARP: f64 = 1.5e-5;
+    /// Scores in the thousands (a one-hot softmax). Measured 1.085e-7 on
+    /// one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MIX_HUGE: f64 = 2.2e-7;
+    /// The kernel against an f64 mix, queries x1. Measured at most
+    /// 2.183e-7 on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MIX_F64: f64 = 4.5e-7;
+    /// The kernel against an f64 mix, queries x16. Measured at most
+    /// 2.836e-6 (5 states, 4 queries, hidden 999; the scalar reference is
+    /// 8.656e-6 off there) on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_MIX_F64_SHARP: f64 = 6.0e-6;
+    /// Measured at most 1.932e-6 (bf16, rank 64, gains x4: pre-activations
+    /// in the hundreds, so the f32 rounding of the rank-wide gate is
+    /// amplified by the gain rows where a pre-activation crosses zero;
+    /// unsaturated gains measure ~2e-7) on one Apple GPU (M5 Max),
+    /// 2026-11-26; gate ~2x.
+    const TOL_CTRL: f64 = 4.0e-6;
+
+    /// The scalar mix of each of `tokens` tokens (`n` states of `hid` each,
+    /// token-major) against every query.
+    fn want_mix(states: &[f32], n: usize, queries: &[f32], hid: usize) -> Vec<f32> {
+        states
+            .chunks(n * hid)
+            .flat_map(|tok| {
+                let rows: Vec<&[f32]> = tok.chunks(hid).collect();
+                queries
+                    .chunks(hid)
+                    .flat_map(|q| crate::reflayer0::mix(&rows, q))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// `mix` of every token (`n` states each, token-major in `states`) in one
+    /// command buffer, the states, queries and outputs at their own nonzero
+    /// float offsets from `off`, every sentinel checked and the states left
+    /// untouched.
+    fn gpu_mix(
+        g: &Gpu,
+        states: &[f32],
+        n: usize,
+        queries: &[f32],
+        nq: usize,
+        hid: usize,
+        off: usize,
+    ) -> Vec<f32> {
+        let tokens = states.len() / (n * hid);
+        let (sb, qb) = (padded(g, states, off), padded(g, queries, off + 1));
+        let n_out = tokens * nq * hid;
+        let ob = padded(g, &vec![0.0; n_out], off + 2);
+        g.q.run(|e| {
+            for t in 0..tokens {
+                mix(
+                    &g.k,
+                    e,
+                    (&sb, (off + t * n * hid) * 4),
+                    n,
+                    (&qb, (off + 1) * 4),
+                    nq,
+                    (&ob, (off + 2 + t * nq * hid) * 4),
+                    hid,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(unpad(&sb, off, states.len(), "mix states"), states);
+        unpad(&ob, off + 2, n_out, "mix out")
+    }
+
+    /// `tokens` tokens of `n` states of `hid` (times `sscale`) mixed against
+    /// `nq` queries (times `qscale`). `vals` is not white noise: at hidden
+    /// 2304 the scores spread over about `+-7 * qscale`.
+    #[expect(clippy::too_many_arguments, reason = "the shape of one mix")]
+    fn run_mix(
+        g: &Gpu,
+        n: usize,
+        nq: usize,
+        hid: usize,
+        tokens: usize,
+        off: usize,
+        sscale: f32,
+        qscale: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let salt = (n * 31 + nq * 7 + hid) as u64;
+        let states: Vec<f32> = vals(tokens * n * hid, salt)
+            .iter()
+            .map(|v| v * sscale)
+            .collect();
+        let queries: Vec<f32> = vals(nq * hid, salt + 1)
+            .iter()
+            .map(|v| v * qscale)
+            .collect();
+        (
+            gpu_mix(g, &states, n, &queries, nq, hid, off),
+            want_mix(&states, n, &queries, hid),
+        )
+    }
+
+    /// Five states, four queries, scores a few units apart: a softmax
+    /// neither uniform nor one-hot.
+    fn mix_main(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_mix(g, 5, 4, 2304, 2, 3, 3.0, 1.0)
+    }
+
+    /// As `mix_main` with scores in the hundreds, near ties included.
+    fn mix_sharp(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_mix(g, 5, 4, 2304, 2, 3, 3.0, 16.0)
+    }
+
+    /// States of RMS ~3e-4, where eps 1e-6 dominates the mean square.
+    fn mix_tiny(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_mix(g, 3, 1, 999, 1, 1, 1e-3, 1.0)
+    }
+
+    /// The mix in f64 throughout, rounded to f32 at the end.
+    #[expect(clippy::cast_possible_truncation, reason = "rounded to f32 at the end")]
+    #[expect(clippy::cast_precision_loss, reason = "hidden is a few thousand")]
+    fn f64_mix(states: &[f32], n: usize, queries: &[f32], hid: usize) -> Vec<f32> {
+        let mut out = Vec::new();
+        for tok in states.chunks(n * hid) {
+            let normed: Vec<Vec<f64>> = tok
+                .chunks(hid)
+                .map(|s| {
+                    let ms = s.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / hid as f64;
+                    let inv = 1.0 / (ms + 1e-6).sqrt();
+                    s.iter().map(|v| f64::from(*v) * inv).collect()
+                })
+                .collect();
+            for q in queries.chunks(hid) {
+                let sc: Vec<f64> = normed
+                    .iter()
+                    .map(|s| {
+                        s.iter().zip(q).map(|(a, b)| a * f64::from(*b)).sum::<f64>()
+                            / (hid as f64).sqrt()
+                    })
+                    .collect();
+                let m = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let e: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+                let t: f64 = e.iter().sum();
+                out.extend((0..hid).map(|c| {
+                    normed
+                        .iter()
+                        .zip(&e)
+                        .map(|(s, w)| s[c] * w / t)
+                        .sum::<f64>() as f32
+                }));
+            }
+        }
+        out
+    }
+
+    /// The kernel against an f64 mix over every state count, both query
+    /// scales and three hidden sizes: it stays within the `_F64` gates, and
+    /// at each scale its worst case is well under the scalar f32
+    /// reference's, so what `TOL_MIX` and `TOL_MIX_SHARP` absorb is the
+    /// reference's rounding.
+    #[test]
+    fn mix_tracks_an_f64_mix_closer_than_the_scalar_reference() {
+        let Some(g) = Gpu::new() else { return };
+        for (qs, tol) in [(1.0f32, TOL_MIX_F64), (16.0, TOL_MIX_F64_SHARP)] {
+            let (mut worst_scalar, mut worst_kernel) = (0.0f64, 0.0f64);
+            for n in 1..=MIX_MAX_STATES {
+                for (nq, hid) in [(4usize, 2304usize), (1, 2304), (4, 999)] {
+                    let salt = (n * 31 + nq * 7 + hid) as u64;
+                    let states: Vec<f32> =
+                        vals(2 * n * hid, salt).iter().map(|v| v * 3.0).collect();
+                    let queries: Vec<f32> =
+                        vals(nq * hid, salt + 1).iter().map(|v| v * qs).collect();
+                    let exact = f64_mix(&states, n, &queries, hid);
+                    let scalar = rel_rms(&want_mix(&states, n, &queries, hid), &exact);
+                    worst_scalar = worst_scalar.max(scalar);
+                    println!(
+                        "mix {n} states {nq} queries hid {hid} query x{qs}: scalar f32 vs f64 {scalar:.3e}"
+                    );
+                    let got = gpu_mix(&g, &states, n, &queries, nq, hid, 5);
+                    worst_kernel = worst_kernel.max(rel_rms(&got, &exact));
+                    check(
+                        &format!(
+                            "mix {n} states {nq} queries hid {hid} query x{qs}, kernel vs f64"
+                        ),
+                        &got,
+                        &exact,
+                        tol,
+                    );
+                }
+            }
+            println!(
+                "mix query x{qs}: worst kernel vs f64 {worst_kernel:.3e}, worst scalar f32 vs f64 {worst_scalar:.3e}"
+            );
+            assert!(
+                2.0 * worst_kernel < worst_scalar,
+                "the kernel is not clearly closer to f64 than the scalar reference"
+            );
+        }
+    }
+
+    /// Scores thousands apart: the exps overflow without the max
+    /// subtraction.
+    fn mix_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_mix(g, 4, 4, 2304, 1, 2, 3.0, 1e4)
+    }
+
+    #[test]
+    fn mix_matches_the_scalar_depth_mix() {
+        let Some(g) = Gpu::new() else { return };
+        let hid = 2304;
+        for (n, nq) in [(2usize, 1usize), (5, 3), (3, 4)] {
+            let states: Vec<f32> = vals(n * hid, 70 + n as u64)
+                .iter()
+                .map(|v| v * 3.0)
+                .collect();
+            let queries = vals(nq * hid, 80 + nq as u64);
+            let rows: Vec<&[f32]> = states.chunks(hid).collect();
+            let want: Vec<f32> = queries
+                .chunks(hid)
+                .flat_map(|q| crate::reflayer0::mix(&rows, q))
+                .collect();
+            let run = |st: &[f32]| {
+                let (sb, qb, ob) = (
+                    shared_f32(&g.dev, st).unwrap(),
+                    shared_f32(&g.dev, &queries).unwrap(),
+                    zeros_f32(&g.dev, nq * hid).unwrap(),
+                );
+                g.q.run(|e| mix(&g.k, e, (&sb, 0), n, (&qb, 0), nq, (&ob, 0), hid))
+                    .unwrap();
+                read_f32(&ob, 0, nq * hid).unwrap()
+            };
+            check(
+                &format!("mix {n} states {nq} queries"),
+                &run(&states),
+                &want,
+                TOL_MIX,
+            );
+            let mut bad = states.clone();
+            bad[(n - 1) * hid..].iter_mut().for_each(|v| *v *= -1.0);
+            sensitive("mix last state negated", &run(&bad), &want, TOL_MIX);
+        }
+        let x = zeros_f32(&g.dev, 9 * hid).unwrap();
+        let over = MIX_MAX_STATES + 1;
+        assert!(
+            g.q.run(|e| mix(&g.k, e, (&x, 0), over, (&x, 0), 1, (&x, 0), hid))
+                .is_err()
+        );
+    }
+
+    /// One state through the cap; hidden under 32, odd, over 256 and not a
+    /// multiple of it; 1 and 4 queries; several tokens per command buffer
+    /// at nonzero offsets; scores a few units and hundreds apart.
+    #[test]
+    fn mix_matches_over_state_counts_shapes_and_offsets() {
+        let Some(g) = Gpu::new() else { return };
+        for n in 1..=MIX_MAX_STATES {
+            for nq in [1usize, 4] {
+                for (qs, tol) in [(1.0f32, TOL_MIX), (16.0, TOL_MIX_SHARP)] {
+                    let (got, want) = run_mix(&g, n, nq, 2304, 2, 5, 3.0, qs);
+                    check(
+                        &format!("mix {n} states {nq} queries hid 2304 query x{qs}"),
+                        &got,
+                        &want,
+                        tol,
+                    );
+                }
+            }
+        }
+        for (n, nq, hid) in [
+            (3usize, 4usize, 7usize),
+            (5, 1, 31),
+            (8, 4, 999),
+            (2, 4, 257),
+        ] {
+            for (qs, tol) in [(1.0f32, TOL_MIX), (16.0, TOL_MIX_SHARP)] {
+                let (got, want) = run_mix(&g, n, nq, hid, 3, 1, 3.0, qs);
+                check(
+                    &format!("mix {n} states {nq} queries hid {hid} query x{qs}"),
+                    &got,
+                    &want,
+                    tol,
+                );
+            }
+        }
+        let (got, want) = mix_main(&g);
+        check("mix main", &got, &want, TOL_MIX);
+        let (got, want) = mix_sharp(&g);
+        check("mix sharp", &got, &want, TOL_MIX_SHARP);
+        let (got, want) = mix_tiny(&g);
+        check("mix tiny states", &got, &want, TOL_MIX);
+        // one state: the softmax is 1 and the output is the normed state
+        let (got, want) = run_mix(&g, 1, 4, 500, 1, 2, 3.0, 1e4);
+        check("mix one state huge query", &got, &want, TOL_MIX);
+    }
+
+    #[test]
+    fn mix_stays_finite_for_huge_scores() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = mix_huge(&g);
+        assert!(
+            want.iter().all(|v| v.is_finite()),
+            "the scalar reference is finite"
+        );
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite output");
+        check("mix huge scores", &got, &want, TOL_MIX_HUGE);
+    }
+
+    #[test]
+    fn mix_rejects_bad_ranges_and_skips_empty_shapes() {
+        let Some(g) = Gpu::new() else { return };
+        // 3 states of 8, 2 queries: states 24, queries 16, out 16 floats
+        let (s, q, o) = (buf(&g, 24), buf(&g, 16), buf(&g, 16));
+        let run = |s: At<'_>, n, q: At<'_>, nq, o: At<'_>, hid| {
+            g.q.run(|e| mix(&g.k, e, s, n, q, nq, o, hid))
+        };
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run((&s, 0), 3, (&q, 0), 2, (&o, 0), 8).is_ok());
+        assert!(e(run((&s, 0), 0, (&q, 0), 2, (&o, 0), 8)).contains("states"));
+        assert!(e(run((&s, 0), MIX_MAX_STATES + 1, (&q, 0), 2, (&o, 0), 8)).contains("supported"));
+        assert!(e(run((&s, 4), 3, (&q, 0), 2, (&o, 0), 8)).contains("states"));
+        assert!(e(run((&s, 0), 3, (&q, 4), 2, (&o, 0), 8)).contains("queries"));
+        assert!(e(run((&s, 0), 3, (&q, 0), 2, (&o, 4), 8)).contains("out"));
+        assert!(e(run((&s, 2), 1, (&q, 0), 1, (&o, 0), 4)).contains("aligned"));
+        assert!(e(run((&s, 0), 3, (&q, 0), 2, (&o, 2), 4)).contains("aligned"));
+        // out over the states or the queries, even exactly
+        let big = buf(&g, 64);
+        assert!(e(run((&big, 0), 3, (&q, 0), 2, (&big, 64), 8)).contains("overlap"));
+        assert!(e(run((&big, 0), 2, (&q, 0), 2, (&big, 0), 8)).contains("overlap"));
+        assert!(e(run((&s, 0), 3, (&big, 0), 2, (&big, 32), 8)).contains("overlap"));
+        assert!(e(run((&s, 0), 3, (&big, 0), 2, (&big, 0), 8)).contains("overlap"));
+        assert!(e(run((&s, 0), 3, (&q, 0), 2, (&o, 0), usize::MAX)).contains("overflow"));
+        assert!(e(run((&s, 0), 3, (&q, 0), usize::MAX, (&o, 0), 8)).contains("overflow"));
+        // no queries or a zero hidden: nothing written
+        let o2 = buf(&g, 16);
+        assert!(run((&s, 0), 3, (&q, 0), 0, (&o2, 0), 8).is_ok());
+        assert!(run((&s, 0), 3, (&q, 0), 2, (&o2, 0), 0).is_ok());
+        assert!(untouched(&o2, 16));
+    }
+
+    /// The kernel's `IK_MIX_MAX` is [`MIX_MAX_STATES`].
+    #[test]
+    fn the_kernel_state_cap_is_mix_max_states() {
+        assert!(OWN.contains(&format!("#define IK_MIX_MAX {MIX_MAX_STATES}\n")));
+    }
+
+    fn bf16_bytes(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    /// `v` in ggml type `ty` (f32, bf16 or `Q8_0`).
+    fn enc_w(ty: u32, v: &[f32]) -> Vec<u8> {
+        match ty {
+            GGML_F32 => v.iter().flat_map(|x| x.to_le_bytes()).collect(),
+            GGML_BF16 => bf16_bytes(v),
+            _ => quantize_q8_0(v).unwrap(),
+        }
+    }
+
+    /// One controller: f32 weights (`down` `rank` rows of `2*hid`, `gain`
+    /// and `forget` `hid` rows of `rank`) and `tokens` rows of cur and msg.
+    struct CtrlCase {
+        hid: usize,
+        rank: usize,
+        down: Vec<f32>,
+        gain: Vec<f32>,
+        forget: Vec<f32>,
+        cur: Vec<f32>,
+        msg: Vec<f32>,
+    }
+
+    /// The gate is ~20 wide; gain and forget scaled by `gscale` make the
+    /// pre-activations ~`45 * gscale` (4.0: mostly saturated; 0.01:
+    /// unsaturated; 40: past where fast-math tanh breaks). cur and msg
+    /// times `xscale`.
+    fn ctrl_case(
+        hid: usize,
+        rank: usize,
+        tokens: usize,
+        salt: u64,
+        gscale: f32,
+        xscale: f32,
+    ) -> CtrlCase {
+        let sc = |v: Vec<f32>, k: f32| v.iter().map(|x| x * k).collect::<Vec<f32>>();
+        CtrlCase {
+            hid,
+            rank,
+            down: vals(rank * 2 * hid, salt),
+            gain: sc(vals(hid * rank, salt + 1), gscale),
+            forget: sc(vals(hid * rank, salt + 2), gscale),
+            cur: sc(vals(tokens * hid, salt + 3), xscale),
+            msg: sc(vals(tokens * hid, salt + 4), xscale),
+        }
+    }
+
+    /// The scalar controller of every token on the weights as type `ty`
+    /// stores them.
+    fn want_ctrl(c: &CtrlCase, ty: u32) -> Vec<f32> {
+        let (hid, rank) = (c.hid, c.rank);
+        let deq = |v: &[f32], cols: usize, rows: usize| {
+            read_rows(&enc_w(ty, v), ty, cols, 0..rows).unwrap()
+        };
+        let (dd, dg, df) = (
+            deq(&c.down, 2 * hid, rank),
+            deq(&c.gain, rank, hid),
+            deq(&c.forget, rank, hid),
+        );
+        c.cur
+            .chunks(hid)
+            .zip(c.msg.chunks(hid))
+            .flat_map(|(cur, msg)| {
+                let gv = host_matvec(&dd, rank, 2 * hid, &crate::refops::control_input(cur, msg));
+                crate::refops::control_mix(
+                    cur,
+                    msg,
+                    &host_matvec(&dg, hid, rank, &gv),
+                    &host_matvec(&df, hid, rank, &gv),
+                )
+            })
+            .collect()
+    }
+
+    /// A weight of type `ty` placed `woff` bytes into its buffer.
+    fn dev_mat(g: &Gpu, ty: u32, v: &[f32], cols: usize, rows: usize, woff: usize) -> DevMat {
+        let mut bytes = vec![0x7fu8; woff];
+        bytes.extend(enc_w(ty, v));
+        DevMat {
+            buf: shared_bytes(&g.dev, &bytes).unwrap(),
+            off: woff,
+            ty,
+            cols,
+            rows,
+        }
+    }
+
+    /// Every token's `control` in one command buffer sharing one scratch,
+    /// cur, msg (and out) at their own nonzero float offsets from `off`,
+    /// the weights at byte offset `woff`; in place on cur or into a
+    /// separate out. Sentinels and the untouched msg are checked.
+    fn gpu_ctrl(
+        g: &Gpu,
+        c: &CtrlCase,
+        ty: u32,
+        down: &[f32],
+        off: usize,
+        woff: usize,
+        in_place: bool,
+    ) -> Vec<f32> {
+        let (hid, rank) = (c.hid, c.rank);
+        let tokens = c.cur.len() / hid;
+        let m = CtrlMats {
+            down: dev_mat(g, ty, down, 2 * hid, rank, woff),
+            gain: dev_mat(g, ty, &c.gain, rank, hid, woff),
+            forget: dev_mat(g, ty, &c.forget, rank, hid, woff),
+        };
+        let s = CtrlScratch::new(&g.dev, hid, rank).unwrap();
+        let (cb, mb) = (padded(g, &c.cur, off), padded(g, &c.msg, off + 1));
+        let ob = padded(g, &vec![0.0; c.cur.len()], off + 2);
+        let (ob_at, ob_off) = if in_place { (&cb, off) } else { (&ob, off + 2) };
+        g.q.run(|e| {
+            for t in 0..tokens {
+                control(
+                    &g.k,
+                    e,
+                    &m,
+                    &s,
+                    (&cb, (off + t * hid) * 4),
+                    (&mb, (off + 1 + t * hid) * 4),
+                    (ob_at, (ob_off + t * hid) * 4),
+                    hid,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(unpad(&mb, off + 1, c.msg.len(), "control msg"), c.msg);
+        if !in_place {
+            assert_eq!(unpad(&cb, off, c.cur.len(), "control cur"), c.cur);
+        }
+        unpad(ob_at, ob_off, c.cur.len(), "control out")
+    }
+
+    fn run_ctrl(
+        g: &Gpu,
+        c: &CtrlCase,
+        ty: u32,
+        off: usize,
+        woff: usize,
+        in_place: bool,
+    ) -> (Vec<f32>, Vec<f32>) {
+        (
+            gpu_ctrl(g, c, ty, &c.down, off, woff, in_place),
+            want_ctrl(c, ty),
+        )
+    }
+
+    /// Hidden 2304, rank 64, bf16, mostly saturated gates.
+    fn ctrl_main(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_ctrl(
+            g,
+            &ctrl_case(2304, 64, 2, 95, 4.0, 1.0),
+            GGML_BF16,
+            3,
+            2,
+            true,
+        )
+    }
+
+    /// Unsaturated gates (pre-activations under 1).
+    fn ctrl_soft(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_ctrl(
+            g,
+            &ctrl_case(2304, 64, 2, 96, 0.01, 1.0),
+            GGML_F32,
+            1,
+            4,
+            false,
+        )
+    }
+
+    /// Pre-activations in the thousands: past where fast-math tanh breaks.
+    fn ctrl_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_ctrl(
+            g,
+            &ctrl_case(2304, 64, 1, 97, 40.0, 1.0),
+            GGML_F32,
+            2,
+            0,
+            false,
+        )
+    }
+
+    #[test]
+    fn control_matches_the_scalar_controller_in_f32_and_bf16() {
+        let Some(g) = Gpu::new() else { return };
+        let (hid, rank) = (2304usize, 64usize);
+        let down = vals(rank * 2 * hid, 90);
+        let gain: Vec<f32> = vals(hid * rank, 91).iter().map(|v| v * 4.0).collect();
+        let forget: Vec<f32> = vals(hid * rank, 92).iter().map(|v| v * 4.0).collect();
+        let (cur, msg) = (vals(hid, 93), vals(hid, 94));
+        for ty in [GGML_F32, GGML_BF16] {
+            let (bd, bg, bf) = (enc_w(ty, &down), enc_w(ty, &gain), enc_w(ty, &forget));
+            let deq = |b: &[u8], cols: usize, rows: usize| read_rows(b, ty, cols, 0..rows).unwrap();
+            let (dd, dg, df) = (
+                deq(&bd, 2 * hid, rank),
+                deq(&bg, rank, hid),
+                deq(&bf, rank, hid),
+            );
+            let gv = host_matvec(
+                &dd,
+                rank,
+                2 * hid,
+                &crate::refops::control_input(&cur, &msg),
+            );
+            let want = crate::refops::control_mix(
+                &cur,
+                &msg,
+                &host_matvec(&dg, hid, rank, &gv),
+                &host_matvec(&df, hid, rank, &gv),
+            );
+            let run = |bd: &[u8]| {
+                let mat = |b: &[u8], cols, rows| DevMat {
+                    buf: shared_bytes(&g.dev, b).unwrap(),
+                    off: 0,
+                    ty,
+                    cols,
+                    rows,
+                };
+                let m = CtrlMats {
+                    down: mat(bd, 2 * hid, rank),
+                    gain: mat(&bg, rank, hid),
+                    forget: mat(&bf, rank, hid),
+                };
+                let s = CtrlScratch::new(&g.dev, hid, rank).unwrap();
+                let (cb, mb) = (
+                    shared_f32(&g.dev, &cur).unwrap(),
+                    shared_f32(&g.dev, &msg).unwrap(),
+                );
+                g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&cb, 0), hid))
+                    .unwrap();
+                read_f32(&cb, 0, hid).unwrap()
+            };
+            check(&format!("control type {ty}"), &run(&bd), &want, TOL_CTRL);
+            // mutation: the down projection's halves swapped (message first)
+            let swapped: Vec<f32> = down
+                .chunks(2 * hid)
+                .flat_map(|r| [&r[hid..], &r[..hid]].concat())
+                .collect();
+            sensitive(
+                "control down halves swapped",
+                &run(&enc_w(ty, &swapped)),
+                &want,
+                TOL_CTRL,
+            );
+        }
+    }
+
+    /// Odd hidden and ranks (and rank 64 in `Q8_0`), saturated and
+    /// unsaturated gates, several tokens on one scratch, in place and out of
+    /// place, nonzero row and weight offsets.
+    #[test]
+    fn control_matches_over_ranks_types_and_offsets() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = ctrl_main(&g);
+        check("control main bf16 rank 64 in place", &got, &want, TOL_CTRL);
+        let (got, want) = ctrl_soft(&g);
+        check("control unsaturated f32", &got, &want, TOL_CTRL);
+        for (hid, rank, ty, gs, in_place) in [
+            (2304usize, 64usize, GGML_Q8_0, 4.0f32, false),
+            (2304, 64, GGML_Q8_0, 0.01, true),
+            (101, 7, GGML_F32, 1.0, false),
+            (101, 33, GGML_BF16, 0.05, true),
+            (300, 1, GGML_F32, 0.5, false),
+            (7, 65, GGML_BF16, 0.2, false),
+        ] {
+            let c = ctrl_case(hid, rank, 3, 98 + rank as u64, gs, 1.0);
+            let (got, want) = run_ctrl(&g, &c, ty, 5, if ty == GGML_F32 { 4 } else { 2 }, in_place);
+            check(
+                &format!("control hid {hid} rank {rank} type {ty} gain x{gs} in place {in_place}"),
+                &got,
+                &want,
+                TOL_CTRL,
+            );
+        }
+        // tiny rows: eps 1e-6 dominates both norms
+        let c = ctrl_case(300, 16, 2, 140, 1.0, 1e-4);
+        let (got, want) = run_ctrl(&g, &c, GGML_F32, 1, 0, false);
+        check("control tiny rows", &got, &want, TOL_CTRL);
+    }
+
+    #[test]
+    fn control_stays_finite_for_huge_preactivations() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = ctrl_huge(&g);
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite output");
+        check("control huge pre-activations", &got, &want, TOL_CTRL);
+    }
+
+    #[test]
+    fn control_rejects_bad_shapes_ranges_and_overlaps() {
+        let Some(g) = Gpu::new() else { return };
+        // hidden 8, rank 4: down 4 x 16, gain/forget 8 x 4
+        let (hid, rank) = (8usize, 4usize);
+        let w = |cols: usize, rows: usize| DevMat {
+            buf: buf(&g, cols * rows),
+            off: 0,
+            ty: GGML_F32,
+            cols,
+            rows,
+        };
+        let good = CtrlMats {
+            down: w(2 * hid, rank),
+            gain: w(rank, hid),
+            forget: w(rank, hid),
+        };
+        let s = CtrlScratch::new(&g.dev, hid, rank).unwrap();
+        let (c, m, o) = (buf(&g, 8), buf(&g, 8), buf(&g, 8));
+        let run = |mats: &CtrlMats, s: &CtrlScratch, c: At<'_>, m: At<'_>, o: At<'_>, hid| {
+            g.q.run(|e| control(&g.k, e, mats, s, c, m, o, hid))
+        };
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), hid).is_ok());
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&c, 0), hid).is_ok());
+        // shapes
+        for bad in [
+            CtrlMats {
+                down: w(2 * hid, 0),
+                ..good.clone()
+            },
+            CtrlMats {
+                down: w(hid, rank),
+                ..good.clone()
+            },
+            CtrlMats {
+                gain: w(rank + 1, hid),
+                ..good.clone()
+            },
+            CtrlMats {
+                forget: w(rank, hid - 1),
+                ..good.clone()
+            },
+        ] {
+            assert!(e(run(&bad, &s, (&c, 0), (&m, 0), (&o, 0), hid)).contains("shapes"));
+        }
+        let q8 = CtrlMats {
+            down: DevMat {
+                ty: GGML_Q8_0,
+                ..w(2 * hid, rank)
+            },
+            ..good.clone()
+        };
+        assert!(e(run(&q8, &s, (&c, 0), (&m, 0), (&o, 0), hid)).contains("Q8_0"));
+        // rows
+        assert!(e(run(&good, &s, (&c, 4), (&m, 0), (&o, 0), hid)).contains("cur"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 4), (&o, 0), hid)).contains("msg"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&o, 4), hid)).contains("out"));
+        assert!(e(run(&good, &s, (&c, 2), (&m, 0), (&o, 0), hid)).contains("aligned"));
+        // scratch too small
+        let small = CtrlScratch::new(&g.dev, hid - 1, rank).unwrap();
+        assert!(e(run(&good, &small, (&c, 0), (&m, 0), (&o, 0), hid)).contains("scratch"));
+        let small_g = CtrlScratch::new(&g.dev, hid, rank - 1).unwrap();
+        assert!(e(run(&good, &small_g, (&c, 0), (&m, 0), (&o, 0), hid)).contains("scratch g"));
+        // out over msg, partly over cur
+        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&m, 0), hid)).contains("overlap"));
+        let big = buf(&g, 64);
+        assert!(e(run(&good, &s, (&big, 0), (&m, 0), (&big, 4), hid)).contains("overlap"));
+        // scratch over scratch, a row or a weight
+        let shared = |cat: &Buffer, gb: &Buffer, gp: &Buffer, fp: &Buffer| CtrlScratch {
+            cat: cat.clone(),
+            g: gb.clone(),
+            gp: gp.clone(),
+            fp: fp.clone(),
+        };
+        let sc = shared(&s.cat, &s.g, &s.gp, &s.gp);
+        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid)).contains("overlap"));
+        let sc = shared(&s.cat, &s.cat, &s.gp, &s.fp);
+        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid)).contains("overlap"));
+        for row in ["cur", "msg", "out"] {
+            let sc = shared(&s.cat, &s.g, &big, &s.fp);
+            let (cr, mr, or) = match row {
+                "cur" => ((&big, 0), (&m, 0), (&o, 0)),
+                "msg" => ((&c, 0), (&big, 0), (&o, 0)),
+                _ => ((&c, 0), (&m, 0), (&big, 0)),
+            };
+            assert!(
+                e(run(&good, &sc, cr, mr, or, hid)).contains("overlap"),
+                "gp over {row}"
+            );
+        }
+        let sc = shared(&s.cat, &s.g, &s.gp, &good.forget.buf);
+        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid)).contains("weight"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&good.down.buf, 0), hid)).contains("weight"));
+        // zero hidden: nothing written (the shapes still have to agree)
+        let empty = CtrlMats {
+            down: w(0, rank),
+            gain: w(rank, 0),
+            forget: w(rank, 0),
+        };
+        let o2 = buf(&g, 8);
+        assert!(run(&empty, &s, (&c, 0), (&m, 0), (&o2, 0), 0).is_ok());
+        assert!(untouched(&o2, 8));
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn softcap_rejects_a_cap_that_is_not_positive_and_finite() {
+        let Some(g) = Gpu::new() else { return };
+        let (a, y) = (buf(&g, 8), buf(&g, 8));
+        for cap in [
+            0.0f32,
+            -1.0,
+            -0.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let r =
+                g.q.run(|e| ew(&g.k, e, Ew::Softcap(cap), (&a, 0), (&a, 0), (&y, 0), 8));
+            assert!(r.unwrap_err().0.contains("softcap"), "cap {cap}");
+        }
+        assert!(untouched(&y, 8));
+        assert!(
+            g.q.run(|e| ew(&g.k, e, Ew::Softcap(1e-30), (&a, 0), (&a, 0), (&y, 0), 8))
+                .is_ok()
+        );
+    }
+
     type Case = fn(&Gpu) -> (Vec<f32>, Vec<f32>);
 
     /// Each entry breaks one kernel with a one-line source patch; the test
@@ -2605,6 +3617,104 @@ pub(crate) mod tests {
             "for (uint j = 0; j < min(n, 256u); ++j) {",
             attn_long,
             TOL_ATTN,
+        ),
+        (
+            "mix: every query reads query 0",
+            "device const float *qj = queries + (ulong)j * p.hidden;",
+            "device const float *qj = queries;",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "mix: 1/sqrt(hidden) scale dropped",
+            "score[i] = b * inv[i] / sqrt(float(p.hidden));",
+            "score[i] = b * inv[i];",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "mix: softmax not normalised over the states",
+            "wgt[i] = score[i] / total;",
+            "wgt[i] = score[i];",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "mix: softmax max subtraction dropped",
+            "score[i] = precise::exp(score[i] - top);",
+            "score[i] = precise::exp(score[i]);",
+            mix_huge,
+            TOL_MIX_HUGE,
+        ),
+        (
+            "mix: weights paired with the states in reverse",
+            "o += wgt[i] * (",
+            "o += wgt[p.n_states - 1 - i] * (",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "mix: states summed unnormalised",
+            "(states[(ulong)i * p.hidden + c] * inv[i])",
+            "states[(ulong)i * p.hidden + c]",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "mix: rms eps 1e-5 instead of 1e-6",
+            "a / float(p.hidden) + p.eps",
+            "a / float(p.hidden) + 1e-5f",
+            mix_tiny,
+            TOL_MIX,
+        ),
+        (
+            "mix: simdgroup 7's partial sums dropped",
+            "for (uint w = 0; w < 8; ++w) {",
+            "for (uint w = 0; w < 7; ++w) {",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "mix: every state scored as state 0",
+            "device const float *st = states + (ulong)i * p.hidden;",
+            "device const float *st = states;",
+            mix_main,
+            TOL_MIX,
+        ),
+        (
+            "control: gain and forget swapped",
+            "precise::tanh(fp[i]) * c) + precise::tanh(gp[i]) * msg[i]",
+            "precise::tanh(gp[i]) * c) + precise::tanh(fp[i]) * msg[i]",
+            ctrl_soft,
+            TOL_CTRL,
+        ),
+        (
+            "control: (1 - forget) * cur written as forget * cur",
+            "(c - precise::tanh(fp[i]) * c)",
+            "(precise::tanh(fp[i]) * c)",
+            ctrl_main,
+            TOL_CTRL,
+        ),
+        (
+            "control: tanh dropped from the gain",
+            "+ precise::tanh(gp[i]) * msg[i]",
+            "+ gp[i] * msg[i]",
+            ctrl_soft,
+            TOL_CTRL,
+        ),
+        (
+            "control: forget on fast-math tanh",
+            "precise::tanh(fp[i]) * c",
+            "tanh(fp[i]) * c",
+            ctrl_huge,
+            TOL_CTRL,
+        ),
+        (
+            "control: msg read as cur",
+            "* msg[i];",
+            "* c;",
+            ctrl_main,
+            TOL_CTRL,
         ),
     ];
 

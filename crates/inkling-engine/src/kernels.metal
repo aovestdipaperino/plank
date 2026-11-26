@@ -352,3 +352,102 @@ kernel void ik_attn_decode(
         out[(ulong)h * p.hd + d] = o;
     }
 }
+
+// Attention over the depth for each of the queries: RMS-normalise each of
+// the n_states states (eps), score dot(normed, q) / sqrt(hidden), softmax
+// over the states, weighted sum of the normed states, the states summed in
+// their given order. One threadgroup (256 threads) per query; at most
+// IK_MIX_MAX states (kernels.rs MIX_MAX_STATES). The exp takes precise::exp
+// (the library builds with fast math; its argument is never positive).
+#define IK_MIX_MAX 8
+struct IkMix {
+    uint hidden;
+    uint n_states;
+    float eps;
+};
+
+kernel void ik_mix(
+    device const float *states [[buffer(0)]],
+    device const float *queries [[buffer(1)]],
+    device float *out [[buffer(2)]],
+    constant IkMix &p [[buffer(3)]],
+    uint j [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float ss[IK_MIX_MAX][8];
+    threadgroup float dd[IK_MIX_MAX][8];
+    threadgroup float inv[IK_MIX_MAX];
+    threadgroup float wgt[IK_MIX_MAX];
+    device const float *qj = queries + (ulong)j * p.hidden;
+    for (uint i = 0; i < p.n_states; ++i) {
+        device const float *st = states + (ulong)i * p.hidden;
+        float a = 0.0f;
+        float b = 0.0f;
+        for (uint c = tid; c < p.hidden; c += 256) {
+            const float v = st[c];
+            a += v * v;
+            b += v * qj[c];
+        }
+        a = simd_sum(a);
+        b = simd_sum(b);
+        if (lane == 0) {
+            ss[i][sg] = a;
+            dd[i][sg] = b;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float score[IK_MIX_MAX];
+        for (uint i = 0; i < p.n_states; ++i) {
+            float a = 0.0f;
+            float b = 0.0f;
+            for (uint w = 0; w < 8; ++w) {
+                a += ss[i][w];
+                b += dd[i][w];
+            }
+            inv[i] = 1.0f / sqrt(a / float(p.hidden) + p.eps);
+            score[i] = b * inv[i] / sqrt(float(p.hidden));
+        }
+        float top = score[0];
+        for (uint i = 1; i < p.n_states; ++i) {
+            top = max(top, score[i]);
+        }
+        float total = 0.0f;
+        for (uint i = 0; i < p.n_states; ++i) {
+            score[i] = precise::exp(score[i] - top);
+            total += score[i];
+        }
+        for (uint i = 0; i < p.n_states; ++i) {
+            wgt[i] = score[i] / total;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint c = tid; c < p.hidden; c += 256) {
+        float o = 0.0f;
+        for (uint i = 0; i < p.n_states; ++i) {
+            o += wgt[i] * (states[(ulong)i * p.hidden + c] * inv[i]);
+        }
+        out[(ulong)j * p.hidden + c] = o;
+    }
+}
+
+// The controller's last step: out = (cur - tanh(fp) * cur) + tanh(gp) * msg,
+// in llama.cpp's order. Both tanhs are precise: the pre-activations reach
+// the hundreds, where the fast-math tanh returns 0 or NaN.
+kernel void ik_control_mix(
+    device const float *cur [[buffer(0)]],
+    device const float *msg [[buffer(1)]],
+    device const float *gp [[buffer(2)]],
+    device const float *fp [[buffer(3)]],
+    device float *out [[buffer(4)]],
+    constant uint &n [[buffer(5)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) {
+        return;
+    }
+    const float c = cur[i];
+    out[i] = (c - precise::tanh(fp[i]) * c) + precise::tanh(gp[i]) * msg[i];
+}
