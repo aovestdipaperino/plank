@@ -381,7 +381,7 @@ const TOL_METAL_VS_SCALAR: [(&str, f64); 12] = [
 fn metal_layer0_matches_scalar() {
     use inkling_engine::metal::layer0_metal;
     let Ok(dev) = candle_core::Device::new_metal(0) else {
-        eprintln!("no Metal device: skipping");
+        eprintln!("SKIPPED: metal_layer0_matches_scalar: no Metal device");
         return;
     };
     let fx = fixtures();

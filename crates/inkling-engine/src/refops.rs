@@ -112,6 +112,14 @@ pub fn route(logits: &[f32], bias: &[f32], k: usize, scale: f32) -> Vec<(usize, 
 /// window (`0..extent`), else `extent`, the pad row (a zero row appended to
 /// the bias table), which covers both far keys and keys after the query.
 /// Row-major `[query][key]`.
+///
+/// This is the single definition of the bias window, shared by the scalar
+/// `kq_bias` and the Metal path, so a Metal-vs-scalar comparison cannot catch
+/// a mistake here. The independent, literal-valued checks are
+/// `reflayer0::tests::kq_bias_gathers_by_distance_and_leaves_far_cells_with_only_the_sink`
+/// (a far cell equals `-sink`) and
+/// `reflayer0::tests::attend_with_a_window_of_two_sees_only_the_last_two_tokens`
+/// (a far key is left out of the softmax).
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
