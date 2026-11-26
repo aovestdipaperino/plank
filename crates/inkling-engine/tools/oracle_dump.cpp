@@ -10,8 +10,11 @@
 // Usage: oracle_dump <model.gguf> <outdir>   (LLAMA_COMMIT names the checkout)
 //        ORACLE_DEBUG_NAMES=1 prints every tensor name seen and writes nothing.
 //        ORACLE_FULL_LOUT=1 writes every slot's l_out for all 16 tokens
-//        (`l_out-N.f32` instead of `.last`, about 7 MB): the depth-forced
-//        fixtures of `tests/forward_oracle.rs`, kept out of the repository.
+//        (`l_out-N.f32` instead of `.last`; the l_out files alone are about
+//        7 MB, the whole directory about 9 MB) and every slot's
+//        `ffn_moe_topk-N` (8 expert ids per token, stored as f32): the
+//        depth-forced fixtures of `tests/forward_oracle.rs`, kept out of the
+//        repository.
 
 #include "arg.h"
 #include "common.h"
@@ -54,6 +57,11 @@ static float elem_to_float(const uint8_t * p, ggml_type type) {
         float v;
         std::memcpy(&v, p, sizeof(v));
         return v;
+    }
+    if (type == GGML_TYPE_I32) {
+        int32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return (float) v;
     }
     const ggml_type_traits * tr = ggml_get_type_traits(type);
     if (tr == nullptr || tr->to_float == nullptr) {
@@ -170,6 +178,14 @@ int main(int argc, char ** argv) {
     for (int il = 1; il < 48; ++il) {
         const std::string n = "l_out-" + std::to_string(il);
         st.wanted[n] = full_lout ? n : n + ".last";
+    }
+    if (full_lout) {
+        // The routed experts of every token (ids 0..255, exact in f32): the
+        // depth-forced test checks its router flips against these.
+        for (int il = 0; il < 48; ++il) {
+            const std::string n = "ffn_moe_topk-" + std::to_string(il);
+            st.wanted[n] = n;
+        }
     }
     for (const char * n : {"Qcur-5", "Kcur-5", "Vcur-5", "Rcur-5", "Qcur-24", "Kcur-24", "Vcur-24"}) {
         st.wanted[n] = std::string(n) + ".last";

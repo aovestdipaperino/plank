@@ -2,7 +2,10 @@
 //! mainline file. Ignored: needs `INKLING_MAINLINE_GGUF`; the two
 //! depth-forced tests also need `INKLING_DEPTH_FIXTURES`, a directory written
 //! by `ORACLE_FULL_LOUT=1 oracle_dump` (every slot's `l_out` for all 16
-//! tokens, about 9 MB, kept out of the repository; see `LAYOUTS.md`).
+//! tokens and every slot's routed experts; the `l_out` files alone are about
+//! 7 MB, the whole directory about 9 MB; kept out of the repository, see
+//! `LAYOUTS.md`). The depth-forced tests panic without it (or skip loudly with
+//! `INKLING_SKIP_DEPTH=1`), so a green run means they ran.
 //! Release builds only in practice (a debug build takes tens of minutes per
 //! test; in release the prompt tests take about 40 s each and the 64-step
 //! tests about 3 minutes each):
@@ -13,15 +16,20 @@
 //! whose `sigmoid + bias` score sits within ~1e-3 of the 8th/9th boundary in
 //! llama.cpp lands on the other side in ours (measured 2026-11-26 against a
 //! llama.cpp dump of `ffn_moe_topk`: slot 7 token 15 llama.cpp gap 7.7e-4,
-//! slot 5 token 7 gap 8.7e-5, slot 13 token 15, ...), which moves that
+//! slot 5 token 7 gap 8.7e-5, slot 13 token 15 gap 7.95e-3, ...), which moves that
 //! token's `l_out` by 1e-1 and then spreads. The free-running jumps at slots
 //! 7 and 13 are exactly those flips on the last token, in both paths. The
 //! depth-forced tests replace every slot's output by llama.cpp's, so each
-//! slot is measured on llama.cpp's own inputs: there no slot stands out (the
-//! emulated path stays at or under 3.2e-3 everywhere, including the message
-//! slots 24..48, the pass resets and the tail, and the head reproduces
-//! `result_output` to 1.5e-7). Those are the gates that would catch a bug in
-//! one slot; the free-running ones only catch a gross one.
+//! slot is measured on llama.cpp's own inputs. Emulated, no slot stands out:
+//! every slot is at or under 3.2e-3, including the message slots 24..48, the
+//! pass resets and the tail, there is no router flip anywhere, and the head
+//! reproduces `result_output` to 1.5e-7. Plain f32 is noisier: every slot's
+//! non-flip token sits at 3e-3 to 1.3e-2, and exactly seven tokens (slot, token)
+//! (7,15) (8,4) (15,10) (23,6) (30,0) (37,2) (47,8) are 2.3e-2 to 8.3e-2 off;
+//! those are the tokens where our routed experts differ from llama.cpp's
+//! `ffn_moe_topk`, and the test asserts that set exactly, per token, plus a
+//! per-slot bound on every other token. Those are the gates that would catch
+//! a bug in one slot; the free-running ones only catch a gross one.
 
 #![cfg(feature = "candle")]
 
@@ -285,21 +293,52 @@ fn the_prompt_logits_match_result_output_with_cpu_roundings_emulated() {
     assert!(e <= TOL_LOGITS_EMULATED, "{e:.3e}");
 }
 
+/// An expert id stored as an f32 in the topk fixture (0..256, exact).
+fn expert_id(x: f32) -> usize {
+    assert!(
+        (0.0..256.0).contains(&x) && x.fract() == 0.0,
+        "expert id {x}"
+    );
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let id = x as usize;
+    id
+}
+
+/// What the depth-forced run measured.
+struct Forced {
+    /// Per slot, `l_out` over all 16 tokens against llama.cpp's.
+    slot: [f64; 48],
+    /// Per slot and token, `rel_rms` of that token's 2304-wide `l_out` row.
+    token: Vec<[f64; 16]>,
+    /// `(slot, token)` where our routed experts differ as a set from
+    /// llama.cpp's `ffn_moe_topk`.
+    route_flips: Vec<(usize, usize)>,
+    /// `result_output` from llama.cpp's slot outputs.
+    logits: f64,
+}
+
 /// Teacher-forced across depth: every slot runs on llama.cpp's previous
-/// `l_out` (all 16 tokens), so each slot's error is its own. Returns the
-/// per-slot errors over all tokens and the `result_output` error.
+/// `l_out` (all 16 tokens), so each slot's error is its own.
 ///
-/// Returns `None`, after a loud `SKIPPED:` line on stderr, when
-/// `INKLING_DEPTH_FIXTURES` is unset: the 9 MB fixtures are not committed
-/// (see LAYOUTS.md). Run with `--nocapture` so the line is visible.
-fn depth_forced(emu: Emulate) -> Option<([f64; 48], f64)> {
-    let Ok(depth) = std::env::var("INKLING_DEPTH_FIXTURES") else {
+/// Needs `INKLING_DEPTH_FIXTURES` (the fixtures are not committed, see
+/// LAYOUTS.md) and panics when it is unset, so a green run always means these
+/// tests ran. Returns `None`, after a loud `SKIPPED:` line, only when
+/// `INKLING_SKIP_DEPTH=1` asks for the skip explicitly.
+fn depth_forced(emu: Emulate) -> Option<Forced> {
+    let depth = std::env::var("INKLING_DEPTH_FIXTURES").ok();
+    if depth.is_none() && std::env::var("INKLING_SKIP_DEPTH").is_ok_and(|v| v == "1") {
         eprintln!(
-            "SKIPPED: depth-forced {emu:?} test did NOT run: INKLING_DEPTH_FIXTURES is unset \
-             (generate it with ORACLE_FULL_LOUT=1 oracle_dump, see LAYOUTS.md)"
+            "SKIPPED: depth-forced {emu:?} test did NOT run: INKLING_SKIP_DEPTH=1 and \
+             INKLING_DEPTH_FIXTURES is unset"
         );
         return None;
-    };
+    }
+    let depth = depth.unwrap_or_else(|| {
+        panic!(
+            "set INKLING_DEPTH_FIXTURES to a directory written by `ORACLE_FULL_LOUT=1 \
+             oracle_dump` (see LAYOUTS.md), or INKLING_SKIP_DEPTH=1 to skip these tests"
+        )
+    });
     let fx = Fixtures::load(&dir()).unwrap();
     let depth = PathBuf::from(depth);
     let dfx = Fixtures::load(&depth).unwrap();
@@ -325,35 +364,157 @@ fn depth_forced(emu: Emulate) -> Option<([f64; 48], f64)> {
         .unwrap()
         .remove(0);
     println!("--- depth-forced {emu:?}");
-    let mut errs = [0.0f64; 48];
-    for (s, e) in errs.iter_mut().enumerate() {
-        *e = rel_rms(&taps.traces[&s].l_out, &llama[s]);
+    let mut out = Forced {
+        slot: [0.0; 48],
+        token: Vec::new(),
+        route_flips: Vec::new(),
+        logits: rel_rms(&got, &fx.tensor("result_output").unwrap().data),
+    };
+    for (s, llama_s) in llama.iter().enumerate() {
+        let tr = &taps.traces[&s];
+        out.slot[s] = rel_rms(&tr.l_out, llama_s);
+        let mut row = [0.0f64; 16];
+        for (t, r) in row.iter_mut().enumerate() {
+            *r = rel_rms(
+                &tr.l_out[t * HIDDEN..(t + 1) * HIDDEN],
+                &llama_s[t * HIDDEN..(t + 1) * HIDDEN],
+            );
+        }
+        out.token.push(row);
+        let topk = &dfx.tensor(&format!("ffn_moe_topk-{s}")).unwrap().data;
+        assert_eq!(topk.len(), 16 * 8, "slot {s}: ffn_moe_topk is 8 ids x 16");
+        for t in 0..16 {
+            let mut theirs: Vec<usize> = topk[t * 8..(t + 1) * 8]
+                .iter()
+                .map(|x| expert_id(*x))
+                .collect();
+            let mut ours: Vec<usize> = tr.routes[t].iter().map(|(e, _)| *e).collect();
+            theirs.sort_unstable();
+            ours.sort_unstable();
+            if ours != theirs {
+                out.route_flips.push((s, t));
+            }
+        }
     }
-    let e = rel_rms(&got, &fx.tensor("result_output").unwrap().data);
-    println!("result_output from llama.cpp's slot outputs: {e:.3e}");
-    Some((errs, e))
+    println!(
+        "result_output from llama.cpp's slot outputs: {:.3e}",
+        out.logits
+    );
+    println!("router flips (slot, token): {:?}", out.route_flips);
+    Some(out)
+}
+
+/// Above this a single token's depth-forced `l_out` is a router flip, not
+/// noise: the plain non-flip tokens reach at most 1.31e-2 (slot 15; slot 12
+/// 1.04e-2, every other slot under 1e-2), a flip is 2.3e-2 to 8.3e-2.
+const FLIP_LEVEL: f64 = 1.5e-2;
+
+/// The depth-forced plain run's router flips, measured 2026-11-26 against
+/// llama.cpp 46f4da2: the `(slot, token)` pairs whose `l_out` is above
+/// [`FLIP_LEVEL`] and, checked against llama.cpp's own `ffn_moe_topk`,
+/// exactly the pairs where our routed expert set differs from llama.cpp's.
+/// Token errors (`rel_rms`), in this order: 5.97e-2, 2.59e-2, 8.28e-2, 6.10e-2,
+/// 2.34e-2, 4.78e-2, 6.34e-2.
+const FLIPS_PLAIN: [(usize, usize); 7] = [
+    (7, 15),
+    (8, 4),
+    (15, 10),
+    (23, 6),
+    (30, 0),
+    (37, 2),
+    (47, 8),
+];
+
+/// Per slot, the bound on every non-flip token's depth-forced `l_out`, plain
+/// f32: about 2x the slot's measured worst non-flip token (2026-11-26,
+/// llama.cpp 46f4da2), capped at [`FLIP_LEVEL`] (a non-flip token above that
+/// already fails the flip-set check). Measured, slot 0..47: 8.94e-3 7.02e-3 5.04e-3 5.76e-3 5.62e-3 3.95e-3 5.02e-3 5.15e-3 6.58e-3 6.73e-3 4.93e-3 4.80e-3 1.04e-2 7.41e-3 5.73e-3 1.31e-2 6.53e-3 3.12e-3 9.25e-3 4.69e-3 5.93e-3 4.28e-3 3.22e-3 4.83e-3 3.90e-3 4.40e-3 4.56e-3 3.80e-3 4.21e-3 3.63e-3 8.50e-3 6.16e-3 5.17e-3 4.81e-3 4.77e-3 3.69e-3 3.91e-3 4.32e-3 4.03e-3 3.61e-3 4.21e-3 4.59e-3 7.43e-3 5.21e-3 5.07e-3 5.19e-3 5.81e-3 8.34e-3. Slots 12
+/// and 15 (1.04e-2, 1.31e-2) sit close to the cap, so their gate is the
+/// flip level itself, not 2x. The data are per token of the 16 each slot has;
+/// the fixtures give every token's row, not only the last.
+const TOL_TOKEN_FORCED: [f64; 48] = [
+    1.5e-2, 1.5e-2, 1.1e-2, 1.2e-2, 1.2e-2, 7.9e-3, 1.1e-2, 1.1e-2, 1.4e-2, 1.4e-2, 9.9e-3, 9.7e-3,
+    1.5e-2, 1.5e-2, 1.2e-2, 1.5e-2, 1.4e-2, 6.3e-3, 1.5e-2, 9.4e-3, 1.2e-2, 8.6e-3, 6.5e-3, 9.7e-3,
+    7.8e-3, 8.8e-3, 9.2e-3, 7.7e-3, 8.5e-3, 7.3e-3, 1.5e-2, 1.3e-2, 1.1e-2, 9.7e-3, 9.6e-3, 7.4e-3,
+    7.9e-3, 8.7e-3, 8.1e-3, 7.3e-3, 8.5e-3, 9.2e-3, 1.5e-2, 1.1e-2, 1.1e-2, 1.1e-2, 1.2e-2, 1.5e-2,
+];
+
+/// The per-token gates of the plain depth-forced run. The per-slot gates
+/// alone would let a slot-wide error of up to 3x the noise floor through in
+/// the flip slots, whose slot value is inflated by the flip token. So: the
+/// tokens above [`FLIP_LEVEL`] must be exactly [`FLIPS_PLAIN`], those must
+/// be exactly the tokens where the routed experts differ from llama.cpp's,
+/// and every other token is held to its slot's own bound.
+fn check_tokens(f: &Forced) {
+    let mut above = Vec::new();
+    let mut loose = Vec::new();
+    for (s, row) in f.token.iter().enumerate() {
+        let mut worst = 0.0f64;
+        for (t, e) in row.iter().enumerate() {
+            if *e > FLIP_LEVEL {
+                above.push((s, t));
+            } else {
+                worst = worst.max(*e);
+                if *e > TOL_TOKEN_FORCED[s] {
+                    loose.push((s, t, *e));
+                }
+            }
+        }
+        println!(
+            "forced slot {s:2}: worst non-flip token {worst:.3e} (gate {:.1e})",
+            TOL_TOKEN_FORCED[s]
+        );
+    }
+    assert_eq!(
+        above,
+        FLIPS_PLAIN.to_vec(),
+        "tokens above {FLIP_LEVEL:e} are not exactly the documented router flips: a new one \
+         is a possible bug"
+    );
+    assert_eq!(
+        f.route_flips,
+        FLIPS_PLAIN.to_vec(),
+        "the (slot, token) pairs whose routed experts differ from llama.cpp's ffn_moe_topk"
+    );
+    assert!(
+        loose.is_empty(),
+        "non-flip tokens over their slot bound: {loose:?}"
+    );
 }
 
 #[test]
 #[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_DEPTH_FIXTURES"]
 fn every_slot_matches_llama_cpp_on_its_own_inputs() {
-    let Some((errs, e)) = depth_forced(Emulate::default()) else {
+    let Some(f) = depth_forced(Emulate::default()) else {
         return;
     };
-    check_slots("forced", &errs, &TOL_SLOT_FORCED, true);
-    assert!(e <= TOL_LOGITS_FORCED, "result_output {e:.3e}");
+    check_slots("forced", &f.slot, &TOL_SLOT_FORCED, true);
+    check_tokens(&f);
+    assert!(
+        f.logits <= TOL_LOGITS_FORCED,
+        "result_output {:.3e}",
+        f.logits
+    );
 }
 
 #[test]
 #[ignore = "needs INKLING_MAINLINE_GGUF and INKLING_DEPTH_FIXTURES"]
 fn every_slot_matches_llama_cpp_on_its_own_inputs_with_cpu_roundings_emulated() {
-    let Some((errs, e)) = depth_forced(EMULATED) else {
+    let Some(f) = depth_forced(EMULATED) else {
         return;
     };
     let arm = cfg!(target_arch = "aarch64");
-    check_slots("forced emulated", &errs, &TOL_SLOT_FORCED_EMULATED, arm);
+    check_slots("forced emulated", &f.slot, &TOL_SLOT_FORCED_EMULATED, arm);
     if arm {
-        assert!(e <= TOL_LOGITS_FORCED_EMULATED, "result_output {e:.3e}");
+        assert!(
+            f.logits <= TOL_LOGITS_FORCED_EMULATED,
+            "result_output {:.3e}",
+            f.logits
+        );
+        assert!(
+            f.route_flips.is_empty(),
+            "emulated depth-forced routing matched llama.cpp on every token (measured)"
+        );
     }
 }
 
@@ -365,6 +526,20 @@ fn every_slot_matches_llama_cpp_on_its_own_inputs_with_cpu_roundings_emulated() 
 /// the steps whose argmax differs, and every step's argmax.
 fn teacher_forced(emu: Emulate) -> (f64, Vec<usize>, Vec<usize>) {
     let gen_ = Generated::load(&dir().join("generate.json")).unwrap();
+    assert_eq!(gen_.steps.len(), 64, "64 greedy steps");
+    assert_eq!(gen_.generated.len(), 64, "64 generated tokens");
+    for (s, step) in gen_.steps.iter().enumerate() {
+        assert_eq!(
+            i32::try_from(step.top[0].0).unwrap(),
+            gen_.generated[s],
+            "step {s}: the generated token is the top logit"
+        );
+    }
+    let manifest = Fixtures::load(&dir()).unwrap();
+    assert_eq!(
+        gen_.llama_cpp_commit, manifest.llama_cpp_commit,
+        "generate.json and manifest.json come from the same llama.cpp commit"
+    );
     let all = {
         let (file, w) = open("INKLING_MAINLINE_GGUF");
         let src = GgufSource::new(&file);
@@ -450,12 +625,20 @@ fn sixty_four_greedy_tokens_emulated_recorded_measurement() {
     let gen_ = Generated::load(&dir().join("generate.json")).unwrap();
     let (worst, misses, picks) = teacher_forced(EMULATED);
     println!("RECORDED MEASUREMENT (not a gate): emulated flips at steps {misses:?}");
-    assert_eq!(picks[0], 149_879, "step 0 argmax");
-    assert_eq!(misses, vec![41], "exactly one flip, at step 41");
-    assert_eq!(picks[41], 156_316, "the flip picks 156316");
     assert_eq!(gen_.generated[41], 220, "llama.cpp picks 220 there");
-    assert!(
-        worst <= TOL_TOP32_EMULATED,
-        "worst top-32 rel_rms {worst:.3e}"
-    );
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(picks[0], 149_879, "step 0 argmax");
+        assert_eq!(misses, vec![41], "exactly one flip, at step 41");
+        assert_eq!(picks[41], 156_316, "the flip picks 156316");
+        assert!(
+            worst <= TOL_TOP32_EMULATED,
+            "worst top-32 rel_rms {worst:.3e}"
+        );
+    } else {
+        // The emulated numbers reproduce an ARM build's Q8_0 rounding.
+        println!(
+            "not aarch64, not asserted: step 0 {}, misses {misses:?}, step 41 picks {}, worst {worst:.3e}",
+            picks[0], picks[41]
+        );
+    }
 }

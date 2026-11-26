@@ -131,7 +131,8 @@ emulated median 0.060, worst 0.43 (step 26). Top-32 max_abs: plain median
 0.34, worst 1.80 (step 19); emulated median 0.22, worst 1.02 (step 36). The
 full per-step table (both paths) is printed by the tests with `--nocapture`.
 
-The 9 MB per-slot depth fixtures are not committed. Generate them into a
+The per-slot depth fixtures (the `l_out` files alone about 7 MB, the whole
+directory about 9 MB, every slot's `ffn_moe_topk` included) are not committed. Generate them into a
 scratch directory and point `INKLING_DEPTH_FIXTURES` at it:
 
 ```sh
@@ -141,9 +142,16 @@ ORACLE_FULL_LOUT=1 LLAMA_COMMIT=46f4da2 <llama.cpp>/build/bin/oracle_dump \
 
 Without them the two depth-forced tests
 (`every_slot_matches_llama_cpp_on_its_own_inputs` and its `_emulated`
-variant) print a `SKIPPED: depth-forced ... did NOT run` line on stderr and
-return (visible with `--nocapture`, which the documented command uses); they
-do not fail and do not claim to have checked anything.
+variant) panic with a message naming `INKLING_DEPTH_FIXTURES`, so the standard
+run cannot pass green without them. `INKLING_SKIP_DEPTH=1` skips them
+explicitly (a loud `SKIPPED:` line on stderr).
+
+The plain depth-forced test also pins the router flips per token: the
+`(slot, token)` pairs above 1.5e-2 must be exactly (7,15) (8,4) (15,10)
+(23,6) (30,0) (37,2) (47,8), which must be exactly the pairs where our routed
+experts differ from llama.cpp's `ffn_moe_topk`; every other token is held to
+a per-slot bound of about 2x its measured worst (slots 12 and 15, at 1.04e-2
+and 1.31e-2, sit near the 1.5e-2 cap).
 
 ### Task 7: Metal against the scalar reference
 
@@ -197,7 +205,8 @@ LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
 `oracle_dump` also writes the last prompt token's `l_out` of slots 1 to 47 and the Q/K/V rows of slots 5 and 24 (`*.last.f32`); `oracle_generate` writes 64 greedy tokens with their top-32 logits and margins (`generate.json`).
 
 The depth-forced tests of `tests/forward_oracle.rs` need every slot's
-`l_out` for all 16 tokens (about 9 MB, not committed). Write them to a
+`l_out` for all 16 tokens and its `ffn_moe_topk` (the `l_out` files alone about
+7 MB, the whole directory about 9 MB, not committed). Write them to a
 directory of their own and point `INKLING_DEPTH_FIXTURES` at it:
 
 ```sh
@@ -208,8 +217,7 @@ ORACLE_FULL_LOUT=1 LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short 
 The dump runs on the CPU (no GPU layers) and takes about 10 s. It refuses to
 run without `LLAMA_COMMIT`, which it records in `manifest.json`.
 `ORACLE_DEBUG_NAMES=1` prints every graph node name and writes nothing; it
-still requires `LLAMA_COMMIT`. `result_output.f32` is read by Spec B's end-to-end logits check,
-`tests/forward_oracle.rs`.
+still requires `LLAMA_COMMIT`. `result_output.f32` is read by Spec B's end-to-end logits check, `tests/forward_oracle.rs`.
 Fixtures from another commit or another CPU architecture can move the
 emulated gates (see below); the plain gates should hold.
 
@@ -229,12 +237,14 @@ Every ignored test (`real_files.rs`, `layer0_oracle.rs` and
 `forward_oracle.rs`; a debug build takes about 30 s per layer-0 oracle test,
 `--release` a few seconds; `forward_oracle.rs` is release-only in practice,
 about 40 s per prompt test and 3 minutes per 64-step test, and its two
-depth-forced tests also need `INKLING_DEPTH_FIXTURES`, above; its emulated
+depth-forced tests also need `INKLING_DEPTH_FIXTURES` and fail without it,
+above; its emulated
 64-step test is a recorded measurement, not a gate, see Task 6 above):
 
 ```sh
 INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf \
 INKLING_UNSLOTH_GGUF=<path>/Inkling-2-Mini-UD-Q8_K_XL.gguf \
+INKLING_DEPTH_FIXTURES=<depth dir> \
   cargo test --release -p inkling-engine --features candle -- --ignored --nocapture
 ```
 
