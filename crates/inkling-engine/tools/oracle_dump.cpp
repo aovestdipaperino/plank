@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -29,6 +30,7 @@ static const size_t N_TOKENS = 16;
 
 struct dump_state {
     std::string outdir;
+    std::string tmpdir;  // outdir/.tmp: everything is written here, then renamed into place
     bool debug = false;
     // graph node name -> fixture key (the file name)
     std::map<std::string, std::string> wanted;
@@ -46,6 +48,10 @@ static float elem_to_float(const uint8_t * p, ggml_type type) {
         return v;
     }
     const ggml_type_traits * tr = ggml_get_type_traits(type);
+    if (tr == nullptr || tr->to_float == nullptr) {
+        std::fprintf(stderr, "no to_float for type %s\n", ggml_type_name(type));
+        std::exit(1);
+    }
     float v = 0.0f;
     tr->to_float(p, &v, 1);
     return v;
@@ -74,6 +80,10 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         return true;  // keep the first occurrence only
     }
 
+    if (ggml_is_quantized(t->type)) {
+        st->failure = name + ": quantized activation not supported";
+        return true;
+    }
     const int n_dims = ggml_n_dims(t);
     std::vector<uint8_t> raw(ggml_nbytes(t));
     ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
@@ -84,10 +94,6 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
     for (int64_t i3 = 0; i3 < t->ne[3]; i3++) {
         for (int64_t i2 = 0; i2 < t->ne[2]; i2++) {
             for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
-                if (ggml_is_quantized(t->type)) {
-                    st->failure = name + ": quantized activation not supported";
-                    return true;
-                }
                 for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
                     const size_t off = i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1] + i0 * t->nb[0];
                     out.push_back(elem_to_float(raw.data() + off, t->type));
@@ -103,7 +109,7 @@ static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
         dims = { t->ne[0] };
     }
 
-    std::ofstream f(st->outdir + "/" + key + ".f32", std::ios::binary);
+    std::ofstream f(st->tmpdir + "/" + key + ".f32", std::ios::binary);
     f.write(reinterpret_cast<const char *>(out.data()), out.size() * sizeof(float));
     if (!f) {
         st->failure = name + ": write failed";
@@ -122,6 +128,12 @@ int main(int argc, char ** argv) {
 
     dump_state st;
     st.outdir = argv[2];
+    st.tmpdir = st.outdir + "/.tmp";
+    const char * commit = std::getenv("LLAMA_COMMIT");
+    if (commit == nullptr || *commit == '\0') {
+        std::fprintf(stderr, "LLAMA_COMMIT must name the llama.cpp commit\n");
+        return 1;
+    }
     st.debug = std::getenv("ORACLE_DEBUG_NAMES") != nullptr;
     // llama.cpp's inkling2 graph (46f4da2) names these nodes differently from the
     // requested set, established from the graph source and a name listing:
@@ -135,6 +147,16 @@ int main(int argc, char ** argv) {
                   {"ffn_out-0", "ffn_out-0"}, {"l_out-0", "l_out-0"},
                   {"result_output", "result_output"} };
     st.aliases = { {"attn_out-0", "ffn_inp-0"} };
+
+    if (!st.debug) {
+        std::error_code ec;
+        std::filesystem::remove_all(st.tmpdir, ec);
+        std::filesystem::create_directories(st.tmpdir, ec);
+        if (ec) {
+            std::fprintf(stderr, "cannot create %s: %s\n", st.tmpdir.c_str(), ec.message().c_str());
+            return 1;
+        }
+    }
 
     common_init();
 
@@ -198,7 +220,7 @@ int main(int argc, char ** argv) {
         for (auto id : tokens) {
             std::fprintf(stderr, " %d=[%s]", id, piece(id).c_str());
         }
-        std::ifstream lf(st.outdir + "/result_output.f32", std::ios::binary);
+        std::ifstream lf(st.tmpdir + "/result_output.f32", std::ios::binary);
         std::vector<float> lg(st.dims["result_output"][0]);
         lf.read(reinterpret_cast<char *>(lg.data()), lg.size() * sizeof(float));
         size_t best = 0;
@@ -217,11 +239,19 @@ int main(int argc, char ** argv) {
         st.dims[a.first] = st.dims[a.second];
     }
 
-    const char * commit = std::getenv("LLAMA_COMMIT");
-    std::ofstream m(st.outdir + "/manifest.json");
-    m << "{\n  \"llama_cpp_commit\": \"" << (commit ? commit : "unknown") << "\",\n";
+    // Per-tensor notes recorded in the manifest (readers ignore unknown keys).
+    const std::map<std::string, std::string> notes = {
+        {"attn_out-0", "layer 0 has no residual add, so attn_out-0 and ffn_inp-0 are the same tensor"},
+        {"kq_b-0", "layout [kv_cells_padded=256, tokens=16, heads=24], ne0 fastest. Only the first 16 kv cells are live. "
+                   "The other 240 cells are padding: for each (token, head) they all hold one constant value (neither zero nor -inf), "
+                   "the same value the causally masked cells of that row hold, so consumers must slice the first 16 kv entries."},
+    };
+    const std::string mpath = st.tmpdir + "/manifest.json.tmp";
+    std::ofstream m(mpath);
+    m << "{\n  \"llama_cpp_commit\": \"" << commit << "\",\n";
     std::string mp = argv[1];
-    m << "  \"model\": \"" << mp.substr(mp.find_last_of('/') + 1) << "\",\n  \"tokens\": [";
+    m << "  \"model\": \"" << mp.substr(mp.find_last_of('/') + 1) << "\",\n";
+    m << "  \"prompt\": \"" << PROMPT << "\",\n  \"tokens\": [";
     for (size_t i = 0; i < tokens.size(); i++) {
         m << (i ? ", " : "") << tokens[i];
     }
@@ -234,12 +264,37 @@ int main(int argc, char ** argv) {
         for (size_t i = 0; i < kv.second.size(); i++) {
             m << (i ? ", " : "") << kv.second[i];
         }
-        m << "]}" << (++k < st.dims.size() ? "," : "") << "\n";
+        m << "]";
+        if (al != st.aliases.end()) {
+            m << ", \"alias_of\": \"" << al->second << "\"";
+        }
+        const auto nt = notes.find(kv.first);
+        if (nt != notes.end()) {
+            m << ", \"note\": \"" << nt->second << "\"";
+        }
+        m << "}" << (++k < st.dims.size() ? "," : "") << "\n";
     }
     m << "  }\n}\n";
     m.close();
     if (!m) {
         std::fprintf(stderr, "manifest write failed\n");
+        return 1;
+    }
+
+    // Publish: blobs first, the manifest last, so a failure part-way never
+    // leaves a manifest that points at a mix of old and new blobs.
+    try {
+        namespace fs = std::filesystem;
+        for (const auto & kv : st.dims) {
+            if (st.aliases.count(kv.first)) {
+                continue;
+            }
+            fs::rename(st.tmpdir + "/" + kv.first + ".f32", st.outdir + "/" + kv.first + ".f32");
+        }
+        fs::rename(mpath, st.outdir + "/manifest.json");
+        fs::remove_all(st.tmpdir);
+    } catch (const std::exception & e) {
+        std::fprintf(stderr, "publish failed: %s\n", e.what());
         return 1;
     }
 

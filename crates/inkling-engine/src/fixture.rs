@@ -5,6 +5,12 @@ use std::path::Path;
 
 use crate::{Result, err};
 
+/// One dumped activation.
+///
+/// `kq_b-0` is laid out `[kv_cells_padded=256, tokens=16, heads=24]` (`ne0`
+/// first), but only the first 16 kv entries of each row are live: the other
+/// 240 are padding holding a single constant per (token, head), so consumers
+/// must slice the first 16 kv entries before comparing.
 #[derive(Debug, Clone)]
 pub struct FixtureTensor {
     /// `ne0` first, as ggml reports it.
@@ -61,8 +67,16 @@ impl Fixtures {
                         .ok_or_else(|| err("a dim is not an integer"))
                 })
                 .collect::<Result<_>>()?;
+            if file.contains(['/', '\\']) || file.contains("..") {
+                return Err(err(format!(
+                    "{name}: file {file:?} is not a plain file name"
+                )));
+            }
             let bytes = std::fs::read(dir.join(file)).map_err(|e| err(format!("{file}: {e}")))?;
-            let want: usize = dims.iter().product::<usize>() * 4;
+            let want = dims
+                .iter()
+                .try_fold(4usize, |acc, d| acc.checked_mul(*d))
+                .ok_or_else(|| err(format!("{name}: dims {dims:?} overflow")))?;
             if bytes.len() != want {
                 return Err(err(format!(
                     "{name}: {file} holds {} bytes, dims {dims:?} want {want}",
@@ -120,22 +134,109 @@ mod tests {
         assert!((rel_rms(&a, &b) - 0.1).abs() < 1e-6);
     }
 
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let p =
+                std::env::temp_dir().join(format!("inkling-fixture-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest(dir: &TempDir, body: &str) {
+        std::fs::write(dir.0.join("manifest.json"), body).unwrap();
+    }
+
     #[test]
     fn loads_a_manifest_and_checks_blob_sizes() {
-        let dir = std::env::temp_dir().join(format!("inkling-fixture-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.f32"), [0u8, 0, 128, 63, 0, 0, 0, 64]).unwrap();
-        std::fs::write(dir.join("manifest.json"), r#"{"llama_cpp_commit":"abc","tokens":[1,2],"tensors":{"a":{"file":"a.f32","dims":[2]}}}"#).unwrap();
-        let f = Fixtures::load(&dir).unwrap();
+        let dir = TempDir::new("ok");
+        std::fs::write(dir.0.join("a.f32"), [0u8, 0, 128, 63, 0, 0, 0, 64]).unwrap();
+        manifest(
+            &dir,
+            r#"{"llama_cpp_commit":"abc","tokens":[1,2],"tensors":{"a":{"file":"a.f32","dims":[2],"note":"ignored"}}}"#,
+        );
+        let f = Fixtures::load(&dir.0).unwrap();
         assert_eq!(f.tokens, vec![1, 2]);
         assert_eq!(f.tensor("a").unwrap().data, vec![1.0, 2.0]);
         assert!(f.tensor("b").is_err());
-        std::fs::write(
-            dir.join("manifest.json"),
+        manifest(
+            &dir,
             r#"{"llama_cpp_commit":"abc","tokens":[],"tensors":{"a":{"file":"a.f32","dims":[3]}}}"#,
-        )
-        .unwrap();
-        assert!(Fixtures::load(&dir).unwrap_err().0.contains("want 12"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        );
+        assert!(Fixtures::load(&dir.0).unwrap_err().0.contains("want 12"));
+    }
+
+    #[test]
+    fn a_missing_blob_is_an_error() {
+        let dir = TempDir::new("missing");
+        manifest(
+            &dir,
+            r#"{"llama_cpp_commit":"abc","tokens":[],"tensors":{"a":{"file":"gone.f32","dims":[1]}}}"#,
+        );
+        assert!(Fixtures::load(&dir.0).unwrap_err().0.contains("gone.f32"));
+    }
+
+    #[test]
+    fn malformed_manifests_are_errors() {
+        let dir = TempDir::new("bad");
+        manifest(&dir, "{not json");
+        assert!(Fixtures::load(&dir.0).is_err());
+        manifest(&dir, r#"{"llama_cpp_commit":"abc","tensors":{}}"#);
+        assert!(Fixtures::load(&dir.0).unwrap_err().0.contains("tokens"));
+        manifest(
+            &dir,
+            r#"{"llama_cpp_commit":"abc","tokens":[1],"tensors":{"a":{"dims":[1]}}}"#,
+        );
+        assert!(Fixtures::load(&dir.0).unwrap_err().0.contains("no file"));
+    }
+
+    #[test]
+    fn an_out_of_range_token_is_an_error() {
+        let dir = TempDir::new("token");
+        manifest(
+            &dir,
+            r#"{"llama_cpp_commit":"abc","tokens":[4294967296],"tensors":{}}"#,
+        );
+        assert!(Fixtures::load(&dir.0).unwrap_err().0.contains("token"));
+    }
+
+    #[test]
+    fn file_names_with_separators_or_dots_and_overflowing_dims_are_errors() {
+        let dir = TempDir::new("paths");
+        for file in ["../x.f32", "sub/x.f32", "a..b.f32"] {
+            manifest(
+                &dir,
+                &format!(
+                    r#"{{"llama_cpp_commit":"abc","tokens":[],"tensors":{{"a":{{"file":"{file}","dims":[1]}}}}}}"#
+                ),
+            );
+            assert!(
+                Fixtures::load(&dir.0)
+                    .unwrap_err()
+                    .0
+                    .contains("plain file name"),
+                "{file}"
+            );
+        }
+        std::fs::write(dir.0.join("a.f32"), [0u8; 4]).unwrap();
+        manifest(
+            &dir,
+            r#"{"llama_cpp_commit":"abc","tokens":[],"tensors":{"a":{"file":"a.f32","dims":[18446744073709551615,2]}}}"#,
+        );
+        assert!(Fixtures::load(&dir.0).unwrap_err().0.contains("overflow"));
+    }
+
+    #[test]
+    fn rel_rms_of_mismatched_lengths_is_infinite() {
+        assert_eq!(rel_rms(&[1.0], &[1.0, 2.0]), f64::INFINITY);
     }
 }
