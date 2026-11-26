@@ -13,10 +13,13 @@ pub mod layout;
 #[cfg(feature = "candle")]
 pub mod metal;
 pub mod quant;
+pub mod reflayer;
 pub mod reflayer0;
 pub mod refops;
 pub mod slots;
 pub mod state;
+#[cfg(test)]
+mod testmodel;
 pub mod weights;
 
 pub use config::{InklingConfig, Layout};

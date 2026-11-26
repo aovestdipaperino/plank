@@ -561,3 +561,47 @@ fn unsloth_nvfp4_experts_match_the_mainline_q8_0_ones() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF"]
+fn the_general_layer_reproduces_spec_a_layer0_on_the_real_file() {
+    use inkling_engine::reflayer::{Ctx, LayerTrace, layer};
+    use inkling_engine::slots::Step;
+    use inkling_engine::state::{ConvState, SlotState};
+    let fx = fixtures();
+    let (f, w) = open();
+    let src = GgufSource::new(&f);
+    let want = layer0(&w, &src, &fx.tokens).unwrap();
+    let cx = Ctx {
+        cfg: &w.cfg,
+        src: &src,
+        emu: Emulate::default(),
+    };
+    let x: Vec<Vec<f32>> = want.x.chunks(w.cfg.hidden).map(<[f32]>::to_vec).collect();
+    let mut st = SlotState {
+        k: Vec::new(),
+        v: Vec::new(),
+        conv: ConvState::new(&w.cfg),
+    };
+    let mut tr = LayerTrace::default();
+    let step = Step {
+        slot: 0,
+        phys: 0,
+        ip: 0,
+        pass: 0,
+    };
+    let out = layer(
+        &cx,
+        step,
+        &x,
+        &mut Vec::new(),
+        None,
+        &mut st,
+        0,
+        Some(&mut tr),
+    )
+    .unwrap();
+    assert_eq!(tr.attn_out, want.attn_out);
+    assert_eq!(tr.ffn_out, want.ffn_out);
+    assert_eq!(out.concat(), want.l_out);
+}

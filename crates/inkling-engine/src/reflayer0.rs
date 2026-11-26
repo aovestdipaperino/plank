@@ -283,7 +283,7 @@ pub struct Attn0Out {
     clippy::cast_possible_truncation,
     reason = "the f64 accumulator is narrowed back to f32"
 )]
-fn matvec(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
+pub(crate) fn matvec(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
     (0..rows)
         .map(|r| {
             m[r * cols..(r + 1) * cols]
@@ -295,17 +295,17 @@ fn matvec(m: &[f32], rows: usize, cols: usize, x: &[f32]) -> Vec<f32> {
         .collect()
 }
 
-fn dot(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
 /// Flattens per-token rows into one `[token][...]` vector.
-fn flat(rows: Vec<Vec<f32>>) -> Vec<f32> {
+pub(crate) fn flat(rows: Vec<Vec<f32>>) -> Vec<f32> {
     rows.into_iter().flatten().collect()
 }
 
 /// Splits a `[token][width]` vector into per-token rows.
-fn rows_of(v: &[f32], width: usize) -> Vec<Vec<f32>> {
+pub(crate) fn rows_of(v: &[f32], width: usize) -> Vec<Vec<f32>> {
     v.chunks(width).map(<[f32]>::to_vec).collect()
 }
 
@@ -433,7 +433,7 @@ impl Ctx<'_> {
 /// `1/sqrt(hidden)`, and return the softmax-weighted sum of the normalised
 /// states.
 #[expect(clippy::cast_precision_loss, reason = "hidden is a few thousand")]
-fn mix(states: &[&[f32]], query: &[f32]) -> Vec<f32> {
+pub(crate) fn mix(states: &[&[f32]], query: &[f32]) -> Vec<f32> {
     let hidden = query.len();
     let normed: Vec<Vec<f32>> = states
         .iter()
