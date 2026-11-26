@@ -33,6 +33,7 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_clip_rows", 32),
     ("ik_conv_step", 256),
     ("ik_ew", 256),
+    ("ik_attn_decode", 256),
 ];
 
 /// Flint kernels inkling dispatches (Tasks 13 and 17 fill it).
@@ -764,6 +765,131 @@ pub fn ew(
     enc.buffer(2, y.0, y.1)?;
     enc.bytes(3, &p);
     enc.dispatch(grid(n.div_ceil(ROW_THREADS), 1), grid(ROW_THREADS, 1));
+    Ok(())
+}
+
+/// The buffers of one decode attention: `q` `[heads][hd]`, the cached `k`
+/// and `v` `[pos + 1][kv_heads][hd]`, `r` `[heads][n_rel]`, `sinks`
+/// `[heads]`, the relative `table` `[extent][n_rel]`, the `scores` scratch
+/// `[heads][score_stride]` and `out` `[heads][hd]`.
+#[derive(Debug, Clone, Copy)]
+pub struct AttnArgs<'a> {
+    pub q: At<'a>,
+    pub k: At<'a>,
+    pub v: At<'a>,
+    pub r: At<'a>,
+    pub sinks: At<'a>,
+    pub table: At<'a>,
+    pub scores: At<'a>,
+    pub out: At<'a>,
+}
+
+/// Mirrors `IkAttn` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkAttn {
+    pos: u32,
+    heads: u32,
+    kv_heads: u32,
+    hd: u32,
+    n_rel: u32,
+    extent: u32,
+    window: u32,
+    score_stride: u32,
+    scale: f32,
+}
+
+/// Attention of the token at `pos` over the cached keys `0..=pos` (the last
+/// `window` of them when given), see `ik_attn_decode`: the relative bias of
+/// each distance below `extent` (the pad row, bias 0, at and past it) minus
+/// the sink, and a zero-logit sink in the softmax.
+///
+/// # Errors
+/// Heads that do not group over the kv heads, a window of 0, a score row not
+/// longer than `pos`, a misaligned offset, a range that runs past its buffer,
+/// `scores` or `out` overlapping an input or each other, or a size that does
+/// not fit a u32. No heads or a zero head dim encodes nothing.
+#[expect(clippy::too_many_arguments, reason = "the shapes of one attention")]
+#[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
+pub fn attn_decode(
+    k: &Kernels,
+    enc: &Enc,
+    a: &AttnArgs<'_>,
+    pos: usize,
+    heads: usize,
+    kv_heads: usize,
+    hd: usize,
+    n_rel: usize,
+    extent: usize,
+    window: Option<usize>,
+    score_stride: usize,
+) -> Result<()> {
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) || window == Some(0) || score_stride <= pos
+    {
+        return Err(err(
+            "attn_decode: bad head grouping, window or score stride",
+        ));
+    }
+    let big = || err("attn_decode: sizes overflow");
+    let keys = pos.checked_add(1).ok_or_else(big)?;
+    let qn = heads.checked_mul(hd).ok_or_else(big)?;
+    let kvn = kv_heads
+        .checked_mul(hd)
+        .and_then(|x| x.checked_mul(keys))
+        .ok_or_else(big)?;
+    let rn = heads.checked_mul(n_rel).ok_or_else(big)?;
+    let tn = extent.checked_mul(n_rel).ok_or_else(big)?;
+    let sn = heads.checked_mul(score_stride).ok_or_else(big)?;
+    span("attn_decode q", a.q, qn)?;
+    span("attn_decode k", a.k, kvn)?;
+    span("attn_decode v", a.v, kvn)?;
+    span("attn_decode r", a.r, rn)?;
+    span("attn_decode sinks", a.sinks, heads)?;
+    span("attn_decode table", a.table, tn)?;
+    span("attn_decode scores", a.scores, sn)?;
+    span("attn_decode out", a.out, qn)?;
+    let inputs = [
+        (a.q, qn),
+        (a.k, kvn),
+        (a.v, kvn),
+        (a.r, rn),
+        (a.sinks, heads),
+        (a.table, tn),
+    ];
+    for (w, wn, what) in [
+        (a.scores, sn, "attn_decode scores"),
+        (a.out, qn, "attn_decode out"),
+    ] {
+        for (r, rn) in inputs {
+            no_overlap(what, w, wn, r, rn, false)?;
+        }
+    }
+    no_overlap("attn_decode out", a.out, qn, a.scores, sn, false)?;
+    let p = IkAttn {
+        pos: u32_of(pos)?,
+        heads: u32_of(heads)?,
+        kv_heads: u32_of(kv_heads)?,
+        hd: u32_of(hd)?,
+        n_rel: u32_of(n_rel)?,
+        extent: u32_of(extent)?,
+        window: u32_of(window.unwrap_or(0))?,
+        score_stride: u32_of(score_stride)?,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    // the kernel forms pos + 1 in a uint
+    u32_of(keys)?;
+    if heads == 0 || hd == 0 {
+        return Ok(());
+    }
+    enc.pipeline(k.get("ik_attn_decode")?);
+    for (i, b) in [a.q, a.k, a.v, a.r, a.sinks, a.table, a.scores, a.out]
+        .into_iter()
+        .enumerate()
+    {
+        enc.buffer(i, b.0, b.1)?;
+    }
+    enc.bytes(8, &p);
+    enc.dispatch(grid(heads, 1), grid(ROW_THREADS, 1));
     Ok(())
 }
 
@@ -1799,6 +1925,492 @@ pub(crate) mod tests {
         check("sigmoid huge", &got, &want, TOL_EW);
     }
 
+    /// Measured at most 3.526e-7 (hd 260, one kv head) over the decode
+    /// attention cases on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    const TOL_ATTN: f64 = 7.0e-7;
+    /// Measured 3.255e-7 (logits in the thousands) on one Apple GPU (M5
+    /// Max), 2026-11-26; gate ~2x. Its own gate so a conditioning loss at
+    /// huge logits cannot loosen `TOL_ATTN`.
+    const TOL_ATTN_HUGE: f64 = 6.5e-7;
+
+    struct AttnCase {
+        q: Vec<f32>,
+        k: Vec<f32>,
+        v: Vec<f32>,
+        r: Vec<f32>,
+        sinks: Vec<f32>,
+        table: Vec<f32>,
+    }
+
+    const H: usize = 24;
+    const KVH: usize = 8;
+    const HD: usize = 128;
+    const NR: usize = 16;
+
+    fn attn_case(keys: usize, extent: usize, salt: u64) -> AttnCase {
+        AttnCase {
+            q: vals(H * HD, salt).iter().map(|v| v * 4.0).collect(),
+            k: vals(keys * KVH * HD, salt + 1)
+                .iter()
+                .map(|v| v * 4.0)
+                .collect(),
+            v: vals(keys * KVH * HD, salt + 2),
+            r: vals(H * NR, salt + 3),
+            sinks: vals(H, salt + 4),
+            table: vals(extent * NR, salt + 5),
+        }
+    }
+
+    fn gpu_attn(
+        g: &Gpu,
+        c: &AttnCase,
+        pos: usize,
+        extent: usize,
+        window: Option<usize>,
+    ) -> Vec<f32> {
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (q, k, v, r, s, t) = (b(&c.q), b(&c.k), b(&c.v), b(&c.r), b(&c.sinks), b(&c.table));
+        let stride = pos + 1;
+        let scores = zeros_f32(&g.dev, H * stride).unwrap();
+        let out = zeros_f32(&g.dev, H * HD).unwrap();
+        let a = AttnArgs {
+            q: (&q, 0),
+            k: (&k, 0),
+            v: (&v, 0),
+            r: (&r, 0),
+            sinks: (&s, 0),
+            table: (&t, 0),
+            scores: (&scores, 0),
+            out: (&out, 0),
+        };
+        g.q.run(|e| attn_decode(&g.k, e, &a, pos, H, KVH, HD, NR, extent, window, stride))
+            .unwrap();
+        read_f32(&out, 0, H * HD).unwrap()
+    }
+
+    fn host_attn(c: &AttnCase, pos: usize, extent: usize, window: Option<usize>) -> Vec<f32> {
+        // one query at `pos`: pos0 = pos, t_n = 1; the cache holds 0..=pos
+        let b = crate::reflayer::kq_bias(&c.r, &c.sinks, &c.table, H, NR, extent, pos, 1);
+        crate::reflayer::attend(&c.q, &c.k, &c.v, &b, H, KVH, HD, pos, 1, window)
+    }
+
+    #[test]
+    fn decode_attention_matches_the_scalar_attention_windowed_and_full() {
+        let Some(g) = Gpu::new() else { return };
+        let pos = 39;
+        // SWA: window 16 (keys 24..=39), table rows = window; full: extent 8,
+        // keys past distance 8 on the pad row but attended
+        for (extent, window) in [(16usize, Some(16usize)), (8, None)] {
+            let c = attn_case(pos + 1, extent, 60);
+            let want = host_attn(&c, pos, extent, window);
+            check(
+                &format!("attn_decode extent {extent} window {window:?}"),
+                &gpu_attn(&g, &c, pos, extent, window),
+                &want,
+                TOL_ATTN,
+            );
+            // mutation: one key inside the window
+            let mut bad = attn_case(pos + 1, extent, 60);
+            for x in &mut bad.k[(pos - 3) * KVH * HD..(pos - 2) * KVH * HD] {
+                *x = -*x;
+            }
+            sensitive(
+                "attn_decode key inside the window",
+                &gpu_attn(&g, &bad, pos, extent, window),
+                &want,
+                TOL_ATTN,
+            );
+            let mut far = attn_case(pos + 1, extent, 60);
+            far.k[..KVH * HD].iter_mut().for_each(|x| *x += 100.0);
+            if window.is_some() {
+                // a key outside the window must not matter at all
+                assert_eq!(
+                    gpu_attn(&g, &far, pos, extent, window),
+                    gpu_attn(&g, &c, pos, extent, window)
+                );
+            } else {
+                // key 0, far past the extent, is still attended on full layers
+                sensitive(
+                    "attn_decode key 0 past the extent",
+                    &gpu_attn(&g, &far, pos, extent, window),
+                    &want,
+                    TOL_ATTN,
+                );
+            }
+        }
+    }
+
+    /// The shape of one attention configuration.
+    #[derive(Clone, Copy)]
+    struct AttnShape {
+        heads: usize,
+        kvh: usize,
+        hd: usize,
+        nr: usize,
+        extent: usize,
+        window: Option<usize>,
+    }
+
+    const SWA: AttnShape = AttnShape {
+        heads: H,
+        kvh: KVH,
+        hd: HD,
+        nr: NR,
+        extent: 16,
+        window: Some(16),
+    };
+    const FULL: AttnShape = AttnShape {
+        heads: H,
+        kvh: KVH,
+        hd: HD,
+        nr: NR,
+        extent: 8,
+        window: None,
+    };
+
+    /// Queries for `t_n` tokens at positions `pos0 ..` and a cache of keys
+    /// `0 .. pos0 + t_n`; q and k scaled by `qk`, the sinks by `sink`.
+    fn seq_case(s: AttnShape, pos0: usize, t_n: usize, salt: u64, qk: f32, sink: f32) -> AttnCase {
+        let keys = pos0 + t_n;
+        AttnCase {
+            q: vals(t_n * s.heads * s.hd, salt)
+                .iter()
+                .map(|v| v * qk)
+                .collect(),
+            k: vals(keys * s.kvh * s.hd, salt + 1)
+                .iter()
+                .map(|v| v * qk)
+                .collect(),
+            v: vals(keys * s.kvh * s.hd, salt + 2),
+            r: vals(t_n * s.heads * s.nr, salt + 3),
+            sinks: vals(t_n * s.heads, salt + 4)
+                .iter()
+                .map(|v| v * sink)
+                .collect(),
+            table: vals(s.extent * s.nr, salt + 5),
+        }
+    }
+
+    /// The tokens of `c` decoded one by one in one command buffer, each
+    /// operand at its own nonzero float offset from `off`, every per-token
+    /// operand at its token's slice, one scores scratch (`extra` floats
+    /// longer than the last token needs) shared by all of them, and every
+    /// sentinel around `out` and `scores` checked.
+    fn gpu_seq(
+        g: &Gpu,
+        s: AttnShape,
+        c: &AttnCase,
+        pos0: usize,
+        t_n: usize,
+        off: usize,
+        extra: usize,
+    ) -> Vec<f32> {
+        let stride = pos0 + t_n + extra;
+        let o: Vec<usize> = (0..8).map(|i| off + i).collect();
+        let (qb, kb, vb, rb) = (
+            padded(g, &c.q, o[0]),
+            padded(g, &c.k, o[1]),
+            padded(g, &c.v, o[2]),
+            padded(g, &c.r, o[3]),
+        );
+        let (sb, tb) = (padded(g, &c.sinks, o[4]), padded(g, &c.table, o[5]));
+        let scb = padded(g, &vec![0.0; s.heads * stride], o[6]);
+        let n_out = t_n * s.heads * s.hd;
+        let ob = padded(g, &vec![0.0; n_out], o[7]);
+        g.q.run(|e| {
+            for t in 0..t_n {
+                let a = AttnArgs {
+                    q: (&qb, (o[0] + t * s.heads * s.hd) * 4),
+                    k: (&kb, o[1] * 4),
+                    v: (&vb, o[2] * 4),
+                    r: (&rb, (o[3] + t * s.heads * s.nr) * 4),
+                    sinks: (&sb, (o[4] + t * s.heads) * 4),
+                    table: (&tb, o[5] * 4),
+                    scores: (&scb, o[6] * 4),
+                    out: (&ob, (o[7] + t * s.heads * s.hd) * 4),
+                };
+                attn_decode(
+                    &g.k,
+                    e,
+                    &a,
+                    pos0 + t,
+                    s.heads,
+                    s.kvh,
+                    s.hd,
+                    s.nr,
+                    s.extent,
+                    s.window,
+                    stride,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        unpad(&scb, o[6], s.heads * stride, "attn_decode scores");
+        unpad(&ob, o[7], n_out, "attn_decode out")
+    }
+
+    fn host_seq(s: AttnShape, c: &AttnCase, pos0: usize, t_n: usize) -> Vec<f32> {
+        let b =
+            crate::reflayer::kq_bias(&c.r, &c.sinks, &c.table, s.heads, s.nr, s.extent, pos0, t_n);
+        crate::reflayer::attend(
+            &c.q, &c.k, &c.v, &b, s.heads, s.kvh, s.hd, pos0, t_n, s.window,
+        )
+    }
+
+    fn run_seq(g: &Gpu, s: AttnShape, pos0: usize, t_n: usize, off: usize) -> (Vec<f32>, Vec<f32>) {
+        let c = seq_case(s, pos0, t_n, 90 + off as u64, 4.0, 1.0);
+        (
+            gpu_seq(g, s, &c, pos0, t_n, off, 5),
+            host_seq(s, &c, pos0, t_n),
+        )
+    }
+
+    /// SWA, window 16: positions 10 ..= 21, from inside the window to past it.
+    fn attn_swa(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_seq(g, SWA, 10, 12, 3)
+    }
+
+    /// Full attention, extent 8: positions 5 ..= 12, from inside the extent
+    /// to past it (the pad row).
+    fn attn_full(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_seq(g, FULL, 5, 8, 5)
+    }
+
+    /// Full attention over 301 and 302 keys: the key loop strides past the
+    /// 256 threads, with a key count that is not a multiple of them.
+    fn attn_long(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_seq(g, AttnShape { extent: 64, ..FULL }, 300, 2, 1)
+    }
+
+    /// Logits in the thousands (q and k times 100, sinks up to +-5000): the
+    /// exps overflow without the max subtraction, and the heads whose sink
+    /// swamps every key put all their mass on the sink (an output of 0).
+    fn attn_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (pos0, t_n) = (20, 6);
+        let c = seq_case(FULL, pos0, t_n, 120, 100.0, 1e4);
+        let want = host_seq(FULL, &c, pos0, t_n);
+        assert!(
+            want.iter().all(|v| v.is_finite()),
+            "the scalar reference is finite"
+        );
+        (gpu_seq(g, FULL, &c, pos0, t_n, 2, 0), want)
+    }
+
+    #[test]
+    fn decode_attention_over_a_sequence_matches_the_scalar_prefill() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = attn_swa(&g);
+        check("attn swa window 16 pos 10..=21", &got, &want, TOL_ATTN);
+        let (got, want) = attn_full(&g);
+        check("attn full extent 8 pos 5..=12", &got, &want, TOL_ATTN);
+        let (got, want) = attn_long(&g);
+        check("attn full extent 64 pos 300..=301", &got, &want, TOL_ATTN);
+        let odd = AttnShape {
+            heads: 6,
+            kvh: 2,
+            hd: 100,
+            nr: 7,
+            extent: 5,
+            window: Some(9),
+        };
+        let wide = AttnShape {
+            heads: 2,
+            kvh: 1,
+            hd: 260,
+            nr: 3,
+            extent: 4,
+            window: None,
+        };
+        let swa_long = AttnShape {
+            extent: 128,
+            window: Some(260),
+            ..SWA
+        };
+        // pos 0 and key counts under 32; head dim over 256; an SWA window
+        // wider than the extent, over more keys than threads
+        for (label, s, pos0, t_n) in [
+            (
+                "odd heads 6/2 hd 100 window 9 pos 0..=12",
+                odd,
+                0usize,
+                13usize,
+            ),
+            ("hd 260 one kv head pos 0..=6", wide, 0, 7),
+            ("swa window 260 extent 128 pos 290..=292", swa_long, 290, 3),
+        ] {
+            let (got, want) = run_seq(&g, s, pos0, t_n, 7);
+            check(&format!("attn {label}"), &got, &want, TOL_ATTN);
+        }
+    }
+
+    #[test]
+    fn decode_attention_stays_finite_for_huge_logits() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = attn_huge(&g);
+        let zeros = want
+            .chunks(HD)
+            .filter(|h| h.iter().all(|v| *v == 0.0))
+            .count();
+        println!(
+            "attn huge: {zeros} of {} head rows all on the sink",
+            want.len() / HD
+        );
+        assert!(zeros > 0, "some heads put all their mass on the sink");
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite output");
+        check("attn huge logits", &got, &want, TOL_ATTN_HUGE);
+    }
+
+    /// heads 4, kv heads 2, hd 8, `n_rel` 2, extent 3, pos 2 (3 keys), stride
+    /// 4: q 32, k/v 48, r 8, sinks 4, table 6, scores 16, out 32 floats.
+    fn attn_small(g: &Gpu) -> [Buffer; 8] {
+        [32, 48, 48, 8, 4, 6, 16, 32].map(|n| buf(g, n))
+    }
+
+    fn attn_args(b: &[Buffer; 8]) -> AttnArgs<'_> {
+        AttnArgs {
+            q: (&b[0], 0),
+            k: (&b[1], 0),
+            v: (&b[2], 0),
+            r: (&b[3], 0),
+            sinks: (&b[4], 0),
+            table: (&b[5], 0),
+            scores: (&b[6], 0),
+            out: (&b[7], 0),
+        }
+    }
+
+    fn run_small(
+        g: &Gpu,
+        a: AttnArgs<'_>,
+        heads: usize,
+        kvh: usize,
+        window: Option<usize>,
+        stride: usize,
+    ) -> Result<()> {
+        g.q.run(|e| attn_decode(&g.k, e, &a, 2, heads, kvh, 8, 2, 3, window, stride))
+    }
+
+    #[test]
+    fn attn_decode_rejects_bad_ranges() {
+        let Some(g) = Gpu::new() else { return };
+        let b = attn_small(&g);
+        let good = attn_args(&b);
+        let run = |a, heads, kvh, window, stride| run_small(&g, a, heads, kvh, window, stride);
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run(good, 4, 2, Some(2), 4).is_ok());
+        assert!(e(run(good, 4, 3, None, 4)).contains("grouping"));
+        assert!(e(run(good, 4, 0, None, 4)).contains("grouping"));
+        assert!(e(run(good, 4, 2, Some(0), 4)).contains("window"));
+        assert!(e(run(good, 4, 2, None, 2)).contains("stride"));
+        let names = ["q", "k", "v", "r", "sinks", "table", "scores", "out"];
+        for (i, what) in names.into_iter().enumerate() {
+            // each operand moved one float on: its range overruns
+            let mut a = good;
+            let slot = match i {
+                0 => &mut a.q,
+                1 => &mut a.k,
+                2 => &mut a.v,
+                3 => &mut a.r,
+                4 => &mut a.sinks,
+                5 => &mut a.table,
+                6 => &mut a.scores,
+                _ => &mut a.out,
+            };
+            slot.1 = 4;
+            assert!(e(run(a, 4, 2, None, 4)).contains(what), "{what} too short");
+        }
+        // a stride the scores row cannot hold
+        assert!(e(run(good, 4, 2, None, 5)).contains("scores"));
+        let mut a = good;
+        a.q.1 = 2;
+        assert!(e(run(a, 2, 2, None, 4)).contains("aligned"));
+        assert!(run(good, 4, 2, None, usize::MAX).is_err());
+        let huge =
+            g.q.run(|e| attn_decode(&g.k, e, &good, usize::MAX, 4, 2, 8, 2, 3, None, usize::MAX));
+        assert!(huge.is_err());
+    }
+
+    #[test]
+    fn attn_decode_rejects_overlaps_and_skips_empty_shapes() {
+        let Some(g) = Gpu::new() else { return };
+        let b = attn_small(&g);
+        let good = attn_args(&b);
+        let run = |a, heads, kvh, window, stride| run_small(&g, a, heads, kvh, window, stride);
+        let e = |r: Result<()>| r.unwrap_err().0;
+        // the written ranges overlap an input or each other
+        let big = buf(&g, 200);
+        for (what, a) in [
+            (
+                "out over q",
+                AttnArgs {
+                    q: (&big, 0),
+                    out: (&big, 64),
+                    ..good
+                },
+            ),
+            (
+                "out over k",
+                AttnArgs {
+                    k: (&big, 0),
+                    out: (&big, 0),
+                    ..good
+                },
+            ),
+            (
+                "scores over table",
+                AttnArgs {
+                    table: (&big, 0),
+                    scores: (&big, 16),
+                    ..good
+                },
+            ),
+            (
+                "scores over sinks",
+                AttnArgs {
+                    sinks: (&big, 0),
+                    scores: (&big, 0),
+                    ..good
+                },
+            ),
+            (
+                "out over scores",
+                AttnArgs {
+                    scores: (&big, 0),
+                    out: (&big, 32),
+                    ..good
+                },
+            ),
+            (
+                "out exactly v",
+                AttnArgs {
+                    v: (&big, 0),
+                    out: (&big, 0),
+                    ..good
+                },
+            ),
+        ] {
+            assert!(e(run(a, 4, 2, None, 4)).contains("overlap"), "{what}");
+        }
+        assert!(run(good, 4, 2, None, usize::MAX).is_err());
+        let huge =
+            g.q.run(|e| attn_decode(&g.k, e, &good, usize::MAX, 4, 2, 8, 2, 3, None, usize::MAX));
+        assert!(huge.is_err());
+        // no heads, or a zero head dim: nothing written
+        let (sc2, o2) = (buf(&g, 16), buf(&g, 32));
+        let a2 = AttnArgs {
+            scores: (&sc2, 0),
+            out: (&o2, 0),
+            ..good
+        };
+        assert!(run(a2, 0, 2, None, 4).is_ok());
+        assert!(
+            g.q.run(|e| attn_decode(&g.k, e, &a2, 2, 4, 2, 0, 2, 3, None, 4))
+                .is_ok()
+        );
+        assert!(untouched(&sc2, 16) && untouched(&o2, 32));
+    }
+
     type Case = fn(&Gpu) -> (Vec<f32>, Vec<f32>);
 
     /// Each entry breaks one kernel with a one-line source patch; the test
@@ -1930,6 +2542,69 @@ pub(crate) mod tests {
             "tanh(v * p.a)",
             ew_softcap_huge,
             TOL_EW,
+        ),
+        (
+            "attn: window one key too wide",
+            "p.pos + 1 - p.window : 0",
+            "p.pos - p.window : 0",
+            attn_swa,
+            TOL_ATTN,
+        ),
+        (
+            "attn: zero-logit sink dropped from the softmax",
+            "float total = precise::exp(-m);",
+            "float total = 0.0f;",
+            attn_full,
+            TOL_ATTN,
+        ),
+        (
+            "attn: pad row read as the last real row",
+            "min(p.pos - kv, p.extent);",
+            "min(p.pos - kv, p.extent - 1);",
+            attn_full,
+            TOL_ATTN,
+        ),
+        (
+            "attn: extent swapped for the window",
+            "if (row < p.extent) {",
+            "if (row < p.window) {",
+            attn_full,
+            TOL_ATTN,
+        ),
+        (
+            "attn: GQA head h % kv_heads",
+            "const uint kh = h / (p.heads / p.kv_heads);",
+            "const uint kh = h % p.kv_heads;",
+            attn_swa,
+            TOL_ATTN,
+        ),
+        (
+            "attn: scale 1/hd instead of 1/sqrt(hd)",
+            "s = s * p.scale + ",
+            "s = s / float(p.hd) + ",
+            attn_full,
+            TOL_ATTN,
+        ),
+        (
+            "attn: relative bias sign flipped",
+            "(b - sinks[h])",
+            "(-b - sinks[h])",
+            attn_full,
+            TOL_ATTN,
+        ),
+        (
+            "attn: softmax max subtraction dropped",
+            "m = max(m, s);",
+            "m = max(m, 0.0f);",
+            attn_huge,
+            TOL_ATTN_HUGE,
+        ),
+        (
+            "attn: keys past 256 dropped",
+            "for (uint j = 0; j < n; ++j) {",
+            "for (uint j = 0; j < min(n, 256u); ++j) {",
+            attn_long,
+            TOL_ATTN,
         ),
     ];
 

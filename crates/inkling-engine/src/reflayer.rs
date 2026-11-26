@@ -176,6 +176,88 @@ fn norm_rows(xs: &mut Rows, w: &[f32], eps: f32) {
     }
 }
 
+/// The attention bias `[head][token][kv]` over keys `0 .. pos0 + t_n`: the
+/// relative table row of each distance (`dot(table[dist], r)`, zero on the
+/// pad row past `extent`) minus the token's sink.
+#[expect(clippy::too_many_arguments, reason = "the shapes of one attention")]
+pub(crate) fn kq_bias(
+    rcur: &[f32],
+    sinks: &[f32],
+    table: &[f32],
+    heads: usize,
+    n_rel: usize,
+    extent: usize,
+    pos0: usize,
+    t_n: usize,
+) -> Vec<f32> {
+    let kv_n = pos0 + t_n;
+    let idx = rel_index_at(pos0, t_n, kv_n, extent);
+    let mut kq_b = vec![0.0f32; heads * t_n * kv_n];
+    for t in 0..t_n {
+        for h in 0..heads {
+            let rr = &rcur[(t * heads + h) * n_rel..(t * heads + h + 1) * n_rel];
+            let sink = sinks[t * heads + h];
+            for kv in 0..kv_n {
+                let row = idx[t * kv_n + kv] as usize;
+                let bias = if row < extent {
+                    dot(&table[row * n_rel..(row + 1) * n_rel], rr)
+                } else {
+                    0.0
+                };
+                kq_b[(h * t_n + t) * kv_n + kv] = bias - sink;
+            }
+        }
+    }
+    kq_b
+}
+
+/// Causal attention with a zero-logit sink, windowed to the last `window`
+/// positions when given. `q` `[token][head][hd]`, `k`/`v` `[pos][kvh][hd]`.
+#[expect(clippy::too_many_arguments, reason = "the shapes of one attention")]
+#[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
+pub(crate) fn attend(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    kq_b: &[f32],
+    heads: usize,
+    kvh: usize,
+    hd: usize,
+    pos0: usize,
+    t_n: usize,
+    window: Option<usize>,
+) -> Vec<f32> {
+    let kv_n = pos0 + t_n;
+    let group = heads / kvh;
+    let scale = 1.0 / (hd as f32).sqrt();
+    let mut attn = vec![0.0f32; t_n * heads * hd];
+    for t in 0..t_n {
+        let p = pos0 + t;
+        let lo = window.map_or(0, |w| p.saturating_sub(w - 1));
+        for h in 0..heads {
+            let kh = h / group;
+            let qv = &q[(t * heads + h) * hd..(t * heads + h + 1) * hd];
+            let mut scores: Vec<f32> = (lo..=p)
+                .map(|kv| {
+                    dot(qv, &k[(kv * kvh + kh) * hd..(kv * kvh + kh + 1) * hd]) * scale
+                        + kq_b[(h * t_n + t) * kv_n + kv]
+                })
+                .collect();
+            softmax_with_sink(&mut scores);
+            let out = &mut attn[(t * heads + h) * hd..(t * heads + h + 1) * hd];
+            for (pr, kv) in scores.iter().zip(lo..=p) {
+                for (o, x) in out
+                    .iter_mut()
+                    .zip(&v[(kv * kvh + kh) * hd..(kv * kvh + kh + 1) * hd])
+                {
+                    *o += pr * x;
+                }
+            }
+        }
+    }
+    attn
+}
+
 /// Runs the layer of `step` over `cur` (tokens at positions `pos0 ..`),
 /// appending K and V to `st` and advancing its conv history; pushes onto
 /// `blocks` when `step.ip` starts a residual block. Returns `l_out`.
@@ -193,7 +275,6 @@ fn norm_rows(xs: &mut Rows, w: &[f32], eps: f32) {
     clippy::too_many_lines,
     reason = "one function per llama.cpp build_layer, in its order, so the two can be read side by side"
 )]
-#[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
 pub fn layer(
     cx: &Ctx<'_>,
     step: Step,
@@ -382,24 +463,7 @@ pub fn layer(
     // the bias: relative table by distance (pad row past the extent) minus the sink
     let sinks = flat(cx.project(&wn(T::AttnSinkProj), heads, &inputs[0])?);
     let table = cx.exact(phys, T::AttnRelBias, n_rel * extent)?;
-    let kv_n = pos0 + t_n;
-    let idx = rel_index_at(pos0, t_n, kv_n, extent);
-    let mut kq_b = vec![0.0f32; heads * t_n * kv_n];
-    for t in 0..t_n {
-        for h in 0..heads {
-            let rr = &rcur[(t * heads + h) * n_rel..(t * heads + h + 1) * n_rel];
-            let sink = sinks[t * heads + h];
-            for kv in 0..kv_n {
-                let row = idx[t * kv_n + kv] as usize;
-                let bias = if row < extent {
-                    dot(&table[row * n_rel..(row + 1) * n_rel], rr)
-                } else {
-                    0.0
-                };
-                kq_b[(h * t_n + t) * kv_n + kv] = bias - sink;
-            }
-        }
-    }
+    let kq_b = kq_bias(&rcur, &sinks, &table, heads, n_rel, extent, pos0, t_n);
 
     // attention: causal, windowed on SWA layers, zero-logit sink
     let f16 = |v: &[f32]| -> Vec<f32> {
@@ -413,35 +477,18 @@ pub fn layer(
     let k_all: Vec<f32> = st.k.iter().chain(&kcur).copied().collect();
     let v_all: Vec<f32> = st.v.iter().chain(&vcur).copied().collect();
     let (kk, vv, bb) = (f16(&k_all), f16(&v_all), f16(&kq_b));
-    let group = heads / kvh;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let mut attn = vec![0.0f32; t_n * q_w];
-    for t in 0..t_n {
-        let p = pos0 + t;
-        let lo = if swa {
-            p.saturating_sub(c.sliding_window - 1)
-        } else {
-            0
-        };
-        for h in 0..heads {
-            let kh = h / group;
-            let qv = &qcur[(t * heads + h) * hd..(t * heads + h + 1) * hd];
-            let mut scores: Vec<f32> = (lo..=p)
-                .map(|kv| {
-                    let k = &kk[(kv * kvh + kh) * hd..(kv * kvh + kh + 1) * hd];
-                    dot(qv, k) * scale + bb[(h * t_n + t) * kv_n + kv]
-                })
-                .collect();
-            softmax_with_sink(&mut scores);
-            let out = &mut attn[(t * heads + h) * hd..(t * heads + h + 1) * hd];
-            for (pr, kv) in scores.iter().zip(lo..=p) {
-                let v = &vv[(kv * kvh + kh) * hd..(kv * kvh + kh + 1) * hd];
-                for (o, x) in out.iter_mut().zip(v) {
-                    *o += pr * x;
-                }
-            }
-        }
-    }
+    let mut attn = attend(
+        &qcur,
+        &kk,
+        &vv,
+        &bb,
+        heads,
+        kvh,
+        hd,
+        pos0,
+        t_n,
+        swa.then_some(c.sliding_window),
+    );
 
     // gate, output projection, post conv
     let gate = flat(cx.project(&wn(T::AttnGate), q_w, &inputs[0])?);

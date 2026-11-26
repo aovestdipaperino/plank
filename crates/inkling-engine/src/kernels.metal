@@ -256,3 +256,99 @@ kernel void ik_ew(
         default: y[i] = precise::tanh(v * p.a) * p.b; break;
     }
 }
+
+// Attention of one query token at `pos` over the cached keys 0..=pos (the
+// last `window` of them when window > 0), with the relative bias gathered
+// by distance (the pad row past `extent`: bias 0), minus the sink, and a
+// zero-logit sink in the softmax. One threadgroup (256 threads) per head;
+// the scores go through a device scratch row of the head. Both exps take
+// precise::exp: the library builds with fast math, and the arguments are
+// never positive but can be large and negative (fast exp measured the same
+// on logits in the thousands on an M5 Max; precise is kept as the guard).
+struct IkAttn {
+    uint pos;
+    uint heads;
+    uint kv_heads;
+    uint hd;
+    uint n_rel;
+    uint extent;
+    uint window;
+    uint score_stride;
+    float scale;
+};
+
+kernel void ik_attn_decode(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *r [[buffer(3)]],
+    device const float *sinks [[buffer(4)]],
+    device const float *table [[buffer(5)]],
+    device float *scores [[buffer(6)]],
+    device float *out [[buffer(7)]],
+    constant IkAttn &p [[buffer(8)]],
+    uint h [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float pmax[8];
+    threadgroup float psum[8];
+    const uint kh = h / (p.heads / p.kv_heads);
+    const uint lo = (p.window != 0 && p.pos + 1 > p.window) ? p.pos + 1 - p.window : 0;
+    const uint n = p.pos + 1 - lo;
+    device const float *qh = q + (ulong)h * p.hd;
+    device const float *rh = r + (ulong)h * p.n_rel;
+    device float *sc = scores + (ulong)h * p.score_stride;
+    float m = 0.0f;  // the sink's zero logit takes part in the max
+    for (uint j = tid; j < n; j += 256) {
+        const uint kv = lo + j;
+        device const float *kr = k + ((ulong)kv * p.kv_heads + kh) * p.hd;
+        float s = 0.0f;
+        for (uint d = 0; d < p.hd; ++d) {
+            s += qh[d] * kr[d];
+        }
+        const uint row = min(p.pos - kv, p.extent);  // the pad row past the extent
+        float b = 0.0f;
+        if (row < p.extent) {
+            device const float *tr = table + (ulong)row * p.n_rel;
+            for (uint i = 0; i < p.n_rel; ++i) {
+                b += tr[i] * rh[i];
+            }
+        }
+        s = s * p.scale + (b - sinks[h]);
+        sc[j] = s;
+        m = max(m, s);
+    }
+    m = simd_max(m);
+    if (lane == 0) {
+        pmax[sg] = m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m = pmax[0];
+    for (uint g = 1; g < 8; ++g) {
+        m = max(m, pmax[g]);
+    }
+    float sum = 0.0f;
+    for (uint j = tid; j < n; j += 256) {
+        const float e = precise::exp(sc[j] - m);
+        sc[j] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) {
+        psum[sg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    float total = precise::exp(-m);  // the sink's share
+    for (uint g = 0; g < 8; ++g) {
+        total += psum[g];
+    }
+    for (uint d = tid; d < p.hd; d += 256) {
+        float o = 0.0f;
+        for (uint j = 0; j < n; ++j) {
+            o += (sc[j] / total) * v[((ulong)(lo + j) * p.kv_heads + kh) * p.hd + d];
+        }
+        out[(ulong)h * p.hd + d] = o;
+    }
+}
