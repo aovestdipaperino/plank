@@ -2,7 +2,7 @@
 //!
 //! A translation of [`crate::reflayer0`]'s steps, in the same order and with
 //! the same output layouts, so the scalar reference is its oracle. Every op is
-//! a stock candle op (no custom kernel): weights are uploaded once as f32,
+//! a stock candle op (no custom kernel): each dense weight is uploaded as f32 on every call,
 //! norms, clips, convs, the relative bias, attention, the router and `SiTU` run
 //! on the device. Two pieces stay on the host for this first milestone: the
 //! top-k expert choice (`refops::route`, so ties break by one definition) and
@@ -16,7 +16,7 @@ use candle_core::{D, DType, Device, Tensor};
 
 use crate::config::InklingConfig;
 use crate::layout::{Global, LayerTensor, global_name, name};
-use crate::reflayer0::{ClipCounts, Dims, Layer0Out, WeightSource};
+use crate::reflayer0::{ClipCounts, Dims, Layer0Out, WeightSource, embed_rows};
 use crate::refops::{rel_index, route};
 use crate::weights::Weights;
 use crate::{Result, err};
@@ -175,27 +175,6 @@ fn expand_kv(x: &Tensor, group: usize) -> Result<Tensor> {
 
 fn host(t: &Tensor) -> Result<Vec<f32>> {
     Ok(t.flatten_all()?.to_vec1::<f32>()?)
-}
-
-/// The embedding rows of `tokens`, read on the host (never the whole table).
-fn embed(cfg: &InklingConfig, src: &dyn WeightSource, tokens: &[i32]) -> Result<Vec<f32>> {
-    let hid = cfg.hidden;
-    let mut embd = Vec::with_capacity(tokens.len() * hid);
-    for &tok in tokens {
-        let id = usize::try_from(tok)
-            .ok()
-            .filter(|id| *id < cfg.vocab_padded)
-            .ok_or_else(|| err(format!("token {tok} is outside the vocabulary")))?;
-        let row = src.rows(global_name(Global::TokenEmbd), id..id + 1)?;
-        if row.len() != hid {
-            return Err(err(format!(
-                "embedding row holds {}, want {hid}",
-                row.len()
-            )));
-        }
-        embd.extend(row);
-    }
-    Ok(embd)
 }
 
 /// Steps 3 to 5 on the device: Q, K, V and relative rows, each `(t, ...)`.
@@ -475,7 +454,7 @@ pub(crate) fn run_on(
     let (t_n, hid) = (dims.t_n, dims.hid);
 
     // 1. embedding rows, then the token-embedding norm
-    let embd = Tensor::from_vec(embed(cfg, src, tokens)?, (t_n, hid), dev)?;
+    let embd = Tensor::from_vec(embed_rows(cfg, src, tokens)?.concat(), (t_n, hid), dev)?;
     let tok_norm_w = up.host(global_name(Global::TokenEmbdNorm), hid)?;
     let tok_rms = rms(&embd, cfg.rms_eps)?;
     let x = tok_rms.broadcast_mul(&Tensor::from_vec(tok_norm_w, hid, dev)?)?;

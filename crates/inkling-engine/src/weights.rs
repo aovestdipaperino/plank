@@ -35,14 +35,17 @@ const COMMON_LAYER_TENSORS: &[LayerTensor] = &[
 /// The tensors `layer` holds. A sliding-window layer has `attn_norm`; a
 /// full-attention layer has no `attn_norm` but per-projection input norms and
 /// two conv projections instead (llama.cpp `inkling2.cpp`, `load_arch_tensors`).
-#[must_use]
-pub fn layer_tensors(c: &InklingConfig, layer: usize) -> Vec<LayerTensor> {
+///
+/// # Errors
+/// `layer` is outside the configuration's `swa` pattern.
+pub fn layer_tensors(c: &InklingConfig, layer: usize) -> Result<Vec<LayerTensor>> {
+    let swa = is_swa(c, layer)?;
     let mut v: Vec<LayerTensor> = COMMON_LAYER_TENSORS
         .iter()
         .copied()
         .filter(|t| layer != 0 || *t != LayerTensor::AttnResQuery)
         .collect();
-    if c.swa[layer] {
+    if swa {
         v.push(LayerTensor::AttnNorm);
     } else {
         v.extend([
@@ -53,21 +56,33 @@ pub fn layer_tensors(c: &InklingConfig, layer: usize) -> Vec<LayerTensor> {
             LayerTensor::AttnVConvProj,
         ]);
     }
-    v
+    Ok(v)
+}
+
+fn is_swa(c: &InklingConfig, layer: usize) -> Result<bool> {
+    c.swa.get(layer).copied().ok_or_else(|| {
+        err(format!(
+            "layer {layer} is outside the {} layer pattern",
+            c.swa.len()
+        ))
+    })
 }
 
 /// The dims (`ne0` first) the GGUF must hold for `t` in `layer`.
-#[must_use]
-pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Vec<u64> {
+///
+/// # Errors
+/// `layer` is outside the configuration's `swa` pattern.
+pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Result<Vec<u64>> {
+    let swa = is_swa(c, layer)?;
     let d = |v: usize| v as u64;
     let q = c.heads * c.head_dim;
     let kv = c.kv_heads * c.head_dim;
-    let extent = if c.swa[layer] {
+    let extent = if swa {
         c.sliding_window
     } else {
         c.relative_extent
     };
-    match t {
+    Ok(match t {
         LayerTensor::AttnNorm
         | LayerTensor::AttnQInpNorm
         | LayerTensor::AttnKInpNorm
@@ -91,7 +106,7 @@ pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Vec<u64
         // tensor is stored one-dimensional; only full-attention layers keep
         // the `[hidden, 3]` shape.
         LayerTensor::AttnResQuery => {
-            if c.swa[layer] {
+            if swa {
                 vec![d(c.hidden)]
             } else {
                 vec![d(c.hidden), 3]
@@ -101,7 +116,7 @@ pub fn expected_dims(c: &InklingConfig, layer: usize, t: LayerTensor) -> Vec<u64
         LayerTensor::ExpProbsBias => vec![d(c.experts)],
         LayerTensor::FfnGateUpExps => vec![d(c.hidden), d(2 * c.expert_ffn), d(c.experts)],
         LayerTensor::FfnDownExps => vec![d(c.expert_ffn), d(c.hidden), d(c.experts)],
-    }
+    })
 }
 
 /// A validated tensor directory.
@@ -147,9 +162,9 @@ impl Weights {
             }
         }
         for layer in 0..c.physical_layers {
-            for t in layer_tensors(c, layer) {
+            for t in layer_tensors(c, layer)? {
                 let info = self.header.tensor(&name(c.layout, layer, t))?;
-                let want = expected_dims(c, layer, t);
+                let want = expected_dims(c, layer, t)?;
                 if info.dims != want {
                     return Err(err(format!(
                         "tensor {} has dims {:?}, want {want:?}",
@@ -252,11 +267,11 @@ mod tests {
     fn with_layers(mut b: Builder, skip: Option<(usize, LayerTensor)>) -> Builder {
         let cfg = InklingConfig::from_header(&Header::parse(&b.clone().bytes()).unwrap()).unwrap();
         for layer in 0..cfg.physical_layers {
-            for t in layer_tensors(&cfg, layer) {
+            for t in layer_tensors(&cfg, layer).unwrap() {
                 if Some((layer, t)) == skip {
                     continue;
                 }
-                let dims = expected_dims(&cfg, layer, t);
+                let dims = expected_dims(&cfg, layer, t).unwrap();
                 let n = usize::try_from(dims.iter().product::<u64>()).unwrap();
                 b = b.tensor(
                     &crate::layout::name(cfg.layout, layer, t),
@@ -381,53 +396,92 @@ mod tests {
         };
 
         // Sliding-window layer 6.
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnNorm), vec![2304]);
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnQ), vec![2304, 3072]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::AttnGate),
+            expected_dims(&c, 6, LayerTensor::AttnNorm).unwrap(),
+            vec![2304]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnQ).unwrap(),
             vec![2304, 3072]
         );
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnK), vec![2304, 1024]);
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnV), vec![2304, 1024]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::AttnOutput),
+            expected_dims(&c, 6, LayerTensor::AttnGate).unwrap(),
+            vec![2304, 3072]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnK).unwrap(),
+            vec![2304, 1024]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnV).unwrap(),
+            vec![2304, 1024]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnOutput).unwrap(),
             vec![3072, 2304]
         );
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnQClip), vec![128, 24]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::AttnSinkProj),
+            expected_dims(&c, 6, LayerTensor::AttnQClip).unwrap(),
+            vec![128, 24]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnSinkProj).unwrap(),
             vec![2304, 24]
         );
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnRel), vec![2304, 384]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::AttnRelBias),
+            expected_dims(&c, 6, LayerTensor::AttnRel).unwrap(),
+            vec![2304, 384]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnRelBias).unwrap(),
             vec![16, 1024]
         );
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnRelClip), vec![16, 24]);
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnKConv), vec![4, 1024]);
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnVConv), vec![4, 1024]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::AttnPostConv),
+            expected_dims(&c, 6, LayerTensor::AttnRelClip).unwrap(),
+            vec![16, 24]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnKConv).unwrap(),
+            vec![4, 1024]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnVConv).unwrap(),
+            vec![4, 1024]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::AttnPostConv).unwrap(),
             vec![4, 2304]
         );
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::FfnPostConv),
+            expected_dims(&c, 6, LayerTensor::FfnPostConv).unwrap(),
             vec![4, 2304]
         );
-        assert_eq!(expected_dims(&c, 6, LayerTensor::AttnResQuery), vec![2304]);
-        assert_eq!(expected_dims(&c, 6, LayerTensor::FfnResQuery), vec![2304]);
-        assert_eq!(expected_dims(&c, 6, LayerTensor::FfnNorm), vec![2304]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::FfnGateInp),
+            expected_dims(&c, 6, LayerTensor::AttnResQuery).unwrap(),
+            vec![2304]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnResQuery).unwrap(),
+            vec![2304]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnNorm).unwrap(),
+            vec![2304]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnGateInp).unwrap(),
             vec![2304, 128]
         );
-        assert_eq!(expected_dims(&c, 6, LayerTensor::ExpProbsBias), vec![128]);
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::FfnGateUpExps),
+            expected_dims(&c, 6, LayerTensor::ExpProbsBias).unwrap(),
+            vec![128]
+        );
+        assert_eq!(
+            expected_dims(&c, 6, LayerTensor::FfnGateUpExps).unwrap(),
             vec![2304, 2304, 128]
         );
         assert_eq!(
-            expected_dims(&c, 6, LayerTensor::FfnDownExps),
+            expected_dims(&c, 6, LayerTensor::FfnDownExps).unwrap(),
             vec![1152, 2304, 128]
         );
 
@@ -437,18 +491,30 @@ mod tests {
             LayerTensor::AttnKInpNorm,
             LayerTensor::AttnVInpNorm,
         ] {
-            assert_eq!(expected_dims(&c, 5, t), vec![2304]);
+            assert_eq!(expected_dims(&c, 5, t).unwrap(), vec![2304]);
         }
         for t in [LayerTensor::AttnKConvProj, LayerTensor::AttnVConvProj] {
-            assert_eq!(expected_dims(&c, 5, t), vec![2304, 32]);
+            assert_eq!(expected_dims(&c, 5, t).unwrap(), vec![2304, 32]);
         }
         assert_eq!(
-            expected_dims(&c, 5, LayerTensor::AttnResQuery),
+            expected_dims(&c, 5, LayerTensor::AttnResQuery).unwrap(),
             vec![2304, 3]
         );
         assert_eq!(
-            expected_dims(&c, 5, LayerTensor::AttnRelBias),
+            expected_dims(&c, 5, LayerTensor::AttnRelBias).unwrap(),
             vec![16, 1024]
         );
+    }
+
+    #[test]
+    fn a_layer_outside_the_pattern_is_an_error_not_a_panic() {
+        let b = with_layers(tiny_builder(), None);
+        let w = Weights::new(Header::parse(&b.bytes()).unwrap()).unwrap();
+        assert!(layer_tensors(&w.cfg, 2).is_err());
+        assert!(expected_dims(&w.cfg, 99, LayerTensor::AttnQ).is_err());
+        let mut short = w.cfg.clone();
+        short.swa.truncate(1);
+        let e = layer_tensors(&short, 1).unwrap_err();
+        assert!(e.0.contains("layer 1"), "{e}");
     }
 }

@@ -110,11 +110,6 @@ impl InklingConfig {
                 .checked_sub((passes - 1) * core)
                 .ok_or_else(|| err("block_count is smaller than the unrolled loop"))?,
         };
-        if layout == Layout::Unsloth && physical_layers + (passes - 1) * core != blocks {
-            return Err(err(
-                "block_count does not equal layers plus unrolled passes",
-            ));
-        }
         if loop_end > physical_layers {
             return Err(err(format!(
                 "block_count {blocks} leaves {physical_layers} layers, fewer than the loop end {loop_end}"
@@ -145,10 +140,14 @@ impl InklingConfig {
                 Value::I32(v) => u32::try_from(*v).ok(),
                 _ => None,
             };
-            let first = values
+            let first_item = values
                 .first()
-                .and_then(count)
                 .ok_or_else(|| err(format!("{prefix}.{name} is empty")))?;
+            let first = count(first_item).filter(|n| *n > 0).ok_or_else(|| {
+                err(format!(
+                    "{prefix}.{name} holds a negative, zero or non-integer count"
+                ))
+            })?;
             if values.iter().any(|item| count(item) != Some(first)) {
                 return Err(err(format!(
                     "{prefix}.{name} varies per layer, which this engine does not read"
@@ -313,5 +312,29 @@ mod tests {
         let h = Header::parse(&b.bytes()).unwrap();
         let e = InklingConfig::from_header(&h).unwrap_err();
         assert!(e.0.contains("inkling2.block_count"), "{e}");
+    }
+
+    fn mainline_with_heads(v: Value) -> Result<InklingConfig> {
+        let b = common(Builder::new(), "inkling2_loop", "inkling2_loop", 24)
+            .kv("inkling2_loop.loop.start", &u(6))
+            .kv("inkling2_loop.loop.end", &u(18))
+            .kv("inkling2_loop.loop.count", &u(3))
+            .kv(
+                "inkling2_loop.attention.head_count",
+                &Value::Array(vec![v; 24]),
+            );
+        InklingConfig::from_header(&Header::parse(&b.bytes()).unwrap())
+    }
+
+    #[test]
+    fn a_negative_or_zero_head_count_is_rejected_by_name() {
+        for bad in [Value::I32(-1), Value::I32(0), Value::U32(0)] {
+            let e = mainline_with_heads(bad).unwrap_err();
+            assert!(
+                e.0.contains("attention.head_count") && e.0.contains("negative, zero"),
+                "{e}"
+            );
+        }
+        assert_eq!(mainline_with_heads(Value::I32(24)).unwrap().heads, 24);
     }
 }

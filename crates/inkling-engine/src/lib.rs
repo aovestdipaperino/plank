@@ -2,7 +2,10 @@
 //!
 //! The pure modules (config, layout tables, weight resolver, quant readers,
 //! scalar reference) compile everywhere and are tested without a model.
-//! Anything that needs candle sits behind the `candle` feature.
+//! Anything that needs candle sits behind the `candle` feature. The library is
+//! candle-free by default, but `cargo test -p inkling-engine` still compiles
+//! candle: the dev-dependency `flint-engine` with `testgguf` enables flint's
+//! candle.
 
 pub mod config;
 pub mod fixture;

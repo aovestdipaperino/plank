@@ -1,3 +1,7 @@
+// Copyright (c) 2023-2026 The ggml authors (llama.cpp, MIT License; the full
+// text is in THIRD-PARTY-NOTICES.md). This file is derived from llama.cpp's
+// examples/eval-callback/eval-callback.cpp.
+//
 // Dumps layer-0 activations of a llama.cpp model for a fixed 16-token prompt.
 // Derived from examples/eval-callback/eval-callback.cpp: same model load,
 // context creation with cb_eval, tokenize and decode; only the callback and

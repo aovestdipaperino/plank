@@ -626,6 +626,32 @@ pub fn layer0(w: &Weights, src: &dyn WeightSource, tokens: &[i32]) -> Result<Lay
     layer0_with(w, src, tokens, Emulate::default())
 }
 
+/// The embedding rows of `tokens`, one `hidden`-wide row per token, read from
+/// the source row by row (never the whole table). Shared with the Metal path.
+pub(crate) fn embed_rows(
+    cfg: &InklingConfig,
+    src: &dyn WeightSource,
+    tokens: &[i32],
+) -> Result<Vec<Vec<f32>>> {
+    let hid = cfg.hidden;
+    let mut rows = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        let id = usize::try_from(tok)
+            .ok()
+            .filter(|id| *id < cfg.vocab_padded)
+            .ok_or_else(|| err(format!("token {tok} is outside the vocabulary")))?;
+        let row = src.rows(global_name(Global::TokenEmbd), id..id + 1)?;
+        if row.len() != hid {
+            return Err(err(format!(
+                "embedding row holds {}, want {hid}",
+                row.len()
+            )));
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 /// [`layer0`] with llama.cpp CPU roundings emulated, for measurements.
 ///
 /// # Errors
@@ -651,21 +677,7 @@ pub(crate) fn run(
     let hid = d.hid;
 
     // 1. embedding rows, then the token-embedding norm
-    let mut embd = Vec::with_capacity(d.t_n);
-    for &tok in tokens {
-        let id = usize::try_from(tok)
-            .ok()
-            .filter(|id| *id < cfg.vocab_padded)
-            .ok_or_else(|| err(format!("token {tok} is outside the vocabulary")))?;
-        let row = src.rows(global_name(Global::TokenEmbd), id..id + 1)?;
-        if row.len() != hid {
-            return Err(err(format!(
-                "embedding row holds {}, want {hid}",
-                row.len()
-            )));
-        }
-        embd.push(row);
-    }
+    let embd = embed_rows(cfg, src, tokens)?;
     let tok_norm_w = cx.exact_named(global_name(Global::TokenEmbdNorm), hid)?;
     let tok_rms: Vec<Vec<f32>> = embd
         .iter()

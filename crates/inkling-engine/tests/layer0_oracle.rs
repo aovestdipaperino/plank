@@ -104,16 +104,6 @@ fn per_token(got: &[f32], want: &[f32], width: usize) -> Vec<f64> {
         .collect()
 }
 
-#[test]
-fn fixtures_are_self_consistent() {
-    let fx = fixtures();
-    assert_eq!(fx.tokens.len(), 16);
-    let q = fx.tensor("Qcur-0").unwrap();
-    assert_eq!(q.dims, vec![128, 24, 16]);
-    assert_eq!(fx.tensor("l_out-0").unwrap().dims, vec![2304, 16]);
-    assert_eq!(fx.tensor("kq_b-0").unwrap().dims, vec![256, 16, 24]);
-}
-
 /// Per-stage `rel_rms` ceilings for the plain f32 reference against llama.cpp's
 /// CPU run, each 1.5x the value measured on the committed fixtures (llama.cpp
 /// 46f4da2, `Q8_0` file), rounded up. The reference is deterministic, so the

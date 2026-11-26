@@ -30,9 +30,14 @@ fn the_mainline_file_resolves() {
             .ggml_type,
         8
     );
-    for n in ["blk.5.attn_res_query.weight", "blk.5.attn_rel_bias.weight"] {
-        eprintln!("{n}: {:?}", f.header.tensor(n).map(|t| t.dims.clone()));
-    }
+    assert_eq!(
+        f.header.tensor("blk.5.attn_res_query.weight").unwrap().dims,
+        vec![2304, 3]
+    );
+    assert_eq!(
+        f.header.tensor("blk.5.attn_rel_bias.weight").unwrap().dims,
+        vec![16, 1024]
+    );
 }
 
 #[test]
@@ -52,9 +57,14 @@ fn the_unsloth_file_resolves() {
         .nv_weight("blk.0.ffn_gate_up_exps")
         .expect("NVFP4 weight with its .scale");
     assert_eq!(gu.experts(), 128);
-    for n in ["blk.5.attn_res_query.weight", "blk.5.attn_rel_bias.weight"] {
-        eprintln!("{n}: {:?}", f.header.tensor(n).map(|t| t.dims.clone()));
-    }
+    assert_eq!(
+        f.header.tensor("blk.5.attn_res_query.weight").unwrap().dims,
+        vec![2304, 3]
+    );
+    assert_eq!(
+        f.header.tensor("blk.5.attn_rel_bias.weight").unwrap().dims,
+        vec![16, 1024]
+    );
 }
 
 #[test]
@@ -64,4 +74,6 @@ fn the_unsloth_file_is_not_the_mainline_layout_and_says_so() {
     // the architecture, not from guessing at tensor names.
     let (f, _w) = open("INKLING_UNSLOTH_GGUF");
     assert!(f.header.tensor("blk.6.loop_q_ctrl_down.weight").is_err());
+    assert!(f.header.tensor("blk.6.loop_attn_down.weight").is_ok());
+    assert!(f.header.tensor("loop_res_query.weight").is_ok());
 }

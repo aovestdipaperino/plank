@@ -28,7 +28,14 @@ and types below.
 `general.architecture` and derives the physical layer count from
 `block_count` (for unsloth, `block_count - (passes - 1) * core`, which must
 add back up exactly). `layout::name` returns the same name in both layouts
-for every tensor Spec A reads; the loop tensors that differ are Spec B's.
+for every tensor Spec A reads (it ignores its layout argument); the loop
+tensors that differ are Spec B's.
+
+`Weights::check` validates only the Spec A tensor set: the globals and the
+per-layer attention, router and expert tensors. It ignores the loop tensors
+and the expert `.scale` tensors. The spec's step 1 acceptance (every tensor in
+the file is mapped) is therefore NOT enforced in Spec A and is deferred to
+Spec B.
 
 llama.cpp at 46f4da2 rejects the unsloth file: the arch name `inkling2`
 selects its plain 48-layer loader, which then misses `blk.24.attn_q.weight`.
@@ -44,6 +51,23 @@ their norms agree to 0.9988 to 1.0009, and their `rel_rms` is 6.0e-3 to
 6.1e-3, the size of `Q8_0` rounding itself. The scales are around 4e-5 to
 1.1e-4, so a scale that was dropped, inverted or taken from the wrong expert
 would be off by orders of magnitude, not by a percent.
+
+## Deviations from the spec
+
+- **Tolerance method.** The gates are 1.5x the reference's own measured error
+  (about 2x for the emulated, Metal and unsloth gates), justified by the
+  `Q8_0` emulation that explains the gap, instead of the spec's
+  two-thread-count noise measurement.
+- **Metal scope.** All dense weights are uploaded as F32 on every call; the
+  router top-k and the expert matmuls run on the host; there is no custom
+  kernel and no flint NVFP4 kernel.
+- **Unsloth on Metal.** The unsloth file is never run through `layer0_metal`,
+  only through the scalar reference.
+- **Reference modules.** The scalar reference ships as the public modules
+  `reflayer0` and `refops` rather than test-only code.
+- **Unsloth metric.** The unsloth-against-mainline comparison reports
+  `rel_rms` plus the correlation and norm ratio, instead of cosine and max
+  relative error.
 
 ## Measured tolerances
 
@@ -122,14 +146,18 @@ LLAMA_COMMIT=$(git -C <llama.cpp checkout> rev-parse --short HEAD) \
 
 The dump runs on the CPU (no GPU layers) and takes about 10 s. It refuses to
 run without `LLAMA_COMMIT`, which it records in `manifest.json`.
-`ORACLE_DEBUG_NAMES=1` prints every graph node name and writes nothing.
+`ORACLE_DEBUG_NAMES=1` prints every graph node name and writes nothing; it
+still requires `LLAMA_COMMIT`. `result_output.f32` is dumped but no Rust test
+reads it today; it is reserved for Spec B's end-to-end logits check.
 Fixtures from another commit or another CPU architecture can move the
 emulated gates (see below); the plain gates should hold.
 
 ## Running every test
 
 Model-free (unit tests, the fixture self-check, the synthetic Metal/CPU
-device tests):
+device tests). The library is candle-free, but `cargo test -p inkling-engine`
+still compiles candle, because the dev-dependency `flint-engine` with
+`testgguf` enables flint's candle:
 
 ```sh
 cargo test -p inkling-engine
