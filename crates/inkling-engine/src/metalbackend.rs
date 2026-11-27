@@ -381,6 +381,7 @@ mod tests {
             Mutation::BankFirst,
             Mutation::SwaSharedNormWithMessages,
             Mutation::NoBlocks,
+            Mutation::WrongBlockPushed,
             Mutation::KvRowBefore,
             Mutation::SpareNotRefreshed,
             Mutation::FfnReadsQMessage,
@@ -451,5 +452,11 @@ mod tests {
         b.state.conv.pop();
         assert!(b.graph.step(&mut b.state, &row).is_err());
         assert_eq!(b.state.pos, 0);
+        // a state made on another candle device
+        let other = Device::new_metal(0).unwrap();
+        let mut foreign = DevState::new(&c, 4, &other).unwrap();
+        let e = b.graph.step(&mut foreign, &row).unwrap_err();
+        assert!(e.0.contains("another device"), "{e}");
+        assert_eq!(foreign.pos, 0);
     }
 }

@@ -111,6 +111,9 @@ pub(crate) enum Mutation {
     SwaSharedNormWithMessages,
     /// No layer starts a residual block (no stream reset, nothing pushed).
     NoBlocks,
+    /// A block start pushes the attention output instead of the layer's
+    /// input.
+    WrongBlockPushed,
     /// K and V go into the row before `pos` (row 0 at position 0).
     KvRowBefore,
     /// The spare conv history is advanced without the live one copied in.
@@ -294,15 +297,42 @@ impl DecodeGraph {
                 st.cap.min(self.cap)
             )));
         }
+        if embed.len() != c.hidden {
+            return Err(err("decode step: bad embedding row"));
+        }
+        self.check_shapes(st)?;
+        let past = c.conv_len.saturating_sub(1);
+        let w = stream_widths(c);
+        let mut spare = self
+            .spare
+            .lock()
+            .map_err(|_| err("decode graph: spare conv lock poisoned"))?;
+        // the state must live on the graph's device, or the swap would mix
+        // devices (checked on every tensor before anything runs)
+        let gdev = spare
+            .first()
+            .map(|s| s[0].device())
+            .ok_or_else(|| err("decode graph: no slots"))?;
+        if st
+            .k
+            .iter()
+            .chain(&st.v)
+            .chain(st.conv.iter().flatten())
+            .any(|t| !t.device().same_device(gdev))
+        {
+            return Err(err("decode step: a state tensor is on another device"));
+        }
+        self.run_step(st, embed, &mut spare, past, w)
+    }
+
+    /// Every slot's K, V and conv tensors have the graph's shapes.
+    fn check_shapes(&self, st: &DevState) -> Result<()> {
+        let c = &self.cfg;
         let kv_w = c.kv_heads * c.head_dim;
         let past = c.conv_len.saturating_sub(1);
         let w = stream_widths(c);
-        if embed.len() != c.hidden
-            || st.k.len() != c.slots
-            || st.v.len() != c.slots
-            || st.conv.len() != c.slots
-        {
-            return Err(err("decode step: bad embedding row or state"));
+        if st.k.len() != c.slots || st.v.len() != c.slots || st.conv.len() != c.slots {
+            return Err(err("decode step: a state of another slot count"));
         }
         for i in 0..c.slots {
             for t in [&st.k[i], &st.v[i]] {
@@ -318,10 +348,19 @@ impl DecodeGraph {
                 }
             }
         }
-        let mut spare = self
-            .spare
-            .lock()
-            .map_err(|_| err("decode graph: spare conv lock poisoned"))?;
+        Ok(())
+    }
+
+    /// The step after its checks: encode, run, read the logits, commit.
+    fn run_step(
+        &self,
+        st: &mut DevState,
+        embed: &[f32],
+        spare: &mut Vec<[Tensor; STREAMS]>,
+        past: usize,
+        w: [usize; STREAMS],
+    ) -> Result<Vec<f32>> {
+        let c = &self.cfg;
         // candle work on the state (a prefill, a restore) must land first
         if let Some(t) = st.k.first() {
             t.device().synchronize()?;
@@ -374,7 +413,7 @@ impl DecodeGraph {
         let mut logits = read_f32(&self.s.logits, 0, c.vocab_padded)?;
         logits.truncate(c.vocab);
         // nothing below can fail: commit the advanced history and the token
-        std::mem::swap(&mut st.conv, &mut *spare);
+        std::mem::swap(&mut st.conv, spare);
         st.pos += 1;
         Ok(logits)
     }
@@ -750,7 +789,14 @@ impl DecodeGraph {
         #[cfg(test)]
         let starts_block = starts_block && !self.mutated(Mutation::NoBlocks);
         if starts_block {
-            self.copy(enc, (&s.inpsa, 0), row(&s.depth, *nb, h), h)?;
+            let pushed = &s.inpsa;
+            #[cfg(test)]
+            let pushed = if self.mutated(Mutation::WrongBlockPushed) {
+                &s.attn_out
+            } else {
+                pushed
+            };
+            self.copy(enc, (pushed, 0), row(&s.depth, *nb, h), h)?;
             *nb += 1;
             self.copy(enc, (&s.attn_out, 0), (&s.ffn_inp, 0), h)?;
         } else {

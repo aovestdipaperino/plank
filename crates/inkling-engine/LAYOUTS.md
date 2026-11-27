@@ -20,7 +20,7 @@ and types below.
 | Per-layer loop tensors (core layers) | `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}`, `loop_msg_query` `[2304, 4]`, all F32 | `loop_{attn,k,v,mlp}_{down,gain,forget}`, BF16; no per-layer message query |
 | Global loop tensors | none | `loop_res_query`, `loop_kv_res_query`, both `[2304, 24]` F32 |
 | Embedding, output, attention projections (`attn_q/k/v/output/gate/rel/sink_proj`) | `Q8_0` (ggml type 8) | BF16 (type 30) |
-| Experts (`ffn_gate_up_exps`, `ffn_down_exps`) | `Q8_0` | NVFP4 (type 40) |
+| Experts (`ffn_gate_up_exps`, `ffn_down_exps`) | `Q8_0` | NVFP4 (type 40) in layers 0 to 19, BF16 (type 30) in layers 20 to 23 |
 | Expert `.scale` tensors | none | `ffn_gate_up_exps.scale`, `ffn_down_exps.scale`, `[128]` F32, one multiplier per expert |
 | Norms, conv taps, router (`ffn_gate_inp`), `exp_probs_b`, residual queries, relative tables | F32 | F32 |
 
