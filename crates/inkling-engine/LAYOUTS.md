@@ -638,3 +638,107 @@ prompt, 290 tokens generated at the default effort):
 A 33-token prompt is one short prefill chunk, so these prefill rates are
 below the 512-token baseline above; the decode rates sit between that
 baseline and Task 17's 16-token figures, as the context is about 300.
+
+## Spec D: speed
+
+Spec D makes decode and prefill faster without changing outputs, and adds
+`Session::verify`. Every step is one commit, measured against the baseline
+below; gates never move (a run past one stops the work).
+
+### Commands
+
+The real-file runs of Spec D go only through these scripts (one `cargo test`
+process per test, release build, logs under `$SPEC_D_LOGS`, default
+`/tmp/spec-d`):
+
+```sh
+export INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf
+export INKLING_UNSLOTH_GGUF=<path>/Inkling-2-Mini-UD-Q8_K_XL.gguf
+crates/inkling-engine/tools/spec_d_gates.sh <label> [decode|prefill|verify|f16|all]
+crates/inkling-engine/tools/spec_d_bench.sh <label>
+crates/inkling-engine/tools/spec_d_prof.sh <label>
+```
+
+`decode` runs the seven decode, greedy, unsloth and truncation gates; `prefill`
+the three prefill gates; `verify` (from the verify task on) the two
+verify-against-decode gates; `f16` the decode set with `INKLING_KV_F16=1`. Measure
+on a quiet machine: the bench prints the top CPU consumers first; rerun if
+anything else uses more than 10% CPU or holds a model. The profiling knobs
+(`INKLING_PROF=time|kernels|sections`, `INKLING_BENCH_PREFILL_REPEAT`,
+`INKLING_BENCH_WINDOW`, `INKLING_BENCH_VERIFY`, `INKLING_BENCH_VERIFY_REPS`) are
+documented in `examples/bench.rs` and `src/prof.rs`; all are off by default.
+
+The `all` gate set takes roughly 2.5 hours because the decode gates run the
+scalar reference on the CPU; the other gate sets are shorter.
+
+### Spec D gate log
+
+Figures as each gate test prints them (`rel_rms`; tokens as counts).
+
+| step | M logits / state vs scalar | U logits / state vs scalar | M top-32 | M greedy vs llama.cpp | U greedy vs scalar | U vs M on Metal | truncate M (37/64/70, 65+decode) | truncate U (37/64/70, 65+decode) |
+|---|---|---|---|---|---|---|---|---|
+| baseline | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+
+All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
+does not exist yet). The prefill gates read: Metal prefill vs `result_output`
+2.980e-2 (argmax 149879); vs scalar, logits 5.636e-7, worst token K/V
+2.994e-6, no router picks differing; f32 dense vs native, logits 9.514e-7,
+worst slot K/V 2.404e-6, no router picks differing. The figures differ from
+the Spec B tables above (mainline worst step 1.735e-6, truncation 3.935e-7),
+the cause of which was not investigated; every gate still passes with the
+thresholds the tests carry.
+
+### Spec D speed log
+
+Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
+
+| step | M decode tok/s | U decode tok/s | M / U ms per step at pos 89 | M / U ms per step at pos 281 | M / U prefill 25 warm (s) | M / U prefill 256 (tok/s) | notes |
+|---|---|---|---|---|---|---|---|
+| baseline | 18.1 | 16.5 | 57.1 / 62.7 | 53.1 / 62.6 | 0.82 / 0.63 | 42.8 / 58.8 | NOT QUIET, see below |
+| baseline (retry) | 20.6 | 18.3 | 41.6 / 55.3 | 51.8 / 55.5 | 1.17 / 0.58 | 35.4 / 51.3 | NOT QUIET, see below |
+
+**The baseline is not a quiet-machine baseline.** The machine is shared with
+other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
+`rustfmt` and `clang` processes at 75-100% CPU each (load average 13-30), plus
+an idle Unsloth Studio `llama-server` (pid 50933, about 22 GB resident, 0% CPU)
+holding the Unsloth file. The figures sit well under the Spec B quiet numbers
+(decode near 33 / 26 tok/s, warm prefill 25 near 0.375 / 0.315 s) and swing run
+to run (mainline step 37 to 61 ms at pos 89), so they are not a basis for
+judging a speedup of a few percent. Rerun `spec_d_bench.sh` on an idle machine
+before the first speed claim; the kernel shares below are less affected, since
+each dispatch is timed on the GPU. Logs: `/tmp/spec-d/bench-baseline`,
+`/tmp/spec-d/bench-baseline-retry`.
+
+#### Baseline kernel shares
+
+`spec_d_prof.sh baseline`: `INKLING_PROF=kernels`, 64 decode steps after a
+256-token prompt, ms per step summed over a scope's dispatches (sum of
+dispatches 38.0 ms M, 45.4 ms U; absolute times about 10% high).
+
+| scope | M ms/step | M share | U ms/step | U share |
+|---|---|---|---|---|
+| d moe | 7.55 | 19.9% | 4.99 (+1.38 bf16 spare experts) | 11.0% (+3.0%) |
+| d router | 6.46 | 17.0% | 6.42 | 14.1% |
+| d control | 6.32 | 16.6% | 6.15 | 13.5% |
+| d attention | 5.27 | 13.9% | 5.24 | 11.5% |
+| d attn proj | 4.46 | 11.7% | 12.45 | 27.4% |
+| d attn in mix | 1.32 | 3.5% | 1.22 | 2.7% |
+| d norms | 1.10 | 2.9% | 1.14 | 2.5% |
+| d spare copy | 1.02 | 2.7% | 0.77 | 1.7% |
+| d lm head | 0.94 | 2.5% | 2.21 | 4.9% |
+| d conv | 0.93 | 2.4% | 0.87 | 1.9% |
+| d ffn in mix | 0.77 | 2.0% | 0.78 | 1.7% |
+| d clip+vnorm | 0.67 | 1.8% | 0.64 | 1.4% |
+| d msg mix | 0.35 | 0.9% | 0.30 | 0.7% |
+| d residual | 0.32 | 0.8% | 0.30 | 0.7% |
+| d kv write | 0.26 | 0.7% | 0.27 | 0.6% |
+| d gate | 0.22 | 0.6% | 0.22 | 0.5% |
+| rest (bank, embed norm, out mix+norm) | 0.06 | 0.2% | 0.06 | 0.1% |
+
+The `d router` scope is almost all `ik_route` (110.9 us x 48 slots per step,
+5.3 ms) and `d control` is `ik_mv_f32` at 17-18 us per call. The Unsloth file's
+`d attn proj` is `ik_mv_bf16` at 35.4 us per call against 12.7 us for Q8_0's
+`ik_mv_q8_0`, the largest per-file gap. In the profile run the queue's GPU span
+is 52.8 ms per step while the dispatches sum to 38.0 / 45.4 ms (gaps between
+dispatches), and a step's wall time is 78 / 73 ms (profiling serializes
+encoders).
