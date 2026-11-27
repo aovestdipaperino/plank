@@ -62,6 +62,7 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_moe_nv_mm_down", 32),
     ("ik_attn_part", 128),
     ("ik_attn_merge", 32),
+    ("ik_mv_bf16_v", 128),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
@@ -686,12 +687,8 @@ pub fn matvec(
     y: (&Buffer, usize),
     tokens: usize,
 ) -> Result<()> {
-    let name = match w.ty {
-        GGML_Q8_0 => "ik_mv_q8_0",
-        GGML_BF16 => "ik_mv_bf16",
-        GGML_F32 => "ik_mv_f32",
-        ty => return Err(err(format!("no matvec kernel for ggml type {ty}"))),
-    };
+    let name = matvec_kernel(w, x.1)
+        .ok_or_else(|| err(format!("no matvec kernel for ggml type {}", w.ty)))?;
     let row_bytes =
         usize::try_from(tensor_len(w.ty, w.cols as u64)?).map_err(|_| err("row too large"))?;
     let (align, what) = match w.ty {
@@ -748,8 +745,35 @@ pub fn matvec(
     enc.buffer(1, x.0, x.1)?;
     enc.buffer(2, y.0, y.1)?;
     enc.bytes(3, &params);
-    enc.dispatch(grid(w.rows, tokens), grid(SIMD, 1));
+    if name == "ik_mv_bf16_v" {
+        enc.dispatch(grid(w.rows.div_ceil(8), tokens), grid(4 * SIMD, 1));
+    } else {
+        enc.dispatch(grid(w.rows, tokens), grid(SIMD, 1));
+    }
     Ok(())
+}
+
+/// The matvec kernel for weight `w` and an input at byte offset `x_off`:
+/// BF16 rows of whole `ushort4`s (`cols % 4 == 0`) from an 8-byte aligned
+/// weight offset and a 16-byte aligned input take the vectorised
+/// `ik_mv_bf16_v`; other BF16 rows `ik_mv_bf16`. `None` for a type without a
+/// kernel.
+#[must_use]
+pub fn matvec_kernel(w: &DevMat, x_off: usize) -> Option<&'static str> {
+    match w.ty {
+        GGML_Q8_0 => Some("ik_mv_q8_0"),
+        GGML_BF16 if bf16_vectorisable(w, x_off) => Some("ik_mv_bf16_v"),
+        GGML_BF16 => Some("ik_mv_bf16"),
+        GGML_F32 => Some("ik_mv_f32"),
+        _ => None,
+    }
+}
+
+/// Whether BF16 weight `w` with an input at byte `x_off` meets
+/// `ik_mv_bf16_v`'s alignment (every token's row then starts 16-aligned,
+/// as the input stride is `cols` floats).
+fn bf16_vectorisable(w: &DevMat, x_off: usize) -> bool {
+    w.cols.is_multiple_of(4) && w.off.is_multiple_of(8) && x_off.is_multiple_of(16)
 }
 
 /// A buffer and a byte offset into it.
@@ -2551,7 +2575,8 @@ pub(crate) mod tests {
     #[test]
     fn the_bf16_matvec_matches_the_widened_scalar_one() {
         let Some(g) = Gpu::new() else { return };
-        let (cols, rows, tokens) = (3072, 64, 2);
+        // 3070 columns are not whole ushort4s, so this stays `ik_mv_bf16`.
+        let (cols, rows, tokens) = (3070, 64, 2);
         let m = vals(rows * cols, 43);
         let bytes: Vec<u8> = m
             .iter()
@@ -2573,6 +2598,183 @@ pub(crate) mod tests {
             &run_mv(&g, GGML_BF16, &bad, cols, rows, &x, tokens),
             &want,
             TOL_MV_BF16,
+        );
+    }
+
+    /// Measured 4.963e-8 (2304 x 2304, 1 token) over five runs on one Apple
+    /// GPU (M5 Max), 2026-11-27; gate ~2x. Each lane sums four adjacent
+    /// columns per load, so the order differs from `ik_mv_bf16`'s
+    /// (`TOL_MV_BF16`).
+    const TOL_MV_BF16_V: f64 = 1.0e-7;
+
+    /// A BF16 weight (`rows` x `cols`, bytes at `woff`), `tokens` inputs at
+    /// float offset `xoff`: the GPU product and the widened scalar one.
+    fn bf16_v_case(
+        g: &Gpu,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        woff: usize,
+        xoff: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (bytes, deq) = weight(GGML_BF16, rows, cols, 70 + rows as u64);
+        let mut wb = vec![0x7fu8; woff];
+        wb.extend_from_slice(&bytes);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &wb).unwrap(),
+            off: woff,
+            ty: GGML_BF16,
+            cols,
+            rows,
+        };
+        let x = vals(tokens * cols, 71);
+        let xb = padded(g, &x, xoff);
+        let yb = padded(g, &vec![0.0; rows * tokens], 1);
+        assert_eq!(
+            matvec_kernel(&w, xoff * 4),
+            Some("ik_mv_bf16_v"),
+            "the case must take the vectorised kernel"
+        );
+        g.q.run(|e| matvec(&g.k, e, &w, (&xb, xoff * 4), (&yb, 4), tokens))
+            .unwrap();
+        (
+            unpad(&yb, 1, rows * tokens, "mv_bf16_v"),
+            host(&deq, rows, cols, &x, tokens),
+        )
+    }
+
+    fn mv_bf16_v_main(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        bf16_v_case(g, 64, 2304, 2, 0, 0)
+    }
+
+    /// 201 rows end a threadgroup on its first simdgroup's first row, at
+    /// offset weight and input bytes, three tokens.
+    fn mv_bf16_v_tail(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        bf16_v_case(g, 201, 2308, 3, 8, 4)
+    }
+
+    #[test]
+    fn the_vectorised_bf16_matvec_matches_the_widened_scalar_one() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = mv_bf16_v_main(&g);
+        check("mv_bf16_v 64 x 2304, 2 tokens", &got, &want, TOL_MV_BF16_V);
+        let (got, want) = mv_bf16_v_tail(&g);
+        check(
+            "mv_bf16_v 201 x 2308, 3 tokens, offsets 8/4",
+            &got,
+            &want,
+            TOL_MV_BF16_V,
+        );
+        for (rows, cols, tokens, woff, xoff) in [
+            (1usize, 4usize, 1usize, 8usize, 4usize),
+            (7, 36, 3, 16, 8),
+            (8, 2304, 1, 0, 12),
+            (9, 4608, 2, 8, 0),
+            (201, 2304, 1, 0, 0),
+            (2304, 2304, 1, 0, 0),
+        ] {
+            let (got, want) = bf16_v_case(&g, rows, cols, tokens, woff, xoff);
+            check(
+                &format!("mv_bf16_v {rows} x {cols}, {tokens} tokens, offsets {woff}/{xoff}"),
+                &got,
+                &want,
+                TOL_MV_BF16_V,
+            );
+        }
+    }
+
+    /// A token's vectorised product does not depend on how many tokens share
+    /// the dispatch: three tokens in one call equal three one-token calls bit
+    /// for bit.
+    #[test]
+    fn the_vectorised_bf16_matvec_over_tokens_equals_one_call_per_token() {
+        let Some(g) = Gpu::new() else { return };
+        let (rows, cols, tokens) = (201, 2304, 3);
+        let (bytes, _) = weight(GGML_BF16, rows, cols, 72);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &bytes).unwrap(),
+            off: 0,
+            ty: GGML_BF16,
+            cols,
+            rows,
+        };
+        assert_eq!(matvec_kernel(&w, 0), Some("ik_mv_bf16_v"));
+        let x = vals(tokens * cols, 73);
+        let xb = shared_f32(&g.dev, &x).unwrap();
+        let all = zeros_f32(&g.dev, rows * tokens).unwrap();
+        g.q.run(|e| matvec(&g.k, e, &w, (&xb, 0), (&all, 0), tokens))
+            .unwrap();
+        let all = read_f32(&all, 0, rows * tokens).unwrap();
+        for t in 0..tokens {
+            let one = zeros_f32(&g.dev, rows).unwrap();
+            g.q.run(|e| matvec(&g.k, e, &w, (&xb, t * cols * 4), (&one, 0), 1))
+                .unwrap();
+            let one = read_f32(&one, 0, rows).unwrap();
+            assert!(
+                all[t * rows..(t + 1) * rows]
+                    .iter()
+                    .zip(&one)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "token {t} differs between the block and the one-token call"
+            );
+        }
+    }
+
+    #[test]
+    fn only_aligned_whole_bf16_rows_take_the_vectorised_kernel() {
+        let Some(g) = Gpu::new() else { return };
+        let w = |cols, off| DevMat {
+            buf: zeros_f32(&g.dev, 4096).unwrap(),
+            off,
+            ty: GGML_BF16,
+            cols,
+            rows: 2,
+        };
+        assert_eq!(matvec_kernel(&w(2304, 0), 0), Some("ik_mv_bf16_v"));
+        assert_eq!(
+            matvec_kernel(&w(2302, 0), 0),
+            Some("ik_mv_bf16"),
+            "cols % 4"
+        );
+        assert_eq!(
+            matvec_kernel(&w(2304, 4), 0),
+            Some("ik_mv_bf16"),
+            "weight offset % 8"
+        );
+        assert_eq!(
+            matvec_kernel(&w(2304, 0), 8),
+            Some("ik_mv_bf16"),
+            "input offset % 16"
+        );
+        assert_eq!(
+            matvec_kernel(
+                &DevMat {
+                    ty: GGML_Q8_0,
+                    ..w(2304, 0)
+                },
+                0
+            ),
+            Some("ik_mv_q8_0")
+        );
+        assert_eq!(
+            matvec_kernel(
+                &DevMat {
+                    ty: GGML_F32,
+                    ..w(2304, 0)
+                },
+                0
+            ),
+            Some("ik_mv_f32")
+        );
+        assert_eq!(
+            matvec_kernel(
+                &DevMat {
+                    ty: 99,
+                    ..w(2304, 0)
+                },
+                0
+            ),
+            None
         );
     }
 
@@ -7735,6 +7937,76 @@ pub(crate) mod tests {
             "n / IK_ATTN_MAX_SPLITS",
             attn_split_10k,
             TOL_ATTN_SPLIT_F64,
+        ),
+        (
+            "bf16v: the fourth value of every load dropped",
+            "ik_bf16(h.z), ik_bf16(h.w)), xr[i]);",
+            "ik_bf16(h.z), 0.0f), xr[i]);",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: the first two values of every load swapped",
+            "float4(ik_bf16(h.x), ik_bf16(h.y),",
+            "float4(ik_bf16(h.y), ik_bf16(h.x),",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: the last ushort4 of every row dropped",
+            "for (uint i = lane; i < k4; i += 32) {",
+            "for (uint i = lane; i < k4 - 1; i += 32) {",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: rows read at a stride one ushort4 short",
+            "ik_bf16v_dot(w + (ulong)row * k4, xr, k4, lane)",
+            "ik_bf16v_dot(w + (ulong)row * (k4 - 1), xr, k4, lane)",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: lane 0's partial written without the simdgroup sum",
+            "const float acc = simd_sum(ik_bf16v_dot(",
+            "const float acc = (ik_bf16v_dot(",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: the second row of each simdgroup never written",
+            "const uint row = (tg.x * 4 + sg) * 2 + rr;",
+            "const uint row = (tg.x * 4 + sg) * 2;",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: the last row of a partial threadgroup never written",
+            "if (row >= p.n) {\n            return;\n        }\n        const float acc",
+            "if (row + 1 >= p.n) {\n            return;\n        }\n        const float acc",
+            mv_bf16_v_tail,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: the four simdgroups of a threadgroup share their rows",
+            "const uint row = (tg.x * 4 + sg) * 2 + rr;",
+            "const uint row = (tg.x * 4) * 2 + rr;",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: every token writes token 0's output",
+            "            y[(ulong)tg.y * p.y_stride + row] = acc;\n        }\n    }\n}",
+            "            y[row] = acc;\n        }\n    }\n}",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "bf16v: every token reads token 0's input",
+            "device const float4 *xr = x + (ulong)tg.y * (p.x_stride / 4);",
+            "device const float4 *xr = x;",
+            mv_bf16_v_main,
+            TOL_MV_BF16_V,
         ),
     ];
 

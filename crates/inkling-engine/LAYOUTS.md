@@ -683,6 +683,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T3-attention | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T3-fix (decode set) | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T4-controllers | 1.525e-6 / 3.156e-6 | 1.304e-6 / 2.097e-6 | 9.822e-2 | 0 differing | 1.304e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T5-bf16v | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -728,6 +729,17 @@ K/V/conv 3.165e-6 to 3.156e-6; Unsloth 1.344e-6 to 1.304e-6 and 2.147e-6 to
 llama.cpp top-32 figure, Unsloth vs mainline, the session truncation figures
 and the three prefill gates (the prefill runs its controllers on candle, not
 these kernels) read as at T3. Logs: `/tmp/spec-d/gates-T4-controllers`.
+
+`T5-bf16v` (vectorised BF16 matvec, `spec_d_gates.sh T5-bf16v all`): all ten
+gates passed at their unchanged thresholds, with 0 tokens differing from
+llama.cpp and no argmax flips against the Unsloth scalar. Only the Unsloth
+decode-vs-scalar figures move (worst step logits 1.304e-6 to 1.361e-6, K/V/conv
+2.097e-6 to 2.129e-6), the Unsloth file being the only one with BF16 matvecs.
+Every mainline figure, the decode test's own truncate(70) replay (5.161e-7)
+included, reads as at T4 to the printed digit, as do Unsloth vs mainline, the
+session truncation figures (both runs of each comparison take the same
+kernels) and the three prefill gates (the prefill's BF16 products are
+candle's). Logs: `/tmp/spec-d/gates-T5-bf16v`.
 
 ### Spec D speed log
 
@@ -1024,3 +1036,96 @@ kernel on its own: 9.588e-2 on `ctrl_q8`, 9.937e-2 with only down
 thresholds) before and after: f32 graph vs scalar 8.783e-6 and 3.719e-6 at
 both; q8_0 1.039e-6 to 9.943e-7 (K/V 6.786e-7 to 6.532e-7); prefill then
 decode worst step 5.154e-6 at both; truncate 7.506e-7 at both.
+
+#### T5-bf16v: vectorised BF16 matvec, A/B
+
+`ik_mv_bf16_v` takes BF16 rows of whole `ushort4`s: lane `l` loads the
+`ushort4` at columns `4(l + 32 i)`, widens it and takes `dot` with the
+input's `float4`; a simdgroup forms two rows and a threadgroup of four
+simdgroups eight. `kernels::matvec_kernel(w, x_off)` picks it when `cols % 4
+== 0`, the weight offset is 8-byte aligned and the input offset 16-byte
+aligned (the input stride is `cols` floats, so every token's row is then
+16-aligned too); every other BF16 weight keeps `ik_mv_bf16`. The rule is a
+silent choice between two correct kernels, not a refusal, so nothing is
+checked at load. On the Unsloth file every decode BF16 matvec takes the new
+kernel (profile: 22528 `d attn proj` and 64 `d lm head` calls of
+`ik_mv_bf16_v` over 64 steps, no `ik_mv_bf16` left); the mainline file has no
+BF16 matvec (its controllers run on the controller kernels), so its decode
+code path is unchanged. The prefill's own BF16 products stay candle's.
+
+The old (2841bd4) and new release `bench` binaries ran back to back under
+load: load average 7.5 at the start, 6.9 after the profile runs, 16.6 after
+the decode runs and 16.7 at the end, with unrelated `rustc` processes at up
+to 354% CPU, a browser renderer at 224%, and the idle Unsloth Studio
+`llama-server` (pid 50933) still holding the Unsloth file. Relative figures
+under load, not speed claims. Logs: `/tmp/spec-d/ab-T5-bf16v` (`prof-*`
+pass 1, `prof2-*` pass 2, `prof3-*` the alternating mainline series).
+
+**Kernel share** (64 decode steps after a 256-token prompt; pass 1 ran old
+then new per file, pass 2 new then old; per-call figures in us, pass 1 / pass
+2):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| `d attn proj` matvec per call | 11.27 / 12.18 (`ik_mv_q8_0`) | 14.66 / 14.55 (`ik_mv_q8_0`) | 37.62 / 36.74 (`ik_mv_bf16`) | 22.50 / 25.23 (`ik_mv_bf16_v`) |
+| `d lm head` matvec per call | 858.9 / 863.3 | 960.1 / 956.5 | 2144.5 / 2181.0 | 1615.7 / 1647.0 |
+| unchanged `ik_attn_part` per call | 32.91 / 38.69 | 50.65 / 49.24 | 44.52 / 41.76 | 38.57 / 43.40 |
+| unchanged `ik_attn_merge` per call | 10.39 / 12.14 | 16.90 / 15.60 | 13.98 / 12.97 | 12.47 / 13.79 |
+| sum of decode dispatches per step (ms) | 22.31 / 24.41 | 30.03 / 29.68 | 36.56 / 34.99 | 28.10 / 31.34 |
+
+On Unsloth the kernels this change leaves alone drift by -13% to +6% between
+the binaries, while the attention projections fall by 40% / 31% (37.6 to 22.5,
+36.7 to 25.2 us per call) and the LM head by 25% / 24%. Mainline runs the same
+kernels in both binaries (no call of `ik_mv_bf16_v`), yet every one of them,
+`ik_mv_q8_0` and attention included, read 11% to 63% slower in the new
+binary in both passes. A third mainline series alternating old, new, old,
+new rose monotonically with time (dispatch sum 25.09, 27.91, 28.53, 30.22 ms;
+load average climbing from 8.6 to 24), the second old run slower than the
+first new one, so the gap is within the drift of this machine; there is no
+code difference on that path to explain it. Not resolved under this load:
+rerun on an idle machine. The snapshots name the load (`rustc` up to 354%
+CPU, a browser renderer at 224%), not its timing between runs.
+
+**Decode** (`INKLING_BENCH_WINDOW=64 bench <file> 25 256`, three runs per
+binary interleaved, median):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| decode tok/s (256 steps) | 31.82 | 30.64 | 23.78 | 26.67 |
+| ms per step at pos 89 | 24.19 | 24.95 | 35.68 | 28.89 |
+| ms per step at pos 281 | 33.47 | 33.79 | 42.42 | 39.53 |
+| runs (tok/s) | 33.02, 31.82, 30.08 | 33.52, 24.42, 30.64 | 25.86, 23.52, 23.78 | 30.06, 22.27, 26.67 |
+
+Unsloth's new runs beat the old run next to them in two rounds of three, and
+its median step is lower at both positions; mainline, whose decode is
+unchanged, moves only within the run-to-run spread. Warm prefill (one run
+each, the BF16 products being candle's in both binaries) swung with the load
+in both directions (25 tokens best repeat: M 0.569 / 0.472 s, U 0.418 / 0.467
+s; 256 tokens best repeat: M 53.0 / 28.0 tok/s, U 46.1 / 59.4 tok/s, old / new) and says
+nothing about this change.
+
+**Tolerance** (Step 4). Five runs gave the same figures each time: worst
+4.963e-8 (2304 x 2304, one token), then 4.957e-8 (9 x 4608, two tokens, weight
+offset 8), 4.866e-8 (201 x 2308, three tokens, offsets 8/4), 4.405e-8,
+4.330e-8, 3.977e-8 (the main case, 64 x 2304, two tokens), and 0 for 1 x 4 and
+8 x 2304; `TOL_MV_BF16_V` is 1.0e-7. A block of three tokens equals three
+one-token calls bit for bit
+(`the_vectorised_bf16_matvec_over_tokens_equals_one_call_per_token`). The
+ten source mutations each miss by more than 30000x the gate:
+
+| mutation | case | mutated rel_rms |
+|---|---|---|
+| the fourth value of every load dropped | main | 2.505e-1 |
+| the first two values of every load swapped | main | 8.282e-1 |
+| the last `ushort4` of every row dropped | main | 3.069e-3 |
+| rows read at a stride one `ushort4` short | main | 1.340e0 |
+| lane 0's partial written without the simdgroup sum | main | 9.688e-1 |
+| the second row of each simdgroup never written | main | 7.022e-1 |
+| the last row of a partial threadgroup never written | tail (201 rows) | 9.165e-2 |
+| the four simdgroups of a threadgroup share their rows | main | 8.592e-1 |
+| every token writes token 0's output | main | 7.322e-1 |
+| every token reads token 0's input | main | 2.486e-1 |
+
+`the_bf16_matvec_matches_the_widened_scalar_one` now runs 3070 columns (not
+whole `ushort4`s), so it keeps testing `ik_mv_bf16` under `TOL_MV_BF16`
+(5.374e-8 there).

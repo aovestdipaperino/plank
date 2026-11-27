@@ -1403,3 +1403,40 @@ kernel void ik_ctrl_up_##SUFFIX(                                                
 IK_CTRL_KERNELS(f32, IK_FMT_F32)
 IK_CTRL_KERNELS(bf16, IK_FMT_BF16)
 IK_CTRL_KERNELS(q8, IK_FMT_Q8)
+
+// BF16 rows of k % 4 == 0 columns from an 8-byte aligned weight and a
+// 16-byte aligned input (Spec D): lane l loads one ushort4 at columns
+// 4(l + 32 i), widens it and takes the dot with the input's float4.
+inline float ik_bf16v_dot(device const ushort4 *wr, device const float4 *xr, uint k4, uint lane) {
+    float acc = 0.0f;
+    for (uint i = lane; i < k4; i += 32) {
+        const ushort4 h = wr[i];
+        acc += dot(float4(ik_bf16(h.x), ik_bf16(h.y), ik_bf16(h.z), ik_bf16(h.w)), xr[i]);
+    }
+    return acc;
+}
+
+// Two rows per simdgroup, four simdgroups (8 rows) per threadgroup; grid y
+// is the token.
+kernel void ik_mv_bf16_v(
+    device const ushort4 *w [[buffer(0)]],
+    device const float4 *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMv &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint k4 = p.k / 4;
+    device const float4 *xr = x + (ulong)tg.y * (p.x_stride / 4);
+    for (uint rr = 0; rr < 2; ++rr) {
+        const uint row = (tg.x * 4 + sg) * 2 + rr;
+        if (row >= p.n) {
+            return;
+        }
+        const float acc = simd_sum(ik_bf16v_dot(w + (ulong)row * k4, xr, k4, lane));
+        if (lane == 0) {
+            y[(ulong)tg.y * p.y_stride + row] = acc;
+        }
+    }
+}
