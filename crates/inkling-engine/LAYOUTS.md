@@ -688,6 +688,21 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T6-fusion | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T7-router-head | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T7-fix | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+| T8-f16-off (default f32 cache) | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+| T8-f16 (`INKLING_KV_F16=1`, own gates; **router-pick gates FAIL**) | 6.382e-2 / 1.507e-1 | 2.055e-2 / 2.059e-1 | 7.866e-2 | 0 differing | 2.055e-2, no argmax flips | 3.182e-2 | 3.355e-5 / 0 / 8.358e-6, 0 | 6.056e-3 / 0 / 1.018e-5, 0 |
+
+`T8-f16-off` (`spec_d_gates.sh T8-f16-off all`, this tree with the variable
+unset): all twelve gates passed and all 37 figure lines of the console equal
+T7-fix's (decode tok/s aside), the router-pick gates (0 of 3024 differing,
+gaps 1.580e-6 / 4.277e-6) and the three prefill gates included. The lib
+digests (f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325, prefill-then-decode
+2c862b93ea2b90cf) are unchanged. Logs: `/tmp/spec-d/gates-T8-f16-off`.
+
+`T8-f16` is the f16 set (`spec_d_gates.sh T8-f16 f16`, run twice with the
+same figures to the printed digit; logs `/tmp/spec-d/gates-T8-f16`,
+`/tmp/spec-d/gates-T8-f16-run2`). Its logits and state figures are against
+the f32 scalar and sit behind their own `_F16` gates. The two router-pick
+gates fail under f16, see "Optional f16 K/V cache".
 
 From T7-fix on, the `all` set has twelve gates. The two new ones are the
 decode router-pick gates: no pick differs from the scalar's over the 3024
@@ -782,6 +797,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | T5-bf16v | 30.64 | 26.67 | 24.95 / 28.89 | 33.79 / 39.53 | 0.472 / 0.467 | 28.0 / 59.4 | NOT QUIET (load 7-17); A/B against 2841bd4 in "T5-bf16v: vectorised BF16 matvec, A/B" (prefill one run each) |
 | T6-fusion | 33.03 | 23.75 | 23.73 / 43.85 | 31.55 / 44.38 | 0.438 / 0.399 | 53.4 / 68.1 | NOT QUIET (load 12-37); not from `spec_d_bench.sh`: from the A/B script `/tmp/spec-d/ab-T6-fusion/ab.sh` against 8b4f34f (decode median of three interleaved rounds, prefill one run each), see "T6-fusion: conv ping-pong, fused projections, fewer copies, A/B"; `spec_d_prof.sh T6-fusion` was not run |
 | T7-router-head | n/a | n/a | M 21.82 / U 25.53 (median of 3, new) | M 28.77 / U 30.18 | not resolved, see below | not run | NOT QUIET (load 5.7-7.5); not from `spec_d_bench.sh`: A/B script `/tmp/spec-d/ab-T7-router-head/ab.sh` against 9045ce0, see "T7-router-head: wide router matvec, BF16 head, A/B" |
+| f16 cache (T8, `INKLING_KV_F16=1`) | 24.67 (off 25.60) | 22.17 (off 21.15) | 34.64 / 38.67 (off 28.53 / 37.52) | 44.36 / 45.55 (off 40.54 / 46.32) | not run | not run | NOT QUIET (load 11 rising to 283): no difference resolved; 1023-step window at pos 985 M 37.25 / U 46.54 (off 41.77 / 44.03). One binary, off and on interleaved, see "Optional f16 K/V cache" |
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
@@ -1458,6 +1474,76 @@ lost overlap may absorb part of the expected gain. Logs and script:
 **Gates** (`spec_d_gates.sh T7-fix all`): all twelve passed, every figure
 equal to T7-router-head's to the printed digit (decode tok/s aside, as it
 moves with load). Logs: `/tmp/spec-d/gates-T7-fix`.
+
+#### Optional f16 K/V cache
+
+`INKLING_KV_F16=1` makes every `MetalBackend::new` (and
+`InklingModel::session`) keep K and V in f16. The variable is read once per
+process, when the first backend is built (`KvType::from_env`); there is no
+Rust switch apart from `MetalBackend::new_with_kv`. The default stays f32,
+and with the variable unset every figure is unchanged (`T8-f16-off`
+above). Only K and V round. The conv history, its snapshots and checkpoints,
+and every other state stay f32, so truncation replays as before. `kv_bytes`
+and the device-fit check count 2 bytes per value under f16 (196,608 bytes
+per position on the real model, half of f32), and a K clip past 65504 is
+refused at build. The decode graph runs the conv, clip and V norm on f32 rows
+in a scratch buffer, then rounds each row into the cache (`ik_to_f16`, round
+to nearest even, bit-equal to the host's `half` and to candle's cast, which
+the prefill uses). Attention reads halves through `ik_attn_part_h`, the
+f32 kernel's arithmetic on widened values.
+
+**Kernel gates** (unchanged f32 gates; `kernels::tests`): the f16 attention
+against the scalar over the same rounded keys reads 4.237e-7 (12 queries at
+290, several splits, 2-aligned offsets) and at most 4.721e-7 over the seven
+shape cases, inside `TOL_ATTN_SPLIT` 1.1e-6. The 10001-key case reads
+1.921e-7 against the f64 reference over rounded keys, inside
+`TOL_ATTN_SPLIT_F64` 3.2e-7. A query's bits do not depend on the block
+(asserted for f16). The rounding itself, f16 attention against the f32 keys,
+reads 3.428e-5, gate `TOL_ATTN_F16` 7.0e-5. `ik_to_f16` is exact. New
+mutations: `to_f16` halving (5.000e-1) and reading a neighbour (1.685e0),
+f16 V read from the K cache (4.994e0). Each fails its gate by far more
+than 10x.
+
+**Tiny model** (`metalbackend::tests`, five runs, identical): f16 graph
+against the f32 scalar, logits 6.974e-3, K/V and conv 2.789e-3, prefill then
+decode 4.428e-3, every greedy token equal; gate `TOL_DECODE_F16` 1.4e-2.
+Truncation, f16 against f16: 3.508e-5, gate `TOL_TRUNCATE_F16` 7.0e-5. The
+K/V row mutation reads 1.611e0 on an f16 cache, so the looser gate still
+sees the write site.
+
+**Real files, the exact gates.** Tokens hold on this prompt. Mainline gives
+64/64 greedy tokens equal to llama.cpp's, unsloth has no argmax flip against
+its scalar, and every truncation keeps its argmax. **The two decode
+router-pick gates fail under f16:** 608 of 3024 `(slot, step)` picks differ
+from the f32 scalar's on mainline (first at step 6, 8th-9th gaps up to
+about 1.3e-2), and 44 of 3024 on unsloth (first at step 23). A per-slot
+diagnostic run (not committed) shows the mechanism. The slots before the
+first flip carry K/V errors equal to the f16 rounding alone (about 2.1e-4,
+against about 1e-6 for the f32 cache). A slot past a flipped pick drifts by
+up to about 1e0 at single positions (mainline position 34, unsloth 77): a
+different expert, not an accumulating rounding. The pick gates have no f16
+twin and were not loosened. The f16 cache therefore fails its gate set, and
+the default stays f32.
+
+**Real files, the f16 logits and state gates**, flip-dominated (two runs,
+identical): mainline logits 6.382e-2, state 1.507e-1 (gates 1.3e-1 and
+3.0e-1). Unsloth gives 2.055e-2 and 2.059e-1 (gates 4.1e-2 and 4.1e-1).
+The decode test's truncate(70) reads 3.825e-5 (gate 7.7e-5). Session
+truncations: mainline 3.355e-5 / 0 / 8.358e-6, 0 (gate 6.7e-5); unsloth
+6.056e-3 / 0 / 1.018e-5, 0 (gate 1.2e-2; its truncate(37) is probably a pick
+flip in the replay, not verified). These hold for one prompt only, since
+another may flip more picks. Mainline's llama.cpp top-32 figure reads 7.866e-2
+under f16 against 9.822e-2 on the f32 cache: an observation, not explained
+here.
+
+**Speed** (NOT QUIET: load average 11 at the start, rising to 283; one
+release `bench`, variable off then on per file, three interleaved rounds,
+`/tmp/spec-d/ab-T8-f16`). No difference is resolved. Median decode tok/s
+over 256 steps, off / on: M 25.60 / 24.67, U 21.15 / 22.17. Over 1023 steps:
+M 26.67 / 26.67, U 23.07 / 22.02. Window at pos 985: M 41.77 / 37.25 ms, U
+44.03 / 46.54 ms. The attention, the only reader of the cache, cost about
+2.25 ms per step near position 300 (T3), so halving its bytes cannot save
+more than about a millisecond there. That is below this run's noise.
 
 ### Notes for verify (D2)
 

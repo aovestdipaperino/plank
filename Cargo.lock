@@ -3398,6 +3398,7 @@ dependencies = [
  "candle-core",
  "candle-metal-kernels",
  "flint-engine",
+ "half",
  "objc2",
  "objc2-foundation",
  "objc2-metal",

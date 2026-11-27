@@ -31,6 +31,28 @@ use inkling_engine::weights::Weights;
 /// `TOL_LOGITS`); gate about 2x. Flip-dominated, as there.
 const TOL_PREFILL_REAL: f64 = 6.0e-2;
 
+/// Whether this run's sessions keep an f16 K/V cache (`INKLING_KV_F16=1`,
+/// `spec_d_gates.sh <label> f16`). The f16 runs have their own logits and
+/// state gates below; the token gates are the same. The prefill-set tests
+/// build an f32 `DevState` of their own and are not part of the f16 set.
+fn kv_f16() -> bool {
+    std::env::var("INKLING_KV_F16").as_deref() == Ok("1")
+}
+
+/// The cache type a session built here must have, so an f16 gate never
+/// measures an f32 run (or the reverse).
+fn check_kv(b: &inkling_engine::metalbackend::MetalBackend<'_>) {
+    use inkling_engine::prefill::KvType;
+    let want = if kv_f16() { KvType::F16 } else { KvType::F32 };
+    assert_eq!(b.state().kv, want, "the backend's K/V cache type");
+    println!("K/V cache: {want:?}");
+}
+
+/// `f16` when this run keeps an f16 cache, else `f32`.
+fn tol(f32_: f64, f16: f64) -> f64 {
+    if kv_f16() { f16 } else { f32_ }
+}
+
 fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -240,6 +262,7 @@ fn decode_routes_match_the_scalar(var: &str) {
     let c = &w.cfg;
     let steps = g.generated.len();
     let mut m = Session::new(MetalBackend::new(&f, c, 128).unwrap()).unwrap();
+    check_kv(m.backend());
     let mut l = m.prefill(&g.prompt_tokens).unwrap().to_vec();
     // ours[step - 1][slot]: decode step `step` (1..steps) feeds the token
     // at position prompt.len() + step - 1
@@ -385,6 +408,22 @@ const TOL_METAL_TOP32: f64 = 2.0e-1;
 /// `TOL_UNSLOTH_LOGITS` measurement; no argmax flip.
 const TOL_UNSLOTH_METAL_VS_SCALAR: f64 = 2.8e-6;
 
+// The f16 cache's own gates (`INKLING_KV_F16=1`), each ~2x its figure in
+// `spec_d_gates.sh T8-f16 f16` (M5 Max, 2026-11-27, release); flip-dominated
+// as `decode_oracle.rs`'s f16 gates (router picks differ from the scalar's
+// under f16, and the router-pick gates below fail with it; LAYOUTS.md
+// "Optional f16 K/V cache"). The token and pick gates have no f16 twin.
+
+/// Unsloth Metal f16 against the f32 scalar session: measured 2.055e-2
+/// (step 63), no argmax flip.
+const TOL_UNSLOTH_METAL_VS_SCALAR_F16: f64 = 4.1e-2;
+/// Mainline truncations, f16 against f16: measured 3.355e-5 (37), 0 (64),
+/// 8.358e-6 (70), 0 (65 then decode).
+const TOL_TRUNCATE_MAINLINE_F16: f64 = 6.7e-5;
+/// Unsloth: measured 6.056e-3 (37; likely a pick flip in the replay, not
+/// verified), 0 (64), 1.018e-5 (70), 0 (65 then decode).
+const TOL_TRUNCATE_UNSLOTH_F16: f64 = 1.2e-2;
+
 /// Mainline truncate-and-continue against the uninterrupted Metal run:
 /// measured 3.935e-7 (truncate 37), 0 (truncate 64: the replay is the same
 /// 64-token prefill chunk as the uninterrupted run), 2.290e-7 (truncate 70).
@@ -411,6 +450,7 @@ fn model(var: &str) -> InklingModel {
 /// returns the mean wall time of a decode step in ms.
 fn metal_greedy(m: &InklingModel, prompt: &[i32]) -> (Vec<i32>, Vec<Vec<f32>>, f64) {
     let mut s = m.session(128).unwrap();
+    check_kv(s.backend());
     let mut l = s.prefill(prompt).unwrap().to_vec();
     let (mut toks, mut all) = (Vec::new(), Vec::new());
     let t0 = std::time::Instant::now();
@@ -487,7 +527,11 @@ fn unsloth_metal_greedy_equals_unsloth_scalar_greedy() {
         "unsloth Metal vs scalar worst {:.3e} at step {}",
         worst.0, worst.1
     );
-    assert!(worst.0 <= TOL_UNSLOTH_METAL_VS_SCALAR, "{:.3e}", worst.0);
+    assert!(
+        worst.0 <= tol(TOL_UNSLOTH_METAL_VS_SCALAR, TOL_UNSLOTH_METAL_VS_SCALAR_F16),
+        "{:.3e}",
+        worst.0
+    );
 }
 
 /// Unsloth compared against mainline on Metal, as Task 7 did in scalar.
@@ -535,6 +579,7 @@ fn truncation(var: &str, tol: f64) {
     );
     let want = {
         let mut base = m.session(128).unwrap();
+        check_kv(base.backend());
         base.prefill(&seq).unwrap().to_vec()
     };
     let mut worst = 0f64;
@@ -596,7 +641,10 @@ fn metal_truncation_on_the_real_file() {
     if metal().is_none() {
         return;
     }
-    truncation("INKLING_MAINLINE_GGUF", TOL_TRUNCATE_MAINLINE);
+    truncation(
+        "INKLING_MAINLINE_GGUF",
+        tol(TOL_TRUNCATE_MAINLINE, TOL_TRUNCATE_MAINLINE_F16),
+    );
 }
 
 #[test]
@@ -605,5 +653,8 @@ fn metal_truncation_on_the_unsloth_file() {
     if metal().is_none() {
         return;
     }
-    truncation("INKLING_UNSLOTH_GGUF", TOL_TRUNCATE_UNSLOTH);
+    truncation(
+        "INKLING_UNSLOTH_GGUF",
+        tol(TOL_TRUNCATE_UNSLOTH, TOL_TRUNCATE_UNSLOTH_F16),
+    );
 }

@@ -1575,3 +1575,37 @@ kernel void ik_mv_wide_bf16(
     threadgroup float part[8];
     ik_mv_wide_at<IK_FMT_BF16>(w, x, y, p, tg, tid2.x, sg, lane, part);
 }
+
+// The split attention over an f16 K/V cache (Spec D, optional): the same
+// arithmetic, each key and value widened to f32 as it is read.
+kernel void ik_attn_part_h(
+    device const float *q [[buffer(0)]],
+    device const half *k [[buffer(1)]],
+    device const half *v [[buffer(2)]],
+    device const float *r [[buffer(3)]],
+    device const float *sinks [[buffer(4)]],
+    device const float *table [[buffer(5)]],
+    device float *part [[buffer(6)]],
+    constant IkAttnS &p [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tm[4];
+    threadgroup float tl[4];
+    threadgroup float to[4 * IK_ATTN_MAX_HD];
+    ik_attn_part_at<half>(q, k, v, r, sinks, table, part, p, tg, sg, lane, tm, tl, to);
+}
+
+// y[i] = half(x[i]) (round to nearest even), for writing K/V rows into an
+// f16 cache.
+kernel void ik_to_f16(
+    device const float *x [[buffer(0)]],
+    device half *y [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i < n) {
+        y[i] = half(x[i]);
+    }
+}

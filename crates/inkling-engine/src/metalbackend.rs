@@ -8,34 +8,49 @@ use objc2_metal::MTLDevice as _;
 use crate::config::InklingConfig;
 use crate::decode::DecodeGraph;
 use crate::devweights::DevModel;
-use crate::prefill::{DevState, PrefillModel};
+use crate::prefill::{DevState, KvType, PrefillModel};
 use crate::reflayer0::{GgufSource, embed_rows};
 use crate::session::Backend;
 use crate::state::ConvSnapshot;
 use crate::{Result, err};
 
+/// The largest finite f16.
+const F16_MAX: f32 = 65504.0;
+
 /// The K/V cache a session of `cap` positions allocates up front.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvBytes {
-    /// One slot's K (or V) buffer: `cap * kv_heads * head_dim * 4`.
+    /// One slot's K (or V) buffer: `cap * kv_heads * head_dim * b`, `b`
+    /// the bytes per cached value (4, or 2 for an f16 cache).
     pub per_buffer: u64,
     /// Every slot's K and V: `cap * per_position`.
     pub total: u64,
-    /// `slots * 2 * kv_heads * head_dim * 4`: 393,216 bytes on
-    /// Inkling-2-Mini (48 slots, 8 KV heads of 128, f32).
+    /// `slots * 2 * kv_heads * head_dim * b`: 393,216 bytes on
+    /// Inkling-2-Mini (48 slots, 8 KV heads of 128, f32), 196,608 f16.
     pub per_position: u64,
 }
 
-/// The K/V bytes of a `cap`-position cache, every product checked.
+/// The K/V bytes of a `cap`-position cache of this process's cache type
+/// (`KvType::from_env`: f32, or f16 with `INKLING_KV_F16=1`, which halves
+/// it), every product checked. [`MetalBackend::new`] sizes its cache the
+/// same way.
 ///
 /// # Errors
 /// A product that overflows `u64` (a hostile config or `cap`).
 pub fn kv_bytes(c: &InklingConfig, cap: usize) -> Result<KvBytes> {
+    kv_bytes_for(c, cap, KvType::from_env())
+}
+
+/// [`kv_bytes`] for an explicit cache element type.
+///
+/// # Errors
+/// A product that overflows `u64`.
+pub fn kv_bytes_for(c: &InklingConfig, cap: usize, kv: KvType) -> Result<KvBytes> {
     let overflow = || err(format!("a K/V cache of {cap} positions overflows"));
     let w = |n: usize| u64::try_from(n).map_err(|_| overflow());
     let row = w(c.kv_heads)?
         .checked_mul(w(c.head_dim)?)
-        .and_then(|n| n.checked_mul(4))
+        .and_then(|n| n.checked_mul(u64::try_from(kv.bytes()).ok()?))
         .ok_or_else(overflow)?;
     let per_position = row
         .checked_mul(2)
@@ -91,11 +106,29 @@ pub struct MetalBackend<'a> {
 }
 
 impl<'a> MetalBackend<'a> {
+    /// A backend whose K/V cache has this process's cache type
+    /// (`KvType::from_env`: f32 unless `INKLING_KV_F16=1`, read once when
+    /// the first backend is built).
+    ///
     /// # Errors
     /// No Metal device, `cap` outside the trained context, or a weight or
     /// device failure.
     pub fn new(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
-        Self::build(file, cfg, cap, false)
+        Self::build(file, cfg, cap, false, KvType::from_env())
+    }
+
+    /// [`Self::new`] with an explicit K/V cache type.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and for an f16 cache a K clip threshold past f16's
+    /// range (the cached K values would not fit).
+    pub fn new_with_kv(
+        file: &'a GgufFile,
+        cfg: &InklingConfig,
+        cap: usize,
+        kv: KvType,
+    ) -> Result<Self> {
+        Self::build(file, cfg, cap, false, kv)
     }
 
     /// [`Self::new`] with the decode graph's weights copied tensor by
@@ -104,10 +137,24 @@ impl<'a> MetalBackend<'a> {
     /// # Errors
     /// As [`Self::new`].
     pub fn new_copied(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
-        Self::build(file, cfg, cap, true)
+        Self::build(file, cfg, cap, true, KvType::from_env())
     }
 
-    fn build(file: &'a GgufFile, cfg: &InklingConfig, cap: usize, copied: bool) -> Result<Self> {
+    fn build(
+        file: &'a GgufFile,
+        cfg: &InklingConfig,
+        cap: usize,
+        copied: bool,
+        kv: KvType,
+    ) -> Result<Self> {
+        // every cached K head row has an L2 norm of at most `qk_clip`, so no
+        // value past it; V rows are RMS-normed (at most sqrt(head_dim))
+        if kv == KvType::F16 && (!cfg.qk_clip.is_finite() || cfg.qk_clip.abs() > F16_MAX) {
+            return Err(err(format!(
+                "an f16 K/V cache cannot hold keys clipped at {}: past f16's {F16_MAX}",
+                cfg.qk_clip
+            )));
+        }
         let dev = Device::new_metal(0).map_err(|e| err(format!("no Metal device: {e}")))?;
         let Device::Metal(md) = &dev else {
             return Err(err("Device::new_metal returned another device"));
@@ -119,8 +166,8 @@ impl<'a> MetalBackend<'a> {
             max_buffer: u64::try_from(raw.maxBufferLength()).unwrap_or(u64::MAX),
             working_set: raw.recommendedMaxWorkingSetSize(),
         };
-        check_kv_fits(&kv_bytes(cfg, cap)?, &limits)?;
-        let state = DevState::new(cfg, cap, &dev)?;
+        check_kv_fits(&kv_bytes_for(cfg, cap, kv)?, &limits)?;
+        let state = DevState::new_kv(cfg, cap, &dev, kv)?;
         let model = if copied {
             DevModel::new_copied(file, cfg, md)?
         } else {
@@ -246,6 +293,20 @@ mod tests {
     /// against Metal, only the replay's kernels differ): measured 9.368e-7
     /// (worst of positions 1, 63, 64, 70).
     const TOL_TRUNCATE_TINY: f64 = 2.0e-6;
+
+    // The f16 cache's own gates (f16 K/V against the f32 scalar); the f32
+    // gates above never move. Identical over five runs on one Apple GPU (M5
+    // Max), 2026-11-27; each gate ~2x.
+
+    /// Graph only over 70 positions on an f16 cache against the f32 scalar:
+    /// measured logits 6.974e-3, K/V and conv 2.789e-3; prefill then nine
+    /// steps 4.428e-3; the row-before mutation's unmutated run 6.340e-3.
+    /// The rounding of every cached value (relative 2^-11), not summation
+    /// order, so about 1000x `TOL_DECODE_F32`. Tokens stay equal (asserted).
+    const TOL_DECODE_F16: f64 = 1.4e-2;
+    /// Truncate then continue on an f16 cache against its own uninterrupted
+    /// f16 run: measured 3.508e-5 (worst of positions 1, 63, 64, 70).
+    const TOL_TRUNCATE_F16: f64 = 7.0e-5;
 
     fn argmax(v: &[f32]) -> usize {
         v.iter()
@@ -758,22 +819,166 @@ mod tests {
         println!("truncate then continue vs uninterrupted, worst {worst:.3e}");
     }
 
+    /// The graph over an f16 cache against the scalar session (logits,
+    /// greedy tokens and state), a prefill then decode on it, and a
+    /// truncation on it against its own uninterrupted run.
+    #[test]
+    fn an_f16_cache_tracks_the_scalar_and_truncates_consistently() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let f16 = |cap| {
+            let b = MetalBackend::new_with_kv(&file, &c, cap, KvType::F16).unwrap();
+            assert_eq!(b.state().kv, KvType::F16);
+            assert!(
+                b.state()
+                    .k
+                    .iter()
+                    .chain(&b.state().v)
+                    .all(|t| t.dtype() == candle_core::DType::F16)
+            );
+            assert!(
+                b.state()
+                    .conv
+                    .iter()
+                    .flatten()
+                    .all(|t| t.dtype() == candle_core::DType::F32)
+            );
+            Session::new(b).unwrap()
+        };
+        let mut m = f16(128);
+        let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let mut sref = Session::new(RefBackend::new(r, 128).unwrap()).unwrap();
+        let mut worst = 0f64;
+        for (p, t) in seq(70).into_iter().enumerate() {
+            let a = m.decode_step(t).unwrap().to_vec();
+            let b = sref.decode_step(t).unwrap().to_vec();
+            worst = worst.max(rel_rms(&a, &b));
+            assert_eq!(argmax(&a), argmax(&b), "f16 cache: greedy token at {p}");
+        }
+        let es = state_err(&m, &sref);
+        println!(
+            "f16 cache vs scalar over 70 positions: worst logits {worst:.3e}, K/V and conv {es:.3e}"
+        );
+        assert!(worst <= TOL_DECODE_F16, "{worst:.3e}");
+        assert!(es <= TOL_DECODE_F16, "state {es:.3e}");
+        // a prefill then graph steps on an f16 cache
+        let mut m = f16(64);
+        let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+        let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
+        let prompt = [3, 1, 4, 1, 5];
+        let mut pw = rel_rms(m.prefill(&prompt).unwrap(), sref.prefill(&prompt).unwrap());
+        for t in seq(9) {
+            let a = m.decode_step(t).unwrap().to_vec();
+            let b = sref.decode_step(t).unwrap().to_vec();
+            pw = pw.max(rel_rms(&a, &b));
+            assert_eq!(argmax(&a), argmax(&b), "f16 prefill then decode");
+        }
+        println!("f16 cache prefill then decode vs scalar: worst {pw:.3e}");
+        assert!(pw <= TOL_DECODE_F16, "{pw:.3e}");
+        let all = seq(80);
+        let want = f16(128).prefill(&all).unwrap().to_vec();
+        let mut tw = 0f64;
+        for p in [1usize, 63, 64, 70] {
+            let mut a = f16(128);
+            a.prefill(&all[..75]).unwrap();
+            a.truncate(p).unwrap();
+            let got = a.prefill(&all[p..]).unwrap().to_vec();
+            tw = tw.max(rel_rms(&got, &want));
+            assert_eq!(argmax(&got), argmax(&want), "f16 truncate({p})");
+        }
+        println!("f16 truncate then continue: worst {tw:.3e}");
+        assert!(tw <= TOL_TRUNCATE_F16, "{tw:.3e}");
+    }
+
+    /// The K/V write site is seen on an f16 cache too: the row-before
+    /// mutation moves the f16 gate by more than 10x, and the graph refuses a
+    /// state whose tensors are not of its cache type, a clip past f16's
+    /// range, and a cache type mixed up with the tensors'.
+    #[test]
+    fn an_f16_cache_sees_its_write_site_and_refuses_what_it_cannot_hold() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let run = |mutation: Option<Mutation>| {
+            let b = MetalBackend::new_with_kv(&file, &c, 64, KvType::F16).unwrap();
+            let mut m = Session::new(b).unwrap();
+            let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+            let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
+            m.prefill(&[3, 1, 4, 1, 5]).unwrap();
+            sref.prefill(&[3, 1, 4, 1, 5]).unwrap();
+            *m.backend().graph().mutation.lock().unwrap() = mutation;
+            let mut worst = 0f64;
+            for t in seq(9) {
+                let a = m.decode_step(t).unwrap().to_vec();
+                let b = sref.decode_step(t).unwrap().to_vec();
+                worst = worst.max(rel_rms(&a, &b));
+            }
+            worst.max(state_err(&m, &sref))
+        };
+        let clean = run(None);
+        let bad = run(Some(Mutation::KvRowBefore));
+        println!("f16 cache: unmutated {clean:.3e}, KvRowBefore (mutated) {bad:.3e}");
+        assert!(clean <= TOL_DECODE_F16, "{clean:.3e}");
+        assert!(
+            bad.is_nan() || bad > 10.0 * TOL_DECODE_F16,
+            "the f16 gate {TOL_DECODE_F16:.1e} cannot see the K/V row ({bad:.3e})"
+        );
+        let mut huge = c.clone();
+        huge.qk_clip = 1.0e5;
+        let e = MetalBackend::new_with_kv(&file, &huge, 8, KvType::F16).unwrap_err();
+        assert!(e.0.contains("f16"), "{e}");
+        assert!(MetalBackend::new_with_kv(&file, &huge, 8, KvType::F32).is_ok());
+        let mut b = MetalBackend::new_with_kv(&file, &c, 8, KvType::F32).unwrap();
+        let row = vec![0.0; c.hidden];
+        b.state.kv = KvType::F16;
+        let e = b.graph.step(&mut b.state, &row).unwrap_err();
+        assert!(e.0.contains("another dtype"), "{e}");
+        assert_eq!(b.state.pos, 0);
+    }
+
     #[test]
     fn kv_bytes_are_counted_per_position_and_refused_past_the_device() {
         let mut c = tiny_model_cfg();
-        let kv = kv_bytes(&c, 10).unwrap();
+        let kv = kv_bytes_for(&c, 10, KvType::F32).unwrap();
         let row = (c.kv_heads * c.head_dim * 4) as u64;
         assert_eq!(kv.per_buffer, row * 10);
         assert_eq!(kv.per_position, row * 2 * c.slots as u64);
         assert_eq!(kv.total, kv.per_position * 10);
+        // an f16 cache: exactly half of every figure
+        let h = kv_bytes_for(&c, 10, KvType::F16).unwrap();
+        assert_eq!(
+            (h.per_buffer * 2, h.per_position * 2, h.total * 2),
+            (kv.per_buffer, kv.per_position, kv.total)
+        );
+        // `kv_bytes` is this process's cache type, as `MetalBackend::new`
+        assert_eq!(
+            kv_bytes(&c, 10).unwrap(),
+            kv_bytes_for(&c, 10, KvType::from_env()).unwrap()
+        );
         // the real model's shape: 48 slots, 8 KV heads of 128
         (c.slots, c.kv_heads, c.head_dim) = (48, 8, 128);
-        let real = kv_bytes(&c, 1_048_576).unwrap();
+        let real = kv_bytes_for(&c, 1_048_576, KvType::F32).unwrap();
         assert_eq!(real.per_position, 393_216);
         assert_eq!(real.total, 393_216 * 1_048_576);
-        assert!(kv_bytes(&c, usize::MAX).is_err(), "cap * row overflows");
+        let real_h = kv_bytes_for(&c, 1_048_576, KvType::F16).unwrap();
+        assert_eq!(real_h.per_position, 196_608);
+        for kv in [KvType::F32, KvType::F16] {
+            assert!(
+                kv_bytes_for(&c, usize::MAX, kv).is_err(),
+                "cap * row overflows"
+            );
+        }
         c.kv_heads = usize::MAX;
-        assert!(kv_bytes(&c, 1).is_err(), "the row overflows");
+        for kv in [KvType::F32, KvType::F16] {
+            assert!(kv_bytes_for(&c, 1, kv).is_err(), "the row overflows");
+        }
         let lim = DeviceLimits {
             max_buffer: 100,
             working_set: 1000,

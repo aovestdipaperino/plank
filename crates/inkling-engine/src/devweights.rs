@@ -462,6 +462,28 @@ pub fn tensor_at(t: &Tensor) -> Result<(Buffer, usize)> {
     Ok((m.buffer().clone(), layout.start_offset() * 4))
 }
 
+/// A contiguous f32 or f16 Metal tensor's buffer and the byte offset its
+/// data starts at (a K/V cache of either type). The caller keeps the tensor
+/// alive while the buffer is used.
+///
+/// # Errors
+/// Another dtype, not contiguous, or not on Metal.
+pub fn tensor_bytes_at(t: &Tensor) -> Result<(Buffer, usize)> {
+    let unit = match t.dtype() {
+        DType::F32 => 4,
+        DType::F16 => 2,
+        d => return Err(err(format!("decode graph: a state tensor of dtype {d:?}"))),
+    };
+    if !t.is_contiguous() {
+        return Err(err("decode graph: a state tensor is not contiguous"));
+    }
+    let (store, layout) = t.storage_and_layout();
+    let Storage::Metal(m) = &*store else {
+        return Err(err("decode graph: a state tensor is not on Metal"));
+    };
+    Ok((m.buffer().clone(), layout.start_offset() * unit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +547,38 @@ mod tests {
         assert!(tensor_at(&t.to_dtype(DType::F16).unwrap()).is_err(), "f16");
         let cpu = Tensor::zeros((2, 2), DType::F32, &candle_core::Device::Cpu).unwrap();
         assert!(tensor_at(&cpu).is_err(), "on the CPU");
+    }
+
+    #[test]
+    fn tensor_bytes_at_gives_byte_offsets_for_f32_and_f16() {
+        let Some(g) = Gpu::new() else { return };
+        let d = candle_core::Device::Metal(g.dev.clone());
+        let t = Tensor::arange(0f32, 12.0, &d)
+            .unwrap()
+            .reshape((3, 4))
+            .unwrap();
+        let h = t.to_dtype(DType::F16).unwrap();
+        d.synchronize().unwrap();
+        let f_rows = t.narrow(0, 1, 2).unwrap();
+        let h_rows = h.narrow(0, 1, 2).unwrap();
+        assert_eq!(tensor_bytes_at(&f_rows).unwrap().1, 16);
+        assert_eq!(tensor_bytes_at(&h_rows).unwrap().1, 8);
+        let (b, off) = tensor_bytes_at(&h_rows).unwrap();
+        // the halves at that byte offset are rows 1 and 2
+        let raw = read_f32(&b, 0, 6).unwrap();
+        let bytes: Vec<u8> = raw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let got: Vec<f32> = bytes[off..off + 16]
+            .chunks(2)
+            .map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        assert_eq!(got, vec![4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]);
+        assert!(tensor_bytes_at(&h.t().unwrap()).is_err(), "not contiguous");
+        assert!(
+            tensor_bytes_at(&t.to_dtype(DType::BF16).unwrap()).is_err(),
+            "bf16"
+        );
+        let cpu = Tensor::zeros((2, 2), DType::F16, &candle_core::Device::Cpu).unwrap();
+        assert!(tensor_bytes_at(&cpu).is_err(), "on the CPU");
     }
 
     /// A controller the kernels would refuse (gain and forget of two types)

@@ -61,25 +61,75 @@ pub struct PrefillTrace {
     pub scores: Vec<Vec<Vec<f32>>>,
 }
 
+/// The element type of the K/V cache: f32 (the default) or f16
+/// (`INKLING_KV_F16=1`, optional and gated separately: it fails or passes
+/// its own gates, see LAYOUTS.md "Optional f16 K/V cache"). The conv history
+/// and every other state stay f32.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvType {
+    F32,
+    F16,
+}
+
+impl KvType {
+    /// Bytes per cached value.
+    #[must_use]
+    pub fn bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 => 2,
+        }
+    }
+
+    /// `F16` when `INKLING_KV_F16` is `1`, read once per process: the first
+    /// call (the first backend built) fixes it, and later changes to the
+    /// variable are not seen.
+    #[must_use]
+    pub fn from_env() -> Self {
+        static KV: std::sync::OnceLock<KvType> = std::sync::OnceLock::new();
+        *KV.get_or_init(|| {
+            if std::env::var("INKLING_KV_F16").as_deref() == Ok("1") {
+                Self::F16
+            } else {
+                Self::F32
+            }
+        })
+    }
+}
+
 /// Every slot's KV and conv history as candle tensors, so the prefill
 /// writes them with `slice_set` and the decode graph binds their buffers.
 /// All `cap` rows are kept for every slot (see `state::State`), allocated
-/// up front: `cap * slots * 2 * kv_heads * head_dim * 4` bytes, about
-/// 393 KB per position on the real model (48 slots, 8 kv heads of 128), so
-/// a `Session` sizes `cap` deliberately.
+/// up front: `cap * slots * 2 * kv_heads * head_dim * kv.bytes()` bytes,
+/// about 393 KB per position on the real model with an f32 cache (48
+/// slots, 8 kv heads of 128; half that with f16), so a `Session` sizes
+/// `cap` deliberately. The conv history is always f32.
 #[derive(Debug)]
 pub struct DevState {
     pub pos: usize,
     pub cap: usize,
+    /// The element type of `k` and `v`.
+    pub kv: KvType,
     pub k: Vec<Tensor>,
     pub v: Vec<Tensor>,
     pub conv: Vec<[Tensor; STREAMS]>,
 }
 
 impl DevState {
+    /// [`Self::new_kv`] with an f32 cache.
+    ///
+    /// # Errors
+    /// As [`Self::new_kv`].
+    pub fn new(c: &InklingConfig, cap: usize, dev: &Device) -> Result<Self> {
+        Self::new_kv(c, cap, dev, KvType::F32)
+    }
+
+    /// `kv` is the cache's element type; f16 halves the K/V bytes
+    /// (optional, gated separately).
+    ///
     /// # Errors
     /// `cap` zero or above the trained context, or an allocation failure.
-    pub fn new(c: &InklingConfig, cap: usize, dev: &Device) -> Result<Self> {
+    pub fn new_kv(c: &InklingConfig, cap: usize, dev: &Device, kv: KvType) -> Result<Self> {
         if cap == 0 || cap > c.context_length {
             return Err(err(format!(
                 "a context of {cap} positions is outside 1..={}, the trained context",
@@ -92,9 +142,13 @@ impl DevState {
         let mut k = Vec::with_capacity(c.slots);
         let mut v = Vec::with_capacity(c.slots);
         let mut conv = Vec::with_capacity(c.slots);
+        let kv_dtype = match kv {
+            KvType::F32 => DType::F32,
+            KvType::F16 => DType::F16,
+        };
         for _ in 0..c.slots {
-            k.push(Tensor::zeros((cap, kv_w), DType::F32, dev)?);
-            v.push(Tensor::zeros((cap, kv_w), DType::F32, dev)?);
+            k.push(Tensor::zeros((cap, kv_w), kv_dtype, dev)?);
+            v.push(Tensor::zeros((cap, kv_w), kv_dtype, dev)?);
             let streams = [
                 Tensor::zeros((past, w[0]), DType::F32, dev)?,
                 Tensor::zeros((past, w[1]), DType::F32, dev)?,
@@ -106,6 +160,7 @@ impl DevState {
         Ok(Self {
             pos: 0,
             cap,
+            kv,
             k,
             v,
             conv,
@@ -167,7 +222,8 @@ impl DevState {
         Ok(())
     }
 
-    /// Rows `0..pos` of slot `slot`'s K and V, on the host.
+    /// Rows `0..pos` of slot `slot`'s K and V, on the host, widened to f32
+    /// from an f16 cache.
     ///
     /// # Errors
     /// No such slot, or a device read failure.
@@ -178,8 +234,14 @@ impl DevState {
             .ok_or_else(|| err(format!("no slot {slot}")))?;
         let v = &self.v[slot];
         Ok((
-            k.narrow(0, 0, self.pos)?.flatten_all()?.to_vec1()?,
-            v.narrow(0, 0, self.pos)?.flatten_all()?.to_vec1()?,
+            k.narrow(0, 0, self.pos)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1()?,
+            v.narrow(0, 0, self.pos)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1()?,
         ))
     }
 }
@@ -1043,11 +1105,33 @@ impl<'a> PrefillModel<'a> {
             c.relative_clip,
             tau_t.as_ref(),
         )?;
-        st.k[slot].slice_set(&k.reshape((t_n, kv_w))?.contiguous()?, 0, pos0)?;
-        st.v[slot].slice_set(&v.reshape((t_n, kv_w))?.contiguous()?, 0, pos0)?;
+        // an f32 cache makes both `to_dtype`s no-ops (candle returns the same
+        // tensor); an f16 one rounds this chunk's rows on the way in and
+        // widens every row on the way out, so the chunk attends to the
+        // rounded keys and values a decode step would
+        st.k[slot].slice_set(
+            &k.reshape((t_n, kv_w))?
+                .contiguous()?
+                .to_dtype(st.k[slot].dtype())?,
+            0,
+            pos0,
+        )?;
+        st.v[slot].slice_set(
+            &v.reshape((t_n, kv_w))?
+                .contiguous()?
+                .to_dtype(st.v[slot].dtype())?,
+            0,
+            pos0,
+        )?;
         let kv_n = pos0 + t_n;
-        let k_all = st.k[slot].narrow(0, 0, kv_n)?.reshape((kv_n, kvh, hd))?;
-        let v_all = st.v[slot].narrow(0, 0, kv_n)?.reshape((kv_n, kvh, hd))?;
+        let k_all = st.k[slot]
+            .narrow(0, 0, kv_n)?
+            .to_dtype(DType::F32)?
+            .reshape((kv_n, kvh, hd))?;
+        let v_all = st.v[slot]
+            .narrow(0, 0, kv_n)?
+            .to_dtype(DType::F32)?
+            .reshape((kv_n, kvh, hd))?;
 
         lap.mark("4 clips+kv write", sync)?;
         // bias: the table (plus a zero pad row) gathered by distance, minus the sink

@@ -27,12 +27,12 @@ use candle_core::{DType, Device, MetalDevice, Tensor};
 use candle_metal_kernels::metal::Buffer;
 
 use crate::config::InklingConfig;
-use crate::devweights::{DevLayer, DevModel, tensor_at};
+use crate::devweights::{DevLayer, DevModel, tensor_at, tensor_bytes_at};
 use crate::kernels::{
     ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
-    MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block, attn_part_floats, clip_rows, control,
-    conv_step, ctrl_kernels, ew, kernels, matvec_wide, matvec_wide_kernel, mix, moe_slots,
-    read_f32, rms_norm, route, write_f32, zeros_f32,
+    KvType, MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block, attn_part_floats, clip_rows,
+    control, conv_step, ctrl_kernels, ew, kernels, matvec_wide, matvec_wide_kernel, mix, moe_slots,
+    read_f32, rms_norm, route, to_f16, write_f32, zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::{sigmoid, tau};
@@ -79,6 +79,9 @@ struct Scratch {
     logits: Buffer,
     /// The split attention partials of one query.
     part: Buffer,
+    /// An f16 step's K then V row in f32 (`[2][kv_heads * head_dim]`),
+    /// before each is rounded into the cache.
+    kv32: Buffer,
 }
 
 /// The device buffers of one slot's state: its live K and V, and the spare
@@ -320,6 +323,7 @@ impl DecodeGraph {
             ffn_out: z(h)?,
             logits: z(c.vocab_padded)?,
             part: z(attn_part_floats(1, c.heads, c.head_dim)?)?,
+            kv32: z(2 * kv_w)?,
         };
         let cdev = Device::Metal(dev.clone());
         let past = c.conv_len.saturating_sub(1);
@@ -613,12 +617,17 @@ impl DecodeGraph {
         self.run_step(st, embed, &mut spare)
     }
 
-    /// Every slot's K, V and conv tensors have the graph's shapes.
+    /// Every slot's K, V and conv tensors have the graph's shapes, and K
+    /// and V the state's cache type.
     fn check_shapes(&self, st: &DevState) -> Result<()> {
         let c = &self.cfg;
         let kv_w = c.kv_heads * c.head_dim;
         let past = c.conv_len.saturating_sub(1);
         let w = stream_widths(c);
+        let kv_dtype = match st.kv {
+            KvType::F32 => DType::F32,
+            KvType::F16 => DType::F16,
+        };
         if st.k.len() != c.slots || st.v.len() != c.slots || st.conv.len() != c.slots {
             return Err(err("decode step: a state of another slot count"));
         }
@@ -626,6 +635,9 @@ impl DecodeGraph {
             for t in [&st.k[i], &st.v[i]] {
                 if t.dims2()? != (st.cap, kv_w) {
                     return Err(err(format!("decode step: slot {i} K/V of another shape")));
+                }
+                if t.dtype() != kv_dtype {
+                    return Err(err(format!("decode step: slot {i} K/V of another dtype")));
                 }
             }
             for (j, t) in st.conv[i].iter().enumerate() {
@@ -658,8 +670,8 @@ impl DecodeGraph {
         let bufs: Vec<SlotBufs> = (0..c.slots)
             .map(|i| {
                 Ok(SlotBufs {
-                    k: tensor_at(&st.k[i])?,
-                    v: tensor_at(&st.v[i])?,
+                    k: tensor_bytes_at(&st.k[i])?,
+                    v: tensor_bytes_at(&st.v[i])?,
                     conv: [
                         tensor_at(&spare[i][0])?,
                         tensor_at(&spare[i][1])?,
@@ -683,10 +695,10 @@ impl DecodeGraph {
         if let Some(t) = t0 {
             prof::add("decode step", "2 sync+bind+write", prof::since(t));
         }
-        let pos = st.pos;
+        let (pos, kv) = (st.pos, st.kv);
         prof::set_scope("decode");
         self.q.run(|enc| {
-            self.encode(enc, &bufs, &live, pos)?;
+            self.encode(enc, &bufs, &live, pos, kv)?;
             prof::set_scope("decode");
             Ok(())
         })?;
@@ -718,6 +730,7 @@ impl DecodeGraph {
         bufs: &[SlotBufs],
         live: &[[(Buffer, usize); STREAMS]],
         pos: usize,
+        kv: KvType,
     ) -> Result<()> {
         let (c, k, s, m) = (&self.cfg, &*self.k, &self.s, &self.model);
         let h = c.hidden;
@@ -746,7 +759,7 @@ impl DecodeGraph {
             pass: 0,
         };
         for ip in 0..c.loop_start {
-            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos)?;
+            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos, kv)?;
         }
         self.copy(enc, (&s.cur, 0), (&s.prelude, 0), h)?;
         let prelude_nb = nb;
@@ -792,11 +805,11 @@ impl DecodeGraph {
                     ip,
                     pass,
                 };
-                self.layer(enc, bufs, live, step, &mut nb, pass > 0, pos)?;
+                self.layer(enc, bufs, live, step, &mut nb, pass > 0, pos, kv)?;
             }
         }
         for ip in c.loop_end..c.physical_layers {
-            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos)?;
+            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos, kv)?;
         }
         prof::set_scope("d out mix+norm");
         self.copy(enc, (&s.cur, 0), row(&s.depth, nb, h), h)?;
@@ -862,6 +875,7 @@ impl DecodeGraph {
         nb: &mut usize,
         msgs: bool,
         pos: usize,
+        kv: KvType,
     ) -> Result<()> {
         let (c, k, s) = (&self.cfg, &*self.k, &self.s);
         let l: &DevLayer = &self.model.layers[step.phys];
@@ -980,7 +994,9 @@ impl DecodeGraph {
             (None, None)
         };
         // K and V go through the conv straight into cache row `pos`, where
-        // their clip and norm then run in place
+        // their clip and norm then run in place. An f16 cache: the conv, clip
+        // and norm run on f32 rows in `kv32`, then one rounding each into
+        // cache row `pos` (below, before the attention)
         let kv_row = pos;
         #[cfg(test)]
         let kv_row = if self.mutated(Mutation::KvRowBefore) {
@@ -988,8 +1004,13 @@ impl DecodeGraph {
         } else {
             kv_row
         };
-        let k_at = (&sb.k.0, sb.k.1 + kv_row * kv_w * F);
-        let v_at = (&sb.v.0, sb.v.1 + kv_row * kv_w * F);
+        let (k_at, v_at) = match kv {
+            KvType::F32 => (
+                (&sb.k.0, sb.k.1 + kv_row * kv_w * F),
+                (&sb.v.0, sb.v.1 + kv_row * kv_w * F),
+            ),
+            KvType::F16 => ((&s.kv32, 0), (&s.kv32, kv_w * F)),
+        };
         prof::set_scope("d conv");
         conv_step(
             k,
@@ -1053,6 +1074,11 @@ impl DecodeGraph {
             c.relative_clip,
             t,
         )?;
+        if kv == KvType::F16 {
+            let hb = kv.bytes();
+            to_f16(k, enc, k_at, (&sb.k.0, sb.k.1 + kv_row * kv_w * hb), kv_w)?;
+            to_f16(k, enc, v_at, (&sb.v.0, sb.v.1 + kv_row * kv_w * hb), kv_w)?;
+        }
 
         let extent = if l.swa {
             c.sliding_window
@@ -1082,6 +1108,7 @@ impl DecodeGraph {
             n_rel,
             extent,
             l.swa.then_some(c.sliding_window),
+            kv,
         )?;
 
         // gate, output projection, post conv

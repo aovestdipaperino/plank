@@ -69,6 +69,8 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_mv_multi_bf16", 32),
     ("ik_mv_multi_f32", 32),
     ("ik_mv_multi_bf16_v", 128),
+    ("ik_attn_part_h", 128),
+    ("ik_to_f16", 256),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
@@ -1011,6 +1013,62 @@ fn span(what: &str, at: At<'_>, floats: usize) -> Result<usize> {
         })
 }
 
+/// The K/V cache's element type, defined beside `DevState` (the prefill
+/// builds without the kernels off macOS).
+pub use crate::prefill::KvType;
+
+/// Checks that `bytes` bytes from `at` are `align`-aligned and inside its
+/// buffer; returns the end byte.
+fn span_bytes(what: &str, at: At<'_>, bytes: usize, align: usize) -> Result<usize> {
+    if !at.1.is_multiple_of(align) {
+        return Err(err(format!(
+            "{what} offset {} is not aligned to {align}",
+            at.1
+        )));
+    }
+    bytes
+        .checked_add(at.1)
+        .filter(|end| *end <= at.0.length())
+        .ok_or_else(|| {
+            err(format!(
+                "{what} of {bytes} bytes at offset {} overruns its {} byte buffer",
+                at.1,
+                at.0.length()
+            ))
+        })
+}
+
+/// `y[i] = f16(x[i])` (round to nearest even) for `n` values; `y` holds
+/// halves. The K/V rows it rounds stay inside f16's 65504: each K head
+/// row is clipped to an L2 norm of at most `qk_clip` (which
+/// `MetalBackend::new_with_kv` refuses past 65504 for an f16 cache), and
+/// each V head row is RMS-normed (unit RMS, so no value above
+/// `sqrt(head_dim)`).
+///
+/// # Errors
+/// A misaligned offset, a range past its buffer, `y` overlapping `x`, or a
+/// size that does not fit a u32. `n` zero encodes nothing.
+pub fn to_f16(k: &Kernels, enc: &Enc, x: At<'_>, y: At<'_>, n: usize) -> Result<()> {
+    span("to_f16 input", x, n)?;
+    let yb = n
+        .checked_mul(2)
+        .ok_or_else(|| err("to_f16: size overflows"))?;
+    span_bytes("to_f16 output", y, yb, 2)?;
+    if bytes_overlap(y, yb, x, n * 4) {
+        return Err(err("to_f16: the output overlaps the input"));
+    }
+    let nn = u32_of(n)?;
+    if n == 0 {
+        return Ok(());
+    }
+    enc.pipeline(k.get("ik_to_f16")?);
+    enc.buffer(0, x.0, x.1)?;
+    enc.buffer(1, y.0, y.1)?;
+    enc.bytes(2, &nn);
+    enc.dispatch(grid(n.div_ceil(ROW_THREADS), 1), grid(ROW_THREADS, 1));
+    Ok(())
+}
+
 /// Rejects a written range `w` (of `wn` floats) that overlaps a read range
 /// `r` (of `rn` floats) in the same buffer, unless `same_ok` and the two are
 /// the very same range (an elementwise in-place update). Both ranges must
@@ -1560,7 +1618,9 @@ struct IkAttnS {
 /// zero-logit sink in the softmax, as `reflayer::attend`. Two dispatches:
 /// `ik_attn_part` over `(kv_heads, splits, t_n)` threadgroups of 128
 /// threads, then `ik_attn_merge` over `(heads, t_n)` simdgroups. `part` is
-/// scratch of [`attn_part_floats`] floats.
+/// scratch of [`attn_part_floats`] floats. `k` and `v` hold `kv` values (an
+/// f16 cache takes `ik_attn_part_h`, the same arithmetic on each key and
+/// value widened to f32); every other operand is f32.
 ///
 /// # Errors
 /// A head dim over [`ATTN_MAX_HD`], a group that is not whole or over
@@ -1571,6 +1631,10 @@ struct IkAttnS {
 /// head dim encodes nothing.
 #[expect(clippy::too_many_arguments, reason = "the shapes of one attention")]
 #[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every operand's checks, then two dispatches"
+)]
 pub fn attn_block(
     k: &Kernels,
     enc: &Enc,
@@ -1583,6 +1647,7 @@ pub fn attn_block(
     n_rel: usize,
     extent: usize,
     window: Option<usize>,
+    kv: KvType,
 ) -> Result<()> {
     if hd > ATTN_MAX_HD {
         return Err(err(format!("attn_block: head dim {hd} over {ATTN_MAX_HD}")));
@@ -1617,31 +1682,37 @@ pub fn attn_block(
     let sn = t_n.checked_mul(heads).ok_or_else(big)?;
     let tn = extent.checked_mul(n_rel).ok_or_else(big)?;
     let pn = attn_part_floats(t_n, heads, hd)?;
+    // the cache in its own element type; everything else is f32
+    let kvb = kvn.checked_mul(kv.bytes()).ok_or_else(big)?;
     span("attn_block q", a.q, qn)?;
-    span("attn_block k", a.k, kvn)?;
-    span("attn_block v", a.v, kvn)?;
+    span_bytes("attn_block k", a.k, kvb, kv.bytes())?;
+    span_bytes("attn_block v", a.v, kvb, kv.bytes())?;
     span("attn_block r", a.r, rn)?;
     span("attn_block sinks", a.sinks, sn)?;
     span("attn_block table", a.table, tn)?;
     span("attn_block part", a.part, pn)?;
     span("attn_block out", a.out, qn)?;
+    // byte sizes (every range passed its span check above)
     let inputs = [
-        (a.q, qn),
-        (a.k, kvn),
-        (a.v, kvn),
-        (a.r, rn),
-        (a.sinks, sn),
-        (a.table, tn),
+        (a.q, qn * 4),
+        (a.k, kvb),
+        (a.v, kvb),
+        (a.r, rn * 4),
+        (a.sinks, sn * 4),
+        (a.table, tn * 4),
+        (a.part, pn * 4), // out only: part is written, checked below
     ];
-    for (w, wn, what) in [
-        (a.part, pn, "attn_block part"),
-        (a.out, qn, "attn_block out"),
+    for (w, wb, what, n_in) in [
+        (a.part, pn * 4, "attn_block part", 6),
+        (a.out, qn * 4, "attn_block out", 7),
     ] {
-        for (r, rn) in inputs {
-            no_overlap(what, w, wn, r, rn, false)?;
+        if inputs[..n_in]
+            .iter()
+            .any(|(r, rb)| bytes_overlap(w, wb, *r, *rb))
+        {
+            return Err(err(format!("{what}: the output overlaps an input")));
         }
     }
-    no_overlap("attn_block out", a.out, qn, a.part, pn, false)?;
     u32_of(keys)?;
     u32_of(pn)?;
     let p = IkAttnS {
@@ -1659,7 +1730,11 @@ pub fn attn_block(
         return Ok(());
     }
     let splits = attn_block_splits(pos0, t_n, window);
-    enc.pipeline(k.get("ik_attn_part")?);
+    enc.pipeline(k.get(if kv == KvType::F16 {
+        "ik_attn_part_h"
+    } else {
+        "ik_attn_part"
+    })?);
     for (i, b) in [a.q, a.k, a.v, a.r, a.sinks, a.table, a.part]
         .into_iter()
         .enumerate()
@@ -5057,11 +5132,38 @@ pub(crate) mod tests {
         t_n: usize,
         off: usize,
     ) -> Vec<f32> {
+        gpu_block_kv(g, s, c, pos0, t_n, off, KvType::F32)
+    }
+
+    /// `v` as f16 bytes after `pad` zero halves (so an odd `pad` gives an
+    /// offset that is 2- but not 4-aligned), two zero halves after.
+    fn padded_half(g: &Gpu, v: &[f32], pad: usize) -> Buffer {
+        let mut all = vec![0u8; pad * 2];
+        all.extend(v.iter().flat_map(|x| half::f16::from_f32(*x).to_le_bytes()));
+        all.extend_from_slice(&[0; 4]);
+        shared_bytes(&g.dev, &all).unwrap()
+    }
+
+    /// [`gpu_block`] with the keys and values in a `kv` cache (rounded to f16
+    /// on the host for `F16`, each at its own half offset).
+    fn gpu_block_kv(
+        g: &Gpu,
+        s: AttnShape,
+        c: &AttnCase,
+        pos0: usize,
+        t_n: usize,
+        off: usize,
+        kv: KvType,
+    ) -> Vec<f32> {
         let o: Vec<usize> = (0..8).map(|i| off + i).collect();
+        let cache = |v: &[f32], pad: usize| match kv {
+            KvType::F32 => padded(g, v, pad),
+            KvType::F16 => padded_half(g, v, pad),
+        };
         let (qb, kb, vb, rb) = (
             padded(g, &c.q, o[0]),
-            padded(g, &c.k, o[1]),
-            padded(g, &c.v, o[2]),
+            cache(&c.k, o[1]),
+            cache(&c.v, o[2]),
             padded(g, &c.r, o[3]),
         );
         let (sb, tb) = (padded(g, &c.sinks, o[4]), padded(g, &c.table, o[5]));
@@ -5071,8 +5173,8 @@ pub(crate) mod tests {
         let ob = padded(g, &vec![0.0; n_out], o[7]);
         let a = AttnBlockArgs {
             q: (&qb, o[0] * 4),
-            k: (&kb, o[1] * 4),
-            v: (&vb, o[2] * 4),
+            k: (&kb, o[1] * kv.bytes()),
+            v: (&vb, o[2] * kv.bytes()),
             r: (&rb, o[3] * 4),
             sinks: (&sb, o[4] * 4),
             table: (&tb, o[5] * 4),
@@ -5081,7 +5183,7 @@ pub(crate) mod tests {
         };
         g.q.run(|e| {
             attn_block(
-                &g.k, e, &a, pos0, t_n, s.heads, s.kvh, s.hd, s.nr, s.extent, s.window,
+                &g.k, e, &a, pos0, t_n, s.heads, s.kvh, s.hd, s.nr, s.extent, s.window, kv,
             )
         })
         .unwrap();
@@ -5157,6 +5259,30 @@ pub(crate) mod tests {
             let (got, want) = case(&g);
             check(&format!("attn_block {label}"), &got, &want, TOL_ATTN_SPLIT);
         }
+        for (label, s, pos0, t_n) in block_shapes() {
+            let (got, want) = run_block(&g, s, pos0, t_n, 7);
+            check(&format!("attn_block {label}"), &got, &want, TOL_ATTN_SPLIT);
+        }
+        let (got, want) = attn_split_10k(&g);
+        check(
+            "attn_block 10001 keys: 64 splits of 157 (past the split cap), vs f64",
+            &got,
+            &want,
+            TOL_ATTN_SPLIT_F64,
+        );
+        // the scalar's own drift at this length, for the record (no gate)
+        let (s, pos0, t_n) = LONG_10K;
+        let scalar = host_seq(s, &seq_case(s, pos0, t_n, 97, 4.0, 1.0), pos0, t_n);
+        println!(
+            "10001 keys: scalar vs f64 rel_rms {:.3e}, split vs scalar {:.3e}",
+            rel_rms(&scalar, &want),
+            rel_rms(&got, &scalar)
+        );
+    }
+
+    /// Odd, wide, grouped and long-window shapes, each with its first query
+    /// position and query count.
+    fn block_shapes() -> [(&'static str, AttnShape, usize, usize); 4] {
         let odd = AttnShape {
             heads: 6,
             kvh: 2,
@@ -5186,7 +5312,7 @@ pub(crate) mod tests {
             window: Some(260),
             ..SWA
         };
-        for (label, s, pos0, t_n) in [
+        [
             (
                 "odd heads 6/2 hd 100 window 9 queries 0..=12",
                 odd,
@@ -5201,25 +5327,217 @@ pub(crate) mod tests {
                 290,
                 3,
             ),
-        ] {
-            let (got, want) = run_block(&g, s, pos0, t_n, 7);
-            check(&format!("attn_block {label}"), &got, &want, TOL_ATTN_SPLIT);
+        ]
+    }
+
+    /// The f16-cache attention against the scalar over the unrounded f32
+    /// keys and values (the rounding itself, not a kernel error): measured
+    /// 3.428e-5 over five runs on one Apple GPU (M5 Max), 2026-11-27; gate
+    /// ~2x. The kernel's own error is gated at `TOL_ATTN_SPLIT` against the
+    /// rounded keys.
+    const TOL_ATTN_F16: f64 = 7.0e-5;
+
+    /// `c`'s keys and values rounded to f16 (what the f16 cache holds).
+    fn half_kv(c: &AttnCase) -> AttnCase {
+        let r = |v: &[f32]| v.iter().map(|x| half::f16::from_f32(*x).to_f32()).collect();
+        AttnCase {
+            q: c.q.clone(),
+            k: r(&c.k),
+            v: r(&c.v),
+            r: c.r.clone(),
+            sinks: c.sinks.clone(),
+            table: c.table.clone(),
         }
-        let (got, want) = attn_split_10k(&g);
+    }
+
+    /// The f16-cache attention against the scalar attention over the same
+    /// rounded keys and values: only the summation order differs, so it is
+    /// gated at the f32 kernel's own size, not the rounding's. Full, extent
+    /// 64, queries 290 ..= 301 (several splits), K and V at 2-aligned but
+    /// not 4-aligned byte offsets.
+    fn attn_f16_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let s = AttnShape { extent: 64, ..FULL };
+        let (pos0, t_n) = (290, 12);
+        let c = seq_case(s, pos0, t_n, 400, 4.0, 1.0);
+        (
+            gpu_block_kv(g, s, &c, pos0, t_n, 3, KvType::F16),
+            host_seq(s, &half_kv(&c), pos0, t_n),
+        )
+    }
+
+    /// The 10001-key case on an f16 cache against the f64 reference over the
+    /// rounded keys.
+    fn attn_f16_10k(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (s, pos0, t_n) = LONG_10K;
+        let c = seq_case(s, pos0, t_n, 97, 4.0, 1.0);
+        (
+            gpu_block_kv(g, s, &c, pos0, t_n, 7, KvType::F16),
+            host_attn_f64(s, &half_kv(&c), pos0, t_n),
+        )
+    }
+
+    #[test]
+    fn the_f16_cache_attention_matches_the_scalar_over_rounded_keys() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = attn_f16_case(&g);
+        check("attn_block f16 cache", &got, &want, TOL_ATTN_SPLIT);
+        let mut cases: Vec<(&str, AttnShape, usize, usize)> = vec![
+            ("swa window 16 queries 10..=21", SWA, 10, 12),
+            ("full extent 8 queries 5..=12", FULL, 5, 8),
+            (
+                "full 301/302 keys, several splits",
+                AttnShape { extent: 64, ..FULL },
+                300,
+                2,
+            ),
+        ];
+        cases.extend(block_shapes());
+        for (label, s, pos0, t_n) in cases {
+            let c = seq_case(s, pos0, t_n, 410, 4.0, 1.0);
+            let got = gpu_block_kv(&g, s, &c, pos0, t_n, 5, KvType::F16);
+            let want = host_seq(s, &half_kv(&c), pos0, t_n);
+            check(
+                &format!("attn_block f16 cache {label}"),
+                &got,
+                &want,
+                TOL_ATTN_SPLIT,
+            );
+        }
+        let (got, want) = attn_f16_10k(&g);
         check(
-            "attn_block 10001 keys: 64 splits of 157 (past the split cap), vs f64",
+            "attn_block f16 cache 10001 keys, vs f64",
             &got,
             &want,
             TOL_ATTN_SPLIT_F64,
         );
-        // the scalar's own drift at this length, for the record (no gate)
-        let (s, pos0, t_n) = LONG_10K;
-        let scalar = host_seq(s, &seq_case(s, pos0, t_n, 97, 4.0, 1.0), pos0, t_n);
-        println!(
-            "10001 keys: scalar vs f64 rel_rms {:.3e}, split vs scalar {:.3e}",
-            rel_rms(&scalar, &want),
-            rel_rms(&got, &scalar)
+        // and the rounding itself is visible against the f32 keys
+        let s = AttnShape { extent: 64, ..FULL };
+        let c = seq_case(s, 290, 12, 400, 4.0, 1.0);
+        let (got, _) = attn_f16_case(&g);
+        let e = rel_rms(&got, &host_seq(s, &c, 290, 12));
+        println!("f16 cache against the f32 keys: {e:.3e}");
+        assert!(e > 0.0, "the f16 cache rounded nothing");
+        assert!(e <= TOL_ATTN_F16, "{e:.3e}");
+    }
+
+    /// The f16 attention computes a query's bits from its own position only,
+    /// as the f32 one does: alone or in a block, the same bits.
+    #[test]
+    fn an_f16_cache_query_computes_the_same_bits_alone_or_in_a_block() {
+        let Some(g) = Gpu::new() else { return };
+        for (s, pos0, t_n) in [
+            (SWA, 10usize, 12usize),
+            (AttnShape { extent: 64, ..FULL }, 296, 8),
+        ] {
+            let c = seq_case(s, pos0, t_n, 301, 4.0, 1.0);
+            let block = gpu_block_kv(&g, s, &c, pos0, t_n, 1, KvType::F16);
+            let (qn, rn) = (s.heads * s.hd, s.heads * s.nr);
+            for t in 0..t_n {
+                let one = AttnCase {
+                    q: c.q[t * qn..(t + 1) * qn].to_vec(),
+                    k: c.k.clone(),
+                    v: c.v.clone(),
+                    r: c.r[t * rn..(t + 1) * rn].to_vec(),
+                    sinks: c.sinks[t * s.heads..(t + 1) * s.heads].to_vec(),
+                    table: c.table.clone(),
+                };
+                let alone = gpu_block_kv(&g, s, &one, pos0 + t, 1, 1, KvType::F16);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&alone),
+                    bits(&block[t * qn..(t + 1) * qn]),
+                    "f16 query {t} at {}",
+                    pos0 + t
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn to_f16_rounds_like_the_host() {
+        let Some(g) = Gpu::new() else { return };
+        let x: Vec<f32> = vals(1000, 410)
+            .iter()
+            .map(|v| v * 300.0)
+            .chain([65504.0, 1e-8, -0.0, 6.0e-5, -3.0e-6, 0.333_333_34])
+            .collect();
+        let xb = shared_f32(&g.dev, &x).unwrap();
+        let yb = shared_bytes(&g.dev, &vec![0u8; x.len() * 2 + 4]).unwrap();
+        g.q.run(|e| to_f16(&g.k, e, (&xb, 0), (&yb, 2), x.len()))
+            .unwrap();
+        let all = read_f32(&yb, 0, (x.len() * 2 + 4) / 4).unwrap();
+        let raw: Vec<u8> = all.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for (i, v) in x.iter().enumerate() {
+            let h = half::f16::from_le_bytes([raw[2 + 2 * i], raw[3 + 2 * i]]);
+            assert_eq!(
+                h.to_bits(),
+                half::f16::from_f32(*v).to_bits(),
+                "value {i}: {v}"
+            );
+        }
+        assert_eq!(&raw[..2], &[0, 0], "nothing written before the offset");
+        assert!(
+            raw[2 + 2 * x.len()..].iter().all(|b| *b == 0),
+            "nothing written after the range"
         );
+        // the prefill rounds its K/V rows with candle's cast: the same bits,
+        // so a row cached by the prefill equals one cached by a decode step
+        // given the same f32 row
+        let d = candle_core::Device::Metal(g.dev.clone());
+        let cast = candle_core::Tensor::from_vec(x.clone(), x.len(), &d)
+            .unwrap()
+            .to_dtype(candle_core::DType::F16)
+            .unwrap()
+            .to_vec1::<half::f16>()
+            .unwrap();
+        for (i, (c, v)) in cast.iter().zip(&x).enumerate() {
+            assert_eq!(
+                c.to_bits(),
+                half::f16::from_f32(*v).to_bits(),
+                "candle cast, value {i}: {v}"
+            );
+        }
+    }
+
+    /// `to_f16` read back as f32 against the host rounding (exactly equal
+    /// on the real kernel).
+    fn to_f16_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let x: Vec<f32> = vals(1000, 420).iter().map(|v| v * 300.0).collect();
+        let xb = shared_f32(&g.dev, &x).unwrap();
+        let yb = shared_bytes(&g.dev, &vec![0u8; x.len() * 2]).unwrap();
+        g.q.run(|e| to_f16(&g.k, e, (&xb, 0), (&yb, 0), x.len()))
+            .unwrap();
+        let raw: Vec<u8> = read_f32(&yb, 0, x.len() / 2)
+            .unwrap()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let got = raw
+            .chunks(2)
+            .map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32())
+            .collect();
+        (
+            got,
+            x.iter().map(|v| half::f16::from_f32(*v).to_f32()).collect(),
+        )
+    }
+
+    #[test]
+    fn to_f16_rejects_bad_ranges() {
+        let Some(g) = Gpu::new() else { return };
+        let x = buf(&g, 10);
+        let y = shared_bytes(&g.dev, &[0u8; 24]).unwrap();
+        let run = |x: At<'_>, y: At<'_>, n| g.q.run(|e| to_f16(&g.k, e, x, y, n));
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run((&x, 0), (&y, 0), 10).is_ok());
+        assert!(run((&x, 0), (&y, 4), 10).is_ok());
+        assert!(e(run((&x, 0), (&y, 1), 10)).contains("aligned"));
+        assert!(e(run((&x, 0), (&y, 6), 10)).contains("output"));
+        assert!(e(run((&x, 4), (&y, 0), 10)).contains("input"));
+        // 5 floats are bytes 0..20, their halves at 16 are bytes 16..26
+        assert!(e(run((&x, 0), (&x, 16), 5)).contains("overlap"));
+        assert!(run((&x, 0), (&x, 20), 5).is_ok(), "halves right after");
+        assert!(run((&x, 0), (&x, 0), 0).is_ok(), "n zero encodes nothing");
     }
 
     /// Each query's arithmetic depends only on its own position: a block of
@@ -5308,7 +5626,22 @@ pub(crate) mod tests {
             out: (&ob, 0),
         };
         let run = |a: &AttnBlockArgs<'_>, pos0, t_n, heads, kvh, hd, nr, window| {
-            g.q.run(|e| attn_block(&g.k, e, a, pos0, t_n, heads, kvh, hd, nr, 3, window))
+            g.q.run(|e| {
+                attn_block(
+                    &g.k,
+                    e,
+                    a,
+                    pos0,
+                    t_n,
+                    heads,
+                    kvh,
+                    hd,
+                    nr,
+                    3,
+                    window,
+                    KvType::F32,
+                )
+            })
         };
         let e = |r: Result<()>| r.unwrap_err().0;
         assert!(run(&a, 2, 2, 4, 2, 8, 2, None).is_ok());
@@ -5384,6 +5717,42 @@ pub(crate) mod tests {
             .is_ok()
         );
         assert!(untouched(&ob2, 64));
+        // an f16 cache: 4 keys x 2 kv heads x 8 = 64 halves (128 bytes) each,
+        // 2-aligned, sized and overlap-checked in bytes
+        let runh = |a: &AttnBlockArgs<'_>, kv| {
+            g.q.run(|e| attn_block(&g.k, e, a, 2, 2, 4, 2, 8, 2, 3, None, kv))
+        };
+        let kvh = shared_bytes(&g.dev, &[0u8; 128 + 256]).unwrap();
+        let vh = shared_bytes(&g.dev, &[0u8; 130]).unwrap();
+        // V at a byte offset into its 130 bytes
+        let hv = |off| AttnBlockArgs {
+            k: (&kvh, 0),
+            v: (&vh, off),
+            ..a
+        };
+        assert!(runh(&hv(0), KvType::F16).is_ok());
+        assert!(runh(&hv(2), KvType::F16).is_ok());
+        assert!(e(runh(&hv(1), KvType::F16)).contains("aligned"));
+        assert!(e(runh(&hv(4), KvType::F16)).contains("attn_block v"));
+        let both = AttnBlockArgs {
+            k: (&vh, 0),
+            v: (&vh, 0),
+            ..a
+        };
+        assert!(
+            e(runh(&both, KvType::F32)).contains("attn_block k"),
+            "the same 130 bytes are too short for an f32 cache"
+        );
+        // out right after the 128 cached bytes is clear of them, a float
+        // earlier it overlaps
+        let ho = |off| AttnBlockArgs {
+            k: (&kvh, 0),
+            v: (&vh, 0),
+            out: (&kvh, off),
+            ..a
+        };
+        assert!(runh(&ho(128), KvType::F16).is_ok());
+        assert!(e(runh(&ho(124), KvType::F16)).contains("overlap"));
     }
 
     /// heads 4, kv heads 2, hd 8, `n_rel` 2, extent 3, pos 2 (3 keys), stride
@@ -9154,6 +9523,27 @@ pub(crate) mod tests {
             "ik_bf16(((device const ushort *)wr)[c]) : ((device const float *)wr)[c ^ 1];",
             mv_wide_main,
             TOL_MV_WIDE,
+        ),
+        (
+            "to_f16: values halved on the way",
+            "y[i] = half(x[i]);",
+            "y[i] = half(x[i] * 0.5f);",
+            to_f16_case,
+            TOL_EW,
+        ),
+        (
+            "to_f16: every value read from its neighbour",
+            "y[i] = half(x[i]);",
+            "y[i] = half(x[i ^ 1]);",
+            to_f16_case,
+            TOL_EW,
+        ),
+        (
+            "attn f16: V read from the K cache",
+            "ik_attn_part_at<half>(q, k, v,",
+            "ik_attn_part_at<half>(q, k, k,",
+            attn_f16_case,
+            TOL_ATTN_SPLIT,
         ),
     ];
 
