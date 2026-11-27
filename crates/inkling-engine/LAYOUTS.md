@@ -560,3 +560,81 @@ The decode and session suites need a Metal device. The speed baseline:
 cargo run --release -p inkling-engine --features candle --example bench -- \
   <model.gguf> [prompt_tokens=512] [decode_tokens=64]
 ```
+
+## Chat example
+
+`examples/chat.rs` is a small interactive chat on Metal (macOS, `--features
+candle`, like `bench`). It reads the tokenizer and chat markers from the
+GGUF itself, so either file works:
+
+```sh
+# interactive: type a prompt, /reset starts over, /quit (or EOF) leaves
+cargo run --release -p inkling-engine --features candle --example chat -- \
+  <model.gguf> [--ctx 8192] [--max-new 1024] [--effort none] [--hide-thinking] \
+  [--system TEXT] [--temp 0] [--top-k 0] [--top-p 1] [--seed 0]
+# one fixed prompt, then exit (works piped)
+cargo run --release -p inkling-engine --features candle --example chat -- \
+  <model.gguf> --bench [--prompt TEXT]
+# a scripted chat
+printf 'What is the capital of France?\nAnd its population?\n' | \
+  cargo run --release -p inkling-engine --features candle --example chat -- <model.gguf>
+```
+
+`--ctx` sizes the K/V cache up front (393,216 bytes per position: 3.2 GB
+for the default 8192), plus about 3.8 MB of host conv checkpoints per 64
+positions; a context the device cannot hold is refused at start.
+
+The tokenizer (`src/tokenizer.rs`, behind `candle`) is byte-level BPE over
+the file's tokens and merges with the GPT-4o (o200k) pre-tokenizer, which
+llama.cpp selects for `tokenizer.ggml.pre = "inkling2"`; no BOS. Its ignored
+test `tests/tokenizer_real.rs` checks it against llama.cpp on the oracle
+prompt (46f4da2's tokens in `generate.json`) and on sixteen mixed-script,
+code and whitespace strings (`tests/fixtures/tokenize.json`, from the
+unslothai fork at 8832860, whose `llama-server` loads the unsloth file).
+
+The turn format (`src/chat.rs`) is the text-only part of the file's
+`tokenizer.chat_template`: an optional system message and the
+`Thinking effort level: N` system message ahead of the first user message,
+then `<|message_user|><|content_text|>...<|end_message|>` per turn. The
+template has no generation prompt; the model opens its own
+`<|message_model|>` blocks (`<|content_thinking|>` reasoning, then
+`<|content_text|>` the answer) and ends with
+`<|content_model_end_sampling|>`. The example stops there or at
+`<|endoftext|>`, and feeds the end token at the start of the next turn, so
+one session carries the whole conversation (reasoning included) and each
+turn prefills only its new tokens. `--effort` defaults to `none` (level 0,
+not the template's 0.9); the model still writes a short reasoning block at
+level 0.
+
+Each session runs a warm-up first (a two-token prefill and one decode step,
+then `truncate(0)`), so a reply's figures leave out the first forward
+calls' one-time costs. With the file partly out of the page cache the
+warm-up itself absorbs the reads: one such run took 6.4 s to warm up, then
+prefilled at 63.4 tok/s and decoded at 33.04 tok/s, against 0.4 s of
+warm-up when the file is cached (a run before the warm-up existed spent
+11.8 s on its first 33-token prefill). After every reply the example
+prints:
+
+- `prefill N tok in S s = R tok/s`: the tokens this turn fed (the previous
+  reply's end token, the turn markers and the user text) and the wall time
+  of that one `prefill` call;
+- `first token after S s`: from submitting the line (before tokenizing) to
+  the first generated token being sampled;
+- `generated N tok, M decode steps in S s = R tok/s`: tokens sampled
+  (including the final end token, which is not fed) and the `decode_step`
+  calls that produced them; the rate is steps over decode wall time,
+  sampling and printing included;
+- `stop`, and `context` used out of `--ctx`.
+
+On exit the session line sums those over every turn. Measured 2026-11-27
+on the M5 Max above, release build, warm page cache, `--bench` (33-token
+prompt, 290 tokens generated at the default effort):
+
+| layout | prefill (33 tokens) | first token | decode |
+|---|---|---|---|
+| mainline `Q8_0` | 68.5 tok/s | 0.483 s | 32.12 tok/s |
+| unsloth `UD-Q8_K_XL` | 81.0 / 93.1 tok/s (two runs) | 0.409 / 0.356 s | 26.10 / 26.18 tok/s |
+
+A 33-token prompt is one short prefill chunk, so these prefill rates are
+below the 512-token baseline above; the decode rates sit between that
+baseline and Task 17's 16-token figures, as the context is about 300.

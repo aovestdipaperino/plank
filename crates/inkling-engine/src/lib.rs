@@ -9,6 +9,7 @@
 
 #[cfg(all(feature = "candle", target_os = "macos"))]
 pub mod api;
+pub mod chat;
 pub mod config;
 #[cfg(all(feature = "candle", target_os = "macos"))]
 pub mod decode;
@@ -35,6 +36,8 @@ pub mod slots;
 pub mod state;
 #[cfg(test)]
 mod testmodel;
+#[cfg(feature = "candle")]
+pub mod tokenizer;
 pub mod weights;
 
 #[cfg(all(feature = "candle", target_os = "macos"))]
