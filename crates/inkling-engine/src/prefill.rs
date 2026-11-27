@@ -292,9 +292,18 @@ impl candle_core::CustomOp1 for Q8Mat {
         }
         let dev = s.device();
         // our queue is not candle's: let candle finish writing the input
+        let t0 = crate::prof::on().then(std::time::Instant::now);
         dev.wait_until_completed()?;
+        if let Some(t) = t0 {
+            crate::prof::add("p syncs", "dense: candle wait", crate::prof::since(t));
+        }
         let n = t_n * self.w.rows;
         let out = dev.new_buffer(n, DType::F32, "ik_mv_q8_0")?;
+        crate::prof::set_scope(if self.w.rows > 100_000 {
+            "p q8 lm head"
+        } else {
+            "p q8 dense"
+        });
         self.q
             .run(|enc| {
                 matvec(
@@ -700,7 +709,12 @@ impl<'a> PrefillModel<'a> {
             .forward(&h)?
             .contiguous()?;
         let out = Tensor::zeros((t_n, hid), DType::F32, &self.dev)?;
+        let t0 = crate::prof::on().then(std::time::Instant::now);
         self.dev.synchronize()?;
+        if let Some(t) = t0 {
+            crate::prof::add("p syncs", "moe: candle sync", crate::prof::since(t));
+        }
+        let t0 = crate::prof::on().then(std::time::Instant::now);
         let (hb, ho) = tensor_at(&h)?;
         let (lb, lo) = tensor_at(&logits)?;
         let (ob, oo) = tensor_at(&out)?;
@@ -723,6 +737,14 @@ impl<'a> PrefillModel<'a> {
             None
         };
         let (beta, lb_) = (c.situ_beta, c.situ_linear_beta);
+        if let Some(t) = t0 {
+            crate::prof::add("p alloc", "moe scratch", crate::prof::since(t));
+        }
+        crate::prof::set_scope(match gu.ty {
+            GGML_Q8_0 => "p moe q8 grouped",
+            crate::quant::GGML_NVFP4 => "p moe nvfp4 grouped",
+            _ => "p moe per-slot",
+        });
         mt.q.run(|enc| {
             gpu_route(
                 &mt.k,
@@ -855,6 +877,8 @@ impl<'a> PrefillModel<'a> {
             c.relative_extent
         };
         let dev = &self.dev;
+        let sync = || self.dev.synchronize();
+        let mut lap = crate::prof::Lap::new("p sections", sync)?;
 
         let mut inputs = [cur.clone(), cur.clone(), cur.clone()];
         if phys > 0 {
@@ -891,6 +915,7 @@ impl<'a> PrefillModel<'a> {
             }
         }
 
+        lap.mark("1 in mix+ctrl+norm", sync)?;
         let q_raw = self.m(&self.t(phys, T::AttnQ))?.forward(&inputs[0])?;
         let k_raw = self.m(&self.t(phys, T::AttnK))?.forward(&inputs[1])?;
         let v_raw = self.m(&self.t(phys, T::AttnV))?.forward(&inputs[2])?;
@@ -911,6 +936,7 @@ impl<'a> PrefillModel<'a> {
                 ),
             )
         };
+        lap.mark("2 q/k/v/rel(+convproj) dense", sync)?;
         let slot = step.slot;
         let (k_conv, hk) = conv(
             &k_raw,
@@ -926,6 +952,7 @@ impl<'a> PrefillModel<'a> {
         )?;
         st.conv[slot][0].slice_set(&hk, 0, 0)?;
         st.conv[slot][1].slice_set(&hv, 0, 0)?;
+        lap.mark("3 k/v conv", sync)?;
 
         let tau_t = if swa {
             None
@@ -959,10 +986,12 @@ impl<'a> PrefillModel<'a> {
         let k_all = st.k[slot].narrow(0, 0, kv_n)?.reshape((kv_n, kvh, hd))?;
         let v_all = st.v[slot].narrow(0, 0, kv_n)?.reshape((kv_n, kvh, hd))?;
 
+        lap.mark("4 clips+kv write", sync)?;
         // bias: the table (plus a zero pad row) gathered by distance, minus the sink
         let sinks = self
             .m(&self.t(phys, T::AttnSinkProj))?
             .forward(&inputs[0])?; // (t, heads)
+        lap.mark("5 sink dense", sync)?;
         let table = self
             .v(&self.t(phys, T::AttnRelBias))?
             .reshape((extent, n_rel))?
@@ -980,6 +1009,7 @@ impl<'a> PrefillModel<'a> {
             .transpose(0, 1)?
             .contiguous()?;
 
+        lap.mark("6 rel bias", sync)?;
         // causal mask, windowed on SWA layers
         let mask: Vec<f32> = (0..t_n)
             .flat_map(|t| (0..kv_n).map(move |kv| (pos0 + t, kv)))
@@ -1011,9 +1041,11 @@ impl<'a> PrefillModel<'a> {
             .transpose(0, 1)?
             .contiguous()?
             .reshape((t_n, q_w))?;
+        lap.mark("7 attention (candle)", sync)?;
         let gate = self.m(&self.t(phys, T::AttnGate))?.forward(&inputs[0])?;
         let attn = attn.mul(&sigmoid(&gate)?)?;
         let proj = self.m(&self.t(phys, T::AttnOutput))?.forward(&attn)?;
+        lap.mark("8 gate+out dense", sync)?;
         let (attn_out, hp) = conv(
             &proj,
             &st.conv[slot][2],
@@ -1034,6 +1066,7 @@ impl<'a> PrefillModel<'a> {
             h = self.control(phys, Ctrl::Ffn, &h, &m[Ctrl::Ffn.index()])?;
         }
         let h = self.norm_w(&h, &self.t(phys, T::FfnNorm))?;
+        lap.mark("9 post conv+ffn mix+ctrl+norm", sync)?;
 
         // the router's top-k and the experts: on the GPU on Metal, else the
         // router on the device and the rest on the host
@@ -1078,6 +1111,7 @@ impl<'a> PrefillModel<'a> {
                 );
             }
         }
+        lap.mark("a moe (router+experts)", sync)?;
         let (ffn_out, hf) = conv(
             &moe,
             &st.conv[slot][3],
@@ -1085,7 +1119,9 @@ impl<'a> PrefillModel<'a> {
             None,
         )?;
         st.conv[slot][3].slice_set(&hf, 0, 0)?;
-        Ok((ffn_inp + ffn_out)?)
+        let out = (ffn_inp + ffn_out)?;
+        lap.mark("b ffn post conv+residual", sync)?;
+        Ok(out)
     }
 
     /// Runs `tokens` at positions `st.pos ..` over every slot and returns the
@@ -1238,7 +1274,10 @@ impl<'a> PrefillModel<'a> {
             .collect::<candle_core::Result<_>>()?;
         let h = self.mix(&last, &cur.narrow(0, t_n - 1, 1)?, &oq)?.remove(0);
         let h = self.norm_w(&h, global_name(Global::OutputNorm))?;
+        let sync = || self.dev.synchronize();
+        let mut lap = crate::prof::Lap::new("p sections", sync)?;
         let logits = self.m(global_name(Global::Output))?.forward(&h)?;
+        lap.mark("c lm head", sync)?;
         let cap = c.softcap;
         // a cap of 0 means no cap (`refmodel`'s rule; 1/0 would zero the logits)
         let logits = if cap == 0.0 {
