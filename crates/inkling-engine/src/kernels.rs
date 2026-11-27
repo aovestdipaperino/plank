@@ -3,9 +3,11 @@
 //! its `MoE` activation, followed by our own `kernels.metal`; pipelines by
 //! name; a serial encoder; buffer helpers; and the dense matvec dispatch.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use candle_core::MetalDevice;
 use candle_metal_kernels::metal::{Buffer, ComputePipeline, Library};
@@ -14,14 +16,16 @@ use flint_engine::nvfp4::kernels::{
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSRange, NSString};
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
-    MTLComputePipelineState, MTLDevice, MTLResourceOptions, MTLSize,
+    MTLComputePassDescriptor, MTLComputePipelineState, MTLCounterSampleBuffer,
+    MTLCounterSampleBufferDescriptor, MTLCounterSamplingPoint, MTLCounterSet as _, MTLDevice,
+    MTLDispatchType, MTLResourceOptions, MTLSize,
 };
 
 use crate::quant::{GGML_BF16, GGML_F32, GGML_NVFP4, GGML_Q8_0, tensor_len};
-use crate::{Result, err};
+use crate::{Result, err, prof};
 
 const OWN: &str = include_str!("kernels.metal");
 
@@ -77,9 +81,12 @@ impl Kernels {
     /// # Errors
     /// No such kernel in the library list.
     pub fn get(&self, name: &str) -> Result<&ComputePipeline> {
-        self.pipes
-            .get(name)
-            .ok_or_else(|| err(format!("no Metal kernel {name}")))
+        let (key, pipe) = self
+            .pipes
+            .get_key_value(name)
+            .ok_or_else(|| err(format!("no Metal kernel {name}")))?;
+        prof::set_kernel(key);
+        Ok(pipe)
     }
 
     /// The `SiTU` `(beta, linear beta)` compiled into the routed kernels.
@@ -162,7 +169,122 @@ fn compile(dev: &MetalDevice, src: &str, situ: (f32, f32)) -> Result<Kernels> {
 }
 
 /// A serial compute encoder: each dispatch sees the previous one's writes.
-pub struct Enc(Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>);
+/// Under `INKLING_PROF=kernels` it holds no encoder: it records the bound
+/// state and opens one timestamped encoder per dispatch ([`KProf`]).
+pub struct Enc(
+    Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    Option<KProf>,
+);
+
+/// The per-dispatch encoders of an `INKLING_PROF=kernels` run: the command
+/// buffer, the timestamp sample buffer, the state bound since the last
+/// dispatch, and each dispatch's `(scope, kernel)`.
+struct KProf {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// Sample buffers of [`KPROF_SAMPLES`] samples each (Metal caps one
+    /// at 32 KiB).
+    sb: Vec<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>>,
+    pipe: RefCell<Option<ComputePipeline>>,
+    bufs: RefCell<Vec<(usize, Buffer, usize)>>,
+    bytes: RefCell<Vec<(usize, Vec<u8>)>>,
+    labels: RefCell<Vec<(&'static str, &'static str)>>,
+}
+
+impl KProf {
+    fn dispatch(&self, groups: MTLSize, threads: MTLSize) {
+        let mut labels = self.labels.borrow_mut();
+        let i = labels.len();
+        let desc = MTLComputePassDescriptor::new();
+        desc.setDispatchType(MTLDispatchType::Serial);
+        if let Some(sb) = self.sb.get(2 * i / KPROF_SAMPLES) {
+            let j = 2 * i % KPROF_SAMPLES;
+            // SAFETY: index 0 always exists; the sample indices lie inside
+            // the buffer of KPROF_SAMPLES samples (an even count).
+            unsafe {
+                let a = desc.sampleBufferAttachments().objectAtIndexedSubscript(0);
+                a.setSampleBuffer(Some(sb));
+                a.setStartOfEncoderSampleIndex(j);
+                a.setEndOfEncoderSampleIndex(j + 1);
+            }
+            labels.push((prof::scope(), prof::kernel()));
+        }
+        let Some(enc) = self.cb.computeCommandEncoderWithDescriptor(&desc) else {
+            return;
+        };
+        if let Some(p) = &*self.pipe.borrow() {
+            enc.setComputePipelineState(p.as_ref());
+        }
+        for (index, b, off) in self.bufs.borrow().iter() {
+            // SAFETY: as `Enc::buffer`, which checked `off`.
+            unsafe { enc.setBuffer_offset_atIndex(Some(b.as_ref()), *off, *index) };
+        }
+        for (index, v) in self.bytes.borrow().iter() {
+            // SAFETY: Metal copies `v.len()` bytes from the live vector.
+            unsafe {
+                enc.setBytes_length_atIndex(
+                    NonNull::new(v.as_ptr().cast_mut().cast()).unwrap_or(NonNull::dangling()),
+                    v.len(),
+                    *index,
+                );
+            }
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
+        enc.endEncoding();
+    }
+
+    /// Charges every timestamped dispatch to its `(scope, kernel)`, after
+    /// the command buffer completed. `ns_per_tick` converts GPU ticks.
+    fn record(&self, ns_per_tick: f64) {
+        let labels = self.labels.borrow();
+        let n = labels.len();
+        if n == 0 {
+            return;
+        }
+        let mut ts: Vec<u64> = Vec::with_capacity(2 * n);
+        for (b, sb) in self.sb.iter().enumerate() {
+            let used = (2 * n).saturating_sub(b * KPROF_SAMPLES).min(KPROF_SAMPLES);
+            if used == 0 {
+                break;
+            }
+            // SAFETY: the range lies inside the buffer's samples.
+            let Some(data) = (unsafe { sb.resolveCounterRange(NSRange::new(0, used)) }) else {
+                prof::add("_kprof", "resolve failed", 0.0);
+                return;
+            };
+            ts.extend(
+                data.to_vec()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|c| u64::from_le_bytes(*c)),
+            );
+        }
+        let (mut sum, mut first, mut last) = (0.0, u64::MAX, 0u64);
+        for (i, (scope, kernel)) in labels.iter().enumerate() {
+            let (s, e) = (ts.get(2 * i).copied(), ts.get(2 * i + 1).copied());
+            match (s, e) {
+                (Some(s), Some(e)) if s != 0 && e >= s && e != u64::MAX => {
+                    #[expect(clippy::cast_precision_loss, reason = "tick counts")]
+                    let ns = (e - s) as f64 * ns_per_tick;
+                    prof::add(scope, kernel, ns);
+                    sum += ns;
+                    first = first.min(s);
+                    last = last.max(e);
+                }
+                _ => prof::add("_kprof", "bad sample", 0.0),
+            }
+        }
+        prof::add("_kprof", "sum of dispatches", sum);
+        if last > first {
+            #[expect(clippy::cast_precision_loss, reason = "tick counts")]
+            prof::add(
+                "_kprof",
+                "first start..last end",
+                (last - first) as f64 * ns_per_tick,
+            );
+        }
+    }
+}
 
 impl std::fmt::Debug for Enc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -173,7 +295,11 @@ impl std::fmt::Debug for Enc {
 impl Enc {
     /// Binds `p` for the dispatches that follow.
     pub fn pipeline(&self, p: &ComputePipeline) {
-        self.0.setComputePipelineState(p.as_ref());
+        if let Some(k) = &self.1 {
+            *k.pipe.borrow_mut() = Some(p.clone());
+        } else if let Some(e) = &self.0 {
+            e.setComputePipelineState(p.as_ref());
+        }
     }
 
     /// Binds `b` at byte `offset` to buffer slot `index`.
@@ -187,12 +313,21 @@ impl Enc {
                 b.length()
             )));
         }
-        // SAFETY: the caller keeps `b` alive until the command buffer
-        // completes (`Queue::run` waits for it), and `offset` was just
-        // checked to be inside it.
-        unsafe {
-            self.0
-                .setBuffer_offset_atIndex(Some(b.as_ref()), offset, index);
+        if let Some(k) = &self.1 {
+            // a slot holds a buffer or bytes, whichever was bound last
+            k.bytes.borrow_mut().retain(|(i, _)| *i != index);
+            let mut bufs = k.bufs.borrow_mut();
+            bufs.retain(|(i, _, _)| *i != index);
+            bufs.push((index, b.clone(), offset));
+            return Ok(());
+        }
+        if let Some(e) = &self.0 {
+            // SAFETY: the caller keeps `b` alive until the command buffer
+            // completes (`Queue::run` waits for it), and `offset` was just
+            // checked to be inside it.
+            unsafe {
+                e.setBuffer_offset_atIndex(Some(b.as_ref()), offset, index);
+            }
         }
         Ok(())
     }
@@ -200,20 +335,71 @@ impl Enc {
     /// Copies `v` into the kernel's constant slot `index`. `T` must be
     /// `repr(C)` without padding bytes, mirroring the kernel's struct.
     pub fn bytes<T: Copy>(&self, index: usize, v: &T) {
-        // SAFETY: Metal copies `size_of::<T>()` bytes from `v` during this
-        // call; `v` is a live reference for that long.
-        unsafe {
-            self.0
-                .setBytes_length_atIndex(NonNull::from(v).cast(), size_of::<T>(), index);
+        if let Some(k) = &self.1 {
+            // SAFETY: `T` is `Copy` and `repr(C)` without padding (the
+            // contract above), so its bytes are initialized.
+            let raw = unsafe {
+                std::slice::from_raw_parts(std::ptr::from_ref(v).cast::<u8>(), size_of::<T>())
+            };
+            k.bufs.borrow_mut().retain(|(i, _, _)| *i != index);
+            let mut bytes = k.bytes.borrow_mut();
+            bytes.retain(|(i, _)| *i != index);
+            bytes.push((index, raw.to_vec()));
+            return;
+        }
+        if let Some(e) = &self.0 {
+            // SAFETY: Metal copies `size_of::<T>()` bytes from `v` during
+            // this call; `v` is a live reference for that long.
+            unsafe {
+                e.setBytes_length_atIndex(NonNull::from(v).cast(), size_of::<T>(), index);
+            }
         }
     }
 
     /// Dispatches `groups` threadgroups of `threads` threads of the bound
     /// pipeline. Neither may be empty: Metal rejects a zero-size dispatch.
     pub fn dispatch(&self, groups: MTLSize, threads: MTLSize) {
-        self.0
-            .dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
+        if let Some(k) = &self.1 {
+            k.dispatch(groups, threads);
+        } else if let Some(e) = &self.0 {
+            e.dispatchThreadgroups_threadsPerThreadgroup(groups, threads);
+        }
     }
+}
+
+/// Samples per timestamp buffer: 32 KiB of u64, Metal's limit.
+const KPROF_SAMPLES: usize = 4096;
+
+/// A timestamp sample buffer of `cap` samples on `dev`, or why not.
+fn timestamp_buffer(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    cap: usize,
+) -> Result<Retained<ProtocolObject<dyn MTLCounterSampleBuffer>>> {
+    if !dev.supportsCounterSampling(MTLCounterSamplingPoint::AtStageBoundary) {
+        return Err(err("no stage-boundary counter sampling on this device"));
+    }
+    let sets = dev
+        .counterSets()
+        .ok_or_else(|| err("the device lists no counter sets"))?;
+    let set = sets
+        .iter()
+        .find(|s| s.name().to_string() == "timestamp")
+        .ok_or_else(|| err("no timestamp counter set"))?;
+    let desc = MTLCounterSampleBufferDescriptor::new();
+    desc.setCounterSet(Some(&set));
+    desc.setStorageMode(objc2_metal::MTLStorageMode::Shared);
+    // SAFETY: a positive sample count.
+    unsafe { desc.setSampleCount(cap) };
+    dev.newCounterSampleBufferWithDescriptor_error(&desc)
+        .map_err(|e| err(format!("counter sample buffer: {e}")))
+}
+
+/// GPU timestamp ticks and CPU nanoseconds now, for converting ticks.
+fn clock_pair(dev: &ProtocolObject<dyn MTLDevice>) -> (u64, u64) {
+    let (mut cpu, mut gpu) = (0u64, 0u64);
+    // SAFETY: two live out-pointers.
+    unsafe { dev.sampleTimestamps_gpuTimestamp(NonNull::from(&mut cpu), NonNull::from(&mut gpu)) };
+    (cpu, gpu)
 }
 
 /// A command queue of our own, so one step is one command buffer with one
@@ -241,6 +427,9 @@ impl Queue {
     /// # Errors
     /// `f` fails (nothing is committed), or the GPU reports an error.
     pub fn run(&self, f: impl FnOnce(&Enc) -> Result<()>) -> Result<()> {
+        if prof::on() {
+            return self.run_profiled(f);
+        }
         let cb = self
             .0
             .commandBuffer()
@@ -248,14 +437,93 @@ impl Queue {
         let raw = cb
             .computeCommandEncoder()
             .ok_or_else(|| err("no Metal compute encoder"))?;
-        let enc = Enc(raw);
+        let enc = Enc(Some(raw), None);
         let encoded = f(&enc);
-        enc.0.endEncoding();
+        if let Some(e) = &enc.0 {
+            e.endEncoding();
+        }
         encoded?;
         cb.commit();
         cb.waitUntilCompleted();
         if let Some(e) = cb.error() {
             return Err(err(format!("Metal command buffer failed: {e}")));
+        }
+        Ok(())
+    }
+
+    /// [`Self::run`] under `INKLING_PROF`: the same work, timed (encode,
+    /// commit to completion, GPU start to end) under the caller's scope,
+    /// and in `kernels` mode one timestamped encoder per dispatch.
+    fn run_profiled(&self, f: impl FnOnce(&Enc) -> Result<()>) -> Result<()> {
+        const BUFFERS: usize = 4;
+        let scope = prof::scope();
+        let cb = self
+            .0
+            .commandBuffer()
+            .ok_or_else(|| err("no Metal command buffer"))?;
+        let dev = self.0.device();
+        let kp = if prof::mode() == prof::Mode::Kernels {
+            match (0..BUFFERS)
+                .map(|_| timestamp_buffer(&dev, KPROF_SAMPLES))
+                .collect::<Result<Vec<_>>>()
+            {
+                Ok(sb) => Some(KProf {
+                    cb: cb.clone(),
+                    sb,
+                    pipe: RefCell::new(None),
+                    bufs: RefCell::new(Vec::new()),
+                    bytes: RefCell::new(Vec::new()),
+                    labels: RefCell::new(Vec::new()),
+                }),
+                Err(e) => {
+                    prof::add("_kprof", &e.0, 0.0);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let enc = if kp.is_some() {
+            Enc(None, kp)
+        } else {
+            let raw = cb
+                .computeCommandEncoder()
+                .ok_or_else(|| err("no Metal compute encoder"))?;
+            Enc(Some(raw), None)
+        };
+        let t0 = Instant::now();
+        let encoded = f(&enc);
+        if let Some(e) = &enc.0 {
+            e.endEncoding();
+        }
+        encoded?;
+        let t1 = Instant::now();
+        let c0 = clock_pair(&dev);
+        cb.commit();
+        cb.waitUntilCompleted();
+        let c1 = clock_pair(&dev);
+        prof::add(
+            scope,
+            "queue: encode (cpu)",
+            prof::since(t0) - prof::since(t1),
+        );
+        prof::add(scope, "queue: commit..completed", prof::since(t1));
+        prof::add(
+            scope,
+            "queue: gpu start..end",
+            (cb.GPUEndTime() - cb.GPUStartTime()) * 1e9,
+        );
+        if let Some(e) = cb.error() {
+            return Err(err(format!("Metal command buffer failed: {e}")));
+        }
+        if let Some(k) = &enc.1 {
+            #[expect(clippy::cast_precision_loss, reason = "clock readings")]
+            let ns_per_tick = if c1.1 > c0.1 {
+                (c1.0 - c0.0) as f64 / (c1.1 - c0.1) as f64
+            } else {
+                1.0
+            };
+            k.record(ns_per_tick);
         }
         Ok(())
     }

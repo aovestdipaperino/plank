@@ -26,6 +26,8 @@ pub mod metal;
 pub mod metalbackend;
 #[cfg(feature = "candle")]
 pub mod prefill;
+#[cfg(feature = "candle")]
+pub mod prof;
 pub mod quant;
 pub mod reflayer;
 pub mod reflayer0;

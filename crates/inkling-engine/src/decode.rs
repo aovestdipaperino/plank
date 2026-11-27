@@ -36,7 +36,7 @@ use crate::prefill::DevState;
 use crate::refops::tau;
 use crate::slots::{Step, slot_of};
 use crate::state::STREAMS;
-use crate::{Result, err};
+use crate::{Result, err, prof};
 
 /// Scratch buffers, sized for the model.
 #[derive(Debug)]
@@ -361,9 +361,13 @@ impl DecodeGraph {
         w: [usize; STREAMS],
     ) -> Result<Vec<f32>> {
         let c = &self.cfg;
+        let t0 = prof::on().then(std::time::Instant::now);
         // candle work on the state (a prefill, a restore) must land first
         if let Some(t) = st.k.first() {
             t.device().synchronize()?;
+        }
+        if let Some(t) = t0 {
+            prof::add("decode step", "1 candle sync", prof::since(t));
         }
         let bufs: Vec<SlotBufs> = (0..c.slots)
             .map(|i| {
@@ -390,6 +394,9 @@ impl DecodeGraph {
             })
             .collect::<Result<_>>()?;
         write_f32(&self.s.x, 0, embed)?;
+        if let Some(t) = t0 {
+            prof::add("decode step", "2 sync+bind+write", prof::since(t));
+        }
         let pos = st.pos;
         #[cfg(test)]
         let live = if self.mutated(Mutation::SpareNotRefreshed) {
@@ -397,21 +404,31 @@ impl DecodeGraph {
         } else {
             live
         };
+        prof::set_scope("decode");
         self.q.run(|enc| {
             // the live history into the spares, which the graph advances
+            prof::set_scope("d spare copy");
             for (lv, sb) in live.iter().zip(&bufs) {
                 for j in 0..STREAMS {
                     self.copy(enc, at(&lv[j]), at(&sb.conv[j]), past * w[j])?;
                 }
             }
-            self.encode(enc, &bufs, pos)
+            self.encode(enc, &bufs, pos)?;
+            prof::set_scope("decode");
+            Ok(())
         })?;
+        if let Some(t) = t0 {
+            prof::add("decode step", "3 ..run done", prof::since(t));
+        }
         #[cfg(test)]
         if self.fails_at(FailAt::AfterRun) {
             return Err(err("decode step: injected failure after the run"));
         }
         let mut logits = read_f32(&self.s.logits, 0, c.vocab_padded)?;
         logits.truncate(c.vocab);
+        if let Some(t) = t0 {
+            prof::add("decode step", "4 ..logits read (step wall)", prof::since(t));
+        }
         // nothing below can fail: commit the advanced history and the token
         std::mem::swap(&mut st.conv, spare);
         st.pos += 1;
@@ -425,6 +442,7 @@ impl DecodeGraph {
     fn encode(&self, enc: &Enc, bufs: &[SlotBufs], pos: usize) -> Result<()> {
         let (c, k, s, m) = (&self.cfg, &*self.k, &self.s, &self.model);
         let h = c.hidden;
+        prof::set_scope("d embed norm");
         rms_norm(
             k,
             enc,
@@ -465,6 +483,7 @@ impl DecodeGraph {
                         "the previous pass left {nb} blocks, but the bank skips the prelude's {prelude_nb} and the first core block"
                     )));
                 }
+                prof::set_scope("d bank");
                 for i in first..nb {
                     self.copy(enc, row(&s.depth, i, h), row(&s.bank, i - first, h), h)?;
                 }
@@ -479,6 +498,7 @@ impl DecodeGraph {
                     let Some((_, q)) = &m.layers[ip].ctrl else {
                         return Err(err(format!("core layer {ip} has no message queries")));
                     };
+                    prof::set_scope("d msg mix");
                     mix(k, enc, (&s.bank, 0), nbank, q.at(), 4, (&s.msgs, 0), h)?;
                 }
                 let step = Step {
@@ -493,6 +513,7 @@ impl DecodeGraph {
         for ip in c.loop_end..c.physical_layers {
             self.layer(enc, bufs, step0(ip), &mut nb, false, pos)?;
         }
+        prof::set_scope("d out mix+norm");
         self.copy(enc, (&s.cur, 0), row(&s.depth, nb, h), h)?;
         mix(
             k,
@@ -514,6 +535,7 @@ impl DecodeGraph {
             1,
             c.rms_eps,
         )?;
+        prof::set_scope("d lm head");
         matvec(k, enc, &m.output, (&s.h, 0), (&s.logits, 0), 1)?;
         // a cap of 0 means no cap, as in llama.cpp `build_output`
         if c.softcap != 0.0 {
@@ -564,6 +586,7 @@ impl DecodeGraph {
         }
 
         // attention inputs: mix (all but layer 0), messages, input norms
+        prof::set_scope("d attn in mix");
         self.copy(enc, (&s.cur, 0), (&s.inpsa, 0), h)?;
         if let Some(qs) = &l.attn_res_query {
             self.copy(enc, (&s.cur, 0), row(&s.depth, *nb, h), h)?;
@@ -599,6 +622,7 @@ impl DecodeGraph {
         } else {
             None
         };
+        prof::set_scope("d control");
         if let Some(mats) = ctrl {
             for (j, mat) in mats.iter().enumerate().take(3) {
                 control(
@@ -613,6 +637,7 @@ impl DecodeGraph {
                 )?;
             }
         }
+        prof::set_scope("d norms");
         let shared_norm = l.swa && !msgs;
         #[cfg(test)]
         let shared_norm =
@@ -647,6 +672,7 @@ impl DecodeGraph {
 
         // projections, convs (dynamic taps on full attention)
         let (in0, in1, in2) = (row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h));
+        prof::set_scope("d attn proj");
         matvec(k, enc, &l.wq, in0, (&s.q, 0), 1)?;
         matvec(k, enc, &l.wk, in1, (&s.kraw, 0), 1)?;
         matvec(k, enc, &l.wv, in2, (&s.vraw, 0), 1)?;
@@ -661,6 +687,7 @@ impl DecodeGraph {
             }
             _ => (None, None),
         };
+        prof::set_scope("d conv");
         conv_step(
             k,
             enc,
@@ -685,6 +712,7 @@ impl DecodeGraph {
         )?;
 
         // clips, the V norm, tau on full attention
+        prof::set_scope("d clip+vnorm");
         let t = if l.swa {
             1.0
         } else {
@@ -729,6 +757,7 @@ impl DecodeGraph {
         } else {
             kv_row
         };
+        prof::set_scope("d kv write");
         self.copy(enc, (&s.k, 0), (&sb.k.0, sb.k.1 + kv_row * kv_w * F), kv_w)?;
         self.copy(enc, (&s.v, 0), (&sb.v.0, sb.v.1 + kv_row * kv_w * F), kv_w)?;
         let extent = if l.swa {
@@ -746,6 +775,7 @@ impl DecodeGraph {
             scores: (&s.scores, 0),
             out: (&s.ctx, 0),
         };
+        prof::set_scope("d attention");
         attn_decode(
             k,
             enc,
@@ -761,6 +791,7 @@ impl DecodeGraph {
         )?;
 
         // gate, output projection, post conv
+        prof::set_scope("d gate");
         ew(
             k,
             enc,
@@ -770,7 +801,9 @@ impl DecodeGraph {
             (&s.ctx, 0),
             q_w,
         )?;
+        prof::set_scope("d attn proj");
         matvec(k, enc, &l.wo, (&s.ctx, 0), (&s.proj, 0), 1)?;
+        prof::set_scope("d conv");
         conv_step(
             k,
             enc,
@@ -785,6 +818,7 @@ impl DecodeGraph {
 
         // residual blocks: the first layer of a block starts a new stream,
         // and the layer's input joins the bank
+        prof::set_scope("d residual");
         let starts_block = step.ip.is_multiple_of(c.attn_res_block);
         #[cfg(test)]
         let starts_block = starts_block && !self.mutated(Mutation::NoBlocks);
@@ -812,6 +846,7 @@ impl DecodeGraph {
         }
 
         // FFN input: mix, messages, norm
+        prof::set_scope("d ffn in mix");
         self.copy(enc, (&s.ffn_inp, 0), row(&s.depth, *nb, h), h)?;
         mix(
             k,
@@ -823,6 +858,7 @@ impl DecodeGraph {
             (&s.h, 0),
             h,
         )?;
+        prof::set_scope("d control");
         if let Some(mats) = ctrl {
             let m_row = 3;
             #[cfg(test)]
@@ -842,6 +878,7 @@ impl DecodeGraph {
                 h,
             )?;
         }
+        prof::set_scope("d norms");
         rms_norm(
             k,
             enc,
@@ -854,6 +891,7 @@ impl DecodeGraph {
         )?;
 
         // router on the GPU, routed experts, post conv, residual
+        prof::set_scope("d router");
         matvec(k, enc, &l.router, (&s.h, 0), (&s.rlog, 0), 1)?;
         route(
             k,
@@ -875,6 +913,11 @@ impl DecodeGraph {
             ys: (&s.ys, 0),
             out: (&s.moe, 0),
         };
+        prof::set_scope(if l.gate_up.ty == crate::quant::GGML_BF16 {
+            "d moe (bf16)"
+        } else {
+            "d moe"
+        });
         moe_slots(
             k,
             enc,
@@ -886,6 +929,7 @@ impl DecodeGraph {
             c.situ_beta,
             c.situ_linear_beta,
         )?;
+        prof::set_scope("d conv");
         conv_step(
             k,
             enc,
@@ -897,6 +941,7 @@ impl DecodeGraph {
             h,
             n_conv,
         )?;
+        prof::set_scope("d residual");
         ew(
             k,
             enc,
