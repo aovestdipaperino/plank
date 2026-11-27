@@ -668,8 +668,9 @@ anything else uses more than 10% CPU or holds a model. The profiling knobs
 `INKLING_BENCH_WINDOW`, `INKLING_BENCH_VERIFY`, `INKLING_BENCH_VERIFY_REPS`) are
 documented in `examples/bench.rs` and `src/prof.rs`; all are off by default.
 
-The `all` gate set takes roughly 2.5 hours because the decode gates run the
-scalar reference on the CPU; the other gate sets are shorter.
+The `all` gate set takes about 15 to 30 minutes (T4-controllers: about 30),
+most of it the decode gates running the scalar reference on the CPU; the other
+gate sets are shorter.
 
 ### Spec D gate log
 
@@ -940,16 +941,30 @@ order with precise tanh. It replaces two `ik_rms_norm`, three matvecs and
 call per token (`control_over_tokens_equals_one_call_per_token`, F32, BF16
 and `Q8_0`). The down kernel follows down's type and the up kernel the type
 gain and forget share, so the tiny `Q8_0` model (a `Q8_0` down over F32 gain
-and forget, its rank 2 not being whole blocks) still runs
-(`control_takes_a_q8_down_under_f32_gain_and_forget`).
+and forget, its rank 2 not being whole blocks) still runs, as do the F32 down
+under BF16 gain and forget and the BF16 down under F32 ones that partial
+narrowing can make (`control_takes_a_down_of_another_type_than_gain_and_forget`;
+q8 down 9.760e-8 / 9.287e-7 at hid 64 rank 2 / hid 2304 rank 64, f32 down and
+bf16 up 1.111e-7 / 1.477e-6, bf16 down and f32 up 8.951e-8 / 1.387e-6, every
+projection `Q8_0` 7.725e-7, an F32 down under `Q8_0` gain and forget
+1.537e-6, a `Q8_0` down under F32 gain and forget on another salt (`ctrl_q8_down`) 1.682e-6). Gain and forget of two types are refused, and `DecodeGraph::new`
+runs the kernels' weight checks (`kernels::ctrl_kernels`) on every controller,
+so such a model fails at load rather than at its first step.
 
 Mainline's F32 controllers are narrowed to BF16 at load when every value is
 exactly BF16 (`quant::bf16_exact`, `DevModel::ctrl_bf16`); otherwise they stay
-F32. On the real file all 144 are narrowed (the decode test prints
+F32. Down narrows on its own; gain and forget narrow together or not at all,
+since the up kernel reads both as one type (an exact gain under an inexact
+forget leaves both F32: `partly_exact_controllers_narrow_by_pairs_and_decode_like_the_scalar`,
+which also runs each mixed result against the scalar, worst logits 1.364e-6 to
+1.982e-6 over 20 positions, gate 1.2e-5). On the real file all 144 are narrowed (the decode test prints
 `controllers narrowed to BF16 at load: 144` and asserts it), so mainline now
 reads the controllers through the BF16 kernels, as the Unsloth file does: 96
 controller calls per step at 4 x 2304 x 64 values each, 226.5 MB per step as
-F32 and 113.2 MB as BF16. A one-off script compared the narrowed bytes of
+F32 and 113.2 MB as BF16. "Half the bytes" is bytes read per decode step: the
+candle prefill still reads the F32 controllers from the file, and on the
+no-copy load the narrowed tensors live in buffers of their own, ~57 MB
+resident on top of the mapped file. A one-off script compared the narrowed bytes of
 every mainline controller tensor with the Unsloth file's BF16 tensor of the
 same controller (`blk.L.loop_{q,k,v,ffn}_ctrl_*` against
 `blk.L.loop_{attn,k,v,mlp}_*`): 144 of 144 byte-equal, as the value test
@@ -998,9 +1013,14 @@ table above is the reliable figure; rerun on an idle machine before any claim.
 figures each time: worst 1.813e-6 (`ctrl_main`: BF16, rank 64, gains x4, in
 place; Spec B's rms + matvec path measured 1.932e-6 on the same case),
 `ctrl_wide` 1.726e-6, the others 1.2e-8 to 9.3e-7; `TOL_CTRL` 4.0e-6 becomes
-3.6e-6. Every controller mutation misses by more than 900x the gate (the
-closest, simdgroup 7 dropped from the norms, 3.452e-3; the message half
-normed by cur's inverse 2.698e-3). The tiny-model gates (unchanged
+3.6e-6. Every controller mutation misses by more than 700x the gate (the
+closest, the message half normed by cur's inverse, 2.698e-3; simdgroup 7
+dropped from the norms 3.452e-3). Three mutations reach the `Q8_0` read: the
+block stride written as 32 bytes instead of 34 (NaN on every projection
+`Q8_0`, `ctrl_q8`, and NaN with only gain and forget `Q8_0`, `ctrl_q8_up`) and
+every block scaled by the row's first block's scale, which fails each
+kernel on its own: 9.588e-2 on `ctrl_q8`, 9.937e-2 with only down
+`Q8_0` (`ctrl_q8_down`), 9.651e-2 with only gain and forget `Q8_0`. The tiny-model gates (unchanged
 thresholds) before and after: f32 graph vs scalar 8.783e-6 and 3.719e-6 at
 both; q8_0 1.039e-6 to 9.943e-7 (K/V 6.786e-7 to 6.532e-7); prefill then
 decode worst step 5.154e-6 at both; truncate 7.506e-7 at both.

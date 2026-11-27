@@ -218,6 +218,9 @@ mod tests {
             // the negative of the smallest normal (the parentheses matter:
             // `-1.0e-30_f32.max(..)` is `-(1.0e-30.max(..))`, not BF16)
             (-1.0e-30_f32).max(f32::from_bits(0x8080_0000)),
+            // the quiet NaN BF16 holds, and a subnormal BF16 holds
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0x0001_0000),
         ];
         let bytes: Vec<u8> = exact.iter().flat_map(|v| v.to_le_bytes()).collect();
         let narrow = bf16_exact(&bytes).expect("all exact");
@@ -229,6 +232,20 @@ mod tests {
         let mut one_off = bytes.clone();
         one_off[4] ^= 1; // the low mantissa bit of value 1
         assert!(bf16_exact(&one_off).is_none());
+        let mut high_off = bytes.clone();
+        high_off[5] ^= 0x80; // bit 15 of value 1, the highest one BF16 drops
+        assert!(bf16_exact(&high_off).is_none());
+        for (what, bits) in [
+            (
+                "a NaN whose payload is only in the low bits",
+                0x7fc0_0001u32,
+            ),
+            ("a subnormal below BF16's", 0x0000_0001),
+        ] {
+            let mut b = bytes.clone();
+            b.extend(bits.to_le_bytes());
+            assert!(bf16_exact(&b).is_none(), "{what}");
+        }
         assert!(bf16_exact(&bytes[..6]).is_none(), "not whole f32");
         assert_eq!(bf16_exact(&[]), Some(Vec::new()));
     }

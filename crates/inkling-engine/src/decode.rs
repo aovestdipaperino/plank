@@ -30,7 +30,8 @@ use crate::devweights::{DevLayer, DevModel, tensor_at};
 use crate::kernels::{
     ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
     MIX_MAX_STATES, MoeArgs, Queue, attn_block, attn_part_floats, clip_rows, control, conv_step,
-    ew, kernels, matvec, mix, moe_slots, read_f32, rms_norm, route, write_f32, zeros_f32,
+    ctrl_kernels, ew, kernels, matvec, mix, moe_slots, read_f32, rms_norm, route, write_f32,
+    zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::tau;
@@ -159,6 +160,24 @@ fn stream_widths(c: &InklingConfig) -> [usize; STREAMS] {
     [kv_w, kv_w, c.hidden, c.hidden]
 }
 
+/// Every controller of `model` passes the kernels' weight checks
+/// (`kernels::ctrl_kernels`) at the config's rank: a model `control` would
+/// refuse fails when the graph is built, not at its first step.
+fn ctrls_fit(c: &InklingConfig, model: &DevModel) -> Result<()> {
+    for (i, l) in model.layers.iter().enumerate() {
+        for m in l.ctrl.iter().flat_map(|(mats, _)| mats) {
+            ctrl_kernels(m, c.hidden).map_err(|e| err(format!("layer {i}: {e}")))?;
+            if m.down.rows != c.gate_rank {
+                return Err(err(format!(
+                    "layer {i}: a controller of rank {}, the config's is {}",
+                    m.down.rows, c.gate_rank
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refuses an attention shape the split kernel cannot run (head dim, group,
 /// relative width).
 fn attention_fits(c: &InklingConfig) -> Result<()> {
@@ -179,8 +198,9 @@ fn attention_fits(c: &InklingConfig) -> Result<()> {
 impl DecodeGraph {
     /// # Errors
     /// A model of another layer count or without a core layer's
-    /// controllers, more depth states than the mix kernel takes, a context
-    /// outside the trained one, or an allocation failure.
+    /// controllers, a controller the kernels refuse (`kernels::ctrl_kernels`)
+    /// or of another rank, more depth states than the mix kernel takes, a
+    /// context outside the trained one, or an allocation failure.
     pub fn new(
         cfg: &InklingConfig,
         model: DevModel,
@@ -205,6 +225,7 @@ impl DecodeGraph {
                 "decode graph: the device model does not match the config's layers",
             ));
         }
+        ctrls_fit(c, &model)?;
         if c.attn_res_block == 0 {
             return Err(err("decode graph: residual blocks of 0 layers"));
         }

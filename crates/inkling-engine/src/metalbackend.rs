@@ -403,6 +403,60 @@ mod tests {
         }
     }
 
+    /// Controllers only partly exactly BF16: the loader narrows down on its
+    /// own and gain and forget only together, so an exact gain under an
+    /// inexact forget stays F32 (the up kernel reads both as one type), and
+    /// each mix it does make (BF16 down under F32 gain and forget, F32 down
+    /// under BF16 ones) decodes like the scalar on the same values.
+    #[test]
+    fn partly_exact_controllers_narrow_by_pairs_and_decode_like_the_scalar() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let per = 4 * (c.loop_end - c.loop_start);
+        for (exact, narrowed) in [
+            (&["gain"][..], 0),
+            (&["down", "gain"][..], per),
+            (&["gain", "forget"][..], 2 * per),
+        ] {
+            let mut s = synth_model(&c);
+            let mut masked = 0;
+            for layer in c.loop_start..c.loop_end {
+                for (n, dims) in crate::weights::loop_tensors(&c, layer) {
+                    if exact.iter().any(|p| n.contains(&format!("_ctrl_{p}."))) {
+                        let dims: Vec<usize> =
+                            dims.iter().map(|d| usize::try_from(*d).unwrap()).collect();
+                        let v: Vec<f32> = s.t[&n]
+                            .1
+                            .iter()
+                            .map(|x| f32::from_bits(x.to_bits() & 0xffff_0000))
+                            .collect();
+                        s.set(&n, &dims, v);
+                        masked += 1;
+                    }
+                }
+            }
+            assert_eq!(masked, exact.len() * per, "{exact:?}");
+            let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+            let mut m = Session::new(MetalBackend::new(&file, &c, 32).unwrap()).unwrap();
+            assert_eq!(m.backend().graph().ctrl_narrowed(), narrowed, "{exact:?}");
+            let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+            let mut sref = Session::new(RefBackend::new(r, 32).unwrap()).unwrap();
+            let mut worst = 0f64;
+            for (p, t) in seq(20).into_iter().enumerate() {
+                let a = m.decode_step(t).unwrap().to_vec();
+                let b = sref.decode_step(t).unwrap().to_vec();
+                worst = worst.max(rel_rms(&a, &b));
+                assert_eq!(argmax(&a), argmax(&b), "{exact:?}: greedy token at {p}");
+            }
+            println!(
+                "controllers exact in {exact:?}: {narrowed} narrowed, graph vs scalar over 20 positions, worst logits {worst:.3e}"
+            );
+            assert!(worst <= TOL_DECODE_F32, "{exact:?}: logits {worst:.3e}");
+        }
+    }
+
     #[test]
     fn copied_weights_run_the_graph_bit_for_bit_like_the_no_copy_buffer() {
         if !metal() {

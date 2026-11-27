@@ -90,10 +90,15 @@ pub struct DevModel {
     pub out_res_query: DevVec,
     pub output: DevMat,
     /// Whether the tensors were bound to the whole-file no-copy buffer
-    /// (else each was copied into a buffer of its own).
+    /// (else each was copied into a buffer of its own). The narrowed
+    /// controllers ([`Self::ctrl_bf16`]) live in buffers of their own either
+    /// way: on mainline's no-copy load that is 144 tensors, ~57 MB resident
+    /// on top of the mapped file.
     pub no_copy: bool,
     /// Controller projections narrowed from F32 to BF16 at load (losslessly;
-    /// `quant::bf16_exact`).
+    /// `quant::bf16_exact`; down on its own, gain and forget only together).
+    /// "Half the bytes" is per decode step: the candle prefill still reads
+    /// the F32 controllers from the file.
     pub ctrl_bf16: usize,
 }
 
@@ -102,7 +107,7 @@ struct Binder<'a> {
     src: GgufSource<'a>,
     dev: &'a MetalDevice,
     whole: Option<Arc<Buffer>>,
-    /// Whether [`Self::ctrl_mat`] narrows exactly-BF16 F32 controllers.
+    /// Whether [`Self::ctrl_mats`] narrows exactly-BF16 F32 controllers.
     narrow: bool,
 }
 
@@ -110,12 +115,7 @@ impl Binder<'_> {
     /// Tensor `n`'s buffer, byte offset and type, after checking its dims
     /// are exactly `want` (`ne0` first).
     fn raw(&self, n: &str, want: &[u64]) -> Result<(Buffer, usize, u32, Vec<usize>)> {
-        let (bytes, ty, dims) = self.src.info(n)?;
-        if dims.len() != want.len() || dims.iter().zip(want).any(|(d, w)| *d as u64 != *w) {
-            return Err(err(format!(
-                "{n} has dims {dims:?}, the config wants {want:?}"
-            )));
-        }
+        let (bytes, ty, dims) = self.info(n, want)?;
         let info = self.file.header.tensor(n)?;
         Ok(match &self.whole {
             Some(b) => {
@@ -124,6 +124,18 @@ impl Binder<'_> {
             }
             None => (shared_bytes(self.dev, bytes)?, 0, ty, dims),
         })
+    }
+
+    /// Tensor `n`'s bytes, type and dims, after checking the dims are
+    /// exactly `want` (`ne0` first).
+    fn info(&self, n: &str, want: &[u64]) -> Result<(&[u8], u32, Vec<usize>)> {
+        let (bytes, ty, dims) = self.src.info(n)?;
+        if dims.len() != want.len() || dims.iter().zip(want).any(|(d, w)| *d as u64 != *w) {
+            return Err(err(format!(
+                "{n} has dims {dims:?}, the config wants {want:?}"
+            )));
+        }
+        Ok((bytes, ty, dims))
     }
 
     fn mat(&self, n: &str, want: &[u64]) -> Result<DevMat> {
@@ -140,29 +152,57 @@ impl Binder<'_> {
         })
     }
 
-    /// A controller projection: as [`Self::mat`], except that an F32 tensor
-    /// whose every value is exactly BF16 (mainline's controllers) is
-    /// narrowed into a BF16 buffer of its own, half the bytes for the same
-    /// values. Returns whether it was narrowed.
-    fn ctrl_mat(&self, n: &str, want: &[u64]) -> Result<(DevMat, bool)> {
-        let m = self.mat(n, want)?;
-        if !self.narrow || m.ty != GGML_F32 {
-            return Ok((m, false));
+    /// Tensor `n` (2-D, dims `want`) narrowed to BF16 bytes, when narrowing
+    /// is on, it is F32 and its every value is exactly BF16 (mainline's
+    /// controllers); else `None`. Nothing is copied when it is not narrowed.
+    fn bf16_of(&self, n: &str, want: &[u64]) -> Result<Option<(Vec<u8>, usize, usize)>> {
+        if !self.narrow {
+            return Ok(None);
         }
-        let (bytes, _, _) = self.src.info(n)?;
-        Ok(match bf16_exact(bytes) {
-            Some(b) => (
-                DevMat {
-                    buf: shared_bytes(self.dev, &b)?,
-                    off: 0,
-                    ty: GGML_BF16,
-                    cols: m.cols,
-                    rows: m.rows,
-                },
-                true,
-            ),
-            None => (m, false),
+        let (bytes, ty, dims) = self.info(n, want)?;
+        let [cols, rows] = dims[..] else {
+            return Err(err(format!("{n} is not 2-D: {dims:?}")));
+        };
+        Ok(if ty == GGML_F32 {
+            bf16_exact(bytes).map(|b| (b, cols, rows))
+        } else {
+            None
         })
+    }
+
+    /// A BF16 matrix in a buffer of its own, from [`Self::bf16_of`].
+    fn bf16_mat(&self, (b, cols, rows): (Vec<u8>, usize, usize)) -> Result<DevMat> {
+        Ok(DevMat {
+            buf: shared_bytes(self.dev, &b)?,
+            off: 0,
+            ty: GGML_BF16,
+            cols,
+            rows,
+        })
+    }
+
+    /// One controller's `[down, gain, forget]` projections, as [`Self::mat`]
+    /// binds them, except that exactly-BF16 F32 projections are narrowed
+    /// into BF16 buffers of their own, half the bytes for the same values:
+    /// down on its own (its kernel follows its type), gain and forget
+    /// together or not at all (the up kernel reads both as one type).
+    /// Returns how many of the three were narrowed.
+    fn ctrl_mats(
+        &self,
+        [down, gain, forget]: [&str; 3],
+        hidden: u64,
+        rank: u64,
+    ) -> Result<(CtrlMats, usize)> {
+        let (dw, uw) = ([2 * hidden, rank], [rank, hidden]);
+        let (down, nd) = match self.bf16_of(down, &dw)? {
+            Some(b) => (self.bf16_mat(b)?, 1),
+            None => (self.mat(down, &dw)?, 0),
+        };
+        let (gain, forget, nu) = match (self.bf16_of(gain, &uw)?, self.bf16_of(forget, &uw)?) {
+            (Some(g), Some(f)) => (self.bf16_mat(g)?, self.bf16_mat(f)?, 2),
+            _ => (self.mat(gain, &uw)?, self.mat(forget, &uw)?, 0),
+        };
+        Ok((CtrlMats { down, gain, forget }, nd + nu))
     }
 
     fn vec(&self, n: &str, want: &[u64]) -> Result<DevVec> {
@@ -284,17 +324,11 @@ impl DevModel {
             let ctrl = if (cfg.loop_start..cfg.loop_end).contains(&i) {
                 let mut mats = Vec::with_capacity(Ctrl::ALL.len());
                 for c in Ctrl::ALL {
-                    let part = |p| loop_ctrl_name(l, i, c, p);
-                    let mut mat = |p: LoopPart, want: &[u64]| -> Result<DevMat> {
-                        let (m, narrowed) = b.ctrl_mat(&part(p), want)?;
-                        ctrl_bf16 += usize::from(narrowed);
-                        Ok(m)
-                    };
-                    mats.push(CtrlMats {
-                        down: mat(LoopPart::Down, &[2 * h, r])?,
-                        gain: mat(LoopPart::Gain, &[r, h])?,
-                        forget: mat(LoopPart::Forget, &[r, h])?,
-                    });
+                    let names = [LoopPart::Down, LoopPart::Gain, LoopPart::Forget]
+                        .map(|p| loop_ctrl_name(l, i, c, p));
+                    let (m, narrowed) = b.ctrl_mats(names.each_ref().map(String::as_str), h, r)?;
+                    ctrl_bf16 += narrowed;
+                    mats.push(m);
                 }
                 let q = message_queries(cfg, &b.src, i)?.concat();
                 if q.len() != 4 * cfg.hidden {
@@ -491,6 +525,23 @@ mod tests {
         assert!(tensor_at(&t.to_dtype(DType::F16).unwrap()).is_err(), "f16");
         let cpu = Tensor::zeros((2, 2), DType::F32, &candle_core::Device::Cpu).unwrap();
         assert!(tensor_at(&cpu).is_err(), "on the CPU");
+    }
+
+    /// A controller the kernels would refuse (gain and forget of two types)
+    /// fails when the graph is built, not at its first step.
+    #[test]
+    fn a_controller_the_kernels_refuse_fails_the_graph_build() {
+        use crate::decode::DecodeGraph;
+        let Some(g) = Gpu::new() else { return };
+        let c = tiny_model_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        assert!(
+            DecodeGraph::new(&c, DevModel::new(&file, &c, &g.dev).unwrap(), &g.dev, 32).is_ok()
+        );
+        let mut m = DevModel::new(&file, &c, &g.dev).unwrap();
+        m.layers[c.loop_start].ctrl.as_mut().unwrap().0[1].gain.ty = GGML_BF16;
+        let e = DecodeGraph::new(&c, m, &g.dev, 32).unwrap_err();
+        assert!(format!("{e:?}").contains("must share one type"), "{e:?}");
     }
 
     /// A tiny model whose controller weights are exactly BF16 values (as

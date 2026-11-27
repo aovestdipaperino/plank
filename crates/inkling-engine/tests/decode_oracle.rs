@@ -179,7 +179,7 @@ fn mainline_metal_decode_matches_llama_cpp_and_the_scalar_token_for_token() {
     let c = &w.cfg;
     let run = metal_run(&f, c, &gen_.prompt_tokens, gen_.generated.len());
     println!(
-        "decode graph weights on the whole-file no-copy buffer: {}",
+        "decode graph weights on the whole-file no-copy buffer: {} (the narrowed controllers in buffers of their own, ~57 MB resident)",
         run.no_copy
     );
     #[expect(clippy::cast_precision_loss, reason = "63 steps")]

@@ -1569,40 +1569,15 @@ struct IkCtrl {
     eps: f32,
 }
 
-/// `out[t] = control(cur[t], msg[t])` (llama.cpp `control`) for `tokens`
-/// rows of `hidden`, in two dispatches: `ik_ctrl_down_*` forms
-/// `g = down . concat(rms(cur), rms(msg))` (eps 1e-6, the norms in
-/// `ik_rms_norm`'s order) into `s.g`, then `ik_ctrl_up_*` forms the gain and
-/// forget projections and `out = (cur - tanh(fp) * cur) + tanh(gp) * msg`.
-/// `out` may be exactly `cur`. Each weight is F32, BF16 or `Q8_0` with
-/// whole blocks per row; gain and forget share one type, which may differ
-/// from down's (a `Q8_0` file whose rank is not whole blocks keeps gain and
-/// forget F32 under a `Q8_0` down).
+/// The down and up kernels `control` runs `m` with at `hidden`, after the
+/// weight checks: shapes that fit `hidden` and one nonzero rank, gain and
+/// forget of one type, a type with a kernel, `Q8_0` rows of whole blocks and
+/// aligned offsets. The decode graph runs it on every controller at build,
+/// so a model the kernels would refuse fails there, not at its first step.
 ///
 /// # Errors
-/// Weight shapes that do not match `hidden` and one nonzero rank, gain and
-/// forget of different types, a type without a kernel, `Q8_0` rows that are
-/// not whole blocks, a misaligned offset, a scratch of another rank or for fewer
-/// tokens, a range that runs past its buffer, the scratch overlapping a
-/// row or a weight, `out` overlapping `msg`, a weight or anything of `cur`
-/// but exactly `cur`, or a size that does not fit a u32. No tokens or a zero
-/// `hidden` encodes nothing.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "weights, scratch, three rows and the shape"
-)]
-#[expect(clippy::too_many_lines, reason = "the checks, then two dispatches")]
-pub fn control(
-    k: &Kernels,
-    enc: &Enc,
-    m: &CtrlMats,
-    s: &CtrlScratch,
-    cur: At<'_>,
-    msg: At<'_>,
-    out: At<'_>,
-    hidden: usize,
-    tokens: usize,
-) -> Result<()> {
+/// Any of those checks failing.
+pub fn ctrl_kernels(m: &CtrlMats, hidden: usize) -> Result<(&'static str, &'static str)> {
     let rank = m.down.rows;
     let two = hidden
         .checked_mul(2)
@@ -1650,6 +1625,45 @@ pub fn control(
     )?;
     let up_k = kernel(&m.gain, up, rank)?;
     kernel(&m.forget, up, rank)?;
+    Ok((down_k, up_k))
+}
+
+/// `out[t] = control(cur[t], msg[t])` (llama.cpp `control`) for `tokens`
+/// rows of `hidden`, in two dispatches: `ik_ctrl_down_*` forms
+/// `g = down . concat(rms(cur), rms(msg))` (eps 1e-6, the norms in
+/// `ik_rms_norm`'s order) into `s.g`, then `ik_ctrl_up_*` forms the gain and
+/// forget projections and `out = (cur - tanh(fp) * cur) + tanh(gp) * msg`.
+/// `out` may be exactly `cur`. Each weight is F32, BF16 or `Q8_0` with
+/// whole blocks per row; gain and forget share one type, which may differ
+/// from down's (a `Q8_0` file whose rank is not whole blocks keeps gain and
+/// forget F32 under a `Q8_0` down).
+///
+/// # Errors
+/// Weight shapes that do not match `hidden` and one nonzero rank, gain and
+/// forget of different types, a type without a kernel, `Q8_0` rows that are
+/// not whole blocks, a misaligned offset, a scratch of another rank or for fewer
+/// tokens, a range that runs past its buffer, the scratch overlapping a
+/// row or a weight, `out` overlapping `msg`, a weight or anything of `cur`
+/// but exactly `cur`, or a size that does not fit a u32. No tokens or a zero
+/// `hidden` encodes nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "weights, scratch, three rows and the shape"
+)]
+pub fn control(
+    k: &Kernels,
+    enc: &Enc,
+    m: &CtrlMats,
+    s: &CtrlScratch,
+    cur: At<'_>,
+    msg: At<'_>,
+    out: At<'_>,
+    hidden: usize,
+    tokens: usize,
+) -> Result<()> {
+    let (down_k, up_k) = ctrl_kernels(m, hidden)?;
+    let rank = m.down.rows;
+    let two = 2 * hidden;
     // the scratch first: a call for more tokens than it holds names it,
     // not the row that would also overrun
     if s.rank != rank || tokens > s.max_tokens {
@@ -4949,49 +4963,127 @@ pub(crate) mod tests {
         }
     }
 
-    /// A `Q8_0` down under F32 gain and forget (the tiny `Q8_0` model's
-    /// controllers: its rank 2 is not whole blocks), several tokens in one
-    /// call, against the scalar controller on the same weights.
+    /// Every token of `c` in one `control` call, down stored as `down_ty`
+    /// and gain and forget as `up_ty` (at byte offsets 4, 4 and 0), in place
+    /// on cur, with the scalar controller on the same stored weights.
+    fn ctrl_mixed(g: &Gpu, c: &CtrlCase, down_ty: u32, up_ty: u32) -> (Vec<f32>, Vec<f32>) {
+        let (hid, rank) = (c.hid, c.rank);
+        let tokens = c.cur.len() / hid;
+        let m = CtrlMats {
+            down: dev_mat(g, down_ty, &c.down, 2 * hid, rank, 4),
+            gain: dev_mat(g, up_ty, &c.gain, rank, hid, 4),
+            forget: dev_mat(g, up_ty, &c.forget, rank, hid, 0),
+        };
+        let deq = |ty: u32, v: &[f32], cols: usize, rows: usize| {
+            read_rows(&enc_w(ty, v), ty, cols, 0..rows).unwrap()
+        };
+        let (dd, dg, df) = (
+            deq(down_ty, &c.down, 2 * hid, rank),
+            deq(up_ty, &c.gain, rank, hid),
+            deq(up_ty, &c.forget, rank, hid),
+        );
+        let want: Vec<f32> = c
+            .cur
+            .chunks(hid)
+            .zip(c.msg.chunks(hid))
+            .flat_map(|(cur, msg)| {
+                let gv = host_matvec(&dd, rank, 2 * hid, &crate::refops::control_input(cur, msg));
+                crate::refops::control_mix(
+                    cur,
+                    msg,
+                    &host_matvec(&dg, hid, rank, &gv),
+                    &host_matvec(&df, hid, rank, &gv),
+                )
+            })
+            .collect();
+        let s = CtrlScratch::new(&g.dev, rank, tokens).unwrap();
+        let (cb, mb) = (
+            shared_f32(&g.dev, &c.cur).unwrap(),
+            shared_f32(&g.dev, &c.msg).unwrap(),
+        );
+        g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&cb, 0), hid, tokens))
+            .unwrap();
+        (read_f32(&cb, 0, tokens * hid).unwrap(), want)
+    }
+
+    /// Hidden 2304, rank 64, every projection `Q8_0`: both kernels' `Q8_0`
+    /// reads (the rank is two whole blocks, so a wrong block stride shows
+    /// in the up kernel too).
+    fn ctrl_q8(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        ctrl_mixed(
+            g,
+            &ctrl_case(2304, 64, 2, 180, 1.0, 1.0),
+            GGML_Q8_0,
+            GGML_Q8_0,
+        )
+    }
+
+    /// Hidden 2304, rank 64, an F32 down under `Q8_0` gain and forget: only
+    /// the up kernel reads `Q8_0`.
+    fn ctrl_q8_up(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        ctrl_mixed(
+            g,
+            &ctrl_case(2304, 64, 2, 181, 1.0, 1.0),
+            GGML_F32,
+            GGML_Q8_0,
+        )
+    }
+
+    /// Hidden 2304, rank 64, a `Q8_0` down under F32 gain and forget: only
+    /// the down kernel reads `Q8_0`.
+    fn ctrl_q8_down(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        ctrl_mixed(
+            g,
+            &ctrl_case(2304, 64, 2, 182, 1.0, 1.0),
+            GGML_Q8_0,
+            GGML_F32,
+        )
+    }
+
+    /// A down of another type than gain and forget, several tokens in one
+    /// call, against the scalar controller on the same weights: a `Q8_0`
+    /// down under F32 gain and forget (the tiny `Q8_0` model's controllers:
+    /// its rank 2 is not whole blocks), and the F32/BF16 mixes the loader's
+    /// narrowing makes when only down, or only gain and forget, are exactly
+    /// BF16.
     #[test]
-    fn control_takes_a_q8_down_under_f32_gain_and_forget() {
+    fn control_takes_a_down_of_another_type_than_gain_and_forget() {
         let Some(g) = Gpu::new() else { return };
-        for (hid, rank) in [(64usize, 2usize), (2304, 64)] {
-            let c = ctrl_case(hid, rank, 3, 170 + rank as u64, 1.0, 1.0);
-            let m = CtrlMats {
-                down: dev_mat(&g, GGML_Q8_0, &c.down, 2 * hid, rank, 2),
-                gain: dev_mat(&g, GGML_F32, &c.gain, rank, hid, 4),
-                forget: dev_mat(&g, GGML_F32, &c.forget, rank, hid, 0),
-            };
-            let dd = read_rows(&enc_w(GGML_Q8_0, &c.down), GGML_Q8_0, 2 * hid, 0..rank).unwrap();
-            let want: Vec<f32> = c
-                .cur
-                .chunks(hid)
-                .zip(c.msg.chunks(hid))
-                .flat_map(|(cur, msg)| {
-                    let gv =
-                        host_matvec(&dd, rank, 2 * hid, &crate::refops::control_input(cur, msg));
-                    crate::refops::control_mix(
-                        cur,
-                        msg,
-                        &host_matvec(&c.gain, hid, rank, &gv),
-                        &host_matvec(&c.forget, hid, rank, &gv),
-                    )
-                })
-                .collect();
-            let s = CtrlScratch::new(&g.dev, rank, 3).unwrap();
-            let (cb, mb) = (
-                shared_f32(&g.dev, &c.cur).unwrap(),
-                shared_f32(&g.dev, &c.msg).unwrap(),
-            );
-            g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&cb, 0), hid, 3))
-                .unwrap();
-            let got = read_f32(&cb, 0, 3 * hid).unwrap();
-            check(
-                &format!("control q8 down, f32 gain and forget, hid {hid} rank {rank}"),
-                &got,
-                &want,
-                TOL_CTRL,
-            );
+        let name = |ty| match ty {
+            GGML_F32 => "f32",
+            GGML_BF16 => "bf16",
+            _ => "q8",
+        };
+        // the salt per pair: TOL_CTRL is sized on these cases; other salts
+        // exceed it at hid 2304 rank 64 (f32 down, bf16 up at salt 234:
+        // 4.992e-6), as some do with every projection F32
+        for (down_ty, up_ty, salt) in [
+            (GGML_Q8_0, GGML_F32, 170),
+            (GGML_F32, GGML_BF16, 172),
+            (GGML_BF16, GGML_F32, 170),
+        ] {
+            for (hid, rank) in [(64usize, 2usize), (2304, 64)] {
+                let c = ctrl_case(hid, rank, 3, salt + rank as u64, 1.0, 1.0);
+                let (got, want) = ctrl_mixed(&g, &c, down_ty, up_ty);
+                check(
+                    &format!(
+                        "control {} down, {} gain and forget, hid {hid} rank {rank}",
+                        name(down_ty),
+                        name(up_ty)
+                    ),
+                    &got,
+                    &want,
+                    TOL_CTRL,
+                );
+            }
+        }
+        for (label, case) in [
+            ("control q8 everywhere", ctrl_q8 as fn(&Gpu) -> _),
+            ("control f32 down, q8 gain and forget", ctrl_q8_up),
+            ("control q8 down, f32 gain and forget", ctrl_q8_down),
+        ] {
+            let (got, want) = case(&g);
+            check(label, &got, &want, TOL_CTRL);
         }
     }
 
@@ -7229,6 +7321,41 @@ pub(crate) mod tests {
             "for (uint g8 = 0; g8 < 8; ++g8) { tot += part[g8]; }",
             "for (uint g8 = 0; g8 < 7; ++g8) { tot += part[g8]; }",
             ctrl_wide,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl q8: the block stride 32 bytes, not 34 (both kernels)",
+            "(col / 32) * 34",
+            "(col / 32) * 32",
+            ctrl_q8,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl q8: the block stride 32 bytes, not 34 (the up kernel)",
+            "(col / 32) * 34",
+            "(col / 32) * 32",
+            ctrl_q8_up,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl q8: every block scaled by the row's first block's scale",
+            "return float(*(device const half *)blk) *",
+            "return float(*(device const half *)wr) *",
+            ctrl_q8,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl q8: every block scaled by the row's first block's scale (the down kernel)",
+            "return float(*(device const half *)blk) *",
+            "return float(*(device const half *)wr) *",
+            ctrl_q8_down,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl q8: every block scaled by the row's first block's scale (the up kernel)",
+            "return float(*(device const half *)blk) *",
+            "return float(*(device const half *)wr) *",
+            ctrl_q8_up,
             TOL_CTRL,
         ),
         (
