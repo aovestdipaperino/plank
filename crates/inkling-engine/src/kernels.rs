@@ -71,6 +71,10 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_mv_multi_bf16_v", 128),
     ("ik_attn_part_h", 128),
     ("ik_to_f16", 256),
+    ("ik_mm_q8_0", 32),
+    ("ik_mm_f32", 32),
+    ("ik_mm_bf16", 32),
+    ("ik_mm_bf16_v", 32),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
@@ -986,6 +990,66 @@ pub fn matvec_kernel(w: &DevMat, x_off: usize) -> Option<&'static str> {
 /// as the input stride is `cols` floats).
 fn bf16_vectorisable(w: &DevMat, x_off: usize) -> bool {
     w.cols.is_multiple_of(4) && w.off.is_multiple_of(8) && x_off.is_multiple_of(16)
+}
+
+/// Tokens per weight-row read in [`matmul_small`]; `IK_MM_TILE`.
+pub const MM_TILE: usize = 8;
+
+/// Mirrors `IkMm` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkMm {
+    k: u32,
+    n: u32,
+    row_bytes: u32,
+    x_stride: u32,
+    y_stride: u32,
+    tokens: u32,
+}
+
+/// `y[t] = W x[t]` for `tokens` contiguous rows, each weight row read once
+/// per tile of [`MM_TILE`] tokens, every token's dot in [`matvec`]'s order
+/// for this weight (so the outputs are [`matvec`]'s bits). One token is
+/// [`matvec`] itself.
+///
+/// # Errors
+/// As [`matvec`].
+pub fn matmul_small(
+    k: &Kernels,
+    enc: &Enc,
+    w: &DevMat,
+    x: At<'_>,
+    y: At<'_>,
+    tokens: usize,
+) -> Result<()> {
+    if tokens == 1 {
+        return matvec(k, enc, w, x, y, 1);
+    }
+    let name = match w.ty {
+        GGML_Q8_0 => "ik_mm_q8_0",
+        GGML_BF16 if bf16_vectorisable(w, x.1) => "ik_mm_bf16_v",
+        GGML_BF16 => "ik_mm_bf16",
+        GGML_F32 => "ik_mm_f32",
+        ty => return Err(err(format!("no matvec kernel for ggml type {ty}"))),
+    };
+    let Some(row_bytes) = mv_checks(w, x, y, tokens)? else {
+        return Ok(());
+    };
+    let params = IkMm {
+        k: u32_of(w.cols)?,
+        n: u32_of(w.rows)?,
+        row_bytes: u32_of(row_bytes)?,
+        x_stride: u32_of(w.cols)?,
+        y_stride: u32_of(w.rows)?,
+        tokens: u32_of(tokens)?,
+    };
+    enc.pipeline(k.get(name)?);
+    enc.buffer(0, &w.buf, w.off)?;
+    enc.buffer(1, x.0, x.1)?;
+    enc.buffer(2, y.0, y.1)?;
+    enc.bytes(3, &params);
+    enc.dispatch(grid(w.rows, tokens.div_ceil(MM_TILE)), grid(SIMD, 1));
+    Ok(())
 }
 
 /// A buffer and a byte offset into it.
@@ -8538,6 +8602,132 @@ pub(crate) mod tests {
         assert!(untouched(&i2, 6) && untouched(&w2, 6));
     }
 
+    /// `tokens` inputs through `matmul_small` and, one token at a time,
+    /// through `matvec`: (batched, one by one).
+    fn mm_vs_mv(
+        g: &Gpu,
+        ty: u32,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+        woff: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (bytes, _) = weight(ty, rows, cols, 130 + tokens as u64);
+        let mut wb = vec![0x7fu8; woff];
+        wb.extend_from_slice(&bytes);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &wb).unwrap(),
+            off: woff,
+            ty,
+            cols,
+            rows,
+        };
+        let xb = shared_f32(&g.dev, &vals(tokens * cols, 131)).unwrap();
+        let (ya, yb) = (
+            zeros_f32(&g.dev, tokens * rows).unwrap(),
+            zeros_f32(&g.dev, tokens * rows).unwrap(),
+        );
+        g.q.run(|e| matmul_small(&g.k, e, &w, (&xb, 0), (&ya, 0), tokens))
+            .unwrap();
+        g.q.run(|e| {
+            for t in 0..tokens {
+                matvec(&g.k, e, &w, (&xb, t * cols * 4), (&yb, t * rows * 4), 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (
+            read_f32(&ya, 0, tokens * rows).unwrap(),
+            read_f32(&yb, 0, tokens * rows).unwrap(),
+        )
+    }
+
+    /// A weight read once per tile gives every token the bits of its own
+    /// single-token matvec, whatever the tile cut (1, 7, 8, 9, 17 tokens).
+    #[test]
+    fn matmul_small_equals_matvec_per_token_bit_for_bit() {
+        let Some(g) = Gpu::new() else { return };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (label, ty, cols, woff) in [
+            ("q8_0", GGML_Q8_0, 2304usize, 0usize),
+            ("bf16 vectorised", GGML_BF16, 2304, 0),
+            ("bf16 unaligned", GGML_BF16, 2302, 2),
+            ("f32", GGML_F32, 2300, 4),
+        ] {
+            for tokens in [1usize, 2, 7, 8, 9, 17] {
+                let (a, b) = mm_vs_mv(&g, ty, 33, cols, tokens, woff);
+                assert_eq!(bits(&a), bits(&b), "{label}, {tokens} tokens");
+            }
+        }
+    }
+
+    /// The batched products against the scalar ones (and the mutations'
+    /// cases).
+    fn mm_case(g: &Gpu, ty: u32, cols: usize) -> (Vec<f32>, Vec<f32>) {
+        let (rows, tokens) = (40usize, 9usize);
+        let (bytes, deq) = weight(ty, rows, cols, 140);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &bytes).unwrap(),
+            off: 0,
+            ty,
+            cols,
+            rows,
+        };
+        let x = vals(tokens * cols, 141);
+        let xb = shared_f32(&g.dev, &x).unwrap();
+        let yb = zeros_f32(&g.dev, tokens * rows).unwrap();
+        g.q.run(|e| matmul_small(&g.k, e, &w, (&xb, 0), (&yb, 0), tokens))
+            .unwrap();
+        (
+            read_f32(&yb, 0, tokens * rows).unwrap(),
+            host(&deq, rows, cols, &x, tokens),
+        )
+    }
+
+    fn mm_q8_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        mm_case(g, GGML_Q8_0, 2304)
+    }
+
+    fn mm_f32_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        mm_case(g, GGML_F32, 2300)
+    }
+
+    fn mm_bf16v_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        mm_case(g, GGML_BF16, 2304)
+    }
+
+    /// BF16 rows of `cols % 4 != 0` take the plain `ik_mm_bf16`.
+    fn mm_bf16_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        mm_case(g, GGML_BF16, 2302)
+    }
+
+    #[test]
+    fn matmul_small_matches_the_scalar_products() {
+        let Some(g) = Gpu::new() else { return };
+        for (label, case, tol) in [
+            ("q8_0", mm_q8_case as Case, TOL_MV_Q8),
+            ("f32", mm_f32_case, TOL_MV_F32),
+            ("bf16 vectorised", mm_bf16v_case, TOL_MV_BF16_V),
+            ("bf16 plain", mm_bf16_case, TOL_MV_BF16),
+        ] {
+            let (got, want) = case(&g);
+            check(&format!("matmul_small {label}"), &got, &want, tol);
+        }
+        let w = DevMat {
+            buf: zeros_f32(&g.dev, 8).unwrap(),
+            off: 0,
+            ty: GGML_Q8_0,
+            cols: 33,
+            rows: 1,
+        };
+        let x = zeros_f32(&g.dev, 99).unwrap();
+        assert!(
+            g.q.run(|e| matmul_small(&g.k, e, &w, (&x, 0), (&x, 0), 3))
+                .is_err(),
+            "Q8_0 rows of 33"
+        );
+    }
+
     type Case = fn(&Gpu) -> (Vec<f32>, Vec<f32>);
 
     /// Each entry breaks one kernel with a one-line source patch; the test
@@ -9288,8 +9478,8 @@ pub(crate) mod tests {
         ),
         (
             "bf16v: the first two values of every load swapped",
-            "float4(ik_bf16(h.x), ik_bf16(h.y),",
-            "float4(ik_bf16(h.y), ik_bf16(h.x),",
+            "acc += dot(float4(ik_bf16(h.x), ik_bf16(h.y),",
+            "acc += dot(float4(ik_bf16(h.y), ik_bf16(h.x),",
             mv_bf16_v_main,
             TOL_MV_BF16_V,
         ),
@@ -9544,6 +9734,41 @@ pub(crate) mod tests {
             "ik_attn_part_at<half>(q, k, k,",
             attn_f16_case,
             TOL_ATTN_SPLIT,
+        ),
+        (
+            "mm: the last token of a partial tile dropped",
+            "const uint nt = min((uint)IK_MM_TILE, p.tokens - t0);",
+            "const uint nt = min((uint)IK_MM_TILE, p.tokens - t0) - 1;",
+            mm_q8_case,
+            TOL_MV_Q8,
+        ),
+        (
+            "mm q8_0: every token reads the tile's first input",
+            "device const float *xt = x + (ulong)(t0 + t) * p.x_stride + b * 32;",
+            "device const float *xt = x + (ulong)t0 * p.x_stride + b * 32;",
+            mm_q8_case,
+            TOL_MV_Q8,
+        ),
+        (
+            "mm f32: one accumulator for the whole tile",
+            "acc[t] += wv * x[(ulong)(t0 + t) * p.x_stride + i];\n        }\n    }\n    IK_MM_TAIL\n}\n\nkernel void ik_mm_bf16(",
+            "acc[0] += wv * x[(ulong)(t0 + t) * p.x_stride + i];\n        }\n    }\n    IK_MM_TAIL\n}\n\nkernel void ik_mm_bf16(",
+            mm_f32_case,
+            TOL_MV_F32,
+        ),
+        (
+            "mm bf16v: the last two values of every load swapped",
+            "const float4 wf = float4(ik_bf16(h.x), ik_bf16(h.y), ik_bf16(h.z), ik_bf16(h.w));",
+            "const float4 wf = float4(ik_bf16(h.x), ik_bf16(h.y), ik_bf16(h.w), ik_bf16(h.z));",
+            mm_bf16v_case,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "mm bf16: every weight read from its neighbour column",
+            "const float wv = ik_bf16(wb[i]);",
+            "const float wv = ik_bf16(wb[i ^ 1]);",
+            mm_bf16_case,
+            TOL_MV_BF16,
         ),
     ];
 

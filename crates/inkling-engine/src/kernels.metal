@@ -1609,3 +1609,120 @@ kernel void ik_to_f16(
         y[i] = half(x[i]);
     }
 }
+
+// Token-tiled dense products (Spec D, the batched graph): one simdgroup per
+// (weight row, tile of IK_MM_TILE tokens) reads the row once and keeps one
+// accumulator per token. Each token's dot runs in the single-token kernel's
+// lane and block order (Q8_0 as ik_mv_q8_0, F32 as ik_mv_f32, BF16 as
+// ik_mv_bf16 or, on aligned rows, ik_mv_bf16_v), so a token gets the same
+// bits batched or alone.
+#define IK_MM_TILE 8
+struct IkMm {
+    uint k;
+    uint n;
+    uint row_bytes;
+    uint x_stride;
+    uint y_stride;
+    uint tokens;
+};
+
+#define IK_MM_HEAD                                                  \
+    const uint row = tg.x;                                          \
+    const uint t0 = tg.y * IK_MM_TILE;                              \
+    if (row >= p.n || t0 >= p.tokens) {                             \
+        return;                                                     \
+    }                                                               \
+    const uint nt = min((uint)IK_MM_TILE, p.tokens - t0);           \
+    device const uchar *wr = w + (ulong)row * p.row_bytes;          \
+    float acc[IK_MM_TILE] = {};
+
+#define IK_MM_TAIL                                                  \
+    for (uint t = 0; t < nt; ++t) {                                 \
+        const float a = simd_sum(acc[t]);                           \
+        if (lane == 0) {                                            \
+            y[(ulong)(t0 + t) * p.y_stride + row] = a;              \
+        }                                                           \
+    }
+
+kernel void ik_mm_q8_0(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMm &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    IK_MM_HEAD
+    for (uint b = lane; b < p.k / 32; b += 32) {
+        device const uchar *blk = wr + b * 34;
+        const float d = float(*(device const half *)blk);
+        device const char *q = (device const char *)(blk + 2);
+        for (uint t = 0; t < nt; ++t) {
+            device const float *xt = x + (ulong)(t0 + t) * p.x_stride + b * 32;
+            float s = 0.0f;
+            for (uint i = 0; i < 32; ++i) {
+                s += float(q[i]) * xt[i];
+            }
+            acc[t] += s * d;
+        }
+    }
+    IK_MM_TAIL
+}
+
+kernel void ik_mm_f32(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMm &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    IK_MM_HEAD
+    device const float *wf = (device const float *)wr;
+    for (uint i = lane; i < p.k; i += 32) {
+        const float wv = wf[i];
+        for (uint t = 0; t < nt; ++t) {
+            acc[t] += wv * x[(ulong)(t0 + t) * p.x_stride + i];
+        }
+    }
+    IK_MM_TAIL
+}
+
+kernel void ik_mm_bf16(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMm &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    IK_MM_HEAD
+    device const ushort *wb = (device const ushort *)wr;
+    for (uint i = lane; i < p.k; i += 32) {
+        const float wv = ik_bf16(wb[i]);
+        for (uint t = 0; t < nt; ++t) {
+            acc[t] += wv * x[(ulong)(t0 + t) * p.x_stride + i];
+        }
+    }
+    IK_MM_TAIL
+}
+
+kernel void ik_mm_bf16_v(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMm &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    IK_MM_HEAD
+    device const ushort4 *w4 = (device const ushort4 *)wr;
+    for (uint i = lane; i < p.k / 4; i += 32) {
+        const ushort4 h = w4[i];
+        const float4 wf = float4(ik_bf16(h.x), ik_bf16(h.y), ik_bf16(h.z), ik_bf16(h.w));
+        for (uint t = 0; t < nt; ++t) {
+            acc[t] += dot(wf, ((device const float4 *)(x + (ulong)(t0 + t) * p.x_stride))[i]);
+        }
+    }
+    IK_MM_TAIL
+}
