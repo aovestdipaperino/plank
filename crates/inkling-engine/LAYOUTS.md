@@ -680,6 +680,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | baseline | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T2-route | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T3-attention | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T3-fix (decode set) | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -708,6 +709,11 @@ the decode test's own truncate(70) replay 4.744e-7); the llama.cpp top-32
 figure, the Unsloth-vs-mainline figure, the session truncation figures and
 the three prefill gates (which do not run decode attention) read as at the
 baseline. Logs: `/tmp/spec-d/gates-T3-attention`.
+
+`T3-fix` (review fixes: the split limits written by `source()`, no kernel
+arithmetic changed, `spec_d_gates.sh T3-fix decode`): all seven decode gates
+passed with every figure equal to T3-attention's to the printed digit. Logs:
+`/tmp/spec-d/gates-T3-fix`.
 
 ### Spec D speed log
 
@@ -878,12 +884,30 @@ two are within noise, as the kernel table predicts.
 the printed digit each time: worst shape case 5.384e-7 (full, extent 8), gate
 `TOL_ATTN_SPLIT` 1.1e-6; huge logits 1.361e-6, gate `TOL_ATTN_SPLIT_HUGE`
 2.7e-6. The 10001-key case reads 8.585e-6 against the scalar, which is the
-scalar's own error: against an f64 reference the split kernel is off by
-1.56e-7, the scalar by 8.60e-6 and the old `attn_decode` by 4.40e-6 (3001 keys:
-1.52e-7, 2.60e-6, 1.38e-6). It gets its own gate, `TOL_ATTN_SPLIT_LONG`
-1.7e-5, rather than widening `TOL_ATTN_SPLIT` sixteenfold. Every split
-mutation still misses by more than 10x its gate (the closest, the sink dropped
-from the merge, 5.669e-4 against 1.1e-6).
+scalar's own error, so that case is gated against the test-only f64 reference
+`host_attn_f64` (the scalar's math, sink, pad row, window and relative bias
+included, every sum and exp in f64) instead: 1.562e-7, gate
+`TOL_ATTN_SPLIT_F64` 3.2e-7. Against the same reference (seed 97, offset 7,
+`ATTN_SPLIT_MIN` 32; the 3001 and 301/302 rows from a one-off run, the
+10001 row from the committed test):
+
+| keys | split vs f64 | scalar vs f64 | old `attn_decode` vs f64 | split vs scalar |
+|---|---|---|---|---|
+| 10001 | 1.562e-7 | 8.596e-6 | 4.396e-6 | 8.585e-6 |
+| 3001 | 1.690e-7 | 2.598e-6 | 1.384e-6 | 2.611e-6 |
+| 301/302 | 9.364e-8 | 3.761e-7 | 2.841e-7 | 3.806e-7 |
+
+The reference itself is checked against the scalar on three short cases
+(windowed, through the pad row, uneven groups): at most 5.386e-7, gate
+`TOL_ATTN_F64_REF` 1.1e-6. Every split mutation still misses by more than 10x
+its gate (the closest, the sink dropped from the merge, 5.669e-4 against
+1.1e-6), including the four added in review: the merge's rescale dropped from
+the sum of exps (4.301e-1) and from the weighted V (9.511e-1), on 301/302
+keys; every query of a block reading keys up to the block's last position
+(1.398e-1, SWA queries 10..=21); and the split length floored (1.544e-2 against
+3.2e-7, 10001 keys). The split limits `IK_ATTN_MAX_HD`, `IK_ATTN_MAX_G` and
+`IK_ATTN_MAX_REL` are now written by `source()` from the `ATTN_MAX_*`
+constants, as the split constants already were.
 
 The tiny-model gates (unchanged thresholds) before and after: f32 graph vs
 scalar worst logits 5.576e-6 to 8.783e-6 (gate 1.2e-5), its K/V and conv

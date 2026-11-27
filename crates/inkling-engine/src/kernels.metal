@@ -1072,10 +1072,9 @@ kernel void ik_moe_nv_mm_down(
 // its own position, so it gives the same bits alone or in a block. Every
 // exp is precise (fast math; the arguments are never positive). The per-
 // split partials live at part[t][head][split][hd + 2]: the weighted V sum,
-// then the max, then the sum of exps.
-#define IK_ATTN_MAX_HD 256
-#define IK_ATTN_MAX_G 4
-#define IK_ATTN_MAX_REL 32
+// then the max, then the sum of exps. IK_ATTN_MAX_HD, IK_ATTN_MAX_G,
+// IK_ATTN_MAX_REL, IK_ATTN_SPLIT_MIN and IK_ATTN_MAX_SPLITS are defined by
+// kernels.rs source() from its ATTN_* constants.
 
 struct IkAttnS {
     uint pos0;

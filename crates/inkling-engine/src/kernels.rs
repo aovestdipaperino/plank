@@ -107,7 +107,8 @@ static CACHE: Mutex<Vec<CacheEntry>> = Mutex::new(Vec::new());
 /// the library builds with fast math, whose `tanh` returns 0 at 44 and NaN
 /// from 45 up, and gate and up pre-activations reach the thousands. Flint's
 /// own `SiLU` default, used only when nothing defines `MOE_ACT`, is
-/// untouched.
+/// untouched. The split attention's limits come first, written from the
+/// `ATTN_*` constants so the kernels and `attn_block`'s checks cannot drift.
 fn source(beta: f32, lb: f32) -> String {
     let up = if lb > 0.0 {
         format!("{lb:?}f * precise::tanh((u) / {lb:?}f)")
@@ -115,10 +116,19 @@ fn source(beta: f32, lb: f32) -> String {
         "(u)".to_string()
     };
     format!(
-        "#define IK_ATTN_SPLIT_MIN {ATTN_SPLIT_MIN}\n#define IK_ATTN_MAX_SPLITS {ATTN_MAX_SPLITS}\n\
-         #define MOE_ACT(g, u) ({beta:?}f * precise::tanh((g) / {beta:?}f) / (1.0f + precise::exp(-(g))) * {up})\n\
+        "{}#define MOE_ACT(g, u) ({beta:?}f * precise::tanh((g) / {beta:?}f) / (1.0f + precise::exp(-(g))) * {up})\n\
          {}\n#line 1 \"kernels.metal\"\n{OWN}",
+        attn_defines(),
         shader_source()
+    )
+}
+
+/// The split attention's limits as Metal defines, one per line.
+fn attn_defines() -> String {
+    format!(
+        "#define IK_ATTN_MAX_HD {ATTN_MAX_HD}\n#define IK_ATTN_MAX_G {ATTN_MAX_GROUP}\n\
+         #define IK_ATTN_MAX_REL {ATTN_MAX_REL}\n#define IK_ATTN_SPLIT_MIN {ATTN_SPLIT_MIN}\n\
+         #define IK_ATTN_MAX_SPLITS {ATTN_MAX_SPLITS}\n"
     )
 }
 
@@ -1210,12 +1220,16 @@ pub fn attn_decode(
 }
 
 /// The widest head the split attention kernels hold in registers (8 values
-/// per lane); `IK_ATTN_MAX_HD`.
+/// per lane); `source()` writes it as `IK_ATTN_MAX_HD`.
 pub const ATTN_MAX_HD: usize = 256;
-/// The most query heads per kv head; `IK_ATTN_MAX_G`.
+/// The most query heads per kv head; `source()` writes it as
+/// `IK_ATTN_MAX_G`.
 pub const ATTN_MAX_GROUP: usize = 4;
-/// The widest relative row (one value per lane); `IK_ATTN_MAX_REL`.
+/// The widest relative row (one value per lane); `source()` writes it as
+/// `IK_ATTN_MAX_REL`.
 pub const ATTN_MAX_REL: usize = 32;
+// the kernels hold 8 head values and one relative value per lane
+const _: () = assert!(ATTN_MAX_HD <= 8 * 32 && ATTN_MAX_REL <= 32);
 /// The fewest keys per split; `source()` writes it as `IK_ATTN_SPLIT_MIN`.
 /// 32 had the least GPU time per call of 32, 64 and 128 at every position
 /// measured (LAYOUTS.md, Spec D, T3-attention).
@@ -3582,6 +3596,85 @@ pub(crate) mod tests {
         )
     }
 
+    /// [`host_seq`]'s math in f64 from the same f32 operands: the relative
+    /// bias of each distance (zero on the pad row past `extent`) minus the
+    /// sink, the window, and the softmax with a zero-logit sink, every sum
+    /// and exp in f64. Over thousands of keys the scalar's sequential f32
+    /// sums drift more than the split kernel does, so long cases gate here.
+    #[expect(clippy::cast_precision_loss, reason = "head dims are small")]
+    #[expect(clippy::cast_possible_truncation, reason = "outputs are f32")]
+    fn host_attn_f64(s: AttnShape, c: &AttnCase, pos0: usize, t_n: usize) -> Vec<f32> {
+        let (heads, kvh, hd, nr) = (s.heads, s.kvh, s.hd, s.nr);
+        let scale = 1.0 / (hd as f64).sqrt();
+        let dot = |a: &[f32], b: &[f32]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| f64::from(*x) * f64::from(*y))
+                .sum()
+        };
+        let mut out = vec![0.0f32; t_n * heads * hd];
+        for t in 0..t_n {
+            let p = pos0 + t;
+            let lo = s.window.map_or(0, |w| p.saturating_sub(w - 1));
+            for h in 0..heads {
+                let (th, kh) = (t * heads + h, h / (heads / kvh));
+                let (qv, rr) = (&c.q[th * hd..(th + 1) * hd], &c.r[th * nr..(th + 1) * nr]);
+                let row = |kv: usize| (kv * kvh + kh) * hd..(kv * kvh + kh + 1) * hd;
+                let sc: Vec<f64> = (lo..=p)
+                    .map(|kv| {
+                        let dist = p - kv;
+                        let rel = if dist < s.extent {
+                            dot(&c.table[dist * nr..(dist + 1) * nr], rr)
+                        } else {
+                            0.0
+                        };
+                        dot(qv, &c.k[row(kv)]) * scale + rel - f64::from(c.sinks[th])
+                    })
+                    .collect();
+                let m = sc.iter().copied().fold(0.0, f64::max); // the sink's logit is 0
+                let e: Vec<f64> = sc.iter().map(|x| (x - m).exp()).collect();
+                let tot = (-m).exp() + e.iter().sum::<f64>();
+                let mut o = vec![0.0f64; hd];
+                for (w, kv) in e.iter().zip(lo..=p) {
+                    for (a, x) in o.iter_mut().zip(&c.v[row(kv)]) {
+                        *a += w * f64::from(*x);
+                    }
+                }
+                for (dst, a) in out[th * hd..(th + 1) * hd].iter_mut().zip(&o) {
+                    *dst = (a / tot) as f32;
+                }
+            }
+        }
+        out
+    }
+
+    /// The f64 reference agrees with the scalar where the scalar's f32 sums
+    /// are short: windowed, through the pad row, uneven groups.
+    #[test]
+    fn the_f64_attention_reference_matches_the_scalar_on_short_cases() {
+        let odd = AttnShape {
+            heads: 6,
+            kvh: 2,
+            hd: 100,
+            nr: 7,
+            extent: 5,
+            window: Some(9),
+        };
+        for (label, s, pos0, t_n) in [
+            ("swa window 16 queries 10..=21", SWA, 10usize, 12usize),
+            ("full extent 8 queries 5..=12", FULL, 5, 8),
+            ("odd 6/2 hd 100 window 9 queries 0..=12", odd, 0, 13),
+        ] {
+            let c = seq_case(s, pos0, t_n, 41, 4.0, 1.0);
+            check(
+                &format!("f64 reference vs scalar, {label}"),
+                &host_attn_f64(s, &c, pos0, t_n),
+                &host_seq(s, &c, pos0, t_n),
+                TOL_ATTN_F64_REF,
+            );
+        }
+    }
+
     fn run_seq(g: &Gpu, s: AttnShape, pos0: usize, t_n: usize, off: usize) -> (Vec<f32>, Vec<f32>) {
         let c = seq_case(s, pos0, t_n, 90 + off as u64, 4.0, 1.0);
         (
@@ -3689,12 +3782,17 @@ pub(crate) mod tests {
     /// one Apple GPU (M5 Max), 2026-11-27; gate ~2x. The split order sums the
     /// head dim over lanes and the keys over splits, unlike the scalar.
     const TOL_ATTN_SPLIT: f64 = 1.1e-6;
-    /// Measured 8.585e-6 (10001 keys) over five runs on one Apple GPU (M5
-    /// Max), 2026-11-27; gate ~2x. Nearly all of it is the scalar's own
-    /// error: against an f64 reference the split kernel is off by 1.6e-7 and
-    /// the scalar by 8.6e-6 (its sequential f32 sums over 10001 keys), so this
-    /// case gets its own gate rather than loosening `TOL_ATTN_SPLIT`.
-    const TOL_ATTN_SPLIT_LONG: f64 = 1.7e-5;
+    /// The 10001-key case against `host_attn_f64`, not the scalar: measured
+    /// 1.562e-7 over five runs on one Apple GPU (M5 Max), 2026-11-27;
+    /// gate ~2x. The scalar is off the same reference by 8.596e-6 there (its
+    /// sequential f32 sums over 10001 keys), the split kernel off the scalar
+    /// by 8.585e-6;
+    /// `split_attention_matches_the_scalar_attention_over_blocks_and_shapes`
+    /// prints both.
+    const TOL_ATTN_SPLIT_F64: f64 = 3.2e-7;
+    /// The f64 reference against the scalar on short cases (host only):
+    /// measured at most 5.386e-7 (full, extent 8), 2026-11-27; gate ~2x.
+    const TOL_ATTN_F64_REF: f64 = 1.1e-6;
     /// Measured 1.361e-6 (logits in the thousands) on one Apple GPU (M5 Max),
     /// 2026-11-27; gate ~2x, its own so a conditioning loss at huge logits
     /// cannot loosen `TOL_ATTN_SPLIT`.
@@ -3773,6 +3871,20 @@ pub(crate) mod tests {
         run_block(g, AttnShape { extent: 64, ..FULL }, 300, 2, 1)
     }
 
+    /// Full attention, extent 16, queries at 9999 and 10000.
+    const LONG_10K: (AttnShape, usize, usize) = (AttnShape { extent: 16, ..FULL }, 9999, 2);
+
+    /// 10001 keys: 64 splits of 157, past the split cap, against the f64
+    /// reference.
+    fn attn_split_10k(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (s, pos0, t_n) = LONG_10K;
+        let c = seq_case(s, pos0, t_n, 97, 4.0, 1.0);
+        (
+            gpu_block(g, s, &c, pos0, t_n, 7),
+            host_attn_f64(s, &c, pos0, t_n),
+        )
+    }
+
     /// Logits in the thousands; some heads put all their mass on the sink.
     fn attn_split_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
         let (pos0, t_n) = (20, 6);
@@ -3825,7 +3937,6 @@ pub(crate) mod tests {
             window: Some(260),
             ..SWA
         };
-        let many = AttnShape { extent: 16, ..FULL };
         for (label, s, pos0, t_n) in [
             (
                 "odd heads 6/2 hd 100 window 9 queries 0..=12",
@@ -3845,12 +3956,20 @@ pub(crate) mod tests {
             let (got, want) = run_block(&g, s, pos0, t_n, 7);
             check(&format!("attn_block {label}"), &got, &want, TOL_ATTN_SPLIT);
         }
-        let (got, want) = run_block(&g, many, 9999, 2, 7);
+        let (got, want) = attn_split_10k(&g);
         check(
-            "attn_block 10001 keys: 64 splits of 157 (past the split cap)",
+            "attn_block 10001 keys: 64 splits of 157 (past the split cap), vs f64",
             &got,
             &want,
-            TOL_ATTN_SPLIT_LONG,
+            TOL_ATTN_SPLIT_F64,
+        );
+        // the scalar's own drift at this length, for the record (no gate)
+        let (s, pos0, t_n) = LONG_10K;
+        let scalar = host_seq(s, &seq_case(s, pos0, t_n, 97, 4.0, 1.0), pos0, t_n);
+        println!(
+            "10001 keys: scalar vs f64 rel_rms {:.3e}, split vs scalar {:.3e}",
+            rel_rms(&scalar, &want),
+            rel_rms(&got, &scalar)
         );
     }
 
@@ -7235,6 +7354,34 @@ pub(crate) mod tests {
             attn_split_long,
             TOL_ATTN_SPLIT,
         ),
+        (
+            "split attn: the merge's sum of exps not rescaled",
+            "tot += pr[s * w + p.hd + 1] * precise::exp(pr[s * w + p.hd] - mx);",
+            "tot += pr[s * w + p.hd + 1];",
+            attn_split_long,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: the merge's weighted V not rescaled",
+            "acc += pr[s * w + d] * precise::exp(pr[s * w + p.hd] - mx);",
+            "acc += pr[s * w + d];",
+            attn_split_long,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: every query sees keys up to the block's last position",
+            "const uint k1 = min(k0 + split, pq + 1);",
+            "const uint k1 = min(k0 + split, p.pos0 + p.t_n);",
+            attn_split_swa,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: the split length floored, past the split cap",
+            "(n + IK_ATTN_MAX_SPLITS - 1) / IK_ATTN_MAX_SPLITS",
+            "n / IK_ATTN_MAX_SPLITS",
+            attn_split_10k,
+            TOL_ATTN_SPLIT_F64,
+        ),
     ];
 
     #[test]
@@ -7476,9 +7623,25 @@ pub(crate) mod tests {
         assert!(src.contains("MOE_ACT(gr, ur)") && src.contains("MOE_ACT(g, u);"));
         // the split attention defines come first, then the activation
         assert!(source(4.0, 0.0).starts_with(&format!(
-            "#define IK_ATTN_SPLIT_MIN {ATTN_SPLIT_MIN}\n#define IK_ATTN_MAX_SPLITS {ATTN_MAX_SPLITS}\n\
+            "#define IK_ATTN_MAX_HD {ATTN_MAX_HD}\n#define IK_ATTN_MAX_G {ATTN_MAX_GROUP}\n\
+             #define IK_ATTN_MAX_REL {ATTN_MAX_REL}\n#define IK_ATTN_SPLIT_MIN {ATTN_SPLIT_MIN}\n\
+             #define IK_ATTN_MAX_SPLITS {ATTN_MAX_SPLITS}\n\
              #define MOE_ACT(g, u) (4.0f * precise::tanh((g) / 4.0f) / (1.0f + precise::exp(-(g))) * (u))\n"
         )));
+        // ...and only there: kernels.metal defines none of them itself
+        for name in [
+            "IK_ATTN_MAX_HD",
+            "IK_ATTN_MAX_G",
+            "IK_ATTN_MAX_REL",
+            "IK_ATTN_SPLIT_MIN",
+            "IK_ATTN_MAX_SPLITS",
+        ] {
+            assert_eq!(
+                src.matches(&format!("#define {name} ")).count(),
+                1,
+                "{name}"
+            );
+        }
         // flint's own SiLU default is left as it was
         assert!(src.contains(
             "#ifndef MOE_ACT\n#define MOE_ACT(g, u) ((g) / (1.0f + exp(-(g))) * (u))\n#endif"
