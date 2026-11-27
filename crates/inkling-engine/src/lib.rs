@@ -7,6 +7,8 @@
 //! candle: the dev-dependency `flint-engine` with `testgguf` enables flint's
 //! candle.
 
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub mod api;
 pub mod config;
 #[cfg(all(feature = "candle", target_os = "macos"))]
 pub mod decode;
@@ -35,7 +37,10 @@ pub mod state;
 mod testmodel;
 pub mod weights;
 
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub use api::InklingModel;
 pub use config::{InklingConfig, Layout};
+pub use session::Session;
 
 /// Every failure this crate reports. A message, never a panic.
 #[derive(Debug, Clone, PartialEq, Eq)]

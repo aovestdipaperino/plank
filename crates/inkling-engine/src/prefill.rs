@@ -410,7 +410,9 @@ impl PMat {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         Ok(match self {
             #[cfg(target_os = "macos")]
-            Self::Q(q) => x.apply_op1_no_bwd(q)?,
+            // the kernel reads rows in place: a transposed or strided input
+            // is made contiguous first (a no-op for one that already is)
+            Self::Q(q) => x.contiguous()?.apply_op1_no_bwd(q)?,
             Self::Bf16(w) => {
                 // widen at most BF16_ROWS rows at a time: the 201024-row
                 // unsloth head would otherwise need 1.85 GB of f32 at once
@@ -1238,6 +1240,15 @@ mod tests {
             let offset = all.narrow(0, 1, t_n).unwrap();
             let multi = host(&m.forward(&fresh).unwrap());
             let multi_off = host(&m.forward(&offset).unwrap());
+            // the same rows through a non-contiguous view (transposed twice
+            // from a (cols, tokens) copy) give the same products
+            let strided = fresh.t().unwrap().contiguous().unwrap().t().unwrap();
+            assert!(!strided.is_contiguous());
+            let multi_strided = host(&m.forward(&strided).unwrap());
+            assert_eq!(
+                multi_strided, multi,
+                "{mode:?} on {dev:?}: a non-contiguous input"
+            );
             let single: Vec<f32> = (0..t_n)
                 .flat_map(|t| host(&m.forward(&offset.narrow(0, t, 1).unwrap()).unwrap()))
                 .collect();

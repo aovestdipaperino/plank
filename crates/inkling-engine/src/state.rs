@@ -109,7 +109,11 @@ impl State {
     /// # Errors
     /// The sequence would exceed its context.
     pub fn ensure_room(&self, tokens: usize) -> Result<()> {
-        if self.pos + tokens > self.cap {
+        if self
+            .pos
+            .checked_add(tokens)
+            .is_none_or(|end| end > self.cap)
+        {
             return Err(err(format!(
                 "{tokens} more tokens at position {} exceed the context of {}",
                 self.pos, self.cap
@@ -195,6 +199,11 @@ mod tests {
         assert!(st.ensure_room(4).is_ok());
         let e = st.ensure_room(5).unwrap_err();
         assert!(e.0.contains("context"), "{e}");
+        // pos + tokens would overflow: an error, not a panic or a wrap
+        let mut far = State::new(&c, 4).unwrap();
+        far.pos = 2;
+        assert!(far.ensure_room(usize::MAX).is_err());
+        assert!(far.ensure_room(usize::MAX - 1).is_err());
     }
 
     #[test]

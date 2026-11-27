@@ -56,8 +56,9 @@ const TOL_TOP32: f64 = 2.0e-1;
 /// A truncation on the real file (restore the checkpoint at 64, replay
 /// through the candle prefill, continue through the graph) against the
 /// uninterrupted run: measured worst 6.760e-7 over the 9 steps (mainline,
-/// 2026-11-27, M5 Max); gate about 2x. Mainline only: no truncation is run on
-/// the unsloth file.
+/// 2026-11-27, M5 Max); gate about 2x. Mainline only here; the unsloth
+/// file's truncation runs in `session_oracle.rs`
+/// (`metal_truncation_on_the_unsloth_file`).
 const TOL_TRUNCATE_REAL: f64 = 1.4e-6;
 
 fn dir() -> PathBuf {

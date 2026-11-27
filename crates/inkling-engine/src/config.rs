@@ -152,6 +152,19 @@ impl InklingConfig {
                 "{prefix}.final_logit_softcapping is {softcap}; it must be finite and not negative (0 means no cap)"
             )));
         }
+        // llama.cpp refuses both at load: a zero floor makes the attention
+        // temperature divide by log(0), and the conv keeps l_cache - 1
+        // positions of history, which must be at least one and stays small
+        let log_scale_floor = uint("attention.log_scale_floor")?;
+        if log_scale_floor == 0 {
+            return Err(err(format!("{prefix}.attention.log_scale_floor is 0")));
+        }
+        let conv_len = uint("shortconv.l_cache")?;
+        if !(2..=64).contains(&conv_len) {
+            return Err(err(format!(
+                "{prefix}.shortconv.l_cache is {conv_len}; it must be in 2..=64"
+            )));
+        }
         let slots = physical_layers + (passes - 1) * core;
         let array = |name: &str| -> Result<Vec<Value>> {
             let key = format!("{prefix}.{name}");
@@ -212,13 +225,13 @@ impl InklingConfig {
             relative_extent: uint("attention.relative_extent")?,
             sliding_window: uint("attention.sliding_window")?,
             swa: swa[..physical_layers].to_vec(),
-            conv_len: uint("shortconv.l_cache")?,
+            conv_len,
             attn_res_block: uint("attn_res.block_size")?,
             situ_beta: float("activation.situ_beta")?,
             situ_linear_beta: float("activation.situ_linear_beta")?,
             weights_scale: float("expert_weights_scale")?,
             softcap,
-            log_scale_floor: uint("attention.log_scale_floor")?,
+            log_scale_floor,
             log_scale_alpha: float("attention.log_scale_alpha")?,
             loop_start,
             loop_end,
@@ -431,6 +444,25 @@ mod tests {
         }
         assert_eq!(mainline_with(&[(key, f(0.0))]).unwrap().softcap, 0.0);
         assert_eq!(mainline_with(&[]).unwrap().softcap, 30.0);
+    }
+
+    #[test]
+    fn a_zero_log_scale_floor_and_a_conv_length_outside_2_to_64_are_refused() {
+        let floor = "inkling2_loop.attention.log_scale_floor";
+        let e = mainline_with(&[(floor, u(0))]).unwrap_err();
+        assert!(e.0.contains("log_scale_floor is 0"), "{e}");
+        assert_eq!(mainline_with(&[(floor, u(1))]).unwrap().log_scale_floor, 1);
+        let l_cache = "inkling2_loop.shortconv.l_cache";
+        for bad in [0, 1, 65, u32::MAX] {
+            let e = mainline_with(&[(l_cache, u(bad))]).unwrap_err();
+            assert!(e.0.contains("l_cache is"), "{bad}: {e}");
+        }
+        for good in [2, 4, 64] {
+            assert_eq!(
+                mainline_with(&[(l_cache, u(good))]).unwrap().conv_len,
+                good as usize
+            );
+        }
     }
 
     #[test]

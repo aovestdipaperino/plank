@@ -127,7 +127,11 @@ impl<B: Backend> Session<B> {
         if tokens.is_empty() {
             return Err(err("no tokens to feed"));
         }
-        if self.pos() + tokens.len() > self.backend.cap() {
+        if self
+            .pos()
+            .checked_add(tokens.len())
+            .is_none_or(|end| end > self.backend.cap())
+        {
             return Err(err(format!(
                 "{} more tokens at position {} exceed the context of {}",
                 tokens.len(),

@@ -1,12 +1,12 @@
 //! Metal against the scalar reference and llama.cpp on the real files.
-//! Ignored: needs `INKLING_MAINLINE_GGUF` and a Metal device (prints
-//! SKIPPED without one). Only the mainline (`Q8_0`) file is run here. The
-//! unsloth (BF16 dense, NVFP4 and BF16 experts) file is run on Metal by
-//! `decode_oracle.rs`: its candle prefill of the prompt (step 0 of that
-//! comparison, against the scalar) and 63 decode-graph steps, with the final
-//! K/V and conv state checked against the scalar; no truncate or restore
-//! replay is run on it (that is mainline only, in `decode_oracle.rs` too),
-//! and none of these tests compares it with llama.cpp (which rejects it).
+//! Ignored: needs `INKLING_MAINLINE_GGUF` (and `INKLING_UNSLOTH_GGUF` for
+//! the unsloth tests) and a Metal device (prints the device's name, or
+//! SKIPPED without one). The prefill tests run the mainline (`Q8_0`) file
+//! only. Rungs 3 and 4 run through the public API (`InklingModel`,
+//! `Session`) on both files: mainline's 64 greedy tokens against llama.cpp,
+//! unsloth's against its own scalar reference (llama.cpp rejects that
+//! file), unsloth against mainline on Metal, and a truncate-and-continue on
+//! each file against its uninterrupted run.
 //! `cargo test --release -p inkling-engine --features candle --test session_oracle -- --ignored --nocapture --test-threads 1`
 
 #![cfg(all(feature = "candle", target_os = "macos"))]
@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 
 use candle_core::Device;
 use flint_engine::file::GgufFile;
-use inkling_engine::fixture::{Fixtures, rel_rms};
+use inkling_engine::InklingModel;
+use inkling_engine::fixture::{Fixtures, Generated, rel_rms};
 use inkling_engine::prefill::{DenseMode, DevState, PrefillModel, PrefillTrace};
 use inkling_engine::reflayer0::{Emulate, GgufSource};
 use inkling_engine::refmodel::{RefModel, Taps, Want};
@@ -41,9 +42,19 @@ fn open(var: &str) -> (GgufFile, Weights) {
     (f, w)
 }
 
+/// The first Metal device, its name printed as proof the test ran on it,
+/// or `SKIPPED` and `None`.
 fn metal() -> Option<Device> {
+    use objc2_metal::MTLDevice as _;
     match Device::new_metal(0) {
-        Ok(d) => Some(d),
+        Ok(d) => {
+            if let Device::Metal(md) = &d {
+                let raw: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice> =
+                    md.device().as_ref();
+                println!("running on Metal device {}", raw.name());
+            }
+            Some(d)
+        }
         Err(e) => {
             println!("SKIPPED: no Metal device ({e})");
             None
@@ -248,4 +259,208 @@ fn metal_prefill_with_f32_dense_weights_matches_the_native_path() {
     assert!(picks_differ.is_empty(), "{picks_differ:?}");
     assert!(e <= TOL_F32_DENSE_LOGITS, "logits {e:.3e}");
     assert!(worst <= TOL_F32_DENSE_KV, "K/V {worst:.3e}");
+}
+
+// Rungs 3 and 4 through the public API (`InklingModel`, `Session`). Per-case
+// gates, each about 2x its own case's measured figure on one Apple GPU (M5
+// Max), 2026-11-27, release build. Separate on purpose: the truncation
+// cases sit five orders of magnitude below the llama.cpp comparison.
+
+/// Mainline: llama.cpp's top-32 logits at each of the 64 greedy steps
+/// against the Metal session's: measured worst 9.822e-2 (step 19), the
+/// scalar pass's own figure (`forward_oracle.rs` `TOL_TOP32`), as Metal sits
+/// ~1e-6 from the scalar. Smallest top-2 margin among the 64 steps 0.0764
+/// (step 49); every token equal.
+const TOL_METAL_TOP32: f64 = 2.0e-1;
+
+/// Unsloth: each of the 64 steps' logits, Metal session against the scalar
+/// reference session (one decode step per token on both): measured worst
+/// 1.397e-6 (step 22), the same as `decode_oracle.rs`'s
+/// `TOL_UNSLOTH_LOGITS` measurement; no argmax flip.
+const TOL_UNSLOTH_METAL_VS_SCALAR: f64 = 2.8e-6;
+
+/// Mainline truncate-and-continue against the uninterrupted Metal run:
+/// measured 3.935e-7 (truncate 37), 0 (truncate 64: the replay is the same
+/// 64-token prefill chunk as the uninterrupted run), 2.290e-7 (truncate 70).
+const TOL_TRUNCATE_MAINLINE: f64 = 8.0e-7;
+
+/// The same on the unsloth file: measured 6.856e-7 (37), 0 (64), 6.603e-7
+/// (70).
+const TOL_TRUNCATE_UNSLOTH: f64 = 1.4e-6;
+
+/// Task 7's bound for the unsloth logits against mainline's at the last
+/// prompt position (`forward_oracle.rs` `UNSLOTH_LOGITS_TOL[15]`, about 2x
+/// its measured 3.181e-2, both through the scalar pass): the prefill below
+/// compares that same position, on Metal.
+const UNSLOTH_LOGITS_TOL: f64 = 6.4e-2;
+
+fn model(var: &str) -> InklingModel {
+    InklingModel::open(&PathBuf::from(
+        std::env::var(var).unwrap_or_else(|_| panic!("set {var}")),
+    ))
+    .unwrap()
+}
+
+/// 64 greedy tokens on Metal: prefill, then a decode step per token. Also
+/// returns the mean wall time of a decode step in ms.
+fn metal_greedy(m: &InklingModel, prompt: &[i32]) -> (Vec<i32>, Vec<Vec<f32>>, f64) {
+    let mut s = m.session(128).unwrap();
+    let mut l = s.prefill(prompt).unwrap().to_vec();
+    let (mut toks, mut all) = (Vec::new(), Vec::new());
+    let t0 = std::time::Instant::now();
+    for _ in 0..64 {
+        let t = i32::try_from(argmax(&l)).unwrap();
+        toks.push(t);
+        all.push(l.clone());
+        l = s.decode_step(t).unwrap().to_vec();
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / 64.0;
+    (toks, all, ms)
+}
+
+/// Rung 3 against llama.cpp: Metal's 64 greedy tokens are the oracle's.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and a Metal device"]
+fn mainline_metal_greedy_matches_llama_cpp() {
+    if metal().is_none() {
+        return;
+    }
+    let g = Generated::load(&dir().join("generate.json")).unwrap();
+    let (toks, logits, ms) = metal_greedy(&model("INKLING_MAINLINE_GGUF"), &g.prompt_tokens);
+    println!("mainline decode step through Session: {ms:.2} ms per token");
+    let mut worst = (0.0f64, 0);
+    for (s, (step, l)) in g.steps.iter().zip(&logits).enumerate() {
+        let ours: Vec<f32> = step.top.iter().map(|(id, _)| l[*id]).collect();
+        let theirs: Vec<f32> = step.top.iter().map(|(_, v)| *v).collect();
+        let e = rel_rms(&ours, &theirs);
+        if e > worst.0 {
+            worst = (e, s);
+        }
+        println!(
+            "step {s:2}: {} want {} margin {:.4} top-32 {e:.3e}",
+            toks[s], g.generated[s], step.margin
+        );
+    }
+    assert_eq!(toks, g.generated, "Metal greedy tokens must be llama.cpp's");
+    println!("Metal top-32 worst {:.3e} at step {}", worst.0, worst.1);
+    assert!(worst.0 <= TOL_METAL_TOP32, "{:.3e}", worst.0);
+}
+
+/// Rung 3 on the unsloth layout: Metal equals the scalar reference token
+/// for token (no llama.cpp oracle exists for this file).
+#[test]
+#[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; scalar half takes minutes"]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the file's other tests' names: g, m, f, w, r, s, l"
+)]
+fn unsloth_metal_greedy_equals_unsloth_scalar_greedy() {
+    use inkling_engine::session::{RefBackend, Session};
+    if metal().is_none() {
+        return;
+    }
+    let g = Generated::load(&dir().join("generate.json")).unwrap();
+    let m = model("INKLING_UNSLOTH_GGUF");
+    let (mt, ml, ms) = metal_greedy(&m, &g.prompt_tokens);
+    println!("unsloth decode step through Session: {ms:.2} ms per token");
+    let (f, w) = open("INKLING_UNSLOTH_GGUF");
+    let src = GgufSource::new(&f);
+    let r = RefModel::new(&w.cfg, &src, Emulate::default()).unwrap();
+    let mut s = Session::new(RefBackend::new(r, 128).unwrap()).unwrap();
+    let mut l = s.prefill(&g.prompt_tokens).unwrap().to_vec();
+    let mut worst = (0.0f64, 0);
+    for (i, t) in mt.iter().enumerate() {
+        let e = rel_rms(&ml[i], &l);
+        if e > worst.0 {
+            worst = (e, i);
+        }
+        assert_eq!(i32::try_from(argmax(&l)).unwrap(), *t, "step {i}");
+        l = s.decode_step(*t).unwrap().to_vec();
+    }
+    println!(
+        "unsloth Metal vs scalar worst {:.3e} at step {}",
+        worst.0, worst.1
+    );
+    assert!(worst.0 <= TOL_UNSLOTH_METAL_VS_SCALAR, "{:.3e}", worst.0);
+}
+
+/// Unsloth compared against mainline on Metal, as Task 7 did in scalar.
+#[test]
+#[ignore = "needs both files and a Metal device"]
+fn unsloth_metal_agrees_with_mainline_metal() {
+    if metal().is_none() {
+        return;
+    }
+    let fx = Fixtures::load(&dir()).unwrap();
+    let a = model("INKLING_MAINLINE_GGUF")
+        .session(64)
+        .unwrap()
+        .prefill(&fx.tokens)
+        .unwrap()
+        .to_vec();
+    let b = model("INKLING_UNSLOTH_GGUF")
+        .session(64)
+        .unwrap()
+        .prefill(&fx.tokens)
+        .unwrap()
+        .to_vec();
+    let e = rel_rms(&b, &a);
+    println!("unsloth vs mainline on Metal {e:.3e}");
+    assert_eq!(argmax(&a), argmax(&b));
+    assert!(e <= UNSLOTH_LOGITS_TOL, "{e:.3e}");
+}
+
+/// Rung 4 on Metal: truncate inside and onto a checkpoint interval and
+/// continue; the result must match an uninterrupted run (tolerance plus the
+/// same greedy token: the bit-exact form is the scalar backend's, as a
+/// replayed chunk may run through other kernels). Also checks that the
+/// trained context is refused up front instead of allocated.
+fn truncation(var: &str, tol: f64) {
+    let g = Generated::load(&dir().join("generate.json")).unwrap();
+    let mut seq = g.prompt_tokens.clone();
+    seq.extend(&g.generated); // 80 tokens, past one checkpoint
+    let m = model(var);
+    let ctx = m.config().context_length;
+    let kv = m.kv_bytes(ctx).unwrap();
+    let e = m.session(ctx).map(|_| ()).unwrap_err();
+    println!(
+        "session({ctx}) ({} bytes of K/V, {} per position) refused: {e}",
+        kv.total, kv.per_position
+    );
+    let want = {
+        let mut base = m.session(128).unwrap();
+        base.prefill(&seq).unwrap().to_vec()
+    };
+    let mut worst = 0f64;
+    for p in [37usize, 64, 70] {
+        let mut s = m.session(128).unwrap();
+        s.prefill(&seq[..75]).unwrap();
+        s.truncate(p).unwrap();
+        assert_eq!(s.pos(), p);
+        let got = s.prefill(&seq[p..]).unwrap().to_vec();
+        let e = rel_rms(&got, &want);
+        worst = worst.max(e);
+        println!("{var}: truncate({p}) vs uninterrupted {e:.3e}");
+        assert_eq!(argmax(&got), argmax(&want), "truncate({p})");
+        assert!(e <= tol, "truncate({p}) {e:.3e}");
+    }
+    println!("{var}: truncation worst {worst:.3e}");
+}
+
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and a Metal device"]
+fn metal_truncation_on_the_real_file() {
+    if metal().is_none() {
+        return;
+    }
+    truncation("INKLING_MAINLINE_GGUF", TOL_TRUNCATE_MAINLINE);
+}
+
+#[test]
+#[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device"]
+fn metal_truncation_on_the_unsloth_file() {
+    if metal().is_none() {
+        return;
+    }
+    truncation("INKLING_UNSLOTH_GGUF", TOL_TRUNCATE_UNSLOTH);
 }

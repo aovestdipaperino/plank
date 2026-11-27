@@ -220,26 +220,33 @@ pub fn conv_cont(
     }
     let tokens = c.len() / channels;
     let past = n_conv - 1;
-    if taps.len() != channels * n_conv || hist.len() != past * channels {
+    // checked: a hostile channel or tap count must be an error, not an
+    // overflow that wraps into a length that happens to match
+    let (Some(want_taps), Some(want_hist)) =
+        (channels.checked_mul(n_conv), past.checked_mul(channels))
+    else {
         return Err(err(format!(
-            "conv wants {} taps and {} history values, got {} and {}",
-            channels * n_conv,
-            past * channels,
+            "conv over {channels} channels and {n_conv} taps overflows"
+        )));
+    };
+    if taps.len() != want_taps || hist.len() != want_hist {
+        return Err(err(format!(
+            "conv wants {want_taps} taps and {want_hist} history values, got {} and {}",
             taps.len(),
             hist.len()
         )));
     }
-    if let Some(d) = dynamic
-        && (d.heads == 0
-            || !channels.is_multiple_of(d.heads)
-            || d.taps.len() != tokens * d.heads * n_conv)
-    {
-        return Err(err(format!(
-            "dynamic conv wants {} taps over {} heads, got {}",
-            tokens * d.heads * n_conv,
-            d.heads,
-            d.taps.len()
-        )));
+    if let Some(d) = dynamic {
+        let want = tokens
+            .checked_mul(d.heads)
+            .and_then(|n| n.checked_mul(n_conv));
+        if d.heads == 0 || !channels.is_multiple_of(d.heads) || want != Some(d.taps.len()) {
+            return Err(err(format!(
+                "dynamic conv wants {want:?} taps over {} heads, got {}",
+                d.heads,
+                d.taps.len()
+            )));
+        }
     }
     // x is history ++ c; index i < past reads the history
     let x = |i: usize, ch: usize| -> f32 {
@@ -571,6 +578,19 @@ mod tests {
         };
         let mut h = vec![0.0f32; 6];
         assert!(conv_cont(&[0.0; 4], 2, &[0.0; 8], 4, Some(d), &mut h).is_err());
+    }
+
+    /// Hostile counts whose products overflow are errors, not panics or
+    /// wrapped lengths: `channels * n_conv` wraps to 0 for 2^63 * 2, which an
+    /// empty taps slice would then "match".
+    #[test]
+    fn conv_cont_refuses_counts_whose_products_overflow() {
+        let half = 1usize << (usize::BITS - 1);
+        let mut h: Vec<f32> = Vec::new();
+        let e = conv_cont(&[], half, &[], 2, None, &mut h).unwrap_err();
+        assert!(e.0.contains("overflows"), "{e}");
+        let e = conv_cont(&[], usize::MAX, &[], usize::MAX, None, &mut h).unwrap_err();
+        assert!(e.0.contains("overflows"), "{e}");
     }
 
     #[test]

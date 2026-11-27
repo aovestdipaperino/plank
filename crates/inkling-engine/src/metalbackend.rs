@@ -3,6 +3,7 @@
 
 use candle_core::Device;
 use flint_engine::file::GgufFile;
+use objc2_metal::MTLDevice as _;
 
 use crate::config::InklingConfig;
 use crate::decode::DecodeGraph;
@@ -12,6 +13,72 @@ use crate::reflayer0::{GgufSource, embed_rows};
 use crate::session::Backend;
 use crate::state::ConvSnapshot;
 use crate::{Result, err};
+
+/// The K/V cache a session of `cap` positions allocates up front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvBytes {
+    /// One slot's K (or V) buffer: `cap * kv_heads * head_dim * 4`.
+    pub per_buffer: u64,
+    /// Every slot's K and V: `cap * per_position`.
+    pub total: u64,
+    /// `slots * 2 * kv_heads * head_dim * 4`: 393,216 bytes on
+    /// Inkling-2-Mini (48 slots, 8 KV heads of 128, f32).
+    pub per_position: u64,
+}
+
+/// The K/V bytes of a `cap`-position cache, every product checked.
+///
+/// # Errors
+/// A product that overflows `u64` (a hostile config or `cap`).
+pub fn kv_bytes(c: &InklingConfig, cap: usize) -> Result<KvBytes> {
+    let overflow = || err(format!("a K/V cache of {cap} positions overflows"));
+    let w = |n: usize| u64::try_from(n).map_err(|_| overflow());
+    let row = w(c.kv_heads)?
+        .checked_mul(w(c.head_dim)?)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(overflow)?;
+    let per_position = row
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(w(c.slots).ok()?))
+        .ok_or_else(overflow)?;
+    let cap = w(cap)?;
+    Ok(KvBytes {
+        per_buffer: row.checked_mul(cap).ok_or_else(overflow)?,
+        total: per_position.checked_mul(cap).ok_or_else(overflow)?,
+        per_position,
+    })
+}
+
+/// What one Metal device can hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceLimits {
+    /// `MTLDevice::maxBufferLength`.
+    pub max_buffer: u64,
+    /// `MTLDevice::recommendedMaxWorkingSetSize`.
+    pub working_set: u64,
+}
+
+/// Refuses a cache whose single buffer the device will not make or whose
+/// total passes the device's recommended working set (the weights come on
+/// top of it, so passing this is necessary, not sufficient).
+///
+/// # Errors
+/// Either limit exceeded, with the sizes named.
+pub fn check_kv_fits(kv: &KvBytes, limits: &DeviceLimits) -> Result<()> {
+    if kv.per_buffer > limits.max_buffer {
+        return Err(err(format!(
+            "one K/V buffer of {} bytes is larger than the device's largest buffer ({} bytes); ask for a shorter context",
+            kv.per_buffer, limits.max_buffer
+        )));
+    }
+    if kv.total > limits.working_set {
+        return Err(err(format!(
+            "the K/V cache of {} bytes ({} per position) exceeds the device's recommended working set of {} bytes; ask for a shorter context",
+            kv.total, kv.per_position, limits.working_set
+        )));
+    }
+    Ok(())
+}
 
 /// Inkling on the first Metal device.
 #[derive(Debug)]
@@ -45,6 +112,14 @@ impl<'a> MetalBackend<'a> {
         let Device::Metal(md) = &dev else {
             return Err(err("Device::new_metal returned another device"));
         };
+        // refuse a cache the device cannot hold before allocating any of it
+        // (the trained context of the real model asks for ~412 GB of K/V)
+        let raw: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice> = md.device().as_ref();
+        let limits = DeviceLimits {
+            max_buffer: u64::try_from(raw.maxBufferLength()).unwrap_or(u64::MAX),
+            working_set: raw.recommendedMaxWorkingSetSize(),
+        };
+        check_kv_fits(&kv_bytes(cfg, cap)?, &limits)?;
         let state = DevState::new(cfg, cap, &dev)?;
         let model = if copied {
             DevModel::new_copied(file, cfg, md)?
@@ -485,6 +560,41 @@ mod tests {
             assert_eq!(argmax(&got), argmax(&want));
         }
         println!("truncate then continue vs uninterrupted, worst {worst:.3e}");
+    }
+
+    #[test]
+    fn kv_bytes_are_counted_per_position_and_refused_past_the_device() {
+        let mut c = tiny_model_cfg();
+        let kv = kv_bytes(&c, 10).unwrap();
+        let row = (c.kv_heads * c.head_dim * 4) as u64;
+        assert_eq!(kv.per_buffer, row * 10);
+        assert_eq!(kv.per_position, row * 2 * c.slots as u64);
+        assert_eq!(kv.total, kv.per_position * 10);
+        // the real model's shape: 48 slots, 8 KV heads of 128
+        (c.slots, c.kv_heads, c.head_dim) = (48, 8, 128);
+        let real = kv_bytes(&c, 1_048_576).unwrap();
+        assert_eq!(real.per_position, 393_216);
+        assert_eq!(real.total, 393_216 * 1_048_576);
+        assert!(kv_bytes(&c, usize::MAX).is_err(), "cap * row overflows");
+        c.kv_heads = usize::MAX;
+        assert!(kv_bytes(&c, 1).is_err(), "the row overflows");
+        let lim = DeviceLimits {
+            max_buffer: 100,
+            working_set: 1000,
+        };
+        let fits = |per_buffer, total| {
+            check_kv_fits(
+                &KvBytes {
+                    per_buffer,
+                    total,
+                    per_position: 1,
+                },
+                &lim,
+            )
+        };
+        assert!(fits(100, 1000).is_ok());
+        assert!(fits(101, 1000).unwrap_err().0.contains("largest buffer"));
+        assert!(fits(100, 1001).unwrap_err().0.contains("working set"));
     }
 
     #[test]
