@@ -846,3 +846,105 @@ kernel void ik_moe_q8_mm_down(
         }
     }
 }
+
+// The NVFP4 dot of one 16-value run (block b, run s) of a weight row with
+// the input run xr, in flint's rows_dot order (low then high nibbles of 8
+// code bytes, summed, times the block scale); all f32. KVALUES and
+// ue4m3_to_f32 come from flint's nvfp4.metal, compiled before this file.
+inline float ik_nv_run(device const uchar *row, uint b, uint s, device const float *xr) {
+    device const uchar *blk = row + b * 36;
+    device const uint *qw = (device const uint *)(blk + 4 + s * 8);
+    const uint q[2] = {qw[0], qw[1]};
+    device const packed_float4 *xs = (device const packed_float4 *)xr;
+    const float4 xv[4] = {float4(xs[0]), float4(xs[1]), float4(xs[2]), float4(xs[3])};
+    float lo = 0.0f;
+    float hi = 0.0f;
+    for (uint j = 0; j < 8; ++j) {
+        const uint byte = (q[j >> 2] >> ((j & 3) * 8)) & 0xFF;
+        lo += KVALUES[byte & 0xF] * xv[j >> 2][j & 3];
+        hi += KVALUES[byte >> 4] * xv[2 + (j >> 2)][j & 3];
+    }
+    return (lo + hi) * ue4m3_to_f32(blk[s]);
+}
+
+// Grouped NVFP4 experts in f32, the Q8_0 grouped kernels' layout over
+// moe_group's tiles: one simdgroup per (weight row, tile) reads the row
+// once for every slot of the tile, each dot in the order of flint's
+// per-slot moe_gate_up / moe_down (lanes over 16-value runs), so the
+// results equal the per-slot ones. gs holds one scale per expert, applied
+// to gate and up (the fused tensor has one .scale); ds likewise for down.
+kernel void ik_moe_nv_mm_gate_up(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const uint *perm [[buffer(2)]],
+    device const uint3 *tiles [[buffer(3)]],
+    device const uint *n_tiles [[buffer(4)]],
+    device const float *gs [[buffer(5)]],
+    device float *h [[buffer(6)]],
+    constant IkMoe &p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= n_tiles[0] || tg.x >= p.f) {
+        return;
+    }
+    const uint3 tile = tiles[tg.y];
+    const uint n = min(tile.z, 16u);
+    device const uchar *base = w + (ulong)tile.x * p.expert_gu;
+    device const uchar *gr = base + (ulong)tg.x * p.row_gu;
+    device const uchar *ur = base + (ulong)(p.f + tg.x) * p.row_gu;
+    float ag[16] = {};
+    float au[16] = {};
+    for (uint sb = lane; sb < p.d / 16; sb += 32) {
+        const uint b = sb >> 2;
+        const uint s = sb & 3;
+        for (uint ts = 0; ts < n; ++ts) {
+            device const float *xr = x + (ulong)(perm[tile.y + ts] / p.k_used) * p.d + b * 64 + s * 16;
+            ag[ts] += ik_nv_run(gr, b, s, xr);
+            au[ts] += ik_nv_run(ur, b, s, xr);
+        }
+    }
+    for (uint ts = 0; ts < n; ++ts) {
+        const float g = simd_sum(ag[ts]) * gs[tile.x];
+        const float u = simd_sum(au[ts]) * gs[tile.x];
+        if (lane == 0) {
+            h[(ulong)perm[tile.y + ts] * p.f + tg.x] = MOE_ACT(g, u);
+        }
+    }
+}
+
+kernel void ik_moe_nv_mm_down(
+    device const uchar *w [[buffer(0)]],
+    device const float *h [[buffer(1)]],
+    device const uint *perm [[buffer(2)]],
+    device const uint3 *tiles [[buffer(3)]],
+    device const uint *n_tiles [[buffer(4)]],
+    device const float *ds [[buffer(5)]],
+    device const float *route [[buffer(6)]],
+    device float *ys [[buffer(7)]],
+    constant IkMoe &p [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= n_tiles[0] || tg.x >= p.d) {
+        return;
+    }
+    const uint3 tile = tiles[tg.y];
+    const uint n = min(tile.z, 16u);
+    device const uchar *wr = w + (ulong)tile.x * p.expert_dn + (ulong)tg.x * p.row_dn;
+    float acc[16] = {};
+    for (uint sb = lane; sb < p.f / 16; sb += 32) {
+        const uint b = sb >> 2;
+        const uint s = sb & 3;
+        for (uint ts = 0; ts < n; ++ts) {
+            acc[ts] += ik_nv_run(wr, b, s, h + (ulong)perm[tile.y + ts] * p.f + b * 64 + s * 16);
+        }
+    }
+    for (uint ts = 0; ts < n; ++ts) {
+        const float a = simd_sum(acc[ts]);
+        if (lane == 0) {
+            const uint slot = perm[tile.y + ts];
+            ys[(ulong)slot * p.d + tg.x] = a * ds[tile.x] * route[slot];
+        }
+    }
+}

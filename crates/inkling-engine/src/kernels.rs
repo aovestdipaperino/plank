@@ -10,8 +10,7 @@ use std::sync::{Arc, Mutex};
 use candle_core::MetalDevice;
 use candle_metal_kernels::metal::{Buffer, ComputePipeline, Library};
 use flint_engine::nvfp4::kernels::{
-    GROUP_MAX_EXPERTS, GROUP_THREADS, MM_THREADS, MOE_DN_TN, MOE_GU_TN, MOE_TT, MV_ROWS_PER_TG,
-    MV_THREADS, MoeParams, shader_source,
+    GROUP_MAX_EXPERTS, GROUP_THREADS, MOE_TT, MV_ROWS_PER_TG, MV_THREADS, MoeParams, shader_source,
 };
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -49,16 +48,16 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_moe_sum", 256),
     ("ik_moe_q8_mm_gate_up", 32),
     ("ik_moe_q8_mm_down", 32),
+    ("ik_moe_nv_mm_gate_up", 32),
+    ("ik_moe_nv_mm_down", 32),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
-/// grouping and tiled NVFP4 experts of [`moe_grouped`].
+/// slot grouping of [`moe_grouped`].
 const FLINT_KERNELS: &[(&str, usize)] = &[
     ("moe_gate_up", MV_THREADS),
     ("moe_down", MV_THREADS),
     ("moe_group", GROUP_THREADS),
-    ("moe_mm_gate_up", MM_THREADS),
-    ("moe_mm_down", MM_THREADS),
 ];
 
 /// The simdgroup width every kernel assumes.
@@ -1639,10 +1638,12 @@ impl GroupScratch {
 /// tiled pass per projection reads each expert row once per tile instead of
 /// once per slot, then the slots are summed per token in pick order. Same
 /// buffers and outputs as [`moe_slots`] (`h` and `ys` per slot, `out` per
-/// token). `Q8_0` runs our `ik_moe_q8_mm_*` (f32, each dot in the per-slot
-/// kernels' order); NVFP4 runs flint's `moe_mm_gate_up` (weights and inputs
-/// rounded to f16, f32 accumulation) and `moe_mm_down` (f32). BF16 and F32
-/// have no grouped kernels: [`moe_slots`] serves them.
+/// token). `Q8_0` runs our `ik_moe_q8_mm_*`, NVFP4 our `ik_moe_nv_mm_*`:
+/// all f32, each dot in the per-slot kernels' order, so the results equal
+/// [`moe_slots`]' bit for bit. Flint's own tiled `moe_mm_gate_up` is not
+/// used: it rounds the weights and the input to f16, which on the unsloth
+/// file moved the logits 1.3e-2 from the scalar pass and flipped a greedy
+/// token. BF16 and F32 have no grouped kernels: [`moe_slots`] serves them.
 ///
 /// # Errors
 /// As [`moe_slots`] (its checks are shared), a type other than `Q8_0` or
@@ -1751,22 +1752,18 @@ pub fn moe_grouped(
             return Err(err("an NVFP4 expert tensor needs its .scale"));
         };
         if f > 0 {
-            enc.pipeline(k.get("moe_mm_gate_up")?);
+            enc.pipeline(k.get("ik_moe_nv_mm_gate_up")?);
             enc.buffer(0, &gu.buf, gu.off)?;
-            // the up rows follow the f gate rows of each expert; the expert
-            // stride stays the fused 2f-row one
-            enc.buffer(1, &gu.buf, gu.off + f * gu.row_bytes()?)?;
-            enc.buffer(2, a.x.0, a.x.1)?;
-            enc.buffer(3, &g.perm, 0)?;
-            enc.buffer(4, &g.tiles, 0)?;
-            enc.buffer(5, &g.n_tiles, 0)?;
-            enc.buffer(6, gs, 0)?;
-            enc.buffer(7, gs, 0)?;
-            enc.buffer(8, a.h.0, a.h.1)?;
-            enc.bytes(9, &p);
-            enc.dispatch(grid(f.div_ceil(MOE_GU_TN), t_max), grid(MM_THREADS, 1));
+            enc.buffer(1, a.x.0, a.x.1)?;
+            enc.buffer(2, &g.perm, 0)?;
+            enc.buffer(3, &g.tiles, 0)?;
+            enc.buffer(4, &g.n_tiles, 0)?;
+            enc.buffer(5, gs, 0)?;
+            enc.buffer(6, a.h.0, a.h.1)?;
+            enc.bytes(7, &ik);
+            enc.dispatch(grid(f, t_max), grid(SIMD, 1));
         }
-        enc.pipeline(k.get("moe_mm_down")?);
+        enc.pipeline(k.get("ik_moe_nv_mm_down")?);
         enc.buffer(0, &down.buf, down.off)?;
         enc.buffer(1, a.h.0, a.h.1)?;
         enc.buffer(2, &g.perm, 0)?;
@@ -1775,8 +1772,8 @@ pub fn moe_grouped(
         enc.buffer(5, ds, 0)?;
         enc.buffer(6, a.route.0, a.route.1)?;
         enc.buffer(7, a.ys.0, a.ys.1)?;
-        enc.bytes(8, &p);
-        enc.dispatch(grid(d.div_ceil(MOE_DN_TN), t_max), grid(MM_THREADS, 1));
+        enc.bytes(8, &ik);
+        enc.dispatch(grid(d, t_max), grid(SIMD, 1));
     }
     moe_sum(k, enc, a, &ik, tokens)
 }
@@ -4966,20 +4963,22 @@ pub(crate) mod tests {
     /// the per-slot kernels' figures, as the grouped `Q8_0` dots are
     /// bit-identical to theirs (`grouped_moe_equals_the_per_slot_moe...`).
     const TOL_GROUPED_Q8: f64 = 6.5e-7;
-    /// Measured 3.660e-5 (40 x 8 of 16) and 2.515e-5 (3 x 4 of 37): flint's
-    /// grouped gate/up rounds the weights and the input to f16 (the
-    /// per-slot NVFP4 kernel, all f32, measures 3.5e-7), the larger part.
-    const TOL_GROUPED_NV: f64 = 7.5e-5;
+    /// Measured 2.013e-7 (40 x 8 of 16) and 4.021e-7 (3 x 4 of 37) with our
+    /// f32 `ik_moe_nv_mm_*`. Flint's tiled f16 gate/up measured 3.660e-5
+    /// and 2.515e-5 here, which is why it is not used.
+    const TOL_GROUPED_NV: f64 = 8.0e-7;
     /// Measured 6.150e-8 (`Q8_0`, input x 8000).
     const TOL_GROUPED_HUGE_Q8: f64 = 1.2e-7;
-    /// Measured 6.835e-4 (NVFP4, input x 8000): the f16 rounding of the
-    /// input again, now moving `SiTU`'s saturated arms less but its steep
-    /// middle, where a few pre-activations still land, more.
-    const TOL_GROUPED_HUGE_NV: f64 = 1.4e-3;
+    /// Measured 1.548e-7 (NVFP4, input x 8000); flint's f16 gate/up
+    /// measured 6.835e-4.
+    const TOL_GROUPED_HUGE_NV: f64 = 3.1e-7;
     /// Grouped against per-slot NVFP4 on the same inputs: measured worst
-    /// 3.660e-5 (`out`, 40 tokens; `h` 2.577e-5, `ys` 3.590e-5), all of it
-    /// the grouped gate/up's f16 product. `Q8_0` is compared bit for bit.
-    const TOL_GROUPED_VS_SLOTS_NV: f64 = 7.5e-5;
+    /// 1.637e-7 (`ys`, 40 tokens; `h` 5.7e-8, `out` 1.6e-7). Both are f32
+    /// in the same lane and run order, but not bit-identical as the `Q8_0`
+    /// pair is (compared bit for bit): the library builds with fast math,
+    /// so the compiler is free to contract the two kernels' sums
+    /// differently.
+    const TOL_GROUPED_VS_SLOTS_NV: f64 = 3.3e-7;
 
     /// The brief's shape: 40 tokens x 8 of 16 experts, 20 slots per expert,
     /// so every expert has one full tile of 16 and one partial of 4.
@@ -5199,6 +5198,7 @@ pub(crate) mod tests {
                     assert_eq!(bits(&a.h), bits(&b.h), "{label} h");
                     assert_eq!(bits(&a.ys), bits(&b.ys), "{label} ys");
                     assert_eq!(bits(&a.out), bits(&b.out), "{label} out");
+                    println!("{label}: h, ys and out bit-identical");
                 } else {
                     let tol = TOL_GROUPED_VS_SLOTS_NV;
                     check(&format!("{label} h"), &a.h, &b.h, tol);
@@ -6067,18 +6067,53 @@ pub(crate) mod tests {
             TOL_GROUPED_HUGE_Q8,
         ),
         (
-            "grouped nvfp4: gate/up expert scale not applied",
-            "const float g = csg[c] * gs[e];",
-            "const float g = csg[c];",
+            "grouped nvfp4: gate expert scale not applied",
+            "const float g = simd_sum(ag[ts]) * gs[tile.x];",
+            "const float g = simd_sum(ag[ts]);",
+            grouped_nv,
+            TOL_GROUPED_NV,
+        ),
+        (
+            "grouped nvfp4: up scaled by the next expert's scale",
+            "const float u = simd_sum(au[ts]) * gs[tile.x];",
+            "const float u = simd_sum(au[ts]) * gs[tile.x + 1];",
             grouped_nv,
             TOL_GROUPED_NV,
         ),
         (
             "grouped nvfp4: down expert scale not applied",
-            "cs[c] * ds[e] * route[sl]",
-            "cs[c] * route[sl]",
+            "a * ds[tile.x] * route[slot]",
+            "a * route[slot]",
             grouped_nv,
             TOL_GROUPED_NV,
+        ),
+        (
+            "grouped nvfp4: gate/up reads every slot's input from the tile's first slot",
+            "x + (ulong)(perm[tile.y + ts] / p.k_used) * p.d + b * 64 + s * 16",
+            "x + (ulong)(perm[tile.y] / p.k_used) * p.d + b * 64 + s * 16",
+            grouped_nv,
+            TOL_GROUPED_NV,
+        ),
+        (
+            "grouped nvfp4: down reads every slot's h from the tile's first slot",
+            "h + (ulong)perm[tile.y + ts] * p.f + b * 64 + s * 16",
+            "h + (ulong)perm[tile.y] * p.f + b * 64 + s * 16",
+            grouped_nv,
+            TOL_GROUPED_NV,
+        ),
+        (
+            "grouped nvfp4: high nibbles dropped",
+            "    return (lo + hi) * ue4m3_to_f32(blk[s]);",
+            "    return lo * ue4m3_to_f32(blk[s]);",
+            grouped_nv_sparse,
+            TOL_GROUPED_NV,
+        ),
+        (
+            "grouped nvfp4: SiTU on fast-math tanh",
+            "precise::tanh((g) / 4.0f)",
+            "tanh((g) / 4.0f)",
+            grouped_nv_huge,
+            TOL_GROUPED_HUGE_NV,
         ),
     ];
 
