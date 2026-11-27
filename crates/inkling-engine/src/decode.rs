@@ -35,7 +35,7 @@ use crate::kernels::{
     read_f32, rms_norm, route, write_f32, zeros_f32,
 };
 use crate::prefill::DevState;
-use crate::refops::tau;
+use crate::refops::{sigmoid, tau};
 use crate::slots::{Step, slot_of};
 use crate::state::STREAMS;
 use crate::{Result, err, prof};
@@ -66,7 +66,10 @@ struct Scratch {
     proj: Buffer,
     attn_out: Buffer,
     h: Buffer,
+    /// The router logits, one row of `experts` per slot, so a finished
+    /// step still holds every slot's ([`DecodeGraph::last_routes`]).
     rlog: Buffer,
+    /// The routed expert ids (u32), one row of `experts_used` per slot.
     ids: Buffer,
     route_w: Buffer,
     moe_h: Buffer,
@@ -135,6 +138,17 @@ pub struct MvDispatch {
     pub kernel: &'static str,
     /// How many matvecs the dispatch runs.
     pub jobs: usize,
+}
+
+/// One slot's routing in the last decode step ([`DecodeGraph::last_routes`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SlotRoute {
+    /// The experts `ik_route` picked, in its order.
+    pub ids: Vec<usize>,
+    /// Every expert's biased score `sigmoid(logit) + bias`, the order the
+    /// router sorts by (computed on the host from the device logits, as
+    /// `prefill::PrefillTrace::scores`).
+    pub scores: Vec<f32>,
 }
 
 /// The decode graph of one model on one Metal device.
@@ -297,8 +311,8 @@ impl DecodeGraph {
             proj: z(h)?,
             attn_out: z(h)?,
             h: z(h)?,
-            rlog: z(c.experts)?,
-            ids: z(c.experts_used)?,
+            rlog: z(c.slots * c.experts)?,
+            ids: z(c.slots * c.experts_used)?,
             route_w: z(c.experts_used)?,
             moe_h: z(c.experts_used * c.expert_ffn)?,
             ys: z(c.experts_used * h)?,
@@ -462,6 +476,47 @@ impl DecodeGraph {
             .lock()
             .map_err(|_| err("decode graph: matvec log lock poisoned"))?
             .clone())
+    }
+
+    /// Every slot's routing in the last step run, indexed by slot, read
+    /// back from the per-slot router rows the step leaves on the device
+    /// (zeros before the first step). For the real-file gates that check
+    /// the decode graph's expert choices against the scalar reference
+    /// (`session_oracle.rs`); not used on the decode path.
+    ///
+    /// # Errors
+    /// A poisoned lock, or a slot schedule that does not fit the buffers.
+    pub fn last_routes(&self) -> Result<Vec<SlotRoute>> {
+        let c = &self.cfg;
+        // a step holds this lock until its command buffer has completed
+        let _guard = self
+            .spare
+            .lock()
+            .map_err(|_| err("decode graph: spare conv lock poisoned"))?;
+        let mut out = vec![SlotRoute::default(); c.slots];
+        for step in crate::slots::schedule(c) {
+            let l = &self.model.layers[step.phys];
+            let bias = match &l.exp_bias {
+                Some(b) if b.off % F == 0 => read_f32(&b.buf, b.off / F, b.len)?,
+                Some(_) => return Err(err("a router bias at an unaligned offset")),
+                None => Vec::new(),
+            };
+            let logits = read_f32(&self.s.rlog, step.slot * c.experts, c.experts)?;
+            let ids = read_f32(&self.s.ids, step.slot * c.experts_used, c.experts_used)?;
+            let r = out
+                .get_mut(step.slot)
+                .ok_or_else(|| err(format!("slot {} past the slot count", step.slot)))?;
+            r.ids = ids
+                .iter()
+                .map(|v| usize::try_from(v.to_bits()).map_err(|_| err("expert id past usize")))
+                .collect::<Result<_>>()?;
+            r.scores = logits
+                .iter()
+                .enumerate()
+                .map(|(i, x)| sigmoid(*x) + bias.get(i).copied().unwrap_or(0.0))
+                .collect();
+        }
+        Ok(out)
     }
 
     /// The attention projections of layer `l` from its three normed inputs
@@ -1139,23 +1194,26 @@ impl DecodeGraph {
             c.rms_eps,
         )?;
 
-        // router on the GPU, routed experts, post conv, residual
+        // router on the GPU, routed experts, post conv, residual; the
+        // slot's own router rows, kept after the step (`last_routes`)
         prof::set_scope("d router");
+        let rlog = row(&s.rlog, step.slot, c.experts);
+        let ids = row(&s.ids, step.slot, c.experts_used);
         self.mv_wide(
             enc,
             format_args!("slot {} blk.{} router", step.slot, step.phys),
             &MvJob {
                 w: &l.router,
                 x: (&s.h, 0),
-                y: (&s.rlog, 0),
+                y: rlog,
             },
         )?;
         route(
             k,
             enc,
-            (&s.rlog, 0),
+            rlog,
             l.exp_bias.as_ref().map(super::devweights::DevVec::at),
-            (&s.ids, 0),
+            ids,
             (&s.route_w, 0),
             c.experts,
             c.experts_used,
@@ -1164,7 +1222,7 @@ impl DecodeGraph {
         )?;
         let ma = MoeArgs {
             x: (&s.h, 0),
-            ids: (&s.ids, 0),
+            ids,
             route: (&s.route_w, 0),
             h: (&s.moe_h, 0),
             ys: (&s.ys, 0),

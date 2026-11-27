@@ -34,6 +34,8 @@ decode() {
     run session_oracle unsloth_metal_agrees_with_mainline_metal
     run session_oracle metal_truncation_on_the_real_file
     run session_oracle metal_truncation_on_the_unsloth_file
+    run session_oracle mainline_metal_decode_routes_match_the_scalar_reference
+    run session_oracle unsloth_metal_decode_routes_match_the_scalar_reference
 }
 prefill() {
     run session_oracle metal_prefill_matches_result_output

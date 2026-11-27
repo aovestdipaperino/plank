@@ -26,21 +26,28 @@ use inkling_engine::session::{Backend, Session};
 use inkling_engine::state::State;
 use inkling_engine::weights::Weights;
 
-// Per-layout gates, each about 2x that file's own measured figure on one
-// Apple GPU (M5 Max), 2026-11-27, release build; both files measured twice
-// with identical figures. They are separate because the two layouts do not
-// sit at the same distance from the scalar (unsloth's BF16 dense weights
-// round differently from mainline's `Q8_0`), and one shared constant would
-// leave the tighter file about 25% looser than 2x.
+// Per-layout gates, each set at about 2x that file's own measured figure on
+// one Apple GPU (M5 Max), 2026-11-27, release build; both files measured
+// twice with identical figures. They are separate because the two layouts
+// do not sit at the same distance from the scalar (unsloth's BF16 dense
+// weights round differently from mainline's `Q8_0`), and one shared
+// constant would leave the tighter file about 25% looser than 2x. The gates
+// never move: since the wide router matvec (Spec D Task 7) the mainline
+// figures sit closer to them than 2x, see the two mainline constants.
 
 /// Mainline: every step's logits (the Metal prefill's, then 63 decode-graph
-/// steps) against the scalar pass over the same tokens, measured worst
-/// 1.735e-6 (step 19).
+/// steps) against the scalar pass over the same tokens. Set at ~2x a
+/// measured 1.735e-6; measured worst now 2.148e-6 (step 19, Spec D Task 7:
+/// the wide router matvec sums in another order), so the gate is ~1.63x the
+/// measured figure.
 const TOL_MAINLINE_LOGITS: f64 = 3.5e-6;
 
 /// Mainline: every slot's K and V over all 79 positions, and its conv
-/// history, after the run, against the scalar pass: measured worst
-/// 3.315e-6 (slot 41). No greedy flip.
+/// history, after the run, against the scalar pass. Set at ~2x a measured
+/// 3.315e-6; measured worst now 3.703e-6 (slot 41, Spec D Task 7), so the
+/// gate is ~1.81x the measured figure. No greedy flip, and no router pick
+/// differs from the scalar's (`session_oracle.rs`,
+/// `mainline_metal_decode_routes_match_the_scalar_reference`).
 const TOL_MAINLINE_STATE: f64 = 6.7e-6;
 
 /// Unsloth: the same logits comparison, measured worst 1.397e-6 (step 22).
@@ -111,11 +118,11 @@ struct MetalRun {
 
 /// Every one-token matvec dispatch of a recorded decode step takes its
 /// fast kernel: each slot's attention projections exactly one fused
-/// `ik_mv_multi_*` dispatch of six or eight matvecs, and every router
-/// the wide matvec, and every other BF16
-/// dispatch the vectorised dot (`ik_mv_bf16_v` or `ik_mv_multi_bf16_v`), so
-/// a quiet fallback to a slower kernel or a split group fails here. Returns
-/// how many dispatches are BF16.
+/// `ik_mv_multi_*` dispatch of six or eight matvecs, every router the wide
+/// matvec (`ik_mv_wide_*`), and every other BF16 dispatch the vectorised
+/// dot (`ik_mv_bf16_v` or `ik_mv_multi_bf16_v`), so a quiet fallback to a
+/// slower kernel or a split group fails here. Returns how many non-router
+/// dispatches are BF16.
 fn check_matvec_kernels(file: &str, ds: &[MvDispatch]) -> usize {
     assert!(!ds.is_empty(), "{file}: no matvec dispatch recorded");
     let mut bf16 = 0;

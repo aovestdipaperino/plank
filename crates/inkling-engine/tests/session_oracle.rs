@@ -221,6 +221,112 @@ fn metal_prefill_matches_the_scalar_reference() {
     );
 }
 
+/// The decode graph's routed experts against the scalar pass's, the decode
+/// counterpart of the prefill check above: the generate prompt through the
+/// Metal prefill, then 63 greedy decode-graph steps, every `(slot, step)`'s
+/// picks (`DecodeGraph::last_routes`) against the scalar pass over the same
+/// tokens. The router's matvec (`matvec_wide`) sums in another order than
+/// the scalar's, so a near-tie between the 8th and 9th scores could flip;
+/// the smallest gap seen is printed.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the file's other tests' names"
+)]
+fn decode_routes_match_the_scalar(var: &str) {
+    use inkling_engine::metalbackend::MetalBackend;
+    use inkling_engine::session::Session;
+    let g = Generated::load(&dir().join("generate.json")).unwrap();
+    let (f, w) = open(var);
+    let c = &w.cfg;
+    let steps = g.generated.len();
+    let mut m = Session::new(MetalBackend::new(&f, c, 128).unwrap()).unwrap();
+    let mut l = m.prefill(&g.prompt_tokens).unwrap().to_vec();
+    // ours[step - 1][slot]: decode step `step` (1..steps) feeds the token
+    // at position prompt.len() + step - 1
+    let (mut toks, mut ours) = (Vec::new(), Vec::new());
+    for _ in 1..steps {
+        let t = i32::try_from(argmax(&l)).unwrap();
+        toks.push(t);
+        l = m.decode_step(t).unwrap().to_vec();
+        ours.push(m.backend().graph().last_routes().unwrap());
+    }
+    drop(m);
+    let src = GgufSource::new(&f);
+    let r = RefModel::new(c, &src, Emulate::default()).unwrap();
+    let mut st = State::new(c, 128).unwrap();
+    let mut taps = Taps {
+        trace_slots: (0..c.slots).collect(),
+        ..Taps::default()
+    };
+    let mut all = g.prompt_tokens.clone();
+    all.extend(&toks);
+    r.forward(&mut st, &all, Want::Last, Some(&mut taps))
+        .unwrap();
+    let p0 = g.prompt_tokens.len();
+    let (mut flips, mut cells) = (Vec::new(), 0usize);
+    let mut min_gap = (f32::INFINITY, 0, 0);
+    for (i, step_routes) in ours.iter().enumerate() {
+        let step = i + 1;
+        assert_eq!(step_routes.len(), c.slots);
+        for (slot, sr) in step_routes.iter().enumerate() {
+            let mut mine = sr.ids.clone();
+            mine.sort_unstable();
+            mine.dedup();
+            assert!(
+                mine.len() == c.experts_used && mine.iter().all(|e| *e < c.experts),
+                "{var}: slot {slot} step {step}: picks {:?}",
+                sr.ids
+            );
+            let mut theirs: Vec<usize> = taps.traces[&slot].routes[p0 + i]
+                .iter()
+                .map(|p| p.0)
+                .collect();
+            theirs.sort_unstable();
+            let gp = gap(&sr.scores, c.experts_used);
+            if gp < min_gap.0 {
+                min_gap = (gp, slot, step);
+            }
+            if mine != theirs {
+                flips.push((slot, step, gp));
+            }
+            cells += 1;
+        }
+    }
+    println!(
+        "{var}: decode-graph router picks differing from the scalar (slot, step, 8th-9th score gap) over {cells} (slot, step): {flips:?}"
+    );
+    println!(
+        "{var}: smallest decode 8th-9th router score gap over every (slot, step): {:.3e} at (slot, step) {:?}",
+        min_gap.0,
+        (min_gap.1, min_gap.2)
+    );
+    assert_eq!(cells, c.slots * (steps - 1));
+    // a flip is a near-tie the wide router's summation order decided
+    // differently from the scalar's: a new fact to diagnose with its gap,
+    // never a reason to loosen anything
+    assert!(flips.is_empty(), "{var}: decode router flips {flips:?}");
+}
+
+/// Mainline: every decode-graph `(slot, step)` routes as the scalar pass.
+#[test]
+#[ignore = "needs INKLING_MAINLINE_GGUF and a Metal device; scalar half takes minutes"]
+fn mainline_metal_decode_routes_match_the_scalar_reference() {
+    if metal().is_none() {
+        return;
+    }
+    decode_routes_match_the_scalar("INKLING_MAINLINE_GGUF");
+}
+
+/// Unsloth: the same.
+#[test]
+#[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; scalar half takes minutes"]
+fn unsloth_metal_decode_routes_match_the_scalar_reference() {
+    if metal().is_none() {
+        return;
+    }
+    decode_routes_match_the_scalar("INKLING_UNSLOTH_GGUF");
+}
+
 /// The counter-experiment: every dense weight dequantized to F32 on the
 /// host (`DenseMode::F32`) against the native `Q8_0` kernel path. Both hold
 /// the weights in f32, so they differ by summation order only.

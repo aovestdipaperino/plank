@@ -659,7 +659,8 @@ crates/inkling-engine/tools/spec_d_bench.sh <label>
 crates/inkling-engine/tools/spec_d_prof.sh <label>
 ```
 
-`decode` runs the seven decode, greedy, unsloth and truncation gates; `prefill`
+`decode` runs the nine decode, greedy, unsloth, truncation and decode
+router-pick gates (seven before T7-fix added the two router-pick tests); `prefill`
 the three prefill gates; `verify` (from the verify task on) the two
 verify-against-decode gates; `f16` the decode set with `INKLING_KV_F16=1`. Measure
 on a quiet machine: the bench prints the top CPU consumers first; rerun if
@@ -686,6 +687,13 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T5-bf16v | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T6-fusion | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T7-router-head | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+| T7-fix | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+
+From T7-fix on, the `all` set has twelve gates. The two new ones are the
+decode router-pick gates: no pick differs from the scalar's over the 3024
+`(slot, step)` cells of either file. The smallest 8th-9th score gap is
+1.580e-6 on M and 4.277e-6 on U (see "T7-fix: decode router picks, the head
+lap").
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -1411,3 +1419,49 @@ code, which shows the noise. Prefill 256 (one run each, not a claim): M 59.2 /
 60.3 tok/s new repeats against 61.2 / 56.6 old; U 74.7 / 74.9 new against
 71.6 / 71.4 old. Logs: `/tmp/spec-d/ab-T7-router-head` (`pf-*` the extra
 prefill rounds).
+
+#### T7-fix: decode router picks, the head lap
+
+**Decode router picks.** The decode graph now keeps one row of router logits
+and expert ids per slot (`rlog` is `slots x experts`, `ids` is
+`slots x experts_used`, each slot binding its own row for the router matvec,
+`route` and the MoE): no dispatch is added and the arithmetic is unchanged.
+`DecodeGraph::last_routes` reads them back after a step. The new gates
+`session_oracle.rs::{mainline,unsloth}_metal_decode_routes_match_the_scalar_reference`
+run the generate prompt through the Metal prefill, then 63 greedy decode-graph
+steps, and compare every `(slot, step)`'s picks with the scalar pass's over
+the same tokens (3024 cells per file). No pick differs on either file. The
+smallest gap between the 8th and 9th biased scores was 1.580e-6 on mainline
+(slot 25, step 16) and 4.277e-6 on Unsloth (slot 38, step 23).
+
+**The head lap** (`c lm head`, `INKLING_PROF=sections`, Unsloth prefill of 25
+tokens, `INKLING_BENCH_PREFILL_REPEAT=8`, four rounds with old and new
+alternating first, 32 warm calls each, the cold first call dropped). Old is
+9045ce0's release `bench` (candle's widening matmul), new is this tree's.
+**NOT QUIET: load average 15 to 35 throughout.**
+
+| | min | median | max |
+|---|---|---|---|
+| old (widening), ms | 23.3 | 29.4 | 69.0 |
+| new (`KMat` BF16 kernel), ms | 2.06 | 2.77 | 38.6 |
+
+10 of the 32 new calls read 21 to 39 ms (load spikes). The rest sit at 2.1 to
+3.2 ms. The plan's profile had put the widening at 15 ms; under this load the
+old lap never read below 23 ms. The end-to-end warm prefill 25 medians (old
+0.927 s, new 1.062 s) do not show the fall. Sections mode synchronizes the
+device before the lap, so the lap cannot show what `KMat::metal_fwd` costs in
+a normal run: its `wait_until_completed` drains candle's pending work and our
+queue then runs synchronously, where candle's matmul was only enqueued. That
+lost overlap may absorb part of the expected gain. Logs and script:
+`/tmp/spec-d/head-T7-fix`.
+
+**Gates** (`spec_d_gates.sh T7-fix all`): all twelve passed, every figure
+equal to T7-router-head's to the printed digit (decode tok/s aside, as it
+moves with load). Logs: `/tmp/spec-d/gates-T7-fix`.
+
+### Notes for verify (D2)
+
+- The wide router kernel (`matvec_wide`) and the plain matvec are not
+  bit-identical: they sum in different orders. Verify's multi-token router
+  must therefore go through `matvec_wide` too, or decode and verify would
+  disagree.

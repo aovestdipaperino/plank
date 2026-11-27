@@ -240,10 +240,20 @@ impl DenseCtx {
 
 /// A dense weight resident in a Metal buffer, multiplied by this crate's
 /// matvec kernels (`matvec`, which picks the kernel by type): `Q8_0`
-/// everywhere, BF16 for the output head, where widening 201024 rows per
-/// chunk cost 15 ms on the unsloth file. Each `(row, token)` is one f32 dot
-/// product, so a token's result does not depend on how many tokens share
-/// the call. For `Q8_0`, candle's own multi-token matmul
+/// everywhere, BF16 for the output head (201024 rows on the unsloth file).
+/// The head's `c lm head` lap (`INKLING_PROF=sections`, unsloth prefill of
+/// 25 tokens, 32 warm calls each, old and new interleaved, M5 Max, NOT
+/// QUIET: load 15 to 35) read 23.3 ms minimum / 29.4 ms median through
+/// candle's widening matmul (9045ce0) against 2.06 ms / 2.77 ms through
+/// this kernel (LAYOUTS.md, "T7-fix"); the plan's profile had put the
+/// widening at 15 ms. Sections mode synchronizes the device before the
+/// lap, so the lap cannot show what `metal_fwd` costs in a normal run: its
+/// `wait_until_completed` drains candle's pending work and our queue then
+/// runs synchronously, where candle's matmul was only enqueued; that lost
+/// overlap may absorb part of the gain (the end-to-end unsloth prefill did
+/// not measurably fall under load). Each `(row, token)`
+/// is one f32 dot product, so a token's result does not depend on how many
+/// tokens share the call. For `Q8_0`, candle's own multi-token matmul
 /// (`kernel_mul_mm_q8_0_f32`) dequantizes the weights to half and, in
 /// candle 0.9.2, ignores the input's start offset; its one-token path is
 /// f32. See `q8_0_dense_weight_is_f32_exact_for_any_token_count`.
