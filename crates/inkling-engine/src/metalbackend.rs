@@ -135,15 +135,40 @@ mod tests {
     use crate::state::STREAMS;
     use crate::testmodel::{gguf_bytes, gguf_bytes_q8, synth_model, tiny_model_cfg, tiny_q8_cfg};
 
-    /// The decode graph's logits and state (K, V, conv) against the scalar
-    /// session on the tiny model, every step, worst of all the runs below:
-    /// measured 5.882e-6 (F32 file, graph only from position 0, K/V and
-    /// conv; its logits 5.576e-6 at position 48; prefill-then-9-decode
-    /// 3.689e-6 logits and 3.990e-6 state; `Q8_0` file 1.268e-6), identical
-    /// over three runs on one Apple GPU (M5 Max), 2026-11-27; gate about 2x.
-    /// The size of `prefill::tests::TOL_PREFILL`'s measured 4.5e-6: f32
-    /// summation order through 48 slots.
-    const TOL_DECODE: f64 = 1.2e-5;
+    // Per-case gates, each about 2x its own case's measured figure (worst of
+    // the logits and the state, identical over three runs) on one Apple GPU
+    // (M5 Max), 2026-11-27. The constants must stay separate: one shared
+    // 1.2e-5 would sit 13x above the truncation case and let a bug 10x its
+    // own noise through.
+
+    /// F32 file, every token through the graph from position 0 past the
+    /// checkpoint at 64: measured logits 5.576e-6 (position 48), K/V and
+    /// conv 5.882e-6. The size of `prefill::tests::TOL_PREFILL`'s 4.5e-6
+    /// (f32 summation order through 48 slots). Also the mutation test's
+    /// unmutated run (measured 5.647e-6).
+    const TOL_DECODE_F32: f64 = 1.2e-5;
+
+    /// `Q8_0` file (dense weights really `Q8_0`), graph only over 70
+    /// positions: measured logits 1.268e-6, K/V and conv 7.741e-7.
+    const TOL_DECODE_Q8: f64 = 2.5e-6;
+
+    /// The Metal prefill of 5 tokens against the scalar: measured 8.578e-7
+    /// (cap 30) and 8.481e-7 (cap 0).
+    const TOL_PREFILL_TINY: f64 = 1.8e-6;
+
+    /// Then 9 graph steps from that prefill: measured logits 3.689e-6,
+    /// K/V and conv 3.990e-6.
+    const TOL_PREFILL_THEN_DECODE: f64 = 8.0e-6;
+
+    /// The same run with `final_logit_softcapping` 0 (the graph skips the
+    /// softcap dispatch): measured step logits 3.690e-6, K/V and conv
+    /// 3.990e-6, so the dispatch contributes nothing at this size.
+    const TOL_DECODE_NOCAP: f64 = 8.0e-6;
+
+    /// Truncate then continue against an uninterrupted Metal run (Metal
+    /// against Metal, only the replay's kernels differ): measured 9.368e-7
+    /// (worst of positions 1, 63, 64, 70).
+    const TOL_TRUNCATE_TINY: f64 = 2.0e-6;
 
     fn argmax(v: &[f32]) -> usize {
         v.iter()
@@ -196,25 +221,19 @@ mod tests {
         worst
     }
 
-    #[test]
-    fn metal_prefill_then_decode_matches_the_scalar_session_step_for_step() {
-        if !metal() {
-            return;
-        }
-        let c = tiny_model_cfg();
-        let s = synth_model(&c);
-        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
-        let mut m = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
-        let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+    /// Prefill 5 tokens then 9 decode steps through the graph against the
+    /// scalar session: the prefill logits, the worst step's logits and the
+    /// state error (K, V, conv).
+    fn prefill_then_decode(c: &InklingConfig) -> (f64, f64, f64) {
+        let s = synth_model(c);
+        let file = GgufFile::from_bytes(&gguf_bytes(c, &s)).unwrap();
+        let mut m = Session::new(MetalBackend::new(&file, c, 64).unwrap()).unwrap();
+        let r = RefModel::new(c, &s, Emulate::default()).unwrap();
         let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
         let prompt = [3, 1, 4, 1, 5];
         let a = m.prefill(&prompt).unwrap().to_vec();
         let b = sref.prefill(&prompt).unwrap().to_vec();
-        assert!(
-            rel_rms(&a, &b) <= TOL_DECODE,
-            "prefill {:.3e}",
-            rel_rms(&a, &b)
-        );
+        let pre = rel_rms(&a, &b);
         let mut worst = 0.0f64;
         let mut tok = i32::try_from(argmax(&b)).unwrap();
         // 9 decode steps: past the window (3), the relative extent (3) and
@@ -226,10 +245,37 @@ mod tests {
             assert_eq!(argmax(&a), argmax(&b), "greedy token");
             tok = i32::try_from(argmax(&b)).unwrap();
         }
-        let es = state_err(&m, &sref);
-        println!("decode graph vs scalar, worst step {worst:.3e}, K/V and conv {es:.3e}");
-        assert!(worst <= TOL_DECODE, "{worst:.3e}");
-        assert!(es <= TOL_DECODE, "state {es:.3e}");
+        (pre, worst, state_err(&m, &sref))
+    }
+
+    #[test]
+    fn metal_prefill_then_decode_matches_the_scalar_session_step_for_step() {
+        if !metal() {
+            return;
+        }
+        let (pre, worst, es) = prefill_then_decode(&tiny_model_cfg());
+        println!(
+            "prefill {pre:.3e}; decode graph vs scalar, worst step {worst:.3e}, K/V and conv {es:.3e}"
+        );
+        assert!(pre <= TOL_PREFILL_TINY, "prefill {pre:.3e}");
+        assert!(worst <= TOL_PREFILL_THEN_DECODE, "{worst:.3e}");
+        assert!(es <= TOL_PREFILL_THEN_DECODE, "state {es:.3e}");
+    }
+
+    /// `final_logit_softcapping` 0 means no cap: the graph skips the softcap
+    /// dispatch (every other test's config caps at 30).
+    #[test]
+    fn a_zero_softcap_runs_the_graph_without_the_dispatch_like_the_scalar() {
+        if !metal() {
+            return;
+        }
+        let mut c = tiny_model_cfg();
+        c.softcap = 0.0;
+        let (pre, worst, es) = prefill_then_decode(&c);
+        println!("softcap 0: prefill {pre:.3e}, worst step {worst:.3e}, K/V and conv {es:.3e}");
+        assert!(pre <= TOL_PREFILL_TINY, "prefill {pre:.3e}");
+        assert!(worst <= TOL_DECODE_NOCAP, "{worst:.3e}");
+        assert!(es <= TOL_DECODE_NOCAP, "state {es:.3e}");
     }
 
     /// Every token through the graph from position 0 (no prefill at all),
@@ -272,8 +318,13 @@ mod tests {
             println!(
                 "{label}: graph-only vs scalar over 70 positions, worst logits {worst:.3e} at {at}, K/V and conv {es:.3e}"
             );
-            assert!(worst <= TOL_DECODE, "{label}: logits {worst:.3e} at {at}");
-            assert!(es <= TOL_DECODE, "{label}: state {es:.3e}");
+            let tol = if label == "f32" {
+                TOL_DECODE_F32
+            } else {
+                TOL_DECODE_Q8
+            };
+            assert!(worst <= tol, "{label}: logits {worst:.3e} at {at}");
+            assert!(es <= tol, "{label}: state {es:.3e}");
         }
     }
 
@@ -375,7 +426,7 @@ mod tests {
         };
         let clean = run(None).unwrap();
         println!("unmutated: {clean:.3e}");
-        assert!(clean <= TOL_DECODE, "{clean:.3e}");
+        assert!(clean <= TOL_DECODE_F32, "{clean:.3e}");
         for mutation in [
             Mutation::NoTau,
             Mutation::BankFirst,
@@ -389,14 +440,22 @@ mod tests {
             let e = match run(Some(mutation)) {
                 Ok(e) => e,
                 Err(e) => {
+                    // only the missing blocks starve the next pass's bank
+                    // (a refusal); every other mutation must be caught by
+                    // the numeric gate, not by an error
+                    assert_eq!(mutation, Mutation::NoBlocks, "{mutation:?} errored: {e}");
+                    assert!(
+                        e.0.contains("the previous pass left 0 blocks, but the bank skips"),
+                        "{mutation:?}: not the bank-underflow message: {e}"
+                    );
                     println!("{mutation:?} (mutated): refused: {e}");
                     continue;
                 }
             };
             println!("{mutation:?} (mutated): {e:.3e}");
             assert!(
-                e.is_nan() || e > 10.0 * TOL_DECODE,
-                "{mutation:?}: the gate {TOL_DECODE:.1e} cannot see it ({e:.3e})"
+                e.is_nan() || e > 10.0 * TOL_DECODE_F32,
+                "{mutation:?}: the gate {TOL_DECODE_F32:.1e} cannot see it ({e:.3e})"
             );
         }
     }
@@ -422,7 +481,7 @@ mod tests {
             // kernels (graph vs candle) than the uninterrupted run did
             let e = rel_rms(&got, &want);
             worst = worst.max(e);
-            assert!(e <= TOL_DECODE, "truncate({p}) {e:.3e}");
+            assert!(e <= TOL_TRUNCATE_TINY, "truncate({p}) {e:.3e}");
             assert_eq!(argmax(&got), argmax(&want));
         }
         println!("truncate then continue vs uninterrupted, worst {worst:.3e}");

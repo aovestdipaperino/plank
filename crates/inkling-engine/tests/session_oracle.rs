@@ -1,7 +1,12 @@
 //! Metal against the scalar reference and llama.cpp on the real files.
 //! Ignored: needs `INKLING_MAINLINE_GGUF` and a Metal device (prints
-//! SKIPPED without one). Only the mainline (`Q8_0`) file is run here; the
-//! unsloth (BF16) prefill path is not exercised by these tests.
+//! SKIPPED without one). Only the mainline (`Q8_0`) file is run here. The
+//! unsloth (BF16 dense, NVFP4 and BF16 experts) file is run on Metal by
+//! `decode_oracle.rs`: its candle prefill of the prompt (step 0 of that
+//! comparison, against the scalar) and 63 decode-graph steps, with the final
+//! K/V and conv state checked against the scalar; no truncate or restore
+//! replay is run on it (that is mainline only, in `decode_oracle.rs` too),
+//! and none of these tests compares it with llama.cpp (which rejects it).
 //! `cargo test --release -p inkling-engine --features candle --test session_oracle -- --ignored --nocapture --test-threads 1`
 
 #![cfg(all(feature = "candle", target_os = "macos"))]

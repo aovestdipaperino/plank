@@ -1096,7 +1096,12 @@ impl<'a> PrefillModel<'a> {
         let h = self.norm_w(&h, global_name(Global::OutputNorm))?;
         let logits = self.m(global_name(Global::Output))?.forward(&h)?;
         let cap = c.softcap;
-        let logits = (logits.affine(f64::from(1.0 / cap), 0.0)?.tanh()? * f64::from(cap))?;
+        // a cap of 0 means no cap (`refmodel`'s rule; 1/0 would zero the logits)
+        let logits = if cap == 0.0 {
+            logits
+        } else {
+            (logits.affine(f64::from(1.0 / cap), 0.0)?.tanh()? * f64::from(cap))?
+        };
         let mut v: Vec<f32> = logits.flatten_all()?.to_vec1()?;
         v.truncate(c.vocab);
         st.pos += t_n;

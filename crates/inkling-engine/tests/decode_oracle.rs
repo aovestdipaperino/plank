@@ -24,17 +24,29 @@ use inkling_engine::session::{Backend, Session};
 use inkling_engine::state::State;
 use inkling_engine::weights::Weights;
 
-/// Every step's logits (the Metal prefill's, then 63 decode-graph steps)
-/// against the scalar pass over the same tokens: measured worst 1.735e-6
-/// (mainline, step 19) and 1.397e-6 (unsloth, step 22) on one Apple GPU
-/// (M5 Max), 2026-11-27; gate about 2x.
-const TOL_DECODE_REAL_LOGITS: f64 = 3.5e-6;
+// Per-layout gates, each about 2x that file's own measured figure on one
+// Apple GPU (M5 Max), 2026-11-27, release build; both files measured twice
+// with identical figures. They are separate because the two layouts do not
+// sit at the same distance from the scalar (unsloth's BF16 dense weights
+// round differently from mainline's `Q8_0`), and one shared constant would
+// leave the tighter file about 25% looser than 2x.
 
-/// Every slot's K and V over all 79 positions, and its conv history, after
-/// the run, against the scalar pass: measured worst slot 3.315e-6
-/// (mainline, slot 41) and 2.508e-6 (unsloth, slot 31), 2026-11-27; gate
-/// about 2x. No greedy flip on either file.
-const TOL_DECODE_REAL_STATE: f64 = 7.0e-6;
+/// Mainline: every step's logits (the Metal prefill's, then 63 decode-graph
+/// steps) against the scalar pass over the same tokens, measured worst
+/// 1.735e-6 (step 19).
+const TOL_MAINLINE_LOGITS: f64 = 3.5e-6;
+
+/// Mainline: every slot's K and V over all 79 positions, and its conv
+/// history, after the run, against the scalar pass: measured worst
+/// 3.315e-6 (slot 41). No greedy flip.
+const TOL_MAINLINE_STATE: f64 = 6.7e-6;
+
+/// Unsloth: the same logits comparison, measured worst 1.397e-6 (step 22).
+const TOL_UNSLOTH_LOGITS: f64 = 2.8e-6;
+
+/// Unsloth: the same state comparison, measured worst 2.508e-6 (slot 31).
+/// No argmax flip.
+const TOL_UNSLOTH_STATE: f64 = 5.0e-6;
 
 /// llama.cpp's top-32 logits at each of the 64 greedy steps against the
 /// Metal run: the scalar path's own gate (`forward_oracle.rs` `TOL_TOP32`,
@@ -44,7 +56,8 @@ const TOL_TOP32: f64 = 2.0e-1;
 /// A truncation on the real file (restore the checkpoint at 64, replay
 /// through the candle prefill, continue through the graph) against the
 /// uninterrupted run: measured worst 6.760e-7 over the 9 steps (mainline,
-/// 2026-11-27); gate about 2x.
+/// 2026-11-27, M5 Max); gate about 2x. Mainline only: no truncation is run on
+/// the unsloth file.
 const TOL_TRUNCATE_REAL: f64 = 1.4e-6;
 
 fn dir() -> PathBuf {
@@ -235,12 +248,12 @@ fn mainline_metal_decode_matches_llama_cpp_and_the_scalar_token_for_token() {
     );
     assert!(worst_top.0 <= TOL_TOP32, "top-32 {:.3e}", worst_top.0);
     assert!(
-        worst.0 <= TOL_DECODE_REAL_LOGITS,
+        worst.0 <= TOL_MAINLINE_LOGITS,
         "logits {:.3e} at {}",
         worst.0,
         worst.1
     );
-    assert!(es <= TOL_DECODE_REAL_STATE, "state {es:.3e} at slot {slot}");
+    assert!(es <= TOL_MAINLINE_STATE, "state {es:.3e} at slot {slot}");
     assert!(worst_tr <= TOL_TRUNCATE_REAL, "truncate {worst_tr:.3e}");
 }
 
@@ -299,10 +312,10 @@ fn unsloth_metal_decode_matches_the_scalar_token_for_token() {
     );
     assert!(flips.is_empty(), "greedy flips {flips:?}");
     assert!(
-        worst.0 <= TOL_DECODE_REAL_LOGITS,
+        worst.0 <= TOL_UNSLOTH_LOGITS,
         "logits {:.3e} at {}",
         worst.0,
         worst.1
     );
-    assert!(es <= TOL_DECODE_REAL_STATE, "state {es:.3e} at slot {slot}");
+    assert!(es <= TOL_UNSLOTH_STATE, "state {es:.3e} at slot {slot}");
 }

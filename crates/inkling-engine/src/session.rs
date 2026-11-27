@@ -828,6 +828,7 @@ mod tests {
         inner: RefBackend<'a>,
         atomic: bool,
         snaps: std::cell::Cell<usize>,
+        restores: usize,
         calls: usize,
         fail_at: Option<usize>,
     }
@@ -854,6 +855,7 @@ mod tests {
             self.inner.snapshot()
         }
         fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+            self.restores += 1;
             self.inner.restore(snap)
         }
         fn one_token_forward_is_atomic(&self) -> bool {
@@ -872,6 +874,7 @@ mod tests {
             inner: RefBackend::new(m, 256).unwrap(),
             atomic,
             snaps: std::cell::Cell::new(0),
+            restores: 0,
             calls: 0,
             fail_at,
         })
@@ -927,7 +930,8 @@ mod tests {
         let snaps = a.backend().snaps.get();
         let e = a.decode_step(all[70]).unwrap_err();
         assert!(e.0.contains("injected atomic"), "{e}");
-        assert_eq!(a.backend().snaps.get(), snaps, "no snapshot, no restore");
+        assert_eq!(a.backend().snaps.get(), snaps, "no snapshot taken");
+        assert_eq!(a.backend().restores, 0, "no restore either");
         assert_eq!(a.tokens(), tokens.as_slice());
         assert_eq!(bits(a.logits().unwrap()), logits);
         assert_eq!(a.backend().inner.state(), &state);
@@ -938,5 +942,28 @@ mod tests {
         let mut r = session(&c, &s);
         assert_eq!(bits(a.logits().unwrap()), bits(r.prefill(&all).unwrap()));
         assert_eq!(a.backend().inner.state(), r.backend().state());
+    }
+
+    /// The contrast: a backend that does not claim atomicity gets the undo
+    /// snapshot before the failing step and exactly one restore after it,
+    /// and ends in the same state as the atomic one.
+    #[test]
+    fn a_failed_non_atomic_step_is_undone_by_exactly_one_restore() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(80);
+        let mut a = snapping(&c, &s, false, Some(3));
+        a.prefill(&all[..70]).unwrap();
+        let (tokens, logits) = (a.tokens().to_vec(), bits(a.logits().unwrap()));
+        let state = a.backend().inner.state().clone();
+        let snaps = a.backend().snaps.get();
+        assert_eq!(a.backend().restores, 0);
+        let e = a.decode_step(all[70]).unwrap_err();
+        assert!(e.0.contains("injected atomic"), "{e}");
+        assert_eq!(a.backend().snaps.get(), snaps + 1, "the undo snapshot");
+        assert_eq!(a.backend().restores, 1, "exactly one restore");
+        assert_eq!(a.tokens(), tokens.as_slice());
+        assert_eq!(bits(a.logits().unwrap()), logits);
+        assert_eq!(a.backend().inner.state(), &state);
     }
 }
