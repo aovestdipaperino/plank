@@ -523,7 +523,7 @@ kernel void ik_route(
 // holds per expert the gate rows 0..f then the up rows f..2f, each `row_gu`
 // bytes, `expert_gu` bytes per expert; down holds d rows of `row_dn` bytes.
 // The activation is MOE_ACT, the SiTU define kernels.rs puts before flint's
-// source, so the Q8_0, F32 and NVFP4 paths share one definition. An expert
+// source, so the Q8_0, BF16, F32 and NVFP4 paths share one definition. An expert
 // id at or past `experts` contributes zeros.
 struct IkMoe {
     uint d;
@@ -562,14 +562,35 @@ inline float ik_f32_dot(device const uchar *wr, device const float *x, uint k, u
     return acc;
 }
 
-template <bool Q8>
+// BF16 (the unsloth file's experts in its last four layers).
+inline float ik_bf16_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    device const ushort *wb = (device const ushort *)wr;
+    float acc = 0.0f;
+    for (uint i = lane; i < k; i += 32) {
+        acc += ik_bf16(wb[i]) * x[i];
+    }
+    return acc;
+}
+
+// The expert weight formats of the routed kernels.
+constant uint IK_FMT_F32 = 0;
+constant uint IK_FMT_Q8 = 1;
+constant uint IK_FMT_BF16 = 2;
+
+template <uint FMT>
 inline float ik_row_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
-    return Q8 ? ik_q8_dot(wr, x, k, lane) : ik_f32_dot(wr, x, k, lane);
+    if (FMT == IK_FMT_Q8) {
+        return ik_q8_dot(wr, x, k, lane);
+    }
+    if (FMT == IK_FMT_BF16) {
+        return ik_bf16_dot(wr, x, k, lane);
+    }
+    return ik_f32_dot(wr, x, k, lane);
 }
 
 // h[s][r] = MOE_ACT(gate_e[r] . x[s / k_used], up_e[r] . x[s / k_used]);
 // one simdgroup per (r, s).
-template <bool Q8>
+template <uint FMT>
 inline void ik_moe_gate_up_at(
     device const uchar *w,
     device const float *x,
@@ -594,15 +615,15 @@ inline void ik_moe_gate_up_at(
     }
     device const uchar *base = w + (ulong)e * p.expert_gu;
     device const float *xt = x + (ulong)(s / p.k_used) * p.d;
-    const float g = simd_sum(ik_row_dot<Q8>(base + (ulong)r * p.row_gu, xt, p.d, lane));
-    const float u = simd_sum(ik_row_dot<Q8>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));
+    const float g = simd_sum(ik_row_dot<FMT>(base + (ulong)r * p.row_gu, xt, p.d, lane));
+    const float u = simd_sum(ik_row_dot<FMT>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));
     if (lane == 0) {
         hs[r] = MOE_ACT(g, u);
     }
 }
 
 // ys[s][r] = (down_e[r] . h[s]) * route[s]; one simdgroup per (r, s).
-template <bool Q8>
+template <uint FMT>
 inline void ik_moe_down_at(
     device const uchar *w,
     device const float *h,
@@ -627,7 +648,7 @@ inline void ik_moe_down_at(
         return;
     }
     device const uchar *wr = w + (ulong)e * p.expert_dn + (ulong)r * p.row_dn;
-    const float a = simd_sum(ik_row_dot<Q8>(wr, h + (ulong)s * p.f, p.f, lane));
+    const float a = simd_sum(ik_row_dot<FMT>(wr, h + (ulong)s * p.f, p.f, lane));
     if (lane == 0) {
         yo[r] = a * route[s];
     }
@@ -642,7 +663,7 @@ kernel void ik_moe_q8_gate_up(
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    ik_moe_gate_up_at<true>(w, x, ids, h, p, tg, lane);
+    ik_moe_gate_up_at<IK_FMT_Q8>(w, x, ids, h, p, tg, lane);
 }
 
 kernel void ik_moe_f32_gate_up(
@@ -654,7 +675,7 @@ kernel void ik_moe_f32_gate_up(
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    ik_moe_gate_up_at<false>(w, x, ids, h, p, tg, lane);
+    ik_moe_gate_up_at<IK_FMT_F32>(w, x, ids, h, p, tg, lane);
 }
 
 kernel void ik_moe_q8_down(
@@ -667,7 +688,7 @@ kernel void ik_moe_q8_down(
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    ik_moe_down_at<true>(w, h, ids, route, ys, p, tg, lane);
+    ik_moe_down_at<IK_FMT_Q8>(w, h, ids, route, ys, p, tg, lane);
 }
 
 kernel void ik_moe_f32_down(
@@ -680,7 +701,32 @@ kernel void ik_moe_f32_down(
     uint2 tg [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    ik_moe_down_at<false>(w, h, ids, route, ys, p, tg, lane);
+    ik_moe_down_at<IK_FMT_F32>(w, h, ids, route, ys, p, tg, lane);
+}
+
+kernel void ik_moe_bf16_gate_up(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device float *h [[buffer(3)]],
+    constant IkMoe &p [[buffer(4)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    ik_moe_gate_up_at<IK_FMT_BF16>(w, x, ids, h, p, tg, lane);
+}
+
+kernel void ik_moe_bf16_down(
+    device const uchar *w [[buffer(0)]],
+    device const float *h [[buffer(1)]],
+    device const uint *ids [[buffer(2)]],
+    device const float *route [[buffer(3)]],
+    device float *ys [[buffer(4)]],
+    constant IkMoe &p [[buffer(5)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    ik_moe_down_at<IK_FMT_BF16>(w, h, ids, route, ys, p, tg, lane);
 }
 
 // out[t][i] = the sum over the k_used slots of token t, in pick order

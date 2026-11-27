@@ -41,6 +41,8 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_moe_q8_down", 32),
     ("ik_moe_f32_gate_up", 32),
     ("ik_moe_f32_down", 32),
+    ("ik_moe_bf16_gate_up", 32),
+    ("ik_moe_bf16_down", 32),
     ("ik_moe_sum", 256),
 ];
 
@@ -1328,8 +1330,9 @@ const _: () = assert!(size_of::<NvMoe>() == size_of::<MoeParams>());
 
 /// The routed experts slot by slot: gate/up with `SiTU` into `h`, down
 /// weighted by the route into `ys`, then the `k_used` slots of each token
-/// summed in pick order into `out`. `Q8_0` (and F32, which only synthetic
-/// test models use) runs our kernels; NVFP4 runs flint's
+/// summed in pick order into `out`. `Q8_0`, BF16 (the unsloth file's
+/// experts in layers 20 to 23) and F32 (synthetic test models only) run our
+/// kernels; NVFP4 runs flint's
 /// `moe_gate_up`/`moe_down` (`SiTU` through `MOE_ACT`, each expert's
 /// `.scale` applied), with gate and up both read from the one fused tensor.
 /// `beta` and `lb` must be the constants `k` was compiled with.
@@ -1392,7 +1395,7 @@ pub fn moe_slots(
         )));
     }
     let align = match gu.ty {
-        GGML_Q8_0 => 2,
+        GGML_Q8_0 | GGML_BF16 => 2,
         // flint reads NVFP4 codes as 32-bit words
         GGML_F32 | GGML_NVFP4 => 4,
         t => return Err(err(format!("no MoE kernel for ggml type {t}"))),
@@ -1517,10 +1520,10 @@ pub fn moe_slots(
         enc.bytes(6, &p);
         enc.dispatch(grid(d.div_ceil(MV_ROWS_PER_TG), slots), grid(MV_THREADS, 1));
     } else {
-        let (gu_k, dn_k) = if gu.ty == GGML_Q8_0 {
-            ("ik_moe_q8_gate_up", "ik_moe_q8_down")
-        } else {
-            ("ik_moe_f32_gate_up", "ik_moe_f32_down")
+        let (gu_k, dn_k) = match gu.ty {
+            GGML_Q8_0 => ("ik_moe_q8_gate_up", "ik_moe_q8_down"),
+            GGML_BF16 => ("ik_moe_bf16_gate_up", "ik_moe_bf16_down"),
+            _ => ("ik_moe_f32_gate_up", "ik_moe_f32_down"),
         };
         if f > 0 {
             enc.pipeline(k.get(gu_k)?);
@@ -3869,6 +3872,12 @@ pub(crate) mod tests {
     /// f32 sequential host dot misses the f64 one on the same rows too
     /// (3.4e-7 on `h`, the GPU's lane-strided order 2.6e-6).
     const TOL_MOE_HUGE_F32: f64 = 9.0e-6;
+    /// Measured 1.528e-7 (BF16 70x37, 3 tokens x 2 of 5) on one Apple GPU
+    /// (M5 Max), 2026-11-27; gate ~2x.
+    const TOL_MOE_BF16: f64 = 3.0e-7;
+    /// Measured 7.756e-8 (BF16, input x 8000) on one Apple GPU (M5 Max),
+    /// 2026-11-27; gate ~2x.
+    const TOL_MOE_HUGE_BF16: f64 = 1.6e-7;
 
     /// The smallest score gap the router tests that compare ids exactly
     /// accept between adjacent scores of the top `k + 1`: far above the few
@@ -4225,6 +4234,17 @@ pub(crate) mod tests {
             (b, d)
         } else if ty == crate::quant::GGML_F32 {
             (m.iter().flat_map(|v| v.to_le_bytes()).collect(), m)
+        } else if ty == GGML_BF16 {
+            // the top 16 bits of each value, read back by the crate's reader
+            let b: Vec<u8> = m
+                .iter()
+                .flat_map(|v| {
+                    let h = u16::try_from(v.to_bits() >> 16).unwrap();
+                    h.to_le_bytes()
+                })
+                .collect();
+            let d = read_rows(&b, ty, cols, 0..n * rows).unwrap();
+            (b, d)
         } else {
             use flint_engine::nvfp4::block::{dequant_row, quantize_row};
             let b: Vec<u8> = m.chunks(cols).flat_map(quantize_row).collect();
@@ -4371,11 +4391,21 @@ pub(crate) mod tests {
         kk: 2,
     };
 
-    /// The expert weights' byte offset in their buffer: `Q8_0` 2-aligned
-    /// but not 4, NVFP4 and F32 4-aligned.
+    /// BF16: as F32, neither width a multiple of the simdgroup width.
+    const MOE_BF16: MoeShape = MoeShape {
+        d: 70,
+        f: 37,
+        n: 5,
+        tokens: 3,
+        kk: 2,
+    };
+
+    /// The expert weights' byte offset in their buffer: `Q8_0` and BF16
+    /// 2-aligned but not 4, NVFP4 and F32 4-aligned.
     fn w_off(ty: u32) -> usize {
         match ty {
             GGML_Q8_0 => 34,
+            GGML_BF16 => 14,
             GGML_NVFP4 => 36,
             _ => 12,
         }
@@ -4544,6 +4574,14 @@ pub(crate) mod tests {
         moe_case(g, GGML_F32, MOE_F32, false)
     }
 
+    fn moe_bf16(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_BF16, MOE_BF16, false)
+    }
+
+    fn moe_bf16_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        moe_case(g, GGML_BF16, MOE_BF16, true)
+    }
+
     fn moe_q8_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
         moe_case(g, GGML_Q8_0, MOE_Q8, true)
     }
@@ -4559,10 +4597,11 @@ pub(crate) mod tests {
     #[test]
     fn moe_slots_matches_over_formats_shapes_tokens_and_offsets() {
         let Some(g) = Gpu::new() else { return };
-        let cases: [(&str, Case, f64); 3] = [
+        let cases: [(&str, Case, f64); 4] = [
             ("moe q8_0 96x160, 3 tokens x 3 of 7", moe_q8, TOL_MOE_Q8),
             ("moe nvfp4 192x128, 2 tokens x 4 of 5", moe_nv, TOL_MOE_NV),
             ("moe f32 70x37, 3 tokens x 2 of 5", moe_f32, TOL_MOE_F32),
+            ("moe bf16 70x37, 3 tokens x 2 of 5", moe_bf16, TOL_MOE_BF16),
         ];
         for (label, case, tol) in cases {
             let (got, want) = case(&g);
@@ -4573,10 +4612,11 @@ pub(crate) mod tests {
     #[test]
     fn moe_slots_stays_finite_for_huge_preactivations() {
         let Some(g) = Gpu::new() else { return };
-        let cases: [(&str, Case, f64); 3] = [
+        let cases: [(&str, Case, f64); 4] = [
             ("moe q8_0 huge", moe_q8_huge, TOL_MOE_HUGE_Q8),
             ("moe nvfp4 huge", moe_nv_huge, TOL_MOE_HUGE_NV),
             ("moe f32 huge", moe_f32_huge, TOL_MOE_HUGE_F32),
+            ("moe bf16 huge", moe_bf16_huge, TOL_MOE_HUGE_BF16),
         ];
         for (label, case, tol) in cases {
             let (got, want) = case(&g);
@@ -4731,9 +4771,10 @@ pub(crate) mod tests {
         let mut bf = gu.clone();
         bf.ty = GGML_BF16;
         assert!(e(run(&bf, &dn, &args, 2, 2)).contains("do not fit"));
-        let mut dbf = dn.clone();
-        dbf.ty = GGML_BF16;
-        assert!(e(run(&bf, &dbf, &args, 2, 2)).contains("no MoE kernel"));
+        // a type with no routed kernel (ggml Q4_0, 2)
+        let (mut q4, mut dq4) = (gu.clone(), dn.clone());
+        (q4.ty, dq4.ty) = (2, 2);
+        assert!(e(run(&q4, &dq4, &args, 2, 2)).contains("no MoE kernel"));
         let mut few = dn.clone();
         few.experts = 2;
         assert!(e(run(&gu, &few, &args, 2, 2)).contains("do not fit"));
@@ -5243,8 +5284,8 @@ pub(crate) mod tests {
         ),
         (
             "moe: gate and up swapped",
-            "const float g = simd_sum(ik_row_dot<Q8>(base + (ulong)r * p.row_gu, xt, p.d, lane));\n    const float u = simd_sum(ik_row_dot<Q8>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));",
-            "const float u = simd_sum(ik_row_dot<Q8>(base + (ulong)r * p.row_gu, xt, p.d, lane));\n    const float g = simd_sum(ik_row_dot<Q8>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));",
+            "const float g = simd_sum(ik_row_dot<FMT>(base + (ulong)r * p.row_gu, xt, p.d, lane));\n    const float u = simd_sum(ik_row_dot<FMT>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));",
+            "const float u = simd_sum(ik_row_dot<FMT>(base + (ulong)r * p.row_gu, xt, p.d, lane));\n    const float g = simd_sum(ik_row_dot<FMT>(base + (ulong)(p.f + r) * p.row_gu, xt, p.d, lane));",
             moe_q8,
             TOL_MOE_Q8,
         ),
@@ -5282,6 +5323,20 @@ pub(crate) mod tests {
             "tanh((u) / 25.0f)",
             moe_nv_huge,
             TOL_MOE_HUGE_NV,
+        ),
+        (
+            "moe: bf16 expert rows read as their low half (shifted 15, not 16)",
+            "acc += ik_bf16(wb[i]) * x[i];",
+            "acc += as_type<float>(uint(wb[i]) << 15) * x[i];",
+            moe_bf16,
+            TOL_MOE_BF16,
+        ),
+        (
+            "moe: bf16 dispatched to the f32 dot",
+            "    if (FMT == IK_FMT_BF16) {\n        return ik_bf16_dot(wr, x, k, lane);",
+            "    if (FMT == 99) {\n        return ik_bf16_dot(wr, x, k, lane);",
+            moe_bf16,
+            TOL_MOE_BF16,
         ),
         (
             "moe: SiTU on fast-math tanh (f32 experts)",

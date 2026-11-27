@@ -249,8 +249,36 @@ weights (2026-11-27, M-series GPU):
 | `DenseMode::F32` (host-dequantized) vs native | 2.3e-6 |
 
 Only the mainline file is run (`tests/session_oracle.rs`). The unsloth BF16
-prefill path is covered by a synthetic unit test only, not by a real-file
-run.
+prefill path is covered by a synthetic unit test there; Task 15's
+`decode_oracle.rs` runs it on the real file as the first step of its
+unsloth run.
+
+### Spec B Task 15: the decode graph
+
+`MetalBackend` runs chunks of two or more tokens through the candle
+prefill and single tokens through `decode::DecodeGraph`: all 48 slots in
+one command buffer with one serial encoder, the router top-k on the GPU,
+the logits the only readback. A step is failure-atomic (the graph
+advances a spare conv history and swaps it in only after the command
+buffer succeeded), so `Session` skips its per-token undo snapshot for this
+backend. On both files the weights bound to the whole-file no-copy Metal
+buffer.
+
+The unsloth file's experts are not all NVFP4: layers 20 to 23 hold BF16
+`ffn_gate_up_exps` and `ffn_down_exps` (type 30); Task 15 added
+`ik_moe_bf16_gate_up`/`ik_moe_bf16_down` for them.
+
+`tests/decode_oracle.rs` (2026-11-27, M5 Max, release build): the 16-token
+prompt through the prefill, then 63 greedy tokens through the graph.
+
+| measurement | mainline | unsloth |
+|---|---|---|
+| greedy tokens equal to llama.cpp's 64 | 64/64 | 64/64 (not gated) |
+| worst step logits vs the scalar pass | 1.735e-6 | 1.397e-6 |
+| worst slot K/V/conv vs the scalar pass | 3.315e-6 | 2.508e-6 |
+| top-32 vs llama.cpp, worst step | 9.822e-2 (step 19, as the scalar) | n/a |
+| truncate(70), replay, 9 graph steps vs uninterrupted | 6.760e-7 | n/a |
+| decode speed (not a gate) | 31.5 tok/s | 13.9 tok/s |
 
 ## Regenerating the fixtures
 
@@ -313,6 +341,8 @@ INKLING_DEPTH_FIXTURES=<depth dir> \
   cargo test --release -p inkling-engine --features candle -- --ignored --nocapture
 ```
 
+`decode_oracle.rs` (about 6 minutes for mainline, 4 for unsloth, mostly
+the scalar pass) and `session_oracle.rs` need a Metal device too.
 `metal_layer0_matches_scalar` also needs a Metal device and prints a
 `SKIPPED` line without one. The two `unsloth_*` oracle tests need both
 variables; each `real_files` test needs only the variable of its file.
