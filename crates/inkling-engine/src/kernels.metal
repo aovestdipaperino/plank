@@ -452,6 +452,8 @@ kernel void ik_control_mix(
     out[i] = (c - precise::tanh(fp[i]) * c) + precise::tanh(gp[i]) * msg[i];
 }
 
+// The Spec B router, one thread per token, kept as ik_route's bit-exact
+// oracle (the_parallel_router_equals_the_serial_one_bit_for_bit).
 // Sigmoid router with a selection bias: the top k by sigmoid(logit) + bias,
 // picked one at a time, a strictly greater score winning, so an exact tie
 // goes to the lower expert as refops::route's stable sort does. llama.cpp's
@@ -471,7 +473,7 @@ struct IkRoute {
     float scale;
 };
 
-kernel void ik_route(
+kernel void ik_route_serial(
     device const float *logits [[buffer(0)]],
     device const float *bias [[buffer(1)]],
     device uint *ids [[buffer(2)]],
@@ -516,6 +518,116 @@ kernel void ik_route(
     sum += 1e-20f;
     for (uint i = 0; i < p.k; ++i) {
         wt[i] = wt[i] / sum * p.scale;
+    }
+}
+
+// Sigmoid router with a selection bias, one simdgroup per token: lane l owns
+// experts l, l + 32, ... (at most 8 each, ROUTE_MAX_EXPERTS 256). Each of
+// the k picks reduces (live, key, expert) over the lanes with a xor
+// butterfly under one total order: a live expert beats a retired one, the
+// higher score key wins, an exact tie goes to the lower expert. The key is
+// the score's bits made monotone as an unsigned integer, with every NaN at
+// 0 (below -inf) and -0 equal to +0: integer compares, so the fast-math
+// build cannot assume NaN or infinities away, and the order is total, so
+// every lane ends the butterfly with the same winner. On finite and
+// infinite scores that is ik_route_serial's pick (the first strictly
+// greater score in expert order), and lane 0 forms the weights in pick
+// order with ik_route_serial's arithmetic, so ids and weights are
+// bit-identical to it. NaN is never preferred.
+inline uint ik_route_key(float s) {
+    uint b = as_type<uint>(s);
+    if ((b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0) {
+        return 0;
+    }
+    if (b == 0x80000000u) {
+        b = 0;
+    }
+    return (b & 0x80000000u) != 0 ? ~b : (b | 0x80000000u);
+}
+
+inline bool ik_route_better(uint ha, uint ka, uint ea, uint hb, uint kb, uint eb) {
+    if (ha != hb) {
+        return ha > hb;
+    }
+    if (ka != kb) {
+        return ka > kb;
+    }
+    return ea < eb;
+}
+
+kernel void ik_route(
+    device const float *logits [[buffer(0)]],
+    device const float *bias [[buffer(1)]],
+    device uint *ids [[buffer(2)]],
+    device float *w [[buffer(3)]],
+    constant IkRoute &p [[buffer(4)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    device const float *lg = logits + (ulong)t * p.experts;
+    float pr[8];
+    float sc[8];
+    uint live = 0;  // bit j: expert lane + 32 j exists and is not picked yet
+    for (uint j = 0; j < 8; ++j) {
+        const uint e = lane + 32 * j;
+        pr[j] = 0.0f;
+        sc[j] = 0.0f;
+        if (e < p.experts) {
+            pr[j] = 1.0f / (1.0f + precise::exp(-lg[e]));
+            sc[j] = pr[j] + (p.has_bias != 0 ? bias[e] : 0.0f);
+            live |= 1u << j;
+        }
+    }
+    device uint *it = ids + (ulong)t * p.k;
+    device float *wt = w + (ulong)t * p.k;
+    float tot = 0.0f;
+    for (uint i = 0; i < p.k; ++i) {
+        // this lane's best live expert, in expert order
+        uint h = 0;
+        uint key = 0;
+        uint e = 0;
+        float s = 0.0f;
+        float q = 0.0f;
+        for (uint j = 0; j < 8; ++j) {
+            const uint ej = lane + 32 * j;
+            const uint kj = ik_route_key(sc[j]);
+            if (((live >> j) & 1u) != 0 && ik_route_better(1, kj, ej, h, key, e)) {
+                h = 1;
+                key = kj;
+                e = ej;
+                s = sc[j];
+                q = pr[j];
+            }
+        }
+        for (ushort d = 16; d > 0; d >>= 1) {
+            const uint oh = simd_shuffle_xor(h, d);
+            const uint ok = simd_shuffle_xor(key, d);
+            const uint oe = simd_shuffle_xor(e, d);
+            const float os = simd_shuffle_xor(s, d);
+            const float oq = simd_shuffle_xor(q, d);
+            if (ik_route_better(oh, ok, oe, h, key, e)) {
+                h = oh;
+                key = ok;
+                e = oe;
+                s = os;
+                q = oq;
+            }
+        }
+        // every lane holds the winner; its owner retires it
+        if (e % 32 == lane) {
+            live &= ~(1u << (e / 32));
+        }
+        if (lane == 0) {
+            it[i] = e;
+            wt[i] = q;
+            tot += q;
+        }
+    }
+    if (lane == 0) {
+        tot += 1e-20f;
+        for (uint i = 0; i < p.k; ++i) {
+            wt[i] = wt[i] / tot * p.scale;
+        }
     }
 }
 

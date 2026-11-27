@@ -678,6 +678,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | step | M logits / state vs scalar | U logits / state vs scalar | M top-32 | M greedy vs llama.cpp | U greedy vs scalar | U vs M on Metal | truncate M (37/64/70, 65+decode) | truncate U (37/64/70, 65+decode) |
 |---|---|---|---|---|---|---|---|---|
 | baseline | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T2-route | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -687,6 +688,14 @@ worst slot K/V 2.404e-6, no router picks differing. The figures differ from
 the Spec B tables above (mainline worst step 1.735e-6, truncation 3.935e-7),
 the cause of which was not investigated; every gate still passes with the
 thresholds the tests carry.
+
+`T2-route` (simdgroup-parallel `ik_route`, `spec_d_gates.sh T2-route all`):
+all ten gates passed with every figure equal to the baseline's to the printed
+digit, the prefill ones included (2.980e-2; 5.636e-7, 2.994e-6, no router
+picks differing; 9.514e-7, 2.404e-6, none differing), as expected of a kernel
+whose ids and weights are bit-identical to the serial one
+(`the_parallel_router_equals_the_serial_one_bit_for_bit`). Logs:
+`/tmp/spec-d/gates-T2-route`.
 
 ### Spec D speed log
 
@@ -742,3 +751,42 @@ The `d router` scope is almost all `ik_route` (110.9 us x 48 slots per step,
 is 52.8 ms per step while the dispatches sum to 38.0 / 45.4 ms (gaps between
 dispatches), and a step's wall time is 78 / 73 ms (profiling serializes
 encoders).
+
+#### T2-route: parallel router, A/B
+
+`ik_route` is now one simdgroup per token (lane `l` owns experts `l`, `l + 32`,
+...; each pick is a xor-butterfly reduction under a total order), with the
+Spec B one-thread kernel kept as `ik_route_serial`, its bit-exact oracle in
+the tests. Because the machine is still not quiet, the old kernel (a release
+`bench` built from 184a889) and the new one were run back to back in the same
+session, alternating per run, rather than against the baseline table: load
+average 8.5 at the start (two `rustfmt` at 99% CPU, the idle Unsloth Studio
+`llama-server` pid 50933 still holding the Unsloth file) and 2.7 at the end.
+These are relative figures under load, not speed claims. Logs:
+`/tmp/spec-d/ab-T2-route`.
+
+`INKLING_PROF=kernels`, 64 decode steps after a 256-token prompt, one run
+each:
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| decode `ik_route` per call (us) | 143.32 | 9.69 | 108.32 | 10.87 |
+| decode `ik_route` per step (48 calls, ms) | 6.88 | 0.46 | 5.20 | 0.52 |
+| prefill `ik_route` per call, grouped MoE path (us, 256-token prompt) | 109.73 | 23.05 | 176.58 | 21.56 |
+| sum of decode dispatches per step (ms) | 44.05 | 30.96 | 43.89 | 39.47 |
+
+`d router` drops by 6.4 ms (M) and 4.7 ms (U) per step in this run, against
+the plan's estimate of about 4.3 ms; the rest of the scope (`ik_mv_f32`, 22-27
+us per call) is unchanged in code and moves only with load.
+
+Decode, `INKLING_BENCH_WINDOW=64 bench <file> 25 256`, three runs per binary
+interleaved (old M, new M, old U, new U, repeated), median:
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| decode tok/s (256 steps) | 26.66 | 29.77 | 21.10 | 23.17 |
+| ms per step at pos 89 | 32.6 | 28.9 | 41.6 | 38.6 |
+| ms per step at pos 281 | 38.7 | 35.8 | 49.5 | 45.1 |
+| runs (tok/s) | 26.26, 27.18, 26.66 | 27.93, 29.77, 29.87 | 20.69, 21.56, 21.10 | 23.17, 23.58, 22.65 |
+
+Every new run beat every old run on both files.

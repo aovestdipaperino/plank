@@ -43,6 +43,7 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_mix", 256),
     ("ik_control_mix", 256),
     ("ik_route", 32),
+    ("ik_route_serial", 32),
     ("ik_moe_q8_gate_up", 32),
     ("ik_moe_q8_down", 32),
     ("ik_moe_f32_gate_up", 32),
@@ -1456,8 +1457,9 @@ pub const ROUTE_MAX_EXPERTS: usize = 256;
 /// and `weights` overlapping each other or an input, or a size that does not
 /// fit a u32. No tokens encodes nothing.
 #[expect(clippy::too_many_arguments, reason = "mirrors the kernel")]
-pub fn route(
+fn route_with(
     k: &Kernels,
+    kernel: &str,
     enc: &Enc,
     logits: At<'_>,
     bias: Option<At<'_>>,
@@ -1502,7 +1504,7 @@ pub fn route(
     if tokens == 0 {
         return Ok(());
     }
-    enc.pipeline(k.get("ik_route")?);
+    enc.pipeline(k.get(kernel)?);
     enc.buffer(0, logits.0, logits.1)?;
     // without a bias the kernel never reads slot 1; bind the logits there
     let b = bias.unwrap_or(logits);
@@ -1512,6 +1514,59 @@ pub fn route(
     enc.bytes(4, &p);
     enc.dispatch(grid(tokens, 1), grid(SIMD, 1));
     Ok(())
+}
+
+/// GPU top-k routing, see [`route_with`]: `ik_route`, one simdgroup per
+/// token, bit-identical to the Spec B serial kernel on non-NaN scores.
+///
+/// # Errors
+/// As [`route_with`].
+#[expect(clippy::too_many_arguments, reason = "mirrors the kernel")]
+pub fn route(
+    k: &Kernels,
+    enc: &Enc,
+    logits: At<'_>,
+    bias: Option<At<'_>>,
+    ids: At<'_>,
+    weights: At<'_>,
+    experts: usize,
+    k_used: usize,
+    scale: f32,
+    tokens: usize,
+) -> Result<()> {
+    route_with(
+        k, "ik_route", enc, logits, bias, ids, weights, experts, k_used, scale, tokens,
+    )
+}
+
+/// [`route`] on the Spec B serial kernel, the oracle of the equality test.
+#[cfg(test)]
+#[expect(clippy::too_many_arguments, reason = "mirrors the kernel")]
+pub(crate) fn route_serial(
+    k: &Kernels,
+    enc: &Enc,
+    logits: At<'_>,
+    bias: Option<At<'_>>,
+    ids: At<'_>,
+    weights: At<'_>,
+    experts: usize,
+    k_used: usize,
+    scale: f32,
+    tokens: usize,
+) -> Result<()> {
+    route_with(
+        k,
+        "ik_route_serial",
+        enc,
+        logits,
+        bias,
+        ids,
+        weights,
+        experts,
+        k_used,
+        scale,
+        tokens,
+    )
 }
 
 /// A 3-D expert tensor on the device: `experts` matrices of `rows` rows of
@@ -4425,10 +4480,13 @@ pub(crate) mod tests {
         (ids, w)
     }
 
-    /// `route` with every buffer `off` floats in, sentinels around the
-    /// outputs checked; ids and weights.
+    /// `route` (or, with `serial`, the Spec B kernel) with every buffer
+    /// `off` floats in, sentinels around the outputs checked; ids and
+    /// weights.
+    #[expect(clippy::too_many_arguments, reason = "the router's operands")]
     fn gpu_route(
         g: &Gpu,
+        serial: bool,
         logits: &[f32],
         bias: Option<&[f32]>,
         experts: usize,
@@ -4444,8 +4502,9 @@ pub(crate) mod tests {
             padded(g, &vec![0.0; n], off + 2),
             padded(g, &vec![0.0; n], off + 3),
         );
+        let run = if serial { route_serial } else { route };
         g.q.run(|e| {
-            route(
+            run(
                 &g.k,
                 e,
                 (&lb, off * 4),
@@ -4464,6 +4523,84 @@ pub(crate) mod tests {
             .map(|f| f.to_bits())
             .collect();
         (ids, unpad(&wb, off + 3, n, "route weights"))
+    }
+
+    /// The parallel router picks exactly what the Spec B serial kernel
+    /// picks, in the same order, with bit-identical weights, on finite and
+    /// infinite scores (NaN is outside the claim: the serial kernel's NaN
+    /// pick depends on where the NaN sits, the parallel one never prefers
+    /// NaN; `the_router_picks_distinct_valid_ids_for_nan_and_infinite_logits`
+    /// covers both).
+    #[test]
+    fn the_parallel_router_equals_the_serial_one_bit_for_bit() {
+        /// label, logits, bias, experts, k, scale
+        type RouterCase = (String, Vec<f32>, Option<Vec<f32>>, usize, usize, f32);
+        let Some(g) = Gpu::new() else { return };
+        let weight_bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mut cases: Vec<RouterCase> = Vec::new();
+        for (experts, kk, tokens, with_bias, scale, salt) in [
+            (128usize, 8usize, 3usize, true, 8.0f32, 130u64),
+            (128, 8, 3, false, 8.0, 131),
+            (37, 5, 4, true, 2.5, 132),
+            (256, 8, 2, true, 8.0, 133),
+            (8, 1, 5, false, 1.0, 134),
+            (6, 6, 2, true, 0.75, 135),
+            (13, 12, 3, true, 8.0, 136),
+            (255, 8, 2, true, 8.0, 137),
+            (33, 33, 1, false, 1.0, 138),
+        ] {
+            let logits: Vec<f32> = vals(experts * tokens, salt)
+                .iter()
+                .map(|v| v * 8.0)
+                .collect();
+            let bias =
+                with_bias.then(|| vals(experts, salt + 100).iter().map(|v| v * 0.5).collect());
+            cases.push((
+                format!("{kk} of {experts} x {tokens}"),
+                logits,
+                bias,
+                experts,
+                kk,
+                scale,
+            ));
+        }
+        let (tl, tb) = tied_pairs(64, 3);
+        cases.push(("tied pairs".into(), tl, Some(tb), 64, 7, 8.0));
+        cases.push(("all tied".into(), vec![0.3; 32], None, 16, 5, 8.0));
+        let sat: Vec<f32> = (0..12)
+            .map(|e| if e % 3 == 0 { -200.0 } else { 100.0 })
+            .collect();
+        cases.push(("saturated".into(), sat, None, 12, 4, 1.0));
+        let eb: Vec<f32> = vec![0.1, 0.4, 0.2, 0.4, 0.0, 0.3, 0.4, 0.05];
+        cases.push((
+            "equal logits, biased".into(),
+            vec![1.0; 8],
+            Some(eb),
+            8,
+            5,
+            8.0,
+        ));
+        let mut inf: Vec<f32> = (0..16)
+            .map(|e| f32::from(u8::try_from(e).unwrap()) * 0.37 - 2.0)
+            .collect();
+        inf[1] = f32::INFINITY;
+        inf[2] = f32::NEG_INFINITY;
+        inf.extend([f32::NEG_INFINITY; 16]);
+        cases.push((
+            "infinities and an all -inf token".into(),
+            inf,
+            None,
+            16,
+            8,
+            1.0,
+        ));
+        for (label, logits, bias, experts, kk, scale) in &cases {
+            let (ia, wa) = gpu_route(&g, false, logits, bias.as_deref(), *experts, *kk, *scale, 1);
+            let (ib, wb) = gpu_route(&g, true, logits, bias.as_deref(), *experts, *kk, *scale, 1);
+            assert_eq!(ia, ib, "{label}: ids");
+            assert_eq!(weight_bits(&wa), weight_bits(&wb), "{label}: weight bits");
+        }
+        println!("parallel router == serial router on {} cases", cases.len());
     }
 
     #[test]
@@ -4564,6 +4701,7 @@ pub(crate) mod tests {
             let (want_ids, want_w) = want_route(&logits, &bias, experts, kk, scale);
             let (ids, w) = gpu_route(
                 &g,
+                false,
                 &logits,
                 with_bias.then_some(&bias[..]),
                 experts,
@@ -4594,7 +4732,7 @@ pub(crate) mod tests {
         let (experts, kk, tokens) = (64, 7, 3);
         let (logits, bias) = tied_pairs(experts, tokens);
         let (want, _) = want_route(&logits, &bias, experts, kk, 8.0);
-        let (got, _) = gpu_route(g, &logits, Some(&bias), experts, kk, 8.0, 1);
+        let (got, _) = gpu_route(g, false, &logits, Some(&bias), experts, kk, 8.0, 1);
         #[expect(clippy::cast_precision_loss, reason = "ids below 2^24")]
         let f = |v: Vec<u32>| v.into_iter().map(|i| i as f32).collect();
         (f(got), f(want))
@@ -4609,7 +4747,51 @@ pub(crate) mod tests {
             .collect();
         let bias: Vec<f32> = vals(experts, 101).iter().map(|v| v * 0.5).collect();
         let (_, want) = want_route(&logits, &bias, experts, kk, 8.0);
-        let (_, got) = gpu_route(g, &logits, Some(&bias), experts, kk, 8.0, 2);
+        let (_, got) = gpu_route(g, false, &logits, Some(&bias), experts, kk, 8.0, 2);
+        (got, want)
+    }
+
+    /// `route_ties_ids` on the serial kernel.
+    fn route_serial_ties(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (experts, kk, tokens) = (64, 7, 3);
+        let (logits, bias) = tied_pairs(experts, tokens);
+        let (want, _) = want_route(&logits, &bias, experts, kk, 8.0);
+        let (got, _) = gpu_route(g, true, &logits, Some(&bias), experts, kk, 8.0, 1);
+        #[expect(clippy::cast_precision_loss, reason = "ids below 2^24")]
+        let f = |v: Vec<u32>| v.into_iter().map(|i| i as f32).collect();
+        (f(got), f(want))
+    }
+
+    /// Biases in [-2, 2): most scores negative, so the key's sign handling
+    /// decides the picks. GPU ids against the scalar ones, as f32.
+    fn route_signed_ids(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (experts, kk, tokens) = (64, 8, 3);
+        let logits: Vec<f32> = vals(experts * tokens, 150)
+            .iter()
+            .map(|v| v * 8.0)
+            .collect();
+        let bias: Vec<f32> = vals(experts, 151).iter().map(|v| v * 4.0 - 1.0).collect();
+        assert!(
+            route_margin(&logits, &bias, experts, kk) > ROUTE_MARGIN,
+            "near-tie: change the salt"
+        );
+        let (want, _) = want_route(&logits, &bias, experts, kk, 8.0);
+        let (got, _) = gpu_route(g, false, &logits, Some(&bias), experts, kk, 8.0, 1);
+        #[expect(clippy::cast_precision_loss, reason = "ids below 2^24")]
+        let f = |v: Vec<u32>| v.into_iter().map(|i| i as f32).collect();
+        (f(got), f(want))
+    }
+
+    /// `route_weights` on the serial kernel.
+    fn route_serial_weights(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (experts, kk, tokens) = (128, 8, 3);
+        let logits: Vec<f32> = vals(experts * tokens, 100)
+            .iter()
+            .map(|v| v * 8.0)
+            .collect();
+        let bias: Vec<f32> = vals(experts, 101).iter().map(|v| v * 0.5).collect();
+        let (_, want) = want_route(&logits, &bias, experts, kk, 8.0);
+        let (_, got) = gpu_route(g, true, &logits, Some(&bias), experts, kk, 8.0, 2);
         (got, want)
     }
 
@@ -4623,27 +4805,27 @@ pub(crate) mod tests {
         let Some(g) = Gpu::new() else { return };
         // all scores equal: the first k experts, in order
         let flat = vec![0.3f32; 16 * 2];
-        let (ids, w) = gpu_route(&g, &flat, None, 16, 5, 8.0, 0);
+        let (ids, w) = gpu_route(&g, false, &flat, None, 16, 5, 8.0, 0);
         assert_eq!(ids, [0, 1, 2, 3, 4, 0, 1, 2, 3, 4]);
         check("route all tied", &w, &[1.6; 10], TOL_ROUTE_W);
         // saturated sigmoids (exactly 1.0 in f32) tie too
         let sat: Vec<f32> = (0..12)
             .map(|e| if e % 3 == 0 { -200.0 } else { 100.0 })
             .collect();
-        let (ids, _) = gpu_route(&g, &sat, None, 12, 4, 1.0, 0);
+        let (ids, _) = gpu_route(&g, false, &sat, None, 12, 4, 1.0, 0);
         assert_eq!(ids, [1, 2, 4, 5]);
         // equal logits, distinct biases: the bias orders them
         let bias: Vec<f32> = (0..8)
             .map(|e| [0.1f32, 0.4, 0.2, 0.4, 0.0, 0.3, 0.4, 0.05][e])
             .collect();
-        let (ids, _) = gpu_route(&g, &[1.0; 8], Some(&bias), 8, 5, 8.0, 0);
+        let (ids, _) = gpu_route(&g, false, &[1.0; 8], Some(&bias), 8, 5, 8.0, 0);
         assert_eq!(ids, [1, 3, 6, 5, 2]);
         // tied pairs, k cutting through one: the scalar's picks, the lower
         // of each tied pair first
         let (experts, kk, tokens) = (64, 7, 3);
         let (logits, bias) = tied_pairs(experts, tokens);
         let (want_ids, want_w) = want_route(&logits, &bias, experts, kk, 8.0);
-        let (ids, w) = gpu_route(&g, &logits, Some(&bias), experts, kk, 8.0, 1);
+        let (ids, w) = gpu_route(&g, false, &logits, Some(&bias), experts, kk, 8.0, 1);
         assert_eq!(ids, want_ids);
         check("route tied pairs", &w, &want_w, TOL_ROUTE_W);
         for t in ids.chunks(kk) {
@@ -4689,7 +4871,7 @@ pub(crate) mod tests {
             .iter()
             .flat_map(|row| (0..experts).map(|e| row[e % 5].unwrap_or_else(|| ord(e))))
             .collect();
-        let (ids, _) = gpu_route(&g, &logits, None, experts, k, 1.0, 1);
+        let (ids, _) = gpu_route(&g, false, &logits, None, experts, k, 1.0, 1);
         for (t, row) in ids.chunks(k).enumerate() {
             let mut seen = std::collections::HashSet::new();
             for &e in row {
@@ -4710,7 +4892,7 @@ pub(crate) mod tests {
             1e4f32, -1e4, 3e38, -3e38, 45.0, -45.0, 88.0, -88.0, 0.5, -0.5, 100.0, -104.0,
         ];
         let (want_ids, want_w) = want_route(&logits, &[], 12, 6, 8.0);
-        let (ids, w) = gpu_route(&g, &logits, None, 12, 6, 8.0, 1);
+        let (ids, w) = gpu_route(&g, false, &logits, None, 12, 6, 8.0, 1);
         println!("route of huge logits: ids {ids:?} weights {w:?}");
         assert!(w.iter().all(|v| v.is_finite()), "{w:?}");
         assert_eq!(ids, want_ids);
@@ -6162,30 +6344,86 @@ pub(crate) mod tests {
             TOL_CTRL,
         ),
         (
-            "route: an exact tie goes to the higher expert",
+            "serial route: an exact tie goes to the higher expert",
             "s > best)",
             "s >= best)",
+            route_serial_ties,
+            TOL_ROUTE_W,
+        ),
+        (
+            "serial route: the bias added to the weights, not only the selection",
+            "wt[i] = pr[at];",
+            "wt[i] = pr[at] + (p.has_bias != 0 ? bias[at] : 0.0f);",
+            route_serial_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "serial route: the weight scale dropped",
+            "wt[i] / sum * p.scale",
+            "wt[i] / sum",
+            route_serial_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "serial route: the normalisation dropped",
+            "wt[i] / sum * p.scale",
+            "wt[i] * p.scale",
+            route_serial_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: an exact tie goes to the higher expert",
+            "    return ea < eb;",
+            "    return ea > eb;",
             route_ties_ids,
             TOL_ROUTE_W,
         ),
         (
-            "route: the bias added to the weights, not only the selection",
-            "wt[i] = pr[at];",
-            "wt[i] = pr[at] + (p.has_bias != 0 ? bias[at] : 0.0f);",
-            route_weights,
+            "route: the lower score wins",
+            "return ka > kb;",
+            "return ka < kb;",
+            route_ties_ids,
             TOL_ROUTE_W,
         ),
         (
-            "route: the weight scale dropped",
-            "wt[i] / sum * p.scale",
-            "wt[i] / sum",
+            "route: negative scores keyed upside down",
+            "? ~b : (b | 0x80000000u);",
+            "? b : (b | 0x80000000u);",
+            route_signed_ids,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the butterfly stops one step short",
+            "for (ushort d = 16; d > 0; d >>= 1) {",
+            "for (ushort d = 16; d > 1; d >>= 1) {",
+            route_ties_ids,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the winner is never retired",
+            "live &= ~(1u << (e / 32));",
+            "live &= ~(0u << (e / 32));",
+            route_ties_ids,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the biased score taken as the weight",
+            "wt[i] = q;",
+            "wt[i] = s;",
             route_weights,
             TOL_ROUTE_W,
         ),
         (
             "route: the normalisation dropped",
-            "wt[i] / sum * p.scale",
-            "wt[i] * p.scale",
+            "wt[i] = wt[i] / tot * p.scale;",
+            "wt[i] = wt[i] * p.scale;",
+            route_weights,
+            TOL_ROUTE_W,
+        ),
+        (
+            "route: the weight scale dropped",
+            "wt[i] = wt[i] / tot * p.scale;",
+            "wt[i] = wt[i] / tot;",
             route_weights,
             TOL_ROUTE_W,
         ),
