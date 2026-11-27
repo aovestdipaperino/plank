@@ -34,5 +34,9 @@ objc2-foundation = { version = "0.3", optional = true }
 [dev-dependencies]
 flint-engine = { path = "../flint-engine", features = ["testgguf"] }
 
+[[example]]
+name = "bench"
+required-features = ["candle"]
+
 [lints]
 workspace = true

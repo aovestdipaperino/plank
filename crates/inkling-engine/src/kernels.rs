@@ -1599,6 +1599,12 @@ pub struct GroupScratch {
     pub max_tiles: usize,
 }
 
+// The grouped kernels hard-code 16 slots per tile; flint's tile must match.
+const _: () = assert!(
+    MOE_TT == 16,
+    "the grouped kernels hard-code 16 slots per tile"
+);
+
 /// The most tiles `moe_group` lists for `slots` slots over `experts`
 /// experts: the full tiles, plus at most one partial tile per expert that
 /// has slots (flint's bound).
@@ -1639,8 +1645,11 @@ impl GroupScratch {
 /// once per slot, then the slots are summed per token in pick order. Same
 /// buffers and outputs as [`moe_slots`] (`h` and `ys` per slot, `out` per
 /// token). `Q8_0` runs our `ik_moe_q8_mm_*`, NVFP4 our `ik_moe_nv_mm_*`:
-/// all f32, each dot in the per-slot kernels' order, so the results equal
-/// [`moe_slots`]' bit for bit. Flint's own tiled `moe_mm_gate_up` is not
+/// all f32, each dot in the per-slot kernels' order. `Q8_0` equals
+/// [`moe_slots`]' bit for bit; NVFP4 agrees within the gated 3.3e-7 (the
+/// fast-math build may contract the two kernels' sums differently). A slot
+/// whose expert id is out of range leaves its `h` unwritten (unreachable
+/// from prefill, whose router only emits valid ids). Flint's own tiled `moe_mm_gate_up` is not
 /// used: it rounds the weights and the input to f16, which on the unsloth
 /// file moved the logits 1.3e-2 from the scalar pass and flipped a greedy
 /// token. BF16 and F32 have no grouped kernels: [`moe_slots`] serves them.

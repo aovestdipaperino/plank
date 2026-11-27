@@ -870,8 +870,8 @@ inline float ik_nv_run(device const uchar *row, uint b, uint s, device const flo
 // Grouped NVFP4 experts in f32, the Q8_0 grouped kernels' layout over
 // moe_group's tiles: one simdgroup per (weight row, tile) reads the row
 // once for every slot of the tile, each dot in the order of flint's
-// per-slot moe_gate_up / moe_down (lanes over 16-value runs), so the
-// results equal the per-slot ones. gs holds one scale per expert, applied
+// per-slot moe_gate_up / moe_down (lanes over 16-value runs); the results
+// agree with the per-slot ones within 3.3e-7 (not bit-equal, unlike Q8_0). gs holds one scale per expert, applied
 // to gate and up (the fused tensor has one .scale); ds likewise for down.
 kernel void ik_moe_nv_mm_gate_up(
     device const uchar *w [[buffer(0)]],

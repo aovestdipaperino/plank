@@ -3,7 +3,7 @@
 Two GGUF files of the same Inkling-2-Mini model exist, and this crate reads
 both. This note records how they differ, what the layer-0 checks measured
 against llama.cpp and between the files, how to regenerate and rerun all of
-it, and what Spec B still has to add.
+it, and the Spec B forward pass, its tolerances and its speed.
 
 ## The two layouts
 
@@ -347,32 +347,187 @@ the scalar pass) and `session_oracle.rs` need a Metal device too.
 `SKIPPED` line without one. The two `unsloth_*` oracle tests need both
 variables; each `real_files` test needs only the variable of its file.
 
-## What Spec B must add
+## Spec B: the full forward pass and Metal decode
 
-- **Loop tensors by layout.** A per-layout name table for the core layers'
-  loop tensors: mainline `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}` and
-  `loop_msg_query`, unsloth `loop_{attn,k,v,mlp}_{down,gain,forget}`.
-- **`loop_res_query` / `loop_kv_res_query`.** Global tensors found only in
-  the unsloth file. Derived in Spec B Task 7 (above) as the mainline
-  per-layer `loop_msg_query` columns, two per core layer.
-- **Layers 1 and up.** Full-attention layers (the three input norms and the
-  dynamic conv taps from `attn_{k,v}_conv_proj`), the residual-block depth
-  mix with `attn_res_query`, and the looped core.
-- **Decode path, KV cache and conv state.** Everything here is a single
-  prefill of one sequence from position 0.
-- **Router top-k and expert matmuls on the device.** `layer0_metal` computes
-  the router logits on the device but picks the top-k and runs every expert
-  matmul on the host (`refops::route`, `WeightSource::expert_matmul_many`),
-  two host round trips per layer; Spec B needs the grouped NVFP4 MoE on Metal.
-- **Weights resident on the device.** `layer0_metal` uploads each dense
-  weight as F32 on every call; Spec B must upload once and keep BF16/NVFP4
-  in their own types.
-- **The 2.7e-5 `ffn_out` residual under emulation.** Concentrated on token 6
-  (1.2e-4) and carried forward by the post conv, the same whether the FFN is
-  fed our `ffn_inp` or llama.cpp's, so it sits inside the FFN (likely another
-  near-tie `Q8_0` flip in the mix, router or expert input). Not chased.
-- **Platform-specific gates.** The emulated gates (about 3e-7) reproduce an
-  ARM CPU build of llama.cpp 46f4da2 (`Q8_0` rounding ties to even, as ARM's
-  `vcvtnq_s32_f32` does; ggml's scalar path uses `roundf`), and the Metal
-  gates were measured on one Apple GPU. On x86, another GPU family or new
-  fixtures they must be re-measured, not widened blindly.
+### Slots and schedule
+
+The 24 physical layers become 48 cache slots: layers 0 to 5 (prelude) take
+slots 0 to 5, the 12-layer core (layers 6 to 17) runs three times and takes
+slots 6 to 41 (one slot per layer per pass, each pass with its own KV and
+conv state), and layers 18 to 23 (tail) take slots 42 to 47. The residual
+blocks pushed along the way form the block bank, read by the depth mix with
+`attn_res_query`. A looped pass reads a message bank made of the previous
+pass's blocks after the first core block (the prelude's blocks, then the one
+the first core layer pushed), mixed by the four per-layer message queries
+into the `control()` gain and forget terms. The block bank and the message
+bank are per token and never persist; a session carries only KV and conv
+history.
+
+### Unsloth loop tensors
+
+The unsloth file has no per-layer `loop_msg_query`; its two global tensors
+hold the same queries. For core layer `c` the Q and FFN queries come from
+`loop_res_query` (columns `2c` and `2c+1`), and K and V from
+`loop_kv_res_query` (columns `2c` and `2c+1`). This was pinned by an exact
+match against mainline: all 48 columns and all 144 control tensors are equal
+bit for bit
+(`forward_oracle.rs::unsloth_loop_tensors_equal_mainline_bit_for_bit`). The
+logits gate is only a consistency check: unsloth against mainline through the
+scalar pass is within the per-position bounds in Task 7 above (worst 5.96e-2
+at position 14, 3.181e-2 at the last position, argmax equal on all 16).
+
+### Measured tolerances
+
+Every figure is `rel_rms` against the stated reference, measured on one
+Apple GPU (M5 Max) in release builds, on 2026-11-26 and 2026-11-27, against
+fixtures from llama.cpp **46f4da2**. Gates are about 2x the measured value
+and are recorded, not tuned. Kernel rows are model-free tests against the
+scalar host reference.
+
+Scalar reference against llama.cpp (Task 6, see its tables above for the
+per-stage figures):
+
+| comparison | measured | gate |
+|---|---|---|
+| `result_output`, plain f32 | 2.980e-2 | 6.0e-2 |
+| `result_output`, emulated | 2.951e-2 | 6.0e-2 |
+| worst slot `l_out`, free-running (slot 14) | 1.925e-1 | 3.9e-1 (per slot `TOL_SLOT_FREE`) |
+| depth-forced `l_out` per slot | 3e-3 to 9e-3, except 7 router-flip slots (worst slot 15, 2.36e-2) | per slot `TOL_SLOT_FORCED` |
+| top-32 logits over 64 teacher-forced steps, worst (step 19) | 9.822e-2 | 2.0e-1 |
+| 64 greedy tokens, plain f32 | 64/64 equal, smallest top-2 margin 0.0764 (step 49) | exact |
+| 64 greedy tokens, emulated | one flip at step 41 | recorded, not a gate |
+
+Unsloth against mainline (scalar pass): logits per position up to 5.96e-2,
+gated per position (`UNSLOTH_LOGITS_TOL`); the early-position discrimination
+of the loop mapping is 6.171e-3 against a 1.25e-2 gate with wrong mappings
+at 2.49x to 2.75x that gate.
+
+Kernels against the scalar host reference:
+
+| kernel | measured | gate |
+|---|---|---|
+| matvec `Q8_0` / BF16 / F32 | 5.077e-8 / 6.087e-8 / 5.396e-8 | 1.0e-7 / 1.2e-7 / 1.1e-7 |
+| rms norm / clip / conv / elementwise | 8.462e-8 / 8.596e-8 / 6.648e-8 / 4.612e-8 | 1.7e-7 / 1.7e-7 / 1.4e-7 / 1.0e-7 |
+| decode attention (hd 260) / huge logits | 3.526e-7 / 3.255e-7 | 7.0e-7 / 6.5e-7 |
+| block-bank mix, mild / sharp / huge scores | 1.951e-6 / 7.208e-6 / 1.085e-7 | 4.0e-6 / 1.5e-5 / 2.2e-7 |
+| mix against an f64 mix, mild / sharp | 2.183e-7 / 2.836e-6 | 4.5e-7 / 6.0e-6 |
+| `control()` | 1.932e-6 | 4.0e-6 |
+| router weights (ids exact) | 7.498e-8 | 1.5e-7 |
+| per-slot MoE `Q8_0` / NVFP4 / F32 / BF16 | 4.828e-7 / 3.496e-7 / 2.385e-7 / 1.528e-7 | 1.0e-6 / 7.0e-7 / 5.0e-7 / 3.0e-7 |
+| per-slot MoE, inputs x 8000: `Q8_0` / NVFP4 / F32 / BF16 | 5.805e-8 / 3.806e-7 / 4.383e-6 / 7.756e-8 | 1.2e-7 / 8.0e-7 / 9.0e-6 / 1.6e-7 |
+| grouped MoE `Q8_0` / NVFP4 (worst shape) | 3.212e-7 / 4.021e-7 | 6.5e-7 / 8.0e-7 |
+| grouped MoE, inputs x 8000: `Q8_0` / NVFP4 | 6.150e-8 / 1.548e-7 | 1.2e-7 / 3.1e-7 |
+| grouped against per-slot NVFP4 (`ys` worst) | 1.637e-7 | 3.3e-7 |
+
+The grouped `Q8_0` kernels are bit-equal to the per-slot ones. The grouped
+NVFP4 kernels are not (the fast-math build may contract sums differently),
+they agree within the gated 3.3e-7. Flint's own tiled f16 grouped kernel
+measured 3.660e-5 on gate/up and, on the unsloth file, moved the logits
+1.3e-2 from the scalar pass and flipped a greedy token, which is why the
+grouped NVFP4 kernels are our own f32 ones.
+
+Prefill against the scalar pass (Task 14, mainline, 16 tokens):
+
+| comparison | measured | gate |
+|---|---|---|
+| last-token logits | 6.501e-7 | 1.3e-6 |
+| worst token K/V (slot 44, token 14) | 2.349e-6 | 5.0e-6 |
+| F32-dense counter-run, logits / K/V | 1.006e-6 / 2.266e-6 | 2.0e-6 / 4.5e-6 |
+| last-token logits against `result_output` | 2.980e-2 | 6.0e-2 |
+| tiny `Q8_0` model, CPU / Metal (grouped experts) | 9.28e-7 / 1.665e-6 | 2.2e-6 |
+| chunked against another chunking | 1.033e-6 | 2.1e-6 |
+| tiny `Q8_0` experts, Metal grouped / CPU host | 3.856e-6 / 1.349e-6 | 8e-6 |
+
+Decode graph against the scalar pass (Task 15, `decode_oracle.rs`):
+
+| measurement | mainline | gate | unsloth | gate |
+|---|---|---|---|---|
+| worst step logits | 1.735e-6 (step 19) | 3.5e-6 | 1.397e-6 (step 22) | 2.8e-6 |
+| worst slot K/V/conv | 3.315e-6 (slot 41) | 6.7e-6 | 2.508e-6 (slot 31) | 5.0e-6 |
+| truncate(70), replay, 9 steps | 6.760e-7 | 1.4e-6 | n/a | n/a |
+| tiny F32 file through the graph | 5.576e-6 logits, 5.882e-6 state | 1.2e-5 | n/a | n/a |
+| tiny `Q8_0` file through the graph | 1.268e-6 logits, 7.741e-7 state | 2.5e-6 | n/a | n/a |
+
+Metal session against llama.cpp and the scalar pass (Task 16,
+`session_oracle.rs`):
+
+| measurement | mainline | gate | unsloth | gate |
+|---|---|---|---|---|
+| 64 greedy tokens against llama.cpp | 64/64, top-32 worst 9.822e-2 (step 19) | 2.0e-1 | 64/64 (not gated) | n/a |
+| Metal against the scalar pass, worst step | as decode graph | 3.5e-6 | 1.397e-6 | 2.8e-6 |
+| truncate 37 / 64 / 70 against uninterrupted | 3.935e-7 / 0 / 2.290e-7 | 8.0e-7 | 6.856e-7 / 0 / 6.603e-7 | 1.4e-6 |
+
+### Speed baseline
+
+Not tuned. Apple M5 Max, 128 GiB (`hw.memsize` 137438953472), 2026-11-27,
+release build, `bench` with a 512-token prompt (the oracle prompt and its
+greedy continuation, repeated) and 64 greedy decode steps, one session, the
+second of two runs (the first warms the page cache). Wall time of the
+`prefill` call and the `decode_step` loop only.
+
+| layout | prefill (512 tokens) | decode (64 tokens) |
+|---|---|---|
+| mainline `Q8_0` | 83.3 tok/s | 28.35 tok/s |
+| unsloth `UD-Q8_K_XL` | 110.4 tok/s | 23.53 tok/s |
+
+The first mainline run measured 29.4 tok/s prefill (cold page cache) and 28.40
+tok/s decode; the first unsloth run 108.4 and 23.51. llama.cpp's own decode
+figure on this machine was about 28 tok/s (Spec A), so the mainline decode
+graph is at parity with it, and this is a single-GPU measurement, not a gate.
+Task 15 recorded 31.5 and 13.9 tok/s decode on the same machine; the
+unsloth figure here is higher and the mainline one lower, and the cause was
+not investigated, so treat these single-session figures as indicative.
+
+### Deviations and open points
+
+- Every slot keeps all KV rows (no 1024-row ring for sliding-window slots),
+  so truncation is exact anywhere; memory is `48 * 2 * 1024 * 4` bytes per
+  position (393 KB) at f32.
+- A conv snapshot is 3,833,856 bytes (the spec estimated about 1.3 MB), one
+  per 64 positions.
+- `truncate(p)` at a positive multiple of 64 restores `p - 64` and replays 64
+  tokens, so the logits of token `p - 1` are recomputed.
+- Rung 4 (truncate and continue) is bit-exact on the scalar backend; on Metal
+  it is gated by tolerance and equal greedy tokens, because a replayed chunk
+  may take other kernels.
+- `tau` (1 below position 8191), the 1024 window and the relative-extent pad
+  row are exercised only by synthetic tests, never by the 80-token oracle.
+- The candle prefill uploads the dense weights per session.
+- flint-engine gained a public `kernels` module and a `MOE_ACT` hook
+  (default SiLU).
+- Near-ties: the plain scalar path passes 64/64 greedy steps, the smallest
+  llama.cpp top-2 margin being 0.0764 (step 49); Metal sits about 1e-6 from
+  the scalar and kept every token. The emulated path flips once, at step 41
+  (margin 0.0807 in llama.cpp). Metal and the unsloth file agree on every
+  step, though the unsloth run is not gated against llama.cpp.
+- Spec A's open points remain: the 2.7e-5 `ffn_out` residual under emulation
+  (concentrated on token 6 and carried by the post conv, probably another
+  `Q8_0` near-tie flip, not chased), the one-GPU gates, and the
+  platform-specific emulated gates (an ARM CPU build of llama.cpp 46f4da2;
+  on x86, another GPU family or new fixtures re-measure, do not widen).
+- The grouped kernels hard-code 16 slots per tile; a compile-time assert ties
+  that to flint's `MOE_TT`. `moe_grouped` leaves `h` unwritten for an
+  out-of-range expert id, which prefill's router cannot produce.
+
+### Running everything
+
+Model-free: `cargo test -p inkling-engine` and
+`cargo test -p inkling-engine --features candle`. The real-file suites need
+the files and fixtures from the sections above:
+
+```sh
+INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf \
+INKLING_UNSLOTH_GGUF=<path>/Inkling-2-Mini-UD-Q8_K_XL.gguf \
+INKLING_DEPTH_FIXTURES=<depth dir> \
+  cargo test --release -p inkling-engine --features candle -- --ignored --nocapture
+```
+
+That runs `real_files`, `layer0_oracle`, `forward_oracle`, `decode_oracle`
+(about 6 minutes mainline, 4 unsloth) and `session_oracle`; select one with
+`--test forward_oracle`, `--test decode_oracle` or `--test session_oracle`.
+The decode and session suites need a Metal device. The speed baseline:
+
+```sh
+cargo run --release -p inkling-engine --features candle --example bench -- \
+  <model.gguf> [prompt_tokens=512] [decode_tokens=64]
+```
