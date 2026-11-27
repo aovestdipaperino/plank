@@ -31,11 +31,13 @@ add back up exactly). `layout::name` returns the same name in both layouts
 for every tensor Spec A reads (it ignores its layout argument); the loop
 tensors that differ are Spec B's.
 
-`Weights::check` validates only the Spec A tensor set: the globals and the
-per-layer attention, router and expert tensors. It ignores the loop tensors
-and the expert `.scale` tensors. The spec's step 1 acceptance (every tensor in
-the file is mapped) is therefore NOT enforced in Spec A and is deferred to
-Spec B.
+`Weights::check` validates the globals, the per-layer attention, router and
+expert tensors, and (through `expected_extra`) the loop tensors, unsloth's two
+global message-query tensors and the per-expert `.scale` tensors of NVFP4
+experts. `Weights::unmapped` lists every tensor in the file that no table
+maps, and is empty for both real files; `open` does not enforce that, only the
+ignored real-file test does, so the spec's "every tensor in the file is
+mapped" acceptance is a test, not a load-time refusal.
 
 llama.cpp at 46f4da2 rejects the unsloth file: the arch name `inkling2`
 selects its plain 48-layer loader, which then misses `blk.24.attn_q.weight`.
@@ -52,7 +54,13 @@ their norms agree to 0.9988 to 1.0009, and their `rel_rms` is 6.0e-3 to
 1.1e-4, so a scale that was dropped, inverted or taken from the wrong expert
 would be off by orders of magnitude, not by a percent.
 
-## Deviations from the spec
+## Deviations from the spec (Spec A, the layer-0 path)
+
+These describe `metal.rs` and `layer0_metal`, Spec A's layer-0 oracle. Spec B
+(below) replaced the Metal scope and the unsloth-on-Metal points: it has its
+own kernels (`kernels.rs`, flint's NVFP4 kernels for the unsloth experts), runs
+the router top-k and the experts on the device, and runs the unsloth file
+through Metal (`decode_oracle.rs`, `session_oracle.rs`).
 
 - **Tolerance method.** The gates are 1.5x the reference's own measured error
   (about 2x for the emulated, Metal and unsloth gates), justified by the
@@ -278,7 +286,7 @@ prompt through the prefill, then 63 greedy tokens through the graph.
 | worst slot K/V/conv vs the scalar pass | 3.315e-6 | 2.508e-6 |
 | top-32 vs llama.cpp, worst step | 9.822e-2 (step 19, as the scalar) | n/a |
 | truncate(70), replay, 9 graph steps vs uninterrupted | 6.760e-7 | n/a |
-| decode speed (not a gate) | 31.5 tok/s | 13.9 tok/s |
+| decode speed (not a gate; both real-file tests ran in one process, so not comparable with the other speed figures) | 31.5 tok/s | 13.9 tok/s |
 
 ## Regenerating the fixtures
 
@@ -359,8 +367,11 @@ blocks pushed along the way form the block bank, read by the depth mix with
 `attn_res_query`. A looped pass reads a message bank made of the previous
 pass's blocks after the first core block (the prelude's blocks, then the one
 the first core layer pushed), mixed by the four per-layer message queries
-into the `control()` gain and forget terms. The block bank and the message
-bank are per token and never persist; a session carries only KV and conv
+into the `control()` gain and forget terms. That is the previous pass's blocks
+from the first core block's successor on, followed by that pass's output
+(`refmodel::pass_bank`, `decode.rs`); with one prelude block and a two-block
+core it is the second core block plus the output. The block bank and the
+message bank are per token and never persist; a session carries only KV and conv
 history.
 
 ### Unsloth loop tensors
@@ -394,7 +405,7 @@ per-stage figures):
 | worst slot `l_out`, free-running (slot 14) | 1.925e-1 | 3.9e-1 (per slot `TOL_SLOT_FREE`) |
 | depth-forced `l_out` per slot | 3e-3 to 9e-3, except 7 router-flip slots (worst slot 15, 2.36e-2) | per slot `TOL_SLOT_FORCED` |
 | top-32 logits over 64 teacher-forced steps, worst (step 19) | 9.822e-2 | 2.0e-1 |
-| 64 greedy tokens, plain f32 | 64/64 equal, smallest top-2 margin 0.0764 (step 49) | exact |
+| 64 greedy tokens, plain f32 | 64/64 equal; smallest own top-2 margin at most 0.0253 (step 41, of the five near-ties tabulated above; llama.cpp's smallest is 0.0764 at step 49) | exact |
 | 64 greedy tokens, emulated | one flip at step 41 | recorded, not a gate |
 
 Unsloth against mainline (scalar pass): logits per position up to 5.96e-2,
@@ -474,9 +485,26 @@ The first mainline run measured 29.4 tok/s prefill (cold page cache) and 28.40
 tok/s decode; the first unsloth run 108.4 and 23.51. llama.cpp's own decode
 figure on this machine was about 28 tok/s (Spec A), so the mainline decode
 graph is at parity with it, and this is a single-GPU measurement, not a gate.
-Task 15 recorded 31.5 and 13.9 tok/s decode on the same machine; the
-unsloth figure here is higher and the mainline one lower, and the cause was
-not investigated, so treat these single-session figures as indicative.
+Three decode figures exist per file, from three different workloads:
+
+| workload | mainline | unsloth |
+|---|---|---|
+| Task 15 (`decode_oracle.rs`): 16-token prompt, both real-file tests in one process | 31.5 tok/s | 13.9 tok/s |
+| Task 17 (`session_oracle.rs`, `--test-threads 1`): 16-token prompt, 64 steps, fresh session | 27.84 ms = 35.9 tok/s | 35.32 ms = 28.3 tok/s |
+| Task 18 (`bench`): 512-token prompt, warm second run | 28.35 tok/s | 23.53 tok/s |
+
+The Task 15 figures were taken with both real-file tests in one process (the
+timed loop may have shared the GPU, or read a cold mapping) and are not
+comparable with the others. The matched pair is rows two and three, which
+differ by prompt length: both files lose about a fifth going from under 80
+keys to over 512 (0.79x and 0.83x), the attention kernel's known cost at
+longer context. The decode graph did not change between Task 15 and
+now (no line of `decode.rs` or of the Metal kernel sources was removed or edited), and that Task 15 run matched the scalar pass on every token, so this
+affects speed only. The matched figures are in
+`.superpowers/sdd/task-17-report.md` (untracked). Prefill is measured through
+`Session`, which feeds 64-token chunks (`PREFILL_CHUNK`'s 256 is reachable only
+from direct `PrefillModel` calls), so the prefill rates are 64-token-chunk
+figures. This is a single-GPU measurement, not a gate.
 
 ### Deviations and open points
 
@@ -495,8 +523,9 @@ not investigated, so treat these single-session figures as indicative.
 - The candle prefill uploads the dense weights per session.
 - flint-engine gained a public `kernels` module and a `MOE_ACT` hook
   (default SiLU).
-- Near-ties: the plain scalar path passes 64/64 greedy steps, the smallest
-  llama.cpp top-2 margin being 0.0764 (step 49); Metal sits about 1e-6 from
+- Near-ties: the plain scalar path passes 64/64 greedy steps, its own
+  smallest top-2 margin being at most 0.0253 (step 41; llama.cpp's smallest
+  is 0.0764 at step 49); Metal sits about 1e-6 from
   the scalar and kept every token. The emulated path flips once, at step 41
   (margin 0.0807 in llama.cpp). Metal and the unsloth file agree on every
   step, though the unsloth run is not gated against llama.cpp.

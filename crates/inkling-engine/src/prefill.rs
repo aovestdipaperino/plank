@@ -762,7 +762,11 @@ impl<'a> PrefillModel<'a> {
     }
 
     #[cfg(not(target_os = "macos"))]
-    #[expect(clippy::unused_self, reason = "the Metal variant reads the model")]
+    #[expect(
+        clippy::unused_self,
+        clippy::unnecessary_wraps,
+        reason = "the Metal variant reads the model and can fail"
+    )]
     fn moe_on_device(&self, _: usize, _: &Tensor, _: bool) -> Result<Option<DeviceMoe>> {
         Ok(None)
     }

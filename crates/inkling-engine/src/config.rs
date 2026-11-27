@@ -14,6 +14,9 @@ pub enum Layout {
     Unsloth,
 }
 
+/// The most passes over the loop core a file may declare (the model has 3).
+const MAX_PASSES: usize = 8;
+
 /// The model's shape. Field names follow llama.cpp's hparams where they exist.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InklingConfig {
@@ -106,8 +109,14 @@ impl InklingConfig {
         };
         let core = loop_end.checked_sub(loop_start).filter(|c| *c > 0);
         let core = core.ok_or_else(|| err("the loop core is empty"))?;
-        if passes < 2 {
-            return Err(err(format!("{prefix}.loop count {passes} is below 2")));
+        // The model loops 3 times. A zero or one-pass count is no loop, and
+        // nothing in the tensors depends on the count, so without an upper
+        // bound a hostile header would size the slot table (`State::new`,
+        // `DevState::new`) by it and abort on allocation.
+        if !(2..=MAX_PASSES).contains(&passes) {
+            return Err(err(format!(
+                "{prefix}.loop count {passes} is outside 2..={MAX_PASSES}"
+            )));
         }
         let physical_layers = match layout {
             Layout::Mainline => blocks,
@@ -463,6 +472,22 @@ mod tests {
                 good as usize
             );
         }
+    }
+
+    #[test]
+    fn a_zero_one_or_excessive_loop_count_is_refused_and_three_accepted() {
+        for bad in [0, 1, 9, 1_000_000, u32::MAX] {
+            let e = mainline_with(&[("inkling2_loop.loop.count", u(bad))]).unwrap_err();
+            assert!(e.0.contains("loop count"), "{bad}: {e}");
+        }
+        assert_eq!(mainline_with(&[]).unwrap().passes, 3);
+        assert_eq!(mainline_with(&[]).unwrap().slots, 48);
+        let b = common(Builder::new(), "inkling2", "inkling2", 48)
+            .kv("inkling2.loop.core_start", &u(6))
+            .kv("inkling2.loop.core_end", &u(18))
+            .kv("inkling2.num_loops", &u(u32::MAX));
+        let e = InklingConfig::from_header(&Header::parse(&b.bytes()).unwrap()).unwrap_err();
+        assert!(e.0.contains("loop count"), "{e}");
     }
 
     #[test]
