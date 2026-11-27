@@ -18,6 +18,7 @@ use flint_engine::file::GgufFile;
 use inkling_engine::config::InklingConfig;
 use inkling_engine::fixture::{Generated, rel_rms};
 use inkling_engine::metalbackend::MetalBackend;
+use inkling_engine::quant::GGML_BF16;
 use inkling_engine::reflayer0::{Emulate, GgufSource};
 use inkling_engine::refmodel::{RefModel, Want};
 use inkling_engine::session::{Backend, Session};
@@ -102,6 +103,38 @@ struct MetalRun {
     conv: inkling_engine::state::ConvSnapshot,
     decode_secs: f64,
     no_copy: bool,
+    /// Every one-token matvec dispatch of a step and its kernel
+    /// (`DecodeGraph::matvec_kernels`).
+    kernels: Vec<(String, u32, Option<&'static str>)>,
+}
+
+/// Every one-token matvec of the decode graph takes its fast kernel: each
+/// layer's attention projections one fused `ik_mv_multi_*` dispatch, and
+/// every BF16 weight the vectorised dot (`ik_mv_bf16_v` or
+/// `ik_mv_multi_bf16_v`), so a quiet fallback to a slower kernel fails here.
+/// Returns how many entries are BF16.
+fn check_matvec_kernels(file: &str, ks: &[(String, u32, Option<&'static str>)]) -> usize {
+    let mut bf16 = 0;
+    for (what, ty, k) in ks {
+        if what.contains("attention projection") {
+            assert!(
+                what.contains("fused") && k.is_some_and(|k| k.starts_with("ik_mv_multi_")),
+                "{file}: {what} (type {ty}) takes {k:?}, not one fused dispatch"
+            );
+        }
+        if *ty == GGML_BF16 {
+            bf16 += 1;
+            assert!(
+                matches!(k, Some("ik_mv_bf16_v" | "ik_mv_multi_bf16_v")),
+                "{file}: BF16 {what} takes {k:?}, not the vectorised kernel"
+            );
+        }
+    }
+    println!(
+        "{file}: {} one-token matvec dispatches checked, {bf16} BF16, every attention projection group fused",
+        ks.len()
+    );
+    bf16
 }
 
 fn metal_run(f: &GgufFile, c: &InklingConfig, prompt: &[i32], steps: usize) -> MetalRun {
@@ -126,6 +159,7 @@ fn metal_run(f: &GgufFile, c: &InklingConfig, prompt: &[i32], steps: usize) -> M
         conv: m.backend().snapshot().unwrap(),
         decode_secs,
         no_copy: m.backend().graph().no_copy(),
+        kernels: m.backend().graph().matvec_kernels(),
     }
 }
 
@@ -178,6 +212,7 @@ fn mainline_metal_decode_matches_llama_cpp_and_the_scalar_token_for_token() {
     let (f, w) = open("INKLING_MAINLINE_GGUF");
     let c = &w.cfg;
     let run = metal_run(&f, c, &gen_.prompt_tokens, gen_.generated.len());
+    check_matvec_kernels("mainline", &run.kernels);
     println!(
         "decode graph weights on the whole-file no-copy buffer: {} (the narrowed controllers in buffers of their own, ~57 MB resident)",
         run.no_copy
@@ -283,6 +318,10 @@ fn unsloth_metal_decode_matches_the_scalar_token_for_token() {
     let c = &w.cfg;
     let n = gen_.generated.len();
     let run = metal_run(&f, c, &gen_.prompt_tokens, n);
+    assert!(
+        check_matvec_kernels("unsloth", &run.kernels) > 0,
+        "the unsloth file has BF16 dense weights"
+    );
     println!(
         "decode graph weights on the whole-file no-copy buffer: {}",
         run.no_copy

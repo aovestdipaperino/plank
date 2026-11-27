@@ -208,7 +208,9 @@ mod tests {
     use crate::refmodel::RefModel;
     use crate::session::{RefBackend, Session};
     use crate::state::STREAMS;
-    use crate::testmodel::{gguf_bytes, gguf_bytes_q8, synth_model, tiny_model_cfg, tiny_q8_cfg};
+    use crate::testmodel::{
+        gguf_bytes, gguf_bytes_q8, gguf_bytes_q8_but, synth_model, tiny_model_cfg, tiny_q8_cfg,
+    };
 
     // Per-case gates, each about 2x its own case's measured figure (worst of
     // the logits and the state, identical over three runs) on one Apple GPU
@@ -259,6 +261,15 @@ mod tests {
         v.iter().map(|x| x.to_bits()).collect()
     }
 
+    /// FNV-1a over the bits of `v` folded into `h`: a bit-identity probe
+    /// across a refactor (printed, never asserted, since it is device
+    /// specific).
+    fn digest(h: u64, v: &[f32]) -> u64 {
+        v.iter().fold(h, |h, x| {
+            (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
     /// Prints the Metal device the test runs on, or `SKIPPED` and `false`.
     fn metal() -> bool {
         if let Ok(Device::Metal(d)) = candle_core::Device::new_metal(0) {
@@ -297,9 +308,9 @@ mod tests {
     }
 
     /// Prefill 5 tokens then 9 decode steps through the graph against the
-    /// scalar session: the prefill logits, the worst step's logits and the
-    /// state error (K, V, conv).
-    fn prefill_then_decode(c: &InklingConfig) -> (f64, f64, f64) {
+    /// scalar session: the prefill logits, the worst step's logits, the
+    /// state error (K, V, conv) and the digest of the nine step logits.
+    fn prefill_then_decode(c: &InklingConfig) -> (f64, f64, f64, u64) {
         let s = synth_model(c);
         let file = GgufFile::from_bytes(&gguf_bytes(c, &s)).unwrap();
         let mut m = Session::new(MetalBackend::new(&file, c, 64).unwrap()).unwrap();
@@ -311,16 +322,18 @@ mod tests {
         let pre = rel_rms(&a, &b);
         let mut worst = 0.0f64;
         let mut tok = i32::try_from(argmax(&b)).unwrap();
+        let mut dg = 0xcbf2_9ce4_8422_2325u64;
         // 9 decode steps: past the window (3), the relative extent (3) and
         // the log-scale floor (2), through all 16 slots and the messages
         for _ in 0..9 {
             let a = m.decode_step(tok).unwrap().to_vec();
+            dg = digest(dg, &a);
             let b = sref.decode_step(tok).unwrap().to_vec();
             worst = worst.max(rel_rms(&a, &b));
             assert_eq!(argmax(&a), argmax(&b), "greedy token");
             tok = i32::try_from(argmax(&b)).unwrap();
         }
-        (pre, worst, state_err(&m, &sref))
+        (pre, worst, state_err(&m, &sref), dg)
     }
 
     #[test]
@@ -328,9 +341,9 @@ mod tests {
         if !metal() {
             return;
         }
-        let (pre, worst, es) = prefill_then_decode(&tiny_model_cfg());
+        let (pre, worst, es, dg) = prefill_then_decode(&tiny_model_cfg());
         println!(
-            "prefill {pre:.3e}; decode graph vs scalar, worst step {worst:.3e}, K/V and conv {es:.3e}"
+            "prefill {pre:.3e}; decode graph vs scalar, worst step {worst:.3e}, K/V and conv {es:.3e}, logits digest {dg:016x}"
         );
         assert!(pre <= TOL_PREFILL_TINY, "prefill {pre:.3e}");
         assert!(worst <= TOL_PREFILL_THEN_DECODE, "{worst:.3e}");
@@ -346,7 +359,7 @@ mod tests {
         }
         let mut c = tiny_model_cfg();
         c.softcap = 0.0;
-        let (pre, worst, es) = prefill_then_decode(&c);
+        let (pre, worst, es, _) = prefill_then_decode(&c);
         println!("softcap 0: prefill {pre:.3e}, worst step {worst:.3e}, K/V and conv {es:.3e}");
         assert!(pre <= TOL_PREFILL_TINY, "prefill {pre:.3e}");
         assert!(worst <= TOL_DECODE_NOCAP, "{worst:.3e}");
@@ -376,11 +389,21 @@ mod tests {
             }
             let src = GgufSource::new(&file);
             let mut m = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+            // every layer's projections share a type: one fused dispatch
+            for (what, _, k) in m.backend().graph().matvec_kernels() {
+                assert!(
+                    !what.contains("attention projection")
+                        || (what.contains("fused") && k.is_some()),
+                    "{label}: {what} takes {k:?}"
+                );
+            }
             let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
             let mut sref = Session::new(RefBackend::new(r, 128).unwrap()).unwrap();
             let (mut worst, mut at) = (0f64, 0);
+            let mut dg = 0xcbf2_9ce4_8422_2325u64;
             for (p, t) in seq(70).into_iter().enumerate() {
                 let a = m.decode_step(t).unwrap().to_vec();
+                dg = digest(dg, &a);
                 let b = sref.decode_step(t).unwrap().to_vec();
                 let e = rel_rms(&a, &b);
                 if e > worst {
@@ -391,7 +414,7 @@ mod tests {
             assert_eq!(m.checkpoint_positions(), vec![0, 64]);
             let es = state_err(&m, &sref);
             println!(
-                "{label}: graph-only vs scalar over 70 positions, worst logits {worst:.3e} at {at}, K/V and conv {es:.3e}"
+                "{label}: graph-only vs scalar over 70 positions, worst logits {worst:.3e} at {at}, K/V and conv {es:.3e}, logits digest {dg:016x}"
             );
             let tol = if label == "f32" {
                 TOL_DECODE_F32
@@ -401,6 +424,59 @@ mod tests {
             assert!(worst <= tol, "{label}: logits {worst:.3e} at {at}");
             assert!(es <= tol, "{label}: state {es:.3e}");
         }
+    }
+
+    /// A layer whose attention projections mix types (the `Q8_0` file with
+    /// its sink projections left F32) runs them one matvec each instead of
+    /// one fused dispatch, and decodes like the scalar on the same file.
+    #[test]
+    fn mixed_type_projections_run_one_matvec_each_and_decode_like_the_scalar() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_q8_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes_q8_but(&c, &s, "attn_sink_proj")).unwrap();
+        let t = file.header.tensor("blk.1.attn_sink_proj.weight").unwrap();
+        assert_eq!(t.ggml_type, crate::quant::GGML_F32);
+        let src = GgufSource::new(&file);
+        let mut m = Session::new(MetalBackend::new(&file, &c, 32).unwrap()).unwrap();
+        let ks = m.backend().graph().matvec_kernels();
+        assert!(
+            ks.iter()
+                .any(|(w, _, _)| w.contains("attention projection"))
+        );
+        for (what, ty, k) in &ks {
+            assert!(!what.contains("fused"), "{what} fused over mixed types");
+            if what.contains("attention projection 4 ") {
+                assert_eq!(
+                    (*ty, *k),
+                    (crate::quant::GGML_F32, Some("ik_mv_f32")),
+                    "{what}"
+                );
+            } else if what.contains("attention projection") {
+                assert_eq!(
+                    (*ty, *k),
+                    (crate::quant::GGML_Q8_0, Some("ik_mv_q8_0")),
+                    "{what}"
+                );
+            }
+        }
+        let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
+        let mut sref = Session::new(RefBackend::new(r, 32).unwrap()).unwrap();
+        let mut worst = 0f64;
+        for (p, t) in seq(20).into_iter().enumerate() {
+            let a = m.decode_step(t).unwrap().to_vec();
+            let b = sref.decode_step(t).unwrap().to_vec();
+            worst = worst.max(rel_rms(&a, &b));
+            assert_eq!(argmax(&a), argmax(&b), "greedy token at {p}");
+        }
+        let es = state_err(&m, &sref);
+        println!(
+            "mixed-type projections, one matvec each: graph vs scalar over 20 positions, worst logits {worst:.3e}, K/V and conv {es:.3e}"
+        );
+        assert!(worst <= TOL_DECODE_Q8, "logits {worst:.3e}");
+        assert!(es <= TOL_DECODE_Q8, "state {es:.3e}");
     }
 
     /// Controllers only partly exactly BF16: the loader narrows down on its
@@ -563,7 +639,7 @@ mod tests {
             Mutation::NoBlocks,
             Mutation::WrongBlockPushed,
             Mutation::KvRowBefore,
-            Mutation::SpareNotRefreshed,
+            Mutation::ConvReadsSpare,
             Mutation::FfnReadsQMessage,
         ] {
             let e = match run(Some(mutation)) {

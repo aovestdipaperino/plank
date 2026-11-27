@@ -181,6 +181,15 @@ pub(crate) fn gguf_bytes_q8(c: &InklingConfig, s: &Synth) -> Vec<u8> {
     gguf_bytes_with(c, s, &q8_dense(c, s))
 }
 
+/// [`gguf_bytes_q8`] with the dense weights whose names contain `keep` left
+/// F32, so a group of projections mixes types.
+#[cfg(all(feature = "candle", target_os = "macos"))]
+pub(crate) fn gguf_bytes_q8_but(c: &InklingConfig, s: &Synth, keep: &str) -> Vec<u8> {
+    let mut q = q8_dense(c, s);
+    q.retain(|n| !n.contains(keep));
+    gguf_bytes_with(c, s, &q)
+}
+
 /// [`tiny_q8_cfg`] with an expert FFN of 32, so the routed experts can be
 /// `Q8_0` too (gate/up rows of hidden 32, down rows of 32).
 #[cfg(feature = "candle")]

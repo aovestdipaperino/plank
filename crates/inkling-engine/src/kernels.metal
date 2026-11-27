@@ -19,7 +19,58 @@ inline float ik_bf16(ushort h) {
     return as_type<float>(uint(h) << 16);
 }
 
+// The one-row dots of the matvec, multi-matvec and routed kernels: lane
+// `lane`'s share of row `wr` against `x`, before the simdgroup sum.
+
 // Q8_0: blocks of 34 bytes, an f16 scale then 32 int8 quants.
+inline float ik_q8_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    float acc = 0.0f;
+    for (uint b = lane; b < k / 32; b += 32) {
+        device const uchar *blk = wr + b * 34;
+        const float d = float(*(device const half *)blk);
+        device const char *q = (device const char *)(blk + 2);
+        float s = 0.0f;
+        for (uint i = 0; i < 32; ++i) {
+            s += float(q[i]) * x[b * 32 + i];
+        }
+        acc += s * d;
+    }
+    return acc;
+}
+
+// F32 (synthetic test models only).
+inline float ik_f32_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    device const float *wf = (device const float *)wr;
+    float acc = 0.0f;
+    for (uint i = lane; i < k; i += 32) {
+        acc += wf[i] * x[i];
+    }
+    return acc;
+}
+
+// BF16 (the unsloth file's dense weights, and its experts in the last four
+// layers).
+inline float ik_bf16_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
+    device const ushort *wb = (device const ushort *)wr;
+    float acc = 0.0f;
+    for (uint i = lane; i < k; i += 32) {
+        acc += ik_bf16(wb[i]) * x[i];
+    }
+    return acc;
+}
+
+// BF16 rows of k % 4 == 0 columns from an 8-byte aligned weight and a
+// 16-byte aligned input (Spec D): lane l loads one ushort4 at columns
+// 4(l + 32 i), widens it and takes the dot with the input's float4.
+inline float ik_bf16v_dot(device const ushort4 *wr, device const float4 *xr, uint k4, uint lane) {
+    float acc = 0.0f;
+    for (uint i = lane; i < k4; i += 32) {
+        const ushort4 h = wr[i];
+        acc += dot(float4(ik_bf16(h.x), ik_bf16(h.y), ik_bf16(h.z), ik_bf16(h.w)), xr[i]);
+    }
+    return acc;
+}
+
 kernel void ik_mv_q8_0(
     device const uchar *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
@@ -32,28 +83,14 @@ kernel void ik_mv_q8_0(
     if (row >= p.n) {
         return;
     }
-    device const uchar *wr = w + (ulong)row * p.row_bytes;
-    device const float *xr = x + (ulong)tg.y * p.x_stride;
-    float acc = 0.0f;
-    for (uint b = lane; b < p.k / 32; b += 32) {
-        device const uchar *blk = wr + b * 34;
-        const float d = float(*(device const half *)blk);
-        device const char *q = (device const char *)(blk + 2);
-        device const float *xb = xr + b * 32;
-        float s = 0.0f;
-        for (uint i = 0; i < 32; ++i) {
-            s += float(q[i]) * xb[i];
-        }
-        acc += s * d;
-    }
-    acc = simd_sum(acc);
+    const float acc = simd_sum(ik_q8_dot(w + (ulong)row * p.row_bytes, x + (ulong)tg.y * p.x_stride, p.k, lane));
     if (lane == 0) {
         y[(ulong)tg.y * p.y_stride + row] = acc;
     }
 }
 
 kernel void ik_mv_bf16(
-    device const ushort *w [[buffer(0)]],
+    device const uchar *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
     device float *y [[buffer(2)]],
     constant IkMv &p [[buffer(3)]],
@@ -64,20 +101,14 @@ kernel void ik_mv_bf16(
     if (row >= p.n) {
         return;
     }
-    device const ushort *wr = w + (ulong)row * p.k;
-    device const float *xr = x + (ulong)tg.y * p.x_stride;
-    float acc = 0.0f;
-    for (uint i = lane; i < p.k; i += 32) {
-        acc += ik_bf16(wr[i]) * xr[i];
-    }
-    acc = simd_sum(acc);
+    const float acc = simd_sum(ik_bf16_dot(w + (ulong)row * p.k * 2, x + (ulong)tg.y * p.x_stride, p.k, lane));
     if (lane == 0) {
         y[(ulong)tg.y * p.y_stride + row] = acc;
     }
 }
 
 kernel void ik_mv_f32(
-    device const float *w [[buffer(0)]],
+    device const uchar *w [[buffer(0)]],
     device const float *x [[buffer(1)]],
     device float *y [[buffer(2)]],
     constant IkMv &p [[buffer(3)]],
@@ -88,13 +119,7 @@ kernel void ik_mv_f32(
     if (row >= p.n) {
         return;
     }
-    device const float *wr = w + (ulong)row * p.k;
-    device const float *xr = x + (ulong)tg.y * p.x_stride;
-    float acc = 0.0f;
-    for (uint i = lane; i < p.k; i += 32) {
-        acc += wr[i] * xr[i];
-    }
-    acc = simd_sum(acc);
+    const float acc = simd_sum(ik_f32_dot(w + (ulong)row * p.k * 4, x + (ulong)tg.y * p.x_stride, p.k, lane));
     if (lane == 0) {
         y[(ulong)tg.y * p.y_stride + row] = acc;
     }
@@ -182,9 +207,11 @@ kernel void ik_clip_rows(
 }
 
 // One token of the causal short conv with a residual, continuing `hist`
-// ((n_conv-1) rows of `channels`, oldest first) and shifting it. Static tap
-// k reads token t-(n_conv-1-k); dynamic tap (head, lag) reads token t-lag.
-// One thread per channel; each thread touches only its own column of hist.
+// ((n_conv-1) rows of `channels`, oldest first) and writing the shifted
+// history (ending with this token's input) to `hist_out`, which may be
+// `hist` itself. Static tap k reads token t-(n_conv-1-k); dynamic tap
+// (head, lag) reads token t-lag. One thread per channel; each thread
+// touches only its own column of both.
 struct IkConv {
     uint channels;
     uint n_conv;
@@ -194,11 +221,12 @@ struct IkConv {
 
 kernel void ik_conv_step(
     device const float *c [[buffer(0)]],
-    device float *hist [[buffer(1)]],
+    device const float *hist [[buffer(1)]],
     device const float *taps [[buffer(2)]],
     device const float *dyn [[buffer(3)]],
     device float *y [[buffer(4)]],
     constant IkConv &p [[buffer(5)]],
+    device float *hist_out [[buffer(6)]],
     uint ch [[thread_position_in_grid]])
 {
     if (ch >= p.channels) {
@@ -220,11 +248,13 @@ kernel void ik_conv_step(
         }
     }
     y[ch] = (cur + acc) / p.norm;
+    // hist_out may be hist: ascending order reads row i + 1 before row i + 1
+    // is written
     for (uint i = 0; i + 1 < past; ++i) {
-        hist[(ulong)i * p.channels + ch] = hist[(ulong)(i + 1) * p.channels + ch];
+        hist_out[(ulong)i * p.channels + ch] = hist[(ulong)(i + 1) * p.channels + ch];
     }
     if (past > 0) {
-        hist[(ulong)(past - 1) * p.channels + ch] = cur;
+        hist_out[(ulong)(past - 1) * p.channels + ch] = cur;
     }
 }
 
@@ -628,42 +658,6 @@ struct IkMoe {
     uint row_dn;
     uint expert_dn;
 };
-
-// Q8_0: blocks of 34 bytes, an f16 scale then 32 int8 quants.
-inline float ik_q8_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
-    float acc = 0.0f;
-    for (uint b = lane; b < k / 32; b += 32) {
-        device const uchar *blk = wr + b * 34;
-        const float d = float(*(device const half *)blk);
-        device const char *q = (device const char *)(blk + 2);
-        float s = 0.0f;
-        for (uint i = 0; i < 32; ++i) {
-            s += float(q[i]) * x[b * 32 + i];
-        }
-        acc += s * d;
-    }
-    return acc;
-}
-
-// F32 (synthetic test models only).
-inline float ik_f32_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
-    device const float *wf = (device const float *)wr;
-    float acc = 0.0f;
-    for (uint i = lane; i < k; i += 32) {
-        acc += wf[i] * x[i];
-    }
-    return acc;
-}
-
-// BF16 (the unsloth file's experts in its last four layers).
-inline float ik_bf16_dot(device const uchar *wr, device const float *x, uint k, uint lane) {
-    device const ushort *wb = (device const ushort *)wr;
-    float acc = 0.0f;
-    for (uint i = lane; i < k; i += 32) {
-        acc += ik_bf16(wb[i]) * x[i];
-    }
-    return acc;
-}
 
 // The expert weight formats of the routed kernels.
 constant uint IK_FMT_F32 = 0;
@@ -1404,18 +1398,6 @@ IK_CTRL_KERNELS(f32, IK_FMT_F32)
 IK_CTRL_KERNELS(bf16, IK_FMT_BF16)
 IK_CTRL_KERNELS(q8, IK_FMT_Q8)
 
-// BF16 rows of k % 4 == 0 columns from an 8-byte aligned weight and a
-// 16-byte aligned input (Spec D): lane l loads one ushort4 at columns
-// 4(l + 32 i), widens it and takes the dot with the input's float4.
-inline float ik_bf16v_dot(device const ushort4 *wr, device const float4 *xr, uint k4, uint lane) {
-    float acc = 0.0f;
-    for (uint i = lane; i < k4; i += 32) {
-        const ushort4 h = wr[i];
-        acc += dot(float4(ik_bf16(h.x), ik_bf16(h.y), ik_bf16(h.z), ik_bf16(h.w)), xr[i]);
-    }
-    return acc;
-}
-
 // Two rows per simdgroup, four simdgroups (8 rows) per threadgroup; grid y
 // is the token.
 kernel void ik_mv_bf16_v(
@@ -1438,5 +1420,93 @@ kernel void ik_mv_bf16_v(
         if (lane == 0) {
             y[(ulong)tg.y * p.y_stride + row] = acc;
         }
+    }
+}
+
+// Up to 8 one-token matvecs of one weight type in one dispatch (Spec D
+// fusion): entry m covers grid rows start[m] .. start[m + 1] and reads its
+// own weight, input and output (buffers m, 8 + m, 16 + m). Each row is the
+// single kernel's inline dot, one simdgroup per row, so the outputs are the
+// single kernels' bits.
+struct IkMvMulti {
+    uint n;
+    uint start[9];
+    uint k[8];
+    uint row_bytes[8];
+};
+
+template <typename T>
+inline T ik_pick8(uint m, T a0, T a1, T a2, T a3, T a4, T a5, T a6, T a7) {
+    switch (m) {
+        case 0: return a0;
+        case 1: return a1;
+        case 2: return a2;
+        case 3: return a3;
+        case 4: return a4;
+        case 5: return a5;
+        case 6: return a6;
+        default: return a7;
+    }
+}
+
+#define IK_MULTI_BUFS                                                                         \
+    device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],              \
+    device const uchar *w2 [[buffer(2)]], device const uchar *w3 [[buffer(3)]],              \
+    device const uchar *w4 [[buffer(4)]], device const uchar *w5 [[buffer(5)]],              \
+    device const uchar *w6 [[buffer(6)]], device const uchar *w7 [[buffer(7)]],              \
+    device const float *x0 [[buffer(8)]], device const float *x1 [[buffer(9)]],              \
+    device const float *x2 [[buffer(10)]], device const float *x3 [[buffer(11)]],            \
+    device const float *x4 [[buffer(12)]], device const float *x5 [[buffer(13)]],            \
+    device const float *x6 [[buffer(14)]], device const float *x7 [[buffer(15)]],            \
+    device float *y0 [[buffer(16)]], device float *y1 [[buffer(17)]],                        \
+    device float *y2 [[buffer(18)]], device float *y3 [[buffer(19)]],                        \
+    device float *y4 [[buffer(20)]], device float *y5 [[buffer(21)]],                        \
+    device float *y6 [[buffer(22)]], device float *y7 [[buffer(23)]],                        \
+    constant IkMvMulti &p [[buffer(24)]]
+
+// grid row `row` (below p.start[p.n]): find its entry, then its dot
+#define IK_MULTI_ROW(DOT)                                                                     \
+    {                                                                                         \
+        uint m = 0;                                                                           \
+        while (m + 1 < p.n && row >= p.start[m + 1]) { ++m; }                                 \
+        const uint r = row - p.start[m];                                                      \
+        device const uchar *w = ik_pick8(m, w0, w1, w2, w3, w4, w5, w6, w7);                  \
+        device const float *x = ik_pick8(m, x0, x1, x2, x3, x4, x5, x6, x7);                  \
+        device float *y = ik_pick8(m, y0, y1, y2, y3, y4, y5, y6, y7);                        \
+        const float acc = simd_sum(DOT);                                                      \
+        if (lane == 0) {                                                                      \
+            y[r] = acc;                                                                       \
+        }                                                                                     \
+    }
+
+#define IK_MULTI_KERNEL(NAME, DOT)                                                            \
+kernel void NAME(IK_MULTI_BUFS,                                                               \
+    uint row [[threadgroup_position_in_grid]],                                                \
+    uint lane [[thread_index_in_simdgroup]])                                                  \
+{                                                                                             \
+    if (row >= p.start[p.n]) {                                                                \
+        return;                                                                               \
+    }                                                                                         \
+    IK_MULTI_ROW(DOT)                                                                         \
+}
+
+IK_MULTI_KERNEL(ik_mv_multi_q8_0, ik_q8_dot(w + (ulong)r * p.row_bytes[m], x, p.k[m], lane))
+IK_MULTI_KERNEL(ik_mv_multi_bf16, ik_bf16_dot(w + (ulong)r * p.row_bytes[m], x, p.k[m], lane))
+IK_MULTI_KERNEL(ik_mv_multi_f32, ik_f32_dot(w + (ulong)r * p.row_bytes[m], x, p.k[m], lane))
+
+// The vectorised BF16 entries keep ik_mv_bf16_v's layout, where its speed
+// comes from: two rows per simdgroup, four simdgroups (8 rows) per
+// threadgroup. Each row still finds its own entry.
+kernel void ik_mv_multi_bf16_v(IK_MULTI_BUFS,
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    for (uint rr = 0; rr < 2; ++rr) {
+        const uint row = (tgid * 4 + sg) * 2 + rr;
+        if (row >= p.start[p.n]) {
+            return;
+        }
+        IK_MULTI_ROW(ik_bf16v_dot((device const ushort4 *)(w + (ulong)r * p.row_bytes[m]), (device const float4 *)x, p.k[m] / 4, lane))
     }
 }

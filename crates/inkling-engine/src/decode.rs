@@ -8,12 +8,12 @@
 //! the same for every token.
 //!
 //! A step is failure-atomic: the graph never writes the live conv history.
-//! It copies every slot's history into a spare set of tensors at the start
-//! of the command buffer, advances the spares, and swaps them into the state
-//! only after the command buffer completed without error and the logits were
-//! read. On any failure the state's conv history and position are as before
-//! the call; the only other state write, K and V row `pos`, lies past the
-//! state's position and is overwritten by the next step there.
+//! Every conv step reads the live history and writes the advanced one into
+//! a spare set of tensors, which is swapped into the state only after the
+//! command buffer completed without error and the logits were read. On any
+//! failure the state's conv history and position are as before the call;
+//! the only other state write, K and V row `pos`, lies past the state's
+//! position and is overwritten by the next step there.
 
 #![expect(
     clippy::many_single_char_names,
@@ -29,9 +29,9 @@ use crate::config::InklingConfig;
 use crate::devweights::{DevLayer, DevModel, tensor_at};
 use crate::kernels::{
     ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
-    MIX_MAX_STATES, MoeArgs, Queue, attn_block, attn_part_floats, clip_rows, control, conv_step,
-    ctrl_kernels, ew, kernels, matvec, mix, moe_slots, read_f32, rms_norm, route, write_f32,
-    zeros_f32,
+    MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block, attn_part_floats, clip_rows, control,
+    conv_step, ctrl_kernels, ew, kernels, matvec, matvec_kernel, matvec_multi, matvec_multi_kernel,
+    mix, moe_slots, read_f32, rms_norm, route, write_f32, zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::tau;
@@ -44,7 +44,6 @@ use crate::{Result, err, prof};
 struct Scratch {
     x: Buffer,
     cur: Buffer,
-    inpsa: Buffer,
     ffn_inp: Buffer,
     prelude: Buffer,
     /// Blocks then the current stream: `[MIX_MAX_STATES][hidden]`.
@@ -52,7 +51,6 @@ struct Scratch {
     /// The previous pass's bank blocks then its output.
     bank: Buffer,
     msgs: Buffer,
-    mixed: Buffer,
     in3: Buffer,
     ctrl: CtrlScratch,
     q: Buffer,
@@ -60,8 +58,6 @@ struct Scratch {
     vraw: Buffer,
     kd: Buffer,
     vd: Buffer,
-    k: Buffer,
-    v: Buffer,
     r: Buffer,
     sinks: Buffer,
     gate: Buffer,
@@ -118,8 +114,9 @@ pub(crate) enum Mutation {
     WrongBlockPushed,
     /// K and V go into the row before `pos` (row 0 at position 0).
     KvRowBefore,
-    /// The spare conv history is advanced without the live one copied in.
-    SpareNotRefreshed,
+    /// The conv steps read the spare history (two steps old) instead of
+    /// the live one.
+    ConvReadsSpare,
     /// The FFN controller reads the Q message.
     FfnReadsQMessage,
 }
@@ -195,6 +192,12 @@ fn attention_fits(c: &InklingConfig) -> Result<()> {
     Ok(())
 }
 
+/// Whether [`DecodeGraph::mv_jobs`] fuses `jobs` into one dispatch: every
+/// weight of one type.
+fn fuses(jobs: &[MvJob<'_>]) -> bool {
+    jobs.iter().all(|j| j.w.ty == jobs[0].w.ty)
+}
+
 impl DecodeGraph {
     /// # Errors
     /// A model of another layer count or without a core layer's
@@ -241,13 +244,11 @@ impl DecodeGraph {
         let s = Scratch {
             x: z(h)?,
             cur: z(h)?,
-            inpsa: z(h)?,
             ffn_inp: z(h)?,
             prelude: z(h)?,
             depth: z(MIX_MAX_STATES * h)?,
             bank: z(MIX_MAX_STATES * h)?,
             msgs: z(4 * h)?,
-            mixed: z(3 * h)?,
             in3: z(3 * h)?,
             ctrl: CtrlScratch::new(dev, c.gate_rank, 1)?,
             q: z(q_w)?,
@@ -255,8 +256,6 @@ impl DecodeGraph {
             vraw: z(kv_w)?,
             kd: z(c.conv_len * c.kv_heads)?,
             vd: z(c.conv_len * c.kv_heads)?,
-            k: z(kv_w)?,
-            v: z(kv_w)?,
             r: z(c.heads * c.n_relative)?,
             sinks: z(c.heads)?,
             gate: z(q_w)?,
@@ -328,6 +327,116 @@ impl DecodeGraph {
         ew(&self.k, enc, Ew::Copy, src, src, dst, n)
     }
 
+    /// One-token matvecs: one fused dispatch when the weights share a type
+    /// (always, on both real files), else one dispatch each.
+    fn mv_jobs(&self, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
+        if fuses(jobs) {
+            matvec_multi(&self.k, enc, jobs)
+        } else {
+            jobs.iter()
+                .try_for_each(|j| matvec(&self.k, enc, j.w, j.x, j.y, 1))
+        }
+    }
+
+    /// The attention projections of layer `l` from its three normed inputs
+    /// `ins` (Q, K, V), the K and V dynamic tap projections last when the
+    /// layer has them.
+    fn proj_jobs<'a>(&'a self, l: &'a DevLayer, ins: [At<'a>; 3]) -> Vec<MvJob<'a>> {
+        let s = &self.s;
+        let [in0, in1, in2] = ins;
+        let mut jobs = vec![
+            MvJob {
+                w: &l.wq,
+                x: in0,
+                y: (&s.q, 0),
+            },
+            MvJob {
+                w: &l.wk,
+                x: in1,
+                y: (&s.kraw, 0),
+            },
+            MvJob {
+                w: &l.wv,
+                x: in2,
+                y: (&s.vraw, 0),
+            },
+            MvJob {
+                w: &l.wrel,
+                x: in0,
+                y: (&s.r, 0),
+            },
+            MvJob {
+                w: &l.wsink,
+                x: in0,
+                y: (&s.sinks, 0),
+            },
+            MvJob {
+                w: &l.wgate,
+                x: in0,
+                y: (&s.gate, 0),
+            },
+        ];
+        if let (Some(pk), Some(pv)) = (&l.kconv_proj, &l.vconv_proj) {
+            jobs.push(MvJob {
+                w: pk,
+                x: in1,
+                y: (&s.kd, 0),
+            });
+            jobs.push(MvJob {
+                w: pv,
+                x: in2,
+                y: (&s.vd, 0),
+            });
+        }
+        jobs
+    }
+
+    /// The kernel of every one-token matvec dispatch of a step, with what it
+    /// computes and its weight type: per layer the attention projections
+    /// (one entry per fused dispatch, for both input layouts: three normed
+    /// rows, and one shared row), the output projection and the router, then
+    /// the LM head. A guard against a quiet fallback to a slower kernel.
+    #[must_use]
+    pub fn matvec_kernels(&self) -> Vec<(String, u32, Option<&'static str>)> {
+        let (s, h) = (&self.s, self.cfg.hidden);
+        let mut out = Vec::new();
+        for (i, l) in self.model.layers.iter().enumerate() {
+            let rows = [row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h)];
+            let shared = [row(&s.in3, 0, h); 3];
+            for (what, ins) in [("normed rows", rows), ("shared row", shared)] {
+                let jobs = self.proj_jobs(l, ins);
+                if fuses(&jobs) {
+                    out.push((
+                        format!("blk.{i} attention projections ({what}, fused)"),
+                        jobs[0].w.ty,
+                        matvec_multi_kernel(&jobs),
+                    ));
+                } else {
+                    for (n, j) in jobs.iter().enumerate() {
+                        out.push((
+                            format!("blk.{i} attention projection {n} ({what})"),
+                            j.w.ty,
+                            matvec_kernel(j.w, j.x.1),
+                        ));
+                    }
+                }
+            }
+            out.push((
+                format!("blk.{i} attn_output"),
+                l.wo.ty,
+                matvec_kernel(&l.wo, 0),
+            ));
+            out.push((
+                format!("blk.{i} router"),
+                l.router.ty,
+                matvec_kernel(&l.router, 0),
+            ));
+        }
+        let o = &self.model.output;
+        out.push(("output".to_owned(), o.ty, matvec_kernel(o, 0)));
+        out
+    }
+
     /// One token at `st.pos` from its raw embedding row.
     ///
     /// # Errors
@@ -347,8 +456,6 @@ impl DecodeGraph {
             return Err(err("decode step: bad embedding row"));
         }
         self.check_shapes(st)?;
-        let past = c.conv_len.saturating_sub(1);
-        let w = stream_widths(c);
         let mut spare = self
             .spare
             .lock()
@@ -368,7 +475,7 @@ impl DecodeGraph {
         {
             return Err(err("decode step: a state tensor is on another device"));
         }
-        self.run_step(st, embed, &mut spare, past, w)
+        self.run_step(st, embed, &mut spare)
     }
 
     /// Every slot's K, V and conv tensors have the graph's shapes.
@@ -403,8 +510,6 @@ impl DecodeGraph {
         st: &mut DevState,
         embed: &[f32],
         spare: &mut Vec<[Tensor; STREAMS]>,
-        past: usize,
-        w: [usize; STREAMS],
     ) -> Result<Vec<f32>> {
         let c = &self.cfg;
         let t0 = prof::on().then(std::time::Instant::now);
@@ -444,22 +549,9 @@ impl DecodeGraph {
             prof::add("decode step", "2 sync+bind+write", prof::since(t));
         }
         let pos = st.pos;
-        #[cfg(test)]
-        let live = if self.mutated(Mutation::SpareNotRefreshed) {
-            Vec::new()
-        } else {
-            live
-        };
         prof::set_scope("decode");
         self.q.run(|enc| {
-            // the live history into the spares, which the graph advances
-            prof::set_scope("d spare copy");
-            for (lv, sb) in live.iter().zip(&bufs) {
-                for j in 0..STREAMS {
-                    self.copy(enc, at(&lv[j]), at(&sb.conv[j]), past * w[j])?;
-                }
-            }
-            self.encode(enc, &bufs, pos)?;
+            self.encode(enc, &bufs, &live, pos)?;
             prof::set_scope("decode");
             Ok(())
         })?;
@@ -485,7 +577,13 @@ impl DecodeGraph {
         clippy::too_many_lines,
         reason = "the slot schedule of RefModel::forward in one place"
     )]
-    fn encode(&self, enc: &Enc, bufs: &[SlotBufs], pos: usize) -> Result<()> {
+    fn encode(
+        &self,
+        enc: &Enc,
+        bufs: &[SlotBufs],
+        live: &[[(Buffer, usize); STREAMS]],
+        pos: usize,
+    ) -> Result<()> {
         let (c, k, s, m) = (&self.cfg, &*self.k, &self.s, &self.model);
         let h = c.hidden;
         prof::set_scope("d embed norm");
@@ -507,7 +605,7 @@ impl DecodeGraph {
             pass: 0,
         };
         for ip in 0..c.loop_start {
-            self.layer(enc, bufs, step0(ip), &mut nb, false, pos)?;
+            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos)?;
         }
         self.copy(enc, (&s.cur, 0), (&s.prelude, 0), h)?;
         let prelude_nb = nb;
@@ -553,11 +651,11 @@ impl DecodeGraph {
                     ip,
                     pass,
                 };
-                self.layer(enc, bufs, step, &mut nb, pass > 0, pos)?;
+                self.layer(enc, bufs, live, step, &mut nb, pass > 0, pos)?;
             }
         }
         for ip in c.loop_end..c.physical_layers {
-            self.layer(enc, bufs, step0(ip), &mut nb, false, pos)?;
+            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos)?;
         }
         prof::set_scope("d out mix+norm");
         self.copy(enc, (&s.cur, 0), row(&s.depth, nb, h), h)?;
@@ -602,10 +700,15 @@ impl DecodeGraph {
         clippy::too_many_lines,
         reason = "one function per llama.cpp build_layer, as reflayer::layer"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the graph's buffers and the step's place in the schedule"
+    )]
     fn layer(
         &self,
         enc: &Enc,
         bufs: &[SlotBufs],
+        live: &[[(Buffer, usize); STREAMS]],
         step: Step,
         nb: &mut usize,
         msgs: bool,
@@ -616,6 +719,15 @@ impl DecodeGraph {
         let sb = bufs
             .get(step.slot)
             .ok_or_else(|| err(format!("no state for slot {}", step.slot)))?;
+        let lv = live
+            .get(step.slot)
+            .ok_or_else(|| err(format!("no live conv history for slot {}", step.slot)))?;
+        #[cfg(test)]
+        let lv = if self.mutated(Mutation::ConvReadsSpare) {
+            &sb.conv
+        } else {
+            lv
+        };
         let (h, heads, kvh, hd, n_rel, n_conv) = (
             c.hidden,
             c.heads,
@@ -631,34 +743,26 @@ impl DecodeGraph {
             return Err(err("decode step: injected failure while encoding"));
         }
 
-        // attention inputs: mix (all but layer 0), messages, input norms
+        // attention inputs. The layer input `cur` is not written before the
+        // residual at the end, so it is llama.cpp's inpSA. Mix (all but
+        // layer 0) straight into the input rows, then messages and norms.
         prof::set_scope("d attn in mix");
-        self.copy(enc, (&s.cur, 0), (&s.inpsa, 0), h)?;
+        let shared_norm = l.swa && !msgs;
+        #[cfg(test)]
+        let shared_norm =
+            shared_norm || (l.swa && self.mutated(Mutation::SwaSharedNormWithMessages));
         if let Some(qs) = &l.attn_res_query {
             self.copy(enc, (&s.cur, 0), row(&s.depth, *nb, h), h)?;
             let nq = if l.swa { 1 } else { 3 };
-            mix(
-                k,
-                enc,
-                (&s.depth, 0),
-                *nb + 1,
-                qs.at(),
-                nq,
-                (&s.mixed, 0),
-                h,
-            )?;
-            for j in 0..3 {
-                self.copy(
-                    enc,
-                    row(&s.mixed, if l.swa { 0 } else { j }, h),
-                    row(&s.in3, j, h),
-                    h,
-                )?;
-            }
+            mix(k, enc, (&s.depth, 0), *nb + 1, qs.at(), nq, (&s.in3, 0), h)?;
         } else {
-            for j in 0..3 {
-                self.copy(enc, (&s.cur, 0), row(&s.in3, j, h), h)?;
-            }
+            self.copy(enc, (&s.cur, 0), (&s.in3, 0), h)?;
+        }
+        // one mixed row feeds Q, K and V on SWA layers and layer 0: three
+        // copies of it unless a single shared norm serves all three
+        if !shared_norm && (l.swa || l.attn_res_query.is_none()) {
+            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 1, h), h)?;
+            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 2, h), h)?;
         }
         let ctrl = if msgs {
             let Some((mats, _)) = &l.ctrl else {
@@ -685,11 +789,7 @@ impl DecodeGraph {
             }
         }
         prof::set_scope("d norms");
-        let shared_norm = l.swa && !msgs;
-        #[cfg(test)]
-        let shared_norm =
-            shared_norm || (l.swa && self.mutated(Mutation::SwaSharedNormWithMessages));
-        if shared_norm {
+        let ins = if shared_norm {
             rms_norm(
                 k,
                 enc,
@@ -700,8 +800,7 @@ impl DecodeGraph {
                 1,
                 c.rms_eps,
             )?;
-            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 1, h), h)?;
-            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 2, h), h)?;
+            [row(&s.in3, 0, h); 3]
         } else {
             for j in 0..3 {
                 rms_norm(
@@ -715,34 +814,39 @@ impl DecodeGraph {
                     c.rms_eps,
                 )?;
             }
-        }
-
-        // projections, convs (dynamic taps on full attention)
-        let (in0, in1, in2) = (row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h));
-        prof::set_scope("d attn proj");
-        matvec(k, enc, &l.wq, in0, (&s.q, 0), 1)?;
-        matvec(k, enc, &l.wk, in1, (&s.kraw, 0), 1)?;
-        matvec(k, enc, &l.wv, in2, (&s.vraw, 0), 1)?;
-        matvec(k, enc, &l.wrel, in0, (&s.r, 0), 1)?;
-        matvec(k, enc, &l.wsink, in0, (&s.sinks, 0), 1)?;
-        matvec(k, enc, &l.wgate, in0, (&s.gate, 0), 1)?;
-        let (kd, vd) = match (&l.kconv_proj, &l.vconv_proj) {
-            (Some(pk), Some(pv)) => {
-                matvec(k, enc, pk, in1, (&s.kd, 0), 1)?;
-                matvec(k, enc, pv, in2, (&s.vd, 0), 1)?;
-                (Some(((&s.kd, 0), kvh)), Some(((&s.vd, 0), kvh)))
-            }
-            _ => (None, None),
+            [row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h)]
         };
+
+        // projections in one dispatch, convs (dynamic taps on full attention)
+        prof::set_scope("d attn proj");
+        let jobs = self.proj_jobs(l, ins);
+        self.mv_jobs(enc, &jobs)?;
+        let (kd, vd) = if l.kconv_proj.is_some() && l.vconv_proj.is_some() {
+            (Some(((&s.kd, 0), kvh)), Some(((&s.vd, 0), kvh)))
+        } else {
+            (None, None)
+        };
+        // K and V go through the conv straight into cache row `pos`, where
+        // their clip and norm then run in place
+        let kv_row = pos;
+        #[cfg(test)]
+        let kv_row = if self.mutated(Mutation::KvRowBefore) {
+            pos.saturating_sub(1)
+        } else {
+            kv_row
+        };
+        let k_at = (&sb.k.0, sb.k.1 + kv_row * kv_w * F);
+        let v_at = (&sb.v.0, sb.v.1 + kv_row * kv_w * F);
         prof::set_scope("d conv");
         conv_step(
             k,
             enc,
             (&s.kraw, 0),
-            at(&sb.conv[0]),
+            at(&lv[0]),
+            Some(at(&sb.conv[0])),
             l.k_conv.at(),
             kd,
-            (&s.k, 0),
+            k_at,
             kv_w,
             n_conv,
         )?;
@@ -750,10 +854,11 @@ impl DecodeGraph {
             k,
             enc,
             (&s.vraw, 0),
-            at(&sb.conv[1]),
+            at(&lv[1]),
+            Some(at(&sb.conv[1])),
             l.v_conv.at(),
             vd,
-            (&s.v, 0),
+            v_at,
             kv_w,
             n_conv,
         )?;
@@ -782,8 +887,8 @@ impl DecodeGraph {
             c.qk_clip,
             t,
         )?;
-        clip_rows(k, enc, (&s.k, 0), None, hd, kvh, kvh, c.qk_clip, 1.0)?;
-        rms_norm(k, enc, (&s.v, 0), None, (&s.v, 0), hd, kvh, c.rms_eps)?;
+        clip_rows(k, enc, k_at, None, hd, kvh, kvh, c.qk_clip, 1.0)?;
+        rms_norm(k, enc, v_at, None, v_at, hd, kvh, c.rms_eps)?;
         clip_rows(
             k,
             enc,
@@ -796,17 +901,6 @@ impl DecodeGraph {
             t,
         )?;
 
-        // this token's K and V into row `pos` of the slot's cache
-        let kv_row = pos;
-        #[cfg(test)]
-        let kv_row = if self.mutated(Mutation::KvRowBefore) {
-            pos.saturating_sub(1)
-        } else {
-            kv_row
-        };
-        prof::set_scope("d kv write");
-        self.copy(enc, (&s.k, 0), (&sb.k.0, sb.k.1 + kv_row * kv_w * F), kv_w)?;
-        self.copy(enc, (&s.v, 0), (&sb.v.0, sb.v.1 + kv_row * kv_w * F), kv_w)?;
         let extent = if l.swa {
             c.sliding_window
         } else {
@@ -855,7 +949,8 @@ impl DecodeGraph {
             k,
             enc,
             (&s.proj, 0),
-            at(&sb.conv[2]),
+            at(&lv[2]),
+            Some(at(&sb.conv[2])),
             l.post_conv.at(),
             None,
             (&s.attn_out, 0),
@@ -870,7 +965,7 @@ impl DecodeGraph {
         #[cfg(test)]
         let starts_block = starts_block && !self.mutated(Mutation::NoBlocks);
         if starts_block {
-            let pushed = &s.inpsa;
+            let pushed = &s.cur;
             #[cfg(test)]
             let pushed = if self.mutated(Mutation::WrongBlockPushed) {
                 &s.attn_out
@@ -885,7 +980,7 @@ impl DecodeGraph {
                 k,
                 enc,
                 Ew::Add,
-                (&s.inpsa, 0),
+                (&s.cur, 0),
                 (&s.attn_out, 0),
                 (&s.ffn_inp, 0),
                 h,
@@ -982,7 +1077,8 @@ impl DecodeGraph {
             k,
             enc,
             (&s.moe, 0),
-            at(&sb.conv[3]),
+            at(&lv[3]),
+            Some(at(&sb.conv[3])),
             l.ffn_post_conv.at(),
             None,
             (&s.ffn_out, 0),

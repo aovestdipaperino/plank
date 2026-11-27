@@ -63,6 +63,10 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_attn_part", 128),
     ("ik_attn_merge", 32),
     ("ik_mv_bf16_v", 128),
+    ("ik_mv_multi_q8_0", 32),
+    ("ik_mv_multi_bf16", 32),
+    ("ik_mv_multi_f32", 32),
+    ("ik_mv_multi_bf16_v", 128),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
@@ -689,6 +693,32 @@ pub fn matvec(
 ) -> Result<()> {
     let name = matvec_kernel(w, x.1)
         .ok_or_else(|| err(format!("no matvec kernel for ggml type {}", w.ty)))?;
+    let Some(row_bytes) = mv_checks(w, x, y, tokens)? else {
+        return Ok(());
+    };
+    let params = IkMv {
+        k: u32_of(w.cols)?,
+        n: u32_of(w.rows)?,
+        row_bytes: u32_of(row_bytes)?,
+        x_stride: u32_of(w.cols)?,
+        y_stride: u32_of(w.rows)?,
+    };
+    enc.pipeline(k.get(name)?);
+    enc.buffer(0, &w.buf, w.off)?;
+    enc.buffer(1, x.0, x.1)?;
+    enc.buffer(2, y.0, y.1)?;
+    enc.bytes(3, &params);
+    if name == "ik_mv_bf16_v" {
+        enc.dispatch(grid(w.rows.div_ceil(8), tokens), grid(4 * SIMD, 1));
+    } else {
+        enc.dispatch(grid(w.rows, tokens), grid(SIMD, 1));
+    }
+    Ok(())
+}
+
+/// `matvec`'s checks of one weight, input and output for `tokens` tokens;
+/// the weight's row bytes, or `None` when there is nothing to compute.
+fn mv_checks(w: &DevMat, x: At<'_>, y: At<'_>, tokens: usize) -> Result<Option<usize>> {
     let row_bytes =
         usize::try_from(tensor_len(w.ty, w.cols as u64)?).map_err(|_| err("row too large"))?;
     let (align, what) = match w.ty {
@@ -702,7 +732,7 @@ pub fn matvec(
         )));
     }
     if tokens == 0 || w.rows == 0 {
-        return Ok(());
+        return Ok(None);
     }
     let fits = |off: usize, n: usize, unit: usize, buf: &Buffer| {
         n.checked_mul(unit)
@@ -733,22 +763,130 @@ pub fn matvec(
             y.0.length()
         )));
     }
-    let params = IkMv {
-        k: u32_of(w.cols)?,
-        n: u32_of(w.rows)?,
-        row_bytes: u32_of(row_bytes)?,
-        x_stride: u32_of(w.cols)?,
-        y_stride: u32_of(w.rows)?,
+    Ok(Some(row_bytes))
+}
+
+/// The most matvecs [`matvec_multi`] fuses (its kernels bind 8 weights, 8
+/// inputs and 8 outputs).
+pub const MV_MULTI_MAX: usize = 8;
+
+/// One matvec of a [`matvec_multi`] dispatch, one token.
+#[derive(Debug, Clone, Copy)]
+pub struct MvJob<'a> {
+    pub w: &'a DevMat,
+    pub x: At<'a>,
+    pub y: At<'a>,
+}
+
+/// Mirrors `IkMvMulti` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkMvMulti {
+    n: u32,
+    start: [u32; 9],
+    k: [u32; 8],
+    row_bytes: [u32; 8],
+}
+
+/// The kernel [`matvec_multi`] runs `jobs` with: the type's multi kernel,
+/// the vectorised BF16 one only when every job meets its alignment (when
+/// [`matvec_kernel`] picks `ik_mv_bf16_v` for each, so every fused row is
+/// the row its single matvec computes). `None` for no jobs, weights of
+/// mixed types or a type without a kernel.
+#[must_use]
+pub fn matvec_multi_kernel(jobs: &[MvJob<'_>]) -> Option<&'static str> {
+    let ty = jobs.first()?.w.ty;
+    if jobs.iter().any(|j| j.w.ty != ty) {
+        return None;
+    }
+    match ty {
+        GGML_Q8_0 => Some("ik_mv_multi_q8_0"),
+        GGML_BF16 if jobs.iter().all(|j| bf16_vectorisable(j.w, j.x.1)) => {
+            Some("ik_mv_multi_bf16_v")
+        }
+        GGML_BF16 => Some("ik_mv_multi_bf16"),
+        GGML_F32 => Some("ik_mv_multi_f32"),
+        _ => None,
+    }
+}
+
+/// Up to [`MV_MULTI_MAX`] one-token matvecs of one weight type in one
+/// dispatch, each row computed exactly as [`matvec`] computes it (the BF16
+/// jobs take the vectorised dot only when every job meets its alignment).
+///
+/// # Errors
+/// No jobs or more than [`MV_MULTI_MAX`], weights of different types or a
+/// type without a kernel, any of [`matvec`]'s checks on a job, an output
+/// overlapping another job's output or any job's input, or a size that does
+/// not fit a u32. Jobs whose weights have no rows contribute nothing.
+pub fn matvec_multi(k: &Kernels, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
+    if jobs.is_empty() || jobs.len() > MV_MULTI_MAX {
+        return Err(err(format!(
+            "matvec_multi takes 1..={MV_MULTI_MAX} jobs, got {}",
+            jobs.len()
+        )));
+    }
+    let ty = jobs[0].w.ty;
+    if jobs.iter().any(|j| j.w.ty != ty) {
+        return Err(err("matvec_multi: every weight must have one type"));
+    }
+    let name = matvec_multi_kernel(jobs)
+        .ok_or_else(|| err(format!("no matvec kernel for ggml type {ty}")))?;
+    let mut p = IkMvMulti {
+        n: u32_of(jobs.len())?,
+        start: [0; 9],
+        k: [0; 8],
+        row_bytes: [0; 8],
     };
+    let mut total = 0usize;
+    for (i, j) in jobs.iter().enumerate() {
+        let rb = mv_checks(j.w, j.x, j.y, 1)?.unwrap_or(0);
+        for (o, other) in jobs.iter().enumerate() {
+            no_overlap(
+                "matvec_multi output",
+                j.y,
+                j.w.rows,
+                other.x,
+                other.w.cols,
+                false,
+            )?;
+            if o != i {
+                no_overlap(
+                    "matvec_multi output",
+                    j.y,
+                    j.w.rows,
+                    other.y,
+                    other.w.rows,
+                    false,
+                )?;
+            }
+        }
+        p.start[i] = u32_of(total)?;
+        p.k[i] = u32_of(j.w.cols)?;
+        p.row_bytes[i] = u32_of(rb)?;
+        total = total
+            .checked_add(j.w.rows)
+            .ok_or_else(|| err("matvec_multi: rows overflow"))?;
+    }
+    let end = u32_of(total)?;
+    for s in &mut p.start[jobs.len()..] {
+        *s = end;
+    }
+    if total == 0 {
+        return Ok(());
+    }
     enc.pipeline(k.get(name)?);
-    enc.buffer(0, &w.buf, w.off)?;
-    enc.buffer(1, x.0, x.1)?;
-    enc.buffer(2, y.0, y.1)?;
-    enc.bytes(3, &params);
-    if name == "ik_mv_bf16_v" {
-        enc.dispatch(grid(w.rows.div_ceil(8), tokens), grid(4 * SIMD, 1));
+    for slot in 0..MV_MULTI_MAX {
+        let j = jobs.get(slot).unwrap_or(&jobs[0]);
+        enc.buffer(slot, &j.w.buf, j.w.off)?;
+        enc.buffer(MV_MULTI_MAX + slot, j.x.0, j.x.1)?;
+        enc.buffer(2 * MV_MULTI_MAX + slot, j.y.0, j.y.1)?;
+    }
+    enc.bytes(3 * MV_MULTI_MAX, &p);
+    if name == "ik_mv_multi_bf16_v" {
+        enc.dispatch(grid(total.div_ceil(8), 1), grid(4 * SIMD, 1));
     } else {
-        enc.dispatch(grid(w.rows, tokens), grid(SIMD, 1));
+        enc.dispatch(grid(total, 1), grid(SIMD, 1));
     }
     Ok(())
 }
@@ -960,8 +1098,9 @@ struct IkConv {
 
 /// One token of the causal short conv with a residual: `c` (`channels`
 /// values) into `y`, continuing `hist` (`n_conv - 1` rows of `channels`, the
-/// raw inputs of the previous tokens, oldest first), which it then shifts to
-/// end with `c`. `taps` holds `channels * n_conv` static taps (tap
+/// raw inputs of the previous tokens, oldest first), and writing the shifted
+/// history (ending with `c`) to `hist_out`, or back into `hist` when `None`
+/// (with `Some`, `hist` is only read). `taps` holds `channels * n_conv` static taps (tap
 /// `n_conv - 1` on the current token); `dynamic` is this token's `heads *
 /// n_conv` input-dependent taps (lag-fastest, lag 0 on the current token) and
 /// the head count. `y` may be exactly `c`.
@@ -969,6 +1108,7 @@ struct IkConv {
 /// # Errors
 /// `n_conv` zero, channels that do not split over the dynamic heads, a
 /// misaligned offset, a range that runs past its buffer, `hist` overlapping
+/// anything else, an output history partly over the history or over
 /// anything else, `y` overlapping an input other than exactly `c`, or a size
 /// that does not fit a u32. No channels encodes nothing.
 #[expect(clippy::too_many_arguments, reason = "mirrors the kernel's buffers")]
@@ -979,6 +1119,7 @@ pub fn conv_step(
     enc: &Enc,
     c: At<'_>,
     hist: At<'_>,
+    hist_out: Option<At<'_>>,
     taps: At<'_>,
     dynamic: Option<(At<'_>, usize)>,
     y: At<'_>,
@@ -1007,6 +1148,16 @@ pub fn conv_step(
         no_overlap("conv_step history", hist, hn, d, dn, false)?;
         no_overlap("conv_step", y, channels, d, dn, false)?;
     }
+    if let Some(o) = hist_out {
+        span("conv_step output history", o, hn)?;
+        no_overlap("conv_step output history", o, hn, hist, hn, true)?;
+        no_overlap("conv_step output history", o, hn, c, channels, false)?;
+        no_overlap("conv_step output history", o, hn, taps, tn, false)?;
+        no_overlap("conv_step output history", o, hn, y, channels, false)?;
+        if let Some((d, _)) = dynamic {
+            no_overlap("conv_step output history", o, hn, d, dn, false)?;
+        }
+    }
     // Checked before the norm, so a huge tap count is an error, not an
     // integer overflow; exact in f32 for any real tap count.
     let nc = u32_of(n_conv)?;
@@ -1034,6 +1185,8 @@ pub fn conv_step(
     enc.buffer(3, d.0, d.1)?;
     enc.buffer(4, y.0, y.1)?;
     enc.bytes(5, &p);
+    let o = hist_out.unwrap_or(hist);
+    enc.buffer(6, o.0, o.1)?;
     enc.dispatch(
         grid(channels.div_ceil(ROW_THREADS), 1),
         grid(ROW_THREADS, 1),
@@ -2492,7 +2645,9 @@ pub(crate) mod tests {
 
     /// Measured 5.077e-8 on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
     const TOL_MV_Q8: f64 = 1.0e-7;
-    /// Measured 6.087e-8 on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
+    /// Measured 6.870e-8 (the 3 x 100, 2-token edge case; 5.374e-8 on the
+    /// 64 x 3070 case) on one Apple GPU (M5 Max), 2026-11-27; gate ~2x (set
+    /// at 1.2e-7 from 6.087e-8 on the former 3072-column case, unchanged).
     const TOL_MV_BF16: f64 = 1.2e-7;
     /// Measured 5.396e-8 on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
     const TOL_MV_F32: f64 = 1.1e-7;
@@ -2819,6 +2974,371 @@ pub(crate) mod tests {
             g.q.run(|enc| matvec(&g.k, enc, &w, (&x, 0), (&x, 0), 1))
                 .unwrap_err();
         assert!(e.0.contains("ggml type 99"), "{e}");
+    }
+
+    /// The 96 x 2304 `Q8_0` case of `the_q8_0_matvec_matches_the_dequantized_scalar_one`
+    /// (three tokens), GPU and scalar.
+    fn mv_q8(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (cols, rows, tokens) = (2304, 96, 3);
+        let m: Vec<f32> = vals(rows * cols, 41).iter().map(|v| v * 0.2).collect();
+        let bytes = quantize_q8_0(&m).unwrap();
+        let deq = read_rows(&bytes, GGML_Q8_0, cols, 0..rows).unwrap();
+        let x = vals(tokens * cols, 42);
+        (
+            run_mv(g, GGML_Q8_0, &bytes, cols, rows, &x, tokens),
+            host(&deq, rows, cols, &x, tokens),
+        )
+    }
+
+    /// The 64 x 3070 BF16 case of `the_bf16_matvec_matches_the_widened_scalar_one`
+    /// (two tokens, `ik_mv_bf16`), GPU and scalar.
+    fn mv_bf16(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (cols, rows, tokens) = (3070, 64, 2);
+        let (bytes, deq) = weight(GGML_BF16, rows, cols, 43);
+        let x = vals(tokens * cols, 44);
+        (
+            run_mv(g, GGML_BF16, &bytes, cols, rows, &x, tokens),
+            host(&deq, rows, cols, &x, tokens),
+        )
+    }
+
+    /// The 64 x 4608 F32 case of `the_f32_matvec_matches_the_scalar_one` (two
+    /// tokens), GPU and scalar.
+    fn mv_f32(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (cols, rows, tokens) = (4608, 64, 2);
+        let (bytes, m) = weight(GGML_F32, rows, cols, 45);
+        let x = vals(tokens * cols, 46);
+        (
+            run_mv(g, GGML_F32, &bytes, cols, rows, &x, tokens),
+            host(&m, rows, cols, &x, tokens),
+        )
+    }
+
+    /// Six jobs of `ty` (three sharing one input, different shapes and
+    /// offsets): `matvec_multi`, one `matvec` per job, and the scalar
+    /// products.
+    fn multi_case(g: &Gpu, ty: u32) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let shapes = [
+            (64usize, 2304usize),
+            (32, 2304),
+            (32, 2304),
+            (16, 2304),
+            (24, 2304),
+            (40, 768),
+        ];
+        let (xav, xbv) = (vals(2304, 90), vals(2304 + 768, 91));
+        let host_x: [&[f32]; 6] = [&xav, &xbv[..2304], &xav, &xav, &xbv[..2304], &xbv[2304..]];
+        let mut want = Vec::new();
+        let mats: Vec<DevMat> = shapes
+            .iter()
+            .enumerate()
+            .map(|(i, &(rows, cols))| {
+                let (bytes, deq) = weight(ty, rows, cols, 80 + i as u64);
+                want.extend(host_matvec(&deq, rows, cols, host_x[i]));
+                DevMat {
+                    buf: shared_bytes(&g.dev, &bytes).unwrap(),
+                    off: 0,
+                    ty,
+                    cols,
+                    rows,
+                }
+            })
+            .collect();
+        let xa = shared_f32(&g.dev, &xav).unwrap();
+        let xb = shared_f32(&g.dev, &xbv).unwrap();
+        let inputs = [
+            (&xa, 0usize),
+            (&xb, 0),
+            (&xa, 0),
+            (&xa, 0),
+            (&xb, 0),
+            (&xb, 2304 * 4),
+        ];
+        let total: usize = shapes.iter().map(|s| s.0).sum();
+        let (ym, ys) = (
+            zeros_f32(&g.dev, total).unwrap(),
+            zeros_f32(&g.dev, total).unwrap(),
+        );
+        let mut offs = Vec::new();
+        let mut o = 0;
+        for s in shapes {
+            offs.push(o);
+            o += s.0;
+        }
+        let jobs: Vec<MvJob<'_>> = mats
+            .iter()
+            .zip(inputs)
+            .zip(&offs)
+            .map(|((w, x), &yo)| MvJob {
+                w,
+                x,
+                y: (&ym, yo * 4),
+            })
+            .collect();
+        g.q.run(|e| matvec_multi(&g.k, e, &jobs)).unwrap();
+        g.q.run(|e| {
+            for ((w, x), &yo) in mats.iter().zip(inputs).zip(&offs) {
+                matvec(&g.k, e, w, x, (&ys, yo * 4), 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (
+            read_f32(&ym, 0, total).unwrap(),
+            read_f32(&ys, 0, total).unwrap(),
+            want,
+        )
+    }
+
+    /// The fused F32 jobs against the scalar products (the mutations' case).
+    fn mv_multi_f32(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (got, _, want) = multi_case(g, GGML_F32);
+        (got, want)
+    }
+
+    /// The fused dispatch computes each row with the single matvec's inline
+    /// dot: bit-identical outputs, and within each type's matvec gate of the
+    /// scalar products.
+    #[test]
+    fn matvec_multi_equals_one_matvec_per_job_bit_for_bit() {
+        let Some(g) = Gpu::new() else { return };
+        for (ty, tol) in [
+            (GGML_Q8_0, TOL_MV_Q8),
+            (GGML_BF16, TOL_MV_BF16_V),
+            (GGML_F32, TOL_MV_F32),
+        ] {
+            let (got, single, want) = multi_case(&g, ty);
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&single), "type {ty}");
+            check(&format!("matvec_multi type {ty}"), &got, &want, tol);
+        }
+    }
+
+    /// Eight jobs of `ty` (every kernel binding slot used) with odd row
+    /// counts, one job without rows, 41 rows in all: the vectorised kernel's
+    /// simdgroups then straddle entries and its last threadgroup holds one
+    /// row. `ca`-column jobs alternate between two inputs, `cb`-column ones
+    /// read the second input past its first `ca` floats. `matvec_multi`, one
+    /// `matvec` per job, the scalar products and the kernel the fused
+    /// dispatch takes.
+    fn ragged_case(
+        g: &Gpu,
+        ty: u32,
+        ca: usize,
+        cb: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, &'static str) {
+        let rows = [5usize, 0, 13, 1, 7, 3, 9, 3];
+        let cols = [ca, ca, ca, cb, ca, ca, cb, ca];
+        let (xav, xbv) = (vals(ca, 92), vals(ca + cb, 93));
+        let xa = shared_f32(&g.dev, &xav).unwrap();
+        let xb = shared_f32(&g.dev, &xbv).unwrap();
+        let mut want = Vec::new();
+        let mut mats = Vec::new();
+        let mut inputs = Vec::new();
+        for (i, (&r, &c)) in rows.iter().zip(&cols).enumerate() {
+            // one row backs the empty job, so its buffer is not empty
+            let (bytes, deq) = weight(ty, r.max(1), c, 100 + i as u64);
+            let (x, host_x): (At<'_>, &[f32]) = if c == cb {
+                ((&xb, ca * 4), &xbv[ca..])
+            } else if i % 2 == 0 {
+                ((&xa, 0), &xav)
+            } else {
+                ((&xb, 0), &xbv[..ca])
+            };
+            want.extend(host_matvec(&deq[..r * c], r, c, host_x));
+            mats.push(DevMat {
+                buf: shared_bytes(&g.dev, &bytes).unwrap(),
+                off: 0,
+                ty,
+                cols: c,
+                rows: r,
+            });
+            inputs.push(x);
+        }
+        let total: usize = rows.iter().sum();
+        let (ym, ys) = (
+            zeros_f32(&g.dev, total).unwrap(),
+            zeros_f32(&g.dev, total).unwrap(),
+        );
+        let offs: Vec<usize> = rows
+            .iter()
+            .scan(0, |o, &r| {
+                let at = *o;
+                *o += r;
+                Some(at)
+            })
+            .collect();
+        let jobs: Vec<MvJob<'_>> = mats
+            .iter()
+            .zip(&inputs)
+            .zip(&offs)
+            .map(|((w, &x), &yo)| MvJob {
+                w,
+                x,
+                y: (&ym, yo * 4),
+            })
+            .collect();
+        let kernel = matvec_multi_kernel(&jobs).unwrap();
+        g.q.run(|e| matvec_multi(&g.k, e, &jobs)).unwrap();
+        g.q.run(|e| {
+            for j in &jobs {
+                matvec(&g.k, e, j.w, j.x, (&ys, j.y.1), 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (
+            read_f32(&ym, 0, total).unwrap(),
+            read_f32(&ys, 0, total).unwrap(),
+            want,
+            kernel,
+        )
+    }
+
+    fn mv_multi_ragged_f32(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (got, _, want, _) = ragged_case(g, GGML_F32, 2306, 770);
+        (got, want)
+    }
+
+    fn mv_multi_ragged_q8(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (got, _, want, _) = ragged_case(g, GGML_Q8_0, 2304, 768);
+        (got, want)
+    }
+
+    fn mv_multi_ragged_bf16v(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (got, _, want, _) = ragged_case(g, GGML_BF16, 2304, 768);
+        (got, want)
+    }
+
+    /// Every multi kernel, the plain BF16 one included, over ragged entries:
+    /// the single matvecs' bits, within each type's gate of the scalar.
+    #[test]
+    fn matvec_multi_over_ragged_entries_equals_one_matvec_per_job_bit_for_bit() {
+        let Some(g) = Gpu::new() else { return };
+        for (ty, ca, cb, kernel, tol) in [
+            (GGML_Q8_0, 2304, 768, "ik_mv_multi_q8_0", TOL_MV_Q8),
+            (GGML_BF16, 2304, 768, "ik_mv_multi_bf16_v", TOL_MV_BF16_V),
+            (GGML_BF16, 2306, 770, "ik_mv_multi_bf16", TOL_MV_BF16),
+            (GGML_F32, 2306, 770, "ik_mv_multi_f32", TOL_MV_F32),
+        ] {
+            let (got, single, want, k) = ragged_case(&g, ty, ca, cb);
+            assert_eq!(k, kernel, "type {ty}, {ca}/{cb} columns");
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&single), "{kernel}");
+            check(
+                &format!("{kernel} ragged, {ca}/{cb} columns"),
+                &got,
+                &want,
+                tol,
+            );
+        }
+    }
+
+    /// The fused BF16 dispatch is vectorised only when every job could be
+    /// alone, so each row keeps its single matvec's kernel and bits.
+    #[test]
+    fn matvec_multi_vectorises_bf16_only_when_every_job_can() {
+        let Some(g) = Gpu::new() else { return };
+        let w = |ty, cols| DevMat {
+            buf: zeros_f32(&g.dev, 4096).unwrap(),
+            off: 0,
+            ty,
+            cols,
+            rows: 2,
+        };
+        let x = zeros_f32(&g.dev, 4096).unwrap();
+        let (a, b) = (w(GGML_BF16, 2304), w(GGML_BF16, 2302));
+        let j = |w, xo| MvJob {
+            w,
+            x: (&x, xo),
+            y: (&x, 0),
+        };
+        let k = |jobs: &[MvJob<'_>]| matvec_multi_kernel(jobs);
+        assert_eq!(k(&[j(&a, 0), j(&a, 16)]), Some("ik_mv_multi_bf16_v"));
+        assert_eq!(
+            k(&[j(&a, 0), j(&b, 0)]),
+            Some("ik_mv_multi_bf16"),
+            "one job's cols % 4"
+        );
+        assert_eq!(
+            k(&[j(&a, 0), j(&a, 8)]),
+            Some("ik_mv_multi_bf16"),
+            "one input offset % 16"
+        );
+        let off4 = DevMat {
+            off: 4,
+            ..w(GGML_BF16, 2304)
+        };
+        let (q8, f32w, unknown) = (w(GGML_Q8_0, 2304), w(GGML_F32, 2304), w(99, 4));
+        assert_eq!(
+            k(&[j(&a, 0), j(&off4, 0)]),
+            Some("ik_mv_multi_bf16"),
+            "one weight offset % 8"
+        );
+        assert_eq!(k(&[j(&q8, 0)]), Some("ik_mv_multi_q8_0"));
+        assert_eq!(k(&[j(&f32w, 0)]), Some("ik_mv_multi_f32"));
+        assert_eq!(k(&[j(&a, 0), j(&f32w, 0)]), None, "mixed types");
+        assert_eq!(k(&[j(&unknown, 0)]), None);
+        assert_eq!(k(&[]), None);
+        let e =
+            g.q.run(|e| {
+                matvec_multi(
+                    &g.k,
+                    e,
+                    &[MvJob {
+                        w: &unknown,
+                        x: (&x, 0),
+                        y: (&x, 64),
+                    }],
+                )
+            })
+            .unwrap_err();
+        assert!(e.0.contains("ggml type 99"), "{e}");
+    }
+
+    #[test]
+    fn matvec_multi_rejects_mixed_types_too_many_jobs_and_overlaps() {
+        let Some(g) = Gpu::new() else { return };
+        let w = |ty| DevMat {
+            buf: zeros_f32(&g.dev, 4 * 64).unwrap(),
+            off: 0,
+            ty,
+            cols: 64,
+            rows: 4,
+        };
+        let (wf, wb) = (w(GGML_F32), w(GGML_BF16));
+        let (x, y) = (
+            zeros_f32(&g.dev, 64).unwrap(),
+            zeros_f32(&g.dev, 64).unwrap(),
+        );
+        let run = |jobs: &[MvJob<'_>]| g.q.run(|e| matvec_multi(&g.k, e, jobs));
+        let e = |r: Result<()>| r.unwrap_err().0;
+        let j = |w, yo: usize| MvJob {
+            w,
+            x: (&x, 0),
+            y: (&y, yo * 4),
+        };
+        assert!(run(&[j(&wf, 0), j(&wf, 4)]).is_ok());
+        assert!(e(run(&[])).contains("1..="));
+        assert!(e(run(&[j(&wf, 0); 9])).contains("1..="));
+        assert!(e(run(&[j(&wf, 0), j(&wb, 4)])).contains("one type"));
+        assert!(
+            e(run(&[j(&wf, 0), j(&wf, 2)])).contains("overlap"),
+            "two outputs share rows"
+        );
+        assert!(
+            e(run(&[MvJob {
+                w: &wf,
+                x: (&x, 0),
+                y: (&x, 0)
+            }]))
+            .contains("overlap"),
+            "output over an input"
+        );
+        assert!(
+            e(run(&[j(&wf, 62)])).contains("output"),
+            "output past its buffer"
+        );
     }
 
     /// A weight of `ty` with `rows` x `cols` of seeded values, as device
@@ -3345,6 +3865,7 @@ pub(crate) mod tests {
                         e,
                         (&cb, (oc + t * ch) * 4),
                         (&hb, oh * 4),
+                        None,
                         (&tb, ot * 4),
                         dynamic,
                         (&yb, (oy + t * ch) * 4),
@@ -3461,6 +3982,146 @@ pub(crate) mod tests {
                 "the carried history holds the raw inputs exactly"
             );
         }
+    }
+
+    /// Reading the history from one buffer and writing the shifted history
+    /// to another gives the bits of the in-place step, and leaves the
+    /// source history untouched.
+    #[test]
+    fn conv_step_out_of_place_equals_in_place_and_keeps_the_source() {
+        let Some(g) = Gpu::new() else { return };
+        let (ch, n_conv, heads) = (64usize, 4usize, 4usize);
+        let (c, hist, taps, dynv) = (
+            vals(ch, 170),
+            vals(3 * ch, 171),
+            vals(ch * n_conv, 172),
+            vals(heads * n_conv, 173),
+        );
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (cb, tb, db) = (b(&c), b(&taps), b(&dynv));
+        let (h_in, h_place, h_out) = (b(&hist), b(&hist), zeros_f32(&g.dev, 3 * ch).unwrap());
+        let (y1, y2) = (
+            zeros_f32(&g.dev, ch).unwrap(),
+            zeros_f32(&g.dev, ch).unwrap(),
+        );
+        g.q.run(|e| {
+            conv_step(
+                &g.k,
+                e,
+                (&cb, 0),
+                (&h_place, 0),
+                None,
+                (&tb, 0),
+                Some(((&db, 0), heads)),
+                (&y1, 0),
+                ch,
+                n_conv,
+            )
+        })
+        .unwrap();
+        g.q.run(|e| {
+            conv_step(
+                &g.k,
+                e,
+                (&cb, 0),
+                (&h_in, 0),
+                Some((&h_out, 0)),
+                (&tb, 0),
+                Some(((&db, 0), heads)),
+                (&y2, 0),
+                ch,
+                n_conv,
+            )
+        })
+        .unwrap();
+        let bits = |b: &Buffer, n| {
+            read_f32(b, 0, n)
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bits(&y1, ch), bits(&y2, ch));
+        assert_eq!(bits(&h_place, 3 * ch), bits(&h_out, 3 * ch));
+        assert_eq!(
+            read_f32(&h_in, 0, 3 * ch).unwrap(),
+            hist,
+            "the source history is only read"
+        );
+        // an output history partly over the source one is refused
+        let wide = b(&vec![0.0; 6 * ch]);
+        let r = g.q.run(|e| {
+            conv_step(
+                &g.k,
+                e,
+                (&cb, 0),
+                (&wide, 0),
+                Some((&wide, 4)),
+                (&tb, 0),
+                None,
+                (&y2, 0),
+                ch,
+                n_conv,
+            )
+        });
+        assert!(r.unwrap_err().0.contains("overlap"));
+    }
+
+    /// The decode graph's ping-pong: six tokens of the dynamic conv, each
+    /// reading the history the previous token wrote and writing the other
+    /// buffer (which starts as values a stale read would show), every token
+    /// its own command buffer; 100 channels over 4 heads, 4 taps, from a
+    /// nonzero history. Outputs then final history, GPU and scalar.
+    fn conv_pingpong(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (ch, n_conv, tokens, heads) = (100usize, 4usize, 6usize, 4usize);
+        let c = vals(ch * tokens, 174);
+        let taps = vals(ch * n_conv, 175);
+        let d = vals(tokens * heads * n_conv, 176);
+        let hist0 = vals((n_conv - 1) * ch, 177);
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (cb, tb, db) = (b(&c), b(&taps), b(&d));
+        let hs = [b(&hist0), b(&vals(hist0.len(), 178))];
+        let yb = zeros_f32(&g.dev, ch * tokens).unwrap();
+        for t in 0..tokens {
+            let (src, dst) = (&hs[t % 2], &hs[(t + 1) % 2]);
+            g.q.run(|e| {
+                conv_step(
+                    &g.k,
+                    e,
+                    (&cb, t * ch * 4),
+                    (src, 0),
+                    Some((dst, 0)),
+                    (&tb, 0),
+                    Some(((&db, t * heads * n_conv * 4), heads)),
+                    (&yb, t * ch * 4),
+                    ch,
+                    n_conv,
+                )
+            })
+            .unwrap();
+        }
+        let (wy, wh) = want_conv(&c, ch, &taps, n_conv, Some((&d, heads)), &hist0);
+        let y = read_f32(&yb, 0, ch * tokens).unwrap();
+        let h = read_f32(&hs[tokens % 2], 0, hist0.len()).unwrap();
+        ([y, h].concat(), [wy, wh].concat())
+    }
+
+    #[test]
+    fn conv_step_ping_pong_matches_conv_cont() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = conv_pingpong(&g);
+        let n = 100 * 6;
+        check(
+            "conv_step ping-pong, 6 tokens",
+            &got[..n],
+            &want[..n],
+            TOL_CONV,
+        );
+        assert_eq!(
+            got[n..],
+            want[n..],
+            "the final history holds the raw inputs exactly"
+        );
     }
 
     #[test]
@@ -8008,6 +8669,125 @@ pub(crate) mod tests {
             mv_bf16_v_main,
             TOL_MV_BF16_V,
         ),
+        (
+            "bf16v: the last ushort4 of every row dropped (tail case, k4 = 577: one lane in the last round)",
+            "for (uint i = lane; i < k4; i += 32) {",
+            "for (uint i = lane; i < k4 - 1; i += 32) {",
+            mv_bf16_v_tail,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "mv q8_0: every token reads token 0's input",
+            "ik_q8_dot(w + (ulong)row * p.row_bytes, x + (ulong)tg.y * p.x_stride, p.k, lane)",
+            "ik_q8_dot(w + (ulong)row * p.row_bytes, x, p.k, lane)",
+            mv_q8,
+            TOL_MV_Q8,
+        ),
+        (
+            "mv bf16: rows read at half their stride",
+            "ik_bf16_dot(w + (ulong)row * p.k * 2,",
+            "ik_bf16_dot(w + (ulong)row * p.k,",
+            mv_bf16,
+            TOL_MV_BF16,
+        ),
+        (
+            "mv f32: every token reads token 0's input",
+            "ik_f32_dot(w + (ulong)row * p.k * 4, x + (ulong)tg.y * p.x_stride, p.k, lane)",
+            "ik_f32_dot(w + (ulong)row * p.k * 4, x, p.k, lane)",
+            mv_f32,
+            TOL_MV_F32,
+        ),
+        (
+            "multi: a row past an entry's start stays in the previous entry",
+            "while (m + 1 < p.n && row >= p.start[m + 1]) { ++m; }",
+            "while (m + 1 < p.n && row > p.start[m + 1]) { ++m; }",
+            mv_multi_f32,
+            TOL_MV_F32,
+        ),
+        (
+            "multi: entry 1 reads entry 0's input",
+            "device const float *x = ik_pick8(m, x0, x1,",
+            "device const float *x = ik_pick8(m, x0, x0,",
+            mv_multi_f32,
+            TOL_MV_F32,
+        ),
+        (
+            "multi: entry 7 reads entry 6's weight",
+            "device const uchar *w = ik_pick8(m, w0, w1, w2, w3, w4, w5, w6, w7);",
+            "device const uchar *w = ik_pick8(m, w0, w1, w2, w3, w4, w5, w6, w6);",
+            mv_multi_ragged_f32,
+            TOL_MV_F32,
+        ),
+        (
+            "multi: entry 7 writes into entry 6's output",
+            "device float *y = ik_pick8(m, y0, y1, y2, y3, y4, y5, y6, y7);",
+            "device float *y = ik_pick8(m, y0, y1, y2, y3, y4, y5, y6, y6);",
+            mv_multi_ragged_f32,
+            TOL_MV_F32,
+        ),
+        (
+            "multi q8_0: rows read at half their entry's stride",
+            "ik_q8_dot(w + (ulong)r * p.row_bytes[m], x, p.k[m], lane)",
+            "ik_q8_dot(w + (ulong)r * p.row_bytes[m] / 2, x, p.k[m], lane)",
+            mv_multi_ragged_q8,
+            TOL_MV_Q8,
+        ),
+        (
+            "multi bf16v: the second row of each simdgroup never written",
+            "const uint row = (tgid * 4 + sg) * 2 + rr;",
+            "const uint row = (tgid * 4 + sg) * 2;",
+            mv_multi_ragged_bf16v,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "multi bf16v: the four simdgroups of a threadgroup share their rows",
+            "const uint row = (tgid * 4 + sg) * 2 + rr;",
+            "const uint row = (tgid * 4) * 2 + rr;",
+            mv_multi_ragged_bf16v,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "multi bf16v: the last row of a partial threadgroup never written",
+            "        if (row >= p.start[p.n]) {\n            return;",
+            "        if (row + 1 >= p.start[p.n]) {\n            return;",
+            mv_multi_ragged_bf16v,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "multi bf16v: entries read at a stride one ushort4 short",
+            "(device const ushort4 *)(w + (ulong)r * p.row_bytes[m])",
+            "(device const ushort4 *)(w + (ulong)r * (p.row_bytes[m] - 8))",
+            mv_multi_ragged_bf16v,
+            TOL_MV_BF16_V,
+        ),
+        (
+            "conv: the newest raw input never stored",
+            "hist_out[(ulong)(past - 1) * p.channels + ch] = cur;",
+            "hist_out[(ulong)(past - 1) * p.channels + ch] = 0.0f;",
+            conv_static,
+            TOL_CONV,
+        ),
+        (
+            "conv: the shift reads the output history",
+            "= hist[(ulong)(i + 1) * p.channels + ch];",
+            "= hist_out[(ulong)(i + 1) * p.channels + ch];",
+            conv_pingpong,
+            TOL_CONV,
+        ),
+        (
+            "conv: static taps read the output history",
+            "const float v = k == past ? cur : hist[(ulong)k * p.channels + ch];",
+            "const float v = k == past ? cur : hist_out[(ulong)k * p.channels + ch];",
+            conv_pingpong,
+            TOL_CONV,
+        ),
+        (
+            "conv: dynamic taps read the output history",
+            "const float v = i == past ? cur : hist[(ulong)i * p.channels + ch];",
+            "const float v = i == past ? cur : hist_out[(ulong)i * p.channels + ch];",
+            conv_pingpong,
+            TOL_CONV,
+        ),
     ];
 
     #[test]
@@ -8086,7 +8866,7 @@ pub(crate) mod tests {
         let (c, h, t, d, y) = (buf(&g, 8), buf(&g, 24), buf(&g, 32), buf(&g, 8), buf(&g, 8));
         let run =
             |c: At<'_>, h: At<'_>, t: At<'_>, d: Option<(At<'_>, usize)>, y: At<'_>, ch, nc| {
-                g.q.run(|e| conv_step(&g.k, e, c, h, t, d, y, ch, nc))
+                g.q.run(|e| conv_step(&g.k, e, c, h, None, t, d, y, ch, nc))
             };
         let e = |r: Result<()>| r.unwrap_err().0;
         assert!(run((&c, 0), (&h, 0), (&t, 0), Some(((&d, 0), 2)), (&y, 0), 8, 4).is_ok());
@@ -8190,6 +8970,7 @@ pub(crate) mod tests {
                 e,
                 (&cb, 0),
                 (&hb, 0),
+                None,
                 (&tb, 0),
                 None,
                 (&cb, 0),

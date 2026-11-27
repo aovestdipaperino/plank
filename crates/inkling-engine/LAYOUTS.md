@@ -684,6 +684,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T3-fix (decode set) | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T4-controllers | 1.525e-6 / 3.156e-6 | 1.304e-6 / 2.097e-6 | 9.822e-2 | 0 differing | 1.304e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T5-bf16v | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T6-fusion | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -741,6 +742,16 @@ session truncation figures (both runs of each comparison take the same
 kernels) and the three prefill gates (the prefill's BF16 products are
 candle's). Logs: `/tmp/spec-d/gates-T5-bf16v`.
 
+`T6-fusion` (conv ping-pong, fused projection matvecs, fewer copies,
+`spec_d_gates.sh T6-fusion all`): all ten gates passed with every figure equal
+to T5-bf16v's to the printed digit, Unsloth's decode-vs-scalar figures (its
+BF16 projections now in `ik_mv_multi_bf16_v`) and the decode test's own
+truncate(70) replay (5.161e-7) included, as a change that reorders no
+arithmetic should. The new kernel guard printed `mainline: 97 one-token
+matvec dispatches checked, 0 BF16, every attention projection group fused`
+and `unsloth: 97 ..., 73 BF16, every attention projection group fused`. Logs:
+`/tmp/spec-d/gates-T6-fusion`.
+
 ### Spec D speed log
 
 Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
@@ -749,6 +760,8 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 |---|---|---|---|---|---|---|---|
 | baseline | 18.1 | 16.5 | 57.1 / 62.7 | 53.1 / 62.6 | 0.82 / 0.63 | 42.8 / 58.8 | NOT QUIET, see below |
 | baseline (retry) | 20.6 | 18.3 | 41.6 / 55.3 | 51.8 / 55.5 | 1.17 / 0.58 | 35.4 / 51.3 | NOT QUIET, see below |
+| T5-bf16v | 30.64 | 26.67 | 24.95 / 28.89 | 33.79 / 39.53 | 0.472 / 0.467 | 28.0 / 59.4 | NOT QUIET (load 7-17); A/B against 2841bd4 in "T5-bf16v: vectorised BF16 matvec, A/B" (prefill one run each) |
+| T6-fusion | 33.03 | 23.75 | 23.73 / 43.85 | 31.55 / 44.38 | 0.438 / 0.399 | 53.4 / 68.1 | NOT QUIET (load 12-37); A/B against 8b4f34f in "T6-fusion: conv ping-pong, fused projections, fewer copies, A/B" (prefill one run each) |
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
@@ -1123,9 +1136,157 @@ ten source mutations each miss by more than 30000x the gate:
 | the second row of each simdgroup never written | main | 7.022e-1 |
 | the last row of a partial threadgroup never written | tail (201 rows) | 9.165e-2 |
 | the four simdgroups of a threadgroup share their rows | main | 8.592e-1 |
-| every token writes token 0's output | main | 7.322e-1 |
+| every token writes token 0's output | main | 7.322e-1 (varies run to run: both tokens race for one output row) |
 | every token reads token 0's input | main | 2.486e-1 |
 
 `the_bf16_matvec_matches_the_widened_scalar_one` now runs 3070 columns (not
 whole `ushort4`s), so it keeps testing `ik_mv_bf16` under `TOL_MV_BF16`
 (5.374e-8 there).
+The tail case also runs the dropped-last-`ushort4` mutation (T6 carry-in):
+its 2308 columns are 577 `ushort4`s, so only lane 0 loads in the last round,
+which the main case (576, a multiple of 32) never exercises; mutated
+1.923e-3.
+
+#### T6-fusion: conv ping-pong, fused projections, fewer copies, A/B
+
+No arithmetic changes: every value is computed by the expression that
+computed it before, and only the copies and dispatches that carry it go.
+
+- The three single-token matvec kernels now call the inline dots the routed
+  kernels use (`ik_q8_dot`, `ik_f32_dot`, `ik_bf16_dot`, moved with
+  `ik_bf16v_dot` to the top of `kernels.metal`); each is the loop it
+  replaces.
+- `matvec_multi` runs up to `MV_MULTI_MAX` (8) one-token matvecs of one
+  weight type in one dispatch: grid row `row` finds its entry `m` in
+  `start[]`, then computes the single kernel's inline dot for row `row -
+  start[m]` of entry `m`'s weight, input and output (buffers `m`, `8 + m`,
+  `16 + m`). `ik_mv_multi_bf16_v` keeps `ik_mv_bf16_v`'s layout (two rows per
+  simdgroup, eight per threadgroup) and is chosen only when every job is
+  vectorisable alone (`matvec_multi_kernel`), so every fused row is its
+  single matvec's row.
+- `conv_step` takes an output history: with `Some`, `hist` is only read and
+  the shifted history goes to `hist_out` (refused partly over `hist` or over
+  any other operand).
+- The decode graph no longer copies the live conv history into the spares at
+  the start of the command buffer (192 copies per step): every conv step
+  reads the live history and writes the spare, which is still swapped in only
+  after the command buffer completed and the logits were read, so a failed
+  step leaves the state as it was (`a_failed_decode_step_changes_nothing_and_the_run_continues_exactly`,
+  exact). K and V are convolved straight into cache row `pos` and clipped and
+  normed there (no `s.k`/`s.v` and no two KV copies per slot), the layer
+  input `cur` serves as llama.cpp's `inpSA` (no copy), the attention mix
+  writes straight into the three input rows (no `mixed` buffer), and the
+  shared SWA norm feeds one row to all three projections instead of copying
+  it twice. Each layer's six or eight attention projections (Q, K, V, rel,
+  sink, gate, plus the dynamic K/V tap projections on full attention) are one
+  `matvec_multi` dispatch when their weights share a type, as on both real
+  files; otherwise one matvec each
+  (`mixed_type_projections_run_one_matvec_each_and_decode_like_the_scalar`).
+  The graph mutation `SpareNotRefreshed` became `ConvReadsSpare` (the conv
+  steps read the two-steps-old spare).
+- Guard: `DecodeGraph::matvec_kernels` lists the kernel of every one-token
+  matvec dispatch, and the real-file decode gates assert that every attention
+  projection group is one fused `ik_mv_multi_*` dispatch and (Unsloth) that
+  every BF16 weight takes the vectorised dot, so a quiet fallback to a slower
+  kernel fails there.
+
+**Bit identity.** An FNV-1a digest of the tiny-model logits
+(`metalbackend` tests, printed, never asserted) reads the same before and
+after each step of the change: f32 graph-only over 70 positions
+`5f5e9e6a04634517`, `q8_0` `64afce22a4a0d325`, prefill then decode
+`2c862b93ea2b90cf`. The tiny files have F32 and `Q8_0` dense weights; the
+BF16 evidence is the Unsloth gate figures, below. `matvec_multi` gives the
+single matvecs' bits on every type and kernel
+(`matvec_multi_equals_one_matvec_per_job_bit_for_bit`, and the ragged
+eight-job case `matvec_multi_over_ragged_entries_equals_one_matvec_per_job_bit_for_bit`:
+odd row counts, one job without rows, 41 rows, every binding slot used, the
+plain BF16 kernel included), and the out-of-place conv the in-place bits
+(`conv_step_out_of_place_equals_in_place_and_keeps_the_source`), so no
+tolerance moves. Scalar figures of the new cases: multi `Q8_0` 4.996e-8 /
+ragged 4.911e-8 (gate 1.0e-7), BF16 vectorised 5.146e-8 / 5.348e-8 (1.0e-7),
+plain BF16 ragged 6.181e-8 (1.2e-7), F32 5.040e-8 / 5.858e-8 (1.1e-7), conv
+ping-pong 6.968e-8 (1.4e-7). `TOL_MV_BF16`'s comment now cites its current
+worst, 6.870e-8 (the 3 x 100 edge case; 5.374e-8 on 64 x 3070).
+
+**Mutations** (`every_kernel_source_mutation_fails_its_test`; the rewritten
+single-token matvecs had no source mutation before):
+
+| mutation | case | unpatched | mutated |
+|---|---|---|---|
+| mv `Q8_0`: every token reads token 0's input | `mv_q8` (96 x 2304, 3 tokens) | 5.077e-8 | 4.429e-1 |
+| mv BF16: rows read at half their stride | `mv_bf16` (64 x 3070) | 5.374e-8 | 1.432e0 |
+| mv F32: every token reads token 0's input | `mv_f32` (64 x 4608, 2 tokens) | 5.396e-8 | 4.908e-1 |
+| multi: a row past an entry's start stays in the previous entry | `mv_multi_f32` | 5.040e-8 | 2.198e-1 |
+| multi: entry 1 reads entry 0's input | `mv_multi_f32` | 5.040e-8 | 2.131e-1 |
+| multi: entry 7 reads entry 6's weight | ragged F32 | 5.858e-8 | 7.119e-1 |
+| multi: entry 7 writes into entry 6's output | ragged F32 | 5.858e-8 | 5.207e-1 |
+| multi `Q8_0`: rows read at half their entry's stride | ragged `Q8_0` | 4.911e-8 | 5.364e-1 |
+| multi BF16 vectorised: the second row of each simdgroup never written | ragged BF16 | 5.348e-8 | 6.904e-1 |
+| multi BF16 vectorised: the four simdgroups share their rows | ragged BF16 | 5.348e-8 | 8.557e-1 |
+| multi BF16 vectorised: the last row of a partial threadgroup never written | ragged BF16 | 5.348e-8 | 1.810e-1 |
+| multi BF16 vectorised: entries read at a stride one `ushort4` short | ragged BF16 | 5.348e-8 | 1.261e0 |
+| conv: the newest raw input never stored | `conv_static` | 2.298e-8 | 8.397e-1 |
+| conv: the shift reads the output history | `conv_pingpong` | 3.678e-8 | 1.105e0 |
+| conv: static taps read the output history | `conv_pingpong` | 3.678e-8 | 3.154e-1 |
+| conv: dynamic taps read the output history | `conv_pingpong` | 3.678e-8 | 3.041e-1 |
+
+The last three are invisible in place (`hist_out` is `hist`), hence the
+ping-pong case: six dynamic conv tokens alternating between two history
+buffers, the second starting as values a stale read would show.
+
+The old (8b4f34f) and new release `bench` binaries, plus a third
+(`nofuse`: this change with BF16 projections kept on one matvec per job,
+Step 8's alternative), ran back to back under heavy load: load average 18 at
+the start, 28 and 37 during the profiles, 20 after the decode runs and 12 at
+the end, with unrelated `rustc` processes (up to 440% CPU) and a release
+test binary of another project (up to 295%) running, and the idle Unsloth
+Studio `llama-server` (pid 50933) still holding the Unsloth file. Relative
+figures under load, not speed claims. Logs: `/tmp/spec-d/ab-T6-fusion`
+(`prof-*` pass 1, old first; `prof2-*` pass 2, new first).
+
+**Dispatches per step** (decode section of the kernel profile, all scopes'
+call counts over 64 steps): 2315 old, 1580 new on both files (1836 with
+BF16 unfused). The 735 removed are the 192 spare copies, the 96 K/V cache
+copies, the 48 `inpSA` copies, 256 matvecs (each layer's six or eight
+projections now one dispatch: 352 to 96 `d attn proj` calls with `wo`) and
+143 copies of the attention inputs (the mixed rows, and the shared-norm
+row).
+
+**Kernel share** (64 decode steps after a 256-token prompt; ms per step,
+pass 1 / pass 2):
+
+| | M old | M new | U old | U new | U nofuse |
+|---|---|---|---|---|---|
+| sum of decode dispatches | 27.64 / 25.33 | 24.33 / 22.21 | 33.05 / 28.58 | 29.45 / 26.84 | 29.40 / 27.24 |
+| `d attn proj` (with `wo`) | 4.93 / 4.50 | 3.58 / 3.28 | 9.77 / 8.10 | 7.21 / 6.17 | 8.92 / 8.41 |
+| `d attn in mix` | 1.41 / 1.30 | 0.97 / 0.89 | 1.42 / 1.27 | 1.03 / 0.95 | 0.93 / 0.85 |
+| `d spare copy` + `d kv write` | 1.05 / 1.05 | 0 | 1.08 / 0.91 | 0 | 0 |
+
+The fused projection dispatch (`ik_mv_multi_q8_0` 53.4 / 49.0 us per call
+on mainline, `ik_mv_multi_bf16_v` 109.9 / 94.1 us on Unsloth, one per layer)
+replaces six to eight calls of 12.8 to 27.8 us. Against the old binary
+next to it the dispatch sum falls 3.3 / 3.1 ms per step on mainline and 3.6
+/ 1.7 ms on Unsloth, in line with the profile's 3 to 4 ms estimate; the
+drift between passes (old Unsloth 33.05 then 28.58) is as large as the
+change, so only the sign is firm. **Fused or not, BF16:** the fused
+Unsloth projections (with `wo`) take 7.21 / 6.17 ms per step against 8.92 /
+8.41 unfused in both passes, so `mv_jobs` keeps BF16 fused; the outputs are
+the same bits either way.
+
+**Decode** (`INKLING_BENCH_WINDOW=64 bench <file> 25 256`, three rounds
+interleaved, median):
+
+| | M old | M new | U old | U new | U nofuse |
+|---|---|---|---|---|---|
+| decode tok/s (256 steps) | 24.35 | 33.03 | 24.77 | 23.75 | 24.56 |
+| ms per step at pos 89 | 33.91 | 23.73 | 38.12 | 43.85 | 39.91 |
+| ms per step at pos 281 | 39.11 | 31.55 | 42.71 | 44.38 | 39.58 |
+| runs (tok/s) | 24.28, 29.21, 24.35 | 33.03, 33.57, 29.23 | 27.21, 24.77, 19.67 | 25.03, 23.73, 23.75 | 24.56, 24.42, 24.93 |
+
+At load averages of 20 to 37 the wall clock does not resolve a 3 ms per
+step change: mainline's new runs beat the old run next to them in all three
+rounds, Unsloth's in one of three (the Unsloth runs came after the mainline
+ones in each round, under the heaviest load). Warm prefill (one run each;
+the prefill does not run the decode graph): 25 tokens best repeat M 0.510 /
+0.438 s, U 0.384 / 0.399 s; 256 tokens best repeat M 57.0 / 53.4 tok/s, U
+68.3 / 68.1 tok/s, old / new. Rerun on an idle machine before any claim.
