@@ -28,9 +28,9 @@ use candle_metal_kernels::metal::Buffer;
 use crate::config::InklingConfig;
 use crate::devweights::{DevLayer, DevModel, tensor_at};
 use crate::kernels::{
-    At, AttnArgs, CtrlScratch, Enc, Ew, Kernels, MIX_MAX_STATES, MoeArgs, Queue, attn_decode,
-    clip_rows, control, conv_step, ew, kernels, matvec, mix, moe_slots, read_f32, rms_norm, route,
-    write_f32, zeros_f32,
+    ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
+    MIX_MAX_STATES, MoeArgs, Queue, attn_block, attn_part_floats, clip_rows, control, conv_step,
+    ew, kernels, matvec, mix, moe_slots, read_f32, rms_norm, route, write_f32, zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::tau;
@@ -76,7 +76,8 @@ struct Scratch {
     moe: Buffer,
     ffn_out: Buffer,
     logits: Buffer,
-    scores: Buffer,
+    /// The split attention partials of one query.
+    part: Buffer,
 }
 
 /// The device buffers of one slot's state: its live K and V, and the spare
@@ -158,6 +159,23 @@ fn stream_widths(c: &InklingConfig) -> [usize; STREAMS] {
     [kv_w, kv_w, c.hidden, c.hidden]
 }
 
+/// Refuses an attention shape the split kernel cannot run (head dim, group,
+/// relative width).
+fn attention_fits(c: &InklingConfig) -> Result<()> {
+    if c.head_dim > ATTN_MAX_HD
+        || c.kv_heads == 0
+        || !c.heads.is_multiple_of(c.kv_heads)
+        || c.heads / c.kv_heads > ATTN_MAX_GROUP
+        || c.n_relative > ATTN_MAX_REL
+    {
+        return Err(err(format!(
+            "decode graph: attention of {} heads over {} kv heads, head dim {}, relative width {} is outside the split kernel's limits",
+            c.heads, c.kv_heads, c.head_dim, c.n_relative
+        )));
+    }
+    Ok(())
+}
+
 impl DecodeGraph {
     /// # Errors
     /// A model of another layer count or without a core layer's
@@ -196,6 +214,7 @@ impl DecodeGraph {
                 "{blocks} depth states exceed the mix kernel's {MIX_MAX_STATES}"
             )));
         }
+        attention_fits(c)?;
         let (h, q_w, kv_w) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let z = |n: usize| zeros_f32(dev, n);
         let s = Scratch {
@@ -232,7 +251,7 @@ impl DecodeGraph {
             moe: z(h)?,
             ffn_out: z(h)?,
             logits: z(c.vocab_padded)?,
-            scores: z(c.heads * cap)?,
+            part: z(attn_part_floats(1, c.heads, c.head_dim)?)?,
         };
         let cdev = Device::Metal(dev.clone());
         let past = c.conv_len.saturating_sub(1);
@@ -765,29 +784,29 @@ impl DecodeGraph {
         } else {
             c.relative_extent
         };
-        let a = AttnArgs {
+        let a = AttnBlockArgs {
             q: (&s.q, 0),
             k: at(&sb.k),
             v: at(&sb.v),
             r: (&s.r, 0),
             sinks: (&s.sinks, 0),
             table: l.rel_bias.at(),
-            scores: (&s.scores, 0),
+            part: (&s.part, 0),
             out: (&s.ctx, 0),
         };
         prof::set_scope("d attention");
-        attn_decode(
+        attn_block(
             k,
             enc,
             &a,
             pos,
+            1,
             heads,
             kvh,
             hd,
             n_rel,
             extent,
             l.swa.then_some(c.sliding_window),
-            self.cap,
         )?;
 
         // gate, output projection, post conv
@@ -951,5 +970,29 @@ impl DecodeGraph {
             (&s.cur, 0),
             h,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testmodel::tiny_model_cfg;
+
+    #[test]
+    fn the_graph_refuses_an_attention_the_split_kernel_cannot_run() {
+        assert!(attention_fits(&tiny_model_cfg()).is_ok());
+        let bad: [fn(&mut InklingConfig); 5] = [
+            |c| c.head_dim = ATTN_MAX_HD + 1,
+            |c| c.kv_heads = 0,
+            |c| c.kv_heads = 3,
+            |c| (c.heads, c.kv_heads) = (5 * 2, 2),
+            |c| c.n_relative = ATTN_MAX_REL + 1,
+        ];
+        for (i, f) in bad.into_iter().enumerate() {
+            let mut c = tiny_model_cfg();
+            f(&mut c);
+            let e = attention_fits(&c).unwrap_err().0;
+            assert!(e.contains("split kernel"), "case {i}: {e}");
+        }
     }
 }

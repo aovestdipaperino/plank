@@ -679,6 +679,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 |---|---|---|---|---|---|---|---|---|
 | baseline | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T2-route | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T3-attention | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -696,6 +697,17 @@ picks differing; 9.514e-7, 2.404e-6, none differing), as expected of a kernel
 whose ids and weights are bit-identical to the serial one
 (`the_parallel_router_equals_the_serial_one_bit_for_bit`). Logs:
 `/tmp/spec-d/gates-T2-route`.
+
+`T3-attention` (split attention, `ATTN_SPLIT_MIN` 32, `spec_d_gates.sh
+T3-attention all`): all ten gates passed at their unchanged thresholds, the
+greedy runs with 0 tokens differing from llama.cpp and no argmax flips against
+the Unsloth scalar. The decode-vs-scalar figures move, as a new summation
+order should (mainline worst step logits 1.245e-6 to 1.344e-6, K/V/conv
+2.800e-6 to 3.165e-6; Unsloth 1.389e-6 to 1.344e-6 and 1.943e-6 to 2.147e-6;
+the decode test's own truncate(70) replay 4.744e-7); the llama.cpp top-32
+figure, the Unsloth-vs-mainline figure, the session truncation figures and
+the three prefill gates (which do not run decode attention) read as at the
+baseline. Logs: `/tmp/spec-d/gates-T3-attention`.
 
 ### Spec D speed log
 
@@ -790,3 +802,91 @@ interleaved (old M, new M, old U, new U, repeated), median:
 | runs (tok/s) | 26.26, 27.18, 26.66 | 27.93, 29.77, 29.87 | 20.69, 21.56, 21.10 | 23.17, 23.58, 22.65 |
 
 Every new run beat every old run on both files.
+
+#### T3-attention: split-over-positions attention, A/B
+
+Decode attention is now `attn_block`: `ik_attn_part` runs one threadgroup (4
+simdgroups) per (kv head, split, query) with an online softmax over its split,
+the lanes spread over the head dim so every K and V row is read once for the
+whole query group, and `ik_attn_merge` folds the splits with the zero-logit
+sink. A query's arithmetic depends only on its own position, so a block of
+queries gives the same bits as one call per query
+(`a_query_computes_the_same_bits_alone_or_in_a_block`); the verify task relies
+on that. `attn_decode` stays until Task 18. The old (c8c74e6) and new release
+`bench` binaries were run back to back on the mainline and Unsloth files under
+the same load: load average about 3 throughout, one unrelated `oracle-run`
+process at 100% CPU the whole time, and the idle Unsloth Studio `llama-server`
+(pid 50933) still holding the Unsloth file. Relative figures under load, not
+speed claims. Logs: `/tmp/spec-d/ab-T3-attention`.
+
+**Split length** (Step 6). GPU time per `d attention` call (`INKLING_PROF=kernels`,
+32 decode steps after a prompt of 64, 512 and 1000 tokens, mainline), part +
+merge, one run per binary, interleaved:
+
+| prompt | old `ik_attn_decode` (us) | split 32 (us) | split 64 (us) | split 128 (us) |
+|---|---|---|---|---|
+| 64 | 34.1 | 32.7 + 5.6 = 38.4 | 57.5 + 4.5 = 62.1 | 162.9 + 10.6 = 173.4 |
+| 512 | 195.3 | 39.0 + 18.4 = 57.4 | 65.5 + 11.8 = 77.3 | 124.4 + 8.6 = 133.0 |
+| 1000 | 356.7 | 55.3 + 34.2 = 89.5 | 70.7 + 18.8 = 89.5 | 125.8 + 11.8 = 137.6 |
+
+The wall-clock rows the plan asks for (`INKLING_BENCH_WINDOW=64 bench
+<mainline> 25 1023`, ms per step, two runs each; the 1023-step run has no
+window ending at 1048, its last full window ends at 985):
+
+| | pos 89 | pos 537 | pos 985 |
+|---|---|---|---|
+| old | 24.0 / 35.4 | 30.5 / 58.4 | 37.3 / 61.8 |
+| split 32 | 24.7 / 43.8 | 26.4 / 46.1 | 29.4 / 48.0 |
+| split 64 | 26.2 / 35.0 | 30.1 / 43.7 | 31.7 / 43.0 |
+| split 128 | 27.1 / 35.8 | 35.7 / 41.2 | 42.3 / 41.3 |
+
+The second round ran under a load spike that slowed every binary by a third
+or more, so the wall clock cannot rank 32 and 64; the GPU-timed table can, and
+32 is kept (`ATTN_SPLIT_MIN`): least time per call at every prompt length
+(tied with 64 at 1000, where its merge over more splits catches up). At 64
+positions the split kernel is about as fast as the old one (38 vs 34 us); the
+gain is in the slope.
+
+**Kernel share** (`spec_d_prof.sh`'s setting: 64 decode steps after a 256-token
+prompt, 48 attention calls per step):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| `d attention` per call (us) | 98.59 | 35.66 + 11.28 | 105.96 | 35.32 + 11.14 |
+| `d attention` per step (ms) | 4.73 | 2.25 | 5.09 | 2.23 |
+| sum of decode dispatches per step (ms) | 28.66 | 27.25 | 38.06 | 35.28 |
+
+From the split-length table, the attention cost per step grows by about 16.5
+us per position with the old kernel and about 2.6 us per position with the
+split one (48 calls, prompts 64 to 1000), against the baseline's 13.9 us.
+
+**Decode** (`INKLING_BENCH_WINDOW=64 bench <file> 25 1023`, three runs per
+binary interleaved old M, new M, old U, new U, median):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| decode tok/s (1023 steps) | 24.12 | 27.21 | 20.13 | 22.62 |
+| ms per step at pos 89 | 28.3 | 28.1 | 39.8 | 38.5 |
+| ms per step at pos 537 | 40.7 | 36.7 | 50.5 | 44.1 |
+| ms per step at pos 985 | 46.9 | 38.2 | 55.1 | 46.8 |
+| runs (tok/s) | 28.35, 24.12, 24.12 | 32.95, 26.98, 27.21 | 21.82, 19.42, 20.13 | 22.62, 21.53, 22.98 |
+
+Every new run beat the old run next to it on both files. Near position 89 the
+two are within noise, as the kernel table predicts.
+
+**Tolerances** (Step 7). Five runs of the split tests gave the same figures to
+the printed digit each time: worst shape case 5.384e-7 (full, extent 8), gate
+`TOL_ATTN_SPLIT` 1.1e-6; huge logits 1.361e-6, gate `TOL_ATTN_SPLIT_HUGE`
+2.7e-6. The 10001-key case reads 8.585e-6 against the scalar, which is the
+scalar's own error: against an f64 reference the split kernel is off by
+1.56e-7, the scalar by 8.60e-6 and the old `attn_decode` by 4.40e-6 (3001 keys:
+1.52e-7, 2.60e-6, 1.38e-6). It gets its own gate, `TOL_ATTN_SPLIT_LONG`
+1.7e-5, rather than widening `TOL_ATTN_SPLIT` sixteenfold. Every split
+mutation still misses by more than 10x its gate (the closest, the sink dropped
+from the merge, 5.669e-4 against 1.1e-6).
+
+The tiny-model gates (unchanged thresholds) before and after: f32 graph vs
+scalar worst logits 5.576e-6 to 8.783e-6 (gate 1.2e-5), its K/V and conv
+5.882e-6 to 3.719e-6; q8_0 1.268e-6 to 1.039e-6 (gate 2.5e-6); prefill then
+decode worst step 5.204e-6 to 5.154e-6 (gate 8.0e-6); truncate 8.848e-7 to
+7.506e-7 (gate 2.0e-6).

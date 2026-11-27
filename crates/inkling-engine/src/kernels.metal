@@ -1060,3 +1060,214 @@ kernel void ik_moe_nv_mm_down(
         }
     }
 }
+
+// Split attention (Spec D). The keys of query t (position pos0 + t, keys
+// lo ..= pos0 + t, lo past the window) are cut into splits of
+// ik_attn_split(n) keys. One threadgroup (4 simdgroups) per (kv head,
+// split, query) runs, for each query head of the kv head's group, an online
+// softmax over its split: the running max, the sum of exps and the
+// exp-weighted sum of V, the lanes spread over the head dim so every K and
+// V row read is coalesced and shared by the group. ik_attn_merge then folds
+// the splits and the zero-logit sink. A query's arithmetic depends only on
+// its own position, so it gives the same bits alone or in a block. Every
+// exp is precise (fast math; the arguments are never positive). The per-
+// split partials live at part[t][head][split][hd + 2]: the weighted V sum,
+// then the max, then the sum of exps.
+#define IK_ATTN_MAX_HD 256
+#define IK_ATTN_MAX_G 4
+#define IK_ATTN_MAX_REL 32
+
+struct IkAttnS {
+    uint pos0;
+    uint t_n;
+    uint heads;
+    uint kv_heads;
+    uint hd;
+    uint n_rel;
+    uint extent;
+    uint window;
+    float scale;
+};
+
+// The first key the query at position p attends.
+inline uint ik_attn_lo(uint p, uint window) {
+    return (window != 0 && p + 1 > window) ? p + 1 - window : 0;
+}
+
+// Keys per split for a query over n keys: at least IK_ATTN_SPLIT_MIN, and
+// never more than IK_ATTN_MAX_SPLITS splits (kernels.rs attn_splits).
+inline uint ik_attn_split(uint n) {
+    return max((uint)IK_ATTN_SPLIT_MIN, (n + IK_ATTN_MAX_SPLITS - 1) / IK_ATTN_MAX_SPLITS);
+}
+
+template <typename KV>
+inline void ik_attn_part_at(
+    device const float *q,
+    device const KV *k,
+    device const KV *v,
+    device const float *r,
+    device const float *sinks,
+    device const float *table,
+    device float *part,
+    constant IkAttnS &p,
+    uint3 tg,
+    uint sg,
+    uint lane,
+    threadgroup float *tm,
+    threadgroup float *tl,
+    threadgroup float *to)
+{
+    const uint kh = tg.x;
+    const uint sp = tg.y;
+    const uint t = tg.z;
+    const uint pq = p.pos0 + t;
+    const uint lo = ik_attn_lo(pq, p.window);
+    const uint n = pq + 1 - lo;
+    const uint split = ik_attn_split(n);
+    const uint k0 = lo + sp * split;
+    if (k0 > pq) {
+        return;  // this query has fewer splits (uniform over the threadgroup)
+    }
+    const uint k1 = min(k0 + split, pq + 1);
+    const uint g_n = p.heads / p.kv_heads;
+    const uint per = (p.hd + 31) / 32;
+    // m starts at 0, the sink's logit, as the scalar softmax's max over the
+    // scores and the sink: no infinities anywhere (the fast-math build may
+    // assume none), and every exp argument stays at or below 0
+    float qr[IK_ATTN_MAX_G][8];
+    float rr[IK_ATTN_MAX_G];
+    float sk[IK_ATTN_MAX_G];
+    float m[IK_ATTN_MAX_G];
+    float l[IK_ATTN_MAX_G];
+    float o[IK_ATTN_MAX_G][8];
+    for (uint g = 0; g < g_n; ++g) {
+        const uint hq = kh * g_n + g;
+        device const float *qh = q + ((ulong)t * p.heads + hq) * p.hd;
+        for (uint i = 0; i < per; ++i) {
+            const uint d = lane + 32 * i;
+            qr[g][i] = d < p.hd ? qh[d] : 0.0f;
+            o[g][i] = 0.0f;
+        }
+        rr[g] = lane < p.n_rel ? r[((ulong)t * p.heads + hq) * p.n_rel + lane] : 0.0f;
+        sk[g] = sinks[(ulong)t * p.heads + hq];
+        m[g] = 0.0f;
+        l[g] = 0.0f;
+    }
+    for (uint kv = k0 + sg; kv < k1; kv += 4) {
+        device const KV *kr = k + ((ulong)kv * p.kv_heads + kh) * p.hd;
+        device const KV *vr = v + ((ulong)kv * p.kv_heads + kh) * p.hd;
+        const uint row = min(pq - kv, p.extent);  // the pad row past the extent
+        const float tv = (row < p.extent && lane < p.n_rel) ? table[(ulong)row * p.n_rel + lane] : 0.0f;
+        float kx[8];
+        float vx[8];
+        for (uint i = 0; i < per; ++i) {
+            const uint d = lane + 32 * i;
+            kx[i] = d < p.hd ? float(kr[d]) : 0.0f;
+            vx[i] = d < p.hd ? float(vr[d]) : 0.0f;
+        }
+        for (uint g = 0; g < g_n; ++g) {
+            float qk = 0.0f;
+            for (uint i = 0; i < per; ++i) {
+                qk += qr[g][i] * kx[i];
+            }
+            const float sc = simd_sum(qk) * p.scale + (simd_sum(tv * rr[g]) - sk[g]);
+            const float mn = max(m[g], sc);
+            const float a = precise::exp(m[g] - mn);
+            const float ev = precise::exp(sc - mn);
+            l[g] = l[g] * a + ev;
+            for (uint i = 0; i < per; ++i) {
+                o[g][i] = o[g][i] * a + ev * vx[i];
+            }
+            m[g] = mn;
+        }
+    }
+    // fold the four simdgroups of each head into the split's partial
+    for (uint g = 0; g < g_n; ++g) {
+        if (lane == 0) {
+            tm[sg] = m[g];
+            tl[sg] = l[g];
+        }
+        for (uint i = 0; i < per; ++i) {
+            const uint d = lane + 32 * i;
+            if (d < p.hd) {
+                to[sg * IK_ATTN_MAX_HD + d] = o[g][i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float mx = tm[0];
+            for (uint j = 1; j < 4; ++j) {
+                mx = max(mx, tm[j]);
+            }
+            float f[4];
+            float ls = 0.0f;
+            for (uint j = 0; j < 4; ++j) {
+                f[j] = precise::exp(tm[j] - mx);  // a simdgroup with no keys has l = o = 0
+                ls += tl[j] * f[j];
+            }
+            const uint ho = kh * g_n + g;
+            device float *pr = part + (((ulong)t * p.heads + ho) * IK_ATTN_MAX_SPLITS + sp) * (p.hd + 2);
+            for (uint i = 0; i < per; ++i) {
+                const uint d = lane + 32 * i;
+                if (d < p.hd) {
+                    float acc = 0.0f;
+                    for (uint j = 0; j < 4; ++j) { acc += to[j * IK_ATTN_MAX_HD + d] * f[j]; }
+                    pr[d] = acc;
+                }
+            }
+            if (lane == 0) {
+                pr[p.hd] = mx;
+                pr[p.hd + 1] = ls;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void ik_attn_part(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *r [[buffer(3)]],
+    device const float *sinks [[buffer(4)]],
+    device const float *table [[buffer(5)]],
+    device float *part [[buffer(6)]],
+    constant IkAttnS &p [[buffer(7)]],
+    uint3 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float tm[4];
+    threadgroup float tl[4];
+    threadgroup float to[4 * IK_ATTN_MAX_HD];
+    ik_attn_part_at<float>(q, k, v, r, sinks, table, part, p, tg, sg, lane, tm, tl, to);
+}
+
+// The splits of query t, head h (grid (heads, t_n), one simdgroup) folded
+// with the sink's zero logit: out = sum_s o_s e^(m_s - M) / (e^-M + sum_s
+// l_s e^(m_s - M)), M = max(0, m_s).
+kernel void ik_attn_merge(
+    device const float *part [[buffer(0)]],
+    device float *out [[buffer(1)]],
+    constant IkAttnS &p [[buffer(2)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    const uint h = tg.x;
+    const uint t = tg.y;
+    const uint pq = p.pos0 + t;
+    const uint n = pq + 1 - ik_attn_lo(pq, p.window);
+    const uint split = ik_attn_split(n);
+    const uint ns = (n + split - 1) / split;
+    const uint w = p.hd + 2;
+    device const float *pr = part + ((ulong)t * p.heads + h) * IK_ATTN_MAX_SPLITS * w;
+    float mx = 0.0f;  // the sink's zero logit
+    for (uint s = 0; s < ns; ++s) { mx = max(mx, pr[s * w + p.hd]); }
+    float tot = precise::exp(-mx);  // the sink's share
+    for (uint s = 0; s < ns; ++s) { tot += pr[s * w + p.hd + 1] * precise::exp(pr[s * w + p.hd] - mx); }
+    for (uint d = lane; d < p.hd; d += 32) {
+        float acc = 0.0f;
+        for (uint s = 0; s < ns; ++s) { acc += pr[s * w + d] * precise::exp(pr[s * w + p.hd] - mx); }
+        out[((ulong)t * p.heads + h) * p.hd + d] = acc / tot;
+    }
+}

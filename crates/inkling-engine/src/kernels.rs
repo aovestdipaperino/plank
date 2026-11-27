@@ -55,6 +55,8 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_moe_q8_mm_down", 32),
     ("ik_moe_nv_mm_gate_up", 32),
     ("ik_moe_nv_mm_down", 32),
+    ("ik_attn_part", 128),
+    ("ik_attn_merge", 32),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
@@ -113,7 +115,8 @@ fn source(beta: f32, lb: f32) -> String {
         "(u)".to_string()
     };
     format!(
-        "#define MOE_ACT(g, u) ({beta:?}f * precise::tanh((g) / {beta:?}f) / (1.0f + precise::exp(-(g))) * {up})\n\
+        "#define IK_ATTN_SPLIT_MIN {ATTN_SPLIT_MIN}\n#define IK_ATTN_MAX_SPLITS {ATTN_MAX_SPLITS}\n\
+         #define MOE_ACT(g, u) ({beta:?}f * precise::tanh((g) / {beta:?}f) / (1.0f + precise::exp(-(g))) * {up})\n\
          {}\n#line 1 \"kernels.metal\"\n{OWN}",
         shader_source()
     )
@@ -1203,6 +1206,212 @@ pub fn attn_decode(
     }
     enc.bytes(8, &p);
     enc.dispatch(grid(heads, 1), grid(ROW_THREADS, 1));
+    Ok(())
+}
+
+/// The widest head the split attention kernels hold in registers (8 values
+/// per lane); `IK_ATTN_MAX_HD`.
+pub const ATTN_MAX_HD: usize = 256;
+/// The most query heads per kv head; `IK_ATTN_MAX_G`.
+pub const ATTN_MAX_GROUP: usize = 4;
+/// The widest relative row (one value per lane); `IK_ATTN_MAX_REL`.
+pub const ATTN_MAX_REL: usize = 32;
+/// The fewest keys per split; `source()` writes it as `IK_ATTN_SPLIT_MIN`.
+/// 32 had the least GPU time per call of 32, 64 and 128 at every position
+/// measured (LAYOUTS.md, Spec D, T3-attention).
+pub const ATTN_SPLIT_MIN: usize = 32;
+/// The most splits per query; `source()` writes it as
+/// `IK_ATTN_MAX_SPLITS`. Past `ATTN_SPLIT_MIN * ATTN_MAX_SPLITS` keys the
+/// splits grow instead.
+pub const ATTN_MAX_SPLITS: usize = 64;
+
+/// Keys per split and the split count of a query over `n >= 1` keys, as
+/// `ik_attn_split` computes them.
+#[must_use]
+pub fn attn_splits(n: usize) -> (usize, usize) {
+    let split = ATTN_SPLIT_MIN.max(n.div_ceil(ATTN_MAX_SPLITS));
+    (split, n.div_ceil(split))
+}
+
+/// The floats of the split partials of `t_n` queries: `[t_n][heads]
+/// [ATTN_MAX_SPLITS][hd + 2]`.
+///
+/// # Errors
+/// A product that overflows.
+pub fn attn_part_floats(t_n: usize, heads: usize, hd: usize) -> Result<usize> {
+    t_n.checked_mul(heads)
+        .and_then(|x| x.checked_mul(ATTN_MAX_SPLITS))
+        .and_then(|x| hd.checked_add(2).and_then(|w| x.checked_mul(w)))
+        .ok_or_else(|| err("attn_block: partial sizes overflow"))
+}
+
+/// The buffers of one split attention, see [`attn_block`].
+#[derive(Debug, Clone, Copy)]
+pub struct AttnBlockArgs<'a> {
+    pub q: At<'a>,
+    pub k: At<'a>,
+    pub v: At<'a>,
+    pub r: At<'a>,
+    pub sinks: At<'a>,
+    pub table: At<'a>,
+    pub part: At<'a>,
+    pub out: At<'a>,
+}
+
+/// The most splits any query of a block at `pos0 .. pos0 + t_n` has (1 for
+/// no queries).
+fn attn_block_splits(pos0: usize, t_n: usize, window: Option<usize>) -> usize {
+    (pos0..pos0 + t_n)
+        .map(|pq| {
+            let lo = window.map_or(0, |w| (pq + 1).saturating_sub(w));
+            attn_splits(pq + 1 - lo).1
+        })
+        .max()
+        .unwrap_or(1)
+}
+
+/// Mirrors `IkAttnS` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkAttnS {
+    pos0: u32,
+    t_n: u32,
+    heads: u32,
+    kv_heads: u32,
+    hd: u32,
+    n_rel: u32,
+    extent: u32,
+    window: u32,
+    scale: f32,
+}
+
+/// Attention of `t_n` query tokens at positions `pos0 ..`, query `t` over
+/// the cached keys `lo_t ..= pos0 + t` (the last `window` of them when
+/// given): causal within the block. The relative bias of each distance below
+/// `extent` (the pad row, bias 0, at and past it) minus the sink, and a
+/// zero-logit sink in the softmax, as `reflayer::attend`. Two dispatches:
+/// `ik_attn_part` over `(kv_heads, splits, t_n)` threadgroups of 128
+/// threads, then `ik_attn_merge` over `(heads, t_n)` simdgroups. `part` is
+/// scratch of [`attn_part_floats`] floats.
+///
+/// # Errors
+/// A head dim over [`ATTN_MAX_HD`], a group that is not whole or over
+/// [`ATTN_MAX_GROUP`], a relative width over [`ATTN_MAX_REL`], a window of
+/// 0, a misaligned offset, a range that runs past its buffer (the cache must
+/// hold `pos0 + t_n` rows), `part` or `out` overlapping an input or each
+/// other, or a size that does not fit a u32. No queries, no heads or a zero
+/// head dim encodes nothing.
+#[expect(clippy::too_many_arguments, reason = "the shapes of one attention")]
+#[expect(clippy::cast_precision_loss, reason = "head_dim is 128")]
+pub fn attn_block(
+    k: &Kernels,
+    enc: &Enc,
+    a: &AttnBlockArgs<'_>,
+    pos0: usize,
+    t_n: usize,
+    heads: usize,
+    kv_heads: usize,
+    hd: usize,
+    n_rel: usize,
+    extent: usize,
+    window: Option<usize>,
+) -> Result<()> {
+    if hd > ATTN_MAX_HD {
+        return Err(err(format!("attn_block: head dim {hd} over {ATTN_MAX_HD}")));
+    }
+    if kv_heads == 0 || !heads.is_multiple_of(kv_heads) || heads / kv_heads > ATTN_MAX_GROUP {
+        return Err(err(format!(
+            "attn_block: {heads} heads over {kv_heads} kv heads is not a group of 1..={ATTN_MAX_GROUP}"
+        )));
+    }
+    if n_rel > ATTN_MAX_REL {
+        return Err(err(format!(
+            "attn_block: relative width {n_rel} over {ATTN_MAX_REL}"
+        )));
+    }
+    if window == Some(0) {
+        return Err(err("attn_block: a window of 0"));
+    }
+    let big = || err("attn_block: sizes overflow");
+    let keys = pos0.checked_add(t_n).ok_or_else(big)?;
+    let qn = t_n
+        .checked_mul(heads)
+        .and_then(|x| x.checked_mul(hd))
+        .ok_or_else(big)?;
+    let kvn = keys
+        .checked_mul(kv_heads)
+        .and_then(|x| x.checked_mul(hd))
+        .ok_or_else(big)?;
+    let rn = t_n
+        .checked_mul(heads)
+        .and_then(|x| x.checked_mul(n_rel))
+        .ok_or_else(big)?;
+    let sn = t_n.checked_mul(heads).ok_or_else(big)?;
+    let tn = extent.checked_mul(n_rel).ok_or_else(big)?;
+    let pn = attn_part_floats(t_n, heads, hd)?;
+    span("attn_block q", a.q, qn)?;
+    span("attn_block k", a.k, kvn)?;
+    span("attn_block v", a.v, kvn)?;
+    span("attn_block r", a.r, rn)?;
+    span("attn_block sinks", a.sinks, sn)?;
+    span("attn_block table", a.table, tn)?;
+    span("attn_block part", a.part, pn)?;
+    span("attn_block out", a.out, qn)?;
+    let inputs = [
+        (a.q, qn),
+        (a.k, kvn),
+        (a.v, kvn),
+        (a.r, rn),
+        (a.sinks, sn),
+        (a.table, tn),
+    ];
+    for (w, wn, what) in [
+        (a.part, pn, "attn_block part"),
+        (a.out, qn, "attn_block out"),
+    ] {
+        for (r, rn) in inputs {
+            no_overlap(what, w, wn, r, rn, false)?;
+        }
+    }
+    no_overlap("attn_block out", a.out, qn, a.part, pn, false)?;
+    u32_of(keys)?;
+    u32_of(pn)?;
+    let p = IkAttnS {
+        pos0: u32_of(pos0)?,
+        t_n: u32_of(t_n)?,
+        heads: u32_of(heads)?,
+        kv_heads: u32_of(kv_heads)?,
+        hd: u32_of(hd)?,
+        n_rel: u32_of(n_rel)?,
+        extent: u32_of(extent)?,
+        window: u32_of(window.unwrap_or(0))?,
+        scale: 1.0 / (hd as f32).sqrt(),
+    };
+    if t_n == 0 || heads == 0 || hd == 0 {
+        return Ok(());
+    }
+    let splits = attn_block_splits(pos0, t_n, window);
+    enc.pipeline(k.get("ik_attn_part")?);
+    for (i, b) in [a.q, a.k, a.v, a.r, a.sinks, a.table, a.part]
+        .into_iter()
+        .enumerate()
+    {
+        enc.buffer(i, b.0, b.1)?;
+    }
+    enc.bytes(7, &p);
+    enc.dispatch(
+        MTLSize {
+            width: kv_heads,
+            height: splits,
+            depth: t_n,
+        },
+        grid(4 * SIMD, 1),
+    );
+    enc.pipeline(k.get("ik_attn_merge")?);
+    enc.buffer(0, a.part.0, a.part.1)?;
+    enc.buffer(1, a.out.0, a.out.1)?;
+    enc.bytes(2, &p);
+    enc.dispatch(grid(heads, t_n), grid(SIMD, 1));
     Ok(())
 }
 
@@ -3474,6 +3683,339 @@ pub(crate) mod tests {
         assert!(zeros > 0, "some heads put all their mass on the sink");
         assert!(got.iter().all(|v| v.is_finite()), "non-finite output");
         check("attn huge logits", &got, &want, TOL_ATTN_HUGE);
+    }
+
+    /// Measured 5.384e-7 (full, extent 8, queries 5..=12) over five runs on
+    /// one Apple GPU (M5 Max), 2026-11-27; gate ~2x. The split order sums the
+    /// head dim over lanes and the keys over splits, unlike the scalar.
+    const TOL_ATTN_SPLIT: f64 = 1.1e-6;
+    /// Measured 8.585e-6 (10001 keys) over five runs on one Apple GPU (M5
+    /// Max), 2026-11-27; gate ~2x. Nearly all of it is the scalar's own
+    /// error: against an f64 reference the split kernel is off by 1.6e-7 and
+    /// the scalar by 8.6e-6 (its sequential f32 sums over 10001 keys), so this
+    /// case gets its own gate rather than loosening `TOL_ATTN_SPLIT`.
+    const TOL_ATTN_SPLIT_LONG: f64 = 1.7e-5;
+    /// Measured 1.361e-6 (logits in the thousands) on one Apple GPU (M5 Max),
+    /// 2026-11-27; gate ~2x, its own so a conditioning loss at huge logits
+    /// cannot loosen `TOL_ATTN_SPLIT`.
+    const TOL_ATTN_SPLIT_HUGE: f64 = 2.7e-6;
+
+    /// `attn_block` over the `t_n` queries of `c` in one dispatch pair, each
+    /// operand at its own float offset from `off`, sentinels checked.
+    fn gpu_block(
+        g: &Gpu,
+        s: AttnShape,
+        c: &AttnCase,
+        pos0: usize,
+        t_n: usize,
+        off: usize,
+    ) -> Vec<f32> {
+        let o: Vec<usize> = (0..8).map(|i| off + i).collect();
+        let (qb, kb, vb, rb) = (
+            padded(g, &c.q, o[0]),
+            padded(g, &c.k, o[1]),
+            padded(g, &c.v, o[2]),
+            padded(g, &c.r, o[3]),
+        );
+        let (sb, tb) = (padded(g, &c.sinks, o[4]), padded(g, &c.table, o[5]));
+        let pn = attn_part_floats(t_n, s.heads, s.hd).unwrap();
+        let pb = padded(g, &vec![0.0; pn], o[6]);
+        let n_out = t_n * s.heads * s.hd;
+        let ob = padded(g, &vec![0.0; n_out], o[7]);
+        let a = AttnBlockArgs {
+            q: (&qb, o[0] * 4),
+            k: (&kb, o[1] * 4),
+            v: (&vb, o[2] * 4),
+            r: (&rb, o[3] * 4),
+            sinks: (&sb, o[4] * 4),
+            table: (&tb, o[5] * 4),
+            part: (&pb, o[6] * 4),
+            out: (&ob, o[7] * 4),
+        };
+        g.q.run(|e| {
+            attn_block(
+                &g.k, e, &a, pos0, t_n, s.heads, s.kvh, s.hd, s.nr, s.extent, s.window,
+            )
+        })
+        .unwrap();
+        unpad(&pb, o[6], pn, "attn_block part");
+        unpad(&ob, o[7], n_out, "attn_block out")
+    }
+
+    fn run_block(
+        g: &Gpu,
+        s: AttnShape,
+        pos0: usize,
+        t_n: usize,
+        off: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let c = seq_case(s, pos0, t_n, 90 + off as u64, 4.0, 1.0);
+        (
+            gpu_block(g, s, &c, pos0, t_n, off),
+            host_seq(s, &c, pos0, t_n),
+        )
+    }
+
+    /// SWA, window 16: queries at 10 ..= 21 in one block, from inside the
+    /// window to past it.
+    fn attn_split_swa(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_block(g, SWA, 10, 12, 3)
+    }
+
+    /// Full attention, extent 8: queries at 5 ..= 12, into the pad row.
+    fn attn_split_full(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_block(g, FULL, 5, 8, 5)
+    }
+
+    /// 301 and 302 keys: several splits for any `ATTN_SPLIT_MIN` up to 128,
+    /// the last one short.
+    fn attn_split_long(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_block(g, AttnShape { extent: 64, ..FULL }, 300, 2, 1)
+    }
+
+    /// Logits in the thousands; some heads put all their mass on the sink.
+    fn attn_split_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (pos0, t_n) = (20, 6);
+        let c = seq_case(FULL, pos0, t_n, 120, 100.0, 1e4);
+        let want = host_seq(FULL, &c, pos0, t_n);
+        assert!(
+            want.iter().all(|v| v.is_finite()),
+            "the scalar reference is finite"
+        );
+        (gpu_block(g, FULL, &c, pos0, t_n, 2), want)
+    }
+
+    #[test]
+    fn split_attention_matches_the_scalar_attention_over_blocks_and_shapes() {
+        let Some(g) = Gpu::new() else { return };
+        for (label, case) in [
+            ("swa window 16 queries 10..=21", attn_split_swa as Case),
+            ("full extent 8 queries 5..=12", attn_split_full),
+            ("full 301/302 keys, several splits", attn_split_long),
+        ] {
+            let (got, want) = case(&g);
+            check(&format!("attn_block {label}"), &got, &want, TOL_ATTN_SPLIT);
+        }
+        let odd = AttnShape {
+            heads: 6,
+            kvh: 2,
+            hd: 100,
+            nr: 7,
+            extent: 5,
+            window: Some(9),
+        };
+        let wide = AttnShape {
+            heads: 2,
+            kvh: 1,
+            hd: 256,
+            nr: 3,
+            extent: 4,
+            window: None,
+        };
+        let g4 = AttnShape {
+            heads: 8,
+            kvh: 2,
+            hd: 64,
+            nr: 32,
+            extent: 6,
+            window: None,
+        };
+        let swa_long = AttnShape {
+            extent: 128,
+            window: Some(260),
+            ..SWA
+        };
+        let many = AttnShape { extent: 16, ..FULL };
+        for (label, s, pos0, t_n) in [
+            (
+                "odd heads 6/2 hd 100 window 9 queries 0..=12",
+                odd,
+                0usize,
+                13usize,
+            ),
+            ("hd 256 group 2 queries 0..=6", wide, 0, 7),
+            ("group 4 n_rel 32 queries 0..=9", g4, 0, 10),
+            (
+                "swa window 260 extent 128 queries 290..=292",
+                swa_long,
+                290,
+                3,
+            ),
+        ] {
+            let (got, want) = run_block(&g, s, pos0, t_n, 7);
+            check(&format!("attn_block {label}"), &got, &want, TOL_ATTN_SPLIT);
+        }
+        let (got, want) = run_block(&g, many, 9999, 2, 7);
+        check(
+            "attn_block 10001 keys: 64 splits of 157 (past the split cap)",
+            &got,
+            &want,
+            TOL_ATTN_SPLIT_LONG,
+        );
+    }
+
+    /// Each query's arithmetic depends only on its own position: a block of
+    /// queries gives the same bits as one call per query. The batched graph
+    /// (verify) relies on this to match sequential decoding.
+    #[test]
+    fn a_query_computes_the_same_bits_alone_or_in_a_block() {
+        let Some(g) = Gpu::new() else { return };
+        for (s, pos0, t_n) in [
+            (SWA, 10usize, 12usize),
+            (AttnShape { extent: 64, ..FULL }, 296, 8),
+        ] {
+            let c = seq_case(s, pos0, t_n, 300, 4.0, 1.0);
+            let block = gpu_block(&g, s, &c, pos0, t_n, 0);
+            let (qn, rn) = (s.heads * s.hd, s.heads * s.nr);
+            for t in 0..t_n {
+                let one = AttnCase {
+                    q: c.q[t * qn..(t + 1) * qn].to_vec(),
+                    k: c.k.clone(),
+                    v: c.v.clone(),
+                    r: c.r[t * rn..(t + 1) * rn].to_vec(),
+                    sinks: c.sinks[t * s.heads..(t + 1) * s.heads].to_vec(),
+                    table: c.table.clone(),
+                };
+                let alone = gpu_block(&g, s, &one, pos0 + t, 1, 0);
+                let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+                assert_eq!(
+                    bits(&alone),
+                    bits(&block[t * qn..(t + 1) * qn]),
+                    "query {t} at {}",
+                    pos0 + t
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn split_attention_stays_finite_for_huge_logits() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = attn_split_huge(&g);
+        assert!(got.iter().all(|v| v.is_finite()), "non-finite output");
+        check("attn_block huge logits", &got, &want, TOL_ATTN_SPLIT_HUGE);
+    }
+
+    #[test]
+    fn the_split_formula_covers_every_key_within_the_split_cap() {
+        for n in 1..20_000usize {
+            let (split, ns) = attn_splits(n);
+            assert!(
+                split >= ATTN_SPLIT_MIN && (1..=ATTN_MAX_SPLITS).contains(&ns),
+                "n {n}"
+            );
+            assert!(
+                ns * split >= n && (ns - 1) * split < n,
+                "n {n}: {ns} x {split}"
+            );
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one setup, every refusal")]
+    fn attn_block_rejects_bad_shapes_and_ranges() {
+        let Some(g) = Gpu::new() else { return };
+        let s = AttnShape {
+            heads: 4,
+            kvh: 2,
+            hd: 8,
+            nr: 2,
+            extent: 3,
+            window: None,
+        };
+        let c = seq_case(s, 2, 2, 7, 1.0, 1.0);
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (qb, kb, vb, rb, sb, tb) =
+            (b(&c.q), b(&c.k), b(&c.v), b(&c.r), b(&c.sinks), b(&c.table));
+        let pb = zeros_f32(&g.dev, attn_part_floats(2, 4, 8).unwrap()).unwrap();
+        let ob = zeros_f32(&g.dev, 2 * 4 * 8).unwrap();
+        let a = AttnBlockArgs {
+            q: (&qb, 0),
+            k: (&kb, 0),
+            v: (&vb, 0),
+            r: (&rb, 0),
+            sinks: (&sb, 0),
+            table: (&tb, 0),
+            part: (&pb, 0),
+            out: (&ob, 0),
+        };
+        let run = |a: &AttnBlockArgs<'_>, pos0, t_n, heads, kvh, hd, nr, window| {
+            g.q.run(|e| attn_block(&g.k, e, a, pos0, t_n, heads, kvh, hd, nr, 3, window))
+        };
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run(&a, 2, 2, 4, 2, 8, 2, None).is_ok());
+        assert!(e(run(&a, 2, 2, 4, 2, 257, 2, None)).contains("head dim"));
+        assert!(e(run(&a, 2, 2, 5, 1, 8, 2, None)).contains("group"));
+        assert!(e(run(&a, 2, 2, 4, 0, 8, 2, None)).contains("group"));
+        assert!(e(run(&a, 2, 2, 4, 3, 8, 2, None)).contains("group"));
+        assert!(e(run(&a, 2, 2, 4, 2, 8, 33, None)).contains("relative"));
+        assert!(e(run(&a, 2, 2, 4, 2, 8, 2, Some(0))).contains("window"));
+        assert!(
+            e(run(&a, 3, 2, 4, 2, 8, 2, None)).contains("attn_block k"),
+            "keys past the cache"
+        );
+        let small = zeros_f32(&g.dev, 8).unwrap();
+        assert!(
+            e(run(
+                &AttnBlockArgs {
+                    part: (&small, 0),
+                    ..a
+                },
+                2,
+                2,
+                4,
+                2,
+                8,
+                2,
+                None
+            ))
+            .contains("part")
+        );
+        assert!(
+            e(run(
+                &AttnBlockArgs { out: (&qb, 0), ..a },
+                2,
+                2,
+                4,
+                2,
+                8,
+                2,
+                None
+            ))
+            .contains("overlap")
+        );
+        assert!(
+            e(run(
+                &AttnBlockArgs { out: (&pb, 0), ..a },
+                2,
+                2,
+                4,
+                2,
+                8,
+                2,
+                None
+            ))
+            .contains("overlap")
+        );
+        // no queries: nothing written
+        let ob2 = shared_f32(&g.dev, &[SENTINEL; 64]).unwrap();
+        assert!(
+            run(
+                &AttnBlockArgs {
+                    out: (&ob2, 0),
+                    ..a
+                },
+                2,
+                0,
+                4,
+                2,
+                8,
+                2,
+                None
+            )
+            .is_ok()
+        );
+        assert!(untouched(&ob2, 64));
     }
 
     /// heads 4, kv heads 2, hd 8, `n_rel` 2, extent 3, pos 2 (3 keys), stride
@@ -6630,6 +7172,69 @@ pub(crate) mod tests {
             grouped_nv_huge,
             TOL_GROUPED_HUGE_NV,
         ),
+        (
+            "split attn: window one key too wide",
+            "? p + 1 - window : 0;",
+            "? p - window : 0;",
+            attn_split_swa,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: the last key of every split dropped",
+            "const uint k1 = min(k0 + split, pq + 1);",
+            "const uint k1 = min(k0 + split - 1, pq + 1);",
+            attn_split_long,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: the sink dropped from the merge",
+            "float tot = precise::exp(-mx);",
+            "float tot = 0.0f;",
+            attn_split_full,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: query head g * kv_heads + kh",
+            "const uint hq = kh * g_n + g;",
+            "const uint hq = g * p.kv_heads + kh;",
+            attn_split_swa,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: relative bias sign flipped",
+            "(simd_sum(tv * rr[g]) - sk[g])",
+            "(-simd_sum(tv * rr[g]) - sk[g])",
+            attn_split_full,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: pad row read as the last real row",
+            "const uint row = min(pq - kv, p.extent);",
+            "const uint row = min(pq - kv, p.extent - 1);",
+            attn_split_full,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: the online rescale dropped",
+            "const float a = precise::exp(m[g] - mn);",
+            "const float a = 1.0f;",
+            attn_split_huge,
+            TOL_ATTN_SPLIT_HUGE,
+        ),
+        (
+            "split attn: the merge skips the last split",
+            "for (uint s = 0; s < ns; ++s) { acc +=",
+            "for (uint s = 0; s + 1 < ns; ++s) { acc +=",
+            attn_split_long,
+            TOL_ATTN_SPLIT,
+        ),
+        (
+            "split attn: simdgroup 3 dropped from the split fold",
+            "for (uint j = 0; j < 4; ++j) { acc += to[",
+            "for (uint j = 0; j < 3; ++j) { acc += to[",
+            attn_split_long,
+            TOL_ATTN_SPLIT,
+        ),
     ];
 
     #[test]
@@ -6869,9 +7474,11 @@ pub(crate) mod tests {
         assert!(src[..guard].contains("25.0f * precise::tanh((u) / 25.0f)"));
         assert!(src[..guard].contains("(1.0f + precise::exp(-(g)))"));
         assert!(src.contains("MOE_ACT(gr, ur)") && src.contains("MOE_ACT(g, u);"));
-        assert!(source(4.0, 0.0).starts_with(
-            "#define MOE_ACT(g, u) (4.0f * precise::tanh((g) / 4.0f) / (1.0f + precise::exp(-(g))) * (u))\n"
-        ));
+        // the split attention defines come first, then the activation
+        assert!(source(4.0, 0.0).starts_with(&format!(
+            "#define IK_ATTN_SPLIT_MIN {ATTN_SPLIT_MIN}\n#define IK_ATTN_MAX_SPLITS {ATTN_MAX_SPLITS}\n\
+             #define MOE_ACT(g, u) (4.0f * precise::tanh((g) / 4.0f) / (1.0f + precise::exp(-(g))) * (u))\n"
+        )));
         // flint's own SiLU default is left as it was
         assert!(src.contains(
             "#ifndef MOE_ACT\n#define MOE_ACT(g, u) ((g) / (1.0f + exp(-(g))) * (u))\n#endif"
