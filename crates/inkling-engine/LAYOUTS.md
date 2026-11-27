@@ -681,6 +681,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T2-route | 1.245e-6 / 2.800e-6 | 1.389e-6 / 1.943e-6 | 9.822e-2 | 0 differing | 1.389e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T3-attention | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T3-fix (decode set) | 1.344e-6 / 3.165e-6 | 1.344e-6 / 2.147e-6 | 9.822e-2 | 0 differing | 1.344e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T4-controllers | 1.525e-6 / 3.156e-6 | 1.304e-6 / 2.097e-6 | 9.822e-2 | 0 differing | 1.304e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -714,6 +715,18 @@ baseline. Logs: `/tmp/spec-d/gates-T3-attention`.
 arithmetic changed, `spec_d_gates.sh T3-fix decode`): all seven decode gates
 passed with every figure equal to T3-attention's to the printed digit. Logs:
 `/tmp/spec-d/gates-T3-fix`.
+
+`T4-controllers` (two-dispatch controllers, mainline's controllers narrowed to
+BF16 at load, `spec_d_gates.sh T4-controllers all`): all ten gates passed at
+their unchanged thresholds, with 0 tokens differing from llama.cpp and no
+argmax flips against the Unsloth scalar; the mainline decode test printed
+`controllers narrowed to BF16 at load: 144`. The decode-vs-scalar figures move
+with the new down-dot order (mainline worst step logits 1.344e-6 to 1.525e-6,
+K/V/conv 3.165e-6 to 3.156e-6; Unsloth 1.344e-6 to 1.304e-6 and 2.147e-6 to
+2.097e-6; the decode test's own truncate(70) replay 4.744e-7 to 5.161e-7). The
+llama.cpp top-32 figure, Unsloth vs mainline, the session truncation figures
+and the three prefill gates (the prefill runs its controllers on candle, not
+these kernels) read as at T3. Logs: `/tmp/spec-d/gates-T4-controllers`.
 
 ### Spec D speed log
 
@@ -914,3 +927,80 @@ scalar worst logits 5.576e-6 to 8.783e-6 (gate 1.2e-5), its K/V and conv
 5.882e-6 to 3.719e-6; q8_0 1.268e-6 to 1.039e-6 (gate 2.5e-6); prefill then
 decode worst step 5.204e-6 to 5.154e-6 (gate 8.0e-6); truncate 8.848e-7 to
 7.506e-7 (gate 2.0e-6).
+
+#### T4-controllers: two-dispatch controllers, mainline's controllers as BF16, A/B
+
+Each controller is now two dispatches over any number of tokens:
+`ik_ctrl_down_*` (one threadgroup of 256 per rank row and token) forms both
+inverse RMS norms in `ik_rms_norm`'s order and the down dot over the 256
+threads into the rank-wide gate, and `ik_ctrl_up_*` (one simdgroup per
+channel) forms the gain and forget projections and the mix in llama.cpp's
+order with precise tanh. It replaces two `ik_rms_norm`, three matvecs and
+`ik_control_mix` (six dispatches). A block of tokens gives the bits of one
+call per token (`control_over_tokens_equals_one_call_per_token`, F32, BF16
+and `Q8_0`). The down kernel follows down's type and the up kernel the type
+gain and forget share, so the tiny `Q8_0` model (a `Q8_0` down over F32 gain
+and forget, its rank 2 not being whole blocks) still runs
+(`control_takes_a_q8_down_under_f32_gain_and_forget`).
+
+Mainline's F32 controllers are narrowed to BF16 at load when every value is
+exactly BF16 (`quant::bf16_exact`, `DevModel::ctrl_bf16`); otherwise they stay
+F32. On the real file all 144 are narrowed (the decode test prints
+`controllers narrowed to BF16 at load: 144` and asserts it), so mainline now
+reads the controllers through the BF16 kernels, as the Unsloth file does: 96
+controller calls per step at 4 x 2304 x 64 values each, 226.5 MB per step as
+F32 and 113.2 MB as BF16. A one-off script compared the narrowed bytes of
+every mainline controller tensor with the Unsloth file's BF16 tensor of the
+same controller (`blk.L.loop_{q,k,v,ffn}_ctrl_*` against
+`blk.L.loop_{attn,k,v,mlp}_*`): 144 of 144 byte-equal, as the value test
+`unsloth_loop_tensors_equal_mainline_bit_for_bit` implies. The tiny-model test
+`narrowed_controllers_decode_bit_for_bit_like_the_f32_ones` checks that the
+narrowed graph's logits equal the unnarrowed graph's bit for bit over 12
+steps.
+
+The old (4ada5c2) and new release `bench` binaries ran back to back under
+heavy load: load average 5.7 to 8.6, unrelated `rustc` (up to 354% CPU) and
+test processes (up to 258%) running throughout, and the idle Unsloth Studio
+`llama-server` (pid 50933) still holding the Unsloth file. Relative figures
+under load, not speed claims. Logs: `/tmp/spec-d/ab-T4-controllers`.
+
+**Kernel share** (`spec_d_prof.sh`'s setting: 64 decode steps after a 256-token
+prompt, one run per binary):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| `d control` per step (ms) | 5.58 | 1.83 | 6.58 | 1.79 |
+| per call (us) | rms 3.76, `ik_mv_f32` 15.92, mix 2.89 | down 13.16, up 5.87 | rms 4.82, `ik_mv_bf16` 18.42, mix 3.60 | down 12.97, up 5.65 |
+| sum of decode dispatches per step (ms) | 26.16 | 24.33 | 39.38 | 32.49 |
+
+`d control` falls by 3.75 ms (M) and 4.79 ms (U) per step, against the
+baseline's 5.6 ms. Mainline's controller kernels now take as long as
+Unsloth's, its weights being the same BF16 bytes.
+
+**Decode** (`INKLING_BENCH_WINDOW=64 bench <file> 25 256`, three runs per
+binary interleaved, median):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| decode tok/s (256 steps) | 30.67 | 29.67 | 24.61 | 26.28 |
+| ms per step at pos 89 | 28.5 | 26.8 | 37.8 | 33.9 |
+| ms per step at pos 281 | 32.1 | 29.6 | 41.8 | 38.5 |
+| runs (tok/s) | 30.16, 31.63, 30.67 | 26.81, 34.95, 29.67 | 24.98, 24.61, 22.85 | 27.17, 26.28, 24.13 |
+
+Under this load the wall clock cannot resolve a 3.75 ms per step change on
+mainline: its new runs spread from 26.8 to 35.0 tok/s and beat the old run
+next to them in one round of three, and its tok/s median sits below the old
+one while its median step times at both positions sit below the old ones.
+Unsloth's new runs beat the old run next to them in all three rounds. The GPU-timed
+table above is the reliable figure; rerun on an idle machine before any claim.
+
+**Tolerance** (Step 6). Five runs of the controller tests gave the same
+figures each time: worst 1.813e-6 (`ctrl_main`: BF16, rank 64, gains x4, in
+place; Spec B's rms + matvec path measured 1.932e-6 on the same case),
+`ctrl_wide` 1.726e-6, the others 1.2e-8 to 9.3e-7; `TOL_CTRL` 4.0e-6 becomes
+3.6e-6. Every controller mutation misses by more than 900x the gate (the
+closest, simdgroup 7 dropped from the norms, 3.452e-3; the message half
+normed by cur's inverse 2.698e-3). The tiny-model gates (unchanged
+thresholds) before and after: f32 graph vs scalar 8.783e-6 and 3.719e-6 at
+both; q8_0 1.039e-6 to 9.943e-7 (K/V 6.786e-7 to 6.532e-7); prefill then
+decode worst step 5.154e-6 at both; truncate 7.506e-7 at both.

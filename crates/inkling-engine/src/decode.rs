@@ -228,7 +228,7 @@ impl DecodeGraph {
             msgs: z(4 * h)?,
             mixed: z(3 * h)?,
             in3: z(3 * h)?,
-            ctrl: CtrlScratch::new(dev, h, c.gate_rank)?,
+            ctrl: CtrlScratch::new(dev, c.gate_rank, 1)?,
             q: z(q_w)?,
             kraw: z(kv_w)?,
             vraw: z(kv_w)?,
@@ -279,6 +279,12 @@ impl DecodeGraph {
             #[cfg(test)]
             mutation: Mutex::new(None),
         })
+    }
+
+    /// How many controller projections the loader narrowed to BF16.
+    #[must_use]
+    pub fn ctrl_narrowed(&self) -> usize {
+        self.model.ctrl_bf16
     }
 
     /// Whether the weights sit on the whole-file no-copy buffer.
@@ -653,6 +659,7 @@ impl DecodeGraph {
                     row(&s.msgs, j, h),
                     row(&s.in3, j, h),
                     h,
+                    1,
                 )?;
             }
         }
@@ -895,6 +902,7 @@ impl DecodeGraph {
                 row(&s.msgs, m_row, h),
                 (&s.h, 0),
                 h,
+                1,
             )?;
         }
         prof::set_scope("d norms");

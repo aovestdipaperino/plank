@@ -27,7 +27,7 @@ use crate::layout::{
     Ctrl, Global, LayerTensor, LoopPart, expert_scale_name, global_name, loop_ctrl_name, name,
 };
 use crate::loops::message_queries;
-use crate::quant::{GGML_F32, GGML_NVFP4};
+use crate::quant::{GGML_BF16, GGML_F32, GGML_NVFP4, bf16_exact};
 use crate::reflayer0::{GgufSource, WeightSource};
 use crate::weights::expected_dims;
 use crate::{Result, err};
@@ -92,6 +92,9 @@ pub struct DevModel {
     /// Whether the tensors were bound to the whole-file no-copy buffer
     /// (else each was copied into a buffer of its own).
     pub no_copy: bool,
+    /// Controller projections narrowed from F32 to BF16 at load (losslessly;
+    /// `quant::bf16_exact`).
+    pub ctrl_bf16: usize,
 }
 
 struct Binder<'a> {
@@ -99,6 +102,8 @@ struct Binder<'a> {
     src: GgufSource<'a>,
     dev: &'a MetalDevice,
     whole: Option<Arc<Buffer>>,
+    /// Whether [`Self::ctrl_mat`] narrows exactly-BF16 F32 controllers.
+    narrow: bool,
 }
 
 impl Binder<'_> {
@@ -132,6 +137,31 @@ impl Binder<'_> {
             ty,
             cols,
             rows,
+        })
+    }
+
+    /// A controller projection: as [`Self::mat`], except that an F32 tensor
+    /// whose every value is exactly BF16 (mainline's controllers) is
+    /// narrowed into a BF16 buffer of its own, half the bytes for the same
+    /// values. Returns whether it was narrowed.
+    fn ctrl_mat(&self, n: &str, want: &[u64]) -> Result<(DevMat, bool)> {
+        let m = self.mat(n, want)?;
+        if !self.narrow || m.ty != GGML_F32 {
+            return Ok((m, false));
+        }
+        let (bytes, _, _) = self.src.info(n)?;
+        Ok(match bf16_exact(bytes) {
+            Some(b) => (
+                DevMat {
+                    buf: shared_bytes(self.dev, &b)?,
+                    off: 0,
+                    ty: GGML_BF16,
+                    cols: m.cols,
+                    rows: m.rows,
+                },
+                true,
+            ),
+            None => (m, false),
         })
     }
 
@@ -188,7 +218,18 @@ impl DevModel {
     /// # Errors
     /// A missing tensor, an unexpected type or shape, or a device failure.
     pub fn new(file: &GgufFile, cfg: &InklingConfig, dev: &MetalDevice) -> Result<Self> {
-        Self::bind(file, cfg, dev, file_buffer(dev, file.mapped_file())?)
+        Self::bind(file, cfg, dev, file_buffer(dev, file.mapped_file())?, true)
+    }
+
+    /// [`Self::new`] without narrowing the controllers, for the test that
+    /// shows the narrowing changes no bit.
+    #[cfg(test)]
+    pub(crate) fn new_unnarrowed(
+        file: &GgufFile,
+        cfg: &InklingConfig,
+        dev: &MetalDevice,
+    ) -> Result<Self> {
+        Self::bind(file, cfg, dev, file_buffer(dev, file.mapped_file())?, false)
     }
 
     /// [`Self::new`] with every tensor copied into a buffer of its own, the
@@ -197,7 +238,7 @@ impl DevModel {
     /// # Errors
     /// As [`Self::new`].
     pub fn new_copied(file: &GgufFile, cfg: &InklingConfig, dev: &MetalDevice) -> Result<Self> {
-        Self::bind(file, cfg, dev, None)
+        Self::bind(file, cfg, dev, None, true)
     }
 
     #[expect(clippy::too_many_lines, reason = "one binding per tensor")]
@@ -206,6 +247,7 @@ impl DevModel {
         cfg: &InklingConfig,
         dev: &MetalDevice,
         whole: Option<Arc<Buffer>>,
+        narrow: bool,
     ) -> Result<Self> {
         use LayerTensor as T;
         let no_copy = whole.is_some();
@@ -214,7 +256,9 @@ impl DevModel {
             src: GgufSource::new(file),
             dev,
             whole,
+            narrow,
         };
+        let mut ctrl_bf16 = 0usize;
         let l = cfg.layout;
         let (h, r) = (cfg.hidden as u64, cfg.gate_rank as u64);
         let mut layers = Vec::with_capacity(cfg.physical_layers);
@@ -238,17 +282,20 @@ impl DevModel {
                 ]
             };
             let ctrl = if (cfg.loop_start..cfg.loop_end).contains(&i) {
-                let mats = Ctrl::ALL
-                    .iter()
-                    .map(|c| {
-                        let part = |p| loop_ctrl_name(l, i, *c, p);
-                        Ok(CtrlMats {
-                            down: b.mat(&part(LoopPart::Down), &[2 * h, r])?,
-                            gain: b.mat(&part(LoopPart::Gain), &[r, h])?,
-                            forget: b.mat(&part(LoopPart::Forget), &[r, h])?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut mats = Vec::with_capacity(Ctrl::ALL.len());
+                for c in Ctrl::ALL {
+                    let part = |p| loop_ctrl_name(l, i, c, p);
+                    let mut mat = |p: LoopPart, want: &[u64]| -> Result<DevMat> {
+                        let (m, narrowed) = b.ctrl_mat(&part(p), want)?;
+                        ctrl_bf16 += usize::from(narrowed);
+                        Ok(m)
+                    };
+                    mats.push(CtrlMats {
+                        down: mat(LoopPart::Down, &[2 * h, r])?,
+                        gain: mat(LoopPart::Gain, &[r, h])?,
+                        forget: mat(LoopPart::Forget, &[r, h])?,
+                    });
+                }
                 let q = message_queries(cfg, &b.src, i)?.concat();
                 if q.len() != 4 * cfg.hidden {
                     return Err(err(format!(
@@ -322,6 +369,7 @@ impl DevModel {
             out_res_query: b.vec(global_name(Global::OutputResQuery), &[h])?,
             output: b.mat(global_name(Global::Output), &[h, cfg.vocab_padded as u64])?,
             no_copy,
+            ctrl_bf16,
         })
     }
 }
@@ -346,6 +394,7 @@ pub(crate) fn bind_experts(
         src: GgufSource::new(file),
         dev,
         whole: file_buffer(dev, file.mapped_file())?,
+        narrow: false,
     };
     (0..cfg.physical_layers)
         .map(|i| {
@@ -442,5 +491,59 @@ mod tests {
         assert!(tensor_at(&t.to_dtype(DType::F16).unwrap()).is_err(), "f16");
         let cpu = Tensor::zeros((2, 2), DType::F32, &candle_core::Device::Cpu).unwrap();
         assert!(tensor_at(&cpu).is_err(), "on the CPU");
+    }
+
+    /// A tiny model whose controller weights are exactly BF16 values (as
+    /// mainline's F32 controllers are): the loader narrows them, and the
+    /// graph's logits are bit-identical to the unnarrowed model's.
+    #[test]
+    fn narrowed_controllers_decode_bit_for_bit_like_the_f32_ones() {
+        use crate::decode::DecodeGraph;
+        use crate::prefill::DevState;
+        use crate::reflayer0::{GgufSource, embed_rows};
+        let Some(g) = Gpu::new() else { return };
+        let c = tiny_model_cfg();
+        let mut s = synth_model(&c);
+        for layer in c.loop_start..c.loop_end {
+            for (n, dims) in crate::weights::loop_tensors(&c, layer) {
+                if n.contains("ctrl") {
+                    let dims: Vec<usize> =
+                        dims.iter().map(|d| usize::try_from(*d).unwrap()).collect();
+                    let v: Vec<f32> = s.t[&n]
+                        .1
+                        .iter()
+                        .map(|x| f32::from_bits(x.to_bits() & 0xffff_0000))
+                        .collect();
+                    s.set(&n, &dims, v);
+                }
+            }
+        }
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let narrowed = DevModel::new(&file, &c, &g.dev).unwrap();
+        assert_eq!(narrowed.ctrl_bf16, 3 * 4 * (c.loop_end - c.loop_start));
+        let plain = DevModel::new_unnarrowed(&file, &c, &g.dev).unwrap();
+        assert_eq!(plain.ctrl_bf16, 0);
+        let cdev = candle_core::Device::Metal(g.dev.clone());
+        let run = |m: DevModel| {
+            let graph = DecodeGraph::new(&c, m, &g.dev, 32).unwrap();
+            let mut st = DevState::new(&c, 32, &cdev).unwrap();
+            let src = GgufSource::new(&file);
+            (0..12i32)
+                .map(|t| {
+                    let row = embed_rows(&c, &src, &[t % 10]).unwrap().pop().unwrap();
+                    graph
+                        .step(&mut st, &row)
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(narrowed), run(plain));
+        // the synthetic F32 controllers of every other test are not exact:
+        // they stay F32
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        assert_eq!(DevModel::new(&file, &c, &g.dev).unwrap().ctrl_bf16, 0);
     }
 }

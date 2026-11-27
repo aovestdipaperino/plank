@@ -41,7 +41,12 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_ew", 256),
     ("ik_attn_decode", 256),
     ("ik_mix", 256),
-    ("ik_control_mix", 256),
+    ("ik_ctrl_down_f32", 256),
+    ("ik_ctrl_down_bf16", 256),
+    ("ik_ctrl_down_q8", 256),
+    ("ik_ctrl_up_f32", 256),
+    ("ik_ctrl_up_bf16", 256),
+    ("ik_ctrl_up_q8", 256),
     ("ik_route", 32),
     ("ik_route_serial", 32),
     ("ik_moe_q8_gate_up", 32),
@@ -1509,29 +1514,26 @@ pub struct CtrlMats {
     pub forget: DevMat,
 }
 
-/// Scratch for one `control`: the normed concat (`2*hidden`), the
-/// rank-wide gate (`rank`), and the gain and forget pre-activations
-/// (`hidden` each). One scratch serves any number of serial `control`s.
+/// Scratch for [`control`]: the rank-wide gate of each of up to
+/// `max_tokens` tokens. One scratch serves any number of serial controls.
 #[derive(Debug)]
 pub struct CtrlScratch {
-    pub cat: Buffer,
     pub g: Buffer,
-    pub gp: Buffer,
-    pub fp: Buffer,
+    pub rank: usize,
+    pub max_tokens: usize,
 }
 
 impl CtrlScratch {
     /// # Errors
     /// A size that overflows, or an allocation failure.
-    pub fn new(dev: &MetalDevice, hidden: usize, rank: usize) -> Result<Self> {
-        let cat = hidden
-            .checked_mul(2)
-            .ok_or_else(|| err("control scratch: 2 x hidden overflows"))?;
+    pub fn new(dev: &MetalDevice, rank: usize, max_tokens: usize) -> Result<Self> {
+        let n = rank
+            .checked_mul(max_tokens)
+            .ok_or_else(|| err("control scratch: rank x tokens overflows"))?;
         Ok(Self {
-            cat: zeros_f32(dev, cat)?,
-            g: zeros_f32(dev, rank)?,
-            gp: zeros_f32(dev, hidden)?,
-            fp: zeros_f32(dev, hidden)?,
+            g: zeros_f32(dev, n)?,
+            rank,
+            max_tokens,
         })
     }
 }
@@ -1556,20 +1558,40 @@ fn bytes_overlap(a: At<'_>, an: usize, b: At<'_>, bn: usize) -> bool {
         && b.1 < a.1.saturating_add(an)
 }
 
-/// `out = control(cur, msg)` (llama.cpp `control`): `concat(rms(cur),
-/// rms(msg))` (eps 1e-6) into `s.cat`, the down projection into `s.g`, the
-/// gain and forget projections into `s.gp` and `s.fp`, then
-/// `out = (cur - tanh(fp) * cur) + tanh(gp) * msg`. `cur`, `msg` and `out`
-/// hold `hidden` floats; `out` may be exactly `cur`.
+/// Mirrors `IkCtrl` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkCtrl {
+    hidden: u32,
+    rank: u32,
+    down_rb: u32,
+    up_rb: u32,
+    eps: f32,
+}
+
+/// `out[t] = control(cur[t], msg[t])` (llama.cpp `control`) for `tokens`
+/// rows of `hidden`, in two dispatches: `ik_ctrl_down_*` forms
+/// `g = down . concat(rms(cur), rms(msg))` (eps 1e-6, the norms in
+/// `ik_rms_norm`'s order) into `s.g`, then `ik_ctrl_up_*` forms the gain and
+/// forget projections and `out = (cur - tanh(fp) * cur) + tanh(gp) * msg`.
+/// `out` may be exactly `cur`. Each weight is F32, BF16 or `Q8_0` with
+/// whole blocks per row; gain and forget share one type, which may differ
+/// from down's (a `Q8_0` file whose rank is not whole blocks keeps gain and
+/// forget F32 under a `Q8_0` down).
 ///
 /// # Errors
-/// Weight shapes that do not match `hidden` and one rank (zero rank
-/// included), a weight type without a matvec kernel, a misaligned offset, a
-/// range that runs past its buffer, a scratch buffer overlapping another
-/// scratch buffer, a row, or a weight, `out` overlapping `msg`, a weight or
-/// anything of `cur` but exactly `cur`, or a size that does not fit a u32. A
-/// zero `hidden` encodes nothing.
-#[expect(clippy::too_many_arguments, reason = "weights, scratch and three rows")]
+/// Weight shapes that do not match `hidden` and one nonzero rank, gain and
+/// forget of different types, a type without a kernel, `Q8_0` rows that are
+/// not whole blocks, a misaligned offset, a scratch of another rank or for fewer
+/// tokens, a range that runs past its buffer, the scratch overlapping a
+/// row or a weight, `out` overlapping `msg`, a weight or anything of `cur`
+/// but exactly `cur`, or a size that does not fit a u32. No tokens or a zero
+/// `hidden` encodes nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "weights, scratch, three rows and the shape"
+)]
+#[expect(clippy::too_many_lines, reason = "the checks, then two dispatches")]
 pub fn control(
     k: &Kernels,
     enc: &Enc,
@@ -1579,6 +1601,7 @@ pub fn control(
     msg: At<'_>,
     out: At<'_>,
     hidden: usize,
+    tokens: usize,
 ) -> Result<()> {
     let rank = m.down.rows;
     let two = hidden
@@ -1595,62 +1618,100 @@ pub fn control(
             m.down.rows, m.down.cols, m.gain.rows, m.gain.cols, m.forget.rows, m.forget.cols
         )));
     }
-    span("control cur", cur, hidden)?;
-    span("control msg", msg, hidden)?;
-    span("control out", out, hidden)?;
-    let scratch = [
-        ("control scratch cat", (&s.cat, 0), two),
-        ("control scratch g", (&s.g, 0), rank),
-        ("control scratch gp", (&s.gp, 0), hidden),
-        ("control scratch fp", (&s.fp, 0), hidden),
-    ];
-    for (what, at, n) in scratch {
-        span(what, at, n)?;
+    if m.gain.ty != m.forget.ty {
+        return Err(err(
+            "control: the gain and forget projections must share one type",
+        ));
     }
-    no_overlap("control out", out, hidden, cur, hidden, true)?;
-    no_overlap("control out", out, hidden, msg, hidden, false)?;
-    for (i, (what, at, n)) in scratch.iter().enumerate() {
-        for (_, other, on) in &scratch[i + 1..] {
-            no_overlap(what, *at, *n, *other, *on, false)?;
+    // one projection's kernel (of its F32, BF16 and Q8_0 names), after its
+    // row and offset checks
+    let kernel = |w: &DevMat, names: [&'static str; 3], cols: usize| -> Result<&'static str> {
+        let name = match w.ty {
+            GGML_F32 => names[0],
+            GGML_BF16 => names[1],
+            GGML_Q8_0 if cols.is_multiple_of(32) => names[2],
+            GGML_Q8_0 => return Err(err("control: Q8_0 rows must be whole blocks of 32")),
+            t => {
+                return Err(err(format!(
+                    "control: no controller kernel for ggml type {t}"
+                )));
+            }
+        };
+        if !w.off.is_multiple_of(if w.ty == GGML_F32 { 4 } else { 2 }) {
+            return Err(err("control: a weight offset is not aligned"));
         }
-        for (row, rn) in [(cur, hidden), (msg, hidden), (out, hidden)] {
-            no_overlap(what, *at, *n, row, rn, false)?;
-        }
+        Ok(name)
+    };
+    let up = ["ik_ctrl_up_f32", "ik_ctrl_up_bf16", "ik_ctrl_up_q8"];
+    let down_k = kernel(
+        &m.down,
+        ["ik_ctrl_down_f32", "ik_ctrl_down_bf16", "ik_ctrl_down_q8"],
+        two,
+    )?;
+    let up_k = kernel(&m.gain, up, rank)?;
+    kernel(&m.forget, up, rank)?;
+    // the scratch first: a call for more tokens than it holds names it,
+    // not the row that would also overrun
+    if s.rank != rank || tokens > s.max_tokens {
+        return Err(err(format!(
+            "control: a scratch of rank {} for {} tokens cannot hold rank {rank} for {tokens}",
+            s.rank, s.max_tokens
+        )));
     }
-    // the written ranges (scratch and out) against the weights, in bytes
-    let written = scratch
-        .iter()
-        .map(|(what, at, n)| (*what, *at, n * 4))
-        .chain(std::iter::once(("control out", out, hidden * 4)));
-    let mut weights = Vec::with_capacity(3);
+    let big = || err("control: sizes overflow");
+    let n = tokens.checked_mul(hidden).ok_or_else(big)?;
+    let gn = tokens.checked_mul(rank).ok_or_else(big)?;
+    span("control cur", cur, n)?;
+    span("control msg", msg, n)?;
+    span("control out", out, n)?;
+    span("control scratch g", (&s.g, 0), gn)?;
+    no_overlap("control out", out, n, cur, n, true)?;
+    no_overlap("control out", out, n, msg, n, false)?;
+    for (row, rn) in [(cur, n), (msg, n), (out, n)] {
+        no_overlap("control scratch g", (&s.g, 0), gn, row, rn, false)?;
+    }
     for w in [&m.down, &m.gain, &m.forget] {
-        weights.push(((&w.buf, w.off), weight_bytes(w)?));
-    }
-    for (what, at, n) in written {
-        for (wat, wn) in &weights {
-            if bytes_overlap(at, n, *wat, *wn) {
+        let wn = weight_bytes(w)?;
+        for (what, at, bytes) in [
+            ("control scratch g", (&s.g, 0), gn * 4),
+            ("control out", out, n * 4),
+        ] {
+            if bytes_overlap(at, bytes, (&w.buf, w.off), wn) {
                 return Err(err(format!("{what}: the output overlaps a weight")));
             }
         }
     }
-    let n = u32_of(hidden)?;
+    let row_bytes = |w: &DevMat| -> Result<u32> {
+        u32_of(usize::try_from(tensor_len(w.ty, w.cols as u64)?).map_err(|_| big())?)
+    };
+    let args = IkCtrl {
+        hidden: u32_of(hidden)?,
+        rank: u32_of(rank)?,
+        down_rb: row_bytes(&m.down)?,
+        up_rb: row_bytes(&m.gain)?,
+        eps: 1e-6,
+    };
     u32_of(two)?;
-    if hidden == 0 {
+    u32_of(n)?;
+    if hidden == 0 || tokens == 0 {
         return Ok(());
     }
-    rms_norm(k, enc, cur, None, (&s.cat, 0), hidden, 1, 1e-6)?;
-    rms_norm(k, enc, msg, None, (&s.cat, hidden * 4), hidden, 1, 1e-6)?;
-    matvec(k, enc, &m.down, (&s.cat, 0), (&s.g, 0), 1)?;
-    matvec(k, enc, &m.gain, (&s.g, 0), (&s.gp, 0), 1)?;
-    matvec(k, enc, &m.forget, (&s.g, 0), (&s.fp, 0), 1)?;
-    enc.pipeline(k.get("ik_control_mix")?);
-    enc.buffer(0, cur.0, cur.1)?;
-    enc.buffer(1, msg.0, msg.1)?;
-    enc.buffer(2, &s.gp, 0)?;
-    enc.buffer(3, &s.fp, 0)?;
-    enc.buffer(4, out.0, out.1)?;
-    enc.bytes(5, &n);
-    enc.dispatch(grid(hidden.div_ceil(ROW_THREADS), 1), grid(ROW_THREADS, 1));
+    enc.pipeline(k.get(down_k)?);
+    enc.buffer(0, &m.down.buf, m.down.off)?;
+    enc.buffer(1, cur.0, cur.1)?;
+    enc.buffer(2, msg.0, msg.1)?;
+    enc.buffer(3, &s.g, 0)?;
+    enc.bytes(4, &args);
+    enc.dispatch(grid(rank, tokens), grid(ROW_THREADS, 1));
+    enc.pipeline(k.get(up_k)?);
+    enc.buffer(0, &m.gain.buf, m.gain.off)?;
+    enc.buffer(1, &m.forget.buf, m.forget.off)?;
+    enc.buffer(2, &s.g, 0)?;
+    enc.buffer(3, cur.0, cur.1)?;
+    enc.buffer(4, msg.0, msg.1)?;
+    enc.buffer(5, out.0, out.1)?;
+    enc.bytes(6, &args);
+    enc.dispatch(grid(hidden.div_ceil(8), tokens), grid(ROW_THREADS, 1));
     Ok(())
 }
 
@@ -4311,12 +4372,14 @@ pub(crate) mod tests {
     /// 2.836e-6 (5 states, 4 queries, hidden 999; the scalar reference is
     /// 8.656e-6 off there) on one Apple GPU (M5 Max), 2026-11-26; gate ~2x.
     const TOL_MIX_F64_SHARP: f64 = 6.0e-6;
-    /// Measured at most 1.932e-6 (bf16, rank 64, gains x4: pre-activations
-    /// in the hundreds, so the f32 rounding of the rank-wide gate is
-    /// amplified by the gain rows where a pre-activation crosses zero;
-    /// unsaturated gains measure ~2e-7) on one Apple GPU (M5 Max),
-    /// 2026-11-26; gate ~2x.
-    const TOL_CTRL: f64 = 4.0e-6;
+    /// Measured 1.813e-6 (`ctrl_main`: bf16, rank 64, gains x4, where
+    /// pre-activations in the hundreds amplify the f32 rounding of the
+    /// rank-wide gate wherever one crosses zero; `ctrl_wide` 1.726e-6,
+    /// unsaturated gains ~2e-7) over five runs, identical each time, on one
+    /// Apple GPU (M5 Max), 2026-11-27, with the Spec D two-dispatch
+    /// controller (the down dot over 256 threads; Spec B's rms + matvec
+    /// path measured 1.932e-6); gate ~2x.
+    const TOL_CTRL: f64 = 3.6e-6;
 
     /// The scalar mix of each of `tokens` tokens (`n` states of `hid` each,
     /// token-major) against every query.
@@ -4753,7 +4816,7 @@ pub(crate) mod tests {
             gain: dev_mat(g, ty, &c.gain, rank, hid, woff),
             forget: dev_mat(g, ty, &c.forget, rank, hid, woff),
         };
-        let s = CtrlScratch::new(&g.dev, hid, rank).unwrap();
+        let s = CtrlScratch::new(&g.dev, rank, 1).unwrap();
         let (cb, mb) = (padded(g, &c.cur, off), padded(g, &c.msg, off + 1));
         let ob = padded(g, &vec![0.0; c.cur.len()], off + 2);
         let (ob_at, ob_off) = if in_place { (&cb, off) } else { (&ob, off + 2) };
@@ -4768,6 +4831,7 @@ pub(crate) mod tests {
                     (&mb, (off + 1 + t * hid) * 4),
                     (ob_at, (ob_off + t * hid) * 4),
                     hid,
+                    1,
                 )?;
             }
             Ok(())
@@ -4830,6 +4894,107 @@ pub(crate) mod tests {
         )
     }
 
+    /// Hidden 2304, rank 64, f32, inputs large enough that every
+    /// simdgroup's partials matter in both reductions.
+    fn ctrl_wide(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        run_ctrl(
+            g,
+            &ctrl_case(2304, 64, 2, 99, 1.0, 3.0),
+            GGML_F32,
+            2,
+            0,
+            false,
+        )
+    }
+
+    /// `tokens` rows in one `control` give the bits of one call per row.
+    #[test]
+    fn control_over_tokens_equals_one_call_per_token() {
+        let Some(g) = Gpu::new() else { return };
+        for ty in [GGML_F32, GGML_BF16, GGML_Q8_0] {
+            let c = ctrl_case(2304, 64, 5, 160, 1.0, 1.0);
+            let (hid, rank) = (c.hid, c.rank);
+            let m = CtrlMats {
+                down: dev_mat(&g, ty, &c.down, 2 * hid, rank, 0),
+                gain: dev_mat(&g, ty, &c.gain, rank, hid, 0),
+                forget: dev_mat(&g, ty, &c.forget, rank, hid, 0),
+            };
+            let s = CtrlScratch::new(&g.dev, rank, 5).unwrap();
+            let (cb, mb) = (
+                shared_f32(&g.dev, &c.cur).unwrap(),
+                shared_f32(&g.dev, &c.msg).unwrap(),
+            );
+            let (ob, ob1) = (
+                zeros_f32(&g.dev, 5 * hid).unwrap(),
+                zeros_f32(&g.dev, 5 * hid).unwrap(),
+            );
+            g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&ob, 0), hid, 5))
+                .unwrap();
+            g.q.run(|e| {
+                for t in 0..5 {
+                    let o = t * hid * 4;
+                    control(&g.k, e, &m, &s, (&cb, o), (&mb, o), (&ob1, o), hid, 1)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let bits = |b: &Buffer| {
+                read_f32(b, 0, 5 * hid)
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(bits(&ob), bits(&ob1), "type {ty}");
+        }
+    }
+
+    /// A `Q8_0` down under F32 gain and forget (the tiny `Q8_0` model's
+    /// controllers: its rank 2 is not whole blocks), several tokens in one
+    /// call, against the scalar controller on the same weights.
+    #[test]
+    fn control_takes_a_q8_down_under_f32_gain_and_forget() {
+        let Some(g) = Gpu::new() else { return };
+        for (hid, rank) in [(64usize, 2usize), (2304, 64)] {
+            let c = ctrl_case(hid, rank, 3, 170 + rank as u64, 1.0, 1.0);
+            let m = CtrlMats {
+                down: dev_mat(&g, GGML_Q8_0, &c.down, 2 * hid, rank, 2),
+                gain: dev_mat(&g, GGML_F32, &c.gain, rank, hid, 4),
+                forget: dev_mat(&g, GGML_F32, &c.forget, rank, hid, 0),
+            };
+            let dd = read_rows(&enc_w(GGML_Q8_0, &c.down), GGML_Q8_0, 2 * hid, 0..rank).unwrap();
+            let want: Vec<f32> = c
+                .cur
+                .chunks(hid)
+                .zip(c.msg.chunks(hid))
+                .flat_map(|(cur, msg)| {
+                    let gv =
+                        host_matvec(&dd, rank, 2 * hid, &crate::refops::control_input(cur, msg));
+                    crate::refops::control_mix(
+                        cur,
+                        msg,
+                        &host_matvec(&c.gain, hid, rank, &gv),
+                        &host_matvec(&c.forget, hid, rank, &gv),
+                    )
+                })
+                .collect();
+            let s = CtrlScratch::new(&g.dev, rank, 3).unwrap();
+            let (cb, mb) = (
+                shared_f32(&g.dev, &c.cur).unwrap(),
+                shared_f32(&g.dev, &c.msg).unwrap(),
+            );
+            g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&cb, 0), hid, 3))
+                .unwrap();
+            let got = read_f32(&cb, 0, 3 * hid).unwrap();
+            check(
+                &format!("control q8 down, f32 gain and forget, hid {hid} rank {rank}"),
+                &got,
+                &want,
+                TOL_CTRL,
+            );
+        }
+    }
+
     #[test]
     fn control_matches_the_scalar_controller_in_f32_and_bf16() {
         let Some(g) = Gpu::new() else { return };
@@ -4871,12 +5036,12 @@ pub(crate) mod tests {
                     gain: mat(&bg, rank, hid),
                     forget: mat(&bf, rank, hid),
                 };
-                let s = CtrlScratch::new(&g.dev, hid, rank).unwrap();
+                let s = CtrlScratch::new(&g.dev, rank, 1).unwrap();
                 let (cb, mb) = (
                     shared_f32(&g.dev, &cur).unwrap(),
                     shared_f32(&g.dev, &msg).unwrap(),
                 );
-                g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&cb, 0), hid))
+                g.q.run(|e| control(&g.k, e, &m, &s, (&cb, 0), (&mb, 0), (&cb, 0), hid, 1))
                     .unwrap();
                 read_f32(&cb, 0, hid).unwrap()
             };
@@ -4905,6 +5070,8 @@ pub(crate) mod tests {
         check("control main bf16 rank 64 in place", &got, &want, TOL_CTRL);
         let (got, want) = ctrl_soft(&g);
         check("control unsaturated f32", &got, &want, TOL_CTRL);
+        let (got, want) = ctrl_wide(&g);
+        check("control wide f32", &got, &want, TOL_CTRL);
         for (hid, rank, ty, gs, in_place) in [
             (2304usize, 64usize, GGML_Q8_0, 4.0f32, false),
             (2304, 64, GGML_Q8_0, 0.01, true),
@@ -4937,6 +5104,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines, reason = "one setup, every refusal")]
     fn control_rejects_bad_shapes_ranges_and_overlaps() {
         let Some(g) = Gpu::new() else { return };
         // hidden 8, rank 4: down 4 x 16, gain/forget 8 x 4
@@ -4953,15 +5121,15 @@ pub(crate) mod tests {
             gain: w(rank, hid),
             forget: w(rank, hid),
         };
-        let s = CtrlScratch::new(&g.dev, hid, rank).unwrap();
-        let (c, m, o) = (buf(&g, 8), buf(&g, 8), buf(&g, 8));
-        let run = |mats: &CtrlMats, s: &CtrlScratch, c: At<'_>, m: At<'_>, o: At<'_>, hid| {
-            g.q.run(|e| control(&g.k, e, mats, s, c, m, o, hid))
-        };
+        let s = CtrlScratch::new(&g.dev, rank, 2).unwrap();
+        let (c, m, o) = (buf(&g, 16), buf(&g, 16), buf(&g, 16));
+        let run =
+            |mats: &CtrlMats, s: &CtrlScratch, c: At<'_>, m: At<'_>, o: At<'_>, hid, tokens| {
+                g.q.run(|e| control(&g.k, e, mats, s, c, m, o, hid, tokens))
+            };
         let e = |r: Result<()>| r.unwrap_err().0;
-        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), hid).is_ok());
-        assert!(run(&good, &s, (&c, 0), (&m, 0), (&c, 0), hid).is_ok());
-        // shapes
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), hid, 2).is_ok());
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&c, 0), hid, 2).is_ok());
         for bad in [
             CtrlMats {
                 down: w(2 * hid, 0),
@@ -4980,66 +5148,90 @@ pub(crate) mod tests {
                 ..good.clone()
             },
         ] {
-            assert!(e(run(&bad, &s, (&c, 0), (&m, 0), (&o, 0), hid)).contains("shapes"));
+            assert!(e(run(&bad, &s, (&c, 0), (&m, 0), (&o, 0), hid, 1)).contains("shapes"));
         }
+        let mixed = CtrlMats {
+            gain: DevMat {
+                ty: GGML_BF16,
+                ..w(rank, hid)
+            },
+            ..good.clone()
+        };
+        assert!(e(run(&mixed, &s, (&c, 0), (&m, 0), (&o, 0), hid, 1)).contains("one type"));
         let q8 = CtrlMats {
             down: DevMat {
                 ty: GGML_Q8_0,
                 ..w(2 * hid, rank)
             },
-            ..good.clone()
+            gain: DevMat {
+                ty: GGML_Q8_0,
+                ..w(rank, hid)
+            },
+            forget: DevMat {
+                ty: GGML_Q8_0,
+                ..w(rank, hid)
+            },
         };
-        assert!(e(run(&q8, &s, (&c, 0), (&m, 0), (&o, 0), hid)).contains("Q8_0"));
+        assert!(e(run(&q8, &s, (&c, 0), (&m, 0), (&o, 0), hid, 1)).contains("Q8_0"));
         // rows
-        assert!(e(run(&good, &s, (&c, 4), (&m, 0), (&o, 0), hid)).contains("cur"));
-        assert!(e(run(&good, &s, (&c, 0), (&m, 4), (&o, 0), hid)).contains("msg"));
-        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&o, 4), hid)).contains("out"));
-        assert!(e(run(&good, &s, (&c, 2), (&m, 0), (&o, 0), hid)).contains("aligned"));
-        // scratch too small
-        let small = CtrlScratch::new(&g.dev, hid - 1, rank).unwrap();
-        assert!(e(run(&good, &small, (&c, 0), (&m, 0), (&o, 0), hid)).contains("scratch"));
-        let small_g = CtrlScratch::new(&g.dev, hid, rank - 1).unwrap();
-        assert!(e(run(&good, &small_g, (&c, 0), (&m, 0), (&o, 0), hid)).contains("scratch g"));
+        assert!(e(run(&good, &s, (&c, 4), (&m, 0), (&o, 0), hid, 2)).contains("cur"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 4), (&o, 0), hid, 2)).contains("msg"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&o, 4), hid, 2)).contains("out"));
+        assert!(e(run(&good, &s, (&c, 2), (&m, 0), (&o, 0), hid, 1)).contains("aligned"));
+        // scratch of another rank or too few tokens
+        let other = CtrlScratch::new(&g.dev, rank - 1, 2).unwrap();
+        assert!(e(run(&good, &other, (&c, 0), (&m, 0), (&o, 0), hid, 1)).contains("scratch"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), hid, 3)).contains("scratch"));
         // out over msg, partly over cur
-        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&m, 0), hid)).contains("overlap"));
+        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&m, 0), hid, 1)).contains("overlap"));
         let big = buf(&g, 64);
-        assert!(e(run(&good, &s, (&big, 0), (&m, 0), (&big, 4), hid)).contains("overlap"));
-        // scratch over scratch, a row or a weight
-        let shared = |cat: &Buffer, gb: &Buffer, gp: &Buffer, fp: &Buffer| CtrlScratch {
-            cat: cat.clone(),
-            g: gb.clone(),
-            gp: gp.clone(),
-            fp: fp.clone(),
-        };
-        let sc = shared(&s.cat, &s.g, &s.gp, &s.gp);
-        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid)).contains("overlap"));
-        let sc = shared(&s.cat, &s.cat, &s.gp, &s.fp);
-        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid)).contains("overlap"));
+        assert!(e(run(&good, &s, (&big, 0), (&m, 0), (&big, 4), hid, 1)).contains("overlap"));
+        // the scratch over a row or a weight
         for row in ["cur", "msg", "out"] {
-            let sc = shared(&s.cat, &s.g, &big, &s.fp);
+            let sc = CtrlScratch {
+                g: big.clone(),
+                rank,
+                max_tokens: 2,
+            };
             let (cr, mr, or) = match row {
                 "cur" => ((&big, 0), (&m, 0), (&o, 0)),
                 "msg" => ((&c, 0), (&big, 0), (&o, 0)),
                 _ => ((&c, 0), (&m, 0), (&big, 0)),
             };
             assert!(
-                e(run(&good, &sc, cr, mr, or, hid)).contains("overlap"),
-                "gp over {row}"
+                e(run(&good, &sc, cr, mr, or, hid, 1)).contains("overlap"),
+                "g over {row}"
             );
         }
-        let sc = shared(&s.cat, &s.g, &s.gp, &good.forget.buf);
-        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid)).contains("weight"));
-        assert!(e(run(&good, &s, (&c, 0), (&m, 0), (&good.down.buf, 0), hid)).contains("weight"));
-        // zero hidden: nothing written (the shapes still have to agree)
+        let sc = CtrlScratch {
+            g: good.forget.buf.clone(),
+            rank,
+            max_tokens: 2,
+        };
+        assert!(e(run(&good, &sc, (&c, 0), (&m, 0), (&o, 0), hid, 1)).contains("weight"));
+        assert!(
+            e(run(
+                &good,
+                &s,
+                (&c, 0),
+                (&m, 0),
+                (&good.down.buf, 0),
+                hid,
+                1
+            ))
+            .contains("weight")
+        );
+        // zero hidden or zero tokens: nothing written
         let empty = CtrlMats {
             down: w(0, rank),
             gain: w(rank, 0),
             forget: w(rank, 0),
         };
         let o2 = buf(&g, 8);
-        assert!(run(&empty, &s, (&c, 0), (&m, 0), (&o2, 0), 0).is_ok());
+        assert!(run(&empty, &s, (&c, 0), (&m, 0), (&o2, 0), 0, 1).is_ok());
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o2, 0), hid, 0).is_ok());
         assert!(untouched(&o2, 8));
-        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), usize::MAX).is_err());
+        assert!(run(&good, &s, (&c, 0), (&m, 0), (&o, 0), usize::MAX, 1).is_err());
     }
 
     #[test]
@@ -6970,38 +7162,73 @@ pub(crate) mod tests {
             TOL_MIX,
         ),
         (
-            "control: gain and forget swapped",
-            "precise::tanh(fp[i]) * c) + precise::tanh(gp[i]) * msg[i]",
-            "precise::tanh(gp[i]) * c) + precise::tanh(fp[i]) * msg[i]",
+            "ctrl up: gain and forget swapped",
+            "out[at] = (cv - precise::tanh(fv) * cv) + precise::tanh(gv) * msg[at];",
+            "out[at] = (cv - precise::tanh(gv) * cv) + precise::tanh(fv) * msg[at];",
             ctrl_soft,
             TOL_CTRL,
         ),
         (
-            "control: (1 - forget) * cur written as forget * cur",
-            "(c - precise::tanh(fp[i]) * c)",
-            "(precise::tanh(fp[i]) * c)",
-            ctrl_main,
-            TOL_CTRL,
-        ),
-        (
-            "control: tanh dropped from the gain",
-            "+ precise::tanh(gp[i]) * msg[i]",
-            "+ gp[i] * msg[i]",
+            "ctrl up: tanh dropped from the gain",
+            "+ precise::tanh(gv) * msg[at];",
+            "+ gv * msg[at];",
             ctrl_soft,
             TOL_CTRL,
         ),
         (
-            "control: forget on fast-math tanh",
-            "precise::tanh(fp[i]) * c",
-            "tanh(fp[i]) * c",
+            "ctrl up: forget on fast-math tanh",
+            "(cv - precise::tanh(fv) * cv)",
+            "(cv - tanh(fv) * cv)",
             ctrl_huge,
             TOL_CTRL,
         ),
         (
-            "control: msg read as cur",
-            "* msg[i];",
-            "* c;",
+            "ctrl up: (1 - forget) * cur written as forget * cur",
+            "(cv - precise::tanh(fv) * cv)",
+            "(precise::tanh(fv) * cv)",
             ctrl_main,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl up: msg read as cur",
+            "precise::tanh(gv) * msg[at];",
+            "precise::tanh(gv) * cv;",
+            ctrl_main,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl up: the forget projection reads the gain rows",
+            "b += ik_ctrl_w<FMT>(forget, p.up_rb, i, j) * gt[j];",
+            "b += ik_ctrl_w<FMT>(gain, p.up_rb, i, j) * gt[j];",
+            ctrl_main,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl down: the message half normed by cur's inverse",
+            "mt[c - p.hidden] * im",
+            "mt[c - p.hidden] * ic",
+            ctrl_main,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl down: the message half reads the cur half's weights",
+            "acc += ik_ctrl_w<FMT>(w, p.down_rb, r, c) * x;",
+            "acc += ik_ctrl_w<FMT>(w, p.down_rb, r, c % p.hidden) * x;",
+            ctrl_main,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl down: simdgroup 7 dropped from the dot",
+            "for (uint g8 = 0; g8 < 8; ++g8) { s += part[g8]; }",
+            "for (uint g8 = 0; g8 < 7; ++g8) { s += part[g8]; }",
+            ctrl_wide,
+            TOL_CTRL,
+        ),
+        (
+            "ctrl down: simdgroup 7 dropped from the norms",
+            "for (uint g8 = 0; g8 < 8; ++g8) { tot += part[g8]; }",
+            "for (uint g8 = 0; g8 < 7; ++g8) { tot += part[g8]; }",
+            ctrl_wide,
             TOL_CTRL,
         ),
         (

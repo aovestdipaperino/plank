@@ -182,9 +182,56 @@ pub fn quantize_q8_0(x: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Little-endian f32 `bytes` as BF16 bytes when every value is exactly a
+/// BF16 value (its low 16 bits zero), else `None`. Mainline's F32 loop
+/// controllers are all exact (they hold the unsloth file's BF16 values, Spec
+/// B Task 7), so they narrow losslessly to half the bytes.
+#[must_use]
+pub fn bf16_exact(bytes: &[u8]) -> Option<Vec<u8>> {
+    if !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for c in bytes.as_chunks::<4>().0 {
+        let b = u32::from_le_bytes(*c);
+        if b & 0xffff != 0 {
+            return None;
+        }
+        out.extend_from_slice(&u16::try_from(b >> 16).ok()?.to_le_bytes());
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bf16_exact_narrows_only_when_every_value_survives() {
+        let exact = [
+            1.0f32,
+            -2.5,
+            0.0,
+            -0.0,
+            f32::INFINITY,
+            3.140_625,
+            // the negative of the smallest normal (the parentheses matter:
+            // `-1.0e-30_f32.max(..)` is `-(1.0e-30.max(..))`, not BF16)
+            (-1.0e-30_f32).max(f32::from_bits(0x8080_0000)),
+        ];
+        let bytes: Vec<u8> = exact.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let narrow = bf16_exact(&bytes).expect("all exact");
+        assert_eq!(narrow.len(), bytes.len() / 2);
+        for (v, b) in exact.iter().zip(narrow.chunks(2)) {
+            let back = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+            assert_eq!(back.to_bits(), v.to_bits());
+        }
+        let mut one_off = bytes.clone();
+        one_off[4] ^= 1; // the low mantissa bit of value 1
+        assert!(bf16_exact(&one_off).is_none());
+        assert!(bf16_exact(&bytes[..6]).is_none(), "not whole f32");
+        assert_eq!(bf16_exact(&[]), Some(Vec::new()));
+    }
 
     #[expect(
         clippy::cast_sign_loss,

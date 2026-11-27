@@ -212,6 +212,15 @@ fn mainline_metal_decode_matches_llama_cpp_and_the_scalar_token_for_token() {
     // replay 6 through the prefill, then 9 graph steps (the Metal run's own
     // tokens, so this holds whatever the token check below finds)
     let mut m = Session::new(MetalBackend::new(&f, c, 128).unwrap()).unwrap();
+    println!(
+        "controllers narrowed to BF16 at load: {}",
+        m.backend().graph().ctrl_narrowed()
+    );
+    assert_eq!(
+        m.backend().graph().ctrl_narrowed(),
+        12 * 4 * 3,
+        "mainline's controllers are all BF16-exact"
+    );
     let mut toks = gen_.prompt_tokens.clone();
     toks.extend(&run.tokens[..run.tokens.len() - 1]);
     m.prefill(&toks[..75]).unwrap();

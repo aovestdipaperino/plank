@@ -433,25 +433,6 @@ kernel void ik_mix(
     }
 }
 
-// The controller's last step: out = (cur - tanh(fp) * cur) + tanh(gp) * msg,
-// in llama.cpp's order. Both tanhs are precise: the pre-activations reach
-// the hundreds, where the fast-math tanh returns 0 or NaN.
-kernel void ik_control_mix(
-    device const float *cur [[buffer(0)]],
-    device const float *msg [[buffer(1)]],
-    device const float *gp [[buffer(2)]],
-    device const float *fp [[buffer(3)]],
-    device float *out [[buffer(4)]],
-    constant uint &n [[buffer(5)]],
-    uint i [[thread_position_in_grid]])
-{
-    if (i >= n) {
-        return;
-    }
-    const float c = cur[i];
-    out[i] = (c - precise::tanh(fp[i]) * c) + precise::tanh(gp[i]) * msg[i];
-}
-
 // The Spec B router, one thread per token, kept as ik_route's bit-exact
 // oracle (the_parallel_router_equals_the_serial_one_bit_for_bit).
 // Sigmoid router with a selection bias: the top k by sigmoid(logit) + bias,
@@ -1270,3 +1251,155 @@ kernel void ik_attn_merge(
         out[((ulong)t * p.heads + h) * p.hd + d] = acc / tot;
     }
 }
+
+// Spec D controllers, two dispatches per controller. W is F32, BF16 or
+// Q8_0 (whole blocks per row), read element by element.
+struct IkCtrl {
+    uint hidden;
+    uint rank;
+    uint down_rb;  // bytes of one down row
+    uint up_rb;    // bytes of one gain (and forget) row
+    float eps;
+};
+
+template <uint FMT>
+inline float ik_ctrl_w(device const uchar *w, uint row_bytes, uint row, uint col) {
+    device const uchar *wr = w + (ulong)row * row_bytes;
+    if (FMT == IK_FMT_Q8) {
+        device const uchar *blk = wr + (col / 32) * 34;
+        return float(*(device const half *)blk) * float(((device const char *)(blk + 2))[col % 32]);
+    }
+    if (FMT == IK_FMT_BF16) {
+        return ik_bf16(((device const ushort *)wr)[col]);
+    }
+    return ((device const float *)wr)[col];
+}
+
+// The inverse RMS of hidden values, in ik_rms_norm's exact order (a
+// 256-thread stride, simd sums, the 8 partials added in order), so every
+// normalised value is the bits ik_rms_norm writes. All 256 threads get it.
+inline float ik_ctrl_inv(device const float *x, constant IkCtrl &p, uint tid, uint sg, uint lane, threadgroup float *part) {
+    float s = 0.0f;
+    for (uint c = tid; c < p.hidden; c += 256) {
+        const float v = x[c];
+        s += v * v;
+    }
+    s = simd_sum(s);
+    if (lane == 0) {
+        part[sg] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint g8 = 0; g8 < 8; ++g8) { tot += part[g8]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return 1.0f / sqrt(tot / float(p.hidden) + p.eps);
+}
+
+// g[t][r] = down[r] . concat(rms(cur[t]), rms(msg[t])): one threadgroup
+// (256 threads) per (rank row r, token t), the dot spread over the 256.
+template <uint FMT>
+inline void ik_ctrl_down_at(
+    device const uchar *w,
+    device const float *cur,
+    device const float *msg,
+    device float *g,
+    constant IkCtrl &p,
+    uint2 tg,
+    uint tid,
+    uint sg,
+    uint lane,
+    threadgroup float *part)
+{
+    const uint r = tg.x;
+    device const float *ct = cur + (ulong)tg.y * p.hidden;
+    device const float *mt = msg + (ulong)tg.y * p.hidden;
+    const float ic = ik_ctrl_inv(ct, p, tid, sg, lane, part);
+    const float im = ik_ctrl_inv(mt, p, tid, sg, lane, part);
+    float acc = 0.0f;
+    for (uint c = tid; c < 2 * p.hidden; c += 256) {
+        const float x = c < p.hidden ? ct[c] * ic : mt[c - p.hidden] * im;
+        acc += ik_ctrl_w<FMT>(w, p.down_rb, r, c) * x;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        part[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float s = 0.0f;
+        for (uint g8 = 0; g8 < 8; ++g8) { s += part[g8]; }
+        g[(ulong)tg.y * p.rank + r] = s;
+    }
+}
+
+// out[t][i] = (cur - tanh(fp) cur) + tanh(gp) msg with gp = gain[i] . g[t],
+// fp = forget[i] . g[t]: one simdgroup per channel i (8 per threadgroup),
+// token t; the lanes stride the rank in ik_mv_f32's order, and the mix is
+// llama.cpp's order with precise tanh (the pre-activations reach the
+// hundreds). out may be exactly cur.
+template <uint FMT>
+inline void ik_ctrl_up_at(
+    device const uchar *gain,
+    device const uchar *forget,
+    device const float *g,
+    device const float *cur,
+    device const float *msg,
+    device float *out,
+    constant IkCtrl &p,
+    uint2 tg,
+    uint sg,
+    uint lane)
+{
+    const uint i = tg.x * 8 + sg;
+    if (i >= p.hidden) {
+        return;
+    }
+    device const float *gt = g + (ulong)tg.y * p.rank;
+    float a = 0.0f;
+    float b = 0.0f;
+    for (uint j = lane; j < p.rank; j += 32) {
+        a += ik_ctrl_w<FMT>(gain, p.up_rb, i, j) * gt[j];
+        b += ik_ctrl_w<FMT>(forget, p.up_rb, i, j) * gt[j];
+    }
+    const float gv = simd_sum(a);
+    const float fv = simd_sum(b);
+    if (lane == 0) {
+        const ulong at = (ulong)tg.y * p.hidden + i;
+        const float cv = cur[at];
+        out[at] = (cv - precise::tanh(fv) * cv) + precise::tanh(gv) * msg[at];
+    }
+}
+
+#define IK_CTRL_KERNELS(SUFFIX, FMT)                                                   \
+kernel void ik_ctrl_down_##SUFFIX(                                                      \
+    device const uchar *w [[buffer(0)]],                                                \
+    device const float *cur [[buffer(1)]],                                              \
+    device const float *msg [[buffer(2)]],                                              \
+    device float *g [[buffer(3)]],                                                      \
+    constant IkCtrl &p [[buffer(4)]],                                                   \
+    uint2 tg [[threadgroup_position_in_grid]],                                          \
+    uint2 tid [[thread_position_in_threadgroup]],                                       \
+    uint sg [[simdgroup_index_in_threadgroup]],                                         \
+    uint lane [[thread_index_in_simdgroup]])                                            \
+{                                                                                       \
+    threadgroup float part[8];                                                          \
+    ik_ctrl_down_at<FMT>(w, cur, msg, g, p, tg, tid.x, sg, lane, part);                 \
+}                                                                                       \
+kernel void ik_ctrl_up_##SUFFIX(                                                        \
+    device const uchar *gain [[buffer(0)]],                                             \
+    device const uchar *forget [[buffer(1)]],                                           \
+    device const float *g [[buffer(2)]],                                                \
+    device const float *cur [[buffer(3)]],                                              \
+    device const float *msg [[buffer(4)]],                                              \
+    device float *out [[buffer(5)]],                                                    \
+    constant IkCtrl &p [[buffer(6)]],                                                   \
+    uint2 tg [[threadgroup_position_in_grid]],                                          \
+    uint sg [[simdgroup_index_in_threadgroup]],                                         \
+    uint lane [[thread_index_in_simdgroup]])                                            \
+{                                                                                       \
+    ik_ctrl_up_at<FMT>(gain, forget, g, cur, msg, out, p, tg, sg, lane);                \
+}
+
+IK_CTRL_KERNELS(f32, IK_FMT_F32)
+IK_CTRL_KERNELS(bf16, IK_FMT_BF16)
+IK_CTRL_KERNELS(q8, IK_FMT_Q8)
