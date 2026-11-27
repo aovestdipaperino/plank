@@ -17,10 +17,11 @@ run() {
     name=$2
     echo "== $file::$name"
     if cargo test -q --release -p inkling-engine --features candle --test "$file" -- \
-        --ignored --nocapture --test-threads 1 --exact "$name" >"$out/$name.txt" 2>&1; then
+        --ignored --nocapture --test-threads 1 --exact "$name" >"$out/$name.txt" 2>&1 \
+        && grep -q '1 passed' "$out/$name.txt"; then
         echo "ok"
     else
-        echo "FAILED (full output in $out/$name.txt)"
+        echo "FAILED or no test ran (full output in $out/$name.txt)"
         fail=1
     fi
     grep -E 'rel_rms|worst|vs |truncat|greedy|differing|tok/s|SKIPPED|running on|panicked' "$out/$name.txt" || true
