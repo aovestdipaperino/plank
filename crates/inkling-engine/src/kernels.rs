@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 
 use candle_core::MetalDevice;
 use candle_metal_kernels::metal::{Buffer, ComputePipeline, Library};
-use flint_engine::nvfp4::kernels::{MV_ROWS_PER_TG, MV_THREADS, MoeParams, shader_source};
+use flint_engine::nvfp4::kernels::{
+    GROUP_MAX_EXPERTS, GROUP_THREADS, MM_THREADS, MOE_DN_TN, MOE_GU_TN, MOE_TT, MV_ROWS_PER_TG,
+    MV_THREADS, MoeParams, shader_source,
+};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
@@ -44,10 +47,19 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_moe_bf16_gate_up", 32),
     ("ik_moe_bf16_down", 32),
     ("ik_moe_sum", 256),
+    ("ik_moe_q8_mm_gate_up", 32),
+    ("ik_moe_q8_mm_down", 32),
 ];
 
-/// Flint kernels inkling dispatches (Task 17 adds to it).
-const FLINT_KERNELS: &[(&str, usize)] = &[("moe_gate_up", MV_THREADS), ("moe_down", MV_THREADS)];
+/// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
+/// grouping and tiled NVFP4 experts of [`moe_grouped`].
+const FLINT_KERNELS: &[(&str, usize)] = &[
+    ("moe_gate_up", MV_THREADS),
+    ("moe_down", MV_THREADS),
+    ("moe_group", GROUP_THREADS),
+    ("moe_mm_gate_up", MM_THREADS),
+    ("moe_mm_down", MM_THREADS),
+];
 
 /// The simdgroup width every kernel assumes.
 const SIMD: usize = 32;
@@ -1359,10 +1371,6 @@ const _: () = assert!(size_of::<NvMoe>() == size_of::<MoeParams>());
     clippy::too_many_arguments,
     reason = "two weights, the buffers and the SiTU constants"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the checks, then three dispatch paths"
-)]
 #[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
 pub fn moe_slots(
     k: &Kernels,
@@ -1375,104 +1383,11 @@ pub fn moe_slots(
     beta: f32,
     lb: f32,
 ) -> Result<()> {
+    let ik = moe_checks("moe_slots", k, gu, down, a, tokens, k_used, (beta, lb))?;
     let (d, f) = (gu.cols, down.cols);
-    let two_f = f
-        .checked_mul(2)
-        .ok_or_else(|| err("moe_slots: 2 x ffn overflows"))?;
-    if gu.ty != down.ty || gu.rows != two_f || down.rows != d || gu.experts != down.experts {
-        return Err(err(format!(
-            "moe_slots: gate_up (type {}, {} experts of {}x{}) and down (type {}, {} experts of {}x{}) do not fit together (rows x cols)",
-            gu.ty, gu.experts, gu.rows, gu.cols, down.ty, down.experts, down.rows, down.cols
-        )));
-    }
-    if k_used == 0 {
-        return Err(err("moe_slots: k_used is zero"));
-    }
-    if (beta.to_bits(), lb.to_bits()) != (k.situ.0.to_bits(), k.situ.1.to_bits()) {
-        return Err(err(format!(
-            "moe_slots: SiTU constants ({beta}, {lb}) differ from the compiled ({}, {})",
-            k.situ.0, k.situ.1
-        )));
-    }
-    let align = match gu.ty {
-        GGML_Q8_0 | GGML_BF16 => 2,
-        // flint reads NVFP4 codes as 32-bit words
-        GGML_F32 | GGML_NVFP4 => 4,
-        t => return Err(err(format!("no MoE kernel for ggml type {t}"))),
-    };
+    // moe_checks proved every product below fits
+    let slots = tokens * k_used;
     let nv = gu.ty == GGML_NVFP4;
-    if gu.scales.is_some() != nv || down.scales.is_some() != nv {
-        return Err(err(
-            "moe_slots: an NVFP4 expert tensor needs its .scale, and only NVFP4 takes one",
-        ));
-    }
-    for (what, w) in [("gate_up", gu), ("down", down)] {
-        if !w.off.is_multiple_of(align) {
-            return Err(err(format!(
-                "moe_slots: {what} weight offset {} is not aligned to {align}",
-                w.off
-            )));
-        }
-        let total = w.total_bytes()?;
-        if w.off.checked_add(total).is_none_or(|e| e > w.buf.length()) {
-            return Err(err(format!(
-                "moe_slots: {what} weight of {total} bytes at offset {} overruns its {} byte buffer",
-                w.off,
-                w.buf.length()
-            )));
-        }
-        if let Some(s) = &w.scales {
-            span(&format!("moe_slots {what} scales"), (s, 0), w.experts)?;
-        }
-    }
-    let slots = tokens
-        .checked_mul(k_used)
-        .ok_or_else(|| err("moe_slots: tokens x k_used overflows"))?;
-    let mul = |a: usize, b: usize| {
-        a.checked_mul(b)
-            .ok_or_else(|| err("moe_slots: a buffer size overflows"))
-    };
-    let (n_x, n_h, n_ys) = (mul(tokens, d)?, mul(slots, f)?, mul(slots, d)?);
-    let reads = [
-        ("moe_slots x", a.x, n_x),
-        ("moe_slots ids", a.ids, slots),
-        ("moe_slots route", a.route, slots),
-    ];
-    let written = [
-        ("moe_slots h", a.h, n_h),
-        ("moe_slots ys", a.ys, n_ys),
-        ("moe_slots out", a.out, n_x),
-    ];
-    for (what, at, n) in reads.iter().chain(&written) {
-        span(what, *at, *n)?;
-    }
-    let mut weights = vec![((&gu.buf, gu.off), gu.total_bytes()?)];
-    weights.push(((&down.buf, down.off), down.total_bytes()?));
-    for w in [gu, down] {
-        if let Some(s) = &w.scales {
-            weights.push(((s, 0), w.experts * 4));
-        }
-    }
-    for (i, (what, at, n)) in written.iter().enumerate() {
-        for (_, other, on) in written[i + 1..].iter().chain(&reads) {
-            no_overlap(what, *at, *n, *other, *on, false)?;
-        }
-        for (wat, wn) in &weights {
-            if bytes_overlap(*at, n * 4, *wat, *wn) {
-                return Err(err(format!("{what}: the output overlaps a weight")));
-            }
-        }
-    }
-    let ik = IkMoe {
-        d: u32_of(d)?,
-        f: u32_of(f)?,
-        k_used: u32_of(k_used)?,
-        experts: u32_of(gu.experts)?,
-        row_gu: u32_of(gu.row_bytes()?)?,
-        expert_gu: u32_of(gu.expert_bytes()?)?,
-        row_dn: u32_of(down.row_bytes()?)?,
-        expert_dn: u32_of(down.expert_bytes()?)?,
-    };
     let n_slots = u32_of(slots)?;
     if slots == 0 || d == 0 {
         return Ok(());
@@ -1497,11 +1412,7 @@ pub fn moe_slots(
             enc.buffer(0, &gu.buf, gu.off)?;
             // the up rows follow the f gate rows of each expert; the expert
             // stride stays the fused 2f-row one
-            let up_off = gu
-                .off
-                .checked_add(mul(f, gu.row_bytes()?)?)
-                .ok_or_else(|| err("moe_slots: up offset overflows"))?;
-            enc.buffer(1, &gu.buf, up_off)?;
+            enc.buffer(1, &gu.buf, gu.off + f * gu.row_bytes()?)?;
             enc.buffer(2, a.x.0, a.x.1)?;
             enc.buffer(3, a.ids.0, a.ids.1)?;
             enc.buffer(4, gs, 0)?;
@@ -1543,12 +1454,331 @@ pub fn moe_slots(
         enc.bytes(5, &ik);
         enc.dispatch(grid(d, slots), grid(SIMD, 1));
     }
+    moe_sum(k, enc, a, &ik, tokens)
+}
+
+/// `ik_moe_sum`: the `k_used` slot rows of each token added in pick order.
+fn moe_sum(k: &Kernels, enc: &Enc, a: &MoeArgs<'_>, ik: &IkMoe, tokens: usize) -> Result<()> {
     enc.pipeline(k.get("ik_moe_sum")?);
     enc.buffer(0, a.ys.0, a.ys.1)?;
     enc.buffer(1, a.out.0, a.out.1)?;
-    enc.bytes(2, &ik);
-    enc.dispatch(grid(d.div_ceil(ROW_THREADS), tokens), grid(ROW_THREADS, 1));
+    enc.bytes(2, ik);
+    enc.dispatch(
+        grid((ik.d as usize).div_ceil(ROW_THREADS), tokens),
+        grid(ROW_THREADS, 1),
+    );
     Ok(())
+}
+
+/// The checks [`moe_slots`] and [`moe_grouped`] share, each message
+/// prefixed with `what`; returns the kernel constants. On success `tokens *
+/// k_used` and every activation size fit a usize.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two weights, the buffers and the SiTU constants"
+)]
+#[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
+fn moe_checks(
+    what: &str,
+    k: &Kernels,
+    gu: &DevExperts,
+    down: &DevExperts,
+    a: &MoeArgs<'_>,
+    tokens: usize,
+    k_used: usize,
+    (beta, lb): (f32, f32),
+) -> Result<IkMoe> {
+    let (d, f) = (gu.cols, down.cols);
+    let two_f = f
+        .checked_mul(2)
+        .ok_or_else(|| err(format!("{what}: 2 x ffn overflows")))?;
+    if gu.ty != down.ty || gu.rows != two_f || down.rows != d || gu.experts != down.experts {
+        return Err(err(format!(
+            "{what}: gate_up (type {}, {} experts of {}x{}) and down (type {}, {} experts of {}x{}) do not fit together (rows x cols)",
+            gu.ty, gu.experts, gu.rows, gu.cols, down.ty, down.experts, down.rows, down.cols
+        )));
+    }
+    if k_used == 0 {
+        return Err(err(format!("{what}: k_used is zero")));
+    }
+    if (beta.to_bits(), lb.to_bits()) != (k.situ.0.to_bits(), k.situ.1.to_bits()) {
+        return Err(err(format!(
+            "{what}: SiTU constants ({beta}, {lb}) differ from the compiled ({}, {})",
+            k.situ.0, k.situ.1
+        )));
+    }
+    let align = match gu.ty {
+        GGML_Q8_0 | GGML_BF16 => 2,
+        // flint reads NVFP4 codes as 32-bit words
+        GGML_F32 | GGML_NVFP4 => 4,
+        t => return Err(err(format!("no MoE kernel for ggml type {t}"))),
+    };
+    let nv = gu.ty == GGML_NVFP4;
+    if gu.scales.is_some() != nv || down.scales.is_some() != nv {
+        return Err(err(format!(
+            "{what}: an NVFP4 expert tensor needs its .scale, and only NVFP4 takes one"
+        )));
+    }
+    for (which, w) in [("gate_up", gu), ("down", down)] {
+        if !w.off.is_multiple_of(align) {
+            return Err(err(format!(
+                "{what}: {which} weight offset {} is not aligned to {align}",
+                w.off
+            )));
+        }
+        let total = w.total_bytes()?;
+        if w.off.checked_add(total).is_none_or(|e| e > w.buf.length()) {
+            return Err(err(format!(
+                "{what}: {which} weight of {total} bytes at offset {} overruns its {} byte buffer",
+                w.off,
+                w.buf.length()
+            )));
+        }
+        if let Some(s) = &w.scales {
+            span(&format!("{what} {which} scales"), (s, 0), w.experts)?;
+        }
+    }
+    let slots = tokens
+        .checked_mul(k_used)
+        .ok_or_else(|| err(format!("{what}: tokens x k_used overflows")))?;
+    let mul = |a: usize, b: usize| {
+        a.checked_mul(b)
+            .ok_or_else(|| err(format!("{what}: a buffer size overflows")))
+    };
+    let (n_x, n_h, n_ys) = (mul(tokens, d)?, mul(slots, f)?, mul(slots, d)?);
+    let reads = [
+        (format!("{what} x"), a.x, n_x),
+        (format!("{what} ids"), a.ids, slots),
+        (format!("{what} route"), a.route, slots),
+    ];
+    let written = [
+        (format!("{what} h"), a.h, n_h),
+        (format!("{what} ys"), a.ys, n_ys),
+        (format!("{what} out"), a.out, n_x),
+    ];
+    for (label, at, n) in reads.iter().chain(&written) {
+        span(label, *at, *n)?;
+    }
+    let mut weights = vec![((&gu.buf, gu.off), gu.total_bytes()?)];
+    weights.push(((&down.buf, down.off), down.total_bytes()?));
+    for w in [gu, down] {
+        if let Some(s) = &w.scales {
+            weights.push(((s, 0), w.experts * 4));
+        }
+    }
+    for (i, (label, at, n)) in written.iter().enumerate() {
+        for (_, other, on) in written[i + 1..].iter().chain(&reads) {
+            no_overlap(label, *at, *n, *other, *on, false)?;
+        }
+        for (wat, wn) in &weights {
+            if bytes_overlap(*at, n * 4, *wat, *wn) {
+                return Err(err(format!("{label}: the output overlaps a weight")));
+            }
+        }
+    }
+    let ik = IkMoe {
+        d: u32_of(d)?,
+        f: u32_of(f)?,
+        k_used: u32_of(k_used)?,
+        experts: u32_of(gu.experts)?,
+        row_gu: u32_of(gu.row_bytes()?)?,
+        expert_gu: u32_of(gu.expert_bytes()?)?,
+        row_dn: u32_of(down.row_bytes()?)?,
+        expert_dn: u32_of(down.expert_bytes()?)?,
+    };
+    u32_of(slots)?;
+    Ok(ik)
+}
+
+/// `moe_group`'s outputs: the slots sorted by expert (`perm`, u32), the tile
+/// list (`tiles`, one `uint3` of 16 bytes each) and its length (`n_tiles`).
+#[derive(Debug)]
+pub struct GroupScratch {
+    pub perm: Buffer,
+    pub tiles: Buffer,
+    pub n_tiles: Buffer,
+    pub max_tiles: usize,
+}
+
+/// The most tiles `moe_group` lists for `slots` slots over `experts`
+/// experts: the full tiles, plus at most one partial tile per expert that
+/// has slots (flint's bound).
+fn group_max_tiles(slots: usize, experts: usize) -> usize {
+    slots.div_ceil(MOE_TT) + slots.min(experts)
+}
+
+impl GroupScratch {
+    /// Scratch for [`moe_grouped`] over at most `slots` slots and exactly
+    /// `experts` experts.
+    ///
+    /// # Errors
+    /// More experts than `moe_group` sorts, a size that overflows, or an
+    /// allocation failure.
+    pub fn new(dev: &MetalDevice, slots: usize, experts: usize) -> Result<Self> {
+        if experts > GROUP_MAX_EXPERTS {
+            return Err(err(format!(
+                "{experts} experts exceed moe_group's {GROUP_MAX_EXPERTS}"
+            )));
+        }
+        let max_tiles = group_max_tiles(slots, experts);
+        let tile_words = max_tiles
+            .checked_mul(4)
+            .ok_or_else(|| err("moe_grouped scratch: the tile list overflows"))?;
+        Ok(Self {
+            perm: zeros_f32(dev, slots)?,
+            // a uint3 takes 16 bytes in a Metal buffer
+            tiles: zeros_f32(dev, tile_words)?,
+            n_tiles: zeros_f32(dev, 1)?,
+            max_tiles,
+        })
+    }
+}
+
+/// The routed experts of many tokens grouped by expert: flint's
+/// `moe_group` sorts the slots by expert into tiles of at most 16, then one
+/// tiled pass per projection reads each expert row once per tile instead of
+/// once per slot, then the slots are summed per token in pick order. Same
+/// buffers and outputs as [`moe_slots`] (`h` and `ys` per slot, `out` per
+/// token). `Q8_0` runs our `ik_moe_q8_mm_*` (f32, each dot in the per-slot
+/// kernels' order); NVFP4 runs flint's `moe_mm_gate_up` (weights and inputs
+/// rounded to f16, f32 accumulation) and `moe_mm_down` (f32). BF16 and F32
+/// have no grouped kernels: [`moe_slots`] serves them.
+///
+/// # Errors
+/// As [`moe_slots`] (its checks are shared), a type other than `Q8_0` or
+/// NVFP4, more experts than `moe_group` sorts, or scratch too small for
+/// `tokens * k_used` slots over these experts.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two weights, the buffers, scratch and the SiTU constants"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the checks, then two formats' dispatches"
+)]
+#[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
+pub fn moe_grouped(
+    k: &Kernels,
+    enc: &Enc,
+    gu: &DevExperts,
+    down: &DevExperts,
+    a: &MoeArgs<'_>,
+    g: &GroupScratch,
+    tokens: usize,
+    k_used: usize,
+    beta: f32,
+    lb: f32,
+) -> Result<()> {
+    let ik = moe_checks("moe_grouped", k, gu, down, a, tokens, k_used, (beta, lb))?;
+    if gu.ty != GGML_Q8_0 && gu.ty != GGML_NVFP4 {
+        return Err(err(format!(
+            "moe_grouped: no grouped MoE kernel for ggml type {} (moe_slots serves it)",
+            gu.ty
+        )));
+    }
+    if gu.experts > GROUP_MAX_EXPERTS {
+        return Err(err(format!(
+            "moe_grouped: {} experts exceed moe_group's {GROUP_MAX_EXPERTS}",
+            gu.experts
+        )));
+    }
+    let (d, f) = (gu.cols, down.cols);
+    // moe_checks proved the product fits
+    let slots = tokens * k_used;
+    let need = group_max_tiles(slots, gu.experts);
+    if g.max_tiles < need
+        || g.perm.length() < slots * 4
+        || g.tiles.length() / 16 < g.max_tiles
+        || g.n_tiles.length() < 4
+    {
+        return Err(err(format!(
+            "moe_grouped: scratch for {} tiles ({} perm bytes, {} tile bytes) is too small for {slots} slots over {} experts ({need} tiles)",
+            g.max_tiles,
+            g.perm.length(),
+            g.tiles.length(),
+            gu.experts
+        )));
+    }
+    if slots == 0 || d == 0 {
+        return Ok(());
+    }
+    let p = NvMoe {
+        d: ik.d,
+        f: ik.f,
+        slots: u32_of(slots)?,
+        k_used: ik.k_used,
+        experts: ik.experts,
+        gu_row_bytes: ik.row_gu,
+        gu_expert_bytes: ik.expert_gu,
+        down_row_bytes: ik.row_dn,
+        down_expert_bytes: ik.expert_dn,
+    };
+    // moe_group also zeroes the ys rows of slots routed to no valid expert
+    enc.pipeline(k.get("moe_group")?);
+    enc.buffer(0, a.ids.0, a.ids.1)?;
+    enc.buffer(1, &g.perm, 0)?;
+    enc.buffer(2, &g.tiles, 0)?;
+    enc.buffer(3, &g.n_tiles, 0)?;
+    enc.buffer(4, a.ys.0, a.ys.1)?;
+    enc.bytes(5, &p);
+    enc.dispatch(grid(1, 1), grid(GROUP_THREADS, 1));
+    // dispatched over the most tiles; a threadgroup past n_tiles returns
+    let t_max = g.max_tiles;
+    if gu.ty == GGML_Q8_0 {
+        if f > 0 {
+            enc.pipeline(k.get("ik_moe_q8_mm_gate_up")?);
+            enc.buffer(0, &gu.buf, gu.off)?;
+            enc.buffer(1, a.x.0, a.x.1)?;
+            enc.buffer(2, &g.perm, 0)?;
+            enc.buffer(3, &g.tiles, 0)?;
+            enc.buffer(4, &g.n_tiles, 0)?;
+            enc.buffer(5, a.h.0, a.h.1)?;
+            enc.bytes(6, &ik);
+            enc.dispatch(grid(f, t_max), grid(SIMD, 1));
+        }
+        enc.pipeline(k.get("ik_moe_q8_mm_down")?);
+        enc.buffer(0, &down.buf, down.off)?;
+        enc.buffer(1, a.h.0, a.h.1)?;
+        enc.buffer(2, &g.perm, 0)?;
+        enc.buffer(3, &g.tiles, 0)?;
+        enc.buffer(4, &g.n_tiles, 0)?;
+        enc.buffer(5, a.route.0, a.route.1)?;
+        enc.buffer(6, a.ys.0, a.ys.1)?;
+        enc.bytes(7, &ik);
+        enc.dispatch(grid(d, t_max), grid(SIMD, 1));
+    } else {
+        let (Some(gs), Some(ds)) = (&gu.scales, &down.scales) else {
+            return Err(err("an NVFP4 expert tensor needs its .scale"));
+        };
+        if f > 0 {
+            enc.pipeline(k.get("moe_mm_gate_up")?);
+            enc.buffer(0, &gu.buf, gu.off)?;
+            // the up rows follow the f gate rows of each expert; the expert
+            // stride stays the fused 2f-row one
+            enc.buffer(1, &gu.buf, gu.off + f * gu.row_bytes()?)?;
+            enc.buffer(2, a.x.0, a.x.1)?;
+            enc.buffer(3, &g.perm, 0)?;
+            enc.buffer(4, &g.tiles, 0)?;
+            enc.buffer(5, &g.n_tiles, 0)?;
+            enc.buffer(6, gs, 0)?;
+            enc.buffer(7, gs, 0)?;
+            enc.buffer(8, a.h.0, a.h.1)?;
+            enc.bytes(9, &p);
+            enc.dispatch(grid(f.div_ceil(MOE_GU_TN), t_max), grid(MM_THREADS, 1));
+        }
+        enc.pipeline(k.get("moe_mm_down")?);
+        enc.buffer(0, &down.buf, down.off)?;
+        enc.buffer(1, a.h.0, a.h.1)?;
+        enc.buffer(2, &g.perm, 0)?;
+        enc.buffer(3, &g.tiles, 0)?;
+        enc.buffer(4, &g.n_tiles, 0)?;
+        enc.buffer(5, ds, 0)?;
+        enc.buffer(6, a.route.0, a.route.1)?;
+        enc.buffer(7, a.ys.0, a.ys.1)?;
+        enc.bytes(8, &p);
+        enc.dispatch(grid(d.div_ceil(MOE_DN_TN), t_max), grid(MM_THREADS, 1));
+    }
+    moe_sum(k, enc, a, &ik, tokens)
 }
 
 /// A Metal device, its kernels (Inkling's `SiTU` constants) and a queue, for
@@ -4730,6 +4960,420 @@ pub(crate) mod tests {
         }
     }
 
+    // Grouped experts against the scalar experts, measured on one
+    // Apple GPU (M5 Max), 2026-11-27, identical over three runs; gates ~2x.
+    /// Measured 1.854e-7 (40 tokens x 8 of 16) and 3.212e-7 (3 x 4 of 37):
+    /// the per-slot kernels' figures, as the grouped `Q8_0` dots are
+    /// bit-identical to theirs (`grouped_moe_equals_the_per_slot_moe...`).
+    const TOL_GROUPED_Q8: f64 = 6.5e-7;
+    /// Measured 3.660e-5 (40 x 8 of 16) and 2.515e-5 (3 x 4 of 37): flint's
+    /// grouped gate/up rounds the weights and the input to f16 (the
+    /// per-slot NVFP4 kernel, all f32, measures 3.5e-7), the larger part.
+    const TOL_GROUPED_NV: f64 = 7.5e-5;
+    /// Measured 6.150e-8 (`Q8_0`, input x 8000).
+    const TOL_GROUPED_HUGE_Q8: f64 = 1.2e-7;
+    /// Measured 6.835e-4 (NVFP4, input x 8000): the f16 rounding of the
+    /// input again, now moving `SiTU`'s saturated arms less but its steep
+    /// middle, where a few pre-activations still land, more.
+    const TOL_GROUPED_HUGE_NV: f64 = 1.4e-3;
+    /// Grouped against per-slot NVFP4 on the same inputs: measured worst
+    /// 3.660e-5 (`out`, 40 tokens; `h` 2.577e-5, `ys` 3.590e-5), all of it
+    /// the grouped gate/up's f16 product. `Q8_0` is compared bit for bit.
+    const TOL_GROUPED_VS_SLOTS_NV: f64 = 7.5e-5;
+
+    /// The brief's shape: 40 tokens x 8 of 16 experts, 20 slots per expert,
+    /// so every expert has one full tile of 16 and one partial of 4.
+    const GROUPED_MANY: MoeShape = MoeShape {
+        d: 256,
+        f: 128,
+        n: 16,
+        tokens: 40,
+        kk: 8,
+    };
+    /// 3 tokens x 4 of 37 experts: most experts have no slot, every tile is
+    /// partial (one slot), hidden 192 is 3 NVFP4 blocks and 6 `Q8_0` ones.
+    const GROUPED_SPARSE: MoeShape = MoeShape {
+        d: 192,
+        f: 64,
+        n: 37,
+        tokens: 3,
+        kk: 4,
+    };
+
+    /// Per-expert NVFP4 scales 0.25, 0.35, .. 1.75, repeating every 16.
+    fn grouped_scales(n: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| 0.25 + 0.1 * f32::from(u8::try_from(i % 16).unwrap()))
+            .collect()
+    }
+
+    /// Token `t` picks experts `(t + 3j) % n`, distinct per token for the
+    /// shapes above (`n` not a multiple of 3, `3 kk` within `n` or wrapping
+    /// onto distinct residues), each with weight `vals + 1`.
+    fn grouped_picks(s: MoeShape) -> Vec<(usize, f32)> {
+        let w = vals(s.tokens * s.kk, 121);
+        (0..s.tokens)
+            .flat_map(|t| (0..s.kk).map(move |j| (t, j)))
+            .map(|(t, j)| ((t + j * 3) % s.n, w[t * s.kk + j] + 1.0))
+            .collect()
+    }
+
+    /// The inputs of one grouped case: weights (at [`w_off`]), `x`, the picks
+    /// and the scalar reference.
+    struct GroupedInputs {
+        gu: DevExperts,
+        dn: DevExperts,
+        x: Vec<f32>,
+        ids: Vec<u32>,
+        rw: Vec<f32>,
+        want: Vec<f32>,
+    }
+
+    fn grouped_inputs(g: &Gpu, ty: u32, s: MoeShape, x_scale: f32) -> GroupedInputs {
+        let scales = grouped_scales(s.n);
+        let (gub, gud) = experts(ty, s.d, 2 * s.f, s.n, 122, &scales);
+        let (dnb, dnd) = experts(ty, s.f, s.d, s.n, 123, &scales);
+        let x: Vec<f32> = vals(s.tokens * s.d, 120)
+            .iter()
+            .map(|v| v * x_scale)
+            .collect();
+        let picks = grouped_picks(s);
+        for t in 0..s.tokens {
+            let mut e: Vec<usize> = picks[t * s.kk..(t + 1) * s.kk]
+                .iter()
+                .map(|p| p.0)
+                .collect();
+            e.sort_unstable();
+            e.dedup();
+            assert_eq!(e.len(), s.kk, "token {t}: picks repeat an expert");
+        }
+        let want = (0..s.tokens)
+            .flat_map(|t| {
+                host_moe(
+                    &gud,
+                    &dnd,
+                    s.d,
+                    s.f,
+                    &x[t * s.d..(t + 1) * s.d],
+                    &picks[t * s.kk..(t + 1) * s.kk],
+                )
+            })
+            .collect();
+        GroupedInputs {
+            gu: dev_experts(g, ty, &gub, (s.d, 2 * s.f, s.n), &scales),
+            dn: dev_experts(g, ty, &dnb, (s.f, s.d, s.n), &scales),
+            x,
+            ids: picks.iter().map(|p| u32::try_from(p.0).unwrap()).collect(),
+            rw: picks.iter().map(|p| p.1).collect(),
+            want,
+        }
+    }
+
+    /// `moe_grouped` with every activation buffer at its own nonzero offset,
+    /// checking the sentinels around `h`, `ys` and `out`.
+    #[expect(clippy::too_many_arguments, reason = "the pass's operands")]
+    fn gpu_grouped(
+        g: &Gpu,
+        gu: &DevExperts,
+        dn: &DevExperts,
+        x: &[f32],
+        ids: &[u32],
+        route_w: &[f32],
+        tokens: usize,
+        kk: usize,
+    ) -> MoeRun {
+        let (d, f, slots) = (gu.cols, dn.cols, tokens * kk);
+        let idf: Vec<f32> = ids.iter().map(|i| f32::from_bits(*i)).collect();
+        let (xb, ib, rb) = (padded(g, x, 1), padded(g, &idf, 2), padded(g, route_w, 3));
+        let hb = padded(g, &vec![SENTINEL; slots * f], 5);
+        let yb = padded(g, &vec![SENTINEL; slots * d], 7);
+        let ob = padded(g, &vec![SENTINEL; tokens * d], 4);
+        let a = MoeArgs {
+            x: (&xb, 4),
+            ids: (&ib, 8),
+            route: (&rb, 12),
+            h: (&hb, 20),
+            ys: (&yb, 28),
+            out: (&ob, 16),
+        };
+        let gs = GroupScratch::new(&g.dev, slots, gu.experts).unwrap();
+        g.q.run(|e| moe_grouped(&g.k, e, gu, dn, &a, &gs, tokens, kk, 4.0, 25.0))
+            .unwrap();
+        MoeRun {
+            h: unpad(&hb, 5, slots * f, "grouped h"),
+            ys: unpad(&yb, 7, slots * d, "grouped ys"),
+            out: unpad(&ob, 4, tokens * d, "grouped out"),
+        }
+    }
+
+    fn grouped_case(g: &Gpu, ty: u32, s: MoeShape, x_scale: f32) -> (Vec<f32>, Vec<f32>) {
+        let i = grouped_inputs(g, ty, s, x_scale);
+        let got = gpu_grouped(g, &i.gu, &i.dn, &i.x, &i.ids, &i.rw, s.tokens, s.kk).out;
+        (got, i.want)
+    }
+
+    fn grouped_q8(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        grouped_case(g, GGML_Q8_0, GROUPED_MANY, 1.0)
+    }
+
+    fn grouped_nv(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        grouped_case(g, GGML_NVFP4, GROUPED_MANY, 1.0)
+    }
+
+    fn grouped_q8_sparse(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        grouped_case(g, GGML_Q8_0, GROUPED_SPARSE, 1.0)
+    }
+
+    fn grouped_nv_sparse(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        grouped_case(g, GGML_NVFP4, GROUPED_SPARSE, 1.0)
+    }
+
+    /// The input times 8000: gate and up pre-activations far past where
+    /// fast-math `tanh` of g/4 and u/25 is NaN (asserted in the test).
+    fn grouped_q8_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        grouped_case(g, GGML_Q8_0, GROUPED_MANY, 8000.0)
+    }
+
+    fn grouped_nv_huge(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        grouped_case(g, GGML_NVFP4, GROUPED_MANY, 8000.0)
+    }
+
+    #[test]
+    fn grouped_moe_matches_the_scalar_experts_over_many_tokens() {
+        let Some(g) = Gpu::new() else { return };
+        let cases: [(&str, Case, f64); 4] = [
+            (
+                "grouped q8_0 256x128, 40 tokens x 8 of 16",
+                grouped_q8,
+                TOL_GROUPED_Q8,
+            ),
+            (
+                "grouped nvfp4 256x128, 40 tokens x 8 of 16",
+                grouped_nv,
+                TOL_GROUPED_NV,
+            ),
+            (
+                "grouped q8_0 192x64, 3 tokens x 4 of 37",
+                grouped_q8_sparse,
+                TOL_GROUPED_Q8,
+            ),
+            (
+                "grouped nvfp4 192x64, 3 tokens x 4 of 37",
+                grouped_nv_sparse,
+                TOL_GROUPED_NV,
+            ),
+        ];
+        for (label, case, tol) in cases {
+            let (got, want) = case(&g);
+            check(label, &got, &want, tol);
+        }
+        // one token's picks rotated: the gate sees a wrong grouping
+        for (ty, tol) in [(GGML_Q8_0, TOL_GROUPED_Q8), (GGML_NVFP4, TOL_GROUPED_NV)] {
+            let s = GROUPED_MANY;
+            let mut i = grouped_inputs(&g, ty, s, 1.0);
+            i.ids[5 * s.kk..6 * s.kk].rotate_left(1);
+            let got = gpu_grouped(&g, &i.gu, &i.dn, &i.x, &i.ids, &i.rw, s.tokens, s.kk).out;
+            sensitive(
+                &format!("grouped type {ty}, token 5's ids rotated"),
+                &got,
+                &i.want,
+                tol,
+            );
+        }
+    }
+
+    /// The grouped pass against the per-slot one on the same inputs: `h`,
+    /// `ys` and `out` all agree (`h` and `ys` are written per slot by both).
+    #[test]
+    fn grouped_moe_equals_the_per_slot_moe_slot_for_slot() {
+        let Some(g) = Gpu::new() else { return };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for ty in [GGML_Q8_0, GGML_NVFP4] {
+            for s in [GROUPED_MANY, GROUPED_SPARSE] {
+                let i = grouped_inputs(&g, ty, s, 1.0);
+                let a = gpu_grouped(&g, &i.gu, &i.dn, &i.x, &i.ids, &i.rw, s.tokens, s.kk);
+                let b = gpu_moe(&g, &i.gu, &i.dn, &i.x, &i.ids, &i.rw, s.tokens, s.kk);
+                let label = format!("grouped vs per-slot type {ty}, {} tokens", s.tokens);
+                if ty == GGML_Q8_0 {
+                    // the same dots in the same order: bit for bit
+                    assert_eq!(bits(&a.h), bits(&b.h), "{label} h");
+                    assert_eq!(bits(&a.ys), bits(&b.ys), "{label} ys");
+                    assert_eq!(bits(&a.out), bits(&b.out), "{label} out");
+                } else {
+                    let tol = TOL_GROUPED_VS_SLOTS_NV;
+                    check(&format!("{label} h"), &a.h, &b.h, tol);
+                    check(&format!("{label} ys"), &a.ys, &b.ys, tol);
+                    check(&format!("{label} out"), &a.out, &b.out, tol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_moe_stays_finite_for_huge_preactivations() {
+        let Some(g) = Gpu::new() else { return };
+        // the pre-activations really are huge
+        let s = GROUPED_MANY;
+        let scales = grouped_scales(s.n);
+        let (_, gud) = experts(GGML_Q8_0, s.d, 2 * s.f, s.n, 122, &scales);
+        let x: Vec<f32> = vals(s.tokens * s.d, 120)
+            .iter()
+            .map(|v| v * 8000.0)
+            .collect();
+        let m = preact_extremes(&gud, s, &x, &grouped_picks(s));
+        assert!(
+            m[0] < -180.0 && m[1] > 180.0 && m[2] < -1125.0 && m[3] > 1125.0,
+            "pre-activations gate {}..{}, up {}..{} are not huge",
+            m[0],
+            m[1],
+            m[2],
+            m[3]
+        );
+        let cases: [(&str, Case, f64); 2] = [
+            ("grouped q8_0 huge", grouped_q8_huge, TOL_GROUPED_HUGE_Q8),
+            ("grouped nvfp4 huge", grouped_nv_huge, TOL_GROUPED_HUGE_NV),
+        ];
+        for (label, case, tol) in cases {
+            let (got, want) = case(&g);
+            assert!(got.iter().all(|v| v.is_finite()), "{label}");
+            check(label, &got, &want, tol);
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one setup, every refusal")]
+    fn moe_grouped_rejects_bad_types_scratch_and_the_shared_checks() {
+        let Some(g) = Gpu::new() else { return };
+        // Q8_0: hidden 32, ffn 32, 3 experts, 2 tokens of 2 picks (4 slots)
+        let (d, f, n, tokens, kk) = (32usize, 32usize, 3usize, 2usize, 2usize);
+        let slots = tokens * kk;
+        let q8 = |cols: usize, rows: usize| DevExperts {
+            buf: shared_bytes(&g.dev, &vec![0u8; cols / 32 * 34 * rows * n]).unwrap(),
+            off: 0,
+            ty: GGML_Q8_0,
+            cols,
+            rows,
+            experts: n,
+            scales: None,
+        };
+        let (gu, dn) = (q8(d, 2 * f), q8(f, d));
+        let idb: Vec<u8> = [0u32, 1, 2, 0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let (x, ids, rt) = (
+            buf(&g, tokens * d),
+            shared_bytes(&g.dev, &idb).unwrap(),
+            buf(&g, slots),
+        );
+        let (h, ys, out) = (buf(&g, slots * f), buf(&g, slots * d), buf(&g, tokens * d));
+        let args = MoeArgs {
+            x: (&x, 0),
+            ids: (&ids, 0),
+            route: (&rt, 0),
+            h: (&h, 0),
+            ys: (&ys, 0),
+            out: (&out, 0),
+        };
+        let gs = GroupScratch::new(&g.dev, slots, n).unwrap();
+        let run =
+            |gu: &DevExperts, dn: &DevExperts, a: &MoeArgs<'_>, gs: &GroupScratch, t: usize| {
+                g.q.run(|e| moe_grouped(&g.k, e, gu, dn, a, gs, t, kk, 4.0, 25.0))
+            };
+        let e = |r: Result<()>| r.unwrap_err().0;
+        assert!(run(&gu, &dn, &args, &gs, tokens).is_ok());
+        // the shared checks speak for moe_grouped
+        assert!(
+            e(run(&q8(d, 2 * f + 1), &dn, &args, &gs, tokens)).contains("moe_grouped: gate_up")
+        );
+        assert!(
+            e(run(&gu, &dn, &MoeArgs { x: (&x, 4), ..args }, &gs, tokens))
+                .contains("moe_grouped x")
+        );
+        assert!(
+            e(g.q.run(|en| moe_grouped(&g.k, en, &gu, &dn, &args, &gs, tokens, kk, 4.0, 24.0)))
+                .contains("SiTU")
+        );
+        assert!(
+            e(run(
+                &gu,
+                &dn,
+                &MoeArgs {
+                    ys: (&gu.buf, 0),
+                    ..args
+                },
+                &gs,
+                tokens
+            ))
+            .contains("weight")
+        );
+        // F32 and BF16 have no grouped kernel
+        let other = |ty: u32, bytes: usize| {
+            let w = |cols: usize, rows: usize| DevExperts {
+                buf: shared_bytes(&g.dev, &vec![0u8; cols * rows * n * bytes]).unwrap(),
+                off: 0,
+                ty,
+                cols,
+                rows,
+                experts: n,
+                scales: None,
+            };
+            (w(d, 2 * f), w(f, d))
+        };
+        for (ty, bytes) in [(GGML_F32, 4), (GGML_BF16, 2)] {
+            let (a, b) = other(ty, bytes);
+            assert!(e(run(&a, &b, &args, &gs, tokens)).contains("no grouped MoE kernel"));
+        }
+        // scratch: sized for fewer slots or experts, or each buffer short
+        let small = GroupScratch::new(&g.dev, slots - 1, n).unwrap();
+        assert!(e(run(&gu, &dn, &args, &small, tokens)).contains("scratch"));
+        let few = GroupScratch::new(&g.dev, slots, 1).unwrap();
+        assert!(e(run(&gu, &dn, &args, &few, tokens)).contains("scratch"));
+        let short_perm = GroupScratch {
+            perm: zeros_f32(&g.dev, slots - 1).unwrap(),
+            tiles: zeros_f32(&g.dev, gs.max_tiles * 4).unwrap(),
+            n_tiles: zeros_f32(&g.dev, 1).unwrap(),
+            max_tiles: gs.max_tiles,
+        };
+        assert!(e(run(&gu, &dn, &args, &short_perm, tokens)).contains("scratch"));
+        let short_tiles = GroupScratch {
+            perm: zeros_f32(&g.dev, slots).unwrap(),
+            tiles: zeros_f32(&g.dev, gs.max_tiles * 4 - 1).unwrap(),
+            n_tiles: zeros_f32(&g.dev, 1).unwrap(),
+            max_tiles: gs.max_tiles,
+        };
+        assert!(e(run(&gu, &dn, &args, &short_tiles, tokens)).contains("scratch"));
+        // more experts than moe_group sorts
+        assert!(GroupScratch::new(&g.dev, 4, GROUP_MAX_EXPERTS + 1).is_err());
+        let wide = |cols: usize, rows: usize| DevExperts {
+            experts: GROUP_MAX_EXPERTS + 1,
+            buf: shared_bytes(
+                &g.dev,
+                &vec![0u8; cols / 32 * 34 * rows * (GROUP_MAX_EXPERTS + 1)],
+            )
+            .unwrap(),
+            ..q8(cols, rows)
+        };
+        assert!(e(run(&wide(d, 2 * f), &wide(f, d), &args, &gs, tokens)).contains("exceed"));
+        // no tokens: nothing written
+        let out2 = buf(&g, tokens * d);
+        let a2 = MoeArgs {
+            out: (&out2, 0),
+            ..args
+        };
+        assert!(run(&gu, &dn, &a2, &gs, 0).is_ok());
+        assert!(untouched(&out2, tokens * d));
+        // no FFN width: the experts add nothing
+        let gs2 = GroupScratch::new(&g.dev, slots, n).unwrap();
+        assert!(run(&q8(d, 0), &q8(0, d), &a2, &gs2, tokens).is_ok());
+        assert!(
+            read_f32(&out2, 0, tokens * d)
+                .unwrap()
+                .iter()
+                .all(|v| *v == 0.0)
+        );
+    }
+
     #[test]
     #[expect(clippy::too_many_lines, reason = "one setup, every refusal")]
     fn moe_slots_rejects_bad_shapes_ranges_and_overlaps() {
@@ -5386,6 +6030,55 @@ pub(crate) mod tests {
             "ys + (ulong)t * p.d",
             moe_q8,
             TOL_MOE_Q8,
+        ),
+        (
+            "grouped q8_0: gate/up reads every slot's input from the tile's first slot",
+            "x + (ulong)(perm[tile.y + ts] / p.k_used) * p.d + b * 32",
+            "x + (ulong)(perm[tile.y] / p.k_used) * p.d + b * 32",
+            grouped_q8,
+            TOL_GROUPED_Q8,
+        ),
+        (
+            "grouped q8_0: gate/up drops each tile's last slot",
+            "for (uint ts = 0; ts < n; ++ts) {\n        const float g = simd_sum(ag[ts]);",
+            "for (uint ts = 0; ts + 1 < n; ++ts) {\n        const float g = simd_sum(ag[ts]);",
+            grouped_q8_sparse,
+            TOL_GROUPED_Q8,
+        ),
+        (
+            "grouped q8_0: down reads every slot's h from the tile's first slot",
+            "h + (ulong)perm[tile.y + ts] * p.f + b * 32",
+            "h + (ulong)perm[tile.y] * p.f + b * 32",
+            grouped_q8,
+            TOL_GROUPED_Q8,
+        ),
+        (
+            "grouped q8_0: down route weight not applied",
+            "ys[(ulong)slot * p.d + tg.x] = a * route[slot];",
+            "ys[(ulong)slot * p.d + tg.x] = a;",
+            grouped_q8,
+            TOL_GROUPED_Q8,
+        ),
+        (
+            "grouped q8_0: SiTU on fast-math tanh",
+            "precise::tanh((g) / 4.0f)",
+            "tanh((g) / 4.0f)",
+            grouped_q8_huge,
+            TOL_GROUPED_HUGE_Q8,
+        ),
+        (
+            "grouped nvfp4: gate/up expert scale not applied",
+            "const float g = csg[c] * gs[e];",
+            "const float g = csg[c];",
+            grouped_nv,
+            TOL_GROUPED_NV,
+        ),
+        (
+            "grouped nvfp4: down expert scale not applied",
+            "cs[c] * ds[e] * route[sl]",
+            "cs[c] * route[sl]",
+            grouped_nv,
+            TOL_GROUPED_NV,
         ),
     ];
 

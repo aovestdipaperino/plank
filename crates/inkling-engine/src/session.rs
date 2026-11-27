@@ -41,6 +41,10 @@ pub trait Backend {
     fn snapshot(&self) -> Result<ConvSnapshot>;
     /// Back to `snap.pos`: KV past it dropped, conv history replaced.
     ///
+    /// Need not be atomic: a failure may leave the state anywhere between
+    /// where it was and `snap`. A [`Session`] whose restore fails is broken
+    /// for good and refuses every further call.
+    ///
     /// # Errors
     /// A snapshot past `pos()` or of another shape, or a device failure.
     fn restore(&mut self, snap: &ConvSnapshot) -> Result<()>;
@@ -75,6 +79,9 @@ pub struct Session<B: Backend> {
     /// `tokens.len()`, keyed by its position.
     checkpoints: BTreeMap<usize, ConvSnapshot>,
     logits: Option<Vec<f32>>,
+    /// Set when a [`Backend::restore`] failed: the backend's state then no
+    /// longer matches `tokens`, and every later call is refused with this.
+    broken: Option<String>,
 }
 
 impl<B: Backend> Session<B> {
@@ -93,7 +100,32 @@ impl<B: Backend> Session<B> {
             tokens: Vec::new(),
             checkpoints,
             logits: None,
+            broken: None,
         })
+    }
+
+    /// Why the session refuses further calls: a backend restore failed,
+    /// leaving the backend's state unknown. `None` while it is usable.
+    #[must_use]
+    pub fn broken(&self) -> Option<&str> {
+        self.broken.as_deref()
+    }
+
+    fn usable(&self) -> Result<()> {
+        match &self.broken {
+            Some(why) => Err(err(format!(
+                "the session is broken ({why}); drop it and start a new one"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Records that a restore failed (the backend's state is unknown from
+    /// here on) and returns the error to report.
+    fn poison(&mut self, msg: String) -> crate::Error {
+        self.logits = None;
+        self.broken = Some(msg.clone());
+        err(msg)
     }
 
     #[must_use]
@@ -161,9 +193,10 @@ impl<B: Backend> Session<B> {
     /// single token on a backend whose one-token forward is atomic (see
     /// [`Backend::one_token_forward_is_atomic`]) and that reaches no
     /// checkpoint needs neither, as its failure changed nothing. If
-    /// that restore fails too, both errors are reported and the session
-    /// should be dropped.
+    /// that restore fails too, both errors are reported and the session is
+    /// broken (see [`Self::broken`]): every later call is refused.
     pub fn prefill(&mut self, tokens: &[i32]) -> Result<&[f32]> {
+        self.usable()?;
         self.check(tokens)?;
         let start = self.pos();
         // off a boundary this costs one conv copy (3.8 MB on the real model),
@@ -194,7 +227,7 @@ impl<B: Backend> Session<B> {
                 self.checkpoints.retain(|k, _| *k <= start);
                 match restored {
                     Ok(()) => Err(e),
-                    Err(r) => Err(err(format!("{e}; restoring after it failed too: {r}"))),
+                    Err(r) => Err(self.poison(format!("{e}; restoring after it failed too: {r}"))),
                 }
             }
         }
@@ -216,9 +249,13 @@ impl<B: Backend> Session<B> {
     /// # Errors
     /// `p` past the current position (nothing changes), or a backend
     /// failure. Truncation drops KV, so it cannot be undone: after a failed
-    /// replay the session stands consistent at the last checkpoint it
-    /// reached (at or after `c`), with no logits.
+    /// replay the session stands consistent at the checkpoint the replay
+    /// started from, with no logits. A failed restore (of the checkpoint
+    /// at `c`, or of that checkpoint after a failed replay) may leave the
+    /// backend part way there, so the session is then broken (see
+    /// [`Self::broken`]) and refuses every later call.
     pub fn truncate(&mut self, p: usize) -> Result<()> {
+        self.usable()?;
         if p > self.pos() {
             return Err(err(format!("cannot truncate {} tokens to {p}", self.pos())));
         }
@@ -234,7 +271,11 @@ impl<B: Backend> Session<B> {
             .checkpoints
             .get(&base)
             .ok_or_else(|| err(format!("no checkpoint at {base}")))?;
-        self.backend.restore(snap)?;
+        if let Err(r) = self.backend.restore(snap) {
+            return Err(self.poison(format!(
+                "truncate({p}): restoring the checkpoint at {base} failed: {r}"
+            )));
+        }
         self.checkpoints.retain(|k, _| *k <= base);
         let replay = self.tokens[base..p].to_vec();
         self.tokens.truncate(base);
@@ -250,17 +291,16 @@ impl<B: Backend> Session<B> {
             Err(e) => {
                 // every chunk starts on a checkpoint, so one sits at or
                 // before where the failure left the tokens
-                let (&at, snap) = self
-                    .checkpoints
-                    .range(..=self.tokens.len())
-                    .next_back()
-                    .ok_or_else(|| err(format!("{e}; and no checkpoint to fall back to")))?;
+                let Some((&at, snap)) = self.checkpoints.range(..=self.tokens.len()).next_back()
+                else {
+                    return Err(self.poison(format!("{e}; and no checkpoint to fall back to")));
+                };
                 let restored = self.backend.restore(snap);
                 self.tokens.truncate(at);
                 self.checkpoints.retain(|key, _| *key <= at);
                 match restored {
                     Ok(()) => Err(e),
-                    Err(r) => Err(err(format!("{e}; restoring after it failed too: {r}"))),
+                    Err(r) => Err(self.poison(format!("{e}; restoring after it failed too: {r}"))),
                 }
             }
         }
@@ -421,6 +461,9 @@ mod tests {
         fed: Vec<usize>,
         fail_from: Option<usize>,
         fail_until: usize,
+        /// With `Some(n)`, the restores after the next `n` do their work,
+        /// then report a failure anyway: a restore that failed part way.
+        restores_ok: Option<usize>,
     }
 
     impl Backend for Counting<'_> {
@@ -449,7 +492,15 @@ mod tests {
             self.inner.snapshot()
         }
         fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
-            self.inner.restore(snap)
+            self.inner.restore(snap)?;
+            match &mut self.restores_ok {
+                Some(0) => Err(err("injected restore failure")),
+                Some(n) => {
+                    *n -= 1;
+                    Ok(())
+                }
+                None => Ok(()),
+            }
         }
     }
 
@@ -475,6 +526,7 @@ mod tests {
             fed: Vec::new(),
             fail_from,
             fail_until,
+            restores_ok: None,
         })
         .unwrap()
     }
@@ -622,6 +674,71 @@ mod tests {
         assert_eq!(got, bits(fresh.prefill(&all).unwrap()));
     }
 
+    /// Every call a broken session must refuse, with the reason named.
+    fn assert_refuses_everything(a: &mut Session<Counting<'_>>, what: &str) {
+        let calls = a.backend().fed.len();
+        assert!(a.broken().is_some(), "{what}: not marked broken");
+        assert!(a.logits().is_none(), "{what}: logits survive");
+        let p = a.pos();
+        for e in [
+            a.prefill(&seq(3)).map(|_| ()).unwrap_err(),
+            a.decode_step(1).map(|_| ()).unwrap_err(),
+            a.truncate(p).unwrap_err(),
+            a.truncate(0).unwrap_err(),
+        ] {
+            assert!(e.0.contains("session is broken"), "{what}: {e}");
+            assert!(e.0.contains("injected restore failure"), "{what}: {e}");
+        }
+        assert_eq!(a.backend().fed.len(), calls, "{what}: the backend ran");
+    }
+
+    /// A restore that fails part way leaves the backend's state unknown, so
+    /// the session refuses every later call instead of reporting a position
+    /// its backend no longer holds: truncate's own restore, the restore
+    /// after a failed truncate replay, and the undo of a failed prefill.
+    #[test]
+    fn a_failed_restore_breaks_the_session_for_good() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(150);
+        // truncate's restore of the checkpoint at 64 fails, after the
+        // backend already dropped back to 64 (the session said 150)
+        let mut a = counting(&c, &s, None);
+        a.prefill(&all).unwrap();
+        a.backend.restores_ok = Some(0);
+        let e = a.truncate(100).unwrap_err();
+        assert!(
+            e.0.contains("truncate(100)") && e.0.contains("checkpoint at 64"),
+            "{e}"
+        );
+        assert_eq!(a.backend().pos(), 64, "the restore did its work");
+        assert_refuses_everything(&mut a, "truncate restore");
+        // the replay of truncate(100) fails (call 4), then the restore back
+        // to 64 after it fails too
+        let mut a = counting(&c, &s, Some(4));
+        a.prefill(&all).unwrap();
+        a.backend.restores_ok = Some(1);
+        let e = a.truncate(100).unwrap_err();
+        assert!(
+            e.0.contains("injected failure") && e.0.contains("restoring after it failed too"),
+            "{e}"
+        );
+        assert_refuses_everything(&mut a, "truncate fallback restore");
+        // a prefill that fails off a checkpoint (call 2), then its undo
+        // restore fails
+        let mut a = counting(&c, &s, Some(2));
+        a.prefill(&all[..10]).unwrap();
+        a.backend.restores_ok = Some(0);
+        let e = a.prefill(&all[10..20]).map(|_| ()).unwrap_err();
+        assert!(e.0.contains("restoring after it failed too"), "{e}");
+        assert_refuses_everything(&mut a, "prefill undo");
+        // a healthy session is never marked
+        let mut a = counting(&c, &s, None);
+        a.prefill(&all).unwrap();
+        a.truncate(70).unwrap();
+        assert!(a.broken().is_none());
+    }
+
     #[test]
     fn bad_calls_are_errors_and_change_nothing() {
         let c = tiny_model_cfg();
@@ -729,6 +846,7 @@ mod tests {
                 tokens: base.tokens.clone(),
                 checkpoints: base.checkpoints.clone(),
                 logits: base.logits.clone(),
+                broken: None,
             };
             a.truncate(p).unwrap();
             match p {

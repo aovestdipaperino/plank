@@ -172,21 +172,48 @@ fn q8_dense(c: &InklingConfig, s: &Synth) -> std::collections::HashSet<String> {
 /// config reader, `Weights::new` and `GgufFile` see the tiny model as they
 /// see a real one.
 pub(crate) fn gguf_bytes(c: &InklingConfig, s: &Synth) -> Vec<u8> {
-    gguf_bytes_with(c, s, false)
+    gguf_bytes_with(c, s, &std::collections::HashSet::new())
 }
 
 /// [`gguf_bytes`] with every dense weight that fits stored as `Q8_0`
 /// (see [`q8_dense`]); the rest stay F32.
 pub(crate) fn gguf_bytes_q8(c: &InklingConfig, s: &Synth) -> Vec<u8> {
-    gguf_bytes_with(c, s, true)
+    gguf_bytes_with(c, s, &q8_dense(c, s))
 }
 
-fn gguf_bytes_with(c: &InklingConfig, s: &Synth, q8: bool) -> Vec<u8> {
-    let quantized = if q8 {
-        q8_dense(c, s)
-    } else {
-        std::collections::HashSet::new()
-    };
+/// [`tiny_q8_cfg`] with an expert FFN of 32, so the routed experts can be
+/// `Q8_0` too (gate/up rows of hidden 32, down rows of 32).
+#[cfg(feature = "candle")]
+pub(crate) fn tiny_q8_experts_cfg() -> InklingConfig {
+    InklingConfig {
+        expert_ffn: 32,
+        ..tiny_q8_cfg()
+    }
+}
+
+/// [`gguf_bytes_q8`] with the routed expert tensors stored as `Q8_0` as
+/// well (the mainline file's expert type).
+#[cfg(feature = "candle")]
+pub(crate) fn gguf_bytes_q8_experts(c: &InklingConfig, s: &Synth) -> Vec<u8> {
+    let mut q = q8_dense(c, s);
+    for layer in 0..c.physical_layers {
+        for t in [LayerTensor::FfnGateUpExps, LayerTensor::FfnDownExps] {
+            let n = name(c.layout, layer, t);
+            assert!(
+                s.t.get(&n).is_some_and(|(d, _)| d[0] % 32 == 0),
+                "{n}: rows are not whole Q8_0 blocks"
+            );
+            q.insert(n);
+        }
+    }
+    gguf_bytes_with(c, s, &q)
+}
+
+fn gguf_bytes_with(
+    c: &InklingConfig,
+    s: &Synth,
+    quantized: &std::collections::HashSet<String>,
+) -> Vec<u8> {
     let arch = "inkling2_loop";
     let key = |leaf: &str| format!("{arch}.{leaf}");
     let int = |n: usize| Value::U32(u32::try_from(n).unwrap());

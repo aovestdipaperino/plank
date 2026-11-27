@@ -445,6 +445,43 @@ fn truncation(var: &str, tol: f64) {
         assert!(e <= tol, "truncate({p}) {e:.3e}");
     }
     println!("{var}: truncation worst {worst:.3e}");
+    // The decode graph after a restore: truncate(65) restores the checkpoint
+    // at 64 and replays token 64 as one decode-graph step, then 7 decode
+    // steps follow. The uninterrupted run takes the same kernel paths:
+    // prefill(seq[..64]) (the same 64-token chunk the session's first
+    // prefill ran) then one decode step per token.
+    let mut base = m.session(128).unwrap();
+    base.prefill(&seq[..64]).unwrap();
+    let want: Vec<Vec<f32>> = seq[64..72]
+        .iter()
+        .map(|t| base.decode_step(*t).unwrap().to_vec())
+        .collect();
+    let mut s = m.session(128).unwrap();
+    s.prefill(&seq[..75]).unwrap();
+    s.truncate(65).unwrap();
+    let mut got = vec![s.logits().unwrap().to_vec()];
+    for t in &seq[65..72] {
+        got.push(s.decode_step(*t).unwrap().to_vec());
+    }
+    let mut worst = (0f64, 0);
+    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+        let e = rel_rms(g, w);
+        if e > worst.0 {
+            worst = (e, i);
+        }
+        assert_eq!(
+            argmax(g),
+            argmax(w),
+            "decode step {} after truncate(65)",
+            64 + i
+        );
+    }
+    println!(
+        "{var}: truncate(65) then decode vs uninterrupted decode, worst {:.3e} at position {}",
+        worst.0,
+        64 + worst.1
+    );
+    assert!(worst.0 <= tol, "decode after truncate(65) {:.3e}", worst.0);
 }
 
 #[test]

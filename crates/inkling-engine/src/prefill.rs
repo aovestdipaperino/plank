@@ -533,7 +533,7 @@ fn expand_kv(x: &Tensor, group: usize) -> Result<Tensor> {
 }
 
 /// The prefill model: resident weights on `dev` plus the host source the
-/// embedding rows and (until Task 17) the experts are read from.
+/// embedding rows (and, off Metal, the experts) are read from.
 pub struct PrefillModel<'a> {
     cfg: InklingConfig,
     src: GgufSource<'a>,
@@ -542,7 +542,25 @@ pub struct PrefillModel<'a> {
     vecs: HashMap<String, Tensor>,
     /// Per core layer, the four message queries `(4, hidden)`.
     msg: Vec<Tensor>,
+    /// On Metal: the router top-k and the routed experts on the GPU.
+    #[cfg(target_os = "macos")]
+    metal: Option<PrefillMetal>,
 }
+
+/// The Metal part of the prefill: kernels, a queue of our own, and every
+/// layer's expert tensors bound as the decode graph binds them.
+#[cfg(target_os = "macos")]
+struct PrefillMetal {
+    k: Arc<Kernels>,
+    q: Queue,
+    dev: candle_core::MetalDevice,
+    /// Per physical layer: gate/up, down, and the selection bias.
+    experts: Vec<crate::devweights::LayerExperts>,
+}
+
+/// The routed experts of one layer's tokens on the device, with the
+/// router's logits and picks when a trace asked for them.
+type DeviceMoe = (Tensor, Option<(Vec<Vec<f32>>, Vec<Vec<(usize, f32)>>)>);
 
 impl std::fmt::Debug for PrefillModel<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -629,6 +647,16 @@ impl<'a> PrefillModel<'a> {
                 Ok(Tensor::from_vec(q.concat(), (4, cfg.hidden), dev)?)
             })
             .collect::<Result<Vec<_>>>()?;
+        #[cfg(target_os = "macos")]
+        let metal = match dev {
+            Device::Metal(md) => Some(PrefillMetal {
+                k: kernels(md, cfg.situ_beta, cfg.situ_linear_beta)?,
+                q: Queue::new(md)?,
+                dev: md.clone(),
+                experts: crate::devweights::bind_experts(file, cfg, md)?,
+            }),
+            _ => None,
+        };
         Ok(Self {
             cfg: cfg.clone(),
             src,
@@ -636,7 +664,107 @@ impl<'a> PrefillModel<'a> {
             mats,
             vecs,
             msg,
+            #[cfg(target_os = "macos")]
+            metal,
         })
+    }
+
+    /// The router's top-k and the experts on the GPU when the device is
+    /// Metal (`moe_grouped` for `Q8_0` and NVFP4, `moe_slots` for BF16 and
+    /// F32), or `None` for the host path. Runs on our own queue into a
+    /// fresh candle tensor's buffer, after the candle work it reads (and
+    /// the zero fill of that tensor) has landed; candle's later commands
+    /// are encoded after this returns. With `traced`, also reads back the
+    /// router's logits and picks.
+    #[cfg(target_os = "macos")]
+    fn moe_on_device(&self, phys: usize, h: &Tensor, traced: bool) -> Result<Option<DeviceMoe>> {
+        use crate::devweights::tensor_at;
+        use crate::kernels::{
+            GroupScratch, MoeArgs, moe_grouped, moe_slots, read_f32, route as gpu_route, zeros_f32,
+        };
+        let Some(mt) = &self.metal else {
+            return Ok(None);
+        };
+        let c = &self.cfg;
+        let (t_n, hid) = h.dims2()?;
+        let slots = t_n
+            .checked_mul(c.experts_used)
+            .ok_or_else(|| err("prefill MoE: tokens x experts used overflows"))?;
+        let (gu, dn, bias) = mt
+            .experts
+            .get(phys)
+            .ok_or_else(|| err(format!("prefill MoE: no experts for layer {phys}")))?;
+        let h = h.contiguous()?;
+        let logits = self
+            .m(&self.t(phys, LayerTensor::FfnGateInp))?
+            .forward(&h)?
+            .contiguous()?;
+        let out = Tensor::zeros((t_n, hid), DType::F32, &self.dev)?;
+        self.dev.synchronize()?;
+        let (hb, ho) = tensor_at(&h)?;
+        let (lb, lo) = tensor_at(&logits)?;
+        let (ob, oo) = tensor_at(&out)?;
+        let ids = zeros_f32(&mt.dev, slots)?;
+        let rw = zeros_f32(&mt.dev, slots)?;
+        let moe_h = zeros_f32(&mt.dev, slots * c.expert_ffn)?;
+        let ys = zeros_f32(&mt.dev, slots * hid)?;
+        let a = MoeArgs {
+            x: (&hb, ho),
+            ids: (&ids, 0),
+            route: (&rw, 0),
+            h: (&moe_h, 0),
+            ys: (&ys, 0),
+            out: (&ob, oo),
+        };
+        let grouped = gu.ty == GGML_Q8_0 || gu.ty == crate::quant::GGML_NVFP4;
+        let gs = if grouped {
+            Some(GroupScratch::new(&mt.dev, slots, gu.experts)?)
+        } else {
+            None
+        };
+        let (beta, lb_) = (c.situ_beta, c.situ_linear_beta);
+        mt.q.run(|enc| {
+            gpu_route(
+                &mt.k,
+                enc,
+                (&lb, lo),
+                bias.as_ref().map(crate::devweights::DevVec::at),
+                (&ids, 0),
+                (&rw, 0),
+                c.experts,
+                c.experts_used,
+                c.weights_scale,
+                t_n,
+            )?;
+            match &gs {
+                Some(gs) => moe_grouped(&mt.k, enc, gu, dn, &a, gs, t_n, c.experts_used, beta, lb_),
+                None => moe_slots(&mt.k, enc, gu, dn, &a, t_n, c.experts_used, beta, lb_),
+            }
+        })?;
+        let routed = if traced {
+            let idv = read_f32(&ids, 0, slots)?;
+            let wv = read_f32(&rw, 0, slots)?;
+            let picks = idv
+                .chunks(c.experts_used)
+                .zip(wv.chunks(c.experts_used))
+                .map(|(i, w)| {
+                    i.iter()
+                        .zip(w)
+                        .map(|(e, w)| (e.to_bits() as usize, *w))
+                        .collect()
+                })
+                .collect();
+            Some((logits.to_vec2()?, picks))
+        } else {
+            None
+        };
+        Ok(Some((out, routed)))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[expect(clippy::unused_self, reason = "the Metal variant reads the model")]
+    fn moe_on_device(&self, _: usize, _: &Tensor, _: bool) -> Result<Option<DeviceMoe>> {
+        Ok(None)
     }
 
     #[must_use]
@@ -903,23 +1031,40 @@ impl<'a> PrefillModel<'a> {
         }
         let h = self.norm_w(&h, &self.t(phys, T::FfnNorm))?;
 
-        // router on the device, top-k and experts on the host (Task 17: grouped kernels)
-        let logits: Vec<Vec<f32>> = self
-            .m(&self.t(phys, T::FfnGateInp))?
-            .forward(&h)?
-            .to_vec2()?;
-        let bias_name = self.t(phys, T::ExpProbsBias);
-        let bias: Vec<f32> = match self.vecs.get(&bias_name) {
-            Some(b) => b.to_vec1()?,
-            None => Vec::new(),
+        // the router's top-k and the experts: on the GPU on Metal, else the
+        // router on the device and the rest on the host
+        let host_bias = || -> Result<Vec<f32>> {
+            Ok(match self.vecs.get(&self.t(phys, T::ExpProbsBias)) {
+                Some(b) => b.to_vec1()?,
+                None => Vec::new(),
+            })
         };
-        let picks: Vec<Vec<(usize, f32)>> = logits
-            .iter()
-            .map(|l| route(l, &bias, c.experts_used, c.weights_scale))
-            .collect();
-        if let Some(tr) = chunk.trace.as_deref_mut() {
-            for (l, p) in logits.iter().zip(&picks) {
-                tr.routes[slot].push(p.clone());
+        let traced = chunk.trace.is_some();
+        let (moe, routed) = if let Some(m) = self.moe_on_device(phys, &h, traced)? {
+            m
+        } else {
+            let logits: Vec<Vec<f32>> = self
+                .m(&self.t(phys, T::FfnGateInp))?
+                .forward(&h)?
+                .to_vec2()?;
+            let bias = host_bias()?;
+            let picks: Vec<Vec<(usize, f32)>> = logits
+                .iter()
+                .map(|l| route(l, &bias, c.experts_used, c.weights_scale))
+                .collect();
+            let hs: Rows = h.to_vec2()?;
+            let cx = Ctx {
+                cfg: c,
+                src: &self.src,
+                emu: Emulate::default(),
+            };
+            let moe = Tensor::from_vec(experts_host(&cx, phys, &hs, &picks)?, (t_n, hid), dev)?;
+            (moe, traced.then_some((logits, picks)))
+        };
+        if let (Some(tr), Some((logits, picks))) = (chunk.trace.as_deref_mut(), routed) {
+            let bias = host_bias()?;
+            for (l, p) in logits.iter().zip(picks) {
+                tr.routes[slot].push(p);
                 // the score `route` sorts by
                 tr.scores[slot].push(
                     l.iter()
@@ -929,13 +1074,6 @@ impl<'a> PrefillModel<'a> {
                 );
             }
         }
-        let hs: Rows = h.to_vec2()?;
-        let cx = Ctx {
-            cfg: c,
-            src: &self.src,
-            emu: Emulate::default(),
-        };
-        let moe = Tensor::from_vec(experts_host(&cx, phys, &hs, &picks)?, (t_n, hid), dev)?;
         let (ffn_out, hf) = conv(
             &moe,
             &st.conv[slot][3],
@@ -1137,7 +1275,11 @@ mod tests {
     /// The `Q8_0` tiny model against the scalar pass reading the same file,
     /// worst of logits, K, V and conv: measured 1.084e-6 (Metal; CPU
     /// 9.28e-7), identical over three runs (2026-11-27, M-series GPU); gate
-    /// about 2x.
+    /// about 2x. Since the Metal prefill routes and runs the experts on the
+    /// GPU (Task 17: the tiny model's F32 experts take `moe_slots`, which
+    /// sums the picks in pick order where the scalar sums by expert id, and
+    /// dots in lane-strided order) Metal measures 1.665e-6, identical over
+    /// three runs; the gate was left where the host experts set it.
     const TOL_Q8_PREFILL: f64 = 2.2e-6;
 
     /// One chunking against another on the `Q8_0` tiny model, worst of
@@ -1336,6 +1478,72 @@ mod tests {
             }
         }
         e
+    }
+
+    /// The `Q8_0`-experts tiny model against the scalar pass, worst of
+    /// logits, K, V and conv: measured 3.856e-6 (Metal, grouped experts;
+    /// CPU host path 1.349e-6), identical over three runs (2026-11-27, M5
+    /// Max); gate about 2x. The grouped `Q8_0` dots are bit-identical to the
+    /// per-slot kernel's; the gap to the CPU is the GPU's pick-order sum and
+    /// lane-strided dots against the scalar's expert-id order, carried
+    /// through 16 slots.
+    const TOL_Q8_EXPERTS_PREFILL: f64 = 8e-6;
+
+    /// The tiny model with `Q8_0` dense weights and `Q8_0` experts (expert
+    /// FFN 32), as the mainline file: on Metal the experts take
+    /// `moe_grouped`, on the CPU the host path; both against the scalar
+    /// pass reading the same file. On Metal, the same model with the
+    /// grouped down kernel's route weight patched out must miss by far,
+    /// which proves the grouped kernels are the ones the prefill ran.
+    #[test]
+    fn q8_0_experts_prefill_runs_grouped_on_metal_and_matches_the_scalar_model() {
+        use crate::testmodel::{gguf_bytes_q8_experts, tiny_q8_experts_cfg};
+        let c = tiny_q8_experts_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes_q8_experts(&c, &synth_model(&c))).unwrap();
+        let src = GgufSource::new(&file);
+        let r = RefModel::new(&c, &src, crate::reflayer0::Emulate::default()).unwrap();
+        let mut st = State::new(&c, 32).unwrap();
+        let logits = r
+            .forward(&mut st, &TOKS, Want::Last, None)
+            .unwrap()
+            .remove(0);
+        let kv_w = TOKS.len() * c.kv_heads * c.head_dim;
+        let kv = st
+            .slots
+            .iter()
+            .map(|s| (s.k[..kv_w].to_vec(), s.v[..kv_w].to_vec()))
+            .collect();
+        let want: Run = (logits, kv, st.snapshot());
+        for dev in devices() {
+            #[cfg_attr(
+                not(target_os = "macos"),
+                expect(unused_mut, reason = "patched on Metal")
+            )]
+            let mut p = PrefillModel::new(&file, &c, &dev).unwrap();
+            let got = worst(&run_cuts(&p, &c, &dev, &[7]), &want);
+            println!("Q8_0-experts prefill on {dev:?}: vs scalar {got:.3e}");
+            assert!(got <= TOL_Q8_EXPERTS_PREFILL, "vs scalar {got:.3e}");
+            #[cfg(target_os = "macos")]
+            if let Some(mt) = &mut p.metal {
+                assert!(
+                    mt.experts
+                        .iter()
+                        .all(|(gu, dn, _)| gu.ty == GGML_Q8_0 && dn.ty == GGML_Q8_0)
+                );
+                let Some(bad) = crate::kernels::Gpu::patched(
+                    "ys[(ulong)slot * p.d + tg.x] = a * route[slot];",
+                    "ys[(ulong)slot * p.d + tg.x] = a;",
+                ) else {
+                    return;
+                };
+                mt.k = bad.k;
+                let got = worst(&run_cuts(&p, &c, &dev, &[7]), &want);
+                println!(
+                    "Q8_0-experts prefill on {dev:?}, grouped route weight dropped: {got:.3e}"
+                );
+                assert!(got > 10.0 * TOL_Q8_EXPERTS_PREFILL, "{got:.3e}");
+            }
+        }
     }
 
     /// The tiny model with `Q8_0` dense weights: the prefill against the

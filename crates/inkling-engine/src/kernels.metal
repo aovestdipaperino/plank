@@ -753,3 +753,96 @@ kernel void ik_moe_sum(
     }
     out[(ulong)t * p.d + i] = acc;
 }
+
+// Grouped Q8_0 experts for many tokens, after flint's moe_group: perm lists
+// the slots grouped by expert, and tile t covers perm[tiles[t].y .. + tiles[t].z)
+// (at most 16 slots) of expert tiles[t].x. One simdgroup per (weight row,
+// tile) reads the row once and accumulates every slot of the tile at the
+// same time, each dot in the per-slot kernels' lane and block order. Grid
+// rows past n_tiles return at once.
+kernel void ik_moe_q8_mm_gate_up(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device const uint *perm [[buffer(2)]],
+    device const uint3 *tiles [[buffer(3)]],
+    device const uint *n_tiles [[buffer(4)]],
+    device float *h [[buffer(5)]],
+    constant IkMoe &p [[buffer(6)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= n_tiles[0] || tg.x >= p.f) {
+        return;
+    }
+    const uint3 tile = tiles[tg.y];
+    const uint n = min(tile.z, 16u);
+    device const uchar *base = w + (ulong)tile.x * p.expert_gu;
+    device const uchar *gr = base + (ulong)tg.x * p.row_gu;
+    device const uchar *ur = base + (ulong)(p.f + tg.x) * p.row_gu;
+    float ag[16] = {};
+    float au[16] = {};
+    for (uint b = lane; b < p.d / 32; b += 32) {
+        const float dg = float(*(device const half *)(gr + b * 34));
+        const float du = float(*(device const half *)(ur + b * 34));
+        device const char *qg = (device const char *)(gr + b * 34 + 2);
+        device const char *qu = (device const char *)(ur + b * 34 + 2);
+        for (uint ts = 0; ts < n; ++ts) {
+            device const float *xb = x + (ulong)(perm[tile.y + ts] / p.k_used) * p.d + b * 32;
+            float sg = 0.0f;
+            float su = 0.0f;
+            for (uint i = 0; i < 32; ++i) {
+                sg += float(qg[i]) * xb[i];
+                su += float(qu[i]) * xb[i];
+            }
+            ag[ts] += sg * dg;
+            au[ts] += su * du;
+        }
+    }
+    for (uint ts = 0; ts < n; ++ts) {
+        const float g = simd_sum(ag[ts]);
+        const float u = simd_sum(au[ts]);
+        if (lane == 0) {
+            h[(ulong)perm[tile.y + ts] * p.f + tg.x] = MOE_ACT(g, u);
+        }
+    }
+}
+
+kernel void ik_moe_q8_mm_down(
+    device const uchar *w [[buffer(0)]],
+    device const float *h [[buffer(1)]],
+    device const uint *perm [[buffer(2)]],
+    device const uint3 *tiles [[buffer(3)]],
+    device const uint *n_tiles [[buffer(4)]],
+    device const float *route [[buffer(5)]],
+    device float *ys [[buffer(6)]],
+    constant IkMoe &p [[buffer(7)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    if (tg.y >= n_tiles[0] || tg.x >= p.d) {
+        return;
+    }
+    const uint3 tile = tiles[tg.y];
+    const uint n = min(tile.z, 16u);
+    device const uchar *wr = w + (ulong)tile.x * p.expert_dn + (ulong)tg.x * p.row_dn;
+    float acc[16] = {};
+    for (uint b = lane; b < p.f / 32; b += 32) {
+        const float d = float(*(device const half *)(wr + b * 34));
+        device const char *q = (device const char *)(wr + b * 34 + 2);
+        for (uint ts = 0; ts < n; ++ts) {
+            device const float *hb = h + (ulong)perm[tile.y + ts] * p.f + b * 32;
+            float s = 0.0f;
+            for (uint i = 0; i < 32; ++i) {
+                s += float(q[i]) * hb[i];
+            }
+            acc[ts] += s * d;
+        }
+    }
+    for (uint ts = 0; ts < n; ++ts) {
+        const float a = simd_sum(acc[ts]);
+        if (lane == 0) {
+            const uint slot = perm[tile.y + ts];
+            ys[(ulong)slot * p.d + tg.x] = a * route[slot];
+        }
+    }
+}

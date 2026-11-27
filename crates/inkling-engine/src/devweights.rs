@@ -326,6 +326,43 @@ impl DevModel {
     }
 }
 
+/// One layer's routed experts for the prefill: gate/up, down and the
+/// selection bias.
+pub(crate) type LayerExperts = (DevExperts, DevExperts, Option<DevVec>);
+
+/// Every layer's expert tensors and selection bias, bound as the decode
+/// graph binds them: on the whole-file no-copy buffer when Metal accepts
+/// one, else copied tensor by tensor (the NVFP4 scales are always copied).
+///
+/// # Errors
+/// As [`DevModel::new`].
+pub(crate) fn bind_experts(
+    file: &GgufFile,
+    cfg: &InklingConfig,
+    dev: &MetalDevice,
+) -> Result<Vec<LayerExperts>> {
+    let b = Binder {
+        file,
+        src: GgufSource::new(file),
+        dev,
+        whole: file_buffer(dev, file.mapped_file())?,
+    };
+    (0..cfg.physical_layers)
+        .map(|i| {
+            let bias = name(cfg.layout, i, LayerTensor::ExpProbsBias);
+            Ok((
+                b.experts(cfg, i, LayerTensor::FfnGateUpExps)?,
+                b.experts(cfg, i, LayerTensor::FfnDownExps)?,
+                if b.src.has(&bias) {
+                    Some(b.vec(&bias, &expected_dims(cfg, i, LayerTensor::ExpProbsBias)?)?)
+                } else {
+                    None
+                },
+            ))
+        })
+        .collect()
+}
+
 /// A contiguous f32 Metal tensor's buffer and the byte offset its data
 /// starts at. The caller keeps the tensor alive while the buffer is used.
 ///
