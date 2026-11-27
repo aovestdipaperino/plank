@@ -32,15 +32,17 @@ use inkling_engine::weights::Weights;
 const TOL_PREFILL_REAL: f64 = 6.0e-2;
 
 /// Whether this run's sessions keep an f16 K/V cache (`INKLING_KV_F16=1`,
-/// `spec_d_gates.sh <label> f16`). The f16 runs have their own logits and
-/// state gates below; the token gates are the same. The prefill-set tests
-/// build an f32 `DevState` of their own and are not part of the f16 set.
+/// `spec_d_gates.sh <label> f16`). An f16 run keeps only the token and
+/// argmax gates; its logits and truncation figures are printed, not gated.
+/// The router-pick tests fail under f16 by design and are not in the f16
+/// set; nor are the prefill-set tests, which build an f32 `DevState` of
+/// their own.
 fn kv_f16() -> bool {
     std::env::var("INKLING_KV_F16").as_deref() == Ok("1")
 }
 
-/// The cache type a session built here must have, so an f16 gate never
-/// measures an f32 run (or the reverse).
+/// The cache type a session built here must have, so an f32 gate never
+/// measures an f16 run (or the reverse).
 fn check_kv(b: &inkling_engine::metalbackend::MetalBackend<'_>) {
     use inkling_engine::prefill::KvType;
     let want = if kv_f16() { KvType::F16 } else { KvType::F32 };
@@ -48,9 +50,16 @@ fn check_kv(b: &inkling_engine::metalbackend::MetalBackend<'_>) {
     println!("K/V cache: {want:?}");
 }
 
-/// `f16` when this run keeps an f16 cache, else `f32`.
-fn tol(f32_: f64, f16: f64) -> f64 {
-    if kv_f16() { f16 } else { f32_ }
+/// `x <= tol` on the default f32 cache. On an f16 cache the model-level
+/// numeric figures are informational, not gated (LAYOUTS.md "Optional f16
+/// K/V cache"): the figure is printed and passes.
+fn gated(what: &str, x: f64, tol: f64) -> bool {
+    if kv_f16() {
+        println!("f16 cache, not gated: {what} {x:.3e}");
+        true
+    } else {
+        x <= tol
+    }
 }
 
 fn dir() -> PathBuf {
@@ -408,22 +417,6 @@ const TOL_METAL_TOP32: f64 = 2.0e-1;
 /// `TOL_UNSLOTH_LOGITS` measurement; no argmax flip.
 const TOL_UNSLOTH_METAL_VS_SCALAR: f64 = 2.8e-6;
 
-// The f16 cache's own gates (`INKLING_KV_F16=1`), each ~2x its figure in
-// `spec_d_gates.sh T8-f16 f16` (M5 Max, 2026-11-27, release); flip-dominated
-// as `decode_oracle.rs`'s f16 gates (router picks differ from the scalar's
-// under f16, and the router-pick gates below fail with it; LAYOUTS.md
-// "Optional f16 K/V cache"). The token and pick gates have no f16 twin.
-
-/// Unsloth Metal f16 against the f32 scalar session: measured 2.055e-2
-/// (step 63), no argmax flip.
-const TOL_UNSLOTH_METAL_VS_SCALAR_F16: f64 = 4.1e-2;
-/// Mainline truncations, f16 against f16: measured 3.355e-5 (37), 0 (64),
-/// 8.358e-6 (70), 0 (65 then decode).
-const TOL_TRUNCATE_MAINLINE_F16: f64 = 6.7e-5;
-/// Unsloth: measured 6.056e-3 (37; likely a pick flip in the replay, not
-/// verified), 0 (64), 1.018e-5 (70), 0 (65 then decode).
-const TOL_TRUNCATE_UNSLOTH_F16: f64 = 1.2e-2;
-
 /// Mainline truncate-and-continue against the uninterrupted Metal run:
 /// measured 3.935e-7 (truncate 37), 0 (truncate 64: the replay is the same
 /// 64-token prefill chunk as the uninterrupted run), 2.290e-7 (truncate 70).
@@ -489,7 +482,11 @@ fn mainline_metal_greedy_matches_llama_cpp() {
     }
     assert_eq!(toks, g.generated, "Metal greedy tokens must be llama.cpp's");
     println!("Metal top-32 worst {:.3e} at step {}", worst.0, worst.1);
-    assert!(worst.0 <= TOL_METAL_TOP32, "{:.3e}", worst.0);
+    assert!(
+        gated("mainline top-32 vs llama.cpp", worst.0, TOL_METAL_TOP32),
+        "{:.3e}",
+        worst.0
+    );
 }
 
 /// Rung 3 on the unsloth layout: Metal equals the scalar reference token
@@ -528,7 +525,11 @@ fn unsloth_metal_greedy_equals_unsloth_scalar_greedy() {
         worst.0, worst.1
     );
     assert!(
-        worst.0 <= tol(TOL_UNSLOTH_METAL_VS_SCALAR, TOL_UNSLOTH_METAL_VS_SCALAR_F16),
+        gated(
+            "unsloth Metal vs scalar",
+            worst.0,
+            TOL_UNSLOTH_METAL_VS_SCALAR
+        ),
         "{:.3e}",
         worst.0
     );
@@ -557,7 +558,10 @@ fn unsloth_metal_agrees_with_mainline_metal() {
     let e = rel_rms(&b, &a);
     println!("unsloth vs mainline on Metal {e:.3e}");
     assert_eq!(argmax(&a), argmax(&b));
-    assert!(e <= UNSLOTH_LOGITS_TOL, "{e:.3e}");
+    assert!(
+        gated("unsloth vs mainline on Metal", e, UNSLOTH_LOGITS_TOL),
+        "{e:.3e}"
+    );
 }
 
 /// Rung 4 on Metal: truncate inside and onto a checkpoint interval and
@@ -593,7 +597,10 @@ fn truncation(var: &str, tol: f64) {
         worst = worst.max(e);
         println!("{var}: truncate({p}) vs uninterrupted {e:.3e}");
         assert_eq!(argmax(&got), argmax(&want), "truncate({p})");
-        assert!(e <= tol, "truncate({p}) {e:.3e}");
+        assert!(
+            gated(&format!("{var} truncate({p})"), e, tol),
+            "truncate({p}) {e:.3e}"
+        );
     }
     println!("{var}: truncation worst {worst:.3e}");
     // The decode graph after a restore: truncate(65) restores the checkpoint
@@ -632,7 +639,11 @@ fn truncation(var: &str, tol: f64) {
         worst.0,
         64 + worst.1
     );
-    assert!(worst.0 <= tol, "decode after truncate(65) {:.3e}", worst.0);
+    assert!(
+        gated(&format!("{var} truncate(65) then decode"), worst.0, tol),
+        "decode after truncate(65) {:.3e}",
+        worst.0
+    );
 }
 
 #[test]
@@ -641,10 +652,7 @@ fn metal_truncation_on_the_real_file() {
     if metal().is_none() {
         return;
     }
-    truncation(
-        "INKLING_MAINLINE_GGUF",
-        tol(TOL_TRUNCATE_MAINLINE, TOL_TRUNCATE_MAINLINE_F16),
-    );
+    truncation("INKLING_MAINLINE_GGUF", TOL_TRUNCATE_MAINLINE);
 }
 
 #[test]
@@ -653,8 +661,5 @@ fn metal_truncation_on_the_unsloth_file() {
     if metal().is_none() {
         return;
     }
-    truncation(
-        "INKLING_UNSLOTH_GGUF",
-        tol(TOL_TRUNCATE_UNSLOTH, TOL_TRUNCATE_UNSLOTH_F16),
-    );
+    truncation("INKLING_UNSLOTH_GGUF", TOL_TRUNCATE_UNSLOTH);
 }

@@ -16,6 +16,14 @@
 //! anything is allocated, and the cache never grows (a sequence that
 //! reaches `ctx` gets an error). Conv checkpoints add 3.8 MB per 64
 //! positions on the host.
+//!
+//! The cache's element type follows the environment: with
+//! `INKLING_KV_F16=1` (read once per process, when the first session is
+//! built) every session keeps K and V in f16, and [`kv_bytes`] and the
+//! device-fit check count half the bytes (196,608 per position). The f16
+//! cache is optional and not the default: it keeps the greedy tokens on the
+//! real files but fails the decode router-pick gates (LAYOUTS.md "Optional
+//! f16 K/V cache").
 
 use std::path::Path;
 
@@ -81,7 +89,8 @@ impl InklingModel {
         &self.weights.cfg
     }
 
-    /// The K/V cache a session of `ctx` positions would allocate.
+    /// The K/V cache a session of `ctx` positions would allocate, of this
+    /// process's cache type (f32, or f16 with `INKLING_KV_F16=1`).
     ///
     /// # Errors
     /// A size that overflows.
@@ -89,8 +98,9 @@ impl InklingModel {
         kv_bytes(&self.weights.cfg, ctx)
     }
 
-    /// A new sequence of at most `ctx` positions on the first Metal device.
-    /// See the module docs for what it costs.
+    /// A new sequence of at most `ctx` positions on the first Metal device,
+    /// its K/V cache f32, or f16 with `INKLING_KV_F16=1` (read once per
+    /// process). See the module docs for what it costs.
     ///
     /// # Errors
     /// No Metal device, `ctx` zero or above the trained context, a K/V

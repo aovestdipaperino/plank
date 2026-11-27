@@ -662,7 +662,9 @@ crates/inkling-engine/tools/spec_d_prof.sh <label>
 `decode` runs the nine decode, greedy, unsloth, truncation and decode
 router-pick gates (seven before T7-fix added the two router-pick tests); `prefill`
 the three prefill gates; `verify` (from the verify task on) the two
-verify-against-decode gates; `f16` the decode set with `INKLING_KV_F16=1`. Measure
+verify-against-decode gates; `f16` the decode set's seven token and argmax
+tests with `INKLING_KV_F16=1` (no router-pick tests; numeric figures printed,
+not gated). Measure
 on a quiet machine: the bench prints the top CPU consumers first; rerun if
 anything else uses more than 10% CPU or holds a model. The profiling knobs
 (`INKLING_PROF=time|kernels|sections`, `INKLING_BENCH_PREFILL_REPEAT`,
@@ -689,7 +691,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T7-router-head | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T7-fix | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T8-f16-off (default f32 cache) | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
-| T8-f16 (`INKLING_KV_F16=1`, own gates; **router-pick gates FAIL**) | 6.382e-2 / 1.507e-1 | 2.055e-2 / 2.059e-1 | 7.866e-2 | 0 differing | 2.055e-2, no argmax flips | 3.182e-2 | 3.355e-5 / 0 / 8.358e-6, 0 | 6.056e-3 / 0 / 1.018e-5, 0 |
+| T8-f16 (`INKLING_KV_F16=1`; figures recorded, not gated; **router-pick gates FAIL**) | 6.382e-2 / 1.507e-1 | 2.055e-2 / 2.059e-1 | 7.866e-2 | 0 differing | 2.055e-2, no argmax flips | 3.182e-2 | 3.355e-5 / 0 / 8.358e-6, 0 | 6.056e-3 / 0 / 1.018e-5, 0 |
 
 `T8-f16-off` (`spec_d_gates.sh T8-f16-off all`, this tree with the variable
 unset): all twelve gates passed and all 37 figure lines of the console equal
@@ -698,11 +700,13 @@ gaps 1.580e-6 / 4.277e-6) and the three prefill gates included. The lib
 digests (f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325, prefill-then-decode
 2c862b93ea2b90cf) are unchanged. Logs: `/tmp/spec-d/gates-T8-f16-off`.
 
-`T8-f16` is the f16 set (`spec_d_gates.sh T8-f16 f16`, run twice with the
-same figures to the printed digit; logs `/tmp/spec-d/gates-T8-f16`,
-`/tmp/spec-d/gates-T8-f16-run2`). Its logits and state figures are against
-the f32 scalar and sit behind their own `_F16` gates. The two router-pick
-gates fail under f16, see "Optional f16 K/V cache".
+`T8-f16` comes from the decode set run with `INKLING_KV_F16=1`
+(`/tmp/spec-d/gates-T8-f16` and `-run2`, the same figures to the printed
+digit; T8fix-f16 below reads the same). Its logits, state, top-32 and
+truncation figures are against the f32 scalar or llama.cpp. They are
+recorded, not gated: on an f16 cache the real-file tests gate only tokens
+and argmax. The two router-pick gates fail under f16, see "Optional f16 K/V
+cache". The `f16` gate set leaves them out, since they fail by design.
 
 From T7-fix on, the `all` set has twelve gates. The two new ones are the
 decode router-pick gates: no pick differs from the scalar's over the 3024
@@ -1525,16 +1529,21 @@ different expert, not an accumulating rounding. The pick gates have no f16
 twin and were not loosened. The f16 cache therefore fails its gate set, and
 the default stays f32.
 
-**Real files, the f16 logits and state gates**, flip-dominated (two runs,
-identical): mainline logits 6.382e-2, state 1.507e-1 (gates 1.3e-1 and
-3.0e-1). Unsloth gives 2.055e-2 and 2.059e-1 (gates 4.1e-2 and 4.1e-1).
-The decode test's truncate(70) reads 3.825e-5 (gate 7.7e-5). Session
-truncations: mainline 3.355e-5 / 0 / 8.358e-6, 0 (gate 6.7e-5); unsloth
-6.056e-3 / 0 / 1.018e-5, 0 (gate 1.2e-2; its truncate(37) is probably a pick
-flip in the replay, not verified). These hold for one prompt only, since
-another may flip more picks. Mainline's llama.cpp top-32 figure reads 7.866e-2
-under f16 against 9.822e-2 on the f32 cache: an observation, not explained
-here.
+**Real files, the f16 numeric figures: recorded, not gated.** By the user's
+decision, the f16 cache has no model-level numeric tolerances. On an f16
+cache the real-file tests gate only tokens and argmax, and print every other
+figure labelled `f16 cache, not gated` (the kernel and tiny-model f16 gates
+above stay). The figures are flip-dominated, identical over the runs, and
+hold for this one prompt (another may flip more picks):
+- mainline logits 6.382e-2 and state 1.507e-1 against the scalar;
+- unsloth 2.055e-2 and 2.059e-1;
+- the decode test's truncate(70) 3.825e-5;
+- session truncations: mainline 3.355e-5 / 0 / 8.358e-6, 0; unsloth
+  6.056e-3 / 0 / 1.018e-5, 0. Unsloth's truncate(37) is probably a pick flip
+  in the replay; that was not verified.
+
+Mainline's llama.cpp top-32 figure reads 7.866e-2 under f16 against 9.822e-2
+on the f32 cache. That is an observation, not explained here.
 
 **Speed** (NOT QUIET: load average 11 at the start, rising to 283; one
 release `bench`, variable off then on per file, three interleaved rounds,

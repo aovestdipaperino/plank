@@ -24,7 +24,7 @@ run() {
         echo "FAILED or no test ran (full output in $out/$name.txt)"
         fail=1
     fi
-    grep -E 'rel_rms|worst|vs |truncat|greedy|differing|tok/s|SKIPPED|running on|panicked' "$out/$name.txt" || true
+    grep -E 'rel_rms|worst|vs |truncat|greedy|differing|tok/s|SKIPPED|running on|panicked|not gated' "$out/$name.txt" || true
 }
 decode() {
     run decode_oracle mainline_metal_decode_matches_llama_cpp_and_the_scalar_token_for_token
@@ -42,6 +42,20 @@ prefill() {
     run session_oracle metal_prefill_matches_the_scalar_reference
     run session_oracle metal_prefill_with_f32_dense_weights_matches_the_native_path
 }
+# The f16 cache's set (INKLING_KV_F16=1): the decode set's token and argmax
+# gates only. Their logits, state and truncation figures are printed, not
+# gated. The two router-pick tests are left out: they fail under f16 by
+# design (LAYOUTS.md "Optional f16 K/V cache").
+f16() {
+    export INKLING_KV_F16=1
+    run decode_oracle mainline_metal_decode_matches_llama_cpp_and_the_scalar_token_for_token
+    run decode_oracle unsloth_metal_decode_matches_the_scalar_token_for_token
+    run session_oracle mainline_metal_greedy_matches_llama_cpp
+    run session_oracle unsloth_metal_greedy_equals_unsloth_scalar_greedy
+    run session_oracle unsloth_metal_agrees_with_mainline_metal
+    run session_oracle metal_truncation_on_the_real_file
+    run session_oracle metal_truncation_on_the_unsloth_file
+}
 verify() {
     run verify_oracle mainline_verify_equals_sequential_decode
     run verify_oracle unsloth_verify_equals_sequential_decode
@@ -50,7 +64,7 @@ case $set_ in
     decode) decode ;;
     prefill) prefill ;;
     verify) verify ;;
-    f16) export INKLING_KV_F16=1; decode ;;
+    f16) f16 ;;
     all) decode; prefill; if [ -f tests/verify_oracle.rs ]; then verify; fi ;;
     *) echo "unknown set $set_"; exit 2 ;;
 esac

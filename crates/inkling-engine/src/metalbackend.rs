@@ -308,6 +308,17 @@ mod tests {
     /// f16 run: measured 3.508e-5 (worst of positions 1, 63, 64, 70).
     const TOL_TRUNCATE_F16: f64 = 7.0e-5;
 
+    /// A backend with an f32 cache whatever `INKLING_KV_F16` says, so these
+    /// tests (and their f32 gates and digests) do not follow the
+    /// environment.
+    fn f32_backend<'a>(
+        file: &'a GgufFile,
+        c: &InklingConfig,
+        cap: usize,
+    ) -> Result<MetalBackend<'a>> {
+        MetalBackend::new_with_kv(file, c, cap, KvType::F32)
+    }
+
     fn argmax(v: &[f32]) -> usize {
         v.iter()
             .enumerate()
@@ -461,7 +472,7 @@ mod tests {
     fn prefill_then_decode(c: &InklingConfig) -> (f64, f64, f64, u64) {
         let s = synth_model(c);
         let file = GgufFile::from_bytes(&gguf_bytes(c, &s)).unwrap();
-        let mut m = Session::new(MetalBackend::new(&file, c, 64).unwrap()).unwrap();
+        let mut m = Session::new(f32_backend(&file, c, 64).unwrap()).unwrap();
         let r = RefModel::new(c, &s, Emulate::default()).unwrap();
         let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
         let prompt = [3, 1, 4, 1, 5];
@@ -536,7 +547,7 @@ mod tests {
                 assert_eq!(t.ggml_type, crate::quant::GGML_Q8_0);
             }
             let src = GgufSource::new(&file);
-            let mut m = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+            let mut m = Session::new(f32_backend(&file, &c, 128).unwrap()).unwrap();
             m.backend().graph().record_matvecs(true).unwrap();
             let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
             let mut sref = Session::new(RefBackend::new(r, 128).unwrap()).unwrap();
@@ -584,7 +595,7 @@ mod tests {
         let t = file.header.tensor("blk.1.attn_sink_proj.weight").unwrap();
         assert_eq!(t.ggml_type, crate::quant::GGML_F32);
         let src = GgufSource::new(&file);
-        let mut m = Session::new(MetalBackend::new(&file, &c, 32).unwrap()).unwrap();
+        let mut m = Session::new(f32_backend(&file, &c, 32).unwrap()).unwrap();
         m.backend().graph().record_matvecs(true).unwrap();
         let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
         let mut sref = Session::new(RefBackend::new(r, 32).unwrap()).unwrap();
@@ -642,7 +653,7 @@ mod tests {
             }
             assert_eq!(masked, exact.len() * per, "{exact:?}");
             let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
-            let mut m = Session::new(MetalBackend::new(&file, &c, 32).unwrap()).unwrap();
+            let mut m = Session::new(f32_backend(&file, &c, 32).unwrap()).unwrap();
             assert_eq!(m.backend().graph().ctrl_narrowed(), narrowed, "{exact:?}");
             let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
             let mut sref = Session::new(RefBackend::new(r, 32).unwrap()).unwrap();
@@ -668,8 +679,9 @@ mod tests {
         let c = tiny_model_cfg();
         let s = synth_model(&c);
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
-        let mut a = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
-        let mut b = Session::new(MetalBackend::new_copied(&file, &c, 64).unwrap()).unwrap();
+        let mut a = Session::new(f32_backend(&file, &c, 64).unwrap()).unwrap();
+        let mut b =
+            Session::new(MetalBackend::build(&file, &c, 64, true, KvType::F32).unwrap()).unwrap();
         assert!(a.backend().graph().no_copy());
         assert_eq!(file.metal_no_copy(), Some(true));
         assert!(!b.backend().graph().no_copy());
@@ -692,14 +704,14 @@ mod tests {
         let s = synth_model(&c);
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
         let all = seq(14);
-        let mut want = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+        let mut want = Session::new(f32_backend(&file, &c, 64).unwrap()).unwrap();
         want.prefill(&all[..5]).unwrap();
         let mut want_logits = Vec::new();
         for t in &all[5..] {
             want_logits.push(bits(want.decode_step(*t).unwrap()));
         }
         for fail in [FailAt::Encode, FailAt::AfterRun] {
-            let mut a = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+            let mut a = Session::new(f32_backend(&file, &c, 64).unwrap()).unwrap();
             a.prefill(&all[..5]).unwrap();
             for t in &all[5..8] {
                 a.decode_step(*t).unwrap();
@@ -741,7 +753,7 @@ mod tests {
         let s = synth_model(&c);
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
         let run = |mutation: Option<Mutation>| {
-            let mut m = Session::new(MetalBackend::new(&file, &c, 64).unwrap()).unwrap();
+            let mut m = Session::new(f32_backend(&file, &c, 64).unwrap()).unwrap();
             let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
             let mut sref = Session::new(RefBackend::new(r, 64).unwrap()).unwrap();
             m.prefill(&[3, 1, 4, 1, 5]).unwrap();
@@ -801,11 +813,11 @@ mod tests {
         let s = synth_model(&c);
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
         let seq = seq(80);
-        let mut base = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+        let mut base = Session::new(f32_backend(&file, &c, 128).unwrap()).unwrap();
         let want = base.prefill(&seq).unwrap().to_vec();
         let mut worst = 0f64;
         for p in [1usize, 63, 64, 70] {
-            let mut a = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
+            let mut a = Session::new(f32_backend(&file, &c, 128).unwrap()).unwrap();
             a.prefill(&seq[..75]).unwrap();
             a.truncate(p).unwrap();
             let got = a.prefill(&seq[p..]).unwrap().to_vec();
@@ -957,13 +969,17 @@ mod tests {
             (h.per_buffer * 2, h.per_position * 2, h.total * 2),
             (kv.per_buffer, kv.per_position, kv.total)
         );
-        // `kv_bytes` is this process's cache type, as `MetalBackend::new`
-        assert_eq!(
-            kv_bytes(&c, 10).unwrap(),
-            kv_bytes_for(&c, 10, KvType::from_env()).unwrap()
-        );
         // the real model's shape: 48 slots, 8 KV heads of 128
         (c.slots, c.kv_heads, c.head_dim) = (48, 8, 128);
+        // `kv_bytes` counts the bytes of the cache type the environment
+        // asks for (the variable read here directly, not through
+        // `KvType::from_env`), as `MetalBackend::new` allocates
+        let f16_env = std::env::var("INKLING_KV_F16").as_deref() == Ok("1");
+        assert_eq!(
+            kv_bytes(&c, 1).unwrap().per_position,
+            if f16_env { 196_608 } else { 393_216 },
+            "INKLING_KV_F16=1 set: {f16_env}"
+        );
         let real = kv_bytes_for(&c, 1_048_576, KvType::F32).unwrap();
         assert_eq!(real.per_position, 393_216);
         assert_eq!(real.total, 393_216 * 1_048_576);
@@ -1006,14 +1022,14 @@ mod tests {
         let c = tiny_model_cfg();
         let s = synth_model(&c);
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
-        let mut m = Session::new(MetalBackend::new(&file, &c, 4).unwrap()).unwrap();
+        let mut m = Session::new(f32_backend(&file, &c, 4).unwrap()).unwrap();
         assert!(m.decode_step(12).is_err());
         assert!(m.prefill(&[0; 5]).is_err());
         m.prefill(&[0; 4]).unwrap();
         assert!(m.decode_step(0).is_err(), "context full");
-        assert!(MetalBackend::new(&file, &c, c.context_length + 1).is_err());
+        assert!(f32_backend(&file, &c, c.context_length + 1).is_err());
         // the graph itself refuses a full state, a bad row and a short state
-        let mut b = MetalBackend::new(&file, &c, 4).unwrap();
+        let mut b = f32_backend(&file, &c, 4).unwrap();
         let row = vec![0.0; c.hidden];
         b.state.pos = 4;
         assert!(b.graph.step(&mut b.state, &row).is_err());

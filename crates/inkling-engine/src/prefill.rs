@@ -62,9 +62,10 @@ pub struct PrefillTrace {
 }
 
 /// The element type of the K/V cache: f32 (the default) or f16
-/// (`INKLING_KV_F16=1`, optional and gated separately: it fails or passes
-/// its own gates, see LAYOUTS.md "Optional f16 K/V cache"). The conv history
-/// and every other state stay f32.
+/// (`INKLING_KV_F16=1`, optional). The f16 cache keeps every greedy token on
+/// the real files but fails the decode router-pick gates (picks differ from
+/// the f32 scalar's), so it is not the default; see LAYOUTS.md "Optional f16
+/// K/V cache". The conv history and every other state stay f32.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvType {
     F32,
