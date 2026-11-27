@@ -202,7 +202,7 @@ mod tests {
     use objc2_metal::MTLDevice;
 
     use super::*;
-    use crate::decode::{FailAt, Mutation};
+    use crate::decode::{FailAt, Mutation, MvDispatch};
     use crate::fixture::rel_rms;
     use crate::reflayer0::Emulate;
     use crate::refmodel::RefModel;
@@ -280,6 +280,83 @@ mod tests {
             eprintln!("SKIPPED: no Metal device");
             false
         }
+    }
+
+    /// The recorded one-token matvecs of a step, grouped by site in
+    /// encoding order.
+    fn by_site(ds: &[MvDispatch]) -> Vec<(&str, Vec<&MvDispatch>)> {
+        let mut out: Vec<(&str, Vec<&MvDispatch>)> = Vec::new();
+        for d in ds {
+            match out.last_mut() {
+                Some((s, v)) if *s == d.site => v.push(d),
+                _ => {
+                    assert!(
+                        out.iter().all(|(s, _)| *s != d.site),
+                        "site {} recorded twice in a step",
+                        d.site
+                    );
+                    out.push((&d.site, vec![d]));
+                }
+            }
+        }
+        out
+    }
+
+    /// A step over weights of one type per layer: per slot one fused
+    /// projection dispatch of six or eight matvecs, then `attn_output` and
+    /// the router alone, then the LM head alone.
+    fn check_fused_step(label: &str, c: &InklingConfig, ds: &[MvDispatch]) {
+        let sites = by_site(ds);
+        assert_eq!(sites.len(), 3 * c.slots + 1, "{label}: sites of a step");
+        for (site, d) in &sites {
+            assert_eq!(d.len(), 1, "{label}: {site} takes {} dispatches", d.len());
+            let d = d[0];
+            if site.contains("attention projections") {
+                assert!(
+                    d.kernel.starts_with("ik_mv_multi_") && matches!(d.jobs, 6 | 8),
+                    "{label}: {site}: {d:?}"
+                );
+            } else {
+                assert!(
+                    !d.kernel.starts_with("ik_mv_multi_") && d.jobs == 1,
+                    "{label}: {site}: {d:?}"
+                );
+            }
+        }
+        let proj = sites
+            .iter()
+            .filter(|(s, _)| s.contains("attention projections"))
+            .count();
+        assert_eq!(proj, c.slots, "{label}: one projection group per slot");
+    }
+
+    /// The mixed-type step (`Q8_0` file, sink projections F32): every
+    /// projection one single matvec of its own type's kernel, the kernel
+    /// `matvec` alone takes, so each row keeps its single matvec's bits.
+    fn check_unfused_step(c: &InklingConfig, ds: &[MvDispatch]) {
+        use crate::quant::{GGML_F32, GGML_Q8_0};
+        let sites = by_site(ds);
+        assert_eq!(sites.len(), 3 * c.slots + 1, "sites of a step");
+        let mut f32_proj = 0;
+        for (site, d) in &sites {
+            if site.contains("attention projections") {
+                assert!(matches!(d.len(), 6 | 8), "{site}: {} dispatches", d.len());
+            } else {
+                assert_eq!(d.len(), 1, "{site}");
+            }
+            for d in d {
+                assert_eq!(d.jobs, 1, "{site}: {d:?}");
+                match d.ty {
+                    GGML_Q8_0 => assert_eq!(d.kernel, "ik_mv_q8_0", "{site}"),
+                    GGML_F32 => {
+                        assert_eq!(d.kernel, "ik_mv_f32", "{site}");
+                        f32_proj += usize::from(site.contains("attention projections"));
+                    }
+                    ty => panic!("{site}: type {ty}"),
+                }
+            }
+        }
+        assert_eq!(f32_proj, c.slots, "one F32 sink projection per slot");
     }
 
     fn seq(n: usize) -> Vec<i32> {
@@ -389,14 +466,7 @@ mod tests {
             }
             let src = GgufSource::new(&file);
             let mut m = Session::new(MetalBackend::new(&file, &c, 128).unwrap()).unwrap();
-            // every layer's projections share a type: one fused dispatch
-            for (what, _, k) in m.backend().graph().matvec_kernels() {
-                assert!(
-                    !what.contains("attention projection")
-                        || (what.contains("fused") && k.is_some()),
-                    "{label}: {what} takes {k:?}"
-                );
-            }
+            m.backend().graph().record_matvecs(true).unwrap();
             let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
             let mut sref = Session::new(RefBackend::new(r, 128).unwrap()).unwrap();
             let (mut worst, mut at) = (0f64, 0);
@@ -410,6 +480,9 @@ mod tests {
                     (worst, at) = (e, p);
                 }
                 assert_eq!(argmax(&a), argmax(&b), "{label}: greedy token at {p}");
+                if p == 0 {
+                    check_fused_step(label, &c, &m.backend().graph().recorded_matvecs().unwrap());
+                }
             }
             assert_eq!(m.checkpoint_positions(), vec![0, 64]);
             let es = state_err(&m, &sref);
@@ -441,27 +514,7 @@ mod tests {
         assert_eq!(t.ggml_type, crate::quant::GGML_F32);
         let src = GgufSource::new(&file);
         let mut m = Session::new(MetalBackend::new(&file, &c, 32).unwrap()).unwrap();
-        let ks = m.backend().graph().matvec_kernels();
-        assert!(
-            ks.iter()
-                .any(|(w, _, _)| w.contains("attention projection"))
-        );
-        for (what, ty, k) in &ks {
-            assert!(!what.contains("fused"), "{what} fused over mixed types");
-            if what.contains("attention projection 4 ") {
-                assert_eq!(
-                    (*ty, *k),
-                    (crate::quant::GGML_F32, Some("ik_mv_f32")),
-                    "{what}"
-                );
-            } else if what.contains("attention projection") {
-                assert_eq!(
-                    (*ty, *k),
-                    (crate::quant::GGML_Q8_0, Some("ik_mv_q8_0")),
-                    "{what}"
-                );
-            }
-        }
+        m.backend().graph().record_matvecs(true).unwrap();
         let r = RefModel::new(&c, &src, Emulate::default()).unwrap();
         let mut sref = Session::new(RefBackend::new(r, 32).unwrap()).unwrap();
         let mut worst = 0f64;
@@ -470,6 +523,9 @@ mod tests {
             let b = sref.decode_step(t).unwrap().to_vec();
             worst = worst.max(rel_rms(&a, &b));
             assert_eq!(argmax(&a), argmax(&b), "greedy token at {p}");
+            if p == 0 {
+                check_unfused_step(&c, &m.backend().graph().recorded_matvecs().unwrap());
+            }
         }
         let es = state_err(&m, &sref);
         println!(

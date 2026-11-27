@@ -752,6 +752,16 @@ matvec dispatches checked, 0 BF16, every attention projection group fused`
 and `unsloth: 97 ..., 73 BF16, every attention projection group fused`. Logs:
 `/tmp/spec-d/gates-T6-fusion`.
 
+`T6-fix` (BF16 groups split by vectorisation, the guard recording the
+dispatches the graph encodes, `spec_d_gates.sh T6-fix all`): all ten gates
+passed with every figure equal to T6-fusion's to the printed digit (no group
+on either real file splits). The recorded guard printed `mainline: 145
+one-token matvec dispatches in a decode step, 0 BF16, each of 48 attention
+projection groups one fused dispatch` and `unsloth: 145 ..., 97 BF16, ...`:
+real dispatches of one step (48 slots of projections, `attn_output` and
+router, then the LM head), where T6-fusion's 97 counted list entries. Logs:
+`/tmp/spec-d/gates-T6-fix`.
+
 ### Spec D speed log
 
 Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
@@ -761,7 +771,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | baseline | 18.1 | 16.5 | 57.1 / 62.7 | 53.1 / 62.6 | 0.82 / 0.63 | 42.8 / 58.8 | NOT QUIET, see below |
 | baseline (retry) | 20.6 | 18.3 | 41.6 / 55.3 | 51.8 / 55.5 | 1.17 / 0.58 | 35.4 / 51.3 | NOT QUIET, see below |
 | T5-bf16v | 30.64 | 26.67 | 24.95 / 28.89 | 33.79 / 39.53 | 0.472 / 0.467 | 28.0 / 59.4 | NOT QUIET (load 7-17); A/B against 2841bd4 in "T5-bf16v: vectorised BF16 matvec, A/B" (prefill one run each) |
-| T6-fusion | 33.03 | 23.75 | 23.73 / 43.85 | 31.55 / 44.38 | 0.438 / 0.399 | 53.4 / 68.1 | NOT QUIET (load 12-37); A/B against 8b4f34f in "T6-fusion: conv ping-pong, fused projections, fewer copies, A/B" (prefill one run each) |
+| T6-fusion | 33.03 | 23.75 | 23.73 / 43.85 | 31.55 / 44.38 | 0.438 / 0.399 | 53.4 / 68.1 | NOT QUIET (load 12-37); not from `spec_d_bench.sh`: from the A/B script `/tmp/spec-d/ab-T6-fusion/ab.sh` against 8b4f34f (decode median of three interleaved rounds, prefill one run each), see "T6-fusion: conv ping-pong, fused projections, fewer copies, A/B"; `spec_d_prof.sh T6-fusion` was not run |
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
@@ -1161,9 +1171,17 @@ computed it before, and only the copies and dispatches that carry it go.
   `start[]`, then computes the single kernel's inline dot for row `row -
   start[m]` of entry `m`'s weight, input and output (buffers `m`, `8 + m`,
   `16 + m`). `ik_mv_multi_bf16_v` keeps `ik_mv_bf16_v`'s layout (two rows per
-  simdgroup, eight per threadgroup) and is chosen only when every job is
-  vectorisable alone (`matvec_multi_kernel`), so every fused row is its
-  single matvec's row.
+  simdgroup, eight per threadgroup). A BF16 group splits by what each job
+  would take alone (`matvec_multi_plan`): the jobs `matvec` would send to
+  `ik_mv_bf16_v` go in one `ik_mv_multi_bf16_v` dispatch, the rest in one
+  `ik_mv_multi_bf16` dispatch, so every fused row is its single matvec's row
+  whatever the other jobs are (T6-fix; at T6-fusion one non-vectorisable job
+  sent the whole group to the plain kernel, which never happens on the real
+  files). `matvec_multi_splits_bf16_jobs_by_what_each_takes_alone` checks
+  the bits of every row of a seven-job group with each non-vectorisable
+  cause (`cols % 4`, input offset `% 16`, weight offset `% 8`) and an empty
+  job against one matvec per job; on the T6-fusion plan it fails, 8 of the
+  41 rows differing.
 - `conv_step` takes an output history: with `Some`, `hist` is only read and
   the shifted history goes to `hist_out` (refused partly over `hist` or over
   any other operand).
@@ -1184,11 +1202,17 @@ computed it before, and only the copies and dispatches that carry it go.
   (`mixed_type_projections_run_one_matvec_each_and_decode_like_the_scalar`).
   The graph mutation `SpareNotRefreshed` became `ConvReadsSpare` (the conv
   steps read the two-steps-old spare).
-- Guard: `DecodeGraph::matvec_kernels` lists the kernel of every one-token
-  matvec dispatch, and the real-file decode gates assert that every attention
-  projection group is one fused `ik_mv_multi_*` dispatch and (Unsloth) that
-  every BF16 weight takes the vectorised dot, so a quiet fallback to a slower
-  kernel fails there.
+- Guard: every one-token matvec of the graph (attention projections,
+  `attn_output`, router, LM head) goes through one method, `DecodeGraph::mv`,
+  the module's only caller of the matvec kernels, which records each
+  dispatch it encodes (site, type, kernel, job count) while
+  `DecodeGraph::record_matvecs` is on. The real-file decode gates record
+  their last decode step and assert that every slot's attention projections
+  are exactly one fused `ik_mv_multi_*` dispatch of six or eight matvecs and
+  (Unsloth) that every BF16 dispatch takes the vectorised dot, so a quiet
+  fallback to a slower kernel, a split group or a new matvec on a slow
+  kernel fails there. (At T6-fusion the guard was a hand-written list beside
+  the graph, `matvec_kernels`, which counted list entries, not dispatches.)
 
 **Bit identity.** An FNV-1a digest of the tiny-model logits
 (`metalbackend` tests, printed, never asserted) reads the same before and
@@ -1221,6 +1245,7 @@ single-token matvecs had no source mutation before):
 | multi: entry 7 reads entry 6's weight | ragged F32 | 5.858e-8 | 7.119e-1 |
 | multi: entry 7 writes into entry 6's output | ragged F32 | 5.858e-8 | 5.207e-1 |
 | multi `Q8_0`: rows read at half their entry's stride | ragged `Q8_0` | 4.911e-8 | 5.364e-1 |
+| multi BF16 plain: rows read at half their entry's stride (T6-fix) | ragged BF16, 2306 / 770 columns (`ik_mv_multi_bf16`) | 6.181e-8 | 1.159e0 |
 | multi BF16 vectorised: the second row of each simdgroup never written | ragged BF16 | 5.348e-8 | 6.904e-1 |
 | multi BF16 vectorised: the four simdgroups share their rows | ragged BF16 | 5.348e-8 | 8.557e-1 |
 | multi BF16 vectorised: the last row of a partial threadgroup never written | ragged BF16 | 5.348e-8 | 1.810e-1 |
@@ -1266,11 +1291,11 @@ The fused projection dispatch (`ik_mv_multi_q8_0` 53.4 / 49.0 us per call
 on mainline, `ik_mv_multi_bf16_v` 109.9 / 94.1 us on Unsloth, one per layer)
 replaces six to eight calls of 12.8 to 27.8 us. Against the old binary
 next to it the dispatch sum falls 3.3 / 3.1 ms per step on mainline and 3.6
-/ 1.7 ms on Unsloth, in line with the profile's 3 to 4 ms estimate; the
-drift between passes (old Unsloth 33.05 then 28.58) is as large as the
-change, so only the sign is firm. **Fused or not, BF16:** the fused
+/ 1.7 ms on Unsloth, against the profile's 3 to 4 ms estimate (Unsloth's
+second pass falls short of it); the drift between passes (old Unsloth 33.05
+then 28.58) is as large as the change, so only the sign is firm. **Fused or not, BF16:** the fused
 Unsloth projections (with `wo`) take 7.21 / 6.17 ms per step against 8.92 /
-8.41 unfused in both passes, so `mv_jobs` keeps BF16 fused; the outputs are
+8.41 unfused in both passes, so the graph (`mv_jobs` then, `mv` since T6-fix) keeps BF16 fused; the outputs are
 the same bits either way.
 
 **Decode** (`INKLING_BENCH_WINDOW=64 bench <file> 25 256`, three rounds

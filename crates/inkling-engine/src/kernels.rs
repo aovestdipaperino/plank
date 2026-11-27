@@ -788,31 +788,43 @@ struct IkMvMulti {
     row_bytes: [u32; 8],
 }
 
-/// The kernel [`matvec_multi`] runs `jobs` with: the type's multi kernel,
-/// the vectorised BF16 one only when every job meets its alignment (when
-/// [`matvec_kernel`] picks `ik_mv_bf16_v` for each, so every fused row is
-/// the row its single matvec computes). `None` for no jobs, weights of
+/// The dispatches [`matvec_multi`] runs `jobs` in, each its kernel and the
+/// indices of its jobs, so every row is the row [`matvec`] computes alone:
+/// one dispatch of the type's multi kernel, except that BF16 jobs split by
+/// [`matvec_kernel`]'s choice, those it would send to `ik_mv_bf16_v` into
+/// one `ik_mv_multi_bf16_v` dispatch and the rest into one
+/// `ik_mv_multi_bf16` dispatch. A dispatch whose jobs have no rows is left
+/// out (an empty list when no job has rows). `None` for no jobs, weights of
 /// mixed types or a type without a kernel.
 #[must_use]
-pub fn matvec_multi_kernel(jobs: &[MvJob<'_>]) -> Option<&'static str> {
+pub fn matvec_multi_plan(jobs: &[MvJob<'_>]) -> Option<Vec<(&'static str, Vec<usize>)>> {
     let ty = jobs.first()?.w.ty;
     if jobs.iter().any(|j| j.w.ty != ty) {
         return None;
     }
-    match ty {
-        GGML_Q8_0 => Some("ik_mv_multi_q8_0"),
-        GGML_BF16 if jobs.iter().all(|j| bf16_vectorisable(j.w, j.x.1)) => {
-            Some("ik_mv_multi_bf16_v")
+    let all: Vec<usize> = (0..jobs.len()).collect();
+    let plan = match ty {
+        GGML_Q8_0 => vec![("ik_mv_multi_q8_0", all)],
+        GGML_F32 => vec![("ik_mv_multi_f32", all)],
+        GGML_BF16 => {
+            let (v, plain): (Vec<usize>, Vec<usize>) = all
+                .into_iter()
+                .partition(|&i| bf16_vectorisable(jobs[i].w, jobs[i].x.1));
+            vec![("ik_mv_multi_bf16_v", v), ("ik_mv_multi_bf16", plain)]
         }
-        GGML_BF16 => Some("ik_mv_multi_bf16"),
-        GGML_F32 => Some("ik_mv_multi_f32"),
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(
+        plan.into_iter()
+            .filter(|(_, idx)| idx.iter().any(|&i| jobs[i].w.rows > 0))
+            .collect(),
+    )
 }
 
-/// Up to [`MV_MULTI_MAX`] one-token matvecs of one weight type in one
-/// dispatch, each row computed exactly as [`matvec`] computes it (the BF16
-/// jobs take the vectorised dot only when every job meets its alignment).
+/// Up to [`MV_MULTI_MAX`] one-token matvecs of one weight type, each row
+/// computed exactly as [`matvec`] computes it alone: one dispatch, or two
+/// for BF16 jobs of which only some are vectorisable
+/// ([`matvec_multi_plan`]).
 ///
 /// # Errors
 /// No jobs or more than [`MV_MULTI_MAX`], weights of different types or a
@@ -830,17 +842,11 @@ pub fn matvec_multi(k: &Kernels, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
     if jobs.iter().any(|j| j.w.ty != ty) {
         return Err(err("matvec_multi: every weight must have one type"));
     }
-    let name = matvec_multi_kernel(jobs)
+    let plan = matvec_multi_plan(jobs)
         .ok_or_else(|| err(format!("no matvec kernel for ggml type {ty}")))?;
-    let mut p = IkMvMulti {
-        n: u32_of(jobs.len())?,
-        start: [0; 9],
-        k: [0; 8],
-        row_bytes: [0; 8],
-    };
-    let mut total = 0usize;
+    let mut rbs = [0u32; MV_MULTI_MAX];
     for (i, j) in jobs.iter().enumerate() {
-        let rb = mv_checks(j.w, j.x, j.y, 1)?.unwrap_or(0);
+        rbs[i] = u32_of(mv_checks(j.w, j.x, j.y, 1)?.unwrap_or(0))?;
         for (o, other) in jobs.iter().enumerate() {
             no_overlap(
                 "matvec_multi output",
@@ -861,32 +867,46 @@ pub fn matvec_multi(k: &Kernels, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
                 )?;
             }
         }
-        p.start[i] = u32_of(total)?;
-        p.k[i] = u32_of(j.w.cols)?;
-        p.row_bytes[i] = u32_of(rb)?;
-        total = total
-            .checked_add(j.w.rows)
-            .ok_or_else(|| err("matvec_multi: rows overflow"))?;
     }
-    let end = u32_of(total)?;
-    for s in &mut p.start[jobs.len()..] {
-        *s = end;
+    // every dispatch's table before anything is encoded
+    let mut ds = Vec::with_capacity(plan.len());
+    for (name, idx) in &plan {
+        let mut p = IkMvMulti {
+            n: u32_of(idx.len())?,
+            start: [0; 9],
+            k: [0; 8],
+            row_bytes: [0; 8],
+        };
+        let mut total = 0usize;
+        for (e, &i) in idx.iter().enumerate() {
+            p.start[e] = u32_of(total)?;
+            p.k[e] = u32_of(jobs[i].w.cols)?;
+            p.row_bytes[e] = rbs[i];
+            total = total
+                .checked_add(jobs[i].w.rows)
+                .ok_or_else(|| err("matvec_multi: rows overflow"))?;
+        }
+        let end = u32_of(total)?;
+        for s in &mut p.start[idx.len()..] {
+            *s = end;
+        }
+        ds.push((*name, idx, p, total));
     }
-    if total == 0 {
-        return Ok(());
-    }
-    enc.pipeline(k.get(name)?);
-    for slot in 0..MV_MULTI_MAX {
-        let j = jobs.get(slot).unwrap_or(&jobs[0]);
-        enc.buffer(slot, &j.w.buf, j.w.off)?;
-        enc.buffer(MV_MULTI_MAX + slot, j.x.0, j.x.1)?;
-        enc.buffer(2 * MV_MULTI_MAX + slot, j.y.0, j.y.1)?;
-    }
-    enc.bytes(3 * MV_MULTI_MAX, &p);
-    if name == "ik_mv_multi_bf16_v" {
-        enc.dispatch(grid(total.div_ceil(8), 1), grid(4 * SIMD, 1));
-    } else {
-        enc.dispatch(grid(total, 1), grid(SIMD, 1));
+    for (name, idx, p, total) in ds {
+        enc.pipeline(k.get(name)?);
+        for slot in 0..MV_MULTI_MAX {
+            // unused slots repeat the dispatch's first job
+            let j = &jobs[*idx.get(slot).unwrap_or(&idx[0])];
+            enc.buffer(slot, &j.w.buf, j.w.off)?;
+            enc.buffer(MV_MULTI_MAX + slot, j.x.0, j.x.1)?;
+            enc.buffer(2 * MV_MULTI_MAX + slot, j.y.0, j.y.1)?;
+        }
+        enc.bytes(3 * MV_MULTI_MAX, &p);
+        if name == "ik_mv_multi_bf16_v" {
+            enc.dispatch(grid(total.div_ceil(8), 1), grid(4 * SIMD, 1));
+        } else {
+            enc.dispatch(grid(total, 1), grid(SIMD, 1));
+        }
     }
     Ok(())
 }
@@ -3119,14 +3139,14 @@ pub(crate) mod tests {
     /// simdgroups then straddle entries and its last threadgroup holds one
     /// row. `ca`-column jobs alternate between two inputs, `cb`-column ones
     /// read the second input past its first `ca` floats. `matvec_multi`, one
-    /// `matvec` per job, the scalar products and the kernel the fused
-    /// dispatch takes.
+    /// `matvec` per job, the scalar products and the kernels of the fused
+    /// dispatches.
     fn ragged_case(
         g: &Gpu,
         ty: u32,
         ca: usize,
         cb: usize,
-    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, &'static str) {
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<&'static str>) {
         let rows = [5usize, 0, 13, 1, 7, 3, 9, 3];
         let cols = [ca, ca, ca, cb, ca, ca, cb, ca];
         let (xav, xbv) = (vals(ca, 92), vals(ca + cb, 93));
@@ -3178,7 +3198,7 @@ pub(crate) mod tests {
                 y: (&ym, yo * 4),
             })
             .collect();
-        let kernel = matvec_multi_kernel(&jobs).unwrap();
+        let kernel = plan_kernels(&jobs);
         g.q.run(|e| matvec_multi(&g.k, e, &jobs)).unwrap();
         g.q.run(|e| {
             for j in &jobs {
@@ -3210,6 +3230,22 @@ pub(crate) mod tests {
         (got, want)
     }
 
+    /// The plain fused BF16 kernel's case (no row of whole `ushort4`s).
+    fn mv_multi_ragged_bf16(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (got, _, want, k) = ragged_case(g, GGML_BF16, 2306, 770);
+        assert_eq!(k, ["ik_mv_multi_bf16"]);
+        (got, want)
+    }
+
+    /// The kernels of `matvec_multi_plan(jobs)`'s dispatches, in order.
+    fn plan_kernels(jobs: &[MvJob<'_>]) -> Vec<&'static str> {
+        matvec_multi_plan(jobs)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    }
+
     /// Every multi kernel, the plain BF16 one included, over ragged entries:
     /// the single matvecs' bits, within each type's gate of the scalar.
     #[test]
@@ -3222,7 +3258,7 @@ pub(crate) mod tests {
             (GGML_F32, 2306, 770, "ik_mv_multi_f32", TOL_MV_F32),
         ] {
             let (got, single, want, k) = ragged_case(&g, ty, ca, cb);
-            assert_eq!(k, kernel, "type {ty}, {ca}/{cb} columns");
+            assert_eq!(k, [kernel], "type {ty}, {ca}/{cb} columns");
             let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got), bits(&single), "{kernel}");
             check(
@@ -3234,10 +3270,86 @@ pub(crate) mod tests {
         }
     }
 
-    /// The fused BF16 dispatch is vectorised only when every job could be
-    /// alone, so each row keeps its single matvec's kernel and bits.
+    /// Seven BF16 jobs, each non-vectorisable cause present: vectorisable
+    /// 2304 and 768 columns (the latter from a 16-byte input offset) and an
+    /// empty one, beside 2302 and 770 columns (`cols % 4`), a 2304-column
+    /// one from an 8-byte input offset (`x_off % 16`) and one whose weight
+    /// sits at byte 4 (`w.off % 8`). `matvec_multi`, one `matvec` per job,
+    /// the scalar products and the kernels of the fused dispatches.
+    fn mixed_bf16_case(g: &Gpu) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<&'static str>) {
+        // (rows, cols, weight byte offset, input, input byte offset)
+        let specs: [(usize, usize, usize, usize, usize); 7] = [
+            (5, 2304, 0, 0, 0),
+            (7, 2302, 0, 1, 0),
+            (3, 2304, 0, 0, 8),
+            (9, 2304, 4, 1, 0),
+            (13, 768, 0, 1, 16),
+            (0, 2304, 0, 0, 0),
+            (4, 770, 0, 0, 0),
+        ];
+        let (xav, xbv) = (vals(4096, 94), vals(4096, 95));
+        let xa = shared_f32(&g.dev, &xav).unwrap();
+        let xb = shared_f32(&g.dev, &xbv).unwrap();
+        let mut want = Vec::new();
+        let mut mats = Vec::new();
+        for (i, &(r, c, w_off, xi, x_off)) in specs.iter().enumerate() {
+            let (bytes, deq) = weight(GGML_BF16, r.max(1), c, 120 + i as u64);
+            let host_x = if xi == 0 { &xav } else { &xbv };
+            want.extend(host_matvec(
+                &deq[..r * c],
+                r,
+                c,
+                &host_x[x_off / 4..x_off / 4 + c],
+            ));
+            let mut padded = vec![0u8; w_off];
+            padded.extend(bytes);
+            mats.push(DevMat {
+                buf: shared_bytes(&g.dev, &padded).unwrap(),
+                off: w_off,
+                ty: GGML_BF16,
+                cols: c,
+                rows: r,
+            });
+        }
+        let total: usize = specs.iter().map(|s| s.0).sum();
+        let (ym, ys) = (
+            zeros_f32(&g.dev, total).unwrap(),
+            zeros_f32(&g.dev, total).unwrap(),
+        );
+        let mut yo = 0;
+        let mut jobs = Vec::new();
+        for (w, &(r, _, _, xi, x_off)) in mats.iter().zip(&specs) {
+            let x = if xi == 0 { &xa } else { &xb };
+            jobs.push(MvJob {
+                w,
+                x: (x, x_off),
+                y: (&ym, yo * 4),
+            });
+            yo += r;
+        }
+        let kernels = plan_kernels(&jobs);
+        g.q.run(|e| matvec_multi(&g.k, e, &jobs)).unwrap();
+        g.q.run(|e| {
+            for j in &jobs {
+                matvec(&g.k, e, j.w, j.x, (&ys, j.y.1), 1)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        (
+            read_f32(&ym, 0, total).unwrap(),
+            read_f32(&ys, 0, total).unwrap(),
+            want,
+            kernels,
+        )
+    }
+
+    /// A BF16 group splits by what each job would take alone: the
+    /// vectorisable jobs in one `ik_mv_multi_bf16_v` dispatch, the rest in
+    /// one `ik_mv_multi_bf16` dispatch, so each row keeps its single
+    /// matvec's kernel and bits whatever the other jobs are.
     #[test]
-    fn matvec_multi_vectorises_bf16_only_when_every_job_can() {
+    fn matvec_multi_splits_bf16_jobs_by_what_each_takes_alone() {
         let Some(g) = Gpu::new() else { return };
         let w = |ty, cols| DevMat {
             buf: zeros_f32(&g.dev, 4096).unwrap(),
@@ -3253,33 +3365,66 @@ pub(crate) mod tests {
             x: (&x, xo),
             y: (&x, 0),
         };
-        let k = |jobs: &[MvJob<'_>]| matvec_multi_kernel(jobs);
-        assert_eq!(k(&[j(&a, 0), j(&a, 16)]), Some("ik_mv_multi_bf16_v"));
+        let k = |jobs: &[MvJob<'_>]| matvec_multi_plan(jobs);
+        let one = |name: &'static str, idx: &[usize]| Some(vec![(name, idx.to_vec())]);
+        let two = |idx_v: &[usize], idx_p: &[usize]| {
+            Some(vec![
+                ("ik_mv_multi_bf16_v", idx_v.to_vec()),
+                ("ik_mv_multi_bf16", idx_p.to_vec()),
+            ])
+        };
+        assert_eq!(
+            k(&[j(&a, 0), j(&a, 16)]),
+            one("ik_mv_multi_bf16_v", &[0, 1])
+        );
         assert_eq!(
             k(&[j(&a, 0), j(&b, 0)]),
-            Some("ik_mv_multi_bf16"),
+            two(&[0], &[1]),
             "one job's cols % 4"
         );
         assert_eq!(
-            k(&[j(&a, 0), j(&a, 8)]),
-            Some("ik_mv_multi_bf16"),
+            k(&[j(&a, 8), j(&a, 0), j(&a, 32)]),
+            two(&[1, 2], &[0]),
             "one input offset % 16"
         );
         let off4 = DevMat {
             off: 4,
             ..w(GGML_BF16, 2304)
         };
+        let empty = DevMat {
+            rows: 0,
+            ..w(GGML_BF16, 2302)
+        };
         let (q8, f32w, unknown) = (w(GGML_Q8_0, 2304), w(GGML_F32, 2304), w(99, 4));
         assert_eq!(
             k(&[j(&a, 0), j(&off4, 0)]),
-            Some("ik_mv_multi_bf16"),
+            two(&[0], &[1]),
             "one weight offset % 8"
         );
-        assert_eq!(k(&[j(&q8, 0)]), Some("ik_mv_multi_q8_0"));
-        assert_eq!(k(&[j(&f32w, 0)]), Some("ik_mv_multi_f32"));
+        assert_eq!(
+            k(&[j(&b, 0), j(&off4, 0)]),
+            one("ik_mv_multi_bf16", &[0, 1]),
+            "no job vectorisable"
+        );
+        assert_eq!(
+            k(&[j(&a, 0), j(&empty, 0)]),
+            one("ik_mv_multi_bf16_v", &[0]),
+            "a dispatch whose only job has no rows is left out"
+        );
+        assert_eq!(k(&[j(&empty, 0)]), Some(vec![]));
+        assert_eq!(k(&[j(&q8, 0), j(&q8, 8)]), one("ik_mv_multi_q8_0", &[0, 1]));
+        assert_eq!(k(&[j(&f32w, 0)]), one("ik_mv_multi_f32", &[0]));
         assert_eq!(k(&[j(&a, 0), j(&f32w, 0)]), None, "mixed types");
         assert_eq!(k(&[j(&unknown, 0)]), None);
         assert_eq!(k(&[]), None);
+
+        // a mixed group with real weights: every row the bits of one
+        // matvec per job, within the gate of the scalar
+        let (got, single, want, kernels) = mixed_bf16_case(&g);
+        assert_eq!(kernels, ["ik_mv_multi_bf16_v", "ik_mv_multi_bf16"]);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&single), "mixed BF16 group");
+        check("matvec_multi mixed BF16 group", &got, &want, TOL_MV_BF16);
         let e =
             g.q.run(|e| {
                 matvec_multi(
@@ -8731,6 +8876,13 @@ pub(crate) mod tests {
             "ik_q8_dot(w + (ulong)r * p.row_bytes[m] / 2, x, p.k[m], lane)",
             mv_multi_ragged_q8,
             TOL_MV_Q8,
+        ),
+        (
+            "multi bf16 (plain): rows read at half their entry's stride",
+            "ik_bf16_dot(w + (ulong)r * p.row_bytes[m], x, p.k[m], lane)",
+            "ik_bf16_dot(w + (ulong)r * p.row_bytes[m] / 2, x, p.k[m], lane)",
+            mv_multi_ragged_bf16,
+            TOL_MV_BF16,
         ),
         (
             "multi bf16v: the second row of each simdgroup never written",

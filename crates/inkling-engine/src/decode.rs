@@ -20,6 +20,7 @@
     reason = "reflayer's names: c config, k kernels, s scratch, m model, l layer, h hidden"
 )]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use candle_core::{DType, Device, MetalDevice, Tensor};
@@ -30,8 +31,8 @@ use crate::devweights::{DevLayer, DevModel, tensor_at};
 use crate::kernels::{
     ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
     MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block, attn_part_floats, clip_rows, control,
-    conv_step, ctrl_kernels, ew, kernels, matvec, matvec_kernel, matvec_multi, matvec_multi_kernel,
-    mix, moe_slots, read_f32, rms_norm, route, write_f32, zeros_f32,
+    conv_step, ctrl_kernels, ew, kernels, mix, moe_slots, read_f32, rms_norm, route, write_f32,
+    zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::tau;
@@ -121,6 +122,21 @@ pub(crate) enum Mutation {
     FfnReadsQMessage,
 }
 
+/// One one-token matvec dispatch of a recorded step
+/// ([`DecodeGraph::record_matvecs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MvDispatch {
+    /// The graph site it belongs to, such as `slot 3 blk.3 attention
+    /// projections`: unique within a step.
+    pub site: String,
+    /// The weight type.
+    pub ty: u32,
+    /// The kernel dispatched.
+    pub kernel: &'static str,
+    /// How many matvecs the dispatch runs.
+    pub jobs: usize,
+}
+
 /// The decode graph of one model on one Metal device.
 #[derive(Debug)]
 pub struct DecodeGraph {
@@ -133,6 +149,9 @@ pub struct DecodeGraph {
     /// The conv history the next step advances, `[slot][stream]`, swapped
     /// with the state's after a step succeeds.
     spare: Mutex<Vec<[Tensor; STREAMS]>>,
+    /// Whether [`Self::mv`] records its dispatches into `mv_log`.
+    mv_rec: AtomicBool,
+    mv_log: Mutex<Vec<MvDispatch>>,
     #[cfg(test)]
     pub(crate) fail: Mutex<Option<FailAt>>,
     #[cfg(test)]
@@ -190,12 +209,6 @@ fn attention_fits(c: &InklingConfig) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-/// Whether [`DecodeGraph::mv_jobs`] fuses `jobs` into one dispatch: every
-/// weight of one type.
-fn fuses(jobs: &[MvJob<'_>]) -> bool {
-    jobs.iter().all(|j| j.w.ty == jobs[0].w.ty)
 }
 
 impl DecodeGraph {
@@ -294,6 +307,8 @@ impl DecodeGraph {
             s,
             cap,
             spare: Mutex::new(spare),
+            mv_rec: AtomicBool::new(false),
+            mv_log: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail: Mutex::new(None),
             #[cfg(test)]
@@ -327,15 +342,76 @@ impl DecodeGraph {
         ew(&self.k, enc, Ew::Copy, src, src, dst, n)
     }
 
-    /// One-token matvecs: one fused dispatch when the weights share a type
-    /// (always, on both real files), else one dispatch each.
-    fn mv_jobs(&self, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
-        if fuses(jobs) {
+    /// Every one-token matvec of the graph, the jobs of one site at
+    /// `site`: one job takes [`matvec`](crate::kernels::matvec), jobs of
+    /// one type one `matvec_multi` call (one dispatch, as on both real
+    /// files, or two for a BF16 group only partly vectorisable), jobs of
+    /// mixed types one matvec each. The only caller of the matvec kernels
+    /// in this module, so a recorded step ([`Self::record_matvecs`]) lists
+    /// every one-token matvec dispatch the step encodes.
+    fn mv(&self, enc: &Enc, site: std::fmt::Arguments<'_>, jobs: &[MvJob<'_>]) -> Result<()> {
+        use crate::kernels::{matvec, matvec_kernel, matvec_multi, matvec_multi_plan};
+        let fused = jobs.len() > 1 && jobs.iter().all(|j| j.w.ty == jobs[0].w.ty);
+        if self.mv_rec.load(Ordering::Relaxed) {
+            let no_kernel = |ty| err(format!("no matvec kernel for ggml type {ty}"));
+            let mut ds = Vec::new();
+            if fused {
+                let ty = jobs[0].w.ty;
+                for (kernel, idx) in matvec_multi_plan(jobs).ok_or_else(|| no_kernel(ty))? {
+                    ds.push((ty, kernel, idx.len()));
+                }
+            } else {
+                for j in jobs.iter().filter(|j| j.w.rows > 0) {
+                    let kernel = matvec_kernel(j.w, j.x.1).ok_or_else(|| no_kernel(j.w.ty))?;
+                    ds.push((j.w.ty, kernel, 1));
+                }
+            }
+            let mut log = self
+                .mv_log
+                .lock()
+                .map_err(|_| err("decode graph: matvec log lock poisoned"))?;
+            log.extend(ds.into_iter().map(|(ty, kernel, jobs)| MvDispatch {
+                site: site.to_string(),
+                ty,
+                kernel,
+                jobs,
+            }));
+        }
+        if fused {
             matvec_multi(&self.k, enc, jobs)
         } else {
             jobs.iter()
                 .try_for_each(|j| matvec(&self.k, enc, j.w, j.x, j.y, 1))
         }
+    }
+
+    /// Turns the recording of one-token matvec dispatches on or off: while
+    /// on, each step the graph encodes replaces the record with its own
+    /// dispatches ([`Self::recorded_matvecs`]). A guard against a quiet
+    /// fallback to a slower kernel; off by default.
+    ///
+    /// # Errors
+    /// A poisoned record lock.
+    pub fn record_matvecs(&self, on: bool) -> Result<()> {
+        self.mv_log
+            .lock()
+            .map_err(|_| err("decode graph: matvec log lock poisoned"))?
+            .clear();
+        self.mv_rec.store(on, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Every one-token matvec dispatch of the last step encoded while
+    /// recording, in encoding order (empty when none was).
+    ///
+    /// # Errors
+    /// A poisoned record lock.
+    pub fn recorded_matvecs(&self) -> Result<Vec<MvDispatch>> {
+        Ok(self
+            .mv_log
+            .lock()
+            .map_err(|_| err("decode graph: matvec log lock poisoned"))?
+            .clone())
     }
 
     /// The attention projections of layer `l` from its three normed inputs
@@ -389,52 +465,6 @@ impl DecodeGraph {
             });
         }
         jobs
-    }
-
-    /// The kernel of every one-token matvec dispatch of a step, with what it
-    /// computes and its weight type: per layer the attention projections
-    /// (one entry per fused dispatch, for both input layouts: three normed
-    /// rows, and one shared row), the output projection and the router, then
-    /// the LM head. A guard against a quiet fallback to a slower kernel.
-    #[must_use]
-    pub fn matvec_kernels(&self) -> Vec<(String, u32, Option<&'static str>)> {
-        let (s, h) = (&self.s, self.cfg.hidden);
-        let mut out = Vec::new();
-        for (i, l) in self.model.layers.iter().enumerate() {
-            let rows = [row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h)];
-            let shared = [row(&s.in3, 0, h); 3];
-            for (what, ins) in [("normed rows", rows), ("shared row", shared)] {
-                let jobs = self.proj_jobs(l, ins);
-                if fuses(&jobs) {
-                    out.push((
-                        format!("blk.{i} attention projections ({what}, fused)"),
-                        jobs[0].w.ty,
-                        matvec_multi_kernel(&jobs),
-                    ));
-                } else {
-                    for (n, j) in jobs.iter().enumerate() {
-                        out.push((
-                            format!("blk.{i} attention projection {n} ({what})"),
-                            j.w.ty,
-                            matvec_kernel(j.w, j.x.1),
-                        ));
-                    }
-                }
-            }
-            out.push((
-                format!("blk.{i} attn_output"),
-                l.wo.ty,
-                matvec_kernel(&l.wo, 0),
-            ));
-            out.push((
-                format!("blk.{i} router"),
-                l.router.ty,
-                matvec_kernel(&l.router, 0),
-            ));
-        }
-        let o = &self.model.output;
-        out.push(("output".to_owned(), o.ty, matvec_kernel(o, 0)));
-        out
     }
 
     /// One token at `st.pos` from its raw embedding row.
@@ -586,6 +616,12 @@ impl DecodeGraph {
     ) -> Result<()> {
         let (c, k, s, m) = (&self.cfg, &*self.k, &self.s, &self.model);
         let h = c.hidden;
+        if self.mv_rec.load(Ordering::Relaxed) {
+            self.mv_log
+                .lock()
+                .map_err(|_| err("decode graph: matvec log lock poisoned"))?
+                .clear();
+        }
         prof::set_scope("d embed norm");
         rms_norm(
             k,
@@ -680,7 +716,15 @@ impl DecodeGraph {
             c.rms_eps,
         )?;
         prof::set_scope("d lm head");
-        matvec(k, enc, &m.output, (&s.h, 0), (&s.logits, 0), 1)?;
+        self.mv(
+            enc,
+            format_args!("output"),
+            &[MvJob {
+                w: &m.output,
+                x: (&s.h, 0),
+                y: (&s.logits, 0),
+            }],
+        )?;
         // a cap of 0 means no cap, as in llama.cpp `build_output`
         if c.softcap != 0.0 {
             ew(
@@ -820,7 +864,11 @@ impl DecodeGraph {
         // projections in one dispatch, convs (dynamic taps on full attention)
         prof::set_scope("d attn proj");
         let jobs = self.proj_jobs(l, ins);
-        self.mv_jobs(enc, &jobs)?;
+        self.mv(
+            enc,
+            format_args!("slot {} blk.{} attention projections", step.slot, step.phys),
+            &jobs,
+        )?;
         let (kd, vd) = if l.kconv_proj.is_some() && l.vconv_proj.is_some() {
             (Some(((&s.kd, 0), kvh)), Some(((&s.vd, 0), kvh)))
         } else {
@@ -943,7 +991,15 @@ impl DecodeGraph {
             q_w,
         )?;
         prof::set_scope("d attn proj");
-        matvec(k, enc, &l.wo, (&s.ctx, 0), (&s.proj, 0), 1)?;
+        self.mv(
+            enc,
+            format_args!("slot {} blk.{} attn_output", step.slot, step.phys),
+            &[MvJob {
+                w: &l.wo,
+                x: (&s.ctx, 0),
+                y: (&s.proj, 0),
+            }],
+        )?;
         prof::set_scope("d conv");
         conv_step(
             k,
@@ -1035,7 +1091,15 @@ impl DecodeGraph {
 
         // router on the GPU, routed experts, post conv, residual
         prof::set_scope("d router");
-        matvec(k, enc, &l.router, (&s.h, 0), (&s.rlog, 0), 1)?;
+        self.mv(
+            enc,
+            format_args!("slot {} blk.{} router", step.slot, step.phys),
+            &[MvJob {
+                w: &l.router,
+                x: (&s.h, 0),
+                y: (&s.rlog, 0),
+            }],
+        )?;
         route(
             k,
             enc,

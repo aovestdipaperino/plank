@@ -16,6 +16,7 @@ use std::time::Instant;
 use candle_core::Device;
 use flint_engine::file::GgufFile;
 use inkling_engine::config::InklingConfig;
+use inkling_engine::decode::MvDispatch;
 use inkling_engine::fixture::{Generated, rel_rms};
 use inkling_engine::metalbackend::MetalBackend;
 use inkling_engine::quant::GGML_BF16;
@@ -103,36 +104,57 @@ struct MetalRun {
     conv: inkling_engine::state::ConvSnapshot,
     decode_secs: f64,
     no_copy: bool,
-    /// Every one-token matvec dispatch of a step and its kernel
-    /// (`DecodeGraph::matvec_kernels`).
-    kernels: Vec<(String, u32, Option<&'static str>)>,
+    /// Every one-token matvec dispatch the last decode step encoded
+    /// (`DecodeGraph::record_matvecs`).
+    kernels: Vec<MvDispatch>,
 }
 
-/// Every one-token matvec of the decode graph takes its fast kernel: each
-/// layer's attention projections one fused `ik_mv_multi_*` dispatch, and
-/// every BF16 weight the vectorised dot (`ik_mv_bf16_v` or
-/// `ik_mv_multi_bf16_v`), so a quiet fallback to a slower kernel fails here.
-/// Returns how many entries are BF16.
-fn check_matvec_kernels(file: &str, ks: &[(String, u32, Option<&'static str>)]) -> usize {
+/// Every one-token matvec dispatch of a recorded decode step takes its
+/// fast kernel: each slot's attention projections exactly one fused
+/// `ik_mv_multi_*` dispatch of six or eight matvecs, and every BF16
+/// dispatch the vectorised dot (`ik_mv_bf16_v` or `ik_mv_multi_bf16_v`), so
+/// a quiet fallback to a slower kernel or a split group fails here. Returns
+/// how many dispatches are BF16.
+fn check_matvec_kernels(file: &str, ds: &[MvDispatch]) -> usize {
+    assert!(!ds.is_empty(), "{file}: no matvec dispatch recorded");
     let mut bf16 = 0;
-    for (what, ty, k) in ks {
-        if what.contains("attention projection") {
+    let mut proj: Vec<(&str, usize)> = Vec::new();
+    for d in ds {
+        if d.site.contains("attention projections") {
+            match proj.iter_mut().find(|(s, _)| *s == d.site) {
+                Some((_, n)) => *n += 1,
+                None => proj.push((&d.site, 1)),
+            }
             assert!(
-                what.contains("fused") && k.is_some_and(|k| k.starts_with("ik_mv_multi_")),
-                "{file}: {what} (type {ty}) takes {k:?}, not one fused dispatch"
+                d.kernel.starts_with("ik_mv_multi_") && matches!(d.jobs, 6 | 8),
+                "{file}: {} (type {}) takes {} over {} jobs, not one fused dispatch",
+                d.site,
+                d.ty,
+                d.kernel,
+                d.jobs
             );
         }
-        if *ty == GGML_BF16 {
+        if d.ty == GGML_BF16 {
             bf16 += 1;
             assert!(
-                matches!(k, Some("ik_mv_bf16_v" | "ik_mv_multi_bf16_v")),
-                "{file}: BF16 {what} takes {k:?}, not the vectorised kernel"
+                matches!(d.kernel, "ik_mv_bf16_v" | "ik_mv_multi_bf16_v"),
+                "{file}: BF16 {} takes {}, not the vectorised kernel",
+                d.site,
+                d.kernel
             );
         }
     }
+    for (site, n) in &proj {
+        assert_eq!(*n, 1, "{file}: {site} takes {n} dispatches, not one");
+    }
+    assert!(
+        !proj.is_empty(),
+        "{file}: no attention projections recorded"
+    );
     println!(
-        "{file}: {} one-token matvec dispatches checked, {bf16} BF16, every attention projection group fused",
-        ks.len()
+        "{file}: {} one-token matvec dispatches in a decode step, {bf16} BF16, each of {} attention projection groups one fused dispatch",
+        ds.len(),
+        proj.len()
     );
     bf16
 }
@@ -142,7 +164,11 @@ fn metal_run(f: &GgufFile, c: &InklingConfig, prompt: &[i32], steps: usize) -> M
     let mut logits = vec![m.prefill(prompt).unwrap().to_vec()];
     let mut tokens = Vec::new();
     let t0 = Instant::now();
-    for _ in 1..steps {
+    for i in 1..steps {
+        if i + 1 == steps {
+            // the last step records its matvec dispatches
+            m.backend().graph().record_matvecs(true).unwrap();
+        }
         let t = i32::try_from(argmax(logits.last().unwrap())).unwrap();
         tokens.push(t);
         logits.push(m.decode_step(t).unwrap().to_vec());
@@ -159,7 +185,7 @@ fn metal_run(f: &GgufFile, c: &InklingConfig, prompt: &[i32], steps: usize) -> M
         conv: m.backend().snapshot().unwrap(),
         decode_secs,
         no_copy: m.backend().graph().no_copy(),
-        kernels: m.backend().graph().matvec_kernels(),
+        kernels: m.backend().graph().recorded_matvecs().unwrap(),
     }
 }
 
