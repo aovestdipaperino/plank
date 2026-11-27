@@ -322,6 +322,16 @@ mod tests {
                     "{label}: {site}: {d:?}"
                 );
             }
+            if site.ends_with("router") {
+                // F32 routers (both real files) take the wide kernel; the
+                // tiny quantized model's `Q8_0` router the plain one
+                let want = if label == "f32" {
+                    "ik_mv_wide_f32"
+                } else {
+                    "ik_mv_q8_0"
+                };
+                assert_eq!(d.kernel, want, "{label}: {site}");
+            }
         }
         let proj = sites
             .iter()

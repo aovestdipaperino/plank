@@ -3,7 +3,7 @@
 //! step for step and in the same order, so the scalar reference is its
 //! oracle (the same pattern as Spec A's `metal.rs`). Dense weights are
 //! resident on the device (`Q8_0` through this crate's f32 matvec kernel on
-//! Metal, see `Q8Mat`; BF16 widened at each use; F32 as is), so the
+//! Metal, see `KMat`; BF16 widened at each use; F32 as is), so the
 //! prefill holds f32 weights like the scalar pass and the decode. The
 //! router's top-k and the experts run on the host here; Task 17 moves the
 //! experts to the grouped kernels. Only the `Q8_0` matvec is Metal
@@ -238,24 +238,26 @@ impl DenseCtx {
     }
 }
 
-/// A `Q8_0` weight resident in a Metal buffer, multiplied by this crate's
-/// `ik_mv_q8_0` (Task 9): each `(row, token)` is one f32 dot product over
-/// f32-dequantized blocks, so a token's result does not depend on how many
-/// tokens share the call. candle's own multi-token `Q8_0` matmul
+/// A dense weight resident in a Metal buffer, multiplied by this crate's
+/// matvec kernels (`matvec`, which picks the kernel by type): `Q8_0`
+/// everywhere, BF16 for the output head, where widening 201024 rows per
+/// chunk cost 15 ms on the unsloth file. Each `(row, token)` is one f32 dot
+/// product, so a token's result does not depend on how many tokens share
+/// the call. For `Q8_0`, candle's own multi-token matmul
 /// (`kernel_mul_mm_q8_0_f32`) dequantizes the weights to half and, in
 /// candle 0.9.2, ignores the input's start offset; its one-token path is
 /// f32. See `q8_0_dense_weight_is_f32_exact_for_any_token_count`.
 #[cfg(target_os = "macos")]
-pub struct Q8Mat {
+pub struct KMat {
     w: DevMat,
     k: Arc<Kernels>,
     q: Arc<Queue>,
 }
 
 #[cfg(target_os = "macos")]
-impl std::fmt::Debug for Q8Mat {
+impl std::fmt::Debug for KMat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Q8Mat")
+        f.debug_struct("KMat")
             .field("rows", &self.w.rows)
             .field("cols", &self.w.cols)
             .finish_non_exhaustive()
@@ -263,9 +265,9 @@ impl std::fmt::Debug for Q8Mat {
 }
 
 #[cfg(target_os = "macos")]
-impl candle_core::CustomOp1 for Q8Mat {
+impl candle_core::CustomOp1 for KMat {
     fn name(&self) -> &'static str {
-        "ik_mv_q8_0"
+        "ik_matvec"
     }
 
     fn cpu_fwd(
@@ -273,7 +275,7 @@ impl candle_core::CustomOp1 for Q8Mat {
         _: &candle_core::CpuStorage,
         _: &candle_core::Layout,
     ) -> candle_core::Result<(candle_core::CpuStorage, candle_core::Shape)> {
-        candle_core::bail!("a Metal Q8_0 weight cannot multiply a CPU tensor")
+        candle_core::bail!("a Metal weight of ours cannot multiply a CPU tensor")
     }
 
     fn metal_fwd(
@@ -285,7 +287,7 @@ impl candle_core::CustomOp1 for Q8Mat {
         let (t_n, cols) = l.shape().dims2()?;
         if cols != self.w.cols || !l.is_contiguous() || s.dtype() != DType::F32 {
             candle_core::bail!(
-                "Q8_0 matvec wants contiguous f32 (tokens, {}), got {:?} {l:?}",
+                "our matvec wants contiguous f32 (tokens, {}), got {:?} {l:?}",
                 self.w.cols,
                 s.dtype()
             );
@@ -298,11 +300,11 @@ impl candle_core::CustomOp1 for Q8Mat {
             crate::prof::add("p syncs", "dense: candle wait", crate::prof::since(t));
         }
         let n = t_n * self.w.rows;
-        let out = dev.new_buffer(n, DType::F32, "ik_mv_q8_0")?;
+        let out = dev.new_buffer(n, DType::F32, "ik_matvec")?;
         crate::prof::set_scope(if self.w.rows > 100_000 {
-            "p q8 lm head"
+            "p kmat lm head"
         } else {
-            "p q8 dense"
+            "p kmat dense"
         });
         self.q
             .run(|enc| {
@@ -326,9 +328,9 @@ impl candle_core::CustomOp1 for Q8Mat {
 /// A dense weight for candle.
 #[derive(Debug)]
 pub enum PMat {
-    /// `Q8_0` on Metal, see [`Q8Mat`].
+    /// `Q8_0` (and the BF16 head) on Metal, see [`KMat`].
     #[cfg(target_os = "macos")]
-    Q(Q8Mat),
+    K(KMat),
     Bf16(Tensor),
     F32(Tensor),
 }
@@ -340,6 +342,49 @@ impl PMat {
             return Err(err(format!("{n} is not 2-D: {dims:?}")));
         };
         Self::from_bytes(bytes, ty, rows, cols, cx).map_err(|e| err(format!("{n}: {e}")))
+    }
+
+    /// As [`PMat::from_bytes`], except that on Metal a BF16 weight is held
+    /// as a [`KMat`] too (in [`DenseMode::Native`]): the output head, whose
+    /// prefill product is one row.
+    ///
+    /// # Errors
+    /// As [`PMat::from_bytes`].
+    pub fn from_bytes_kernel(
+        bytes: &[u8],
+        ty: u32,
+        rows: usize,
+        cols: usize,
+        cx: &DenseCtx,
+    ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        if ty == GGML_BF16
+            && cx.mode == DenseMode::Native
+            && let (Device::Metal(m), Some((k, q))) = (&cx.dev, &cx.mv)
+        {
+            let want = rows
+                .checked_mul(cols)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| err("weight too large"))?;
+            if bytes.len() != want {
+                return Err(err(format!(
+                    "{rows} x {cols} of ggml type {ty} is {want} bytes, got {}",
+                    bytes.len()
+                )));
+            }
+            return Ok(Self::K(KMat {
+                w: DevMat {
+                    buf: shared_bytes(m, bytes)?,
+                    off: 0,
+                    ty,
+                    cols,
+                    rows,
+                },
+                k: Arc::clone(k),
+                q: Arc::clone(q),
+            }));
+        }
+        Self::from_bytes(bytes, ty, rows, cols, cx)
     }
 
     /// A `rows x cols` weight from its raw GGUF bytes of ggml type `ty`.
@@ -378,7 +423,7 @@ impl PMat {
             GGML_Q8_0 => {
                 #[cfg(target_os = "macos")]
                 if let (Device::Metal(m), Some((k, q))) = (dev, &cx.mv) {
-                    return Ok(Self::Q(Q8Mat {
+                    return Ok(Self::K(KMat {
                         w: DevMat {
                             buf: shared_bytes(m, bytes)?,
                             off: 0,
@@ -421,7 +466,7 @@ impl PMat {
             #[cfg(target_os = "macos")]
             // the kernel reads rows in place: a transposed or strided input
             // is made contiguous first (a no-op for one that already is)
-            Self::Q(q) => x.contiguous()?.apply_op1_no_bwd(q)?,
+            Self::K(q) => x.contiguous()?.apply_op1_no_bwd(q)?,
             Self::Bf16(w) => {
                 // widen at most BF16_ROWS rows at a time: the 201024-row
                 // unsloth head would otherwise need 1.85 GB of f32 at once
@@ -649,7 +694,15 @@ impl<'a> PrefillModel<'a> {
             vec_of(global_name(g), &mut vecs)?;
         }
         let out = global_name(Global::Output);
-        mats.insert(out.to_string(), PMat::load(&src, out, &cx)?);
+        let (bytes, ty, dims) = src.info(out)?;
+        let [cols, rows] = dims[..] else {
+            return Err(err(format!("{out} is not 2-D: {dims:?}")));
+        };
+        mats.insert(
+            out.to_string(),
+            PMat::from_bytes_kernel(bytes, ty, rows, cols, &cx)
+                .map_err(|e| err(format!("{out}: {e}")))?,
+        );
         let msg = (cfg.loop_start..cfg.loop_end)
             .map(|p| {
                 let q = message_queries(cfg, &src, p)?;
@@ -1494,6 +1547,73 @@ mod tests {
         }
     }
 
+    /// Measured 4.898e-8 (300 x 2304, three tokens; 4.851e-8 for one) on one
+    /// Apple GPU (M5 Max), 2026-11-27, identical over runs; gate ~2x. f32
+    /// accumulation order against the f64 scalar matvec only.
+    const TOL_KMAT_BF16: f64 = 1.0e-7;
+
+    /// The output head's BF16 weight through our matvec kernel against the
+    /// host f32 product, for one token (the prefill's head) and three.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_bf16_weight_through_the_kernel_matches_the_host_product() {
+        let Ok(dev) = Device::new_metal(0) else {
+            eprintln!("SKIPPED: no Metal device");
+            return;
+        };
+        let cfg = crate::testmodel::tiny_model_cfg();
+        let cx = DenseCtx::new(&dev, &cfg, DenseMode::Native).unwrap();
+        let (rows, cols) = (300usize, 2304usize);
+        let weights = crate::testmodel::vals(rows * cols, 7);
+        let bytes: Vec<u8> = weights
+            .iter()
+            .flat_map(|v| u16::try_from(v.to_bits() >> 16).unwrap().to_le_bytes())
+            .collect();
+        let deq = read_rows(&bytes, GGML_BF16, cols, 0..rows).unwrap();
+        let mat = PMat::from_bytes_kernel(&bytes, GGML_BF16, rows, cols, &cx).unwrap();
+        assert!(
+            matches!(mat, PMat::K(_)),
+            "BF16 on Metal goes through our kernel"
+        );
+        let run = |input: &[f32], tokens: usize| -> Vec<f32> {
+            mat.forward(&Tensor::from_vec(input.to_vec(), (tokens, cols), &dev).unwrap())
+                .unwrap()
+                .flatten_all()
+                .unwrap()
+                .to_vec1()
+                .unwrap()
+        };
+        for tokens in [1usize, 3] {
+            let input = crate::testmodel::vals(tokens * cols, 8);
+            let got = run(&input, tokens);
+            let want: Vec<f32> = (0..tokens)
+                .flat_map(|t| {
+                    crate::reflayer0::matvec(&deq, rows, cols, &input[t * cols..(t + 1) * cols])
+                })
+                .collect();
+            let worst = rel_rms(&got, &want);
+            println!("BF16 through the kernel, {tokens} tokens: {worst:.3e}");
+            assert!(worst <= TOL_KMAT_BF16, "{worst:.3e}");
+            // a token's bits do not depend on how many share the call
+            for t in 0..tokens {
+                let one = run(&input[t * cols..(t + 1) * cols], 1);
+                let (a, b): (Vec<u32>, Vec<u32>) = (
+                    got[t * rows..(t + 1) * rows]
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect(),
+                    one.iter().map(|v| v.to_bits()).collect(),
+                );
+                assert_eq!(a, b, "token {t} of {tokens}");
+            }
+        }
+        // a BF16 weight of the wrong size is refused at load
+        let refused =
+            PMat::from_bytes_kernel(&bytes[..bytes.len() - 2], GGML_BF16, rows, cols, &cx)
+                .unwrap_err();
+        assert!(refused.0.contains("bytes"), "{refused}");
+    }
+
     /// Logits, every slot's K and V, and the conv snapshot after one run.
     type Run = (Vec<f32>, Vec<(Vec<f32>, Vec<f32>)>, ConvSnapshot);
 
@@ -1621,7 +1741,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             if dev.is_metal() {
                 assert!(
-                    p.mats.values().any(|m| matches!(m, PMat::Q(_))),
+                    p.mats.values().any(|m| matches!(m, PMat::K(_))),
                     "the Metal prefill holds no Q8_0 weight"
                 );
             }

@@ -111,13 +111,15 @@ struct MetalRun {
 
 /// Every one-token matvec dispatch of a recorded decode step takes its
 /// fast kernel: each slot's attention projections exactly one fused
-/// `ik_mv_multi_*` dispatch of six or eight matvecs, and every BF16
+/// `ik_mv_multi_*` dispatch of six or eight matvecs, and every router
+/// the wide matvec, and every other BF16
 /// dispatch the vectorised dot (`ik_mv_bf16_v` or `ik_mv_multi_bf16_v`), so
 /// a quiet fallback to a slower kernel or a split group fails here. Returns
 /// how many dispatches are BF16.
 fn check_matvec_kernels(file: &str, ds: &[MvDispatch]) -> usize {
     assert!(!ds.is_empty(), "{file}: no matvec dispatch recorded");
     let mut bf16 = 0;
+    let mut routers = 0;
     let mut proj: Vec<(&str, usize)> = Vec::new();
     for d in ds {
         if d.site.contains("attention projections") {
@@ -134,7 +136,16 @@ fn check_matvec_kernels(file: &str, ds: &[MvDispatch]) -> usize {
                 d.jobs
             );
         }
-        if d.ty == GGML_BF16 {
+        if d.site.ends_with("router") {
+            routers += 1;
+            assert!(
+                matches!(d.kernel, "ik_mv_wide_f32" | "ik_mv_wide_bf16") && d.jobs == 1,
+                "{file}: {} (type {}) takes {}, not the wide matvec",
+                d.site,
+                d.ty,
+                d.kernel
+            );
+        } else if d.ty == GGML_BF16 {
             bf16 += 1;
             assert!(
                 matches!(d.kernel, "ik_mv_bf16_v" | "ik_mv_multi_bf16_v"),
@@ -151,6 +162,7 @@ fn check_matvec_kernels(file: &str, ds: &[MvDispatch]) -> usize {
         !proj.is_empty(),
         "{file}: no attention projections recorded"
     );
+    assert!(routers > 0, "{file}: no router dispatch recorded");
     println!(
         "{file}: {} one-token matvec dispatches in a decode step, {bf16} BF16, each of {} attention projection groups one fused dispatch",
         ds.len(),

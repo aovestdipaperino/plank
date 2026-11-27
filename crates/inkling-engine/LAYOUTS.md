@@ -685,6 +685,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T4-controllers | 1.525e-6 / 3.156e-6 | 1.304e-6 / 2.097e-6 | 9.822e-2 | 0 differing | 1.304e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T5-bf16v | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
 | T6-fusion | 1.525e-6 / 3.156e-6 | 1.361e-6 / 2.129e-6 | 9.822e-2 | 0 differing | 1.361e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 7.225e-7 / 0 / 7.560e-7, 0 |
+| T7-router-head | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 
 All ten `all`-set gates passed at the baseline (decode and prefill; `verify`
 does not exist yet). The prefill gates read: Metal prefill vs `result_output`
@@ -772,6 +773,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | baseline (retry) | 20.6 | 18.3 | 41.6 / 55.3 | 51.8 / 55.5 | 1.17 / 0.58 | 35.4 / 51.3 | NOT QUIET, see below |
 | T5-bf16v | 30.64 | 26.67 | 24.95 / 28.89 | 33.79 / 39.53 | 0.472 / 0.467 | 28.0 / 59.4 | NOT QUIET (load 7-17); A/B against 2841bd4 in "T5-bf16v: vectorised BF16 matvec, A/B" (prefill one run each) |
 | T6-fusion | 33.03 | 23.75 | 23.73 / 43.85 | 31.55 / 44.38 | 0.438 / 0.399 | 53.4 / 68.1 | NOT QUIET (load 12-37); not from `spec_d_bench.sh`: from the A/B script `/tmp/spec-d/ab-T6-fusion/ab.sh` against 8b4f34f (decode median of three interleaved rounds, prefill one run each), see "T6-fusion: conv ping-pong, fused projections, fewer copies, A/B"; `spec_d_prof.sh T6-fusion` was not run |
+| T7-router-head | n/a | n/a | M 21.82 / U 25.53 (median of 3, new) | M 28.77 / U 30.18 | not resolved, see below | not run | NOT QUIET (load 5.7-7.5); not from `spec_d_bench.sh`: A/B script `/tmp/spec-d/ab-T7-router-head/ab.sh` against 9045ce0, see "T7-router-head: wide router matvec, BF16 head, A/B" |
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
@@ -1315,3 +1317,97 @@ ones in each round, under the heaviest load). Warm prefill (one run each;
 the prefill does not run the decode graph): 25 tokens best repeat M 0.510 /
 0.438 s, U 0.384 / 0.399 s; 256 tokens best repeat M 57.0 / 53.4 tok/s, U
 68.3 / 68.1 tok/s, old / new. Rerun on an idle machine before any claim.
+
+#### T7-router-head: wide router matvec, BF16 head, A/B
+
+`matvec_wide` (`ik_mv_wide_{f32,bf16}`, one 256-thread threadgroup per
+`(row, token)`, 8 simdgroup partials added in order) runs the router (128 rows
+of 2304 F32 on both files) and `prefill::KMat` (was `Q8Mat`) now also holds the
+BF16 output head (`PMat::from_bytes_kernel`), so the Unsloth prefill head runs
+through `ik_mv_bf16_v` instead of candle's chunked widening matmul. Deviations
+from the plan text: the plan's kernel did not compile (a `uint2` threadgroup
+position next to a `uint` thread position; the thread position is a `uint2`,
+`.x` used); the tiny `Q8_0` model's router is `Q8_0`, not F32 as the plan
+said, so `DecodeGraph::mv_wide` sends a type without a wide kernel through the
+plain `mv`, and `router_fits` refuses at build any router that is neither
+F32/BF16/`Q8_0` nor `experts x hidden`; the prefill profile scopes are now
+`p kmat lm head` / `p kmat dense`; `kernels::matvec_wide_kernel` is public so
+the graph's record names the kernel.
+
+**Tolerances.** `TOL_MV_WIDE` 1.3e-7: measured 6.562e-8 (128 x 2304 BF16, one
+token; 5.354e-8 on the router's F32 shape), five identical runs, M5 Max,
+2026-11-27, gate ~2x, against the f64 scalar matvec. `TOL_KMAT_BF16` 1.0e-7:
+measured 4.898e-8 (300 x 2304, three tokens; 4.851e-8 for one), five identical
+runs, ~2x. A token's bits do not depend on the token count (tests
+`the_wide_matvec_gives_a_token_the_same_bits_whatever_the_token_count`, and the
+same check in the KMat test).
+
+**Mutations** (each `from` occurs once in `kernels.metal`, enforced by
+`Gpu::patched`; the unpatched figure is the same for all on one case):
+
+| mutation | case | unpatched | mutated |
+|---|---|---|---|
+| wide: simdgroup 7's partial dropped | F32 128 x 2304 | 5.354e-8 | 1.256e-1 |
+| wide: every row reads row 0's weights | F32 128 x 2304 | 5.354e-8 | 2.017e0 |
+| wide: every token reads token 0's input | F32 128 x 2304 | 5.354e-8 | 2.575e-1 |
+| wide: every token writes token 0's output | F32 128 x 2304 | 5.354e-8 | 7.428e-1 |
+| wide: the last column of a row is skipped | BF16 40 x 2500 | 5.610e-8 | 8.182e-4 |
+| wide: the BF16 entry widens a neighbour's column | BF16 40 x 2500 | 5.610e-8 | 1.707e0 |
+| wide: the F32 entry reads a neighbour's column | F32 128 x 2304 | 5.354e-8 | 1.679e0 |
+
+The `tg.x >= p.n` guard cannot be mutated: the grid is exactly rows x tokens,
+so no input reaches it.
+
+**Digests.** The three tiny-model logits digests (f32 5f5e9e6a04634517, q8_0
+64afce22a4a0d325, prefill-then-decode 2c862b93ea2b90cf) are unchanged: the tiny
+models' hidden widths (8 and 32) fit one simdgroup, where the wide kernel's
+summation order equals `ik_mv_f32`'s, so the unit tests cannot see the
+reordering; the 2304-column kernel tests and the real-file gates do.
+`check_fused_step` asserts the f32 model's router sites record
+`ik_mv_wide_f32` and the `Q8_0` model's `ik_mv_q8_0`; the real-file guard
+(`check_matvec_kernels`) asserts every router dispatch is `ik_mv_wide_*`.
+
+**Gates** (`spec_d_gates.sh T7-router-head all`): all ten passed, inside the
+unchanged thresholds (mainline decode logits 3.5e-6, state 6.7e-6). Mainline's
+decode-vs-scalar figure rose from 1.525e-6 / 3.156e-6 to 2.148e-6 / 3.703e-6
+(the router's logits are reordered; its truncate(70) replay 5.203e-7), Unsloth's
+fell slightly (1.361e-6 / 2.129e-6 to 1.313e-6 / 2.053e-6), greedy 0 differing
+from llama.cpp, no Unsloth argmax flip, the prefill gates unchanged to the
+printed digit (2.980e-2; 5.636e-7 and 2.994e-6, no router picks differing;
+9.514e-7 and 2.404e-6), the Unsloth truncation figures 4.514e-7 / 5.323e-7
+against 7.225e-7 / 7.560e-7 before (its prefill head is now our kernel).
+The guard printed 145 one-token matvec dispatches per step on both files
+(97 BF16 on Unsloth, routers excluded from that count now). Logs:
+`/tmp/spec-d/gates-T7-router-head`.
+
+**Speed (NOT QUIET: load average 5.7 to 7.5 throughout, a `rustc` at ~320% CPU
+at the start; old = 9045ce0, new = this change, same machine, back to back,
+relative figures, no absolute claims).** Kernel profile, `d router` per step
+(48 dispatches), two passes (old first, then new first):
+
+| | M old | M new | U old | U new |
+|---|---|---|---|---|
+| `d router` matvec, us per dispatch | 22.3 / 23.2 | 6.7 / 6.6 | 24.8 / 23.6 | 6.1 / 6.0 |
+| `d router` matvec, ms per step | 1.07 / 1.12 | 0.32 / 0.32 | 1.19 / 1.13 | 0.30 / 0.29 |
+
+The router matvec falls about 0.8 ms per step on both files (the sum of decode
+dispatches, 21 to 25 ms, drifts more between passes than that). Decode, median
+of three interleaved rounds (ms/step at pos 89 / pos 281, tok/s): M old 23.29 /
+28.63, 36.2; new 21.82 / 28.77, 36.5. U old 25.09 / 32.51, 32.4; new 25.53 /
+30.18, 33.6. Differences of 1 to 7% sit inside the run-to-run swing, so only
+the kernel figure above is firm.
+
+Prefill 25 tokens, warm, four interleaved rounds of four repeats (repeat times
+in seconds, median of the twelve kept): M old 0.475, new 0.460 (the mainline
+prefill code path is unchanged: its head and dense weights are `Q8_0`, the
+same kernel); U old 0.426, new 0.426. **The plan's expected 15 ms fall of the
+Unsloth prefill is not resolved here**: pairs of rounds go both ways (U new
+lower in rounds 1 and 3 of the middle repeat, higher in rounds 2 and 4) and the
+noise is tens of ms. What is measured is the head's kernel itself:
+`p kmat lm head ik_mv_bf16_v` 1.93 / 1.78 ms per call (201024 rows); the
+removed widening path's cost was not profiled. In the first (single-run)
+pass the mainline prefill 25 read 0.49 old and 0.53 to 0.65 new on identical
+code, which shows the noise. Prefill 256 (one run each, not a claim): M 59.2 /
+60.3 tok/s new repeats against 61.2 / 56.6 old; U 74.7 / 74.9 new against
+71.6 / 71.4 old. Logs: `/tmp/spec-d/ab-T7-router-head` (`pf-*` the extra
+prefill rounds).

@@ -1510,3 +1510,68 @@ kernel void ik_mv_multi_bf16_v(IK_MULTI_BUFS,
         IK_MULTI_ROW(ik_bf16v_dot((device const ushort4 *)(w + (ulong)r * p.row_bytes[m]), (device const float4 *)x, p.k[m] / 4, lane))
     }
 }
+
+// Few-row F32 and BF16 matvecs (Spec D; the router's 128 rows): one
+// threadgroup of 256 threads per (row, token), the columns over all 256,
+// the 8 simdgroup partials added in order.
+template <uint FMT>
+inline void ik_mv_wide_at(
+    device const uchar *w,
+    device const float *x,
+    device float *y,
+    constant IkMv &p,
+    uint2 tg,
+    uint tid,
+    uint sg,
+    uint lane,
+    threadgroup float *part)
+{
+    if (tg.x >= p.n) {
+        return;
+    }
+    device const uchar *wr = w + (ulong)tg.x * p.row_bytes;
+    device const float *xr = x + (ulong)tg.y * p.x_stride;
+    float acc = 0.0f;
+    for (uint c = tid; c < p.k; c += 256) {
+        const float wv = FMT == IK_FMT_BF16 ? ik_bf16(((device const ushort *)wr)[c]) : ((device const float *)wr)[c];
+        acc += wv * xr[c];
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        part[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float acc8 = 0.0f;
+        for (uint g8 = 0; g8 < 8; ++g8) { acc8 += part[g8]; }
+        y[(ulong)tg.y * p.y_stride + tg.x] = acc8;
+    }
+}
+
+kernel void ik_mv_wide_f32(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMv &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    ik_mv_wide_at<IK_FMT_F32>(w, x, y, p, tg, tid2.x, sg, lane, part);
+}
+
+kernel void ik_mv_wide_bf16(
+    device const uchar *w [[buffer(0)]],
+    device const float *x [[buffer(1)]],
+    device float *y [[buffer(2)]],
+    constant IkMv &p [[buffer(3)]],
+    uint2 tg [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+    threadgroup float part[8];
+    ik_mv_wide_at<IK_FMT_BF16>(w, x, y, p, tg, tid2.x, sg, lane, part);
+}

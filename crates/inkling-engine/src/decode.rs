@@ -31,8 +31,8 @@ use crate::devweights::{DevLayer, DevModel, tensor_at};
 use crate::kernels::{
     ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
     MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block, attn_part_floats, clip_rows, control,
-    conv_step, ctrl_kernels, ew, kernels, mix, moe_slots, read_f32, rms_norm, route, write_f32,
-    zeros_f32,
+    conv_step, ctrl_kernels, ew, kernels, matvec_wide, matvec_wide_kernel, mix, moe_slots,
+    read_f32, rms_norm, route, write_f32, zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::tau;
@@ -194,6 +194,24 @@ fn ctrls_fit(c: &InklingConfig, model: &DevModel) -> Result<()> {
     Ok(())
 }
 
+/// A router of `ty`, `rows` x `cols` must be one a matvec runs, one row per
+/// expert over the hidden width: F32 and BF16 take the wide kernel (both
+/// real files), `Q8_0` (the tiny quantized test model) the plain one.
+fn router_fits(c: &InklingConfig, layer: usize, ty: u32, rows: usize, cols: usize) -> Result<()> {
+    if matvec_wide_kernel(ty).is_none() && ty != crate::quant::GGML_Q8_0 {
+        return Err(err(format!(
+            "layer {layer}: a router of ggml type {ty} has no matvec kernel (F32, BF16 or Q8_0)"
+        )));
+    }
+    if rows != c.experts || cols != c.hidden {
+        return Err(err(format!(
+            "layer {layer}: a router of {rows} x {cols}, the config's is {} x {}",
+            c.experts, c.hidden
+        )));
+    }
+    Ok(())
+}
+
 /// Refuses an attention shape the split kernel cannot run (head dim, group,
 /// relative width).
 fn attention_fits(c: &InklingConfig) -> Result<()> {
@@ -242,6 +260,9 @@ impl DecodeGraph {
             ));
         }
         ctrls_fit(c, &model)?;
+        for (i, l) in model.layers.iter().enumerate() {
+            router_fits(c, i, l.router.ty, l.router.rows, l.router.cols)?;
+        }
         if c.attn_res_block == 0 {
             return Err(err("decode graph: residual blocks of 0 layers"));
         }
@@ -347,8 +368,9 @@ impl DecodeGraph {
     /// one type one `matvec_multi` call (one dispatch, as on both real
     /// files, or two for a BF16 group only partly vectorisable), jobs of
     /// mixed types one matvec each. The only caller of the matvec kernels
-    /// in this module, so a recorded step ([`Self::record_matvecs`]) lists
-    /// every one-token matvec dispatch the step encodes.
+    /// in this module besides [`Self::mv_wide`] (the router), which logs
+    /// its own, so a recorded step ([`Self::record_matvecs`]) lists every
+    /// one-token matvec dispatch the step encodes.
     fn mv(&self, enc: &Enc, site: std::fmt::Arguments<'_>, jobs: &[MvJob<'_>]) -> Result<()> {
         use crate::kernels::{matvec, matvec_kernel, matvec_multi, matvec_multi_plan};
         let fused = jobs.len() > 1 && jobs.iter().all(|j| j.w.ty == jobs[0].w.ty);
@@ -383,6 +405,34 @@ impl DecodeGraph {
             jobs.iter()
                 .try_for_each(|j| matvec(&self.k, enc, j.w, j.x, j.y, 1))
         }
+    }
+
+    /// A few-row one-token matvec (the router) through the wide kernel,
+    /// logged like [`Self::mv`]'s dispatches; a type without one (`Q8_0`,
+    /// accepted at build by `router_fits`) goes through [`Self::mv`].
+    fn mv_wide(&self, enc: &Enc, site: std::fmt::Arguments<'_>, j: &MvJob<'_>) -> Result<()> {
+        if matvec_wide_kernel(j.w.ty).is_none() {
+            let job = MvJob {
+                w: j.w,
+                x: j.x,
+                y: j.y,
+            };
+            return self.mv(enc, site, &[job]);
+        }
+        if self.mv_rec.load(Ordering::Relaxed) && j.w.rows > 0 {
+            let kernel = matvec_wide_kernel(j.w.ty)
+                .ok_or_else(|| err(format!("no wide matvec kernel for ggml type {}", j.w.ty)))?;
+            self.mv_log
+                .lock()
+                .map_err(|_| err("decode graph: matvec log lock poisoned"))?
+                .push(MvDispatch {
+                    site: site.to_string(),
+                    ty: j.w.ty,
+                    kernel,
+                    jobs: 1,
+                });
+        }
+        matvec_wide(&self.k, enc, j.w, j.x, j.y, 1)
     }
 
     /// Turns the recording of one-token matvec dispatches on or off: while
@@ -1091,14 +1141,14 @@ impl DecodeGraph {
 
         // router on the GPU, routed experts, post conv, residual
         prof::set_scope("d router");
-        self.mv(
+        self.mv_wide(
             enc,
             format_args!("slot {} blk.{} router", step.slot, step.phys),
-            &[MvJob {
+            &MvJob {
                 w: &l.router,
                 x: (&s.h, 0),
                 y: (&s.rlog, 0),
-            }],
+            },
         )?;
         route(
             k,
@@ -1166,6 +1216,23 @@ impl DecodeGraph {
 mod tests {
     use super::*;
     use crate::testmodel::tiny_model_cfg;
+
+    #[test]
+    fn the_graph_refuses_a_router_no_matvec_kernel_can_run() {
+        let c = tiny_model_cfg();
+        let (e, h) = (c.experts, c.hidden);
+        assert!(router_fits(&c, 0, crate::quant::GGML_F32, e, h).is_ok());
+        assert!(router_fits(&c, 0, crate::quant::GGML_BF16, e, h).is_ok());
+        assert!(router_fits(&c, 0, crate::quant::GGML_Q8_0, e, h).is_ok());
+        for (ty, rows, cols, want) in [
+            (crate::quant::GGML_NVFP4, e, h, "no matvec kernel"),
+            (crate::quant::GGML_F32, e + 1, h, "the config's"),
+            (crate::quant::GGML_F32, e, h + 1, "the config's"),
+        ] {
+            let m = router_fits(&c, 3, ty, rows, cols).unwrap_err().0;
+            assert!(m.contains("layer 3") && m.contains(want), "{m}");
+        }
+    }
 
     #[test]
     fn the_graph_refuses_an_attention_the_split_kernel_cannot_run() {

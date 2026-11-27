@@ -63,6 +63,8 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_attn_part", 128),
     ("ik_attn_merge", 32),
     ("ik_mv_bf16_v", 128),
+    ("ik_mv_wide_f32", 256),
+    ("ik_mv_wide_bf16", 256),
     ("ik_mv_multi_q8_0", 32),
     ("ik_mv_multi_bf16", 32),
     ("ik_mv_multi_f32", 32),
@@ -713,6 +715,56 @@ pub fn matvec(
     } else {
         enc.dispatch(grid(w.rows, tokens), grid(SIMD, 1));
     }
+    Ok(())
+}
+
+/// The kernel [`matvec_wide`] runs for a weight of type `ty`; `None` for a
+/// type without one (anything but F32 and BF16).
+#[must_use]
+pub fn matvec_wide_kernel(ty: u32) -> Option<&'static str> {
+    match ty {
+        GGML_F32 => Some("ik_mv_wide_f32"),
+        GGML_BF16 => Some("ik_mv_wide_bf16"),
+        _ => None,
+    }
+}
+
+/// [`matvec`] for a weight of few rows (F32 or BF16): one 256-thread
+/// threadgroup per `(row, token)` rather than one simdgroup, so the 128-row
+/// router does not leave the GPU idle. Same buffers and checks as
+/// [`matvec`]; the summation order differs from it. Each `(row, token)` is
+/// one threadgroup's dot product, so a token's result does not depend on how
+/// many tokens share the call.
+///
+/// # Errors
+/// A type other than F32 or BF16 ("no wide matvec"), or any of
+/// [`matvec`]'s checks.
+pub fn matvec_wide(
+    k: &Kernels,
+    enc: &Enc,
+    w: &DevMat,
+    x: At<'_>,
+    y: At<'_>,
+    tokens: usize,
+) -> Result<()> {
+    let name = matvec_wide_kernel(w.ty)
+        .ok_or_else(|| err(format!("no wide matvec kernel for ggml type {}", w.ty)))?;
+    let Some(row_bytes) = mv_checks(w, x, y, tokens)? else {
+        return Ok(());
+    };
+    let params = IkMv {
+        k: u32_of(w.cols)?,
+        n: u32_of(w.rows)?,
+        row_bytes: u32_of(row_bytes)?,
+        x_stride: u32_of(w.cols)?,
+        y_stride: u32_of(w.rows)?,
+    };
+    enc.pipeline(k.get(name)?);
+    enc.buffer(0, &w.buf, w.off)?;
+    enc.buffer(1, x.0, x.1)?;
+    enc.buffer(2, y.0, y.1)?;
+    enc.bytes(3, &params);
+    enc.dispatch(grid(w.rows, tokens), grid(ROW_THREADS, 1));
     Ok(())
 }
 
@@ -2826,6 +2878,120 @@ pub(crate) mod tests {
     /// offset weight and input bytes, three tokens.
     fn mv_bf16_v_tail(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
         bf16_v_case(g, 201, 2308, 3, 8, 4)
+    }
+
+    /// Measured 6.562e-8 (the 128 x 2304 BF16, 1-token case; 5.354e-8 on the
+    /// router's F32 shape) over five identical runs on one Apple GPU (M5
+    /// Max), 2026-11-27; gate ~2x. Each row is 256 lanes' strided partials,
+    /// so the order differs from `ik_mv_f32`'s (`TOL_MV_F32`).
+    const TOL_MV_WIDE: f64 = 1.3e-7;
+
+    fn wide_case(
+        g: &Gpu,
+        ty: u32,
+        rows: usize,
+        cols: usize,
+        tokens: usize,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let (bytes, deq) = weight(ty, rows, cols, 120 + rows as u64);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &bytes).unwrap(),
+            off: 0,
+            ty,
+            cols,
+            rows,
+        };
+        let x = vals(tokens * cols, 121);
+        let xb = padded(g, &x, 3);
+        let yb = padded(g, &vec![0.0; rows * tokens], 2);
+        g.q.run(|e| matvec_wide(&g.k, e, &w, (&xb, 12), (&yb, 8), tokens))
+            .unwrap();
+        (
+            unpad(&yb, 2, rows * tokens, "mv_wide"),
+            host(&deq, rows, cols, &x, tokens),
+        )
+    }
+
+    /// The router's shape: 128 rows of 2304 F32.
+    fn mv_wide_main(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        wide_case(g, GGML_F32, 128, 2304, 2)
+    }
+
+    /// The BF16 entry, columns not a multiple of 256 (2304 = 9 x 256, so
+    /// 2500 leaves a partial last pass), two tokens.
+    fn mv_wide_bf16(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        wide_case(g, GGML_BF16, 40, 2500, 2)
+    }
+
+    #[test]
+    fn the_wide_matvec_matches_the_scalar_one() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = mv_wide_main(&g);
+        check("mv_wide f32 128 x 2304", &got, &want, TOL_MV_WIDE);
+        let (got, want) = mv_wide_bf16(&g);
+        check("mv_wide bf16 40 x 2500", &got, &want, TOL_MV_WIDE);
+        for (ty, rows, cols, tokens) in [
+            (GGML_BF16, 128usize, 2304usize, 1usize),
+            (GGML_F32, 24, 100, 3),
+            (GGML_BF16, 1, 7, 2),
+            (GGML_F32, 5, 4608, 1),
+        ] {
+            let (got, want) = wide_case(&g, ty, rows, cols, tokens);
+            check(
+                &format!("mv_wide ty {ty} {rows} x {cols}, {tokens} tokens"),
+                &got,
+                &want,
+                TOL_MV_WIDE,
+            );
+        }
+        let w = DevMat {
+            buf: zeros_f32(&g.dev, 64).unwrap(),
+            off: 0,
+            ty: GGML_Q8_0,
+            cols: 32,
+            rows: 1,
+        };
+        let x = zeros_f32(&g.dev, 64).unwrap();
+        let e =
+            g.q.run(|e| matvec_wide(&g.k, e, &w, (&x, 0), (&x, 128), 1))
+                .unwrap_err();
+        assert!(e.0.contains("wide"), "{e}");
+    }
+
+    /// A row's bits do not depend on the number of tokens in the dispatch
+    /// (D2's verify relies on it), for both types.
+    #[test]
+    fn the_wide_matvec_gives_a_token_the_same_bits_whatever_the_token_count() {
+        let Some(g) = Gpu::new() else { return };
+        for ty in [GGML_F32, GGML_BF16] {
+            let (rows, cols, tokens) = (37usize, 2304usize, 5usize);
+            let (bytes, _) = weight(ty, rows, cols, 130);
+            let w = DevMat {
+                buf: shared_bytes(&g.dev, &bytes).unwrap(),
+                off: 0,
+                ty,
+                cols,
+                rows,
+            };
+            let x = vals(tokens * cols, 131);
+            let xb = shared_f32(&g.dev, &x).unwrap();
+            let all = zeros_f32(&g.dev, rows * tokens).unwrap();
+            g.q.run(|e| matvec_wide(&g.k, e, &w, (&xb, 0), (&all, 0), tokens))
+                .unwrap();
+            let all = read_f32(&all, 0, rows * tokens).unwrap();
+            for t in 0..tokens {
+                let one = zeros_f32(&g.dev, rows).unwrap();
+                g.q.run(|e| matvec_wide(&g.k, e, &w, (&xb, t * cols * 4), (&one, 0), 1))
+                    .unwrap();
+                let one = read_f32(&one, 0, rows).unwrap();
+                let a: Vec<u32> = all[t * rows..(t + 1) * rows]
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .collect();
+                let b: Vec<u32> = one.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(a, b, "ty {ty} token {t}");
+            }
+        }
     }
 
     #[test]
@@ -8939,6 +9105,55 @@ pub(crate) mod tests {
             "const float v = i == past ? cur : hist_out[(ulong)i * p.channels + ch];",
             conv_pingpong,
             TOL_CONV,
+        ),
+        (
+            "wide: simdgroup 7's partial dropped",
+            "for (uint g8 = 0; g8 < 8; ++g8) { acc8 += part[g8]; }",
+            "for (uint g8 = 0; g8 < 7; ++g8) { acc8 += part[g8]; }",
+            mv_wide_main,
+            TOL_MV_WIDE,
+        ),
+        (
+            "wide: every row reads row 0's weights",
+            "device const uchar *wr = w + (ulong)tg.x * p.row_bytes;",
+            "device const uchar *wr = w;",
+            mv_wide_main,
+            TOL_MV_WIDE,
+        ),
+        (
+            "wide: every token reads token 0's input",
+            "device const float *xr = x + (ulong)tg.y * p.x_stride;",
+            "device const float *xr = x;",
+            mv_wide_main,
+            TOL_MV_WIDE,
+        ),
+        (
+            "wide: every token writes token 0's output",
+            "y[(ulong)tg.y * p.y_stride + tg.x] = acc8;",
+            "y[tg.x] = acc8;",
+            mv_wide_main,
+            TOL_MV_WIDE,
+        ),
+        (
+            "wide: the last column of a row is skipped",
+            "for (uint c = tid; c < p.k; c += 256) {\n        const float wv = FMT",
+            "for (uint c = tid; c + 1 < p.k; c += 256) {\n        const float wv = FMT",
+            mv_wide_bf16,
+            TOL_MV_WIDE,
+        ),
+        (
+            "wide: the BF16 entry widens a neighbour's column",
+            "ik_bf16(((device const ushort *)wr)[c]) : ((device const float *)wr)[c];",
+            "ik_bf16(((device const ushort *)wr)[c ^ 1]) : ((device const float *)wr)[c];",
+            mv_wide_bf16,
+            TOL_MV_WIDE,
+        ),
+        (
+            "wide: the F32 entry reads a neighbour's column",
+            "ik_bf16(((device const ushort *)wr)[c]) : ((device const float *)wr)[c];",
+            "ik_bf16(((device const ushort *)wr)[c]) : ((device const float *)wr)[c ^ 1];",
+            mv_wide_main,
+            TOL_MV_WIDE,
         ),
     ];
 
