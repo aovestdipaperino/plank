@@ -1485,8 +1485,8 @@ position next to a `uint` thread position; the thread position is a `uint2`,
 said, so `DecodeGraph::mv_wide` sends a type without a wide kernel through the
 plain `mv`, and `router_fits` refuses at build any router that is neither
 F32/BF16/`Q8_0` nor `experts x hidden`; the prefill profile scopes are now
-`p kmat lm head` / `p kmat dense`; `kernels::matvec_wide_kernel` is public so
-the graph's record names the kernel.
+`p kmat lm head` / `p kmat dense`; `kernels::matvec_wide_kernel` names the kernel
+for the graph's record (crate-visible since the T20 narrowing).
 
 **Tolerances.** `TOL_MV_WIDE` 1.3e-7: measured 6.562e-8 (128 x 2304 BF16, one
 token; 5.354e-8 on the router's F32 shape), five identical runs, M5 Max,
@@ -1949,11 +1949,24 @@ one M5 Max, release, 2026-11-27, kernel gates about 2x the measured value):
 | `TOL_KMAT_BF16` (branch B, prefill lm head) | 4.898e-8 | 1.0e-7 |
 | `TOL_DECODE_F16` (f16 cache, tiny model, against the f32 scalar) | logits 6.974e-3 | 1.4e-2 |
 | `TOL_TRUNCATE_F16` | 3.508e-5 | 7.0e-5 |
-| `TOL_VERIFY_MAINLINE` / `TOL_VERIFY_UNSLOTH` (real files) | 0 (bit-identical) / 5.401e-7 | 0.0 / 1.1e-6 |
-| `TOL_VERIFY_TRUNCATE_MAINLINE` / `_UNSLOTH` | 9.697e-7 / 9.500e-7 | 2.0e-6 / 1.9e-6 |
+| `TOL_VERIFY_MAINLINE` / `TOL_VERIFY_UNSLOTH` (real files, new gates) | 0 (bit-identical) / 5.401e-7 | 0.0 / 1.1e-6 |
+| `TOL_VERIFY_TRUNCATE_MAINLINE` / `_UNSLOTH` (real files, new gates) | 9.697e-7 / 9.500e-7 | 2.0e-6 / 1.9e-6 |
 | `TOL_VERIFY_TRUNCATE_ABOVE_CKPT` (tiny model) | 2.121e-6 | 4.5e-6 |
 | `TOL_CHECKPOINT` (tiny model, T17B) | 2e-6 to 3e-6 | 5e-6 |
 | `TOL_CKPT_SCALAR` (tiny model, T17B) | 1.948e-5 | 4e-5 |
+
+The three real-file constants `TOL_VERIFY_UNSLOTH` (1.1e-6),
+`TOL_VERIFY_TRUNCATE_MAINLINE` (2.0e-6) and `TOL_VERIFY_TRUNCATE_UNSLOTH`
+(1.9e-6) are new gates for a new comparison (a verified block, and a verified
+block followed by a replay through the prefill, against sequential graph
+steps), accepted as such by the user; each sits at about 2x its measured
+value. Every real-file constant that existed before Spec D is unchanged. The
+mainline replay figure (9.697e-7) is above the old `TOL_TRUNCATE_MAINLINE`
+(8.0e-7, in `session_oracle.rs`) because it compares a different path, so
+Spec C's rollback may drift up to about 2.5x that old truncation gate (2.0e-6
+over 8.0e-7) and still pass. Open point: the headroom of
+`truncate(65) then decode` on mainline is thin, 6.384e-7 against the 8.0e-7
+gate (1.25x), after the T17B chunking change.
 
 The per-model f16 gates are token equality and argmax (the numeric model-level
 f16 tolerances were dropped by decision in T8 for the real files; the two
@@ -1970,6 +1983,30 @@ and the T17B section say 1.948e-5, which this table follows.
   router-pick gates by design (its gates are tokens only).
 - `Backend` gained `verify`, `verify_is_atomic`, `prefill_chunk` and
   `forward_checkpointed`; it is a public trait and all four are defaulted.
+- **Public surface (T20 narrowing).** The user accepted as public:
+  `Backend::{verify, verify_is_atomic, prefill_chunk, forward_checkpointed}`,
+  `Session::verify` and `VERIFY_MAX`, `MetalBackend::{new_with_kv,
+  new_with_block, graph_prefill}` (and with them `prefill::KvType`) and
+  `INKLING_KV_F16=1`. There is no `MetalBackend::forward_traced`; the traced
+  prefill is `PrefillModel::forward_traced`, which predates Spec D. Everything
+  else Spec D added is `pub(crate)`: `metalbackend::kv_bytes_for`,
+  `DevState::new_kv`, `PrefillModel::{with_experts, forward_checkpointed}`,
+  `DecodeGraph::{max_block, step_block}`, `decode::LOGIT_ROWS_MAX`,
+  `devweights::{LayerExperts, experts, tensor_bytes_at}`,
+  `quant::bf16_exact`, and every new function, struct and constant of
+  `kernels` except `Enc` and `Ew`. Still `pub` beyond the accepted list, each
+  `#[doc(hidden)]` where it is not an accepted item, and why: the integration
+  tests under `tests/` and `examples/bench.rs` are separate crates and cannot
+  see `pub(crate)`: `DevState::kv` (the oracles' `check_kv`),
+  `DecodeGraph::{record_matvecs, recorded_matvecs, ctrl_narrowed,
+  last_routes}` with `decode::{MvDispatch, SlotRoute}` (the decode, session and
+  verify oracles read them), and `prof::{on, report}` (the bench; the rest of
+  `prof` is `pub(crate)` and the module is doc-hidden). `kernels::Enc`,
+  `kernels::Ew` and `prefill::KMat` stay `pub` and doc-hidden only because
+  already-public functions (`kernels::matvec`, `rms_norm`, `ew`, `moe_slots`,
+  `Queue::run`, `prefill::PMat::K` and others, all predating or beside Spec D)
+  take them in their signatures, and narrowing them would force narrowing the
+  whole public kernel API, which is outside this change.
 - Rollback after a partial acceptance is a full `truncate`: a checkpoint
   restore plus a replay of up to 64 tokens through prefill (`Session::truncate`
   replays 64 when `p` is a positive multiple of 64, from the checkpoint at

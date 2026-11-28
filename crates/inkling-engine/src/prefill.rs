@@ -150,7 +150,7 @@ impl DevState {
     ///
     /// # Errors
     /// `cap` zero or above the trained context, or an allocation failure.
-    pub fn new_kv(c: &InklingConfig, cap: usize, dev: &Device, kv: KvType) -> Result<Self> {
+    pub(crate) fn new_kv(c: &InklingConfig, cap: usize, dev: &Device, kv: KvType) -> Result<Self> {
         if cap == 0 || cap > c.context_length {
             return Err(err(format!(
                 "a context of {cap} positions is outside 1..={}, the trained context",
@@ -338,6 +338,7 @@ impl DenseCtx {
 /// candle 0.9.2, ignores the input's start offset; its one-token path is
 /// f32. See `q8_0_dense_weight_is_f32_exact_for_any_token_count`.
 #[cfg(target_os = "macos")]
+#[doc(hidden)]
 pub struct KMat {
     w: DevMat,
     k: Arc<Kernels>,
@@ -816,7 +817,7 @@ impl<'a> PrefillModel<'a> {
     /// As [`PrefillModel::new`], a device other than Metal, or another
     /// layer count.
     #[cfg(target_os = "macos")]
-    pub fn with_experts(
+    pub(crate) fn with_experts(
         file: &'a GgufFile,
         cfg: &InklingConfig,
         dev: &Device,
@@ -1503,6 +1504,10 @@ impl<'a> PrefillModel<'a> {
         Ok(logits)
     }
 
+    #[cfg_attr(
+        not(all(feature = "candle", target_os = "macos")),
+        allow(dead_code, reason = "only the macOS Metal path calls it")
+    )]
     /// [`PrefillModel::forward`] (chunks of [`PREFILL_CHUNK`]) that also
     /// returns the conv snapshot at every multiple of `CHECKPOINT_EVERY`
     /// crossed, captured from the conv inputs inside each chunk.
@@ -1511,7 +1516,7 @@ impl<'a> PrefillModel<'a> {
     /// As [`PrefillModel::forward`], or a capture that missed a stream. On
     /// a device failure the state may hold partial work and no snapshot is
     /// returned (a `Session` restores a checkpoint).
-    pub fn forward_checkpointed(
+    pub(crate) fn forward_checkpointed(
         &self,
         st: &mut DevState,
         tokens: &[i32],

@@ -256,7 +256,7 @@ impl DevModel {
     /// references (the same buffers, no copy), for the prefill to share
     /// ([`crate::prefill::PrefillModel::with_experts`]).
     #[must_use]
-    pub fn experts(&self) -> Vec<LayerExperts> {
+    pub(crate) fn experts(&self) -> Vec<LayerExperts> {
         self.layers
             .iter()
             .map(|l| (l.gate_up.clone(), l.down.clone(), l.exp_bias.clone()))
@@ -421,7 +421,7 @@ impl DevModel {
 
 /// One layer's routed experts for the prefill: gate/up, down and the
 /// selection bias.
-pub type LayerExperts = (DevExperts, DevExperts, Option<DevVec>);
+pub(crate) type LayerExperts = (DevExperts, DevExperts, Option<DevVec>);
 
 /// Every layer's expert tensors and selection bias, bound as the decode
 /// graph binds them: on the whole-file no-copy buffer when Metal accepts
@@ -479,7 +479,7 @@ pub fn tensor_at(t: &Tensor) -> Result<(Buffer, usize)> {
 ///
 /// # Errors
 /// Another dtype, not contiguous, or not on Metal.
-pub fn tensor_bytes_at(t: &Tensor) -> Result<(Buffer, usize)> {
+pub(crate) fn tensor_bytes_at(t: &Tensor) -> Result<(Buffer, usize)> {
     let unit = match t.dtype() {
         DType::F32 => 4,
         DType::F16 => 2,

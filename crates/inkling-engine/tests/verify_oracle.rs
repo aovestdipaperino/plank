@@ -12,6 +12,10 @@ use inkling_engine::fixture::{Generated, rel_rms};
 use inkling_engine::metalbackend::MetalBackend;
 use inkling_engine::{InklingModel, Session};
 
+// New real-file gates for a new comparison (verify and its prefill replay
+// against sequential graph steps), accepted as such; every real-file constant
+// that predates Spec D is unchanged, and each value here sits at about 2x its
+// measured figure (LAYOUTS.md "Tolerances Spec D introduced").
 // Measured over three runs (M5 Max, 2026-11-28; 20 blocks of 1..=8 tokens,
 // positions 16..77, ending on and crossing 64): verify against sequential
 // decode. Mainline bit-identical in all three (exact comparison). Unsloth
@@ -21,7 +25,10 @@ const TOL_VERIFY_MAINLINE: f64 = 0.0;
 const TOL_VERIFY_UNSLOTH: f64 = 1.1e-6;
 // verify, truncate(27) (a replay through the prefill), then 8 decode steps
 // against the sequential run: worst 9.697e-7 mainline, 9.500e-7 unsloth in
-// all three runs. Set at ~2x.
+// all three runs. Set at ~2x. The mainline figure is above the old
+// `TOL_TRUNCATE_MAINLINE` (8.0e-7) because this compares a different path (a
+// replay against graph steps), so Spec C's rollback may drift up to about
+// 2.5x that gate and still pass.
 const TOL_VERIFY_TRUNCATE_MAINLINE: f64 = 2.0e-6;
 const TOL_VERIFY_TRUNCATE_UNSLOTH: f64 = 1.9e-6;
 

@@ -45,7 +45,7 @@ pub fn kv_bytes(c: &InklingConfig, cap: usize) -> Result<KvBytes> {
 ///
 /// # Errors
 /// A product that overflows `u64`.
-pub fn kv_bytes_for(c: &InklingConfig, cap: usize, kv: KvType) -> Result<KvBytes> {
+pub(crate) fn kv_bytes_for(c: &InklingConfig, cap: usize, kv: KvType) -> Result<KvBytes> {
     let overflow = || err(format!("a K/V cache of {cap} positions overflows"));
     let w = |n: usize| u64::try_from(n).map_err(|_| overflow());
     let row = w(c.kv_heads)?

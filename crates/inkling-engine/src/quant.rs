@@ -182,12 +182,16 @@ pub fn quantize_q8_0(x: &[f32]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg_attr(
+    not(all(feature = "candle", target_os = "macos")),
+    allow(dead_code, reason = "only the macOS Metal path calls it")
+)]
 /// Little-endian f32 `bytes` as BF16 bytes when every value is exactly a
 /// BF16 value (its low 16 bits zero), else `None`. Mainline's F32 loop
 /// controllers are all exact (they hold the unsloth file's BF16 values, Spec
 /// B Task 7), so they narrow losslessly to half the bytes.
 #[must_use]
-pub fn bf16_exact(bytes: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn bf16_exact(bytes: &[u8]) -> Option<Vec<u8>> {
     if !bytes.len().is_multiple_of(4) {
         return None;
     }

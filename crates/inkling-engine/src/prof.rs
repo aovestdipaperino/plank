@@ -27,7 +27,7 @@ use std::time::Instant;
 
 /// What the instrumentation records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
+pub(crate) enum Mode {
     Off,
     Time,
     Kernels,
@@ -36,7 +36,7 @@ pub enum Mode {
 
 /// The mode from `INKLING_PROF`, read on the first call.
 #[must_use]
-pub fn mode() -> Mode {
+pub(crate) fn mode() -> Mode {
     static M: OnceLock<Mode> = OnceLock::new();
     *M.get_or_init(|| match std::env::var("INKLING_PROF").as_deref() {
         Ok("time") => Mode::Time,
@@ -57,35 +57,51 @@ thread_local! {
     static KERNEL: Cell<&'static str> = const { Cell::new("-") };
 }
 
+#[cfg_attr(
+    not(all(feature = "candle", target_os = "macos")),
+    allow(dead_code, reason = "only the macOS Metal path calls it")
+)]
 /// Names the work that follows on this thread (a no-op when off).
-pub fn set_scope(s: &'static str) {
+pub(crate) fn set_scope(s: &'static str) {
     if on() {
         SCOPE.with(|c| c.set(s));
     }
 }
 
+#[cfg_attr(
+    not(all(feature = "candle", target_os = "macos")),
+    allow(dead_code, reason = "only the macOS Metal path calls it")
+)]
 /// The current scope.
 #[must_use]
-pub fn scope() -> &'static str {
+pub(crate) fn scope() -> &'static str {
     SCOPE.with(Cell::get)
 }
 
+#[cfg_attr(
+    not(all(feature = "candle", target_os = "macos")),
+    allow(dead_code, reason = "only the macOS Metal path calls it")
+)]
 /// Records the kernel whose pipeline was just looked up (a no-op when off).
-pub fn set_kernel(k: &'static str) {
+pub(crate) fn set_kernel(k: &'static str) {
     if on() {
         KERNEL.with(|c| c.set(k));
     }
 }
 
+#[cfg_attr(
+    not(all(feature = "candle", target_os = "macos")),
+    allow(dead_code, reason = "only the macOS Metal path calls it")
+)]
 /// The last kernel looked up on this thread.
 #[must_use]
-pub fn kernel() -> &'static str {
+pub(crate) fn kernel() -> &'static str {
     KERNEL.with(Cell::get)
 }
 
 /// A count and a total in nanoseconds.
 #[derive(Debug, Default, Clone, Copy)]
-pub struct Acc {
+pub(crate) struct Acc {
     pub n: u64,
     pub ns: f64,
 }
@@ -93,7 +109,7 @@ pub struct Acc {
 static ACC: Mutex<BTreeMap<(String, String), Acc>> = Mutex::new(BTreeMap::new());
 
 /// Adds one event of `ns` nanoseconds under `(group, name)`.
-pub fn add(group: &str, name: &str, ns: f64) {
+pub(crate) fn add(group: &str, name: &str, ns: f64) {
     if let Ok(mut m) = ACC.lock() {
         let e = m.entry((group.to_string(), name.to_string())).or_default();
         e.n += 1;
@@ -103,7 +119,7 @@ pub fn add(group: &str, name: &str, ns: f64) {
 
 /// Nanoseconds since `t`.
 #[must_use]
-pub fn since(t: Instant) -> f64 {
+pub(crate) fn since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1e9
 }
 
@@ -133,7 +149,7 @@ pub fn report() -> String {
 /// Charges the time between marks to named sections, synchronizing with
 /// `sync` at every mark in [`Mode::Sections`]; free in every other mode.
 #[derive(Debug)]
-pub struct Lap {
+pub(crate) struct Lap {
     t: Option<Instant>,
     group: &'static str,
 }
@@ -143,7 +159,10 @@ impl Lap {
     ///
     /// # Errors
     /// `sync` fails.
-    pub fn new<E>(group: &'static str, sync: impl FnOnce() -> Result<(), E>) -> Result<Self, E> {
+    pub(crate) fn new<E>(
+        group: &'static str,
+        sync: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self, E> {
         if mode() == Mode::Sections {
             sync()?;
             Ok(Self {
@@ -159,7 +178,11 @@ impl Lap {
     ///
     /// # Errors
     /// `sync` fails.
-    pub fn mark<E>(&mut self, name: &str, sync: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+    pub(crate) fn mark<E>(
+        &mut self,
+        name: &str,
+        sync: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E> {
         if let Some(t) = self.t {
             sync()?;
             add(self.group, name, since(t));

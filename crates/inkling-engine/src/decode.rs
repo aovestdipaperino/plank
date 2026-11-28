@@ -58,7 +58,7 @@ use crate::{Result, err, prof};
 
 /// The most logit rows one block returns (`step_block` with `all`): a
 /// verify's tokens. A prefill block asks for its last row only.
-pub const LOGIT_ROWS_MAX: usize = VERIFY_MAX;
+pub(crate) const LOGIT_ROWS_MAX: usize = VERIFY_MAX;
 
 /// Scratch buffers, sized for the model and the largest block (`mb`
 /// tokens). Every per-token buffer holds a block's tokens contiguously,
@@ -167,6 +167,7 @@ pub(crate) enum Mutation {
 /// One one-token matvec dispatch of a recorded step
 /// ([`DecodeGraph::record_matvecs`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct MvDispatch {
     /// The graph site it belongs to, such as `slot 3 blk.3 attention
     /// projections`: unique within a step.
@@ -181,6 +182,7 @@ pub struct MvDispatch {
 
 /// One slot's routing in the last decode step ([`DecodeGraph::last_routes`]).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[doc(hidden)]
 pub struct SlotRoute {
     /// The experts `ik_route` picked, in its order.
     pub ids: Vec<usize>,
@@ -449,7 +451,7 @@ impl DecodeGraph {
 
     /// The most tokens one block runs.
     #[must_use]
-    pub fn max_block(&self) -> usize {
+    pub(crate) fn max_block(&self) -> usize {
         self.max_block
     }
 
@@ -467,6 +469,7 @@ impl DecodeGraph {
 
     /// How many controller projections the loader narrowed to BF16.
     #[must_use]
+    #[doc(hidden)]
     pub fn ctrl_narrowed(&self) -> usize {
         self.model.ctrl_bf16
     }
@@ -587,6 +590,7 @@ impl DecodeGraph {
     ///
     /// # Errors
     /// A poisoned record lock.
+    #[doc(hidden)]
     pub fn record_matvecs(&self, on: bool) -> Result<()> {
         self.mv_log
             .lock()
@@ -601,6 +605,7 @@ impl DecodeGraph {
     ///
     /// # Errors
     /// A poisoned record lock.
+    #[doc(hidden)]
     pub fn recorded_matvecs(&self) -> Result<Vec<MvDispatch>> {
         Ok(self
             .mv_log
@@ -618,6 +623,7 @@ impl DecodeGraph {
     ///
     /// # Errors
     /// A poisoned lock, or a slot schedule that does not fit the buffers.
+    #[doc(hidden)]
     pub fn last_routes(&self) -> Result<Vec<SlotRoute>> {
         let c = &self.cfg;
         // a block holds this lock until its command buffer has completed
@@ -731,7 +737,7 @@ impl DecodeGraph {
     /// shape, or a GPU failure. On every error the state's position and conv
     /// history are as before the call (K/V rows past `st.pos` may hold
     /// partial work, which the next block there overwrites).
-    pub fn step_block(
+    pub(crate) fn step_block(
         &self,
         st: &mut DevState,
         embeds: &[f32],

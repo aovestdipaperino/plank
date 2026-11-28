@@ -205,6 +205,7 @@ fn compile(dev: &MetalDevice, src: &str, situ: (f32, f32)) -> Result<Kernels> {
 /// state and opens one timestamped encoder per dispatch ([`KProf`]). The
 /// third form ([`Enc::candle`]) is an encoder on candle's current command
 /// buffer, which the candle prefill encodes our kernels into.
+#[doc(hidden)]
 pub struct Enc(
     Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     Option<KProf>,
@@ -762,7 +763,7 @@ pub fn matvec(
 /// The kernel [`matvec_wide`] runs for a weight of type `ty`; `None` for a
 /// type without one (anything but F32 and BF16).
 #[must_use]
-pub fn matvec_wide_kernel(ty: u32) -> Option<&'static str> {
+pub(crate) fn matvec_wide_kernel(ty: u32) -> Option<&'static str> {
     match ty {
         GGML_F32 => Some("ik_mv_wide_f32"),
         GGML_BF16 => Some("ik_mv_wide_bf16"),
@@ -780,7 +781,7 @@ pub fn matvec_wide_kernel(ty: u32) -> Option<&'static str> {
 /// # Errors
 /// A type other than F32 or BF16 ("no wide matvec"), or any of
 /// [`matvec`]'s checks.
-pub fn matvec_wide(
+pub(crate) fn matvec_wide(
     k: &Kernels,
     enc: &Enc,
     w: &DevMat,
@@ -865,11 +866,11 @@ fn mv_checks(w: &DevMat, x: At<'_>, y: At<'_>, tokens: usize) -> Result<Option<u
 
 /// The most matvecs [`matvec_multi`] fuses (its kernels bind 8 weights, 8
 /// inputs and 8 outputs).
-pub const MV_MULTI_MAX: usize = 8;
+pub(crate) const MV_MULTI_MAX: usize = 8;
 
 /// One matvec of a [`matvec_multi`] dispatch, one token.
 #[derive(Debug, Clone, Copy)]
-pub struct MvJob<'a> {
+pub(crate) struct MvJob<'a> {
     pub w: &'a DevMat,
     pub x: At<'a>,
     pub y: At<'a>,
@@ -894,7 +895,7 @@ struct IkMvMulti {
 /// out (an empty list when no job has rows). `None` for no jobs, weights of
 /// mixed types or a type without a kernel.
 #[must_use]
-pub fn matvec_multi_plan(jobs: &[MvJob<'_>]) -> Option<Vec<(&'static str, Vec<usize>)>> {
+pub(crate) fn matvec_multi_plan(jobs: &[MvJob<'_>]) -> Option<Vec<(&'static str, Vec<usize>)>> {
     let ty = jobs.first()?.w.ty;
     if jobs.iter().any(|j| j.w.ty != ty) {
         return None;
@@ -928,7 +929,7 @@ pub fn matvec_multi_plan(jobs: &[MvJob<'_>]) -> Option<Vec<(&'static str, Vec<us
 /// type without a kernel, any of [`matvec`]'s checks on a job, an output
 /// overlapping another job's output or any job's input, or a size that does
 /// not fit a u32. Jobs whose weights have no rows contribute nothing.
-pub fn matvec_multi(k: &Kernels, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
+pub(crate) fn matvec_multi(k: &Kernels, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
     if jobs.is_empty() || jobs.len() > MV_MULTI_MAX {
         return Err(err(format!(
             "matvec_multi takes 1..={MV_MULTI_MAX} jobs, got {}",
@@ -1014,7 +1015,7 @@ pub fn matvec_multi(k: &Kernels, enc: &Enc, jobs: &[MvJob<'_>]) -> Result<()> {
 /// `ik_mv_bf16_v`; other BF16 rows `ik_mv_bf16`. `None` for a type without a
 /// kernel.
 #[must_use]
-pub fn matvec_kernel(w: &DevMat, x_off: usize) -> Option<&'static str> {
+pub(crate) fn matvec_kernel(w: &DevMat, x_off: usize) -> Option<&'static str> {
     match w.ty {
         GGML_Q8_0 => Some("ik_mv_q8_0"),
         GGML_BF16 if bf16_vectorisable(w, x_off) => Some("ik_mv_bf16_v"),
@@ -1032,7 +1033,7 @@ fn bf16_vectorisable(w: &DevMat, x_off: usize) -> bool {
 }
 
 /// Tokens per weight-row read in [`matmul_small`]; `IK_MM_TILE`.
-pub const MM_TILE: usize = 8;
+pub(crate) const MM_TILE: usize = 8;
 
 /// Mirrors `IkMm` in `kernels.metal`.
 #[repr(C)]
@@ -1053,7 +1054,7 @@ struct IkMm {
 ///
 /// # Errors
 /// As [`matvec`].
-pub fn matmul_small(
+pub(crate) fn matmul_small(
     k: &Kernels,
     enc: &Enc,
     w: &DevMat,
@@ -1151,7 +1152,7 @@ fn span_bytes(what: &str, at: At<'_>, bytes: usize, align: usize) -> Result<usiz
 /// # Errors
 /// A misaligned offset, a range past its buffer, `y` overlapping `x`, or a
 /// size that does not fit a u32. `n` zero encodes nothing.
-pub fn to_f16(k: &Kernels, enc: &Enc, x: At<'_>, y: At<'_>, n: usize) -> Result<()> {
+pub(crate) fn to_f16(k: &Kernels, enc: &Enc, x: At<'_>, y: At<'_>, n: usize) -> Result<()> {
     span("to_f16 input", x, n)?;
     let yb = n
         .checked_mul(2)
@@ -1428,7 +1429,7 @@ pub fn conv_step(
 }
 
 /// The most taps [`conv_block`] holds in registers; `IK_CONV_MAX`.
-pub const CONV_MAX_TAPS: usize = 8;
+pub(crate) const CONV_MAX_TAPS: usize = 8;
 
 /// Mirrors `IkConvB` in `kernels.metal`.
 #[repr(C)]
@@ -1456,7 +1457,7 @@ struct IkConvB {
 #[expect(clippy::too_many_arguments, reason = "mirrors the kernel's buffers")]
 #[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
 #[expect(clippy::cast_precision_loss, reason = "n_conv is a small tap count")]
-pub fn conv_block(
+pub(crate) fn conv_block(
     k: &Kernels,
     enc: &Enc,
     c: At<'_>,
@@ -1542,6 +1543,7 @@ pub fn conv_block(
 
 /// The elementwise ops of `ik_ew`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[doc(hidden)]
 pub enum Ew {
     /// `y = x0`.
     Copy,
@@ -1624,29 +1626,29 @@ pub fn ew(
 
 /// The widest head the split attention kernels hold in registers (8 values
 /// per lane); `source()` writes it as `IK_ATTN_MAX_HD`.
-pub const ATTN_MAX_HD: usize = 256;
+pub(crate) const ATTN_MAX_HD: usize = 256;
 /// The most query heads per kv head; `source()` writes it as
 /// `IK_ATTN_MAX_G`.
-pub const ATTN_MAX_GROUP: usize = 4;
+pub(crate) const ATTN_MAX_GROUP: usize = 4;
 /// The widest relative row (one value per lane); `source()` writes it as
 /// `IK_ATTN_MAX_REL`.
-pub const ATTN_MAX_REL: usize = 32;
+pub(crate) const ATTN_MAX_REL: usize = 32;
 // the kernels hold 8 head values and one relative value per lane
 const _: () = assert!(ATTN_MAX_HD <= 8 * 32 && ATTN_MAX_REL <= 32);
 /// The fewest keys per split; `source()` writes it as `IK_ATTN_SPLIT_MIN`.
 /// 32 had the least GPU time per call of 32, 64 and 128 at every position
 /// measured (LAYOUTS.md, Spec D, T3-attention; NOT QUIET: one run per
 /// binary, one round under a load spike).
-pub const ATTN_SPLIT_MIN: usize = 32;
+pub(crate) const ATTN_SPLIT_MIN: usize = 32;
 /// The most splits per query; `source()` writes it as
 /// `IK_ATTN_MAX_SPLITS`. Past `ATTN_SPLIT_MIN * ATTN_MAX_SPLITS` keys the
 /// splits grow instead.
-pub const ATTN_MAX_SPLITS: usize = 64;
+pub(crate) const ATTN_MAX_SPLITS: usize = 64;
 
 /// Keys per split and the split count of a query over `n >= 1` keys, as
 /// `ik_attn_split` computes them.
 #[must_use]
-pub fn attn_splits(n: usize) -> (usize, usize) {
+pub(crate) fn attn_splits(n: usize) -> (usize, usize) {
     let split = ATTN_SPLIT_MIN.max(n.div_ceil(ATTN_MAX_SPLITS));
     (split, n.div_ceil(split))
 }
@@ -1656,7 +1658,7 @@ pub fn attn_splits(n: usize) -> (usize, usize) {
 ///
 /// # Errors
 /// A product that overflows.
-pub fn attn_part_floats(t_n: usize, heads: usize, hd: usize) -> Result<usize> {
+pub(crate) fn attn_part_floats(t_n: usize, heads: usize, hd: usize) -> Result<usize> {
     t_n.checked_mul(heads)
         .and_then(|x| x.checked_mul(ATTN_MAX_SPLITS))
         .and_then(|x| hd.checked_add(2).and_then(|w| x.checked_mul(w)))
@@ -1665,7 +1667,7 @@ pub fn attn_part_floats(t_n: usize, heads: usize, hd: usize) -> Result<usize> {
 
 /// The buffers of one split attention, see [`attn_block`].
 #[derive(Debug, Clone, Copy)]
-pub struct AttnBlockArgs<'a> {
+pub(crate) struct AttnBlockArgs<'a> {
     pub q: At<'a>,
     pub k: At<'a>,
     pub v: At<'a>,
@@ -1727,7 +1729,7 @@ struct IkAttnS {
     clippy::too_many_lines,
     reason = "every operand's checks, then two dispatches"
 )]
-pub fn attn_block(
+pub(crate) fn attn_block(
     k: &Kernels,
     enc: &Enc,
     a: &AttnBlockArgs<'_>,
@@ -1907,7 +1909,7 @@ pub fn mix(
     clippy::too_many_arguments,
     reason = "two arrays with their counts and strides"
 )]
-pub fn mix_tokens(
+pub(crate) fn mix_tokens(
     k: &Kernels,
     enc: &Enc,
     states: At<'_>,
@@ -2036,7 +2038,7 @@ struct IkCtrl {
 ///
 /// # Errors
 /// Any of those checks failing.
-pub fn ctrl_kernels(m: &CtrlMats, hidden: usize) -> Result<(&'static str, &'static str)> {
+pub(crate) fn ctrl_kernels(m: &CtrlMats, hidden: usize) -> Result<(&'static str, &'static str)> {
     let rank = m.down.rows;
     let two = hidden
         .checked_mul(2)
@@ -2109,7 +2111,7 @@ pub fn ctrl_kernels(m: &CtrlMats, hidden: usize) -> Result<(&'static str, &'stat
     clippy::too_many_arguments,
     reason = "weights, scratch, three rows and the shape"
 )]
-pub fn control(
+pub(crate) fn control(
     k: &Kernels,
     enc: &Enc,
     m: &CtrlMats,
@@ -2279,7 +2281,7 @@ fn route_with(
 /// # Errors
 /// As [`route_with`].
 #[expect(clippy::too_many_arguments, reason = "mirrors the kernel")]
-pub fn route(
+pub(crate) fn route(
     k: &Kernels,
     enc: &Enc,
     logits: At<'_>,
@@ -2726,7 +2728,7 @@ impl GroupScratch {
     ///
     /// # Errors
     /// The scratch holds fewer slots or tiles than that.
-    pub fn for_slots(&self, slots: usize, experts: usize) -> Result<Self> {
+    pub(crate) fn for_slots(&self, slots: usize, experts: usize) -> Result<Self> {
         let max_tiles = group_max_tiles(slots, experts);
         if max_tiles > self.max_tiles || slots.saturating_mul(4) > self.perm.length() {
             return Err(err(format!(
