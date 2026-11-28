@@ -312,6 +312,14 @@ mod tests {
     /// (worst of positions 1, 63, 64, 70).
     const TOL_TRUNCATE_TINY: f64 = 2.0e-6;
 
+    /// Graph steps to 60, a verify block of 8 across 64, then
+    /// `truncate(66)` (the checkpoint at 64 was snapshotted from graph
+    /// state, the two tokens after it replay through the prefill) against
+    /// a pure prefill of 66: measured 2.121e-6 (graph conv history against
+    /// prefill conv history, so a little above `TOL_TRUNCATE_TINY`'s
+    /// prefill-only replay). A new case with its own gate, about 2x.
+    const TOL_VERIFY_TRUNCATE_ABOVE_CKPT: f64 = 4.5e-6;
+
     // The f16 cache's own gates (f16 K/V against the f32 scalar); the f32
     // gates above never move. Identical over five runs on one Apple GPU (M5
     // Max), 2026-11-27; each gate ~2x.
@@ -1093,29 +1101,75 @@ mod tests {
         println!("verify then truncate(60) vs prefill(60): {e:.3e}");
         assert!(e <= TOL_TRUNCATE_TINY, "{e:.3e}");
         assert_eq!(argmax(a.logits().unwrap()), argmax(&want));
-        // a failed verify off a checkpoint changes nothing
-        let before = (
-            a.pos(),
-            bits(a.logits().unwrap()),
-            a.backend().snapshot().unwrap(),
-        );
-        *a.backend().graph().fail.lock().unwrap() = Some(FailAt::AfterRun);
-        assert!(a.verify(&all[60..63]).is_err());
-        *a.backend().graph().fail.lock().unwrap() = None;
-        assert_eq!(
-            before,
-            (
+        // a failed verify off a checkpoint changes nothing, at encode time
+        // (nothing committed: last_routes still reads the previous block's
+        // rows) and after the run (partial rows in the new layout)
+        for fail in [FailAt::Encode, FailAt::AfterRun] {
+            let routes_before = a.backend().graph().last_routes().unwrap();
+            let before = (
                 a.pos(),
                 bits(a.logits().unwrap()),
-                a.backend().snapshot().unwrap()
-            )
-        );
-        assert!(a.broken().is_none());
-        // the failed block's router rows are read in its own layout: the
-        // same as after the same block succeeded
-        let failed_routes = a.backend().graph().last_routes().unwrap();
-        a.verify(&all[60..63]).unwrap();
-        assert_eq!(failed_routes, a.backend().graph().last_routes().unwrap());
+                a.backend().snapshot().unwrap(),
+            );
+            *a.backend().graph().fail.lock().unwrap() = Some(fail);
+            assert!(a.verify(&all[60..63]).is_err(), "{fail:?}");
+            *a.backend().graph().fail.lock().unwrap() = None;
+            assert_eq!(
+                before,
+                (
+                    a.pos(),
+                    bits(a.logits().unwrap()),
+                    a.backend().snapshot().unwrap()
+                ),
+                "{fail:?}"
+            );
+            assert!(a.broken().is_none());
+            let failed_routes = a.backend().graph().last_routes().unwrap();
+            if fail == FailAt::Encode {
+                assert_eq!(failed_routes, routes_before, "encode failure");
+            } else {
+                // the same block succeeding writes the same rows
+                a.verify(&all[60..63]).unwrap();
+                assert_eq!(failed_routes, a.backend().graph().last_routes().unwrap());
+                a.truncate(60).unwrap();
+            }
+        }
+    }
+
+    /// A full block of 8 (aligned to nothing) through a session, and a
+    /// truncation above a checkpoint the block took mid-way.
+    #[test]
+    fn metal_verify_full_block_and_truncate_above_its_checkpoint() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let all = seq(90);
+        let new = || Session::new(f32_backend(&file, &c, 128).unwrap()).unwrap();
+        let (mut a, mut b) = (new(), new());
+        a.prefill(&all[..10]).unwrap();
+        b.prefill(&all[..10]).unwrap();
+        let v = a.verify(&all[10..10 + VERIFY_MAX]).unwrap();
+        assert_eq!(v.len(), VERIFY_MAX);
+        for (i, t) in all[10..10 + VERIFY_MAX].iter().enumerate() {
+            assert_eq!(bits(&v[i]), bits(b.decode_step(*t).unwrap()), "token {i}");
+        }
+        // 60..68 crosses 64; truncate(66) restores the checkpoint at 64
+        for t in &all[18..60] {
+            a.decode_step(*t).unwrap();
+            b.decode_step(*t).unwrap();
+        }
+        a.verify(&all[60..68]).unwrap();
+        assert_eq!(a.checkpoint_positions(), vec![0, 64]);
+        a.truncate(66).unwrap();
+        let mut u = new();
+        let want = u.prefill(&all[..66]).unwrap().to_vec();
+        let e = rel_rms(a.logits().unwrap(), &want);
+        println!("verify 60..68 then truncate(66) vs prefill(66): {e:.3e}");
+        assert!(e <= TOL_VERIFY_TRUNCATE_ABOVE_CKPT, "{e:.3e}");
+        assert_eq!(argmax(a.logits().unwrap()), argmax(&want));
     }
 
     #[test]

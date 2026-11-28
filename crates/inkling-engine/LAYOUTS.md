@@ -694,6 +694,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T8-f16 (`INKLING_KV_F16=1`; figures recorded, not gated; **router-pick gates FAIL**) | 6.382e-2 / 1.507e-1 | 2.055e-2 / 2.059e-1 | 7.866e-2 | 0 differing | 2.055e-2, no argmax flips | 3.182e-2 | 3.355e-5 / 0 / 8.358e-6, 0 | 6.056e-3 / 0 / 1.018e-5, 0 |
 | T10-rows | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T11-block | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+| T12-verify | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 
 
 `T11-block` (`spec_d_gates.sh T11-block all`): all twelve gates passed and
@@ -703,14 +704,29 @@ blocks of up to `VERIFY_MAX` (8) tokens (`DecodeGraph::step_block`); a block
 of one dispatches what the single-token graph did (same kernels; the per-slot
 router rows sit at `[slot][tn][experts]`, the same offsets for one token), and
 the lib digests (f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325,
-prefill-then-decode 2c862b93ea2b90cf) are unchanged. Nothing on the session
-path calls a block of more than one token yet (Task 12). On the tiny models a
+prefill-then-decode 2c862b93ea2b90cf) are unchanged. At T11 nothing on the
+session path called a block of more than one token (`Session::verify`, T12,
+does now). On the tiny models a
 block equals single steps bit for bit (logits, K/V, conv, router rows) with
 F32 experts (`moe_slots`), grouped `Q8_0` experts and an f16 cache; the grouped
 NVFP4 experts (unsloth layers 0-19) are the known exception: the grouped kernel
 agrees with the per-slot one within 3.3e-7 on its outputs, and the graph-level
 gap is not yet measured (Task 13).
 Logs: `/tmp/spec-d/gates-T11-block`.
+
+`T12-verify` (`spec_d_gates.sh T12-verify all`): `Session::verify` runs up to
+`VERIFY_MAX` (8) tokens through `Backend::verify` (the Metal backend's
+`step_block` with every token's logits) and commits them; a speculative caller
+keeps an accepted prefix with `truncate(pos_before + accepted)`. It shares
+`prefill`'s undo rule (`Session::guarded`: the checkpoint at the start, else
+nothing for a backend that claims `verify_is_atomic` and reaches no
+checkpoint, else a snapshot) and splits a block at every multiple of 64 so the
+checkpoint is taken. A broken session's `pos()` and `tokens()` now report the
+sequence the failed call was to leave. All twelve gates passed, figure lines
+identical to `T11-block`; the `verify` gate set was not run (no
+`verify_oracle` yet, Task 13), and the graph-level gap between verify and
+sequential decode on the Unsloth file is still unmeasured. Logs:
+`/tmp/spec-d/gates-T12-verify`.
 
 `T10-rows` (`spec_d_gates.sh T10-rows all`): all twelve gates passed and
 every figure line of the per-test logs equals `T8-f16-off`'s (decode tok/s
@@ -832,7 +848,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | f16 cache (T8, `INKLING_KV_F16=1`) | 24.67 (off 25.60) | 22.17 (off 21.15) | 34.64 / 38.67 (off 28.53 / 37.52) | 44.36 / 45.55 (off 40.54 / 46.32) | not run | not run | NOT QUIET (load 11 rising to 283): no difference resolved; 1023-step window at pos 985 M 37.25 / U 46.54 (off 41.77 / 44.03). One binary, off and on interleaved, see "Optional f16 K/V cache" |
 | T9-mm | n/a | n/a | n/a | n/a | n/a | n/a | no decode change: `matmul_small` (`ik_mm_q8_0`, `ik_mm_f32`, `ik_mm_bf16`, `ik_mm_bf16_v`, tile `MM_TILE` = 8) is not yet called by the decode or prefill path, so no bench and no real-file run; each token's output is bit-identical to its single-token `matvec` (1, 2, 7, 8, 9, 17 tokens, Q8_0, aligned and unaligned BF16, F32); the three tiny-model digests are unchanged |
 | T10-rows | 53.37 | 48.43 | 18.68 / 20.54 | 18.85 / 20.81 | 0.367 / 0.397 (repeats 1-2: M 0.367, 0.364; U 0.397, 0.403) | 81.3 / 99.9 (repeat 1; repeat 0 83.5 / 103.8) | NOT QUIET (load 2.8-2.9, a browser renderer at 60% CPU and a llama-server process present): `spec_d_bench.sh T10-rows`, logs `/tmp/spec-d/bench-T10-rows`. Not an A/B: faster than earlier rows mostly because the machine was less loaded. The decode graph's only change is `ik_mix`'s indexing (bit-identical); `mix_tokens` and `conv_block` (`ik_conv_block`, at most `CONV_MAX_TAPS` = 8 taps) are not yet called by decode or prefill |
-| T11-block | 53.15 | 48.25 | 18.74 / 20.63 | 18.89 / 20.87 | 0.371 / 0.374 (repeats 1-2: M 0.371, 0.368; U 0.374, 0.349) | 80.6 / 99.5 (repeat 1; repeat 0 82.2 / 101.0) | NOT QUIET (load 2.3-2.5, a llama-server process present, browser renderers at 5-7% CPU): `spec_d_bench.sh T11-block`, logs `/tmp/spec-d/bench-T11-block`. Equal to T10-rows within noise, as expected: the one-token decode path dispatches the same kernels; the only difference is the scratch sized for blocks of `VERIFY_MAX` (8) tokens. Nothing on the session path runs a block of more than one token yet |
+| T11-block | 53.15 | 48.25 | 18.74 / 20.63 | 18.89 / 20.87 | 0.371 / 0.374 (repeats 1-2: M 0.371, 0.368; U 0.374, 0.349) | 80.6 / 99.5 (repeat 1; repeat 0 82.2 / 101.0) | NOT QUIET (load 2.3-2.5, a llama-server process present, browser renderers at 5-7% CPU): `spec_d_bench.sh T11-block`, logs `/tmp/spec-d/bench-T11-block`. Equal to T10-rows within noise, as expected: the one-token decode path dispatches the same kernels; the only difference is the scratch sized for blocks of `VERIFY_MAX` (8) tokens. At T11 nothing on the session path ran a block of more than one token yet (Task 12 added `Session::verify`; no speed figure for it is recorded here) |
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,

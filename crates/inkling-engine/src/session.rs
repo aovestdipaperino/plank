@@ -243,8 +243,8 @@ impl<B: Backend> Session<B> {
     /// every token's logits: entry `i` is what [`Self::decode_step`] returns
     /// for `tokens[i]` after `tokens[..i]`, as far as the backend's block
     /// pass agrees with its one-token pass (the scalar reference and the
-    /// tiny Metal models bit for bit; real models within a measured gate,
-    /// not claimed bit-identical here). The tokens are committed, K/V and
+    /// tiny Metal models bit for bit; real models within the verify gate
+    /// (Task 13), not claimed bit-identical here). The tokens are committed, K/V and
     /// conv state included; to keep only an accepted prefix of `a` tokens,
     /// call `truncate(pos_before + a)`, which restores a conv checkpoint and
     /// replays as any truncation does. A block that reaches a multiple of 64
@@ -824,10 +824,6 @@ mod tests {
         assert_eq!(a.backend().fed.len(), calls, "{what}: the backend ran");
     }
 
-    /// A restore that fails part way leaves the backend's state unknown, so
-    /// the session refuses every later call instead of reporting a position
-    /// its backend no longer holds: truncate's own restore, the restore
-    /// after a failed truncate replay, and the undo of a failed prefill.
     #[test]
     fn verify_returns_what_decode_steps_return_and_commits_the_tokens() {
         let c = tiny_model_cfg();
@@ -933,12 +929,89 @@ mod tests {
         assert_eq!(bits(a.logits().unwrap()), bits(&v[2]));
         let mut b = session(&c, &s);
         b.prefill(&all[..23]).unwrap();
+        assert_eq!(a.checkpoint_positions(), b.checkpoint_positions());
+        assert_eq!(
+            a.backend().snapshot().unwrap(),
+            b.backend().snapshot().unwrap()
+        );
         for t in &all[23..30] {
             assert_eq!(
                 bits(a.decode_step(*t).unwrap()),
                 bits(b.decode_step(*t).unwrap())
             );
         }
+    }
+
+    #[test]
+    fn verify_across_a_checkpoint_then_truncate_above_it_restores_that_checkpoint() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(80);
+        let mut a = counting(&c, &s, None);
+        a.prefill(&all[..60]).unwrap();
+        let v = a.verify(&all[60..68]).unwrap();
+        assert_eq!(a.checkpoint_positions(), vec![0, 64], "taken mid-block");
+        a.truncate(66).unwrap();
+        assert_eq!(a.checkpoint_positions(), vec![0, 64]);
+        assert_eq!(bits(a.logits().unwrap()), bits(&v[5]));
+        let mut b = session(&c, &s);
+        b.prefill(&all[..66]).unwrap();
+        assert_eq!(a.pos(), 66);
+        assert_eq!(a.checkpoint_positions(), b.checkpoint_positions());
+        assert_eq!(
+            a.backend().snapshot().unwrap(),
+            b.backend().snapshot().unwrap()
+        );
+        for t in &all[66..72] {
+            assert_eq!(
+                bits(a.decode_step(*t).unwrap()),
+                bits(b.decode_step(*t).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn an_atomic_verify_failure_needs_no_undo_and_a_failed_undo_breaks_the_session() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(40);
+        // atomic backend, off a checkpoint: Undo::Atomic, no snapshot, no restore
+        let mut a = snapping(&c, &s, true, Some(2));
+        a.prefill(&all[..10]).unwrap();
+        let (snaps, restores) = (a.backend().snaps.get(), a.backend().restores);
+        let before = (
+            a.pos(),
+            a.tokens().to_vec(),
+            a.logits().map(bits),
+            a.backend().snapshot().unwrap(),
+        );
+        assert!(a.verify(&all[10..15]).unwrap_err().0.contains("injected"));
+        assert_eq!(
+            (a.backend().snaps.get() - 1, a.backend().restores),
+            (snaps, restores),
+            "no undo snapshot or restore (the one snapshot is the test's own)"
+        );
+        assert_eq!(
+            before,
+            (
+                a.pos(),
+                a.tokens().to_vec(),
+                a.logits().map(bits),
+                a.backend().snapshot().unwrap()
+            )
+        );
+        assert!(a.broken().is_none());
+        a.verify(&all[10..15]).unwrap();
+        // a verify that fails (call 2) and whose undo restore fails too
+        let mut a = counting(&c, &s, Some(2));
+        a.prefill(&all[..10]).unwrap();
+        a.backend.restores_ok = Some(0);
+        let e = a.verify(&all[10..15]).unwrap_err();
+        assert!(e.0.contains("restoring after it failed too"), "{e}");
+        assert!(a.broken().is_some());
+        assert_eq!(a.pos(), 10, "the tokens before the failed call");
+        assert_eq!(a.tokens(), &all[..10]);
+        assert!(a.verify(&all[10..12]).is_err());
     }
 
     #[test]
@@ -961,6 +1034,10 @@ mod tests {
         }
     }
 
+    /// A restore that fails part way leaves the backend's state unknown, so
+    /// the session refuses every later call instead of reporting a position
+    /// its backend no longer holds: truncate's own restore, the restore
+    /// after a failed truncate replay, and the undo of a failed prefill.
     #[test]
     fn a_failed_restore_breaks_the_session_for_good() {
         let c = tiny_model_cfg();

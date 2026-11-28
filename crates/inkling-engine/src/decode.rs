@@ -196,10 +196,12 @@ pub struct DecodeGraph {
     cap: usize,
     /// The most tokens one block runs.
     max_block: usize,
-    /// The token count of the last block started (stored before its
-    /// command buffer runs, so also of a block that then failed), so
-    /// [`Self::last_routes`] finds the last token's router rows in the
-    /// layout those rows were written in.
+    /// The token count of the last block whose encode succeeded (stored
+    /// when the command buffer is committed), so [`Self::last_routes`]
+    /// finds the last token's router rows in the layout they were written
+    /// in. A block that fails to encode commits nothing and changes neither
+    /// the rows nor this; one that fails on the GPU leaves partial rows in
+    /// its own layout.
     last_tn: AtomicUsize,
     /// The conv history the next block advances, `[slot][stream]`, swapped
     /// with the state's after a block succeeds.
@@ -866,13 +868,15 @@ impl DecodeGraph {
             prof::add("decode step", "2 sync+bind+write", prof::since(t));
         }
         let (pos, kv) = (st.pos, st.kv);
-        // the router rows below are laid out for `tn` tokens from here on,
-        // whether or not the block then completes: `last_routes` after a
-        // failed block reads that block's rows, coherently
-        self.last_tn.store(tn, Ordering::Relaxed);
         prof::set_scope("decode");
         self.q.run(|enc| {
             self.encode(enc, &bufs, &live, pos, tn, all, kv)?;
+            // the queue commits once the encode succeeded, so the router
+            // rows are laid out for `tn` tokens from here on. An encode
+            // failure commits nothing and leaves the previous block's rows
+            // and layout; a GPU error after the commit leaves partial rows
+            // in the new layout
+            self.last_tn.store(tn, Ordering::Relaxed);
             prof::set_scope("decode");
             Ok(())
         })?;
