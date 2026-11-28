@@ -692,7 +692,17 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T7-fix | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T8-f16-off (default f32 cache) | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T8-f16 (`INKLING_KV_F16=1`; figures recorded, not gated; **router-pick gates FAIL**) | 6.382e-2 / 1.507e-1 | 2.055e-2 / 2.059e-1 | 7.866e-2 | 0 differing | 2.055e-2, no argmax flips | 3.182e-2 | 3.355e-5 / 0 / 8.358e-6, 0 | 6.056e-3 / 0 / 1.018e-5, 0 |
+| T10-rows | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 
+
+`T10-rows` (`spec_d_gates.sh T10-rows all`): all twelve gates passed and
+every figure line of the per-test logs equals `T8-f16-off`'s (decode tok/s
+aside), router-pick and prefill gates included. `ik_mix` now carries a token
+dimension (`mix` is `mix_tokens` with one token and a stride of `hidden`, the
+same addresses and order), and `matvec`, `matvec_wide`, `matmul_small` and
+each `matvec_multi` job refuse an output over their input; the lib digests
+(f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325, prefill-then-decode
+2c862b93ea2b90cf) are unchanged. Logs: `/tmp/spec-d/gates-T10-rows`.
 `T8-f16-off` (`spec_d_gates.sh T8-f16-off all`, this tree with the variable
 unset): all twelve gates passed and all 37 figure lines of the console equal
 T7-fix's (decode tok/s aside), the router-pick gates (0 of 3024 differing,
@@ -803,6 +813,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | T7-router-head | n/a | n/a | M 21.82 / U 25.53 (median of 3, new) | M 28.77 / U 30.18 | not resolved, see below | not run | NOT QUIET (load 5.7-7.5); not from `spec_d_bench.sh`: A/B script `/tmp/spec-d/ab-T7-router-head/ab.sh` against 9045ce0, see "T7-router-head: wide router matvec, BF16 head, A/B" |
 | f16 cache (T8, `INKLING_KV_F16=1`) | 24.67 (off 25.60) | 22.17 (off 21.15) | 34.64 / 38.67 (off 28.53 / 37.52) | 44.36 / 45.55 (off 40.54 / 46.32) | not run | not run | NOT QUIET (load 11 rising to 283): no difference resolved; 1023-step window at pos 985 M 37.25 / U 46.54 (off 41.77 / 44.03). One binary, off and on interleaved, see "Optional f16 K/V cache" |
 | T9-mm | n/a | n/a | n/a | n/a | n/a | n/a | no decode change: `matmul_small` (`ik_mm_q8_0`, `ik_mm_f32`, `ik_mm_bf16`, `ik_mm_bf16_v`, tile `MM_TILE` = 8) is not yet called by the decode or prefill path, so no bench and no real-file run; each token's output is bit-identical to its single-token `matvec` (1, 2, 7, 8, 9, 17 tokens, Q8_0, aligned and unaligned BF16, F32); the three tiny-model digests are unchanged |
+| T10-rows | 53.37 | 48.43 | 18.68 / 20.54 | 18.85 / 20.81 | 0.367 / 0.397 (repeats 1-2: M 0.367, 0.364; U 0.397, 0.403) | 81.3 / 99.9 (repeat 1; repeat 0 83.5 / 103.8) | NOT QUIET (load 2.8-2.9, a browser renderer at 60% CPU and a llama-server process present): `spec_d_bench.sh T10-rows`, logs `/tmp/spec-d/bench-T10-rows`. Not an A/B: faster than earlier rows mostly because the machine was less loaded. The decode graph's only change is `ik_mix`'s indexing (bit-identical); `mix_tokens` and `conv_block` (`ik_conv_block`, at most `CONV_MAX_TAPS` = 8 taps) are not yet called by decode or prefill |
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,

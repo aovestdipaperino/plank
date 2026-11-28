@@ -75,6 +75,7 @@ const OWN_KERNELS: &[(&str, usize)] = &[
     ("ik_mm_f32", 32),
     ("ik_mm_bf16", 32),
     ("ik_mm_bf16_v", 32),
+    ("ik_conv_block", 256),
 ];
 
 /// Flint kernels inkling dispatches: the per-slot NVFP4 experts, and the
@@ -689,8 +690,9 @@ pub struct DevMat {
 ///
 /// # Errors
 /// A weight type without a kernel, a size that does not fit a u32, a
-/// misaligned offset, or a weight, input or output range that runs past its
-/// buffer. No tokens or no rows encodes nothing.
+/// misaligned offset, a weight, input or output range that runs past its
+/// buffer, or an output overlapping the input (even exactly). No tokens or
+/// no rows encodes nothing.
 pub fn matvec(
     k: &Kernels,
     enc: &Enc,
@@ -821,6 +823,10 @@ fn mv_checks(w: &DevMat, x: At<'_>, y: At<'_>, tokens: usize) -> Result<Option<u
             y.0.length()
         )));
     }
+    // every output row reads its token's whole input row: the output may
+    // not alias the input, not even exactly (both ranges fit, so the
+    // products cannot overflow)
+    no_overlap("matvec", y, tokens * w.rows, x, tokens * w.cols, false)?;
     Ok(Some(row_bytes))
 }
 
@@ -1388,6 +1394,119 @@ pub fn conv_step(
     Ok(())
 }
 
+/// The most taps [`conv_block`] holds in registers; `IK_CONV_MAX`.
+pub const CONV_MAX_TAPS: usize = 8;
+
+/// Mirrors `IkConvB` in `kernels.metal`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IkConvB {
+    channels: u32,
+    n_conv: u32,
+    dyn_heads: u32,
+    norm: f32,
+    t_n: u32,
+}
+
+/// `t_n` tokens of [`conv_step`] in one dispatch: `c` and `y` hold
+/// `[t_n][channels]`, the dynamic taps `[t_n][heads * n_conv]`; the history
+/// is read from `hist` and the history after the last token written to
+/// `hist_out`, which may be exactly `hist`. Each token is computed with
+/// `ik_conv_step`'s arithmetic, so the outputs are `t_n` steps' bits.
+///
+/// # Errors
+/// `n_conv` zero or over [`CONV_MAX_TAPS`], channels that do not split over
+/// the dynamic heads, a misaligned offset, a range that runs past its
+/// buffer, `hist_out` partly over `hist` or over anything else, `y`
+/// overlapping an input other than exactly `c`, or a size that does not fit
+/// a u32. No channels or no tokens encodes nothing.
+#[expect(clippy::too_many_arguments, reason = "mirrors the kernel's buffers")]
+#[expect(clippy::many_single_char_names, reason = "the kernel's operand names")]
+#[expect(clippy::cast_precision_loss, reason = "n_conv is a small tap count")]
+pub fn conv_block(
+    k: &Kernels,
+    enc: &Enc,
+    c: At<'_>,
+    hist: At<'_>,
+    hist_out: At<'_>,
+    taps: At<'_>,
+    dynamic: Option<(At<'_>, usize)>,
+    y: At<'_>,
+    channels: usize,
+    n_conv: usize,
+    t_n: usize,
+) -> Result<()> {
+    if n_conv == 0
+        || n_conv > CONV_MAX_TAPS
+        || dynamic.is_some_and(|(_, h)| h == 0 || !channels.is_multiple_of(h))
+    {
+        return Err(err(format!(
+            "conv_block: {n_conv} taps (1..={CONV_MAX_TAPS}) or dynamic heads that do not split the channels"
+        )));
+    }
+    let heads = dynamic.map_or(0, |(_, h)| h);
+    let big = || err("conv_block: sizes overflow");
+    let cn = t_n.checked_mul(channels).ok_or_else(big)?;
+    let hn = (n_conv - 1).checked_mul(channels).ok_or_else(big)?;
+    let tn = n_conv.checked_mul(channels).ok_or_else(big)?;
+    let dn = t_n
+        .checked_mul(heads)
+        .and_then(|x| x.checked_mul(n_conv))
+        .ok_or_else(big)?;
+    span("conv_block input", c, cn)?;
+    span("conv_block history", hist, hn)?;
+    span("conv_block output history", hist_out, hn)?;
+    span("conv_block taps", taps, tn)?;
+    span("conv_block output", y, cn)?;
+    no_overlap("conv_block output history", hist_out, hn, hist, hn, true)?;
+    for (r, rn) in [(c, cn), (taps, tn), (y, cn)] {
+        no_overlap("conv_block output history", hist_out, hn, r, rn, false)?;
+        no_overlap("conv_block history", hist, hn, r, rn, false)?;
+    }
+    no_overlap("conv_block", y, cn, c, cn, true)?;
+    no_overlap("conv_block", y, cn, taps, tn, false)?;
+    if let Some((d, _)) = dynamic {
+        span("conv_block dynamic taps", d, dn)?;
+        no_overlap("conv_block output history", hist_out, hn, d, dn, false)?;
+        no_overlap("conv_block history", hist, hn, d, dn, false)?;
+        no_overlap("conv_block", y, cn, d, dn, false)?;
+    }
+    // Checked before the norm, so a huge tap count is an error, not an
+    // integer overflow; exact in f32 for any allowed tap count.
+    let nc = u32_of(n_conv)?;
+    let norm = if heads > 0 {
+        (2.0 * nc as f32 + 1.0).sqrt()
+    } else {
+        (nc as f32 + 1.0).sqrt()
+    };
+    let p = IkConvB {
+        channels: u32_of(channels)?,
+        n_conv: nc,
+        dyn_heads: u32_of(heads)?,
+        norm,
+        t_n: u32_of(t_n)?,
+    };
+    u32_of(cn)?;
+    u32_of(dn)?;
+    if channels == 0 || t_n == 0 {
+        return Ok(());
+    }
+    enc.pipeline(k.get("ik_conv_block")?);
+    enc.buffer(0, c.0, c.1)?;
+    enc.buffer(1, hist.0, hist.1)?;
+    enc.buffer(2, taps.0, taps.1)?;
+    let d = dynamic.map_or(taps, |(d, _)| d);
+    enc.buffer(3, d.0, d.1)?;
+    enc.buffer(4, y.0, y.1)?;
+    enc.bytes(5, &p);
+    enc.buffer(6, hist_out.0, hist_out.1)?;
+    enc.dispatch(
+        grid(channels.div_ceil(ROW_THREADS), 1),
+        grid(ROW_THREADS, 1),
+    );
+    Ok(())
+}
+
 /// The elementwise ops of `ik_ew`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Ew {
@@ -1834,6 +1953,8 @@ struct IkMix {
     hidden: u32,
     n_states: u32,
     eps: f32,
+    state_stride: u32,
+    tokens: u32,
 }
 
 /// `out[j] = mix(states, queries[j])` for `n_queries` queries, as
@@ -1858,28 +1979,67 @@ pub fn mix(
     out: At<'_>,
     hidden: usize,
 ) -> Result<()> {
+    mix_tokens(
+        k, enc, states, n_states, hidden, queries, n_queries, out, hidden, 1,
+    )
+}
+
+/// `out[j][t] = mix(token t's states, queries[j])` for `n_queries` queries
+/// and `tokens` tokens: token `t`'s state `i` is the `hidden` floats at
+/// float `i * state_stride + t * hidden` of `states`; `out` is
+/// `[n_queries][tokens][hidden]`. Each token gets [`mix`]'s bits.
+///
+/// # Errors
+/// As [`mix`], and a state stride shorter than `tokens * hidden` when there
+/// is more than one state.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "two arrays with their counts and strides"
+)]
+pub fn mix_tokens(
+    k: &Kernels,
+    enc: &Enc,
+    states: At<'_>,
+    n_states: usize,
+    state_stride: usize,
+    queries: At<'_>,
+    n_queries: usize,
+    out: At<'_>,
+    hidden: usize,
+    tokens: usize,
+) -> Result<()> {
     if n_states == 0 || n_states > MIX_MAX_STATES {
         return Err(err(format!(
             "mix over {n_states} states; 1..={MIX_MAX_STATES} supported"
         )));
     }
     let big = || err("mix: sizes overflow");
-    let sn = n_states.checked_mul(hidden).ok_or_else(big)?;
+    let rows = tokens.checked_mul(hidden).ok_or_else(big)?;
+    if n_states > 1 && state_stride < rows {
+        return Err(err("mix: a state stride shorter than its tokens' rows"));
+    }
+    let sn = (n_states - 1)
+        .checked_mul(state_stride)
+        .and_then(|x| x.checked_add(rows))
+        .ok_or_else(big)?;
     let qn = n_queries.checked_mul(hidden).ok_or_else(big)?;
+    let on = n_queries.checked_mul(rows).ok_or_else(big)?;
     span("mix states", states, sn)?;
     span("mix queries", queries, qn)?;
-    span("mix out", out, qn)?;
+    span("mix out", out, on)?;
     // every query group reads every state and its whole query row: no
     // output may alias them, not even exactly
-    no_overlap("mix", out, qn, states, sn, false)?;
-    no_overlap("mix", out, qn, queries, qn, false)?;
+    no_overlap("mix", out, on, states, sn, false)?;
+    no_overlap("mix", out, on, queries, qn, false)?;
     let p = IkMix {
         hidden: u32_of(hidden)?,
         n_states: u32_of(n_states)?,
         eps: 1e-6,
+        state_stride: u32_of(state_stride)?,
+        tokens: u32_of(tokens)?,
     };
     u32_of(n_queries)?;
-    if n_queries == 0 || hidden == 0 {
+    if n_queries == 0 || tokens == 0 || hidden == 0 {
         return Ok(());
     }
     enc.pipeline(k.get("ik_mix")?);
@@ -1887,7 +2047,7 @@ pub fn mix(
     enc.buffer(1, queries.0, queries.1)?;
     enc.buffer(2, out.0, out.1)?;
     enc.bytes(3, &p);
-    enc.dispatch(grid(n_queries, 1), grid(ROW_THREADS, 1));
+    enc.dispatch(grid(n_queries, tokens), grid(ROW_THREADS, 1));
     Ok(())
 }
 
@@ -8720,12 +8880,14 @@ pub(crate) mod tests {
             cols: 33,
             rows: 1,
         };
-        let x = zeros_f32(&g.dev, 99).unwrap();
-        assert!(
-            g.q.run(|e| matmul_small(&g.k, e, &w, (&x, 0), (&x, 0), 3))
-                .is_err(),
-            "Q8_0 rows of 33"
+        let (x, y) = (
+            zeros_f32(&g.dev, 99).unwrap(),
+            zeros_f32(&g.dev, 3).unwrap(),
         );
+        let e =
+            g.q.run(|e| matmul_small(&g.k, e, &w, (&x, 0), (&y, 0), 3))
+                .unwrap_err();
+        assert!(!e.0.contains("overlap"), "Q8_0 rows of 33: {e}");
     }
 
     type Case = fn(&Gpu) -> (Vec<f32>, Vec<f32>);
@@ -8960,8 +9122,8 @@ pub(crate) mod tests {
         ),
         (
             "mix: states summed unnormalised",
-            "(states[(ulong)i * p.hidden + c] * inv[i])",
-            "states[(ulong)i * p.hidden + c]",
+            "(sts[(ulong)i * p.state_stride + c] * inv[i])",
+            "sts[(ulong)i * p.state_stride + c]",
             mix_main,
             TOL_MIX,
         ),
@@ -8981,8 +9143,8 @@ pub(crate) mod tests {
         ),
         (
             "mix: every state scored as state 0",
-            "device const float *st = states + (ulong)i * p.hidden;",
-            "device const float *st = states;",
+            "device const float *st = sts + (ulong)i * p.state_stride;",
+            "device const float *st = sts;",
             mix_main,
             TOL_MIX,
         ),
@@ -9770,6 +9932,83 @@ pub(crate) mod tests {
             mm_bf16_case,
             TOL_MV_BF16,
         ),
+        (
+            "mix: every token reads token 0's states",
+            "device const float *sts = states + (ulong)tq.y * p.hidden;",
+            "device const float *sts = states;",
+            mix_tokens_check,
+            TOL_MIX,
+        ),
+        (
+            "mix: outputs laid out token-major",
+            "out[((ulong)j * p.tokens + tq.y) * p.hidden + c] = o;",
+            "out[((ulong)tq.y * p.tokens + j) * p.hidden + c] = o;",
+            mix_tokens_check,
+            TOL_MIX,
+        ),
+        (
+            "conv block: the register window never shifted",
+            "for (uint i = 0; i + 1 < past; ++i) { win[i] = win[i + 1]; }",
+            "for (uint i = 0; i + 1 < past; ++i) { win[i] = win[i]; }",
+            conv_block_static,
+            TOL_CONV,
+        ),
+        (
+            "conv block: every token reads token 0's dynamic taps",
+            "device const float *dt = dyn + (ulong)t * p.dyn_heads * p.n_conv;",
+            "device const float *dt = dyn;",
+            conv_block_dyn,
+            TOL_CONV,
+        ),
+        (
+            "conv block: the output history is the input one",
+            "for (uint i = 0; i < past; ++i) { hist_out[(ulong)i * p.channels + ch] = win[i]; }",
+            "for (uint i = 0; i < past; ++i) { hist_out[(ulong)i * p.channels + ch] = hist[(ulong)i * p.channels + ch]; }",
+            conv_block_static,
+            TOL_CONV,
+        ),
+        (
+            "mix: states scored a hidden apart, not a stride",
+            "device const float *st = sts + (ulong)i * p.state_stride;",
+            "device const float *st = sts + (ulong)i * p.hidden;",
+            mix_tokens_check,
+            TOL_MIX,
+        ),
+        (
+            "conv block: every token reads token 0's input",
+            "const float cur = c[(ulong)t * p.channels + ch];",
+            "const float cur = c[ch];",
+            conv_block_static,
+            TOL_CONV,
+        ),
+        (
+            "conv block: dynamic head by channel modulo",
+            "const uint dh = p.dyn_heads != 0 ? ch / (p.channels / p.dyn_heads) : 0;",
+            "const uint dh = p.dyn_heads != 0 ? ch % p.dyn_heads : 0;",
+            conv_block_dyn,
+            TOL_CONV,
+        ),
+        (
+            "conv block: dynamic lag 0 on the oldest token",
+            "const uint at = past - lag;",
+            "const uint at = lag;",
+            conv_block_dyn,
+            TOL_CONV,
+        ),
+        (
+            "conv block: the newest raw input never kept",
+            "win[past - 1] = cur;",
+            "win[past - 1] = 0.0f;",
+            conv_block_static,
+            TOL_CONV,
+        ),
+        (
+            "conv block: static taps read the window reversed",
+            "const float v = k == past ? cur : win[k];",
+            "const float v = k == past ? cur : win[past - 1 - k];",
+            conv_block_static,
+            TOL_CONV,
+        ),
     ];
 
     #[test]
@@ -10035,5 +10274,556 @@ pub(crate) mod tests {
         assert!(src.contains(
             "#ifndef MOE_ACT\n#define MOE_ACT(g, u) ((g) / (1.0f + exp(-(g))) * (u))\n#endif"
         ));
+    }
+
+    /// Three tokens' depth states laid out `[state][token][hidden]` (stride
+    /// `tokens * hidden`), three queries: `mix_tokens` against one `mix` per
+    /// token on that token's states copied out contiguously.
+    fn mix_tokens_case(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (hid, n, nq, tokens) = (2304usize, 5usize, 3usize, 3usize);
+        let states = vals(n * tokens * hid, 180);
+        let queries = vals(nq * hid, 181);
+        let sb = shared_f32(&g.dev, &states).unwrap();
+        let qb = shared_f32(&g.dev, &queries).unwrap();
+        let ob = zeros_f32(&g.dev, nq * tokens * hid).unwrap();
+        g.q.run(|e| {
+            mix_tokens(
+                &g.k,
+                e,
+                (&sb, 0),
+                n,
+                tokens * hid,
+                (&qb, 0),
+                nq,
+                (&ob, 0),
+                hid,
+                tokens,
+            )
+        })
+        .unwrap();
+        let got = read_f32(&ob, 0, nq * tokens * hid).unwrap();
+        let mut want = vec![0.0f32; nq * tokens * hid];
+        for t in 0..tokens {
+            let own: Vec<f32> = (0..n)
+                .flat_map(|i| states[(i * tokens + t) * hid..(i * tokens + t + 1) * hid].to_vec())
+                .collect();
+            let (ob1, sb1) = (
+                zeros_f32(&g.dev, nq * hid).unwrap(),
+                shared_f32(&g.dev, &own).unwrap(),
+            );
+            g.q.run(|e| mix(&g.k, e, (&sb1, 0), n, (&qb, 0), nq, (&ob1, 0), hid))
+                .unwrap();
+            let one = read_f32(&ob1, 0, nq * hid).unwrap();
+            for j in 0..nq {
+                want[(j * tokens + t) * hid..(j * tokens + t + 1) * hid]
+                    .copy_from_slice(&one[j * hid..(j + 1) * hid]);
+            }
+        }
+        (got, want)
+    }
+
+    /// `mix_tokens_case` against the scalar mix of each token's states.
+    fn mix_tokens_check(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        let (hid, n, nq, tokens) = (2304usize, 5usize, 3usize, 3usize);
+        let (got, _) = mix_tokens_case(g);
+        let states = vals(n * tokens * hid, 180);
+        let queries = vals(nq * hid, 181);
+        let mut want = vec![0.0f32; nq * tokens * hid];
+        for t in 0..tokens {
+            let own: Vec<f32> = (0..n)
+                .flat_map(|i| states[(i * tokens + t) * hid..(i * tokens + t + 1) * hid].to_vec())
+                .collect();
+            let one = want_mix(&own, n, &queries, hid);
+            for j in 0..nq {
+                want[(j * tokens + t) * hid..(j * tokens + t + 1) * hid]
+                    .copy_from_slice(&one[j * hid..(j + 1) * hid]);
+            }
+        }
+        (got, want)
+    }
+
+    #[test]
+    fn mix_over_tokens_equals_one_mix_per_token_bit_for_bit() {
+        let Some(g) = Gpu::new() else { return };
+        let (got, want) = mix_tokens_case(&g);
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want));
+        let (got, want) = mix_tokens_check(&g);
+        check("mix_tokens vs scalar", &got, &want, TOL_MIX);
+        let b = zeros_f32(&g.dev, 64).unwrap();
+        let e = |r: Result<()>| r.unwrap_err().0;
+        let run = |stride, tokens| {
+            g.q.run(|en| {
+                mix_tokens(
+                    &g.k,
+                    en,
+                    (&b, 0),
+                    2,
+                    stride,
+                    (&b, 128),
+                    1,
+                    (&b, 192),
+                    8,
+                    tokens,
+                )
+            })
+        };
+        assert!(
+            e(run(8, 2)).contains("stride"),
+            "a state stride shorter than a state's tokens"
+        );
+        // states [0, 128) bytes, queries [128, 160), out [192, 256): fits
+        assert!(run(16, 2).is_ok());
+        // one state: no stride needed; three tokens' out [192, 288) overruns
+        assert!(
+            g.q.run(|en| mix_tokens(&g.k, en, (&b, 0), 1, 0, (&b, 128), 1, (&b, 160), 8, 3))
+                .is_ok()
+        );
+        assert!(
+            e(g.q.run(|en| mix_tokens(&g.k, en, (&b, 0), 1, 0, (&b, 128), 1, (&b, 192), 8, 3)))
+                .contains("out")
+        );
+        // states [0, 96) bytes (state 1 at [64, 96)): out [96, 128) fits,
+        // out [64, 96) lies over state 1 of both tokens
+        assert!(
+            g.q.run(|en| mix_tokens(&g.k, en, (&b, 0), 2, 16, (&b, 160), 1, (&b, 96), 4, 2))
+                .is_ok()
+        );
+        assert!(
+            e(g.q.run(|en| mix_tokens(&g.k, en, (&b, 0), 2, 16, (&b, 160), 1, (&b, 64), 4, 2)))
+                .contains("overlap")
+        );
+    }
+
+    /// `t_n` tokens through `conv_block` against `t_n` `conv_step`s, static
+    /// and dynamic: (block outputs then history, step outputs then history).
+    fn conv_block_vs_steps(
+        g: &Gpu,
+        ch: usize,
+        n_conv: usize,
+        t_n: usize,
+        heads: Option<usize>,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let c = vals(ch * t_n, 190);
+        let taps = vals(ch * n_conv, 191);
+        let d = vals(t_n * heads.unwrap_or(1) * n_conv, 192);
+        let hist0 = vals((n_conv - 1).max(1) * ch, 193)[..(n_conv - 1) * ch].to_vec();
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (cb, tb, db) = (b(&c), b(&taps), b(&d));
+        let (h_blk, h_out, h_step) = (
+            b(&hist0),
+            zeros_f32(&g.dev, hist0.len().max(1)).unwrap(),
+            b(&hist0),
+        );
+        let (y_blk, y_step) = (
+            zeros_f32(&g.dev, ch * t_n).unwrap(),
+            zeros_f32(&g.dev, ch * t_n).unwrap(),
+        );
+        let dynamic = heads.map(|hh| ((&db, 0), hh));
+        g.q.run(|e| {
+            conv_block(
+                &g.k,
+                e,
+                (&cb, 0),
+                (&h_blk, 0),
+                (&h_out, 0),
+                (&tb, 0),
+                dynamic,
+                (&y_blk, 0),
+                ch,
+                n_conv,
+                t_n,
+            )
+        })
+        .unwrap();
+        g.q.run(|e| {
+            for t in 0..t_n {
+                let dt = heads.map(|hh| ((&db, t * hh * n_conv * 4), hh));
+                conv_step(
+                    &g.k,
+                    e,
+                    (&cb, t * ch * 4),
+                    (&h_step, 0),
+                    None,
+                    (&tb, 0),
+                    dt,
+                    (&y_step, t * ch * 4),
+                    ch,
+                    n_conv,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let hn = hist0.len();
+        assert_eq!(
+            read_f32(&h_blk, 0, hn).unwrap(),
+            hist0,
+            "the source history is only read"
+        );
+        (
+            [
+                read_f32(&y_blk, 0, ch * t_n).unwrap(),
+                read_f32(&h_out, 0, hn).unwrap(),
+            ]
+            .concat(),
+            [
+                read_f32(&y_step, 0, ch * t_n).unwrap(),
+                read_f32(&h_step, 0, hn).unwrap(),
+            ]
+            .concat(),
+        )
+    }
+
+    /// The block conv against the scalar conv (outputs then history).
+    fn conv_block_case(g: &Gpu, dynamic: bool) -> (Vec<f32>, Vec<f32>) {
+        let (ch, n_conv, t_n, heads) = (1024usize, 4usize, 9usize, 8usize);
+        let c = vals(ch * t_n, 194);
+        let taps = vals(ch * n_conv, 195);
+        let d = vals(t_n * heads * n_conv, 196);
+        let hist0 = vals((n_conv - 1) * ch, 197);
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (cb, tb, db, hb) = (b(&c), b(&taps), b(&d), b(&hist0));
+        let ho = zeros_f32(&g.dev, hist0.len()).unwrap();
+        let yb = zeros_f32(&g.dev, ch * t_n).unwrap();
+        let dynt = dynamic.then_some((&d[..], heads));
+        g.q.run(|e| {
+            conv_block(
+                &g.k,
+                e,
+                (&cb, 0),
+                (&hb, 0),
+                (&ho, 0),
+                (&tb, 0),
+                dynamic.then_some(((&db, 0), heads)),
+                (&yb, 0),
+                ch,
+                n_conv,
+                t_n,
+            )
+        })
+        .unwrap();
+        let (wy, wh) = want_conv(&c, ch, &taps, n_conv, dynt, &hist0);
+        (
+            [
+                read_f32(&yb, 0, ch * t_n).unwrap(),
+                read_f32(&ho, 0, hist0.len()).unwrap(),
+            ]
+            .concat(),
+            [wy, wh].concat(),
+        )
+    }
+
+    fn conv_block_static(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        conv_block_case(g, false)
+    }
+
+    fn conv_block_dyn(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        conv_block_case(g, true)
+    }
+
+    #[test]
+    fn conv_block_equals_one_conv_step_per_token_bit_for_bit() {
+        let Some(g) = Gpu::new() else { return };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (ch, n_conv, t_n, heads) in [
+            (2304usize, 4usize, 8usize, None),
+            (1024, 4, 5, Some(8usize)),
+            (100, 3, 9, Some(4)),
+            (64, 2, 1, None),
+            (64, 1, 4, None),
+            (64, CONV_MAX_TAPS, 11, Some(2)),
+        ] {
+            let (a, b) = conv_block_vs_steps(&g, ch, n_conv, t_n, heads);
+            assert_eq!(
+                bits(&a),
+                bits(&b),
+                "ch {ch} n_conv {n_conv} t_n {t_n} heads {heads:?}"
+            );
+            // and the scalar conv of the same inputs (conv_block_vs_steps' seeds)
+            let d = vals(t_n * heads.unwrap_or(1) * n_conv, 192);
+            let hist0 = vals((n_conv - 1).max(1) * ch, 193)[..(n_conv - 1) * ch].to_vec();
+            let (wy, wh) = want_conv(
+                &vals(ch * t_n, 190),
+                ch,
+                &vals(ch * n_conv, 191),
+                n_conv,
+                heads.map(|hh| (&d[..], hh)),
+                &hist0,
+            );
+            check(
+                &format!("conv_block ch {ch} n_conv {n_conv} t_n {t_n} heads {heads:?}"),
+                &a,
+                &[wy, wh].concat(),
+                TOL_CONV,
+            );
+        }
+        for (label, case) in [
+            ("static", conv_block_static as Case),
+            ("dynamic", conv_block_dyn),
+        ] {
+            let (got, want) = case(&g);
+            check(&format!("conv_block {label}"), &got, &want, TOL_CONV);
+        }
+    }
+
+    /// A block whose output history is exactly its history (in place) is
+    /// the out-of-place block's bits, and so is the block cut into chunks
+    /// of tokens: a token's result does not depend on how many tokens share
+    /// the dispatch.
+    #[test]
+    fn conv_block_in_place_and_chunked_equal_one_block() {
+        let Some(g) = Gpu::new() else { return };
+        let (ch, n_conv, t_n, heads) = (100usize, 4usize, 7usize, 4usize);
+        let c = vals(ch * t_n, 198);
+        let taps = vals(ch * n_conv, 199);
+        let d = vals(t_n * heads * n_conv, 200);
+        let hist0 = vals((n_conv - 1) * ch, 201);
+        let b = |v: &[f32]| shared_f32(&g.dev, v).unwrap();
+        let (cb, tb, db) = (b(&c), b(&taps), b(&d));
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let hn = hist0.len();
+        let (h0, ho, y0) = (
+            b(&hist0),
+            zeros_f32(&g.dev, hn).unwrap(),
+            zeros_f32(&g.dev, ch * t_n).unwrap(),
+        );
+        g.q.run(|e| {
+            conv_block(
+                &g.k,
+                e,
+                (&cb, 0),
+                (&h0, 0),
+                (&ho, 0),
+                (&tb, 0),
+                Some(((&db, 0), heads)),
+                (&y0, 0),
+                ch,
+                n_conv,
+                t_n,
+            )
+        })
+        .unwrap();
+        let want = [
+            read_f32(&y0, 0, ch * t_n).unwrap(),
+            read_f32(&ho, 0, hn).unwrap(),
+        ]
+        .concat();
+        let (h1, y1) = (b(&hist0), zeros_f32(&g.dev, ch * t_n).unwrap());
+        g.q.run(|e| {
+            let mut t0 = 0;
+            for n in [1usize, 2, 4] {
+                let dt = Some(((&db, t0 * heads * n_conv * 4), heads));
+                conv_block(
+                    &g.k,
+                    e,
+                    (&cb, t0 * ch * 4),
+                    (&h1, 0),
+                    (&h1, 0),
+                    (&tb, 0),
+                    dt,
+                    (&y1, t0 * ch * 4),
+                    ch,
+                    n_conv,
+                    n,
+                )?;
+                t0 += n;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let got = [
+            read_f32(&y1, 0, ch * t_n).unwrap(),
+            read_f32(&h1, 0, hn).unwrap(),
+        ]
+        .concat();
+        assert_eq!(
+            bits(&got),
+            bits(&want),
+            "in place, chunks of 1, 2 and 4 tokens"
+        );
+    }
+
+    #[test]
+    fn conv_block_rejects_bad_taps_and_overlaps() {
+        let Some(g) = Gpu::new() else { return };
+        let b = zeros_f32(&g.dev, 4096).unwrap();
+        let o = zeros_f32(&g.dev, 4096).unwrap();
+        let e = |r: Result<()>| r.unwrap_err().0;
+        let run = |n_conv, hist_out: At<'_>, y: At<'_>| {
+            g.q.run(|en| {
+                conv_block(
+                    &g.k,
+                    en,
+                    (&b, 0),
+                    (&b, 1024),
+                    hist_out,
+                    (&b, 2048),
+                    None,
+                    y,
+                    64,
+                    n_conv,
+                    4,
+                )
+            })
+        };
+        assert!(run(4, (&o, 0), (&o, 4096)).is_ok());
+        assert!(e(run(9, (&o, 0), (&o, 4096))).contains("taps"));
+        assert!(e(run(0, (&o, 0), (&o, 4096))).contains("taps"));
+        assert!(
+            e(run(4, (&b, 1028), (&o, 4096))).contains("overlap"),
+            "output history partly over the history"
+        );
+        assert!(
+            e(run(4, (&o, 0), (&o, 0))).contains("overlap"),
+            "output over the output history"
+        );
+        assert!(
+            run(4, (&b, 1024), (&o, 4096)).is_ok(),
+            "output history exactly the history"
+        );
+        assert!(
+            e(run(4, (&o, 0), (&b, 2048))).contains("overlap"),
+            "output over the taps"
+        );
+        assert!(
+            e(run(4, (&o, 0), (&b, 1024))).contains("overlap"),
+            "output over the history"
+        );
+        assert!(
+            e(run(4, (&o, 0), (&o, 16380))).contains("output"),
+            "output past its buffer"
+        );
+    }
+
+    #[test]
+    fn conv_block_rejects_bad_heads_and_skips_empty_shapes() {
+        let Some(g) = Gpu::new() else { return };
+        let b = zeros_f32(&g.dev, 4096).unwrap();
+        let o = zeros_f32(&g.dev, 4096).unwrap();
+        let e = |r: Result<()>| r.unwrap_err().0;
+        // dynamic heads that do not split the channels, and taps under the output
+        let dynr = |d: At<'_>, h| {
+            g.q.run(|en| {
+                conv_block(
+                    &g.k,
+                    en,
+                    (&b, 0),
+                    (&b, 1024),
+                    (&o, 0),
+                    (&b, 2048),
+                    Some((d, h)),
+                    (&o, 4096),
+                    64,
+                    4,
+                    4,
+                )
+            })
+        };
+        assert!(dynr((&b, 4096), 8).is_ok());
+        assert!(e(dynr((&b, 4096), 3)).contains("heads"));
+        assert!(
+            e(dynr((&o, 4096), 8)).contains("overlap"),
+            "dynamic taps under the output"
+        );
+        // no tokens or no channels: nothing written
+        let y2 = buf(&g, 256);
+        assert!(
+            g.q.run(|en| conv_block(
+                &g.k,
+                en,
+                (&b, 0),
+                (&b, 1024),
+                (&o, 0),
+                (&b, 2048),
+                None,
+                (&y2, 0),
+                64,
+                4,
+                0
+            ))
+            .is_ok()
+        );
+        assert!(
+            g.q.run(|en| conv_block(
+                &g.k,
+                en,
+                (&b, 0),
+                (&b, 1024),
+                (&o, 0),
+                (&b, 2048),
+                None,
+                (&y2, 0),
+                0,
+                4,
+                4
+            ))
+            .is_ok()
+        );
+        assert!(untouched(&y2, 256));
+    }
+
+    /// The kernels' `IK_MM_TILE` and `IK_CONV_MAX` are [`MM_TILE`] and
+    /// [`CONV_MAX_TAPS`], each defined once.
+    #[test]
+    fn the_kernel_tile_and_tap_caps_are_the_rust_constants() {
+        assert!(OWN.contains(&format!("#define IK_MM_TILE {MM_TILE}\n")));
+        assert!(OWN.contains(&format!("#define IK_CONV_MAX {CONV_MAX_TAPS}\n")));
+        for name in ["IK_MM_TILE", "IK_CONV_MAX", "IK_MIX_MAX"] {
+            assert_eq!(
+                OWN.matches(&format!("#define {name} ")).count(),
+                1,
+                "{name}"
+            );
+        }
+    }
+
+    /// [`matvec`], [`matvec_wide`] and [`matmul_small`] refuse an output over their
+    /// input, exactly or in part, and take disjoint sub-ranges of one buffer.
+    #[test]
+    fn dense_products_refuse_an_output_over_the_input() {
+        let Some(g) = Gpu::new() else { return };
+        let (rows, cols, tokens) = (8usize, 64usize, 3usize);
+        let (bytes, _) = weight(GGML_F32, rows, cols, 150);
+        let w = DevMat {
+            buf: shared_bytes(&g.dev, &bytes).unwrap(),
+            off: 0,
+            ty: GGML_F32,
+            cols,
+            rows,
+        };
+        let x = shared_f32(&g.dev, &vals(4096, 151)).unwrap();
+        let e = |r: Result<()>| r.unwrap_err().0;
+        let xn = tokens * cols * 4;
+        for (label, f) in [
+            (
+                "matvec",
+                matvec as fn(&Kernels, &Enc, &DevMat, At<'_>, At<'_>, usize) -> Result<()>,
+            ),
+            ("matvec_wide", matvec_wide),
+            ("matmul_small", matmul_small),
+        ] {
+            let run = |y: usize, t| g.q.run(|en| f(&g.k, en, &w, (&x, 0), (&x, y), t));
+            assert!(
+                run(xn, tokens).is_ok(),
+                "{label}: output right after the input"
+            );
+            assert!(
+                e(run(0, tokens)).contains("overlap"),
+                "{label}: output exactly at the input"
+            );
+            assert!(
+                e(run(xn - 4, tokens)).contains("overlap"),
+                "{label}: output over the input's last float"
+            );
+            assert!(
+                e(run(cols * 4, tokens)).contains("overlap"),
+                "{label}: output over the second token's input"
+            );
+            assert!(
+                run(cols * 4, 1).is_ok(),
+                "{label}: one token, output after its input"
+            );
+        }
     }
 }

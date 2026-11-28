@@ -386,14 +386,16 @@ kernel void ik_attn_decode(
 // Attention over the depth for each of the queries: RMS-normalise each of
 // the n_states states (eps), score dot(normed, q) / sqrt(hidden), softmax
 // over the states, weighted sum of the normed states, the states summed in
-// their given order. One threadgroup (256 threads) per query; at most
-// IK_MIX_MAX states (kernels.rs MIX_MAX_STATES). The exp takes precise::exp
+// their given order. One threadgroup (256 threads) per (query, token); at
+// most IK_MIX_MAX states (kernels.rs MIX_MAX_STATES). The exp takes precise::exp
 // (the library builds with fast math; its argument is never positive).
 #define IK_MIX_MAX 8
 struct IkMix {
     uint hidden;
     uint n_states;
     float eps;
+    uint state_stride;  // floats from state i to state i + 1
+    uint tokens;        // grid y; token t's state i at i * state_stride + t * hidden
 };
 
 kernel void ik_mix(
@@ -401,8 +403,8 @@ kernel void ik_mix(
     device const float *queries [[buffer(1)]],
     device float *out [[buffer(2)]],
     constant IkMix &p [[buffer(3)]],
-    uint j [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint2 tq [[threadgroup_position_in_grid]],
+    uint2 tid2 [[thread_position_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
@@ -410,9 +412,12 @@ kernel void ik_mix(
     threadgroup float dd[IK_MIX_MAX][8];
     threadgroup float inv[IK_MIX_MAX];
     threadgroup float wgt[IK_MIX_MAX];
+    const uint j = tq.x;
+    const uint tid = tid2.x;
     device const float *qj = queries + (ulong)j * p.hidden;
+    device const float *sts = states + (ulong)tq.y * p.hidden;
     for (uint i = 0; i < p.n_states; ++i) {
-        device const float *st = states + (ulong)i * p.hidden;
+        device const float *st = sts + (ulong)i * p.state_stride;
         float a = 0.0f;
         float b = 0.0f;
         for (uint c = tid; c < p.hidden; c += 256) {
@@ -457,9 +462,9 @@ kernel void ik_mix(
     for (uint c = tid; c < p.hidden; c += 256) {
         float o = 0.0f;
         for (uint i = 0; i < p.n_states; ++i) {
-            o += wgt[i] * (states[(ulong)i * p.hidden + c] * inv[i]);
+            o += wgt[i] * (sts[(ulong)i * p.state_stride + c] * inv[i]);
         }
-        out[(ulong)j * p.hidden + c] = o;
+        out[((ulong)j * p.tokens + tq.y) * p.hidden + c] = o;
     }
 }
 
@@ -1725,4 +1730,62 @@ kernel void ik_mm_bf16_v(
         }
     }
     IK_MM_TAIL
+}
+
+// t_n tokens of the causal short conv (Spec D, the batched graph), token by
+// token with ik_conv_step's arithmetic, the last n_conv - 1 raw inputs kept
+// in registers; reads hist, writes the history after the last token to
+// hist_out (which may be hist). c and y hold one row per token, dyn one row
+// of dyn_heads * n_conv taps per token. At most IK_CONV_MAX taps
+// (kernels.rs CONV_MAX_TAPS).
+#define IK_CONV_MAX 8
+struct IkConvB {
+    uint channels;
+    uint n_conv;
+    uint dyn_heads;
+    float norm;
+    uint t_n;
+};
+
+kernel void ik_conv_block(
+    device const float *c [[buffer(0)]],
+    device const float *hist [[buffer(1)]],
+    device const float *taps [[buffer(2)]],
+    device const float *dyn [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    constant IkConvB &p [[buffer(5)]],
+    device float *hist_out [[buffer(6)]],
+    uint ch [[thread_position_in_grid]])
+{
+    if (ch >= p.channels) {
+        return;
+    }
+    const uint past = p.n_conv - 1;
+    float win[IK_CONV_MAX];
+    for (uint i = 0; i < past; ++i) {
+        win[i] = hist[(ulong)i * p.channels + ch];
+    }
+    const uint dh = p.dyn_heads != 0 ? ch / (p.channels / p.dyn_heads) : 0;
+    for (uint t = 0; t < p.t_n; ++t) {
+        const float cur = c[(ulong)t * p.channels + ch];
+        float acc = 0.0f;
+        for (uint k = 0; k < p.n_conv; ++k) {
+            const float v = k == past ? cur : win[k];
+            acc += taps[(ulong)ch * p.n_conv + k] * v;
+        }
+        if (p.dyn_heads != 0) {
+            device const float *dt = dyn + (ulong)t * p.dyn_heads * p.n_conv;
+            for (uint lag = 0; lag < p.n_conv; ++lag) {
+                const uint at = past - lag;
+                const float v = at == past ? cur : win[at];
+                acc += dt[dh * p.n_conv + lag] * v;
+            }
+        }
+        y[(ulong)t * p.channels + ch] = (cur + acc) / p.norm;
+        for (uint i = 0; i + 1 < past; ++i) { win[i] = win[i + 1]; }
+        if (past > 0) {
+            win[past - 1] = cur;
+        }
+    }
+    for (uint i = 0; i < past; ++i) { hist_out[(ulong)i * p.channels + ch] = win[i]; }
 }
