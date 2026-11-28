@@ -155,6 +155,15 @@ pub fn flint_syntax_reminder() -> &'static str {
     )
 }
 
+/// The short Inkling tool-call reminder.
+#[must_use]
+pub fn inkling_syntax_reminder() -> &'static str {
+    concat!(
+        "Call a tool with your tool-call message: the tool's name, then one JSON object ",
+        "holding its arguments by name. Strings are JSON strings; numbers and booleans are not quoted.\n",
+    )
+}
+
 /// [`IN_THINK_PROHIBITION`] for Gemma, whose thinking block closes with `<channel|>`.
 pub const GEMMA_IN_THINK_PROHIBITION: &str =
     "Tool calls are only run outside the thinking block: close it with <channel|> first.";
@@ -207,13 +216,16 @@ Use read raw=true only when you need plain file text without line numbers.\n\n";
 /// `tools.editUpto` decides when set. Unset, it follows the C, which made
 /// `[upto]` opt-in (`--edit-upto`, upstream `b030961`) because the V4 Flash
 /// checkpoint struggles with anchored edits: off for the DSML and Qwen
-/// dialects. Gemma's and Flint's prompts are plank's own and keep the anchor.
+/// dialects. Gemma's, Flint's and Inkling's prompts are plank's own and keep the anchor.
 #[must_use]
 pub fn edit_upto(syntax: ToolSyntax) -> bool {
     crate::settings::active()
         .tools
         .edit_upto
-        .unwrap_or(matches!(syntax, ToolSyntax::Gemma | ToolSyntax::Flint))
+        .unwrap_or(matches!(
+            syntax,
+            ToolSyntax::Gemma | ToolSyntax::Flint | ToolSyntax::Inkling
+        ))
 }
 
 /// The editing section for the chosen variant.
@@ -693,6 +705,17 @@ fn build_tools_prompt_parts_with_wasm(
     // `FlintFamily` to lift into the template's own tools turn.
     if syntax == ToolSyntax::Flint {
         return build_flint_tools_prompt_parts(
+            profile_prompt_source(),
+            mcp_servers,
+            wasm_tools,
+            parity,
+            gpu_suspend,
+        );
+    }
+    // Inkling takes the same fenced one-line-per-tool block under its own
+    // fence; `InklingFamily` turns the lines into the template's array.
+    if syntax == ToolSyntax::Inkling {
+        return build_inkling_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
@@ -1253,6 +1276,41 @@ fn build_flint_tools_prompt_parts(
     parity: bool,
     gpu_suspend: bool,
 ) -> (String, usize) {
+    build_fenced_tools_prompt_parts(
+        &FencedDialect {
+            syntax: ToolSyntax::Flint,
+            prose: flint_prose,
+            open: FLINT_TOOLS_OPEN,
+            close: FLINT_TOOLS_CLOSE,
+        },
+        profile,
+        mcp_servers,
+        wasm_tools,
+        parity,
+        gpu_suspend,
+    )
+}
+
+/// What differs between the fenced native dialects' tools prompts: Flint's
+/// and Inkling's share [`build_fenced_tools_prompt_parts`], so the bytes of
+/// each can only differ where these say so.
+struct FencedDialect {
+    syntax: ToolSyntax,
+    prose: fn() -> String,
+    open: &'static str,
+    close: &'static str,
+}
+
+/// The shared body of [`build_flint_tools_prompt_parts`] and
+/// [`build_inkling_tools_prompt_parts`].
+fn build_fenced_tools_prompt_parts(
+    dialect: &FencedDialect,
+    profile: Option<(&str, &crate::profile::ProfileSpec)>,
+    mcp_servers: &[crate::tools::mcp::McpServer],
+    wasm_tools: &[&crate::wasmreg::WasmTool],
+    parity: bool,
+    gpu_suspend: bool,
+) -> (String, usize) {
     let all_builtins = || {
         parse_builtin_tool_schemas()
             .into_iter()
@@ -1262,7 +1320,7 @@ fn build_flint_tools_prompt_parts(
         if let Some((text, spec)) = profile {
             let mut text = text.to_string();
             if spec.builtin_enabled("bash") {
-                append_bash_notes(&mut text, ToolSyntax::Flint, gpu_suspend);
+                append_bash_notes(&mut text, dialect.syntax, gpu_suspend);
             }
             (
                 compose_flint_profile_prompt(&text, parity),
@@ -1271,8 +1329,8 @@ fn build_flint_tools_prompt_parts(
                     .collect(),
             )
         } else {
-            let mut out = flint_prose();
-            append_bash_notes(&mut out, ToolSyntax::Flint, gpu_suspend);
+            let mut out = (dialect.prose)();
+            append_bash_notes(&mut out, dialect.syntax, gpu_suspend);
             if parity {
                 if !out.ends_with('\n') {
                     out.push('\n');
@@ -1282,7 +1340,7 @@ fn build_flint_tools_prompt_parts(
             }
             (out, all_builtins().collect())
         };
-    out.push_str(FLINT_TOOLS_OPEN);
+    out.push_str(dialect.open);
     for spec in &builtins {
         out.push_str(&flint_function_json(spec));
         out.push('\n');
@@ -1306,7 +1364,7 @@ fn build_flint_tools_prompt_parts(
         out.push_str(&flint_function_json(&spec));
         out.push('\n');
     }
-    out.push_str(FLINT_TOOLS_CLOSE);
+    out.push_str(dialect.close);
     let mut instructions = String::new();
     crate::tools::mcp::append_server_instructions(&mut instructions, mcp_servers);
     if !instructions.is_empty() {
@@ -1314,6 +1372,55 @@ fn build_flint_tools_prompt_parts(
         out.push_str(&instructions);
     }
     (out, trusted_len)
+}
+
+/// Opens the plank-internal fence around Inkling's tool lines, read by
+/// `InklingFamily` the way `FlintFamily` reads [`FLINT_TOOLS_OPEN`].
+pub const INKLING_TOOLS_OPEN: &str = "\n<!-- plank:inkling-tools -->\n";
+
+/// Closes the fence [`INKLING_TOOLS_OPEN`] opens.
+pub const INKLING_TOOLS_CLOSE: &str = "\n<!-- /plank:inkling-tools -->";
+
+/// The anchored-edit example of [`TOOLS_PROMPT_EDIT_LINE`], as an Inkling
+/// call: the tool name and its JSON arguments, same file and values as
+/// [`FLINT_EDIT_EXAMPLE`].
+const INKLING_EDIT_EXAMPLE: &str = concat!(
+    "Example anchored edit:\n",
+    "edit with arguments ",
+    r#"{"path": "/tmp/example.c", "old": "static int parse(void) {\n    int ok = 0;\n[upto]\n    return ok;\n}", "new": "static int parse(void) {\n    return parse_impl();\n}"}"#,
+    "\n",
+);
+
+/// plank's prose for an Inkling model: the shared native text with the
+/// anchored-edit example as a name and a JSON object.
+fn inkling_prose() -> String {
+    native_prose(ToolSyntax::Inkling, INKLING_EDIT_EXAMPLE)
+}
+
+/// Builds the Inkling tools prompt and its trusted length: the Flint
+/// builder's shape (prose, then one [`flint_function_json`] line per tool
+/// inside the fence, trusted span ending after the builtins), with Inkling's
+/// prose and fence.
+fn build_inkling_tools_prompt_parts(
+    profile: Option<(&str, &crate::profile::ProfileSpec)>,
+    mcp_servers: &[crate::tools::mcp::McpServer],
+    wasm_tools: &[&crate::wasmreg::WasmTool],
+    parity: bool,
+    gpu_suspend: bool,
+) -> (String, usize) {
+    build_fenced_tools_prompt_parts(
+        &FencedDialect {
+            syntax: ToolSyntax::Inkling,
+            prose: inkling_prose,
+            open: INKLING_TOOLS_OPEN,
+            close: INKLING_TOOLS_CLOSE,
+        },
+        profile,
+        mcp_servers,
+        wasm_tools,
+        parity,
+        gpu_suspend,
+    )
 }
 
 /// Composes a profile's prompt for a Flint model, as
@@ -1772,6 +1879,11 @@ const GPU_SUSPEND_EXAMPLE_GEMMA: &str =
 const GPU_SUSPEND_EXAMPLE_FLINT: &str =
     "<arg_key>suspend_model</arg_key><arg_value>true</arg_value>\n";
 
+/// The `suspend_model` argument as an Inkling call spells it: the whole
+/// call, a tool name and its JSON object.
+const GPU_SUSPEND_EXAMPLE_INKLING: &str =
+    "bash with arguments {\"command\": \"$COMMAND\", \"suspend_model\": true}\n";
+
 /// What the model is told when `tools.shell` is PowerShell: the trained
 /// prompt says `bash` runs a POSIX shell, and nothing else would correct it.
 /// Appended only then, so the default prompt (and `tests/c_parity.rs`) is
@@ -1823,7 +1935,10 @@ fn append_gpu_suspend_note(out: &mut String, syntax: ToolSyntax) {
     out.push_str(match syntax {
         ToolSyntax::Qwen => GPU_SUSPEND_EXAMPLE_QWEN,
         ToolSyntax::Gemma => GPU_SUSPEND_EXAMPLE_GEMMA,
-        ToolSyntax::Flint | ToolSyntax::Inkling => GPU_SUSPEND_EXAMPLE_FLINT,
+        ToolSyntax::Flint => GPU_SUSPEND_EXAMPLE_FLINT,
+        // Deliberate: Inkling's native tool format is translated to and from
+        // Flint's stanza at the family boundary, but its prompt shows its own.
+        ToolSyntax::Inkling => GPU_SUSPEND_EXAMPLE_INKLING,
         ToolSyntax::Dsml | ToolSyntax::Dsml41 => GPU_SUSPEND_EXAMPLE_DSML,
     });
 }
@@ -2665,7 +2780,9 @@ pub fn build_short_system_prompt_reminder(
     let mut out = String::from("\n\n[System prompt reminder follows.]\n");
     out.push_str(match syntax {
         ToolSyntax::Qwen => qwen_syntax_reminder(),
-        ToolSyntax::Flint | ToolSyntax::Inkling => flint_syntax_reminder(),
+        ToolSyntax::Flint => flint_syntax_reminder(),
+        // Deliberate: its own reminder; the model never sees Flint's stanza.
+        ToolSyntax::Inkling => inkling_syntax_reminder(),
         ToolSyntax::Dsml => dsml_syntax_reminder(),
         ToolSyntax::Dsml41 => dsml41_syntax_reminder(),
         ToolSyntax::Gemma => gemma_syntax_reminder(),
@@ -4686,6 +4803,84 @@ mod tests {
     #[test]
     fn edit_upto_defaults_on_for_flint() {
         assert!(edit_upto(ToolSyntax::Flint));
+    }
+
+    #[test]
+    fn the_inkling_prompt_fences_its_tools_and_spells_no_other_dialect() {
+        let (text, trusted) =
+            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Inkling, false);
+        let open = text.find(INKLING_TOOLS_OPEN).expect("the fence opens");
+        let close = text.find(INKLING_TOOLS_CLOSE).expect("the fence closes");
+        assert!(open < close);
+        assert!(trusted <= text.len());
+        // every fenced line is one JSON object naming a function
+        let body = &text[open + INKLING_TOOLS_OPEN.len()..close];
+        let mut names = Vec::new();
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).expect(line);
+            let f = v.get("function").unwrap_or(&v);
+            names.push(f["name"].as_str().expect("a name").to_string());
+        }
+        for tool in ["bash", "read", "edit", "write"] {
+            assert!(names.iter().any(|n| n == tool), "{tool} in {names:?}");
+        }
+        // no tag syntax of another family reaches the model
+        for foreign in [
+            "<tool_call>",
+            "<arg_key>",
+            "DSML",
+            "<|tool_call>",
+            "<function=",
+            "<think>",
+        ] {
+            assert!(!text.contains(foreign), "{foreign}");
+        }
+        // and no control token of its own, so nothing needs a trusted prefix
+        assert!(!text.contains("<|"));
+        assert!(
+            text.contains("\"old\""),
+            "the anchored edit example shows its arguments as JSON"
+        );
+    }
+
+    /// The exact bytes the model reads for the three Inkling-specific texts.
+    #[test]
+    fn the_inkling_texts_are_byte_exact() {
+        assert_eq!(
+            inkling_syntax_reminder(),
+            "Call a tool with your tool-call message: the tool's name, then one JSON object holding its arguments by name. Strings are JSON strings; numbers and booleans are not quoted.\n"
+        );
+        assert_eq!(INKLING_TOOLS_OPEN, "\n<!-- plank:inkling-tools -->\n");
+        assert_eq!(INKLING_TOOLS_CLOSE, "\n<!-- /plank:inkling-tools -->");
+        let text = build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Inkling, true).0;
+        assert!(text.contains(concat!(
+            "Example anchored edit:\n",
+            "edit with arguments {\"path\": \"/tmp/example.c\", ",
+            "\"old\": \"static int parse(void) {\\n    int ok = 0;\\n[upto]\\n    return ok;\\n}\", ",
+            "\"new\": \"static int parse(void) {\\n    return parse_impl();\\n}\"}\n",
+        )));
+        assert!(text.contains(&format!(
+            "{GPU_SUSPEND_NOTE}bash with arguments {{\"command\": \"$COMMAND\", \"suspend_model\": true}}\n"
+        )));
+        assert!(text.contains(&flint_guidance()));
+    }
+
+    /// `blob_family` reads the family from the engine's reported model name,
+    /// so an Inkling engine's name must keep this prefix.
+    #[test]
+    fn an_inkling_model_name_selects_the_inkling_syntax() {
+        for name in ["Inkling 2 Mini", "Inkling"] {
+            assert_eq!(ToolSyntax::for_model_name(name), ToolSyntax::Inkling);
+        }
+    }
+
+    #[test]
+    fn inkling_keeps_the_upto_anchor_and_has_its_own_reminder() {
+        assert!(edit_upto(ToolSyntax::Inkling));
+        let r = inkling_syntax_reminder();
+        assert!(r.contains("JSON") && !r.contains("<tool_call>") && !r.contains("<|"));
+        let short = build_short_system_prompt_reminder(&[], ToolSyntax::Inkling);
+        assert!(short.contains(r));
     }
 
     #[test]

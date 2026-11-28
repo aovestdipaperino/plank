@@ -650,15 +650,22 @@ fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax)
         ),
         // Flint's template deletes `<think>` and `</think>` from tool and user
         // text, so its wording names neither tag (nor DSML, which it never
-        // speaks).
-        PassError::InThink if syntax == sysprompt::ToolSyntax::Flint => format!(
-            concat!(
-                "Tool error: {}\n",
-                "The tool call was not run. End your thinking, ",
-                "then emit the same call again.\n",
-            ),
-            sysprompt::FLINT_IN_THINK_LINE
-        ),
+        // speaks). Inkling reuses it: its wording names no tag either.
+        PassError::InThink
+            if matches!(
+                syntax,
+                sysprompt::ToolSyntax::Flint | sysprompt::ToolSyntax::Inkling
+            ) =>
+        {
+            format!(
+                concat!(
+                    "Tool error: {}\n",
+                    "The tool call was not run. End your thinking, ",
+                    "then emit the same call again.\n",
+                ),
+                sysprompt::FLINT_IN_THINK_LINE
+            )
+        }
         PassError::InThink => format!(
             concat!(
                 "Tool error: {}\n",
@@ -695,8 +702,10 @@ fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax)
                 "Tool error: invalid Flint tool call: {err}\n{}",
                 sysprompt::flint_syntax_reminder()
             ),
-            // Temporary: Task 8 gives Inkling its own reminder text.
-            sysprompt::ToolSyntax::Inkling => format!("Tool error: invalid tool call: {err}\n"),
+            sysprompt::ToolSyntax::Inkling => format!(
+                "Tool error: invalid tool call: {err}\n{}",
+                sysprompt::inkling_syntax_reminder()
+            ),
         },
     }
 }
@@ -36335,6 +36344,29 @@ mod tests {
         assert!(p.contains("<|tool_call>call:"), "{p}");
         let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Gemma);
         assert!(t.contains("<channel|>") && !t.contains("</think>"), "{t}");
+    }
+
+    #[test]
+    fn inkling_tool_errors_name_no_tag_of_another_dialect() {
+        let t = tool_error_payload(
+            PassError::InThink,
+            "",
+            crate::sysprompt::ToolSyntax::Inkling,
+        );
+        assert!(
+            t.starts_with("Tool error:") && !t.contains("</think>") && !t.contains("<channel|>")
+        );
+        assert!(t.contains(crate::sysprompt::FLINT_IN_THINK_LINE));
+        assert!(t.ends_with(
+            "The tool call was not run. End your thinking, then emit the same call again.\n"
+        ));
+        let p = tool_error_payload(
+            PassError::Dsml,
+            "junk",
+            crate::sysprompt::ToolSyntax::Inkling,
+        );
+        assert!(p.starts_with("Tool error: invalid tool call: junk\n"));
+        assert!(p.contains(crate::sysprompt::inkling_syntax_reminder()));
     }
 
     /// Flint's template deletes `<think>` and `</think>` from tool text, so
