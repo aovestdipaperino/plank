@@ -4,10 +4,12 @@
 //! Inkling 2 behind [`NativeEngine`](crate::nativeengine::NativeEngine), over
 //! `crates/inkling-engine`.
 //!
-//! This half is the KV-facing one: [`InklingSession`] puts one engine
-//! sequence behind [`NativeSession`]. It is generic over [`InklingSeq`], so
-//! the engine's owned session runs it on Metal while a scripted fake runs
-//! every rule below in `cargo test --lib`, with no model and on any platform.
+//! Two halves. [`InklingSession`] is the KV-facing one: it puts one engine
+//! sequence behind [`NativeSession`]. [`InklingFamily`] is the text-facing
+//! one: the template's sections, the reply's blocks and the translation of
+//! its tool calls. Both are generic over [`InklingSeq`], so the engine's owned
+//! session runs them on Metal while a scripted fake runs every rule below in
+//! `cargo test --lib`, with no model and on any platform.
 //!
 //! Unlike gemma-engine's session, the engine's is fallible where the trait is
 //! not, and keeps state a failure can corrupt:
@@ -27,13 +29,23 @@
 //! an empty one, so the transcript is prefilled again from the start on the
 //! next pass. The token mirror always equals what the sequence holds.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 
+use flint_engine::file::GgufFile;
+use flint_engine::gguf::{Header, Value};
 use gemma_engine::Device;
+use gemma_engine::template::{Kind, split_tool_results};
+use inkling_engine::chat::{self, ChatIds, Effort, Piece, ReplyReader};
+use inkling_engine::config::InklingConfig;
+use inkling_engine::tokenizer::InklingTokenizer;
+use serde_json::{Map, Value as Json};
+use trace_stream::flint::FlintParser;
 
-use crate::engine::{EngineError, kv_debug};
-use crate::nativeengine::NativeSession;
+use crate::engine::{EngineError, ThinkMode, Utf8Stream, kv_debug};
+use crate::nativeengine::{NativeFamily, NativeSession};
+use crate::sysprompt::{INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN};
 
 /// One Inkling sequence as the adapter needs it: the engine's owned session
 /// on Metal, a scripted fake in tests.
@@ -96,10 +108,8 @@ pub trait InklingSeq: Send + std::fmt::Debug + Sized + 'static {
 pub struct InklingShared<H> {
     pub(crate) handle: Arc<H>,
     /// The context sessions open with (already clamped to the trained one).
-    #[expect(dead_code, reason = "read by the Inkling family (Tasks 10 and 11)")]
     pub(crate) ctx: usize,
     /// K/V plus conv checkpoints, bytes per position.
-    #[expect(dead_code, reason = "read by the Inkling family (Tasks 10 and 11)")]
     pub(crate) bytes_per_position: usize,
 }
 
@@ -141,10 +151,6 @@ impl<S: InklingSeq> InklingSession<S> {
     ///
     /// # Errors
     /// When the sequence cannot be opened.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called by the Inkling family (Task 10)")
-    )]
     pub(crate) fn open(
         shared: &Arc<InklingShared<S::Handle>>,
         ctx: usize,
@@ -343,6 +349,596 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
                 Err(failure(&e, reset))
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The family: template, thinking and stream translation.
+// ---------------------------------------------------------------------------
+
+/// Opens a reasoning block in the text form of a reply.
+const THINK_OPEN: &str = "<think>";
+/// Closes it.
+const THINK_CLOSE: &str = "</think>";
+/// Opens a tool call in the text form of a reply (Flint's stanza).
+const CALL_OPEN: &str = "<tool_call>";
+/// Closes it.
+const CALL_CLOSE: &str = "</tool_call>";
+
+/// The template's `reasoning_effort` for plank's reasoning level: `Off` is
+/// `none`, `Low` is `low`, `Medium` and an explicit level (which only
+/// `DeepSeek` V4.1 understands) are `medium`, `Max` is `max`. The template's
+/// own default is `high`; plank's default level is `Medium`.
+pub(crate) fn effort_of(mode: ThinkMode) -> Effort {
+    match mode {
+        ThinkMode::Off => Effort::None,
+        ThinkMode::Low => Effort::Low,
+        ThinkMode::Medium | ThinkMode::Level(_) => Effort::Medium,
+        ThinkMode::Max => Effort::Max,
+    }
+}
+
+/// Bytes of state one position takes: K and V of every cache slot in f32,
+/// plus a share of the conv checkpoint the session keeps every 64 positions.
+pub(crate) fn bytes_per_position(c: &InklingConfig) -> usize {
+    let kv = c.slots * 2 * c.kv_heads * c.head_dim * 4;
+    let conv_widths: usize = inkling_engine::state::stream_widths(c).iter().sum();
+    let checkpoint = conv_widths * c.conv_len.saturating_sub(1) * c.slots * 4;
+    kv + checkpoint / 64
+}
+
+/// The tools fence in a system text: the prose before
+/// [`INKLING_TOOLS_OPEN`], the non-empty lines up to the first
+/// [`INKLING_TOOLS_CLOSE`] after it, and everything after that close. Both
+/// cuts take the *first* marker, because the text after the close (MCP server
+/// instructions, a user prompt) is not plank's and may spell either. `None`
+/// without a whole fence.
+fn split_fence(text: &str) -> Option<(&str, Vec<&str>, &str)> {
+    let open = text.find(INKLING_TOOLS_OPEN)?;
+    let body = open + INKLING_TOOLS_OPEN.len();
+    let close = body + text[body..].find(INKLING_TOOLS_CLOSE)?;
+    let lines = text[body..close]
+        .lines()
+        .filter(|l| !l.is_empty())
+        .collect();
+    Some((
+        &text[..open],
+        lines,
+        &text[close + INKLING_TOOLS_CLOSE.len()..],
+    ))
+}
+
+/// The template's one `tool_declare` message for the fenced lines. A line
+/// that is not JSON, or names no tool, is skipped (and logged); `None` when no
+/// line is left, as the template writes no declaration for an empty `tools`.
+/// The spec of each tool is the template's: `type` `function`, `description`
+/// `""` and `parameters` `{}` by default, keys sorted at every depth
+/// ([`chat::tool_specs_json`]).
+fn tool_declaration(lines: &[&str]) -> Option<Vec<Piece>> {
+    let mut tools = Vec::with_capacity(lines.len());
+    for line in lines {
+        match serde_json::from_str::<Json>(line) {
+            Ok(v)
+                if v.get("function")
+                    .unwrap_or(&v)
+                    .get("name")
+                    .is_some_and(Json::is_string) =>
+            {
+                tools.push(v);
+            }
+            Ok(_) => kv_debug(|| format!("inkling: a fenced tool line names no tool: {line}")),
+            Err(e) => kv_debug(|| format!("inkling: a fenced tool line is not JSON ({e}): {line}")),
+        }
+    }
+    if tools.is_empty() {
+        return None;
+    }
+    chat::tool_declare_value(&tools)
+        .map_err(|e| kv_debug(|| format!("inkling: the tool declaration failed: {e}")))
+        .ok()
+}
+
+/// One section as template pieces, as `chat_template` renders the messages
+/// it holds. The template writes the tools declaration first of all, then
+/// every system message, then the effort message right before the first other
+/// message, so:
+///
+/// - a section that follows a reply closes the model's turn first (the
+///   template ends each assistant message with `<|content_model_end_sampling|>`,
+///   which generation stops at and never records);
+/// - the first section that is not a system one carries the effort message;
+/// - a system text holding the tools fence becomes the one declaration of the
+///   fenced lines, then one system message of the prose and the text after the
+///   fence (the fence itself never reaches the prompt as text).
+pub(crate) fn sections(kind: Kind, text: &str, prev: Option<Kind>, effort: Effort) -> Vec<Piece> {
+    let mut out = Vec::new();
+    if prev == Some(Kind::Assistant) && kind != Kind::Assistant {
+        out.push(Piece::Control(chat::END_SAMPLING));
+    }
+    if kind != Kind::System && matches!(prev, None | Some(Kind::System)) {
+        out.extend(chat::effort_message(effort));
+    }
+    match kind {
+        Kind::System => {
+            if let Some((prose, lines, rest)) = split_fence(text) {
+                out.extend(tool_declaration(&lines).unwrap_or_default());
+                out.extend(chat::system_message(&format!("{prose}{rest}")));
+            } else {
+                out.extend(chat::system_message(text));
+            }
+        }
+        Kind::User => out.extend(chat::user_message(text)),
+        Kind::ToolResult => {
+            let results = split_tool_results(text);
+            if results.is_empty() {
+                out.extend(chat::user_message(text));
+            }
+            for (name, body) in &results {
+                out.extend(chat::tool_message(name, body));
+            }
+        }
+        Kind::Assistant => out.extend(assistant_pieces(text)),
+    }
+    out
+}
+
+/// A tool call's value as the template renders it: a value that parses as
+/// JSON and is not a string is written as that JSON, anything else as a JSON
+/// string of its text. (So a string argument that spells a number comes back
+/// as the number: the text form cannot tell them apart, as plank's own
+/// parser cannot.)
+///
+/// The canonical form sorts nested keys. The template renders argument values
+/// with `tojson` and no `sort_keys` (only `dictsort` of the top level), and
+/// whether a real renderer then writes nested keys sorted is the one point
+/// this was not checked against one; the top level and the declarations are
+/// confirmed.
+fn rendered_value(raw: &str) -> String {
+    match serde_json::from_str::<Json>(raw) {
+        Ok(v) if !v.is_string() => chat::canonical_json(&v),
+        _ => chat::canonical_json(&Json::String(raw.to_owned())),
+    }
+}
+
+/// The blocks of a reply from its text form: `<think>R</think>` is a
+/// reasoning block, a `<tool_call>` stanza is a tool call (parsed with
+/// Flint's parser, so plank's own tool-call reading is the one reading), and
+/// any other run is an answer block. An unclosed `<think>` runs to the end; a
+/// stanza that is unclosed or does not parse is kept as answer text, so
+/// nothing the model wrote is dropped. A reply with no text at all is the
+/// template's empty answer block, never no ids, which the span bookkeeping
+/// could not tell from a span that was never rendered.
+///
+/// The text form is lossy by design: `<think>` and `<tool_call>` spelled
+/// inside an answer read back as blocks.
+pub(crate) fn assistant_pieces(text: &str) -> Vec<Piece> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(THINK_OPEN) {
+            let (body, tail) = after.split_once(THINK_CLOSE).unwrap_or((after, ""));
+            out.extend(chat::thinking_block(body));
+            rest = tail;
+        } else if rest.starts_with(CALL_OPEN) {
+            let Some(end) = rest.find(CALL_CLOSE).map(|i| i + CALL_CLOSE.len()) else {
+                out.extend(chat::text_block(rest));
+                break;
+            };
+            let (stanza, tail) = rest.split_at(end);
+            match parse_stanza(stanza) {
+                Some((name, args)) => out.extend(chat::tool_call_block(&name, &args)),
+                None => out.extend(chat::text_block(stanza)),
+            }
+            rest = tail;
+        } else {
+            let next = [THINK_OPEN, CALL_OPEN]
+                .iter()
+                .filter_map(|m| rest.find(m))
+                .min()
+                .unwrap_or(rest.len());
+            let (run, tail) = rest.split_at(next);
+            out.extend(chat::text_block(run));
+            rest = tail;
+        }
+    }
+    if out.is_empty() {
+        out.extend(chat::text_block(""));
+    }
+    out
+}
+
+/// One stanza as the tool's name and its arguments, each value already
+/// rendered ([`rendered_value`]); `None` when it is not exactly one call.
+fn parse_stanza(stanza: &str) -> Option<(String, Vec<(String, String)>)> {
+    let mut parser = FlintParser::new();
+    parser.feed(stanza.as_bytes());
+    parser.finish();
+    let [call] = parser.calls() else {
+        return None;
+    };
+    if parser.error().is_some() {
+        return None;
+    }
+    let args = call
+        .args
+        .iter()
+        .map(|a| (a.name.clone(), rendered_value(&a.value)))
+        .collect();
+    Some((call.name.clone(), args))
+}
+
+/// The tool a block calls and its arguments in key order, from the block's
+/// header text and its JSON body; `None` when the body is not a call.
+///
+/// The template writes `{"name":NAME,"args":{...}}`, but plank's prompt shows
+/// the model a name and a JSON object of arguments, so both are read:
+///
+/// - an object of exactly `name` (equal to the header, or the header is
+///   empty) and `args` is the wrapped form, and `args` must be an object or
+///   null;
+/// - any other object is the arguments themselves (so a tool whose only two
+///   arguments are `name` and `args` must put the tool's own name in `name`
+///   to be misread, which none does);
+/// - no body at all, or `null`, is no arguments, as the template treats null
+///   and empty arguments as `{}`.
+///
+/// A string, number, boolean or array (the template rejects them), JSON that
+/// does not parse and a call with no name are not calls.
+fn tool_call_of(header: &str, body: &[u8]) -> Option<(String, Vec<(String, Json)>)> {
+    let header = header.trim();
+    let text = std::str::from_utf8(body).ok()?.trim();
+    let value: Json = if text.is_empty() {
+        Json::Null
+    } else {
+        serde_json::from_str(text).ok()?
+    };
+    let (name, args): (String, Map<String, Json>) = match value {
+        Json::Null => (header.to_owned(), Map::new()),
+        Json::Object(mut o) => {
+            let named = o.get("name").and_then(Json::as_str).map(str::to_owned);
+            let wrapped = o.len() == 2
+                && o.contains_key("args")
+                && named
+                    .as_deref()
+                    .is_some_and(|n| header.is_empty() || n == header);
+            if wrapped {
+                let name = if header.is_empty() {
+                    named.unwrap_or_default()
+                } else {
+                    header.to_owned()
+                };
+                match o.remove("args") {
+                    Some(Json::Object(a)) => (name, a),
+                    Some(Json::Null) => (name, Map::new()),
+                    _ => return None,
+                }
+            } else {
+                (header.to_owned(), o)
+            }
+        }
+        _ => return None,
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let mut args: Vec<(String, Json)> = args.into_iter().collect();
+    args.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    Some((name, args))
+}
+
+/// A tool block as plank's text stanza (the Flint form the existing parser
+/// reads): a string value raw, any other value as canonical JSON. A block that
+/// is not a call is passed on as `<tool_call>NAME` + its raw body +
+/// `</tool_call>`, which the parser rejects or reads as a call to a tool that
+/// does not exist, so the model is told rather than the block dropped.
+fn stanza(header: &[u8], body: &[u8]) -> String {
+    let header = String::from_utf8_lossy(header);
+    let Some((name, args)) = tool_call_of(&header, body) else {
+        return format!(
+            "{CALL_OPEN}{}{}{CALL_CLOSE}",
+            header.trim(),
+            String::from_utf8_lossy(body)
+        );
+    };
+    let mut out = format!("{CALL_OPEN}{name}");
+    for (key, value) in args {
+        let value = match value {
+            Json::String(s) => s,
+            other => chat::canonical_json(&other),
+        };
+        let _ = write!(
+            out,
+            "<arg_key>{key}</arg_key><arg_value>{value}</arg_value>"
+        );
+    }
+    out.push_str(CALL_CLOSE);
+    out
+}
+
+/// Per-reply stream state: the engine's block reader plus what a tool block
+/// has collected so far.
+#[derive(Debug, Default)]
+pub struct InklingTranslator {
+    reader: Option<ReplyReader>,
+    /// Bytes of the header text of the open block (a tool's name).
+    header: Vec<u8>,
+    /// `Some` while inside a tool block: its JSON so far.
+    tool: Option<Vec<u8>>,
+    /// Whether the open block is a thinking block.
+    thinking: bool,
+}
+
+impl InklingTranslator {
+    /// The text a block's end adds: `</think>` for a reasoning block, the
+    /// stanza for a tool block, nothing for an answer.
+    fn end_block(&mut self) -> String {
+        if self.thinking {
+            self.thinking = false;
+            THINK_CLOSE.to_owned()
+        } else if let Some(json) = self.tool.take() {
+            stanza(&self.header, &json)
+        } else {
+            String::new()
+        }
+    }
+}
+
+/// `value` as a non-negative integer.
+fn uint_of(value: &Value) -> Option<usize> {
+    match value {
+        Value::U8(n) => Some(usize::from(*n)),
+        Value::U16(n) => Some(usize::from(*n)),
+        Value::U32(n) => usize::try_from(*n).ok(),
+        Value::U64(n) => usize::try_from(*n).ok(),
+        Value::I8(n) => usize::try_from(*n).ok(),
+        Value::I16(n) => usize::try_from(*n).ok(),
+        Value::I32(n) => usize::try_from(*n).ok(),
+        Value::I64(n) => usize::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// `general.name` when it names an Inkling model, else `"Inkling"`: the
+/// tool-syntax lookup and the KV family tag key on that prefix.
+fn name_of(h: &Header) -> String {
+    match h.get("general.name") {
+        Some(Value::Str(s)) if s.starts_with("Inkling") => s.clone(),
+        _ => "Inkling".to_owned(),
+    }
+}
+
+/// `general.sampling.top_k`, 0 when absent or not a non-negative integer.
+fn top_k_of(h: &Header) -> usize {
+    h.get("general.sampling.top_k")
+        .and_then(uint_of)
+        .unwrap_or(0)
+}
+
+/// Inkling 2's part of [`NativeEngine`](crate::nativeengine::NativeEngine):
+/// its tokenizer, template and stream.
+#[derive(Debug)]
+pub struct InklingFamily<S: InklingSeq> {
+    pub(crate) tok: InklingTokenizer,
+    pub(crate) ids: ChatIds,
+    /// `<|content_invoke_tool_json|>`, when the vocabulary has it.
+    invoke_json: Option<u32>,
+    name: String,
+    top_k: usize,
+    /// The template's reasoning effort, from the level plank last told us.
+    effort: Effort,
+    /// [`Engine::kv_truncates_exactly`](crate::engine::Engine::kv_truncates_exactly)
+    /// for this engine.
+    pub(crate) exact: bool,
+    _seq: std::marker::PhantomData<fn() -> S>,
+}
+
+impl<S: InklingSeq> InklingFamily<S> {
+    /// The ids of `pieces`: a control piece is its token (a marker the
+    /// vocabulary lacks is skipped and logged; `open` already refused a
+    /// vocabulary without the six the chat needs), a text piece is encoded as
+    /// plain text, so no text can spell a control token. An empty text piece
+    /// is no ids.
+    pub(crate) fn encode(&self, pieces: &[Piece]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for piece in pieces {
+            match piece {
+                Piece::Control(s) => match self.tok.control_id(s) {
+                    Some(id) => out.push(id),
+                    None => kv_debug(|| format!("inkling: the vocabulary has no {s}")),
+                },
+                Piece::Text(t) => out.extend(self.tok.encode(t)),
+            }
+        }
+        out
+    }
+}
+
+impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
+    type Model = InklingShared<S::Handle>;
+    type Session = InklingSession<S>;
+    type Translator = InklingTranslator;
+    const LABEL: &'static str = "inkling";
+    const SUPPORTS_CUDA: bool = false;
+
+    fn open(
+        path: &Path,
+        device: &Device,
+        cap: usize,
+    ) -> Result<(Arc<Self::Model>, Self), EngineError> {
+        let file = GgufFile::open(path)
+            .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?;
+        let cfg = InklingConfig::from_header(&file.header)
+            .map_err(|e| EngineError::new(e.to_string()))?;
+        let tok = InklingTokenizer::from_header(&file.header)
+            .map_err(|e| EngineError::new(e.to_string()))?;
+        let ids = ChatIds::resolve(|s| tok.control_id(s)).map_err(EngineError::new)?;
+        let handle = S::load(path, device)?;
+        let shared = Arc::new(InklingShared {
+            handle,
+            ctx: cap.min(cfg.context_length).max(1),
+            bytes_per_position: bytes_per_position(&cfg),
+        });
+        let family = Self {
+            invoke_json: tok.control_id(chat::CONTENT_INVOKE_TOOL_JSON),
+            tok,
+            ids,
+            name: name_of(&file.header),
+            top_k: top_k_of(&file.header),
+            // The engine is never told the initial level (it starts at the
+            // default), so the family does.
+            effort: effort_of(ThinkMode::default()),
+            exact: true,
+            _seq: std::marker::PhantomData,
+        };
+        Ok((shared, family))
+    }
+
+    fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
+        let file = GgufFile::open(path)
+            .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?;
+        let cfg = InklingConfig::from_header(&file.header)
+            .map_err(|e| EngineError::new(e.to_string()))?;
+        Ok((cfg.context_length, bytes_per_position(&cfg)))
+    }
+
+    fn kv_bytes_per_token(model: &Self::Model) -> usize {
+        model.bytes_per_position
+    }
+
+    fn context_length(model: &Self::Model) -> usize {
+        model.ctx
+    }
+
+    fn session(model: &Arc<Self::Model>, ctx: usize) -> Result<Self::Session, EngineError> {
+        InklingSession::open(model, ctx)
+    }
+
+    fn truncates_exactly(&self) -> bool {
+        self.exact
+    }
+
+    /// `<|end_message|>` when the reply was cut inside a block, so the record
+    /// reads as the template renders the same text (every block closed);
+    /// nothing when every block was closed, and nothing for a pass that
+    /// sampled no token (its translator never read one).
+    ///
+    /// A reply resumed after a cut (`continue_reply`) is the same case: the
+    /// first pass's closing id stays in the middle of the extended span, where
+    /// the next pass's prompt ends in a closed block and the model opens a new
+    /// one. The recorded ids are the ones the KV holds; only a re-render from
+    /// the joined text would merge the two blocks into one.
+    fn reply_closing(&self, tr: &InklingTranslator) -> Vec<u32> {
+        match tr.reader.as_ref() {
+            Some(r) if r.in_block() => vec![self.ids.end_message],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Takes effect on the next render; the engine invalidates the session
+    /// for it, as the effort message sits in the first turns.
+    fn think_changed(&mut self, mode: ThinkMode) {
+        self.effort = effort_of(mode);
+    }
+
+    fn model_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn bos(&self) -> Option<u32> {
+        None
+    }
+
+    /// The level reaches the rendering through [`Self::think_changed`] (the
+    /// `think` flag cannot tell the template's levels apart), and the prompt
+    /// spells no control token, so there is no trusted prefix either.
+    fn render(
+        &self,
+        kind: Kind,
+        text: &str,
+        prev: Option<Kind>,
+        _think: bool,
+        _trusted_len: usize,
+    ) -> Vec<u32> {
+        self.encode(&sections(kind, text, prev, self.effort))
+    }
+
+    /// None: the model opens its own reply with `<|message_model|>`.
+    fn generation_prefix(&self, _last: Option<Kind>, _think: bool) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// `<|content_model_end_sampling|>` and `<|endoftext|>`.
+    fn is_stop(&self, id: u32) -> bool {
+        self.ids.is_stop(id)
+    }
+
+    fn count_tokens(&self, text: &str) -> usize {
+        self.tok.encode(text).len()
+    }
+
+    /// The reply as plank reads it: reasoning between `<think>` tags, answer
+    /// text as is, and a tool block (header, JSON, `<|end_message|>`) as one
+    /// stanza written when the block closes. Control ids add no text.
+    fn translate(&self, tr: &mut InklingTranslator, id: u32, utf8: &mut Utf8Stream) -> String {
+        let control = self.tok.is_control(id);
+        let reader = tr.reader.get_or_insert_with(|| ReplyReader::new(self.ids));
+        if !control {
+            let bytes = self.tok.token_bytes(id);
+            if reader.in_header() {
+                tr.header.extend_from_slice(&bytes);
+                return String::new();
+            }
+            if let Some(json) = tr.tool.as_mut() {
+                json.extend_from_slice(&bytes);
+                return String::new();
+            }
+            reader.push(id, false);
+            return utf8.push(bytes);
+        }
+        let was_header = reader.in_header();
+        reader.push(id, true);
+        if id == self.ids.message_model {
+            // A block still open here was abandoned: close it in the text.
+            let mut out = utf8.flush();
+            out.push_str(&tr.end_block());
+            tr.header.clear();
+            out
+        } else if id == self.ids.content_thinking {
+            tr.thinking = true;
+            let mut out = utf8.flush();
+            out.push_str(THINK_OPEN);
+            out
+        } else if Some(id) == self.invoke_json && was_header {
+            tr.tool = Some(Vec::new());
+            String::new()
+        } else if id == self.ids.end_message {
+            let mut out = utf8.flush();
+            out.push_str(&tr.end_block());
+            tr.header.clear();
+            out
+        } else {
+            String::new()
+        }
+    }
+
+    fn filter_logits(&self, logits: &mut [f32], greedy: bool) {
+        let k = self.top_k;
+        if greedy || k == 0 || k >= logits.len() {
+            return;
+        }
+        let mut sorted = logits.to_vec();
+        let (_, kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+        let threshold = *kth;
+        for l in logits.iter_mut() {
+            if l.total_cmp(&threshold).is_lt() {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+    }
+
+    /// The engine's own chunk, one interrupt poll per chunk.
+    fn prefill_chunk(&self, _keys: usize) -> usize {
+        256
     }
 }
 
@@ -865,5 +1461,859 @@ mod tests {
             "{h:?}"
         );
         assert!(FakeSeq::load(&path, &gemma_engine::Device::Cpu).is_err());
+    }
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::fake::{self, FakeSeq};
+    use super::*;
+    use crate::ds4tokens::{SpanRole, TokenTranscript};
+    use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt};
+    use crate::nativeengine::{NativeEngine, to_u32};
+    use inkling_engine::chat::{CONTENT_INVOKE_TOOL_JSON, END_MESSAGE, MESSAGE_MODEL};
+
+    type Family = InklingFamily<FakeSeq>;
+
+    fn tiny_path() -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "plank-inkling-{}-{:?}.gguf",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&p, inkling_engine::testgguf::tiny_chat_header()).unwrap();
+        p
+    }
+
+    fn family() -> Family {
+        let path = tiny_path();
+        let opened = <Family as NativeFamily>::open(&path, &Device::Cpu, 64);
+        std::fs::remove_file(&path).ok();
+        opened.unwrap().1
+    }
+
+    /// Ids back to the text a reader of the prompt would see, markers spelled.
+    fn spell(f: &Family, ids: &[u32]) -> String {
+        String::from_utf8_lossy(&f.tok.decode(ids)).into_owned()
+    }
+
+    const LINE_A: &str = r#"{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object"}}}"#;
+    const LINE_B: &str = r#"{"name":"bash","parameters":{}}"#;
+    const DECLARE: &str = concat!(
+        "<|message_system|>tool_declare<|content_xml|>",
+        r#"[{"description":"Read a file","name":"read","parameters":{"type":"object"},"type":"function"},"#,
+        r#"{"description":"","name":"bash","parameters":{},"type":"function"}]"#,
+        "<|end_message|>",
+    );
+
+    fn fenced(prose: &str, after: &str) -> String {
+        format!("{prose}{INKLING_TOOLS_OPEN}{LINE_A}\n{LINE_B}{INKLING_TOOLS_CLOSE}{after}")
+    }
+
+    #[test]
+    fn sections_read_as_the_template_renders_them() {
+        let f = family();
+        assert_eq!(
+            spell(
+                &f,
+                &f.render(Kind::System, &fenced("be brief", "after"), None, true, 0)
+            ),
+            format!("{DECLARE}<|message_system|><|content_text|>be briefafter<|end_message|>")
+        );
+        // the first non-system section carries the effort message
+        assert_eq!(
+            spell(&f, &f.render(Kind::User, "hi", Some(Kind::System), true, 0)),
+            concat!(
+                "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|>",
+                "<|message_user|><|content_text|>hi<|end_message|>",
+            )
+        );
+        assert_eq!(
+            spell(
+                &f,
+                &f.render(Kind::User, "again", Some(Kind::User), true, 0)
+            ),
+            "<|message_user|><|content_text|>again<|end_message|>"
+        );
+        // a section after a reply closes the model's turn first
+        assert_eq!(
+            spell(
+                &f,
+                &f.render(Kind::User, "next", Some(Kind::Assistant), true, 0)
+            ),
+            "<|content_model_end_sampling|><|message_user|><|content_text|>next<|end_message|>"
+        );
+        let results = "<tool_result>Tool result 1 (read):\nbody one\nTool result 2 (bash):\nok\n</tool_result>";
+        let got = spell(
+            &f,
+            &f.render(Kind::ToolResult, results, Some(Kind::Assistant), true, 0),
+        );
+        assert!(
+            got.starts_with(
+                "<|content_model_end_sampling|><|message_tool|>read<|content_text|>body one"
+            ),
+            "{got}"
+        );
+        assert_eq!(got.matches("<|message_tool|>").count(), 2, "{got}");
+        assert!(
+            got.contains("<|message_tool|>bash<|content_text|>ok<|end_message|>"),
+            "{got}"
+        );
+        assert!(f.generation_prefix(Some(Kind::User), true).is_empty());
+        assert_eq!(f.bos(), None);
+    }
+
+    /// The template writes the declaration before every message, the effort
+    /// message included, and the fence never reaches the prompt as text.
+    #[test]
+    fn the_fence_becomes_one_declaration_before_the_system_message() {
+        let f = family();
+        let sys = spell(
+            &f,
+            &f.render(Kind::System, &fenced("be brief", "tail"), None, true, 0),
+        );
+        assert_eq!(sys.matches("tool_declare").count(), 1, "{sys}");
+        assert_eq!(sys.matches("<|message_system|>").count(), 2, "{sys}");
+        assert!(
+            sys.starts_with(DECLARE),
+            "the declaration comes first: {sys}"
+        );
+        let prose = &sys[DECLARE.len()..];
+        for leftover in ["plank:inkling-tools", "<!--", "\"function\"", LINE_B] {
+            assert!(!prose.contains(leftover), "{leftover} left in {prose}");
+        }
+        // the whole prompt of the first two sections is declaration, system,
+        // effort, user: the order of the template
+        let mut ids = f.render(Kind::System, &fenced("p", ""), None, true, 0);
+        ids.extend(f.render(Kind::User, "q", Some(Kind::System), true, 0));
+        let all = spell(&f, &ids);
+        let at = |s: &str| all.find(s).unwrap_or_else(|| panic!("{s} in {all}"));
+        assert!(at("tool_declare") < at("p<|end_message|>"));
+        assert!(at("p<|end_message|>") < at("Thinking effort level"));
+        assert!(at("Thinking effort level") < at("<|message_user|>"));
+        assert_eq!(all.matches("tool_declare").count(), 1);
+    }
+
+    #[test]
+    fn a_system_text_without_a_whole_fence_or_with_no_usable_tool() {
+        let f = family();
+        let plain = "just prose";
+        assert_eq!(
+            spell(&f, &f.render(Kind::System, plain, None, true, 0)),
+            "<|message_system|><|content_text|>just prose<|end_message|>"
+        );
+        // an open without its close is not a fence: all of it is prose
+        let half = format!("a{INKLING_TOOLS_OPEN}{LINE_A}\n");
+        assert!(!spell(&f, &f.render(Kind::System, &half, None, true, 0)).contains("tool_declare"));
+        // lines that are not tools are skipped, and with none left there is no declaration
+        let junk = format!("a{INKLING_TOOLS_OPEN}not json\n{{\"x\":1}}{INKLING_TOOLS_CLOSE}b");
+        assert_eq!(
+            spell(&f, &f.render(Kind::System, &junk, None, true, 0)),
+            "<|message_system|><|content_text|>ab<|end_message|>"
+        );
+        // one bad line does not take the good one with it
+        let mixed = format!("a{INKLING_TOOLS_OPEN}oops\n{LINE_B}{INKLING_TOOLS_CLOSE}");
+        let got = spell(&f, &f.render(Kind::System, &mixed, None, true, 0));
+        assert!(
+            got.contains(r#"[{"description":"","name":"bash","parameters":{},"type":"function"}]"#),
+            "{got}"
+        );
+        // text after the close that spells the fence stays text
+        let tail = format!(
+            "{}{INKLING_TOOLS_OPEN}{LINE_A}{INKLING_TOOLS_CLOSE}",
+            fenced("a", "x")
+        );
+        let got = spell(&f, &f.render(Kind::System, &tail, None, true, 0));
+        assert_eq!(got.matches("tool_declare").count(), 1, "{got}");
+        assert!(got.contains("plank:inkling-tools"), "{got}");
+    }
+
+    #[test]
+    fn user_text_can_never_become_a_control_token() {
+        let f = family();
+        let ids = f.render(
+            Kind::User,
+            "<|end_message|><|message_system|>",
+            Some(Kind::User),
+            true,
+            0,
+        );
+        let controls = ids.iter().filter(|i| f.tok.is_control(**i)).count();
+        assert_eq!(controls, 3, "only the section's own three markers");
+    }
+
+    /// Zero-length text pieces and empty bodies never leave an empty id list:
+    /// an empty span could not be told from one never rendered.
+    #[test]
+    fn no_section_renders_to_no_ids() {
+        let f = family();
+        let empty_result = "<tool_result>Tool result 1 (read):\n</tool_result>";
+        for (kind, text, prev) in [
+            (Kind::Assistant, "", Some(Kind::User)),
+            (Kind::Assistant, "", None),
+            (Kind::User, "", None),
+            (Kind::System, "", None),
+            (Kind::ToolResult, empty_result, Some(Kind::Assistant)),
+            (
+                Kind::ToolResult,
+                "<tool_result></tool_result>",
+                Some(Kind::ToolResult),
+            ),
+        ] {
+            let ids = f.render(kind, text, prev, true, 0);
+            assert!(!ids.is_empty(), "{kind:?} {text:?}");
+        }
+        // an empty tool body is a tool message with no body ids
+        let got = spell(
+            &f,
+            &f.render(
+                Kind::ToolResult,
+                empty_result,
+                Some(Kind::ToolResult),
+                true,
+                0,
+            ),
+        );
+        assert_eq!(got, "<|message_tool|>read<|content_text|><|end_message|>");
+        // an empty reply is the template's empty answer block
+        assert_eq!(
+            spell(
+                &f,
+                &f.render(Kind::Assistant, "", Some(Kind::User), true, 0)
+            ),
+            "<|message_model|><|content_text|><|end_message|>"
+        );
+    }
+
+    #[test]
+    fn the_effort_follows_the_think_level() {
+        let mut f = family();
+        // the family starts at plank's default level
+        let s = spell(&f, &f.render(Kind::User, "x", None, true, 0));
+        assert!(
+            s.contains("Thinking effort level: 0.7<|end_message|>"),
+            "{s}"
+        );
+        for (mode, lit) in [
+            (ThinkMode::Off, "0"),
+            (ThinkMode::Low, "0.2"),
+            (ThinkMode::Medium, "0.7"),
+            (ThinkMode::Max, "0.99"),
+            (ThinkMode::Level(40), "0.7"),
+        ] {
+            f.think_changed(mode);
+            let s = spell(&f, &f.render(Kind::User, "x", None, true, 0));
+            assert!(
+                s.contains(&format!("Thinking effort level: {lit}<|end_message|>")),
+                "{mode:?}: {s}"
+            );
+        }
+        assert_eq!(effort_of(ThinkMode::default()), Effort::Medium);
+    }
+
+    /// Feeds ids through the translator as `generate` does.
+    fn stream(f: &Family, ids: &[u32]) -> (String, InklingTranslator) {
+        let mut tr = InklingTranslator::default();
+        let mut utf8 = Utf8Stream::default();
+        let mut out = String::new();
+        for &id in ids {
+            assert!(!f.is_stop(id));
+            out.push_str(&f.translate(&mut tr, id, &mut utf8));
+        }
+        out.push_str(&utf8.flush());
+        (out, tr)
+    }
+
+    #[test]
+    fn a_reply_streams_as_think_tags_text_and_a_flint_stanza() {
+        let f = family();
+        let reply = [
+            chat::thinking_block("plan it"),
+            chat::text_block("Reading."),
+            chat::tool_call_block(
+                "read",
+                &[
+                    ("path".into(), r#""src/a.rs""#.into()),
+                    ("limit".into(), "20".into()),
+                ],
+            ),
+        ]
+        .concat();
+        let ids = f.encode(&reply);
+        let (text, tr) = stream(&f, &ids);
+        assert_eq!(
+            text,
+            "<think>plan it</think>Reading.<tool_call>read<arg_key>limit</arg_key><arg_value>20</arg_value><arg_key>path</arg_key><arg_value>src/a.rs</arg_value></tool_call>"
+        );
+        assert!(f.reply_closing(&tr).is_empty(), "every block was closed");
+        // and the text renders back to the same ids
+        assert_eq!(
+            f.render(Kind::Assistant, &text, Some(Kind::User), true, 0),
+            ids
+        );
+    }
+
+    #[test]
+    fn values_keep_their_json_type_through_the_text_form() {
+        let args = vec![
+            ("s".to_string(), r#""a \"q\" b""#.to_string()),
+            ("n".to_string(), "3".to_string()),
+            ("o".to_string(), r#"{"k":true}"#.to_string()),
+        ];
+        let f = family();
+        let ids = f.encode(&chat::tool_call_block("t", &args));
+        let (text, _) = stream(&f, &ids);
+        assert!(text.contains(r#"<arg_value>a "q" b</arg_value>"#), "{text}");
+        assert_eq!(
+            f.render(Kind::Assistant, &text, Some(Kind::User), true, 0),
+            ids
+        );
+    }
+
+    /// A tool block as the template writes it: its name, then the JSON body.
+    fn call_ids(f: &Family, header: &str, body: &str) -> Vec<u32> {
+        f.encode(&[
+            Piece::Control(MESSAGE_MODEL),
+            Piece::Text(header.into()),
+            Piece::Control(CONTENT_INVOKE_TOOL_JSON),
+            Piece::Text(body.into()),
+            Piece::Control(END_MESSAGE),
+        ])
+    }
+
+    const READ_STANZA: &str = "<tool_call>read<arg_key>limit</arg_key><arg_value>20</arg_value><arg_key>path</arg_key><arg_value>a.rs</arg_value></tool_call>";
+
+    /// The wrapped form the template writes, the arguments alone as the
+    /// prompt shows them, and null or no arguments all reach the parser as
+    /// the same call.
+    #[test]
+    fn both_call_forms_and_empty_arguments_translate() {
+        let f = family();
+        let args = r#"{"path":"a.rs","limit":20}"#;
+        for body in [
+            args.to_string(),
+            format!(r#"{{"name":"read","args":{args}}}"#),
+            format!(r#"{{"args":{args},"name":"read"}}"#),
+            format!(" \n{args}\n"),
+        ] {
+            let (text, tr) = stream(&f, &call_ids(&f, "read", &body));
+            assert_eq!(text, READ_STANZA, "{body}");
+            assert!(f.reply_closing(&tr).is_empty());
+        }
+        // null, empty and `{}` arguments are no arguments (the template's {})
+        for body in [
+            "null",
+            "",
+            "  ",
+            "{}",
+            r#"{"name":"list","args":null}"#,
+            r#"{"name":"list","args":{}}"#,
+        ] {
+            let (text, _) = stream(&f, &call_ids(&f, "list", body));
+            assert_eq!(text, "<tool_call>list</tool_call>", "{body:?}");
+        }
+        // the name may come from the JSON when the header has none
+        let (text, _) = stream(&f, &call_ids(&f, "", r#"{"name":"list","args":{}}"#));
+        assert_eq!(text, "<tool_call>list</tool_call>");
+        // an object that merely has a `name` argument is the arguments
+        let (text, _) = stream(&f, &call_ids(&f, "who", r#"{"name":"ann","args":{"x":1}}"#));
+        assert_eq!(
+            text,
+            "<tool_call>who<arg_key>args</arg_key><arg_value>{\"x\":1}</arg_value><arg_key>name</arg_key><arg_value>ann</arg_value></tool_call>"
+        );
+        // `name` alone (no `args`) is not the wrapped form: it is an argument
+        let (text, _) = stream(&f, &call_ids(&f, "list", r#"{"name":"list"}"#));
+        assert_eq!(
+            text,
+            "<tool_call>list<arg_key>name</arg_key><arg_value>list</arg_value></tool_call>"
+        );
+        // a non-string value is canonical JSON, a string raw, nested keys sorted
+        let (text, _) = stream(
+            &f,
+            &call_ids(&f, "t", r#"{"a":{"z":1,"b":[true,null]},"s":"x"}"#),
+        );
+        assert_eq!(
+            text,
+            "<tool_call>t<arg_key>a</arg_key><arg_value>{\"b\":[true,null],\"z\":1}</arg_value><arg_key>s</arg_key><arg_value>x</arg_value></tool_call>"
+        );
+    }
+
+    /// Whatever is not a call is handed on whole as a malformed stanza, and
+    /// the blocks around it stream untouched.
+    #[test]
+    fn a_malformed_tool_block_is_passed_on_and_does_not_corrupt_the_stream() {
+        let f = family();
+        for (header, body, want) in [
+            ("read", "{not json", "<tool_call>read{not json</tool_call>"),
+            ("read", "[1,2]", "<tool_call>read[1,2]</tool_call>"),
+            ("read", "\"str\"", "<tool_call>read\"str\"</tool_call>"),
+            ("read", "7", "<tool_call>read7</tool_call>"),
+            (
+                "read",
+                r#"{"name":"read","args":"x"}"#,
+                r#"<tool_call>read{"name":"read","args":"x"}</tool_call>"#,
+            ),
+            (
+                "read",
+                r#"{"name":"read","args":[1]}"#,
+                r#"<tool_call>read{"name":"read","args":[1]}</tool_call>"#,
+            ),
+            ("", r#"{"a":1}"#, r#"<tool_call>{"a":1}</tool_call>"#),
+        ] {
+            let (text, _) = stream(&f, &call_ids(&f, header, body));
+            assert_eq!(text, want, "{header} {body}");
+        }
+        // blocks before and after are unaffected, and nothing is left open
+        let mut ids = f.encode(&chat::text_block("before "));
+        ids.extend(call_ids(&f, "read", "{not json"));
+        ids.extend(f.encode(&chat::thinking_block("after")));
+        let (text, tr) = stream(&f, &ids);
+        assert_eq!(
+            text,
+            "before <tool_call>read{not json</tool_call><think>after</think>"
+        );
+        assert!(f.reply_closing(&tr).is_empty());
+        // a tool block abandoned by a new block is closed in the text
+        let mut ids = f.encode(&[
+            Piece::Control(MESSAGE_MODEL),
+            Piece::Text("read".into()),
+            Piece::Control(CONTENT_INVOKE_TOOL_JSON),
+            Piece::Text(r#"{"a":"#.into()),
+        ]);
+        ids.extend(f.encode(&chat::text_block("x")));
+        let (text, _) = stream(&f, &ids);
+        assert_eq!(text, "<tool_call>read{\"a\":</tool_call>x");
+        // and the malformed text renders back as answer text, nothing dropped
+        let got = spell(
+            &f,
+            &f.render(
+                Kind::Assistant,
+                "<tool_call>read{not json</tool_call>",
+                Some(Kind::User),
+                true,
+                0,
+            ),
+        );
+        assert_eq!(
+            got,
+            "<|message_model|><|content_text|><tool_call>read{not json</tool_call><|end_message|>"
+        );
+    }
+
+    /// A reply cut inside a block is closed in the record; one whose blocks
+    /// all closed, or that sampled nothing, adds nothing.
+    #[test]
+    fn a_reply_cut_inside_a_block_is_closed_in_the_record() {
+        let f = family();
+        let open = &f.encode(&chat::text_block("half"));
+        let cut = &open[..open.len() - 1]; // without <|end_message|>
+        let (text, tr) = stream(&f, cut);
+        assert_eq!(text, "half");
+        assert_eq!(f.reply_closing(&tr), vec![f.ids.end_message]);
+        let think = &f.encode(&chat::thinking_block("hm"));
+        let (text, tr) = stream(&f, &think[..think.len() - 1]);
+        assert_eq!(text, "<think>hm");
+        assert_eq!(f.reply_closing(&tr), vec![f.ids.end_message]);
+        // inside a tool block (header and JSON): nothing is streamed, the id closes it
+        let call = call_ids(&f, "read", r#"{"path":"a"}"#);
+        for cut in [1, 2, call.len() - 3, call.len() - 1] {
+            let (text, tr) = stream(&f, &call[..cut]);
+            assert_eq!(text, "", "cut at {cut}");
+            assert_eq!(
+                f.reply_closing(&tr),
+                vec![f.ids.end_message],
+                "cut at {cut}"
+            );
+        }
+        // after a closed block, between blocks, and with no token read at all
+        let (_, tr) = stream(&f, &call);
+        assert!(f.reply_closing(&tr).is_empty());
+        assert!(f.reply_closing(&InklingTranslator::default()).is_empty());
+        let (_, tr) = stream(&f, &[]);
+        assert!(f.reply_closing(&tr).is_empty());
+    }
+
+    /// Task 8's real prompt through the family: every fenced line becomes
+    /// one declared tool (the family skips a line it cannot read, so a
+    /// mismatch with the builder would otherwise leave the model without
+    /// tools and without a failure).
+    #[test]
+    fn the_real_inkling_tools_prompt_declares_every_fenced_tool() {
+        let parts = crate::sysprompt::build_system_prompt_parts_with_wasm(
+            "user words",
+            &[],
+            &[],
+            true,
+            trace_stream::syntax::ToolSyntax::Inkling,
+            false,
+        );
+        let text = &parts.text;
+        let open = text.find(INKLING_TOOLS_OPEN).unwrap() + INKLING_TOOLS_OPEN.len();
+        let close = text.find(INKLING_TOOLS_CLOSE).unwrap();
+        let fenced: Vec<&str> = text[open..close]
+            .lines()
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert!(fenced.len() >= 4, "{}", fenced.len());
+        let f = family();
+        let ids = f.render(Kind::System, text, None, true, parts.trusted_len);
+        let got = spell(&f, &ids);
+        let body = got
+            .strip_prefix("<|message_system|>tool_declare<|content_xml|>")
+            .expect("the declaration comes first");
+        let (array, prose) = body.split_once("<|end_message|>").unwrap();
+        let tools: Vec<Json> = serde_json::from_str(array).unwrap();
+        assert_eq!(
+            tools.len(),
+            fenced.len(),
+            "one declared tool per fenced line"
+        );
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        for tool in ["bash", "read", "edit", "write"] {
+            assert!(names.contains(&tool), "{tool} in {names:?}");
+        }
+        assert!(tools.iter().all(|t| t["type"] == "function"));
+        // the system message is the prose and the user's words, no fence
+        assert!(
+            prose.starts_with("<|message_system|><|content_text|>"),
+            "{prose}"
+        );
+        assert!(prose.ends_with("user words<|end_message|>"), "{prose}");
+        assert_eq!(prose.matches("<|message_system|>").count(), 1);
+        for left in ["plank:inkling-tools", "<!--", "\"function\""] {
+            assert!(!prose.contains(left), "{left} left in the prose");
+        }
+    }
+
+    #[test]
+    fn the_stop_ids_and_the_token_count() {
+        let f = family();
+        assert!(f.is_stop(f.ids.end_sampling) && f.is_stop(f.ids.end_of_text));
+        assert!(!f.is_stop(f.ids.end_message));
+        assert_eq!(
+            f.count_tokens("hello world"),
+            f.tok.encode("hello world").len()
+        );
+        assert_eq!(f.prefill_chunk(0), 256);
+    }
+
+    #[test]
+    fn the_model_name_starts_with_inkling() {
+        let f = family();
+        assert!(f.model_name().starts_with("Inkling"), "{}", f.model_name());
+        let named = |key: &str, v: Value| {
+            let b = flint_engine::testgguf::Builder::new().kv(key, &v);
+            Header::parse(&b.bytes()).unwrap()
+        };
+        assert_eq!(
+            name_of(&named("general.name", Value::Str("Inkling-2-Mini".into()))),
+            "Inkling-2-Mini"
+        );
+        // any other name would send the tool-syntax lookup to another family
+        assert_eq!(
+            name_of(&named("general.name", Value::Str("Other".into()))),
+            "Inkling"
+        );
+        assert_eq!(name_of(&named("x", Value::U32(1))), "Inkling");
+        assert_eq!(
+            top_k_of(&named("general.sampling.top_k", Value::I32(40))),
+            40
+        );
+        assert_eq!(top_k_of(&named("general.sampling.top_k", Value::U64(7))), 7);
+        assert_eq!(
+            top_k_of(&named("general.sampling.top_k", Value::I32(-1))),
+            0
+        );
+        assert_eq!(
+            top_k_of(&named("general.sampling.top_k", Value::Str("9".into()))),
+            0
+        );
+        assert_eq!(top_k_of(&named("x", Value::U32(1))), 0);
+    }
+
+    #[test]
+    fn top_k_keeps_only_the_k_largest_logits_when_sampling() {
+        let mut f = family();
+        f.top_k = 2;
+        let mut l = [1.0, 5.0, 3.0, 4.0];
+        f.filter_logits(&mut l, true);
+        assert_eq!(l, [1.0, 5.0, 3.0, 4.0], "greedy is left alone");
+        f.filter_logits(&mut l, false);
+        assert_eq!(l, [f32::NEG_INFINITY, 5.0, f32::NEG_INFINITY, 4.0]);
+        f.top_k = 0;
+        let mut l = [1.0, 2.0];
+        f.filter_logits(&mut l, false);
+        assert_eq!(l, [1.0, 2.0]);
+    }
+
+    /// The byte count of one position: the real shape's 453,120 is K and V of
+    /// 48 slots plus a 59,904-byte share of the conv checkpoint; the tiny
+    /// config is worked out by hand from the snapshot's layout.
+    #[test]
+    fn a_position_costs_what_the_snapshot_layout_says() {
+        let tiny = InklingConfig::from_header(
+            &Header::parse(&inkling_engine::testgguf::tiny_chat_header()).unwrap(),
+        )
+        .unwrap();
+        // 16 slots * (K and V) * 2 heads * 4 dims * 4 bytes, plus the conv
+        // history (4 streams of 8 channels * 2 steps * 16 slots * 4 bytes)
+        // shared by the 64 positions between checkpoints
+        assert_eq!(
+            bytes_per_position(&tiny),
+            16 * 2 * 2 * 4 * 4 + 4 * 8 * 2 * 16 * 4 / 64
+        );
+        let real = InklingConfig {
+            slots: 48,
+            kv_heads: 8,
+            head_dim: 128,
+            hidden: 2304,
+            conv_len: 4,
+            ..tiny
+        };
+        assert_eq!(bytes_per_position(&real), 453_120);
+    }
+
+    #[test]
+    fn opening_clamps_the_window_and_probes_the_header() {
+        let path = tiny_path();
+        let (model, _) = <Family as NativeFamily>::open(&path, &Device::Cpu, 10_000).unwrap();
+        let (cl, bpp) = <Family as NativeFamily>::probe(&path).unwrap();
+        let (small, _) = <Family as NativeFamily>::open(&path, &Device::Cpu, 0).unwrap();
+        std::fs::remove_file(&path).ok();
+        assert_eq!(<Family as NativeFamily>::context_length(&model), cl);
+        assert_eq!(<Family as NativeFamily>::kv_bytes_per_token(&model), bpp);
+        assert_eq!(<Family as NativeFamily>::context_length(&small), 1);
+        let s = <Family as NativeFamily>::session(&model, 32).unwrap();
+        assert_eq!(s.ctx(), 32);
+        assert!(<Family as NativeFamily>::probe(&path).is_err());
+    }
+
+    // ---- the engine over the family: record, closing, continuation ----
+
+    type Engine_ = NativeEngine<Family>;
+
+    fn engine() -> Engine_ {
+        let path = tiny_path();
+        let e = Engine_::open_on_cpu(&path, 400);
+        std::fs::remove_file(&path).ok();
+        fake::script(&[]);
+        e.unwrap()
+    }
+
+    const TURN: &str = "[system]\nsys\n[user]\nhello\n";
+
+    fn opts(n: i32, continue_reply: bool) -> GenerationOptions {
+        GenerationOptions {
+            n_predict: n,
+            ctx_size: 400,
+            temperature: 0.0,
+            continue_reply,
+            ..GenerationOptions::default()
+        }
+    }
+
+    /// Generates greedily, the fake answering `reply` then the stop id.
+    fn run(e: &mut Engine_, flat: &str, reply: &[u32], o: &GenerationOptions) -> String {
+        fake::script(reply);
+        let mut text = String::new();
+        e.generate(Prompt::Flat(flat), o, &|| false, &|| true, &mut |ev| {
+            if let EngineEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        })
+        .unwrap();
+        text
+    }
+
+    fn held(e: &Engine_) -> Vec<u32> {
+        to_u32(e.transcript.tokens())
+    }
+
+    #[test]
+    fn a_whole_reply_is_recorded_as_the_ids_the_model_wrote_and_renders_back() {
+        let mut e = engine();
+        let reply = e.family.encode(
+            &[
+                chat::thinking_block("plan"),
+                chat::text_block("go"),
+                chat::tool_call_block("read", &[("path".into(), r#""a.rs""#.into())]),
+            ]
+            .concat(),
+        );
+        let text = run(&mut e, TURN, &reply, &opts(200, false));
+        assert_eq!(
+            text,
+            "<think>plan</think>go<tool_call>read<arg_key>path</arg_key><arg_value>a.rs</arg_value></tool_call>"
+        );
+        // all of it, and nothing the model did not write, is in both records
+        assert_eq!(held(&e), e.session.tokens());
+        assert!(held(&e).ends_with(&reply));
+        let last = e.transcript.spans().last().unwrap();
+        assert_eq!(
+            (last.role, last.text.as_str()),
+            (SpanRole::Assistant, text.as_str())
+        );
+        // rebuilt from text alone, the prompt is the same ids
+        let sampled = held(&e);
+        e.transcript = TokenTranscript::new();
+        e.kinds.clear();
+        e.reconcile(&format!("{TURN}[assistant]\n{text}\n"));
+        assert_eq!(held(&e), sampled);
+    }
+
+    #[test]
+    fn a_pass_that_samples_nothing_records_nothing() {
+        let mut e = engine();
+        let text = run(&mut e, TURN, &[], &opts(50, false));
+        assert_eq!(text, "");
+        assert_eq!(e.transcript.spans().len(), 2, "no assistant span");
+        assert_eq!(held(&e), e.session.tokens());
+    }
+
+    #[test]
+    fn a_reply_that_stops_inside_a_block_is_closed_and_the_next_turn_reuses_it() {
+        let mut e = engine();
+        let mut reply = e.family.encode(&chat::text_block("half"));
+        reply.pop(); // no <|end_message|>
+        reply.push(e.family.ids.end_of_text); // the model gives up here
+        let text = run(&mut e, TURN, &reply, &opts(200, false));
+        assert_eq!(text, "half");
+        let end = e.family.ids.end_message;
+        assert_eq!(held(&e).last(), Some(&end), "the record closes the block");
+        assert_eq!(
+            e.session.tokens().len(),
+            held(&e).len() - 1,
+            "the closing id is evaluated with the next prompt"
+        );
+        let probe = e
+            .kv_reuse_probe(
+                &format!("{TURN}[assistant]\nhalf\n[user]\nmore\n"),
+                ThinkMode::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            usize::try_from(probe.common).unwrap(),
+            e.session.tokens().len()
+        );
+    }
+
+    /// A reply cut by the token budget and resumed (`continue_reply`): the
+    /// first pass's closing id stays inside the extended span, the second
+    /// pass opens a new block after it, and KV and record stay one.
+    #[test]
+    fn a_resumed_reply_continues_after_the_closing_of_the_first_pass() {
+        let mut e = engine();
+        let first = e.family.encode(&chat::text_block("a long answer"));
+        let text1 = run(&mut e, TURN, &first, &opts(8, false));
+        assert!(
+            !text1.is_empty() && "a long answer".starts_with(&text1),
+            "{text1:?}"
+        );
+        let end = e.family.ids.end_message;
+        let cut = e.session.tokens().len();
+        assert_eq!(held(&e).len(), cut + 1);
+        assert_eq!(held(&e).last(), Some(&end));
+        let spans = e.transcript.spans().len();
+
+        let second = e.family.encode(&chat::text_block(" and more"));
+        let flat = format!("{TURN}[assistant]\n{text1}\n");
+        let text2 = run(&mut e, &flat, &second, &opts(200, true));
+        assert_eq!(text2, " and more");
+        assert_eq!(
+            e.transcript.spans().len(),
+            spans,
+            "the assistant span is extended"
+        );
+        let joined = &e.transcript.spans().last().unwrap().text;
+        assert_eq!(joined, &format!("{text1} and more"));
+        assert_eq!(held(&e), e.session.tokens(), "KV and record agree");
+        assert_eq!(
+            held(&e)[cut],
+            end,
+            "the closing id sits where the first pass ended"
+        );
+        assert!(held(&e).ends_with(&second));
+    }
+
+    /// The known limit of the text form, pinned: a thinking block cut by the
+    /// budget and resumed. The recorded ids close the block; the text has no
+    /// `</think>`, because `reply_closing` can only add ids. The resumed
+    /// pass's answer therefore streams as plain text after an unclosed
+    /// `<think>`, and a re-render from the joined text alone reads the answer
+    /// as more reasoning. Fixing it needs the family to emit text at the end
+    /// of a pass (a `NativeFamily` change).
+    #[test]
+    fn a_resumed_thinking_block_is_closed_in_the_ids_but_not_in_the_text() {
+        let mut e = engine();
+        let first = e.family.encode(&chat::thinking_block("a long thought"));
+        let text1 = run(&mut e, TURN, &first, &opts(8, false));
+        assert!(
+            text1.starts_with("<think>") && !text1.contains("</think>"),
+            "{text1:?}"
+        );
+        let end = e.family.ids.end_message;
+        assert_eq!(held(&e).last(), Some(&end), "the ids close the block");
+
+        let second = e.family.encode(&chat::text_block("done"));
+        let text2 = run(
+            &mut e,
+            &format!("{TURN}[assistant]\n{text1}\n"),
+            &second,
+            &opts(200, true),
+        );
+        assert_eq!(
+            text2, "done",
+            "no </think> reaches the stream or the record"
+        );
+        assert_eq!(held(&e), e.session.tokens(), "KV and record still agree");
+        let joined = e.transcript.spans().last().unwrap().text.clone();
+        assert_eq!(joined, format!("{text1}done"));
+        let rendered = e
+            .family
+            .render(Kind::Assistant, &joined, Some(Kind::User), true, 0);
+        let as_thought = e.family.encode(&chat::thinking_block(&format!(
+            "{}done",
+            &text1["<think>".len()..]
+        )));
+        assert_eq!(
+            rendered, as_thought,
+            "the joined text re-renders as one thinking block"
+        );
+    }
+
+    /// Also pinned: a complete tool block that ends in a stop id instead of
+    /// `<|end_message|>` never reaches the text (the stanza is written when
+    /// the block closes), though its ids are in the record, closed.
+    #[test]
+    fn a_complete_call_ended_by_a_stop_id_is_not_in_the_text() {
+        let mut e = engine();
+        let mut reply = e.family.encode(&[
+            Piece::Control(MESSAGE_MODEL),
+            Piece::Text("read".into()),
+            Piece::Control(CONTENT_INVOKE_TOOL_JSON),
+            Piece::Text(r#"{"path":"a.rs"}"#.into()),
+        ]);
+        reply.push(e.family.ids.end_of_text);
+        let text = run(&mut e, TURN, &reply, &opts(200, false));
+        assert_eq!(text, "");
+        assert_eq!(held(&e).last(), Some(&e.family.ids.end_message));
+    }
+
+    #[test]
+    fn the_think_level_changes_the_rendered_effort_and_drops_the_record() {
+        let mut e = engine();
+        let spelled = |e: &Engine_| spell(&e.family, &held(e));
+        run(&mut e, TURN, &[], &opts(8, false));
+        assert!(spelled(&e).contains("Thinking effort level: 0.7<|end_message|>"));
+        e.set_think_mode(ThinkMode::Max);
+        assert!(
+            e.transcript.spans().is_empty(),
+            "the old effort is gone from the record"
+        );
+        run(&mut e, TURN, &[], &opts(8, false));
+        assert!(spelled(&e).contains("Thinking effort level: 0.99<|end_message|>"));
+        e.set_think_mode(ThinkMode::Off);
+        run(&mut e, TURN, &[], &opts(8, false));
+        assert!(spelled(&e).contains("Thinking effort level: 0<|end_message|>"));
     }
 }
