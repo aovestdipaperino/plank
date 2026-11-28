@@ -30,7 +30,8 @@
 //! `Session::verify` runs up to `VERIFY_MAX` tokens in one batched pass (the
 //! block graph) and commits them; the scratch for a block of 8 is allocated
 //! with the session (about `8 x` the one-token scratch plus the grouped-MoE
-//! lists).
+//! lists). No measured figure of that scratch is recorded; the K/V figures
+//! above are exact (`kv_bytes`).
 
 use std::path::Path;
 

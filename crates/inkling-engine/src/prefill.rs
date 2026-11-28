@@ -1462,6 +1462,10 @@ impl<'a> PrefillModel<'a> {
 
     /// Refuses, before any work, a chunk the device's expert scratch cannot
     /// hold (`PREFILL_CHUNK` tokens on Metal), so `st` stays untouched.
+    #[cfg_attr(
+        not(target_os = "macos"),
+        allow(clippy::unused_self, clippy::unnecessary_wraps)
+    )]
     fn check_chunk(&self, tokens: usize, chunk: usize) -> Result<()> {
         #[cfg(target_os = "macos")]
         if self.metal.is_some() && chunk.min(tokens) > PREFILL_CHUNK {
@@ -1841,6 +1845,7 @@ mod tests {
     /// Measured 4.898e-8 (300 x 2304, three tokens; 4.851e-8 for one) on one
     /// Apple GPU (M5 Max), 2026-11-27, identical over runs; gate ~2x. f32
     /// accumulation order against the f64 scalar matvec only.
+    #[cfg(target_os = "macos")]
     const TOL_KMAT_BF16: f64 = 1.0e-7;
 
     /// The output head's BF16 weight through our matvec kernel against the

@@ -1,20 +1,24 @@
-//! The decode graph: the whole forward of a block of `1 ..= max_block`
-//! tokens, all 48 slots, in one command buffer with one serial encoder, over
-//! scratch buffers allocated once for the largest block, writing K and V
-//! straight into the device state (the flint pattern). The router's top-k
-//! runs on the GPU (`ik_route`), so a block needs no host round trip until
-//! its logits. The block bank and the message bank live in two small depth
-//! buffers; the host tracks which rows hold what while it encodes, since the
-//! schedule is the same for every token.
+//! The decode graph over blocks of `t_n` tokens: one for decoding, up to
+//! `VERIFY_MAX` for `Session::verify`. The whole forward of every token of
+//! the block, all 48 slots, runs in one command buffer with one serial
+//! encoder, over scratch buffers allocated once for the largest block,
+//! writing K and V straight into the device state (the flint pattern). The
+//! router's top-k runs on the GPU (`ik_route`), so a block needs no host
+//! round trip until its logits. The block bank and the message bank live in
+//! two small depth buffers; the host tracks which rows hold what while it
+//! encodes, since the schedule is the same for every token. (The prefill
+//! stayed on candle, see LAYOUTS.md "Why the candle prefill stays"; this
+//! graph is not used for it.)
 //!
 //! Every kernel computes each token of a block with the arithmetic it uses
 //! for one token, so a token's logits and state are those of single steps
 //! (`metalbackend::tests::a_block_of_k_tokens_equals_k_single_steps_bit_for_bit`).
 //! The one exception is the grouped NVFP4 experts of a block (the unsloth
 //! file's layers 0-19): the grouped kernel agrees with the per-slot kernel
-//! of a single step within 3.3e-7 on its outputs, not bit for bit, and the
-//! graph-level gap on the real file is not yet measured (Task 13). A block
-//! of one token dispatches exactly what the single-token graph did.
+//! of a single step within 3.3e-7 on its outputs, not bit for bit; at graph
+//! level on the real file a verified block differs from sequential steps by
+//! at most 5.401e-7 `rel_rms` in the logits (LAYOUTS.md "Spec D: verify"). A
+//! block of one token dispatches exactly what the single-token graph did.
 //!
 //! A block is failure-atomic: the graph never writes the live conv history.
 //! Every conv reads the live history and writes the advanced one into a

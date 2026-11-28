@@ -855,6 +855,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | T11-block | 53.15 | 48.25 | 18.74 / 20.63 | 18.89 / 20.87 | 0.371 / 0.374 (repeats 1-2: M 0.371, 0.368; U 0.374, 0.349) | 80.6 / 99.5 (repeat 1; repeat 0 82.2 / 101.0) | NOT QUIET (load 2.3-2.5, a llama-server process present, browser renderers at 5-7% CPU): `spec_d_bench.sh T11-block`, logs `/tmp/spec-d/bench-T11-block`. Equal to T10-rows within noise, as expected: the one-token decode path dispatches the same kernels; the only difference is the scratch sized for blocks of `VERIFY_MAX` (8) tokens. At T11 nothing on the session path ran a block of more than one token yet (Task 12 added `Session::verify`; no speed figure for it is recorded here) |
 | T13-verify | 52.35 | 48.07 | 19.00 / 20.72 | 19.15 / 20.86 | 0.366 / 0.312 (repeats 1-2: M 0.369, 0.372; U 0.320, 0.320) | 83.6 / 104.1 (repeat 0; repeat 1 81.3 / 101.8) | NOT QUIET (load 2.3, `duetexpertd` at 74% CPU at start, browser renderers, a llama-server process present): `spec_d_bench.sh T13`, logs `/tmp/spec-d/bench-T13`. No decode or prefill change in this task (equal to T11-block within noise); `Session::verify` timings in "Spec D: verify" below |
 | T16B | n/a | n/a | n/a | n/a | 0.2205 / 0.2555 (old 0.371 / 0.3325; medians of 12 repeats) | 100.5-102.4 / 111.2-112.8 (old 84.2-87.3 / 100.2-105.0; one run each) | NOT QUIET (load 3.5): not from `spec_d_bench.sh`: A/B of the prefill only against 3240352, logs `/tmp/spec-d/ab-T16B`, see "T16B: the candle prefill on candle's command stream". No decode change |
+| T18-final | not re-measured (52.35 / 48.07 at T13-verify, NOT QUIET, load 2.3; decode code unchanged since) | not re-measured | 19.00 / 20.72 (T13) | 19.15 / 20.86 (T13) | 0.220 / 0.257 (T17B, NOT QUIET, load 3.1-3.9) | 123 / 145 (T17B: 2.023-2.137 s and 1.751-1.779 s for 256 tokens, NOT QUIET, load 3.1-3.9) | **The quiet-machine rerun was not done**: `uptime` showed load 4.4 at the start of T18 and 7.7-10.8 at its end, against the 1.0 needed. The T18 change removed one unreferenced kernel and edited docs, so these cells are the latest figures of the tasks that last changed each path, each NOT QUIET at its own load; they are not one run and no ratio between them and the baseline row is claimed. To run it: see "Spec D summary", "The quiet rerun still to do" |
 
 ### Spec D: verify
 
@@ -1879,3 +1880,140 @@ Task 14's condition 1 failed on both files in every run: the block graph's
 graph takes no conv checkpoints inside a block. With 256-token chunks and
 in-chunk checkpoints the candle path gained what the graph would have given
 a long prompt (fewer, larger calls) without losing truncation.
+
+### Spec D summary
+
+What Spec D did, in the order of the step table: a parallel router (T2), split
+attention (T3), two-dispatch controllers with mainline's F32 controllers
+stored as BF16 (T4), a vectorised BF16 matvec (T5), conv ping-pong and fused
+projections (T6), a wide few-row router matvec and a BF16 head (T7), an
+optional f16 K/V cache (T8), token-tiled products, row kernels and the block
+graph behind `Session::verify` (T9-T13), and a prefill decision (T14) that
+kept the candle prefill and made it cheaper (T15-T17B: 256-token chunks, one
+command stream, kept scratch and shared experts). T18 removed the Spec B
+attention kernel (`ik_attn_decode` with `attn_decode`, `AttnArgs`, `IkAttn`,
+its tests and its nine `attn:` mutations); `ik_route_serial` (the parallel
+router's bit-exact oracle) and `ik_mv_bf16` (unaligned BF16 rows) stay.
+
+**Every figure below is NOT QUIET** (shared machine: the baseline at load
+13-30, later rows at load 2.3-3.9 and higher). The two columns were measured
+at different loads and at different commits, so the table is not an A/B and
+its quotients are not speedups; only the A/B sections above (old and new
+binaries interleaved in one session) carry relative claims. The T18 run was
+not quiet either (load 4.4 at the start, 7.7 to 10.8 at the end).
+
+| metric | baseline (NOT QUIET, load 13-30) | latest figure (NOT QUIET, source row) | target |
+|---|---|---|---|
+| mainline decode tok/s | 18.1 (retry 20.6) | 52.35 (T13-verify, load 2.3; T10 53.37, T11 53.15) | 70-80 |
+| unsloth decode tok/s | 16.5 (retry 18.3) | 48.07 (T13-verify) | none set |
+| ms per step at pos 89, M / U | 57.1 / 62.7 (retry 41.6 / 55.3) | 19.00 / 20.72 (T13-verify) | none set |
+| ms per step at pos 281, M / U | 53.1 / 62.6 (retry 51.8 / 55.5) | 19.15 / 20.86 (T13-verify) | none set |
+| ms per step at pos about 537 | not measured | not measured (`INKLING_BENCH_WINDOW` windows were run at 985 only, in the f16 row) | none set |
+| warm 25-token prefill (s), M / U | 0.82 / 0.63 (retry 1.17 / 0.58) | 0.220 / 0.257 (T17B; T16B 0.2205 / 0.2555) | 0.12 |
+| 256-token prefill tok/s, M / U | 42.8 / 58.8 (retry 35.4 / 51.3) | 123 / 145 (T17B, one run of two repeats: 2.023 / 2.137 s and 1.751 / 1.779 s) | none set |
+| verify k = 2 / 4 / 8 over one decode step, M | n/a | 1.50 / 2.23 / 3.40 (T13) | none set |
+| verify k = 2 / 4 / 8 over one decode step, U | n/a | 1.52 / 2.11 / 3.86 (T13) | none set |
+
+Neither target was met on the figures in hand: decode sits at about 52 tok/s
+against 70-80, and the warm 25-token prefill at about 0.22 s against 0.12 s.
+Whether a quiet machine moves either is open; the T10 to T13 rows differ
+by 2% over three tasks at load 2.3-2.9 with no decode change in between, which
+bounds the noise at that load, not at a quiet one.
+
+**Per-kernel shares.** The baseline table is above ("Baseline kernel shares").
+`spec_d_prof.sh T18-final` was not run (not quiet, and the profile serialises
+encoders), so no after-table exists; the A/B sections give the per-kernel
+figures of the steps that were profiled (T2: `ik_route` 143.32 to 9.69 us per
+call on mainline, 108.32 to 10.87 us on unsloth; T7: the head lap 29.4 to 2.8
+ms).
+
+**Tolerances Spec D introduced or re-measured** (measured figure, gate; all on
+one M5 Max, release, 2026-11-27, kernel gates about 2x the measured value):
+
+| constant | measured | gate |
+|---|---|---|
+| `TOL_ATTN_SPLIT` | 5.384e-7 (full, extent 8, queries 5..=12) | 1.1e-6 |
+| `TOL_ATTN_SPLIT_F64` (10001 keys against the f64 reference) | 1.562e-7 | 3.2e-7 |
+| `TOL_ATTN_SPLIT_HUGE` (logits in the thousands) | 1.361e-6 | 2.7e-6 |
+| `TOL_ATTN_F16` (f16 cache against the unrounded scalar) | 3.428e-5 | 7.0e-5 |
+| `TOL_CTRL` | 1.813e-6 (`ctrl_main`; seed dependent, see below) | 3.6e-6 |
+| `TOL_MV_BF16_V` | 4.963e-8 | 1.0e-7 |
+| `TOL_MV_WIDE` | 6.562e-8 | 1.3e-7 |
+| `TOL_KMAT_BF16` (branch B, prefill lm head) | 4.898e-8 | 1.0e-7 |
+| `TOL_DECODE_F16` (f16 cache, tiny model, against the f32 scalar) | logits 6.974e-3 | 1.4e-2 |
+| `TOL_TRUNCATE_F16` | 3.508e-5 | 7.0e-5 |
+| `TOL_VERIFY_MAINLINE` / `TOL_VERIFY_UNSLOTH` (real files) | 0 (bit-identical) / 5.401e-7 | 0.0 / 1.1e-6 |
+| `TOL_VERIFY_TRUNCATE_MAINLINE` / `_UNSLOTH` | 9.697e-7 / 9.500e-7 | 2.0e-6 / 1.9e-6 |
+| `TOL_VERIFY_TRUNCATE_ABOVE_CKPT` (tiny model) | 2.121e-6 | 4.5e-6 |
+| `TOL_CHECKPOINT` (tiny model, T17B) | 2e-6 to 3e-6 | 5e-6 |
+| `TOL_CKPT_SCALAR` (tiny model, T17B) | 1.948e-5 | 4e-5 |
+
+The per-model f16 gates are token equality and argmax (the numeric model-level
+f16 tolerances were dropped by decision in T8 for the real files; the two
+tiny-model `_F16` constants above remain). `TOL_CTRL` is seed dependent
+(other seeds reach 5e-6 to 7e-6 even with one dtype); whether the host f32
+reference is the excess has not been checked against an f64 reference. The
+progress ledger lists the `TOL_CKPT_SCALAR` measured worst as 1.1e-5; the code
+and the T17B section say 1.948e-5, which this table follows.
+
+**Deviations and open points.**
+
+- The f16 K/V cache is an environment variable (`INKLING_KV_F16=1`, plus
+  `MetalBackend::new_with_kv`), not a public API switch, and fails the decode
+  router-pick gates by design (its gates are tokens only).
+- `Backend` gained `verify`, `verify_is_atomic`, `prefill_chunk` and
+  `forward_checkpointed`; it is a public trait and all four are defaulted.
+- Rollback after a partial acceptance is a full `truncate`: a checkpoint
+  restore plus a replay of up to 63 tokens through prefill. Spec C will measure
+  its cost.
+- The D3 branch taken was B (keep the candle prefill). The block graph's
+  64-token prefill took 0.62, 0.75 and 0.65 of the candle time on mainline and
+  1.03, 1.02 and 1.02 on unsloth against the required at most 0.50 and it takes
+  no conv checkpoints inside a block, so branch A (16A, 17A) was skipped
+  ("Spec D: prefill decision", "Why the candle prefill stays").
+- Verify reads the dense projections and the head once per tile of 8 but the
+  router and controllers once per token; BF16 experts (unsloth layers 20-23)
+  and F32 experts read an expert once per slot (no grouped BF16 kernel). On
+  unsloth, NVFP4 experts in a block go through `moe_grouped`, so verify is not
+  bit-identical there (5.401e-7, equal tokens and equal picks on one 64-token
+  prompt); a larger prompt sample is advisable before Spec C relies on it.
+- Truncation figures moved at T17B (bit-exact sub-checks of `truncate(64)` and
+  `truncate(65)` lost to 256-token chunking) and stay inside the unchanged
+  `TOL_TRUNCATE_*` gates.
+- Linux and Windows are compile-checked only (no GPU); a Linux target
+  `cargo check` and `cargo clippy --all-targets -D warnings` of this crate with
+  and without `candle` pass as of T18 (T18 fixed two test-only warnings there:
+  an unused `TOL_KMAT_BF16` and `check_chunk`'s unused `self` and `Result`
+  off macOS). Single GPU (M5 Max).
+- Carried from the task reviews and still open: `mv_checks` does not refuse
+  an output overlapping its weights; the real-file router picks of a verify
+  block are compared for the last token only; the quiet-machine baseline
+  (below).
+
+**The quiet rerun still to do.** On an otherwise idle machine (1-minute load
+average below about 1.0, no other model holder, `ps` showing nothing above 10%
+CPU), from the repository root:
+
+```sh
+export INKLING_MAINLINE_GGUF=<path>/Inkling-2-Mini-Q8_0.gguf
+export INKLING_UNSLOTH_GGUF=<path>/Inkling-2-Mini-UD-Q8_K_XL.gguf
+crates/inkling-engine/tools/spec_d_bench.sh T18-quiet
+crates/inkling-engine/tools/spec_d_prof.sh T18-quiet
+```
+
+then add a `T18-quiet` row to the speed log and replace the "latest figure"
+column of the summary table with it. Until then no speedup is claimed.
+
+#### T18: gates after the cleanup
+
+`spec_d_gates.sh T18 all`: 14 of 14 ok (`/tmp/spec-d/gates-T18`), every figure
+line equal to T17B's: mainline greedy 0 differing from llama.cpp, top-32
+9.822e-2; unsloth greedy 64/64, 1.313e-6; unsloth vs mainline 3.181e-2;
+truncation M 4.367e-7 (truncate(65) then decode 6.384e-7), U 5.350e-7
+(6.090e-7); decode vs scalar M 2.148e-6 / 3.703e-6, U 1.313e-6 / 2.053e-6; no
+router pick differing over 3024 (slot, step) on either file; prefill vs
+result_output 2.980e-2, vs scalar 5.636e-7; F32 dense 9.514e-7; verify M
+bit-identical, U 5.401e-7. Lib digests unchanged: f32 5f5e9e6a04634517, q8_0
+64afce22a4a0d325, prefill-then-decode 2c862b93ea2b90cf.
+`every_kernel_source_mutation_fails_its_test` passes with the nine `attn:`
+entries gone (the other needles still match exactly once).
