@@ -1823,7 +1823,7 @@ fn append_gpu_suspend_note(out: &mut String, syntax: ToolSyntax) {
     out.push_str(match syntax {
         ToolSyntax::Qwen => GPU_SUSPEND_EXAMPLE_QWEN,
         ToolSyntax::Gemma => GPU_SUSPEND_EXAMPLE_GEMMA,
-        ToolSyntax::Flint => GPU_SUSPEND_EXAMPLE_FLINT,
+        ToolSyntax::Flint | ToolSyntax::Inkling => GPU_SUSPEND_EXAMPLE_FLINT,
         ToolSyntax::Dsml | ToolSyntax::Dsml41 => GPU_SUSPEND_EXAMPLE_DSML,
     });
 }
@@ -2665,7 +2665,7 @@ pub fn build_short_system_prompt_reminder(
     let mut out = String::from("\n\n[System prompt reminder follows.]\n");
     out.push_str(match syntax {
         ToolSyntax::Qwen => qwen_syntax_reminder(),
-        ToolSyntax::Flint => flint_syntax_reminder(),
+        ToolSyntax::Flint | ToolSyntax::Inkling => flint_syntax_reminder(),
         ToolSyntax::Dsml => dsml_syntax_reminder(),
         ToolSyntax::Dsml41 => dsml41_syntax_reminder(),
         ToolSyntax::Gemma => gemma_syntax_reminder(),

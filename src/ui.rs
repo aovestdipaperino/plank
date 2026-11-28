@@ -695,6 +695,8 @@ fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax)
                 "Tool error: invalid Flint tool call: {err}\n{}",
                 sysprompt::flint_syntax_reminder()
             ),
+            // Temporary: Task 8 gives Inkling its own reminder text.
+            sysprompt::ToolSyntax::Inkling => format!("Tool error: invalid tool call: {err}\n"),
         },
     }
 }
@@ -11846,6 +11848,7 @@ the original is frozen and listed in /tree"
                     crate::sysprompt::ToolSyntax::Dsml41 => "dsml41",
                     crate::sysprompt::ToolSyntax::Gemma => "gemma",
                     crate::sysprompt::ToolSyntax::Flint => "flint",
+                    crate::sysprompt::ToolSyntax::Inkling => "inkling",
                 },
                 artifact_version,
                 companion: &companion,

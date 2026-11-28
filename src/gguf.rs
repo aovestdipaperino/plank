@@ -35,6 +35,8 @@ pub enum ModelFamily {
     Gemma,
     /// Flint (`flint`), run on the native Rust engine (`flintengine`).
     Flint,
+    /// Inkling 2 (`inkling2`, `inkling2_loop`), run on the native Rust engine.
+    Inkling,
 }
 
 impl ModelFamily {
@@ -47,6 +49,7 @@ impl ModelFamily {
             Self::Qwen => "qwen",
             Self::Gemma => "gemma",
             Self::Flint => "flint",
+            Self::Inkling => "inkling",
         }
     }
 }
@@ -64,6 +67,7 @@ impl From<trace_stream::syntax::ToolSyntax> for ModelFamily {
             trace_stream::syntax::ToolSyntax::Dsml => Self::Ds4,
             trace_stream::syntax::ToolSyntax::Gemma => Self::Gemma,
             trace_stream::syntax::ToolSyntax::Flint => Self::Flint,
+            trace_stream::syntax::ToolSyntax::Inkling => Self::Inkling,
         }
     }
 }
@@ -82,6 +86,12 @@ pub const GEMMA4_ARCH: &str = "gemma4";
 
 /// The `general.architecture` value of a Flint GGUF.
 pub const FLINT_ARCH: &str = "flint";
+
+/// The `general.architecture` value of an Inkling 2 GGUF in the looped spelling.
+pub const INKLING_ARCH_LOOP: &str = "inkling2_loop";
+
+/// The `general.architecture` value of an Inkling 2 GGUF in the plain spelling.
+pub const INKLING_ARCH: &str = "inkling2";
 
 /// Refuses to allocate for a declared length beyond this. The file may be
 /// truncated or not a GGUF at all, and a bogus 64-bit length would otherwise
@@ -105,6 +115,7 @@ pub fn family_of(path: &Path) -> ModelFamily {
         Some(DS41_ARCH) => ModelFamily::Ds41,
         Some(GEMMA4_ARCH) => ModelFamily::Gemma,
         Some(FLINT_ARCH) => ModelFamily::Flint,
+        Some(INKLING_ARCH_LOOP | INKLING_ARCH) => ModelFamily::Inkling,
         _ => ModelFamily::Ds4,
     }
 }
@@ -708,6 +719,20 @@ mod tests {
         use trace_stream::syntax::ToolSyntax;
         assert_eq!(ModelFamily::from(ToolSyntax::Flint), ModelFamily::Flint);
         assert_eq!(ModelFamily::Flint.as_str(), "flint");
+    }
+
+    #[test]
+    fn both_inkling_architectures_are_the_inkling_family() {
+        use trace_stream::syntax::ToolSyntax;
+        for arch in [INKLING_ARCH_LOOP, INKLING_ARCH] {
+            let p = Gguf::default()
+                .str_val("general.architecture", arch)
+                .write(&format!("inkling-{arch}"));
+            assert_eq!(family_of(&p), ModelFamily::Inkling, "{arch}");
+            let _ = std::fs::remove_file(p);
+        }
+        assert_eq!(ModelFamily::from(ToolSyntax::Inkling), ModelFamily::Inkling);
+        assert_eq!(ModelFamily::Inkling.as_str(), "inkling");
     }
 
     /// `deepseek41` is not a prefix match away from `deepseek4` and must not

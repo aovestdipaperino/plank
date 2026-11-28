@@ -620,6 +620,7 @@ pub struct GateBias {
     pub qwen: i32,
     pub gemma: i32,
     pub flint: i32,
+    pub inkling: i32,
 }
 
 impl GateBias {
@@ -635,6 +636,7 @@ impl GateBias {
             crate::gguf::ModelFamily::Qwen => "qwen",
             crate::gguf::ModelFamily::Gemma => "gemma",
             crate::gguf::ModelFamily::Flint => "flint",
+            crate::gguf::ModelFamily::Inkling => "inkling",
         }
     }
 
@@ -647,6 +649,7 @@ impl GateBias {
             crate::gguf::ModelFamily::Qwen => self.qwen,
             crate::gguf::ModelFamily::Gemma => self.gemma,
             crate::gguf::ModelFamily::Flint => self.flint,
+            crate::gguf::ModelFamily::Inkling => self.inkling,
         }
     }
 }
@@ -1036,6 +1039,7 @@ impl Settings {
             set("qwen", &mut self.memory.gate_bias.qwen);
             set("gemma", &mut self.memory.gate_bias.gemma);
             set("flint", &mut self.memory.gate_bias.flint);
+            set("inkling", &mut self.memory.gate_bias.inkling);
             self.note("memory.gateBias", origin);
         }
     }
@@ -1675,6 +1679,7 @@ impl Settings {
                         ("qwen".to_string(), inum(b.qwen)),
                         ("gemma".to_string(), inum(b.gemma)),
                         ("flint".to_string(), inum(b.flint)),
+                        ("inkling".to_string(), inum(b.inkling)),
                     ])
                 }),
             );
@@ -2944,6 +2949,35 @@ mod tests {
         ] {
             assert_eq!(s.memory.gate_threshold_percent(f), 60);
         }
+    }
+
+    #[test]
+    fn memory_gate_bias_inkling_round_trips_through_a_settings_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "plank-gate-bias-inkling-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        let mut s = Settings::default();
+        s.overlay(r#"{"memory":{"gateBias":{"inkling":-7}}}"#);
+        assert_eq!(s.memory.gate_bias.inkling, -7);
+        assert_eq!(GateBias::key(crate::gguf::ModelFamily::Inkling), "inkling");
+        assert_eq!(
+            s.memory
+                .gate_bias
+                .for_family(crate::gguf::ModelFamily::Inkling),
+            -7
+        );
+        s.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut reloaded = Settings::default();
+        reloaded.overlay(&text);
+        assert_eq!(reloaded.memory.gate_bias.inkling, -7);
+        assert_eq!(reloaded.memory.gate_bias.flint, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -14,6 +14,12 @@ pub const GEMMA4_ARCH: &str = "gemma4";
 /// The `general.architecture` value of a Flint GGUF.
 pub const FLINT_ARCH: &str = "flint";
 
+/// The `general.architecture` value of an Inkling 2 GGUF in the looped spelling.
+pub const INKLING_ARCH_LOOP: &str = "inkling2_loop";
+
+/// The `general.architecture` value of an Inkling 2 GGUF in the plain spelling.
+pub const INKLING_ARCH: &str = "inkling2";
+
 /// Refuses to allocate for a declared length beyond this. The file may be
 /// truncated or not a GGUF at all, and a bogus 64-bit length would otherwise
 /// become an allocation.

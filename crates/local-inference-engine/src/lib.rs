@@ -289,6 +289,8 @@ pub enum Family {
     Gemma,
     /// Flint on candle.
     Flint,
+    /// Inkling 2 on its own Rust engine; this crate opens no session for it yet.
+    Inkling,
 }
 
 impl Family {
@@ -301,6 +303,7 @@ impl Family {
         match gguf::architecture(path).as_deref() {
             Some(gguf::GEMMA4_ARCH) => Self::Gemma,
             Some(gguf::FLINT_ARCH) => Self::Flint,
+            Some(gguf::INKLING_ARCH_LOOP | gguf::INKLING_ARCH) => Self::Inkling,
             _ => Self::Ds4,
         }
     }
@@ -366,6 +369,12 @@ impl Model {
             Family::Flint => {
                 return Err(Error::new(format!(
                     "{} is a Flint model; this build has no Flint backend (enable the `flint` feature)",
+                    options.model.display()
+                )));
+            }
+            Family::Inkling => {
+                return Err(Error::new(format!(
+                    "{} is an Inkling model; this crate has no Inkling session yet (plank runs it through its own engine)",
                     options.model.display()
                 )));
             }

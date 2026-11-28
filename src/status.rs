@@ -734,11 +734,12 @@ pub fn set_local_family(family: crate::gguf::ModelFamily) {
         crate::gguf::ModelFamily::Qwen => 1,
         crate::gguf::ModelFamily::Gemma => 2,
         crate::gguf::ModelFamily::Flint => 3,
+        crate::gguf::ModelFamily::Inkling => 4,
     };
     LOCAL_FAMILY_TAG.store(tag, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The family tag the origin label carries: `ds`, `qwen`, `gemma` or `flint`.
+/// The family tag the origin label carries: `ds`, `qwen`, `gemma`, `flint` or `inkling`.
 ///
 /// Short on purpose. It sits in the footer's tightest segment, and the point
 /// is to answer "which model is this" at a glance, not to name the release.
@@ -747,6 +748,7 @@ fn local_family_tag() -> &'static str {
         1 => "qwen",
         2 => "gemma",
         3 => "flint",
+        4 => "inkling",
         _ => "ds",
     }
 }
@@ -4026,6 +4028,25 @@ mod tests {
         // never reach the bar, or the tag would be silently missing.
         assert!(!line.contains("(local )"), "{line}");
         assert!(!line.contains("(local ⚡"), "{line}");
+    }
+
+    /// Inkling has its own footer tag, so a run of it is never read as Flint.
+    #[test]
+    fn the_origin_label_names_inkling() {
+        let _guard = origin_test_guard();
+        reset_engine_origins();
+        let st = Status {
+            ctx_size: 100,
+            ..Status::default()
+        };
+        set_local_family(crate::gguf::ModelFamily::Inkling);
+        let line = build_status_text(&st, false, true);
+        assert!(line.contains("(local:inkling"), "{line}");
+        assert!(
+            !line.contains("(local:flint"),
+            "Inkling is not Flint: {line}"
+        );
+        set_local_family(crate::gguf::ModelFamily::Ds4);
     }
 
     // The two blink glyphs themselves, independent of any segment plumbing:

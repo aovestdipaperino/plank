@@ -1174,7 +1174,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             sink,
             syntax,
             gemma_opener: syntax == ToolSyntax::Gemma,
-            flint_opener: syntax == ToolSyntax::Flint,
+            flint_opener: matches!(syntax, ToolSyntax::Flint | ToolSyntax::Inkling),
             flint_sniffing: false,
             parser: Parser::dsml(syntax),
             viz: ToolViz::default(),
@@ -5255,6 +5255,24 @@ mod qwen_dialect_tests {
         assert!(shown.contains("Reading Cargo.toml"), "{shown:?}");
         assert!(!shown.contains("<arg_key>"), "{shown:?}");
         assert!(!shown.contains("<tool_call>"), "{shown:?}");
+    }
+
+    /// Inkling streams as Flint's text stanza, so its renderer parses the
+    /// same call the Flint renderer does.
+    #[test]
+    fn an_inkling_stanza_is_parsed_like_a_flint_one() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Inkling);
+        sr.push("Let me look.\n");
+        sr.push(FLINT_CALL);
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        assert_eq!(done.calls.len(), 1, "{:?}", sr.sink().visible);
+        let call = &done.calls[0];
+        assert_eq!(call.name, "read");
+        assert_eq!(call.arg_value("path"), Some("Cargo.toml"));
+        assert!(!call.args[1].is_string, "20 is JSON");
+        assert!(sr.parser.is_flint());
     }
 
     /// The banner names a non-read tool and shows each argument.

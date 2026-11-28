@@ -33,7 +33,7 @@ rust-version = "1.93"
 exclude = ["assets/*", "refs/ds4/*", "refs/obscura/*", "refs/edit/*", "*.gguf", "ds4flash.gguf", "spike/*", "guests/*"]
 
 [features]
-default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint"]
+default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling"]
 # Image pasting (pasted clipboard images, image file paths). This was off while
 # the model had no way to act on an image-file reference — the attachment named
 # a path and nothing could read it. The `ocr-mcp` MCP server closes that gap
@@ -82,6 +82,14 @@ gemma = ["dep:gemma-engine", "gemma-engine/candle", "local-inference-engine/gemm
 # `nativeengine`, whose session and sampler are gemma-engine's, so it pulls
 # gemma-engine in too (without the `local-inference-engine` Gemma half).
 flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle", "local-inference-engine/flint"]
+# Inkling 2 in native Rust (`crates/inkling-engine`): the `InklingEngine`
+# behind `Engine`. On by default, like `gemma` and `flint`. It runs on Metal
+# only: off macOS the crate still compiles (its pure modules, the candle
+# prefill and the tokenizer) and opening an Inkling model is a runtime error,
+# "Inkling needs Metal on this build". It runs on `nativeengine`, whose
+# sampler and template kinds are gemma-engine's, and reads GGUF headers
+# through flint-engine.
+inkling = ["dep:inkling-engine", "inkling-engine/candle", "dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
@@ -114,6 +122,7 @@ gguf-delta = { path = "crates/gguf-delta", version = "0.1.0" }
 libc = "0.2"
 gemma-engine = { path = "crates/gemma-engine", optional = true }
 flint-engine = { path = "crates/flint-engine", optional = true }
+inkling-engine = { path = "crates/inkling-engine", optional = true }
 # unstable-rendered-line-info exposes Paragraph::line_count for exact
 # wrapped-line counts, so scrollback can clamp to the true bottom (word-wrap
 # produces more rows than a char-packing estimate).
@@ -244,6 +253,7 @@ gguf-delta = { path = "crates/gguf-delta", version = "0.1.0", features = ["testi
 trace-stream = { path = "crates/trace-stream", features = ["no-tool-error-log"] }
 gemma-engine = { path = "crates/gemma-engine", features = ["testgguf"] }
 flint-engine = { path = "crates/flint-engine", features = ["testgguf"] }
+inkling-engine = { path = "crates/inkling-engine", features = ["testgguf"] }
 
 [lints]
 workspace = true

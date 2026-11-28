@@ -441,7 +441,9 @@ pub fn ensure_side_artifacts(
     // reached; this keeps any other caller from treating them as `DeepSeek`.
     if matches!(
         family,
-        crate::gguf::ModelFamily::Gemma | crate::gguf::ModelFamily::Flint
+        crate::gguf::ModelFamily::Gemma
+            | crate::gguf::ModelFamily::Flint
+            | crate::gguf::ModelFamily::Inkling
     ) {
         crate::status::set_ssd_streaming(false);
         engine.vision_path = None;

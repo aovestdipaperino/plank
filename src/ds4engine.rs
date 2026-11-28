@@ -398,6 +398,7 @@ fn model_supports_vision(family: crate::gguf::ModelFamily, path: &Path) -> bool 
         crate::gguf::ModelFamily::Qwen
             | crate::gguf::ModelFamily::Gemma
             | crate::gguf::ModelFamily::Flint
+            | crate::gguf::ModelFamily::Inkling
     ) && crate::gguf::supports_vision(path)
 }
 
@@ -419,7 +420,9 @@ fn report_text_only(
     // to tell.
     if matches!(
         family,
-        crate::gguf::ModelFamily::Gemma | crate::gguf::ModelFamily::Flint
+        crate::gguf::ModelFamily::Gemma
+            | crate::gguf::ModelFamily::Flint
+            | crate::gguf::ModelFamily::Inkling
     ) {
         return;
     }
@@ -3562,7 +3565,9 @@ fn warn_on_companion_mismatch(family: crate::gguf::ModelFamily, companion: &Path
         crate::gguf::ModelFamily::Ds4 | crate::gguf::ModelFamily::Ds41 => "deepseek4-dspark",
         // Gemma and Flint never open on this engine and have no drafter to
         // compare to.
-        crate::gguf::ModelFamily::Gemma | crate::gguf::ModelFamily::Flint => return,
+        crate::gguf::ModelFamily::Gemma
+        | crate::gguf::ModelFamily::Flint
+        | crate::gguf::ModelFamily::Inkling => return,
     };
     if arch != expected {
         eprintln!(

@@ -127,8 +127,8 @@ pub mod mempressure;
 pub mod miniedit;
 pub mod names;
 /// A native-Rust model behind [`engine::Engine`], generic over its family
-/// (Gemma and Flint): the transcript reconcile, the KV and the warm walk.
-#[cfg(any(feature = "gemma", feature = "flint"))]
+/// (Gemma, Flint and Inkling): the transcript reconcile, the KV and the warm walk.
+#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
 pub mod nativeengine;
 pub mod notify;
 #[cfg(feature = "use_obscura")]

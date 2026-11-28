@@ -4929,6 +4929,7 @@ dependencies = [
  "gguf-delta",
  "git2",
  "image",
+ "inkling-engine",
  "libc",
  "liteparse",
  "local-inference-engine",

@@ -19,6 +19,8 @@ pub enum ToolSyntax {
     Gemma,
     /// Flint's `<tool_call>NAME<arg_key>…</arg_key><arg_value>…</arg_value></tool_call>`.
     Flint,
+    /// Inkling 2's native tool message, which plank's Inkling engine streams as Flint's text stanza.
+    Inkling,
 }
 
 /// The tag spellings of one DSML dialect.
@@ -52,7 +54,9 @@ impl ToolSyntax {
     /// file — a renamed or relocated model still resolves correctly.
     #[must_use]
     pub fn for_model_name(name: &str) -> Self {
-        if name.starts_with("Flint") {
+        if name.starts_with("Inkling") {
+            Self::Inkling
+        } else if name.starts_with("Flint") {
             Self::Flint
         } else if name.starts_with("Gemma 4") {
             Self::Gemma
@@ -95,7 +99,7 @@ impl ToolSyntax {
                 invoke_name: " invoke",
                 param_name: " parameter",
             }),
-            Self::Qwen | Self::Gemma | Self::Flint => None,
+            Self::Qwen | Self::Gemma | Self::Flint | Self::Inkling => None,
         }
     }
 }
@@ -103,6 +107,20 @@ impl ToolSyntax {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inkling_is_named_by_its_prefix_in_both_spellings() {
+        assert_eq!(
+            ToolSyntax::for_model_name("Inkling-2-Mini"),
+            ToolSyntax::Inkling
+        );
+        assert_eq!(
+            ToolSyntax::for_model_name("Inkling 2 Mini"),
+            ToolSyntax::Inkling
+        );
+        assert!(ToolSyntax::Inkling.dsml_tags().is_none());
+        assert!(!ToolSyntax::Inkling.is_xml_tool_call());
+    }
 
     /// Both Qwen shapes the C declares — the full model and the `mini` — must
     /// land on the Qwen dialect, and nothing else may.
