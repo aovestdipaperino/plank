@@ -37,6 +37,10 @@ pub const MESSAGE_TOOL: &str = "<|message_tool|>";
 pub const CONTENT_TEXT: &str = "<|content_text|>";
 /// Marks a block's content as reasoning.
 pub const CONTENT_THINKING: &str = "<|content_thinking|>";
+/// Marks a block's content as XML (the tool declarations).
+pub const CONTENT_XML: &str = "<|content_xml|>";
+/// Marks a block's content as a tool call's JSON.
+pub const CONTENT_INVOKE_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 /// Closes one message or block.
 pub const END_MESSAGE: &str = "<|end_message|>";
 /// Ends the model's turn (the file's eos and eot id).
@@ -106,6 +110,105 @@ fn message(role: &'static str, text: &str) -> [Piece; 4] {
     ]
 }
 
+/// A system message: `<|message_system|><|content_text|>TEXT<|end_message|>`.
+#[must_use]
+pub fn system_message(text: &str) -> Vec<Piece> {
+    message(MESSAGE_SYSTEM, text).into()
+}
+
+/// A user message: `<|message_user|><|content_text|>TEXT<|end_message|>`.
+#[must_use]
+pub fn user_message(text: &str) -> Vec<Piece> {
+    message(MESSAGE_USER, text).into()
+}
+
+/// The effort message the template writes once, before the first
+/// non-system message.
+#[must_use]
+pub fn effort_message(effort: Effort) -> Vec<Piece> {
+    system_message(&format!("Thinking effort level: {}", effort.literal()))
+}
+
+/// The tools message: `specs_json` is the template's sorted, compact JSON
+/// array of the tool specs.
+#[must_use]
+pub fn tool_declare(specs_json: &str) -> Vec<Piece> {
+    vec![
+        Piece::Control(MESSAGE_SYSTEM),
+        Piece::Text("tool_declare".to_string()),
+        Piece::Control(CONTENT_XML),
+        Piece::Text(specs_json.to_string()),
+        Piece::Control(END_MESSAGE),
+    ]
+}
+
+/// A tool result: the tool's name in the header, then the text.
+#[must_use]
+pub fn tool_message(name: &str, text: &str) -> Vec<Piece> {
+    vec![
+        Piece::Control(MESSAGE_TOOL),
+        Piece::Text(name.to_string()),
+        Piece::Control(CONTENT_TEXT),
+        Piece::Text(text.to_string()),
+        Piece::Control(END_MESSAGE),
+    ]
+}
+
+fn model_block(marker: &'static str, text: &str) -> Vec<Piece> {
+    vec![
+        Piece::Control(MESSAGE_MODEL),
+        Piece::Control(marker),
+        Piece::Text(text.to_string()),
+        Piece::Control(END_MESSAGE),
+    ]
+}
+
+/// A reasoning block of the model's reply.
+#[must_use]
+pub fn thinking_block(text: &str) -> Vec<Piece> {
+    model_block(CONTENT_THINKING, text)
+}
+
+/// An answer block of the model's reply.
+#[must_use]
+pub fn text_block(text: &str) -> Vec<Piece> {
+    model_block(CONTENT_TEXT, text)
+}
+
+/// The JSON of a tool call, as the template writes it:
+/// `{"name":NAME,"args":{K:V,...}}`. `NAME` and each `K` are JSON-quoted;
+/// each `V` is already-rendered JSON text, written verbatim. The pairs are
+/// sorted by key in byte order.
+#[must_use]
+pub fn tool_call_json(name: &str, args: &[(String, String)]) -> String {
+    let quote = |s: &str| serde_json::to_string(s).unwrap_or_default();
+    let mut sorted: Vec<&(String, String)> = args.iter().collect();
+    sorted.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut out = format!("{{\"name\":{},\"args\":{{", quote(name));
+    for (i, (k, v)) in sorted.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&quote(k));
+        out.push(':');
+        out.push_str(v);
+    }
+    out.push_str("}}");
+    out
+}
+
+/// A tool call of the model's reply: the name in the header, then the JSON.
+#[must_use]
+pub fn tool_call_block(name: &str, args: &[(String, String)]) -> Vec<Piece> {
+    vec![
+        Piece::Control(MESSAGE_MODEL),
+        Piece::Text(name.to_string()),
+        Piece::Control(CONTENT_INVOKE_TOOL_JSON),
+        Piece::Text(tool_call_json(name, args)),
+        Piece::Control(END_MESSAGE),
+    ]
+}
+
 /// The pieces one user turn adds. The first turn of a conversation carries
 /// the optional system message and the effort message ahead of the user
 /// message; later turns are the user message alone.
@@ -114,14 +217,11 @@ pub fn render_turn(first: bool, system: Option<&str>, effort: Effort, user: &str
     let mut out = Vec::new();
     if first {
         if let Some(s) = system {
-            out.extend(message(MESSAGE_SYSTEM, s));
+            out.extend(system_message(s));
         }
-        out.extend(message(
-            MESSAGE_SYSTEM,
-            &format!("Thinking effort level: {}", effort.literal()),
-        ));
+        out.extend(effort_message(effort));
     }
-    out.extend(message(MESSAGE_USER, user));
+    out.extend(user_message(user));
     out
 }
 
@@ -234,6 +334,13 @@ impl ReplyReader {
             self.at
         };
         Kind::Control
+    }
+
+    /// Whether the reader is between `<|message_model|>` and its content
+    /// marker, where a tool name is written.
+    #[must_use]
+    pub fn in_header(&self) -> bool {
+        self.at == At::Header
     }
 
     /// Whether a block is open (a header or content not yet closed).
@@ -404,6 +511,74 @@ mod tests {
     fn resolve_names_the_missing_marker() {
         let e = ChatIds::resolve(|s| (s != END_SAMPLING).then_some(7)).unwrap_err();
         assert!(e.contains(END_SAMPLING), "{e}");
+    }
+
+    #[test]
+    fn the_tools_message_and_a_tool_result_read_as_the_template_writes_them() {
+        assert_eq!(
+            spell(&tool_declare(
+                r#"[{"description":"d","name":"n","parameters":{},"type":"function"}]"#
+            )),
+            r#"<|message_system|>tool_declare<|content_xml|>[{"description":"d","name":"n","parameters":{},"type":"function"}]<|end_message|>"#
+        );
+        assert_eq!(
+            spell(&tool_message("read", "file body")),
+            "<|message_tool|>read<|content_text|>file body<|end_message|>"
+        );
+    }
+
+    #[test]
+    fn a_tool_call_block_sorts_its_arguments_and_quotes_only_names() {
+        let args = vec![
+            ("path".to_string(), r#""src/a.rs""#.to_string()),
+            ("limit".to_string(), "20".to_string()),
+            ("Z".to_string(), r#"{"k":[1,2]}"#.to_string()),
+        ];
+        assert_eq!(
+            tool_call_json("read", &args),
+            r#"{"name":"read","args":{"Z":{"k":[1,2]},"limit":20,"path":"src/a.rs"}}"#
+        );
+        assert_eq!(tool_call_json("x", &[]), r#"{"name":"x","args":{}}"#);
+        assert_eq!(
+            spell(&tool_call_block("x", &[])),
+            r#"<|message_model|>x<|content_invoke_tool_json|>{"name":"x","args":{}}<|end_message|>"#
+        );
+        // a name or key with a quote is escaped as JSON
+        assert_eq!(
+            tool_call_json("a\"b", &[("k\n".to_string(), "null".to_string())]),
+            r#"{"name":"a\"b","args":{"k\n":null}}"#
+        );
+    }
+
+    #[test]
+    fn the_blocks_of_a_reply_and_the_reader_s_header_state() {
+        assert_eq!(
+            spell(&thinking_block("hm")),
+            "<|message_model|><|content_thinking|>hm<|end_message|>"
+        );
+        assert_eq!(
+            spell(&text_block("hi")),
+            "<|message_model|><|content_text|>hi<|end_message|>"
+        );
+        let mut r = ReplyReader::new(IDS);
+        assert!(!r.in_header());
+        r.push(IDS.message_model, true);
+        assert!(r.in_header());
+        assert_eq!(r.push(7, false), Kind::Other); // a tool name
+        assert!(r.in_header());
+        r.push(999, true); // another content marker
+        assert!(!r.in_header() && r.in_block());
+    }
+
+    #[test]
+    fn render_turn_is_unchanged_by_the_new_builders() {
+        let p = render_turn(true, Some("sys"), Effort::Low, "hi");
+        assert_eq!(
+            spell(&p),
+            "<|message_system|><|content_text|>sys<|end_message|>\
+<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|>\
+<|message_user|><|content_text|>hi<|end_message|>"
+        );
     }
 
     #[test]
