@@ -104,6 +104,10 @@ pub mod home;
 pub mod hooks;
 pub mod host;
 pub mod imagepaste;
+/// Inkling 2 behind [`engine::Engine`], over the native-Rust `inkling-engine`
+/// crate (Metal). On by default, like Gemma and Flint.
+#[cfg(feature = "inkling")]
+pub mod inklingengine;
 pub mod insights;
 pub mod interrupt;
 pub mod kvcache;
