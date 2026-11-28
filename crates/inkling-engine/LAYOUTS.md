@@ -860,8 +860,8 @@ oracle prompt (16 tokens) is prefilled and its 64 greedy tokens decoded one
 step at a time, keeping each step's logits and routed experts. Then 20
 (start, k) blocks, each on a fresh session brought to `start` by prefill plus
 decode steps, are verified: k from 1 to 8, starts 16 to 70, including blocks
-that end on 64 ((56, 8), (57, 7), (58, 6), (59, 5), (61, 3)), cross it
-((60, 8), (62, 2), (63, 4), (63, 8)) or start on it ((64, 8)), and one at
+that end on 64 ((56, 8), (57, 7), (58, 6), (59, 5), (61, 3), (62, 2)),
+cross it ((60, 8), (63, 4), (63, 8)) or start on it ((64, 8)), and one at
 70. Every row's argmax must
 equal the sequential step's, the logits rel_rms must be within the tolerance,
 and the last token's per-slot routed experts (`last_routes`) are compared
@@ -911,7 +911,7 @@ figures only, logs `/tmp/spec-d/T13-vM.out`, `T13-vU.out`):
 "verify / one step" divides verify by the mean decode step of the same row
 (k decode steps / k). Verify beats k sequential steps by 1.3x (k=2), 1.8-1.9x
 (k=4) and 2.1-2.4x (k=8), and the prefill used as a verification pass by
-about 6-9x, but it costs more than the profile's modelled ratios: 9% to
+about 3-9x (mainline 8.9 / 6.5 / 4.8x, Unsloth 6.3 / 4.7 / 2.9x at k=2 / 4 / 8; k=8 only 3-5x), but it costs more than the profile's modelled ratios: 9% to
 13% over on mainline and 7% to 24% over on Unsloth (k=8 the worst).
 
 `spec_d_gates.sh T13 decode` (every figure line identical to T12-verify):

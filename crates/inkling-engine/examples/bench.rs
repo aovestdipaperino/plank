@@ -1,6 +1,9 @@
 //! Prefill and decode speed of one model file on Metal, for LAYOUTS.md.
 //! `cargo run --release -p inkling-engine --features candle --example bench -- <model.gguf> [prompt] [decode]`
 //!
+//! Timings are relative unless the machine is idle (other processes share
+//! the GPU and CPU); label any figure NOT QUIET otherwise.
+//!
 //! Optional profiling knobs, all off by default:
 //! - `INKLING_PROF=time|kernels|sections` prints the `inkling_engine::prof`
 //!   report after the prefill and after the decode loop.
