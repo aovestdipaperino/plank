@@ -311,42 +311,9 @@ mod tests {
     use super::*;
     use flint_engine::testgguf::Builder;
 
-    const MERGES: [&str; 6] = ["h e", "l l", "he ll", "Ġ w", "o r", "Ġw or"];
-    const WORDS: [&str; 6] = ["he", "ll", "hell", "Ġw", "or", "Ġwor"];
-
     fn header(pre: &str, extra: &[(&str, i32)]) -> Header {
-        let table = bytes_to_unicode();
-        let mut tokens: Vec<String> = table.iter().map(char::to_string).collect();
-        let mut types = vec![1i32; 256];
-        for w in WORDS {
-            tokens.push(w.to_string());
-            types.push(1);
-        }
-        for (t, ty) in extra {
-            tokens.push((*t).to_string());
-            types.push(*ty);
-        }
-        let eos = u32::try_from(tokens.len() - 1).unwrap();
-        Header::parse(
-            &Builder::new()
-                .kv("tokenizer.ggml.model", &Value::Str("gpt2".into()))
-                .kv("tokenizer.ggml.pre", &Value::Str(pre.into()))
-                .kv(
-                    "tokenizer.ggml.tokens",
-                    &Value::Array(tokens.into_iter().map(Value::Str).collect()),
-                )
-                .kv(
-                    "tokenizer.ggml.token_type",
-                    &Value::Array(types.into_iter().map(Value::I32).collect()),
-                )
-                .kv(
-                    "tokenizer.ggml.merges",
-                    &Value::Array(MERGES.iter().map(|m| Value::Str((*m).into())).collect()),
-                )
-                .kv("tokenizer.ggml.eos_token_id", &Value::U32(eos))
-                .bytes(),
-        )
-        .unwrap()
+        Header::parse(&crate::testgguf::tokenizer_keys_with(Builder::new(), pre, extra).bytes())
+            .unwrap()
     }
 
     fn tiny() -> InklingTokenizer {

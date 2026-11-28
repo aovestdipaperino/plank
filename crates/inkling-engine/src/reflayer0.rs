@@ -957,11 +957,12 @@ fn ffn_stage(cx: &Ctx<'_>, x: &[f32], ffn_inp: &[f32]) -> Result<Vec<f32>> {
     Ok(conv(&moe, hid, t_n, &ffn_taps, n_conv))
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "testgguf"))]
+pub(crate) mod synth {
     use std::collections::HashMap;
+    use std::ops::Range;
 
-    use super::*;
+    use super::{LayerTensor, Result, WeightSource, err, matvec, name};
     use crate::config::Layout;
 
     /// Tensors as `(dims with ne0 first, values)`, in memory.
@@ -970,7 +971,7 @@ pub(crate) mod tests {
     }
 
     impl Synth {
-        fn get(&self, name: &str) -> Result<&(Vec<usize>, Vec<f32>)> {
+        pub(crate) fn get(&self, name: &str) -> Result<&(Vec<usize>, Vec<f32>)> {
             self.t
                 .get(name)
                 .ok_or_else(|| err(format!("no tensor {name}")))
@@ -981,6 +982,10 @@ pub(crate) mod tests {
             self.t.insert(name.to_owned(), (dims.to_vec(), v));
         }
 
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "only the layer-0 tests set one tensor")
+        )]
         pub(crate) fn set0(&mut self, t: LayerTensor, dims: &[usize], v: Vec<f32>) {
             self.set(&name(Layout::Mainline, 0, t), dims, v);
         }
@@ -1015,6 +1020,16 @@ pub(crate) mod tests {
             self.t.contains_key(name)
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use crate::config::Layout;
+
+    pub(crate) use super::synth::*;
 
     /// A tiny SWA layer 0: hidden 4, two heads of width 2 over one kv head,
     /// two relative channels, two experts (one used), conv length 2. The

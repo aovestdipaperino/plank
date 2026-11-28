@@ -39,7 +39,9 @@ pub mod slots;
 #[cfg(all(feature = "candle", target_os = "macos"))]
 mod snapshot;
 pub mod state;
-#[cfg(test)]
+#[cfg(any(feature = "testgguf", all(test, feature = "candle")))]
+pub mod testgguf;
+#[cfg(any(test, feature = "testgguf"))]
 mod testmodel;
 #[cfg(feature = "candle")]
 pub mod tokenizer;

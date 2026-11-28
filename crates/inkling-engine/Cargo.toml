@@ -10,6 +10,7 @@ repository.workspace = true
 
 [features]
 default = []
+testgguf = ["candle", "flint-engine/testgguf"]
 candle = [
     "dep:candle-core",
     "flint-engine/candle",

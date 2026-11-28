@@ -10,12 +10,20 @@
 //! low enough that the Q, K and R clips all fire. Mainline layout, every
 //! tensor F32.
 
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the `testgguf` feature uses only the F32 chat model; the Q8 variants are for lib tests"
+    )
+)]
+
 use flint_engine::gguf::{GGML_F32, Value};
 use flint_engine::testgguf::Builder;
 
 use crate::config::{InklingConfig, Layout};
 use crate::layout::{Global, LayerTensor, global_name, name};
-use crate::reflayer0::tests::Synth;
+use crate::reflayer0::synth::Synth;
 use crate::weights::{expected_dims, layer_tensors, loop_tensors};
 
 pub(crate) fn tiny_model_cfg() -> InklingConfig {
@@ -223,6 +231,25 @@ fn gguf_bytes_with(
     s: &Synth,
     quantized: &std::collections::HashSet<String>,
 ) -> Vec<u8> {
+    let mut builder = config_keys(Builder::new(), c);
+    let mut names: Vec<&String> = s.t.keys().collect();
+    names.sort();
+    for tname in names {
+        let (dims, values) = &s.t[tname];
+        let dims: Vec<u64> = dims.iter().map(|d| *d as u64).collect();
+        builder = if quantized.contains(tname) {
+            let bytes = crate::quant::quantize_q8_0(values).unwrap();
+            builder.tensor(tname, &dims, crate::quant::GGML_Q8_0, &bytes)
+        } else {
+            let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
+            builder.tensor(tname, &dims, GGML_F32, &bytes)
+        };
+    }
+    builder.bytes()
+}
+
+/// The metadata `gguf_bytes` writes for `c`, onto `b`.
+pub(crate) fn config_keys(b: Builder, c: &InklingConfig) -> Builder {
     let arch = "inkling2_loop";
     let key = |leaf: &str| format!("{arch}.{leaf}");
     let int = |n: usize| Value::U32(u32::try_from(n).unwrap());
@@ -233,8 +260,7 @@ fn gguf_bytes_with(
             c.physical_layers
         ])
     };
-    let mut builder = Builder::new()
-        .kv("general.architecture", &Value::Str(arch.into()))
+    b.kv("general.architecture", &Value::Str(arch.into()))
         .kv(&key("block_count"), &int(c.physical_layers))
         .kv(&key("context_length"), &int(c.context_length))
         .kv(&key("embedding_length"), &int(c.hidden))
@@ -272,21 +298,7 @@ fn gguf_bytes_with(
         .kv(&key("loop.start"), &int(c.loop_start))
         .kv(&key("loop.end"), &int(c.loop_end))
         .kv(&key("loop.count"), &int(c.passes))
-        .kv(&key("loop.gate_rank"), &int(c.gate_rank));
-    let mut names: Vec<&String> = s.t.keys().collect();
-    names.sort();
-    for tname in names {
-        let (dims, values) = &s.t[tname];
-        let dims: Vec<u64> = dims.iter().map(|d| *d as u64).collect();
-        builder = if quantized.contains(tname) {
-            let bytes = crate::quant::quantize_q8_0(values).unwrap();
-            builder.tensor(tname, &dims, crate::quant::GGML_Q8_0, &bytes)
-        } else {
-            let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_le_bytes()).collect();
-            builder.tensor(tname, &dims, GGML_F32, &bytes)
-        };
-    }
-    builder.bytes()
+        .kv(&key("loop.gate_rank"), &int(c.gate_rank))
 }
 
 #[test]
