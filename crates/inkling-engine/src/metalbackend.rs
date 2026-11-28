@@ -116,7 +116,7 @@ impl<'a> MetalBackend<'a> {
     /// graph sizes its grouped scratch for every backend, so this applies to
     /// plain decode too), or a weight or device failure.
     pub fn new(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
-        Self::build(file, cfg, cap, false, KvType::from_env())
+        Self::build(file, cfg, cap, false, KvType::from_env(), VERIFY_MAX)
     }
 
     /// [`Self::new`] with an explicit K/V cache type.
@@ -130,7 +130,7 @@ impl<'a> MetalBackend<'a> {
         cap: usize,
         kv: KvType,
     ) -> Result<Self> {
-        Self::build(file, cfg, cap, false, kv)
+        Self::build(file, cfg, cap, false, kv, VERIFY_MAX)
     }
 
     /// [`Self::new`] with the decode graph's weights copied tensor by
@@ -139,7 +139,46 @@ impl<'a> MetalBackend<'a> {
     /// # Errors
     /// As [`Self::new`].
     pub fn new_copied(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
-        Self::build(file, cfg, cap, true, KvType::from_env())
+        Self::build(file, cfg, cap, true, KvType::from_env(), VERIFY_MAX)
+    }
+
+    /// [`Self::new`] with a block graph of `max_block` tokens: the Spec D
+    /// prefill decision measures the graph as a prefill through it.
+    ///
+    /// # Errors
+    /// As [`Self::new`], or `max_block` below [`VERIFY_MAX`].
+    pub fn new_with_block(
+        file: &'a GgufFile,
+        cfg: &InklingConfig,
+        cap: usize,
+        max_block: usize,
+    ) -> Result<Self> {
+        if max_block < VERIFY_MAX {
+            return Err(err(format!(
+                "a block graph of {max_block} tokens cannot verify {VERIFY_MAX}"
+            )));
+        }
+        Self::build(file, cfg, cap, false, KvType::from_env(), max_block)
+    }
+
+    /// The block graph as a prefill: `tokens` in blocks of the graph's
+    /// `max_block`, returning the last token's logits. It takes no conv
+    /// checkpoint inside a block, so a `Session` never calls it.
+    ///
+    /// # Errors
+    /// No tokens, or as [`DecodeGraph::step_block`].
+    pub fn graph_prefill(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let src = GgufSource::new(self.file);
+        let mut last = Err(err("graph prefill needs at least one token"));
+        for chunk in tokens.chunks(self.graph.max_block()) {
+            let rows = embed_rows(&self.cfg, &src, chunk)?.concat();
+            last = self
+                .graph
+                .step_block(&mut self.state, &rows, chunk.len(), false)?
+                .pop()
+                .ok_or_else(|| err("graph prefill: no logits"));
+        }
+        last
     }
 
     fn build(
@@ -148,6 +187,7 @@ impl<'a> MetalBackend<'a> {
         cap: usize,
         copied: bool,
         kv: KvType,
+        max_block: usize,
     ) -> Result<Self> {
         // every cached K head row has an L2 norm of at most `qk_clip`, so no
         // value past it; V rows are RMS-normed (at most sqrt(head_dim))
@@ -175,7 +215,7 @@ impl<'a> MetalBackend<'a> {
         } else {
             DevModel::new(file, cfg, md)?
         };
-        let graph = DecodeGraph::new(cfg, model, md, cap, VERIFY_MAX)?;
+        let graph = DecodeGraph::new(cfg, model, md, cap, max_block)?;
         let prefill = PrefillModel::new(file, cfg, &dev)?;
         Ok(Self {
             cfg: cfg.clone(),
@@ -706,8 +746,10 @@ mod tests {
         let s = synth_model(&c);
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
         let mut a = Session::new(f32_backend(&file, &c, 64).unwrap()).unwrap();
-        let mut b =
-            Session::new(MetalBackend::build(&file, &c, 64, true, KvType::F32).unwrap()).unwrap();
+        let mut b = Session::new(
+            MetalBackend::build(&file, &c, 64, true, KvType::F32, VERIFY_MAX).unwrap(),
+        )
+        .unwrap();
         assert!(a.backend().graph().no_copy());
         assert_eq!(file.metal_no_copy(), Some(true));
         assert!(!b.backend().graph().no_copy());

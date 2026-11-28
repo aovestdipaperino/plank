@@ -659,6 +659,8 @@ crates/inkling-engine/tools/spec_d_bench.sh <label>
 crates/inkling-engine/tools/spec_d_prof.sh <label>
 ```
 
+The three prefill-decision runs (`prefill_paths_speed`, `graph_prefill_against_the_scalar_mainline`, `graph_prefill_against_the_scalar_unsloth` in `tests/prefill_decision.rs`) are run one `cargo test --release -p inkling-engine --features candle --test prefill_decision -- --ignored --nocapture --test-threads 1 --exact <name>` each; they are measurements, not gates.
+
 `decode` runs the nine decode, greedy, unsloth, truncation and decode
 router-pick gates (seven before T7-fix added the two router-pick tests); `prefill`
 the three prefill gates; `verify` (from the verify task on) the two
@@ -1680,3 +1682,52 @@ more than about a millisecond there. That is below this run's noise.
   bit-identical: they sum in different orders. Verify's multi-token router
   must therefore go through `matvec_wide` too, or decode and verify would
   disagree.
+
+### Spec D: prefill decision
+
+Whether the block graph (`MetalBackend::graph_prefill`, blocks of `max_block`
+tokens through `DecodeGraph::step_block`) can replace the candle prefill.
+Measurements, not gates; three decision runs in `tests/prefill_decision.rs`,
+each alone, release, with the header's command and `--exact <name>`:
+`prefill_paths_speed`, `graph_prefill_against_the_scalar_mainline`,
+`graph_prefill_against_the_scalar_unsloth`. The backend is
+`MetalBackend::new_with_block(file, cfg, 512, 256)` (cap 512, 256-token blocks).
+
+Speed (NOT QUIET: load 2.0 to 2.6, browser renderers and WindowServer
+running; three runs, each the median of three timed runs after a warm-up;
+ratio is graph / candle, lower is better for the graph). Run 1 / run 2 / run 3.
+
+| tokens | candle M (s) | graph M (s) | ratio M | candle U (s) | graph U (s) | ratio U |
+|---|---|---|---|---|---|---|
+| 25 | 0.377 / 0.375 / 1.734 | 0.152 / 0.196 / 0.788 | 0.40 / 0.52 / 0.45 | 0.294 / 0.419 / 0.509 | 0.185 / 0.270 / 0.520 | 0.63 / 0.64 / 1.02 |
+| 64 | 0.689 / 0.752 / 2.248 | 0.430 / 0.564 / 1.456 | 0.62 / 0.75 / 0.65 | 0.519 / 0.876 / 1.081 | 0.534 / 0.890 / 1.104 | 1.03 / 1.02 / 1.02 |
+| 128 | 1.245 / 1.499 / 3.547 | 0.983 / 1.297 / 2.674 | 0.79 / 0.87 / 0.75 | 0.985 / 1.846 / 2.363 | 1.072 / 2.394 / 2.435 | 1.09 / 1.30 / 1.03 |
+| 256 | 2.651 / 3.150 / 8.050 | 2.101 / 2.877 / 4.947 | 0.79 / 0.91 / 0.61 | 2.087 / 25.182 / 3.807 | 2.302 / 14.295 / 3.703 | 1.10 / 0.57 / 0.97 |
+
+(M mainline Q8_0, U Unsloth UD-Q8_K_XL. Absolute times vary 2-4x between runs
+under load; run 3 was the slowest. Unsloth 256 in run 2 hit a stall, 25 s,
+so its ratio is not meaningful.)
+
+Agreement with the scalar pass (16-token oracle prompt, f32 scalar reference):
+
+| file | graph logits | argmax graph / scalar | worst slot K/V | candle logits |
+|---|---|---|---|---|
+| mainline | 6.963e-7 | 149879 / 149879 | 9.336e-7 | 5.636e-7 |
+| unsloth | 5.785e-7 | 149879 / 149879 | 1.034e-6 | 5.097e-7 |
+
+Decision: branch B, because condition 1 failed on both files in every run.
+The graph prefill of 64 tokens takes 0.62, 0.75 and 0.65 of the candle time
+on mainline (worst 0.75) and 1.03, 1.02 and 1.02 on Unsloth (worst 1.03; the
+graph is no faster at all), against the required at most 0.50. Condition 2
+held (mainline logits 6.963e-7 <= 1.3e-6 and K/V 9.336e-7 <= 5.0e-6; unsloth
+logits 5.785e-7 <= 2.8e-6; argmax equal on both). Condition 3 held (the
+256-token block ran at cap 512 on both files without an allocation or device
+limit error; its split-attention partial scratch is `attn_part_floats(256, 24,
+128)` floats, about 204 MB). The decision does not flip between runs: no
+run reaches 0.5 at 64 tokens on either file.
+
+The two paths stay separate because the graph prefill is not fast enough to
+replace the candle prefill (condition 1: at most 0.75 of the candle time on
+mainline and no gain on Unsloth at 64 tokens), and it takes no conv
+checkpoints inside a block, so a `Session` could not use it without losing
+truncation.
