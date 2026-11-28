@@ -241,8 +241,12 @@ impl<B: Backend> Session<B> {
         Ok(())
     }
 
-    /// Feeds `tokens`, split so every multiple of 64 ends a forward call and
-    /// gets a checkpoint. Returns the last token's logits.
+    /// Feeds `tokens` in forward calls of up to the backend's
+    /// [`Backend::prefill_chunk`] tokens (one checkpoint interval by
+    /// default, so every multiple of 64 then ends a call; a larger chunk
+    /// takes the checkpoints it crosses from inside the call). Every
+    /// multiple of 64 gets a checkpoint either way. Returns the last
+    /// token's logits.
     ///
     /// # Errors
     /// No tokens, a token outside the vocabulary, more tokens than the

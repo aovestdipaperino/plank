@@ -8,9 +8,9 @@ use objc2_metal::MTLDevice as _;
 use crate::config::InklingConfig;
 use crate::decode::DecodeGraph;
 use crate::devweights::DevModel;
-use crate::prefill::{DenseMode, DevState, KvType, PrefillModel};
+use crate::prefill::{DenseMode, DevState, KvType, PREFILL_CHUNK, PrefillModel};
 use crate::reflayer0::{GgufSource, embed_rows};
-use crate::session::{Backend, VERIFY_MAX};
+use crate::session::{Backend, CHECKPOINT_EVERY, VERIFY_MAX};
 use crate::state::ConvSnapshot;
 use crate::{Result, err};
 
@@ -265,6 +265,28 @@ impl Backend for MetalBackend<'_> {
                 self.graph.step(&mut self.state, &row)
             }
             _ => self.prefill.forward(&mut self.state, tokens),
+        }
+    }
+
+    /// Chunks of [`PREFILL_CHUNK`]: the candle prefill takes conv
+    /// checkpoints from inside its chunks.
+    fn prefill_chunk(&self) -> usize {
+        PREFILL_CHUNK
+    }
+
+    fn forward_checkpointed(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, Vec<ConvSnapshot>)> {
+        match tokens {
+            [] => Err(err("forward needs at least one token")),
+            [_] => {
+                let logits = self.forward(tokens)?;
+                let snaps = if self.state.pos.is_multiple_of(CHECKPOINT_EVERY) {
+                    vec![self.state.snapshot()?]
+                } else {
+                    Vec::new()
+                };
+                Ok((logits, snaps))
+            }
+            _ => self.prefill.forward_checkpointed(&mut self.state, tokens),
         }
     }
 
@@ -1336,6 +1358,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The Metal backend takes checkpoints from inside its 256-token
+    /// chunks, and one after a one-token call that ends on a multiple of 64.
+    #[test]
+    fn metal_forward_checkpointed_returns_the_checkpoints_it_crosses() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let all = seq(200);
+        let mut m = f32_backend(&file, &c, 256).unwrap();
+        assert_eq!(m.prefill_chunk(), PREFILL_CHUNK);
+        assert!(m.forward_checkpointed(&[]).is_err());
+        let (_, snaps) = m.forward_checkpointed(&all[..62]).unwrap();
+        assert!(snaps.is_empty());
+        let (_, snaps) = m.forward_checkpointed(&all[62..63]).unwrap();
+        assert!(snaps.is_empty());
+        let (_, snaps) = m.forward_checkpointed(&all[63..64]).unwrap();
+        assert_eq!(snaps.iter().map(|s| s.pos).collect::<Vec<_>>(), [64]);
+        assert_eq!(snaps[0], m.snapshot().unwrap());
+        let (_, snaps) = m.forward_checkpointed(&all[64..200]).unwrap();
+        assert_eq!(snaps.iter().map(|s| s.pos).collect::<Vec<_>>(), [128, 192]);
+        assert_eq!(m.pos(), 200);
     }
 
     #[test]

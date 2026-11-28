@@ -1807,3 +1807,62 @@ Prefill of 256 tokens (one run of two repeats each, not a claim): mainline
 2.931 / 3.041 s old against 2.499 / 2.548 s new; unsloth 2.439 / 2.556 s old
 against 2.270 / 2.303 s new. The decode path did not change (`spec_d_bench.sh`
 not run for this task).
+
+#### T17B: 256-token candle prefill chunks with conv checkpoints inside them
+
+`MetalBackend::prefill_chunk` is now `PREFILL_CHUNK` (256), so a `Session`
+feeds the candle prefill up to 256 tokens per call (a call still ends on the
+next multiple of 256 counted from the last multiple of 64, so the chunk after
+the first starts on a checkpoint). The conv checkpoints that used to need a
+call boundary at every multiple of 64 are now captured inside the call:
+`conv` returns its concatenated input `x` (`past` history rows, then one row
+per token), and the history before position `pos0 + j` is `x.narrow(0, j,
+past)`; `PrefillModel::forward_checkpointed` collects those for every
+multiple of 64 the chunk crosses and returns them as `ConvSnapshot`s. A
+one-token call goes through the decode graph and snapshots after itself when
+it ends on a multiple of 64. A failed call returns no snapshots, and
+`Session` restores its checkpoint as before. No kernel was added or changed,
+so there is no `KERNEL_MUTATIONS` entry.
+
+Numerics (tiny model, CPU and Metal): checkpoints taken inside a chunk equal
+those of a 64-token chunking bit for bit where both cut the same way, and
+within `TOL_CHECKPOINT` (5e-6, measured worst 2e-6 to 3e-6) where they cut
+differently; against the scalar model they agree within `TOL_CKPT_SCALAR`
+(4e-5, measured worst 1.948e-5, f32 accumulation order). The 64-token
+chunking is not ground truth: with one token pattern tried first, the 64-chunk
+run flipped a router near-tie at one token that the single chunk and the
+scalar agreed on (conv stream 2 of slot 7 differed 1.5e-2 from the scalar),
+so mid-sequence runs are held to the scalar only and the test pattern avoids
+that tie.
+
+`forward_chunked` with a chunk over `PREFILL_CHUNK` on Metal is now refused
+up front (`check_chunk`), before any layer writes K/V or conv; the earlier
+behaviour was an error at the first MoE layer after earlier layers had
+written. `an_oversized_metal_chunk_is_refused_before_any_work` checks pos,
+the conv snapshot and K are untouched. A chunk larger than the token count is
+fine.
+
+Gates: `spec_d_gates.sh T17B all`, 14 of 14 ok (`/tmp/spec-d/gates-T17B`),
+every figure line equal to T16B's (mainline greedy 0 differing, top-32
+9.822e-2; unsloth 64/64, no flips, 1.313e-6; truncation M 4.367e-7 worst, U
+5.350e-7; prefill vs scalar 5.636e-7; verify M bit-identical, U 5.401e-7).
+Lib digests unchanged: f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325,
+prefill-then-decode 2c862b93ea2b90cf.
+
+Speed (NOT QUIET: load 3.1 to 3.9, other sessions running; one run, not a
+claim): the bench's warm prefill of 256 tokens takes 2.023 / 2.137 s on
+mainline (T16B 2.499 / 2.548 s) and 1.751 / 1.779 s on Unsloth (T16B 2.270 /
+2.303 s); 25 tokens 0.220 s mainline, 0.257 s Unsloth, one chunk either way,
+so unchanged from T16B (0.2205, 0.2555). The candle path still costs about
+8 ms per token at 256 tokens on mainline (2.1 s / 256) and about 7 ms on
+Unsloth, which is why the graph prefill (branch A) was measured and not
+adopted: it was no faster than 0.75 of the candle time at 64 tokens.
+
+#### Why the candle prefill stays
+
+Task 14's condition 1 failed on both files in every run: the block graph's
+64-token prefill took 0.62, 0.75 and 0.65 of the candle time on mainline and
+1.03, 1.02 and 1.02 on Unsloth, against the required at most 0.50, and the
+graph takes no conv checkpoints inside a block. With 256-token chunks and
+in-chunk checkpoints the candle path gained what the graph would have given
+a long prompt (fewer, larger calls) without losing truncation.

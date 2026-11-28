@@ -29,6 +29,7 @@ use crate::quant::{GGML_BF16, GGML_F32, GGML_Q8_0, read_rows, tensor_len};
 use crate::reflayer::{Ctx, Rows, experts_host};
 use crate::reflayer0::{Emulate, GgufSource, WeightSource, embed_rows};
 use crate::refops::{rel_index_at, route, sigmoid as ref_sigmoid, tau};
+use crate::session::CHECKPOINT_EVERY;
 use crate::slots::{Step, slot_of};
 use crate::state::{ConvSnapshot, ConvState, STREAMS, stream_widths};
 use crate::weights::{layer_tensors, loop_tensors};
@@ -46,10 +47,27 @@ use crate::{Result, err};
 /// the chunking beyond f32 summation order (`q8_0_prefill_is_independent_of_chunking`).
 pub const PREFILL_CHUNK: usize = 256;
 
-/// One chunk's start position and the optional router trace.
+/// One chunk's start position, the optional router trace, and the conv
+/// checkpoints to capture inside it.
 struct Chunk<'t> {
     pos0: usize,
     trace: Option<&'t mut PrefillTrace>,
+    /// The token offsets `j` in `1..=t_n` where `pos0 + j` is a multiple of
+    /// `CHECKPOINT_EVERY`.
+    caps: Vec<usize>,
+    /// `[cap][slot][stream]`: the `past` raw inputs before `pos0 + j`.
+    snaps: Vec<Vec<[Option<Tensor>; STREAMS]>>,
+}
+
+impl Chunk<'_> {
+    /// Keeps, for every checkpoint of the chunk, the history of `stream`
+    /// of `slot` out of that conv's concatenated input `x`.
+    fn capture(&mut self, slot: usize, stream: usize, x: &Tensor, past: usize) -> Result<()> {
+        for (ci, &j) in self.caps.iter().enumerate() {
+            self.snaps[ci][slot][stream] = Some(x.narrow(0, j, past)?.contiguous()?);
+        }
+        Ok(())
+    }
 }
 
 /// The device router's decisions of one prefill (`forward_traced`).
@@ -600,14 +618,16 @@ fn clip(
 }
 
 /// The short conv of `c` `(t, ch)` continuing `hist` `(past, ch)`: returns
-/// the output and the new history. `dynamic` is `(t, heads, n_conv)`.
+/// the output, the new history and the concatenated input `(past + t, ch)`
+/// (row `past + i` is token `i`, so the history before token `j` is rows
+/// `j..j + past`). `dynamic` is `(t, heads, n_conv)`.
 #[expect(clippy::cast_precision_loss, reason = "n_conv is a small tap count")]
 fn conv(
     c: &Tensor,
     hist: &Tensor,
     taps: &Tensor,
     dynamic: Option<&Tensor>,
-) -> Result<(Tensor, Tensor)> {
+) -> Result<(Tensor, Tensor, Tensor)> {
     let (t_n, ch) = c.dims2()?;
     let past = hist.dim(0)?;
     let n_conv = past + 1;
@@ -633,7 +653,7 @@ fn conv(
         ((n_conv + 1) as f32).sqrt()
     };
     let y = (c + acc)?.broadcast_div(&scalar(norm, c.device())?)?;
-    Ok((y, x.narrow(0, t_n, past)?.contiguous()?))
+    Ok((y, x.narrow(0, t_n, past)?.contiguous()?, x))
 }
 
 /// `(kvh, n, hd)` repeated so head `h` reads kv head `h / group`.
@@ -1162,18 +1182,21 @@ impl<'a> PrefillModel<'a> {
         };
         lap.mark("2 q/k/v/rel(+convproj) dense", sync)?;
         let slot = step.slot;
-        let (k_conv, hk) = conv(
+        let past = c.conv_len - 1;
+        let (k_conv, hk, xk) = conv(
             &k_raw,
             &st.conv[slot][0],
             self.v(&self.t(phys, T::AttnKConv))?,
             kd.as_ref(),
         )?;
-        let (v_conv, hv) = conv(
+        let (v_conv, hv, xv) = conv(
             &v_raw,
             &st.conv[slot][1],
             self.v(&self.t(phys, T::AttnVConv))?,
             vd.as_ref(),
         )?;
+        chunk.capture(slot, 0, &xk, past)?;
+        chunk.capture(slot, 1, &xv, past)?;
         st.conv[slot][0].slice_set(&hk, 0, 0)?;
         st.conv[slot][1].slice_set(&hv, 0, 0)?;
         lap.mark("3 k/v conv", sync)?;
@@ -1292,12 +1315,13 @@ impl<'a> PrefillModel<'a> {
         let attn = attn.mul(&sigmoid(&gate)?)?;
         let proj = self.m(&self.t(phys, T::AttnOutput))?.forward(&attn)?;
         lap.mark("8 gate+out dense", sync)?;
-        let (attn_out, hp) = conv(
+        let (attn_out, hp, xp) = conv(
             &proj,
             &st.conv[slot][2],
             self.v(&self.t(phys, T::AttnPostConv))?,
             None,
         )?;
+        chunk.capture(slot, 2, &xp, past)?;
         st.conv[slot][2].slice_set(&hp, 0, 0)?;
 
         let ffn_inp = if step.ip.is_multiple_of(c.attn_res_block) {
@@ -1358,12 +1382,13 @@ impl<'a> PrefillModel<'a> {
             }
         }
         lap.mark("a moe (router+experts)", sync)?;
-        let (ffn_out, hf) = conv(
+        let (ffn_out, hf, xf) = conv(
             &moe,
             &st.conv[slot][3],
             self.v(&self.t(phys, T::FfnPostConv))?,
             None,
         )?;
+        chunk.capture(slot, 3, &xf, past)?;
         st.conv[slot][3].slice_set(&hf, 0, 0)?;
         let out = (ffn_inp + ffn_out)?;
         lap.mark("b ffn post conv+residual", sync)?;
@@ -1413,19 +1438,12 @@ impl<'a> PrefillModel<'a> {
         Ok((logits, tr))
     }
 
-    fn run(
-        &self,
-        st: &mut DevState,
-        tokens: &[i32],
-        chunk: usize,
-        mut trace: Option<&mut PrefillTrace>,
-    ) -> Result<Vec<f32>> {
+    /// The checks every run makes before any work: tokens, room, slot
+    /// count and vocabulary.
+    fn check_run(&self, st: &DevState, tokens: &[i32]) -> Result<()> {
         let c = &self.cfg;
         if tokens.is_empty() {
             return Err(err("forward needs at least one token"));
-        }
-        if chunk == 0 {
-            return Err(err("a prefill chunk holds at least one token"));
         }
         if st.pos + tokens.len() > st.cap {
             return Err(crate::state::context_exceeded(tokens.len(), st.pos, st.cap));
@@ -1439,15 +1457,100 @@ impl<'a> PrefillModel<'a> {
         {
             return Err(err(format!("token {t} is outside the vocabulary")));
         }
+        Ok(())
+    }
+
+    /// Refuses, before any work, a chunk the device's expert scratch cannot
+    /// hold (`PREFILL_CHUNK` tokens on Metal), so `st` stays untouched.
+    fn check_chunk(&self, tokens: usize, chunk: usize) -> Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.metal.is_some() && chunk.min(tokens) > PREFILL_CHUNK {
+            return Err(err(format!(
+                "a Metal prefill chunk holds at most {PREFILL_CHUNK} tokens, not {}",
+                chunk.min(tokens)
+            )));
+        }
+        let _ = (tokens, chunk);
+        Ok(())
+    }
+
+    fn run(
+        &self,
+        st: &mut DevState,
+        tokens: &[i32],
+        chunk: usize,
+        mut trace: Option<&mut PrefillTrace>,
+    ) -> Result<Vec<f32>> {
+        self.check_run(st, tokens)?;
+        if chunk == 0 {
+            return Err(err("a prefill chunk holds at least one token"));
+        }
+        self.check_chunk(tokens.len(), chunk)?;
         let mut logits = Vec::new();
         for part in tokens.chunks(chunk) {
             let mut ch = Chunk {
                 pos0: st.pos,
                 trace: trace.as_deref_mut(),
+                caps: Vec::new(),
+                snaps: Vec::new(),
             };
             logits = self.forward_chunk(st, part, &mut ch)?;
         }
         Ok(logits)
+    }
+
+    /// [`PrefillModel::forward`] (chunks of [`PREFILL_CHUNK`]) that also
+    /// returns the conv snapshot at every multiple of `CHECKPOINT_EVERY`
+    /// crossed, captured from the conv inputs inside each chunk.
+    ///
+    /// # Errors
+    /// As [`PrefillModel::forward`], or a capture that missed a stream. On
+    /// a device failure the state may hold partial work and no snapshot is
+    /// returned (a `Session` restores a checkpoint).
+    pub fn forward_checkpointed(
+        &self,
+        st: &mut DevState,
+        tokens: &[i32],
+    ) -> Result<(Vec<f32>, Vec<ConvSnapshot>)> {
+        self.check_run(st, tokens)?;
+        let mut logits = Vec::new();
+        let mut snaps = Vec::new();
+        for part in tokens.chunks(PREFILL_CHUNK) {
+            let pos0 = st.pos;
+            let caps: Vec<usize> = (1..=part.len())
+                .filter(|j| (pos0 + j).is_multiple_of(CHECKPOINT_EVERY))
+                .collect();
+            let mut ch = Chunk {
+                pos0,
+                trace: None,
+                snaps: vec![vec![[None, None, None, None]; self.cfg.slots]; caps.len()],
+                caps,
+            };
+            logits = self.forward_chunk(st, part, &mut ch)?;
+            for (ci, &j) in ch.caps.iter().enumerate() {
+                let slots = ch.snaps[ci]
+                    .iter()
+                    .enumerate()
+                    .map(|(slot, streams)| {
+                        let mut hist: [Vec<f32>; STREAMS] = Default::default();
+                        for (stream, h) in hist.iter_mut().enumerate() {
+                            let t = streams[stream].as_ref().ok_or_else(|| {
+                                err(format!(
+                                    "a checkpoint capture missed slot {slot} stream {stream}"
+                                ))
+                            })?;
+                            *h = t.flatten_all()?.to_vec1()?;
+                        }
+                        Ok(ConvState { hist })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                snaps.push(ConvSnapshot {
+                    pos: pos0 + j,
+                    slots,
+                });
+            }
+        }
+        Ok((logits, snaps))
     }
 
     fn forward_chunk(
@@ -2042,6 +2145,188 @@ mod tests {
         a.restore(&snap).unwrap();
         assert_eq!(a.pos, 3);
         assert_eq!(p.forward(&mut a, &TOKS[3..]).unwrap(), want);
+    }
+
+    /// Conv checkpoints taken inside a 256-token chunk against those of a
+    /// 64-token chunking (a different summation order through the dense
+    /// matmuls and the grouped experts, compounding over the layers):
+    /// measured worst between 2e-6 and 3e-6 on Metal (the tiny model, 150 and
+    /// 300 tokens; 2.866e-6 on the first pattern tried), a little over
+    /// [`TOL_CHUNKS`]'s 2.1e-6 for 7 tokens; gate about 2x. Identical (0.0) wherever both runs cut the same way.
+    const TOL_CHECKPOINT: f64 = 5e-6;
+
+    /// The scalar model's snapshots at the same positions, from 30 to 300
+    /// tokens of the tiny model on CPU and Metal: measured worst 1.948e-5
+    /// (30 tokens, CPU), growing with length only through f32 accumulation
+    /// order (`TOL_PREFILL` is 1e-5 for 7 tokens); gate about 2x.
+    const TOL_CKPT_SCALAR: f64 = 4e-5;
+
+    fn ckpt_tokens(n: usize) -> Vec<i32> {
+        (0..n)
+            .map(|i| i32::try_from((i * 3 + i / 7 + 1) % 10).unwrap())
+            .collect()
+    }
+
+    /// Feeds tokens from `start` through `forward_checkpointed` and checks
+    /// every snapshot against the scalar model's state at that position
+    /// (ground truth) and, from position 0, against a 64-token chunking
+    /// stopped there; also the final state and logits.
+    ///
+    /// The 64-token chunking is not ground truth: on the tiny model the
+    /// 64-chunk run from 100 flips one router near-tie that the single
+    /// 156-token chunk and the scalar agree on (conv stream 2 of slot 7
+    /// differs 1.5e-2 from the scalar, the single chunk matches it), so
+    /// runs that start mid-sequence are held to the scalar only.
+    fn check_checkpoints(start: usize, len: usize) {
+        let c = tiny_model_cfg();
+        let sm = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &sm)).unwrap();
+        let toks = ckpt_tokens(start + len);
+        let want_pos: Vec<usize> = (start + 1..=start + len)
+            .filter(|q| q % CHECKPOINT_EVERY == 0)
+            .collect();
+        // the scalar's snapshots at the checkpoints and its last logits
+        let refm = RefModel::new(&c, &sm, crate::reflayer0::Emulate::default()).unwrap();
+        let mut rs = State::new(&c, 512).unwrap();
+        let mut ref_snaps = Vec::new();
+        let mut ref_logits = Vec::new();
+        let mut at = 0;
+        for &q in want_pos.iter().chain(std::iter::once(&toks.len())) {
+            if q > at {
+                ref_logits = refm
+                    .forward(&mut rs, &toks[at..q], Want::Last, None)
+                    .unwrap()
+                    .remove(0);
+                at = q;
+            }
+            ref_snaps.push(rs.snapshot());
+        }
+        let ref_final = ref_snaps.pop().unwrap();
+        let cmp =
+            |dev: &Device, what: &str, tol: f64, got: &ConvSnapshot, want: &ConvSnapshot| -> f64 {
+                let mut worst = 0.0f64;
+                for (x, y) in got.slots.iter().zip(&want.slots) {
+                    for st in 0..STREAMS {
+                        let e = rel_rms(&x.hist[st], &y.hist[st]);
+                        worst = worst.max(e);
+                        assert!(
+                            e <= tol,
+                            "{dev:?}: start {start} len {len}, {what}, stream {st}: {e:.3e}"
+                        );
+                    }
+                }
+                worst
+            };
+        let mut worst = 0.0f64;
+        for dev in devices() {
+            let p = PrefillModel::new(&file, &c, &dev).unwrap();
+            let mut st_a = DevState::new(&c, 512, &dev).unwrap();
+            let mut chk = DevState::new(&c, 512, &dev).unwrap();
+            if start > 0 {
+                p.forward_chunked(&mut st_a, &toks[..start], 64).unwrap();
+            }
+            let (logits, snaps) = p.forward_checkpointed(&mut st_a, &toks[start..]).unwrap();
+            assert_eq!(snaps.iter().map(|s| s.pos).collect::<Vec<_>>(), want_pos);
+            assert_eq!(st_a.pos, toks.len());
+            for (snap, want) in snaps.iter().zip(&ref_snaps) {
+                worst = worst.max(cmp(
+                    &dev,
+                    &format!("checkpoint {} vs scalar", snap.pos),
+                    TOL_CKPT_SCALAR,
+                    snap,
+                    want,
+                ));
+                if start == 0 {
+                    let from = chk.pos;
+                    p.forward_chunked(&mut chk, &toks[from..snap.pos], 64)
+                        .unwrap();
+                    let chunked = chk.snapshot().unwrap();
+                    worst = worst.max(cmp(
+                        &dev,
+                        &format!("checkpoint {} vs 64-chunks", snap.pos),
+                        TOL_CHECKPOINT,
+                        snap,
+                        &chunked,
+                    ));
+                }
+            }
+            worst = worst.max(cmp(
+                &dev,
+                "final conv vs scalar",
+                TOL_CKPT_SCALAR,
+                &st_a.snapshot().unwrap(),
+                &ref_final,
+            ));
+            let e = rel_rms(&logits, &ref_logits);
+            worst = worst.max(e);
+            assert!(e <= TOL_CKPT_SCALAR, "{dev:?}: logits vs scalar {e:.3e}");
+        }
+        println!("checkpoints start {start} len {len}: worst rel_rms {worst:.3e}");
+    }
+
+    /// A 150-token prefill in one chunk takes the snapshots at 64 and 128
+    /// that chunks ending there take, within the chunking gate.
+    #[test]
+    fn checkpoints_inside_a_chunk_match_chunks_ending_there() {
+        check_checkpoints(0, 150);
+    }
+
+    /// A chunk that ends mid-block, one that starts mid-block and crosses
+    /// several checkpoints, a prompt shorter than 64 (no snapshot), an end
+    /// exactly on a multiple, and more than one chunk.
+    #[test]
+    fn checkpoints_hold_for_odd_chunk_shapes() {
+        check_checkpoints(0, 30);
+        check_checkpoints(0, 64);
+        check_checkpoints(100, 200);
+        check_checkpoints(63, 2);
+        check_checkpoints(0, 300);
+    }
+
+    #[test]
+    fn a_failing_checkpointed_call_returns_nothing_and_refusals_leave_the_state() {
+        let c = tiny_model_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        for dev in devices() {
+            let p = PrefillModel::new(&file, &c, &dev).unwrap();
+            let mut st = DevState::new(&c, 64, &dev).unwrap();
+            let fresh = st.snapshot().unwrap();
+            let mut toks = ckpt_tokens(70);
+            // no room: refused before any work
+            assert!(p.forward_checkpointed(&mut st, &toks).is_err());
+            toks.truncate(10);
+            toks[5] = 99; // outside the vocabulary
+            assert!(p.forward_checkpointed(&mut st, &toks).is_err());
+            assert!(p.forward_checkpointed(&mut st, &[]).is_err());
+            assert_eq!(st.pos, 0);
+            assert_eq!(st.snapshot().unwrap(), fresh);
+        }
+    }
+
+    /// A chunk over [`PREFILL_CHUNK`] on Metal is refused before any layer
+    /// writes K/V or conv.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_oversized_metal_chunk_is_refused_before_any_work() {
+        let c = tiny_model_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        for dev in devices().into_iter().filter(Device::is_metal) {
+            let p = PrefillModel::new(&file, &c, &dev).unwrap();
+            let mut st = DevState::new(&c, 512, &dev).unwrap();
+            let toks = ckpt_tokens(300);
+            p.forward_chunked(&mut st, &toks[..5], 5).unwrap();
+            let before = st.snapshot().unwrap();
+            let kv_before = st.k[0].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let e = p.forward_chunked(&mut st, &toks[5..], 300).unwrap_err();
+            assert!(e.to_string().contains("at most"), "{e}");
+            assert_eq!(st.pos, 5);
+            assert_eq!(st.snapshot().unwrap(), before);
+            let kv_after = st.k[0].flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            assert_eq!(kv_before, kv_after);
+            // a chunk over the cap but longer than the tokens is fine
+            p.forward_chunked(&mut st, &toks[5..8], 4096).unwrap();
+            assert_eq!(st.pos, 8);
+        }
     }
 
     #[test]
