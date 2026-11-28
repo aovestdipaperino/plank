@@ -1723,7 +1723,7 @@ held (mainline logits 6.963e-7 <= 1.3e-6 and K/V 9.336e-7 <= 5.0e-6; unsloth
 logits 5.785e-7 <= 2.8e-6; argmax equal on both). Condition 3 held (the
 256-token block ran at cap 512 on both files without an allocation or device
 limit error; its split-attention partial scratch is `attn_part_floats(256, 24,
-128)` floats, about 204 MB). The decision does not flip between runs: no
+128)` floats, about 204 MB, computed, not measured). The decision does not flip between runs: no
 run reaches 0.5 at 64 tokens on either file.
 
 The two paths stay separate because the graph prefill is not fast enough to
@@ -1731,3 +1731,15 @@ replace the candle prefill (condition 1: at most 0.75 of the candle time on
 mainline and no gain on Unsloth at 64 tokens), and it takes no conv
 checkpoints inside a block, so a `Session` could not use it without losing
 truncation.
+
+The raw logs of this decision's runs (load, scalar references, three speed
+runs) are in `/tmp/spec-d/t14logs/` on the machine that ran them, not in the
+repository. NOT QUIET: the machine was busy during all of them.
+
+Consequences of branch B: Task 15 changes only how a `Session` feeds chunks
+(the `Backend::prefill_chunk` and `forward_checkpointed` defaults, so every
+backend's calls stay as they were); Task 16B puts the candle prefill on its
+own command stream with persistent scratch and shared experts; Task 17B
+gives it 256-token chunks with conv checkpoints inside them, and the paths
+stay separate; Tasks 16A and 17A (the graph prefill, deleting the candle
+one) are not run.

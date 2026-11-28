@@ -84,6 +84,36 @@ pub trait Backend {
     fn verify_is_atomic(&self) -> bool {
         false
     }
+    /// The most tokens the backend takes per [`Self::forward_checkpointed`]
+    /// call, a multiple of [`CHECKPOINT_EVERY`]. The default is one
+    /// checkpoint interval.
+    fn prefill_chunk(&self) -> usize {
+        CHECKPOINT_EVERY
+    }
+    /// Runs `tokens` at positions `pos() ..` and returns the last token's
+    /// logits and the conv snapshot at every multiple of
+    /// [`CHECKPOINT_EVERY`] in `pos() + 1 ..= pos() + tokens.len()`, in
+    /// order. The default splits the tokens at those multiples and
+    /// snapshots after each part.
+    ///
+    /// # Errors
+    /// As [`Self::forward`] and [`Self::snapshot`]; the state may then hold
+    /// partial work past `pos()`.
+    fn forward_checkpointed(&mut self, tokens: &[i32]) -> Result<(Vec<f32>, Vec<ConvSnapshot>)> {
+        let mut snaps = Vec::new();
+        let mut last = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let pos = self.pos();
+            let n = ((pos / CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY - pos).min(tokens.len() - i);
+            last = self.forward(&tokens[i..i + n])?;
+            if self.pos().is_multiple_of(CHECKPOINT_EVERY) {
+                snaps.push(self.snapshot()?);
+            }
+            i += n;
+        }
+        Ok((last, snaps))
+    }
 }
 
 /// How a failed [`Session::prefill`] or [`Session::verify`] gets back to where it started.
@@ -391,23 +421,43 @@ impl<B: Backend> Session<B> {
         }
     }
 
-    /// Runs `tokens` in chunks that end on every multiple of 64, committing
-    /// each chunk's tokens and the checkpoint it reaches. Returns the last
-    /// chunk's logits; `self.logits` is left to the caller. On an error the
-    /// backend may hold partial work past `pos()`.
+    /// Runs `tokens` in chunks of up to the backend's `prefill_chunk()`
+    /// tokens, each ending on a multiple of 64 unless the tokens run out
+    /// (so every chunk after the first starts on a checkpoint, which
+    /// `truncate`'s fallback relies on), committing each chunk's tokens and
+    /// the checkpoints the backend returns for it. Returns the last chunk's
+    /// logits; `self.logits` is left to the caller. On an error the backend
+    /// may hold partial work past `pos()`.
     fn feed(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+        let chunk = self.backend.prefill_chunk();
+        if chunk == 0 || !chunk.is_multiple_of(CHECKPOINT_EVERY) {
+            return Err(err(format!(
+                "the backend's prefill chunk {chunk} is not a positive multiple of 64"
+            )));
+        }
         let mut i = 0;
         let mut last = Vec::new();
         while i < tokens.len() {
             let pos = self.pos();
-            let next = (pos / CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY;
-            let n = (next - pos).min(tokens.len() - i);
-            last = self.backend.forward(&tokens[i..i + n])?;
-            self.tokens.extend_from_slice(&tokens[i..i + n]);
-            if self.pos().is_multiple_of(CHECKPOINT_EVERY) {
-                let snap = self.backend.snapshot()?;
-                self.checkpoints.insert(self.pos(), snap);
+            let end = pos / CHECKPOINT_EVERY * CHECKPOINT_EVERY + chunk;
+            let n = (end - pos).min(tokens.len() - i);
+            let (logits, snaps) = self.backend.forward_checkpointed(&tokens[i..i + n])?;
+            let want: Vec<usize> = (pos + 1..=pos + n)
+                .filter(|p| p.is_multiple_of(CHECKPOINT_EVERY))
+                .collect();
+            let got: Vec<usize> = snaps.iter().map(|s| s.pos).collect();
+            if got != want {
+                return Err(err(format!(
+                    "the backend returned checkpoints at {got:?} for positions {}..={}",
+                    pos + 1,
+                    pos + n
+                )));
             }
+            self.tokens.extend_from_slice(&tokens[i..i + n]);
+            for s in snaps {
+                self.checkpoints.insert(s.pos, s);
+            }
+            last = logits;
             i += n;
         }
         Ok(last)
@@ -515,6 +565,104 @@ mod tests {
     fn session<'a>(c: &'a InklingConfig, s: &'a Synth) -> Session<RefBackend<'a>> {
         let m = RefModel::new(c, s, Emulate::default()).unwrap();
         Session::new(RefBackend::new(m, 256).unwrap()).unwrap()
+    }
+
+    /// The scalar backend asking for chunks of `chunk` tokens and counting
+    /// the sizes it receives.
+    struct Chunky<'a> {
+        inner: RefBackend<'a>,
+        chunk: usize,
+        calls: Vec<usize>,
+    }
+
+    impl Backend for Chunky<'_> {
+        fn config(&self) -> &InklingConfig {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn cap(&self) -> usize {
+            self.inner.cap()
+        }
+        fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+            self.inner.forward(tokens)
+        }
+        fn snapshot(&self) -> Result<ConvSnapshot> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+            self.inner.restore(snap)
+        }
+        fn prefill_chunk(&self) -> usize {
+            self.chunk
+        }
+        fn forward_checkpointed(
+            &mut self,
+            tokens: &[i32],
+        ) -> Result<(Vec<f32>, Vec<ConvSnapshot>)> {
+            self.calls.push(tokens.len());
+            // the trait's default body, through the inner backend
+            let mut snaps = Vec::new();
+            let mut last = Vec::new();
+            let mut i = 0;
+            while i < tokens.len() {
+                let pos = self.inner.pos();
+                let n =
+                    ((pos / CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY - pos).min(tokens.len() - i);
+                last = self.inner.forward(&tokens[i..i + n])?;
+                if self.inner.pos().is_multiple_of(CHECKPOINT_EVERY) {
+                    snaps.push(self.inner.snapshot()?);
+                }
+                i += n;
+            }
+            Ok((last, snaps))
+        }
+    }
+
+    fn chunky<'a>(c: &'a InklingConfig, s: &'a Synth, chunk: usize) -> Session<Chunky<'a>> {
+        let m = RefModel::new(c, s, Emulate::default()).unwrap();
+        Session::new(Chunky {
+            inner: RefBackend::new(m, 512).unwrap(),
+            chunk,
+            calls: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn chunks_of_256_end_on_checkpoints_and_change_nothing() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(400);
+        let mut a = chunky(&c, &s, 256);
+        let la = a.prefill(&all[..300]).unwrap().to_vec();
+        assert_eq!(a.backend.calls, vec![256, 44]);
+        assert_eq!(a.checkpoint_positions(), vec![0, 64, 128, 192, 256]);
+        // the default chunking, at the same capacity
+        let mut b = chunky(&c, &s, CHECKPOINT_EVERY);
+        let lb = b.prefill(&all[..300]).unwrap().to_vec();
+        assert_eq!(bits(&la), bits(&lb));
+        // from off a boundary the first chunk ends on 256
+        let mut a = chunky(&c, &s, 256);
+        a.prefill(&all[..10]).unwrap();
+        a.prefill(&all[10..310]).unwrap();
+        assert_eq!(a.backend.calls, vec![10, 246, 54]);
+        // a truncation replays from the checkpoint before it, as before
+        a.truncate(200).unwrap();
+        let mut b = chunky(&c, &s, CHECKPOINT_EVERY);
+        b.prefill(&all[..200]).unwrap();
+        assert_eq!(bits(a.logits().unwrap()), bits(b.logits().unwrap()));
+    }
+
+    #[test]
+    fn a_chunk_that_is_not_a_multiple_of_64_is_refused() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let mut a = chunky(&c, &s, 100);
+        let e = a.prefill(&seq(10)).unwrap_err();
+        assert!(e.0.contains("multiple of 64"), "{e}");
+        assert_eq!(a.pos(), 0);
     }
 
     fn bits(v: &[f32]) -> Vec<u32> {
