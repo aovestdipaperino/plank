@@ -34,6 +34,7 @@
 //! above are exact (`kv_bytes`).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use flint_engine::file::GgufFile;
 
@@ -43,6 +44,7 @@ pub use crate::session::VERIFY_MAX;
 use crate::config::InklingConfig;
 use crate::metalbackend::MetalBackend;
 use crate::quant::tensor_len;
+use crate::session::Backend as _;
 use crate::session::Session;
 use crate::weights::Weights;
 use crate::{Result, err};
@@ -117,6 +119,150 @@ impl InklingModel {
     pub fn session(&self, ctx: usize) -> Result<Session<MetalBackend<'_>>> {
         Session::new(MetalBackend::new(&self.file, &self.weights.cfg, ctx)?)
     }
+
+    /// [`Self::session`] for a caller that cannot hold a borrow (plank's
+    /// engine, which must be `'static`): the session keeps this model alive
+    /// through its own `Arc`, so dropping every other handle is fine.
+    ///
+    /// # Errors
+    /// As [`Self::session`].
+    pub fn owned_session(self: &Arc<Self>, ctx: usize) -> Result<OwnedSession> {
+        let model = Arc::clone(self);
+        // SAFETY: the `'static` is a lie told to the type system only; what
+        // actually bounds the reference is `model`, and these invariants
+        // keep it true:
+        //
+        // 1. The referent does not move or die early. `file` lives inside
+        //    the `Arc`'s heap allocation, which stays put when the `Arc`
+        //    value itself is moved (into `OwnedSession` below, or with it
+        //    across threads) and is freed only when the last strong count
+        //    goes. `OwnedSession` holds one count for its whole life.
+        // 2. The session goes first. `OwnedSession` declares `session`
+        //    before `model` and has no `Drop` impl, so the session (and the
+        //    backend inside it, which holds the reference) drops before the
+        //    count is released (`the_session_field_is_declared_before_the_
+        //    model` pins the order). On the error path below the backend is
+        //    a temporary dropped inside this function, before `model`.
+        // 3. No unique access while the reference lives. `Arc::get_mut` and
+        //    `Arc::try_unwrap` need the only count and `OwnedSession` keeps
+        //    one; nothing hands out its `Arc` or a `&mut InklingModel`, and
+        //    `GgufFile` is only read through `&` (its mapping's lazy Metal
+        //    buffer sits behind a `Mutex`).
+        // 4. The lifetime does not escape. The `'static` session type is a
+        //    private field: every accessor returns borrows of `&self` /
+        //    `&mut self` (elided), never `MetalBackend<'static>`, the
+        //    `Session`, or anything typed with `'static` (the doc test on
+        //    `OwnedSession` checks a borrow cannot outlive it).
+        //    `MetalBackend::new` takes `&'a GgufFile` for any `'a`, so the
+        //    backend itself cannot stash the reference anywhere longer-lived
+        //    (a global, a spawned thread) without failing to compile.
+        // 5. In-flight GPU work cannot read freed memory. Every decode
+        //    command buffer is committed and waited on (`Queue::run`), and
+        //    the prefill's logits come back through candle's `to_vec1`,
+        //    whose readback waits for the device's command buffers
+        //    (`MetalStorage::to_cpu` -> `wait_until_completed`), so no
+        //    method leaves work running. Even if one did, the GPU never sees
+        //    this Rust reference: the no-copy Metal buffer over the mapping
+        //    owns its own clone of the `Mmap` (see
+        //    `flint_engine::file::MappedFile`), and Metal retains every
+        //    buffer a command buffer uses until it completes.
+        //
+        // `Send` (asserted below) is derived by the compiler; this crate has
+        // no `unsafe impl Send`. It comes from upstream: `objc2-metal` 0.3
+        // declares `MTLDevice` and `MTLCommandQueue` (our `Queue`) as
+        // `Send + Sync` protocols, and `candle-metal-kernels` 0.9 has
+        // `unsafe impl Send + Sync` for its `Device`, `Buffer`,
+        // `ComputePipeline`, `Library`, `CommandBuffer` and `Commands`.
+        // candle keeps one device-wide command-buffer pool, not one per
+        // thread, so a move between calls changes nothing it submits to
+        // (`an_owned_session_gives_the_same_bits_across_threads`). Moving
+        // the pair moves the `Arc` and the reference together, which also
+        // needs `GgufFile: Sync`, again checked by the compiler.
+        let file: &'static GgufFile = unsafe { &*std::ptr::from_ref(&model.file) };
+        let session = Session::new(MetalBackend::new(file, &model.weights.cfg, ctx)?)?;
+        Ok(OwnedSession { session, model })
+    }
+}
+
+/// A session that owns its model, for a caller that must store both in one
+/// `'static` value (plank's engine). Everything goes through its methods:
+/// the session inside is typed for a lifetime the model's `Arc` backs, and
+/// that type never leaves this struct. One owner moves it between threads;
+/// it is not shared.
+///
+/// A borrow from it ends with it:
+///
+/// ```compile_fail,E0515
+/// # use std::sync::Arc;
+/// # use inkling_engine::api::{InklingModel, OwnedSession};
+/// fn leak(m: &Arc<InklingModel>) -> &'static [i32] {
+///     let s = m.owned_session(8).unwrap();
+///     s.tokens()
+/// }
+/// ```
+#[derive(Debug)]
+pub struct OwnedSession {
+    // Declared before `model`: fields drop in declaration order, so the
+    // session, which borrows the model's mapped file, is gone first. Do not
+    // reorder (see the SAFETY comment in `InklingModel::owned_session`).
+    session: Session<MetalBackend<'static>>,
+    model: Arc<InklingModel>,
+}
+
+// One owner moves it between threads (plank's engine is `Send`). If this
+// stops compiling, find the field that is not `Send`; never add an
+// `unsafe impl Send`.
+const _: fn() = || {
+    fn is_send<T: Send>() {}
+    is_send::<OwnedSession>();
+};
+
+impl OwnedSession {
+    #[must_use]
+    pub fn pos(&self) -> usize {
+        self.session.pos()
+    }
+
+    /// The most positions the session holds (the `ctx` it was opened with).
+    #[must_use]
+    pub fn cap(&self) -> usize {
+        self.session.backend().cap()
+    }
+
+    #[must_use]
+    pub fn tokens(&self) -> &[i32] {
+        self.session.tokens()
+    }
+
+    /// See [`Session::broken`].
+    #[must_use]
+    pub fn broken(&self) -> Option<&str> {
+        self.session.broken()
+    }
+
+    /// # Errors
+    /// As [`Session::prefill`].
+    pub fn prefill(&mut self, tokens: &[i32]) -> Result<&[f32]> {
+        self.session.prefill(tokens)
+    }
+
+    /// # Errors
+    /// As [`Session::decode_step`].
+    pub fn decode_step(&mut self, token: i32) -> Result<&[f32]> {
+        self.session.decode_step(token)
+    }
+
+    /// # Errors
+    /// As [`Session::truncate`].
+    pub fn truncate(&mut self, p: usize) -> Result<()> {
+        self.session.truncate(p)
+    }
+
+    /// The model the session runs.
+    #[must_use]
+    pub fn model(&self) -> &InklingModel {
+        &self.model
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +332,150 @@ mod tests {
         assert!(s.truncate(4).is_err());
         s.truncate(1).unwrap();
         assert_eq!(s.logits().map(<[f32]>::len), Some(c.vocab));
+    }
+
+    #[test]
+    fn an_owned_session_outlives_the_handle_it_was_made_from() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let m = Arc::new(
+            InklingModel::open(&write_tmp("owned", &gguf_bytes(&c, &synth_model(&c)))).unwrap(),
+        );
+        let mut borrowed = m.session(16).unwrap();
+        let want = borrowed.prefill(&[1, 2, 3]).unwrap().to_vec();
+        let want_step = borrowed.decode_step(4).unwrap().to_vec();
+        drop(borrowed);
+        let mut owned = m.owned_session(16).unwrap();
+        drop(m); // the session keeps the model alive
+        assert_eq!(owned.cap(), 16);
+        let got = owned.prefill(&[1, 2, 3]).unwrap().to_vec();
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&want), "same weights, same kernels");
+        assert_eq!(bits(owned.decode_step(4).unwrap()), bits(&want_step));
+        assert_eq!((owned.pos(), owned.tokens()), (4, &[1, 2, 3, 4][..]));
+        owned.truncate(1).unwrap();
+        assert_eq!(owned.pos(), 1);
+        assert!(owned.broken().is_none());
+        assert!(owned.truncate(5).is_err());
+    }
+
+    #[test]
+    fn an_owned_session_refuses_what_a_borrowed_one_refuses() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let m = Arc::new(
+            InklingModel::open(&write_tmp("owned2", &gguf_bytes(&c, &synth_model(&c)))).unwrap(),
+        );
+        assert!(m.owned_session(0).is_err());
+        assert!(m.owned_session(c.context_length + 1).is_err());
+        // a refused session leaves no count behind
+        assert_eq!(Arc::strong_count(&m), 1);
+    }
+
+    /// The session holds exactly one count on the model for as long as it
+    /// lives and releases it on drop, also on another thread (`Send`), with
+    /// the model's other handles gone first.
+    #[test]
+    fn an_owned_session_holds_one_count_and_runs_on_another_thread() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let m = Arc::new(
+            InklingModel::open(&write_tmp("owned3", &gguf_bytes(&c, &synth_model(&c)))).unwrap(),
+        );
+        let mut owned = m.owned_session(8).unwrap();
+        assert_eq!(Arc::strong_count(&m), 2);
+        assert!(std::ptr::eq(owned.model(), Arc::as_ptr(&m)));
+        let weak = Arc::downgrade(&m);
+        drop(m);
+        assert_eq!(weak.strong_count(), 1, "the session's count is the last");
+        owned.prefill(&[1, 2]).unwrap();
+        let weak2 = weak.clone();
+        let pos = std::thread::spawn(move || {
+            assert_eq!(weak2.strong_count(), 1);
+            owned.decode_step(3).unwrap();
+            owned.pos()
+            // `owned` drops here, on this thread
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pos, 3);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "dropping the session frees the model"
+        );
+    }
+
+    /// The way plank uses it: prefill on one thread, decode on another,
+    /// bit for bit what one thread computes with a borrowed session (the
+    /// prefill's device state must be complete and visible after the move).
+    #[test]
+    fn an_owned_session_gives_the_same_bits_across_threads() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let m = Arc::new(
+            InklingModel::open(&write_tmp("owned4", &gguf_bytes(&c, &synth_model(&c)))).unwrap(),
+        );
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let mut borrowed = m.session(16).unwrap();
+        let want_pre = bits(borrowed.prefill(&[1, 2, 3]).unwrap());
+        let want = [5, 6, 7].map(|t| bits(borrowed.decode_step(t).unwrap()));
+        drop(borrowed);
+        let mut owned = m.owned_session(16).unwrap();
+        drop(m);
+        let (got_pre, mut owned) = std::thread::spawn(move || {
+            let pre = bits(owned.prefill(&[1, 2, 3]).unwrap());
+            (pre, owned)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(got_pre, want_pre);
+        for (i, t) in [5, 6, 7].into_iter().enumerate() {
+            let (step, o) = std::thread::spawn(move || {
+                let step = bits(owned.decode_step(t).unwrap());
+                (step, owned)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(step, want[i], "decode step {i} on its own thread");
+            owned = o;
+        }
+        assert_eq!(owned.tokens(), &[1, 2, 3, 5, 6, 7]);
+    }
+
+    /// Drop order is the soundness argument of `OwnedSession` and no test
+    /// can observe a use-after-free that happens to read still-mapped
+    /// memory, so pin the declaration order in the source itself: `session`
+    /// (which borrows the model) must come before `model`.
+    #[test]
+    fn the_session_field_is_declared_before_the_model() {
+        let src = include_str!("api.rs");
+        let start = src
+            .find("pub struct OwnedSession {")
+            .expect("OwnedSession is declared");
+        let body = &src[start..start + src[start..].find("\n}").expect("its body closes")];
+        let fields: Vec<&str> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && l.contains(": "))
+            .collect();
+        assert_eq!(
+            fields,
+            [
+                "session: Session<MetalBackend<'static>>,",
+                "model: Arc<InklingModel>,"
+            ],
+            "OwnedSession must hold exactly these fields in this order"
+        );
+        // and no Drop impl that could touch the model before the session
+        assert!(!src.contains(concat!("impl Drop ", "for OwnedSession")));
     }
 }
