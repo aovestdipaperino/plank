@@ -167,6 +167,7 @@ impl FlintFamily {
 
 impl crate::nativeengine::NativeFamily for FlintFamily {
     type Model = Model;
+    type Session = gemma_engine::session::Session<Model>;
     type Translator = ();
     const LABEL: &'static str = "flint";
     const SUPPORTS_CUDA: bool = false;
@@ -212,6 +213,14 @@ impl crate::nativeengine::NativeFamily for FlintFamily {
 
     fn kv_bytes_per_token(model: &Model) -> usize {
         model.kv_bytes_per_token()
+    }
+
+    fn context_length(model: &Model) -> usize {
+        gemma_engine::session::SessionModel::context_length(model)
+    }
+
+    fn session(model: &Arc<Model>, ctx: usize) -> Result<Self::Session, EngineError> {
+        Ok(gemma_engine::session::Session::new(model.clone(), ctx))
     }
 
     fn model_name(&self) -> String {

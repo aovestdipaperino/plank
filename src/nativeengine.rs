@@ -39,10 +39,88 @@ const PREFILL_CHUNK: usize = 512;
 /// is unknown; otherwise [`default_ctx`] sizes it from the RAM.
 const DEFAULT_CTX: usize = 32_768;
 
+/// What [`NativeEngine`] needs from a live session: the tokens it holds and
+/// the six operations the reconcile, the warm walk and the snapshots use.
+/// gemma-engine's [`Session`] is one (Gemma, Flint); a family whose model
+/// keeps its own state implements it over that.
+pub trait NativeSession: Send + std::fmt::Debug + 'static {
+    /// The tokens the session's state was built from.
+    fn tokens(&self) -> &[u32];
+    /// The most tokens it holds.
+    fn ctx(&self) -> usize;
+    /// The tokens [`Self::truncate`] would keep for `n`: `min(n, len)`, or
+    /// 0 when that prefix can no longer be represented.
+    fn reusable(&self, n: usize) -> usize;
+    /// Keeps the first `n` tokens and returns how many are left.
+    fn truncate(&mut self, n: usize) -> usize;
+    /// Evaluates `toks` after the current tokens; `None` when `interrupt`
+    /// answered `true` first.
+    ///
+    /// # Errors
+    /// A full context or a model failure.
+    fn prefill(
+        &mut self,
+        toks: &[u32],
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, EngineError>;
+    /// Evaluates one token and returns its logits.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError>;
+    /// The session as bytes for [`Self::restore`].
+    ///
+    /// # Errors
+    /// When the state cannot be read back.
+    fn snapshot(&self) -> Result<Vec<u8>, EngineError>;
+    /// Replaces the session with a [`Self::snapshot`]; unchanged on a blob
+    /// that does not match.
+    ///
+    /// # Errors
+    /// A blob of another model, format or context.
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError>;
+}
+
+impl<M> NativeSession for Session<M>
+where
+    M: gemma_engine::session::SessionModel + Send + Sync + std::fmt::Debug + 'static,
+{
+    fn tokens(&self) -> &[u32] {
+        Session::tokens(self)
+    }
+    fn ctx(&self) -> usize {
+        Session::ctx(self)
+    }
+    fn reusable(&self, n: usize) -> usize {
+        Session::reusable(self, n)
+    }
+    fn truncate(&mut self, n: usize) -> usize {
+        Session::truncate(self, n)
+    }
+    fn prefill(
+        &mut self,
+        toks: &[u32],
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        Session::prefill(self, toks, interrupt).map_err(engine_error)
+    }
+    fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError> {
+        Session::step(self, tok).map_err(engine_error)
+    }
+    fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
+        Session::snapshot(self).map_err(engine_error)
+    }
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+        Session::restore(self, bytes).map_err(engine_error)
+    }
+}
+
 /// What a model family supplies to [`NativeEngine`].
 pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
-    /// The model type the shared session runs.
-    type Model: gemma_engine::session::SessionModel + Send + Sync + std::fmt::Debug + 'static;
+    /// The opened model the family and its sessions share.
+    type Model: Send + Sync + std::fmt::Debug + 'static;
+    /// The live session type.
+    type Session: NativeSession;
     /// Per-generation stream state turning sampled ids into text.
     type Translator: Default;
     /// Short tag for `PLANK_KV_DEBUG` lines ("gemma", "flint").
@@ -70,6 +148,34 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 
     /// Bytes of KV one token takes.
     fn kv_bytes_per_token(model: &Self::Model) -> usize;
+
+    /// Positions `model` can attend over, after `open` clamped it.
+    fn context_length(model: &Self::Model) -> usize;
+
+    /// An empty session of at most `ctx` tokens on `model`.
+    ///
+    /// # Errors
+    /// When the session's state cannot be allocated.
+    fn session(model: &Arc<Self::Model>, ctx: usize) -> Result<Self::Session, EngineError>;
+
+    /// Whether a truncation to the common prefix costs nothing, so the agent
+    /// can skip fork snapshots and ladder rungs
+    /// ([`Engine::kv_truncates_exactly`]). True for a session that only
+    /// drops K/V.
+    fn truncates_exactly(&self) -> bool {
+        true
+    }
+
+    /// Ids recorded after a reply that the model did not write: what closes
+    /// a block a cut-short reply left open. They join the reply's span and
+    /// are evaluated with the next prompt. None by default.
+    fn reply_closing(&self, _tr: &Self::Translator) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// Told the reasoning level before the session is invalidated for it,
+    /// for a family whose template renders more than on and off.
+    fn think_changed(&mut self, _mode: ThinkMode) {}
 
     /// The model's display name.
     fn model_name(&self) -> String;
@@ -154,7 +260,7 @@ pub struct NativeEngine<F: NativeFamily> {
     /// The family's tokenizer, template and stream rules.
     pub(crate) family: F,
     pub(crate) model: Arc<F::Model>,
-    pub(crate) session: Session<F::Model>,
+    pub(crate) session: F::Session,
     pub(crate) transcript: TokenTranscript,
     /// The template kind of each span, parallel to `transcript.spans()`.
     pub(crate) kinds: Vec<Kind>,
@@ -427,7 +533,7 @@ impl<F: NativeFamily> NativeEngine<F> {
         // Rotary tables are built for the capped context only, which also
         // makes `context_length()` the clamped context.
         let (model, family) = F::open(path, device, cap)?;
-        let ctx = gemma_engine::session::SessionModel::context_length(&*model);
+        let ctx = F::context_length(&model);
         let need = F::kv_bytes_per_token(&model).saturating_mul(ctx);
         if need > physical_memory() / 2 {
             return Err(EngineError::new(format!(
@@ -435,7 +541,7 @@ impl<F: NativeFamily> NativeEngine<F> {
                 need.div_ceil(1 << 30)
             )));
         }
-        let session = Session::new(model.clone(), ctx);
+        let session = F::session(&model, ctx)?;
         Ok(Self {
             family,
             model,
@@ -506,11 +612,7 @@ impl<F: NativeFamily> NativeEngine<F> {
             let n = self.family.prefill_chunk(base + done).max(1);
             let chunk = &toks[done..toks.len().min(done + n)];
             done += chunk.len();
-            match self
-                .session
-                .prefill(chunk, interrupt)
-                .map_err(engine_error)?
-            {
+            match self.session.prefill(chunk, interrupt)? {
                 Some(l) => last = Some(l),
                 None => return Ok(None),
             }
@@ -652,13 +754,16 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             }
             reply.push(t);
             generated += 1;
-            logits = self.session.step(t).map_err(engine_error)?;
+            logits = self.session.step(t)?;
         }
         let tail = utf8.flush();
         if !tail.is_empty() {
             reply_text.push_str(&tail);
             on_event(EngineEvent::Text(tail));
         }
+        // A family's closing ids for a reply cut inside an open block
+        // (none for Gemma and Flint): recorded, evaluated with the next prompt.
+        reply.extend(self.family.reply_closing(&tr));
         self.record_reply(reply_text, &prefix, &reply);
 
         let secs = start.elapsed().as_secs_f64();
@@ -686,9 +791,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     /// The candle KV truncates to the common prefix in `generate`, so fork
     /// snapshots and ladder rungs would only serialise the whole f32 cache
-    /// (about 114 KB per token on Gemma E4B) for nothing.
+    /// (about 114 KB per token on Gemma E4B) for nothing. A family whose
+    /// truncation is not free says no.
     fn kv_truncates_exactly(&self) -> bool {
-        true
+        self.family.truncates_exactly()
     }
 
     /// Truncates the session to its common prefix with `transcript`, the
@@ -751,6 +857,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     fn set_think_mode(&mut self, mode: ThinkMode) {
         if mode != self.think {
+            self.family.think_changed(mode);
             self.think = mode;
             self.invalidate();
         }
@@ -779,7 +886,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
     /// warm buffer stays: the walk re-appends every tier, and `warm_sync`
     /// matches it against the restored session's own tokens.
     fn set_kv(&mut self, cache: &KVCache) -> Result<(), EngineError> {
-        self.session.restore(cache.kv()).map_err(engine_error)?;
+        self.session.restore(cache.kv())?;
         if self.warm_pending {
             return Ok(());
         }
@@ -899,5 +1006,372 @@ mod tests {
             let e = open_device(Backend::Metal).map(|(_, n)| n).unwrap_err();
             assert!(e.starts_with("no Metal device"), "{e}");
         }
+    }
+
+    /// A scripted [`NativeSession`] that is not gemma-engine's: byte tokens,
+    /// logits one-hot on the next id of `script` (then the stop id 0), and a
+    /// `floor` below which a truncation keeps nothing, as a restored sliding
+    /// window does.
+    #[derive(Debug, Default)]
+    struct Fake {
+        toks: Vec<u32>,
+        floor: usize,
+        script: std::collections::VecDeque<u32>,
+        /// The length of every prefill call, in order.
+        prefills: Vec<usize>,
+    }
+
+    impl Fake {
+        fn next_logits(&mut self) -> Vec<f32> {
+            let mut l = vec![0.0; 128];
+            l[self.script.pop_front().unwrap_or(0) as usize] = 1.0;
+            l
+        }
+    }
+
+    impl NativeSession for Fake {
+        fn tokens(&self) -> &[u32] {
+            &self.toks
+        }
+        fn ctx(&self) -> usize {
+            256
+        }
+        fn reusable(&self, n: usize) -> usize {
+            let n = n.min(self.toks.len());
+            if n < self.floor && n < self.toks.len() {
+                0
+            } else {
+                n
+            }
+        }
+        fn truncate(&mut self, n: usize) -> usize {
+            let keep = self.reusable(n);
+            self.toks.truncate(keep);
+            keep
+        }
+        fn prefill(
+            &mut self,
+            toks: &[u32],
+            interrupt: &dyn Fn() -> bool,
+        ) -> Result<Option<Vec<f32>>, EngineError> {
+            if self.toks.len() + toks.len() > self.ctx() {
+                return Err(EngineError::new("context full"));
+            }
+            if interrupt() {
+                return Ok(None);
+            }
+            self.toks.extend_from_slice(toks);
+            self.prefills.push(toks.len());
+            Ok(Some(self.next_logits()))
+        }
+        fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError> {
+            self.toks.push(tok);
+            Ok(self.next_logits())
+        }
+        fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
+            Ok(self.toks.iter().flat_map(|t| t.to_le_bytes()).collect())
+        }
+        fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+            if !bytes.len().is_multiple_of(4) {
+                return Err(EngineError::new("not a fake snapshot"));
+            }
+            self.toks = bytes
+                .chunks(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            Ok(())
+        }
+    }
+
+    /// A family over [`Fake`] whose three hooks are set per test (`open`
+    /// gives the defaults' behaviour); its generation prefix is the id 1.
+    #[derive(Debug)]
+    struct Fam {
+        exact: bool,
+        closing: Vec<u32>,
+        told: Vec<ThinkMode>,
+    }
+
+    impl NativeFamily for Fam {
+        type Model = ();
+        type Session = Fake;
+        type Translator = ();
+        const LABEL: &'static str = "test";
+        const SUPPORTS_CUDA: bool = false;
+        fn open(_: &Path, _: &Device, _: usize) -> Result<(Arc<()>, Self), EngineError> {
+            let fam = Self {
+                exact: true,
+                closing: Vec::new(),
+                told: Vec::new(),
+            };
+            Ok((Arc::new(()), fam))
+        }
+        fn probe(_: &Path) -> Result<(usize, usize), EngineError> {
+            Ok((256, 1))
+        }
+        fn kv_bytes_per_token((): &()) -> usize {
+            1
+        }
+        fn context_length((): &()) -> usize {
+            256
+        }
+        fn session(_: &Arc<()>, _: usize) -> Result<Fake, EngineError> {
+            Ok(Fake::default())
+        }
+        fn truncates_exactly(&self) -> bool {
+            self.exact
+        }
+        fn reply_closing(&self, (): &()) -> Vec<u32> {
+            self.closing.clone()
+        }
+        fn think_changed(&mut self, mode: ThinkMode) {
+            self.told.push(mode);
+        }
+        fn model_name(&self) -> String {
+            String::new()
+        }
+        fn bos(&self) -> Option<u32> {
+            None
+        }
+        fn render(&self, _: Kind, text: &str, _: Option<Kind>, _: bool, _: usize) -> Vec<u32> {
+            text.bytes().map(u32::from).collect()
+        }
+        fn generation_prefix(&self, _: Option<Kind>, _: bool) -> Vec<u32> {
+            vec![1]
+        }
+        fn is_stop(&self, id: u32) -> bool {
+            id == 0
+        }
+        fn count_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn translate(&self, (): &mut (), id: u32, _: &mut Utf8Stream) -> String {
+            char::from_u32(id).map(String::from).unwrap_or_default()
+        }
+    }
+
+    const T1: &str = "[system]\nsys\n[user]\nhi\n";
+
+    fn fake() -> NativeEngine<Fam> {
+        NativeEngine::<Fam>::open_on_cpu(Path::new("unused"), 256).unwrap()
+    }
+
+    /// One greedy pass on `flat` whose reply is `reply`.
+    fn pass(e: &mut NativeEngine<Fam>, flat: &str, reply: &str) {
+        e.session.script = reply.bytes().map(u32::from).collect();
+        let opts = GenerationOptions {
+            n_predict: 16,
+            temperature: 0.0,
+            ..GenerationOptions::default()
+        };
+        e.generate(Prompt::Flat(flat), &opts, &|| false, &|| true, &mut |_| {})
+            .unwrap();
+    }
+
+    fn t2() -> String {
+        format!("{T1}[assistant]\nok\n[user]\nmore\n")
+    }
+
+    /// The defaults of the three hooks are what Gemma and Flint ran before
+    /// they existed: exact truncation, nothing appended, nothing told.
+    #[test]
+    fn the_family_hooks_default_to_the_behaviour_before_them() {
+        #[derive(Debug)]
+        struct Plain;
+        impl NativeFamily for Plain {
+            type Model = ();
+            type Session = Fake;
+            type Translator = ();
+            const LABEL: &'static str = "plain";
+            const SUPPORTS_CUDA: bool = false;
+            fn open(_: &Path, _: &Device, _: usize) -> Result<(Arc<()>, Self), EngineError> {
+                Ok((Arc::new(()), Self))
+            }
+            fn probe(_: &Path) -> Result<(usize, usize), EngineError> {
+                Ok((8, 1))
+            }
+            fn kv_bytes_per_token((): &()) -> usize {
+                1
+            }
+            fn context_length((): &()) -> usize {
+                8
+            }
+            fn session(_: &Arc<()>, _: usize) -> Result<Fake, EngineError> {
+                Ok(Fake::default())
+            }
+            fn model_name(&self) -> String {
+                String::new()
+            }
+            fn bos(&self) -> Option<u32> {
+                None
+            }
+            fn render(&self, _: Kind, text: &str, _: Option<Kind>, _: bool, _: usize) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn generation_prefix(&self, _: Option<Kind>, _: bool) -> Vec<u32> {
+                Vec::new()
+            }
+            fn is_stop(&self, _: u32) -> bool {
+                true
+            }
+            fn count_tokens(&self, text: &str) -> usize {
+                text.len()
+            }
+            fn translate(&self, (): &mut (), _: u32, _: &mut Utf8Stream) -> String {
+                String::new()
+            }
+        }
+        let mut e = NativeEngine::<Plain>::open_on_cpu(Path::new("unused"), 8).unwrap();
+        assert!(e.kv_truncates_exactly());
+        assert!(Plain.reply_closing(&()).is_empty());
+        e.warm_reset("ab").unwrap();
+        assert!(e.warm_sync(&mut |_| {}).unwrap());
+        assert_eq!(e.session.tokens(), &[97, 98]);
+        e.set_think_mode(ThinkMode::Off); // invalidates through the trait
+        assert!(e.session.tokens().is_empty());
+        // A pass that stops at once records no reply and appends nothing.
+        let opts = GenerationOptions::default();
+        e.generate(
+            Prompt::Flat("[system]\nab\n"),
+            &opts,
+            &|| false,
+            &|| true,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(to_u32(e.transcript.tokens()), [97, 98]);
+    }
+
+    /// The reply is recorded as the session evaluated it, and the next turn
+    /// keeps the whole session and prefills only its own suffix.
+    #[test]
+    fn the_shared_loop_reuses_the_common_prefix_of_any_session() {
+        let mut e = fake();
+        pass(&mut e, T1, "ok");
+        assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
+        let live = e.session.tokens().len();
+        let probe = e.kv_reuse_probe(&t2(), ThinkMode::Medium).unwrap();
+        assert_eq!((probe.live, probe.common), (count(live), count(live)));
+        pass(&mut e, &t2(), "");
+        // "more" and the generation prefix.
+        assert_eq!(e.session.prefills.last(), Some(&5));
+        // An empty reply records nothing; the session holds its prefix.
+        let mut want = to_u32(e.transcript.tokens());
+        want.push(1);
+        assert_eq!(want, e.session.tokens());
+
+        // A prompt that diverges inside the user turn keeps up to the byte.
+        let before = e.session.tokens().to_vec();
+        pass(&mut e, "[system]\nsys\n[user]\nhx\n", "");
+        let full = to_u32(e.transcript.tokens());
+        let common = common_prefix(&before, &full);
+        assert_eq!(common, "sysh".len());
+        assert_eq!(e.session.prefills.last(), Some(&(full.len() + 1 - common)));
+    }
+
+    /// A truncation that keeps less than asked (a session past its window)
+    /// is what the loop continues from, and the probe reports the rebuild.
+    #[test]
+    fn the_loop_continues_from_what_truncate_kept() {
+        let mut e = fake();
+        pass(&mut e, T1, "ok");
+        e.session.floor = 1000;
+        let other = "[system]\nsys\n[user]\nhx\n";
+        let live = e.session.tokens().len();
+        let probe = e.kv_reuse_probe(other, ThinkMode::Medium).unwrap();
+        assert_eq!(probe.live, count(live));
+        assert!(probe.common > 0 && probe.common < probe.live);
+
+        e.sync_to_prefix(other);
+        assert!(e.session.tokens().is_empty());
+        pass(&mut e, &t2(), "");
+        let full = to_u32(e.transcript.tokens()).len() + 1;
+        assert_eq!(e.session.prefills.last(), Some(&full));
+
+        e.warm_reset("sys").unwrap();
+        e.warm_append(Some("hy")).unwrap();
+        assert!(e.warm_sync(&mut |_| {}).unwrap());
+        assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
+        assert_eq!(e.session.prefills.last(), Some(&"syshy".len()));
+    }
+
+    /// `get_kv`/`set_kv` round-trip the session and its transcript through
+    /// the trait; inside a warm walk the warm buffer stays, and a blob the
+    /// session refuses changes nothing.
+    #[test]
+    fn snapshots_round_trip_through_the_session_trait() {
+        let mut e = fake();
+        pass(&mut e, T1, "ok");
+        let cache = e.get_kv().unwrap();
+        let (toks, transcript) = (e.session.tokens().to_vec(), e.transcript.clone());
+        pass(&mut e, &t2(), "z");
+        assert_ne!(e.session.tokens(), toks);
+
+        e.set_kv(&cache).unwrap();
+        assert_eq!(e.session.tokens(), toks);
+        assert_eq!(e.transcript, transcript);
+        assert_eq!(e.kinds.last(), Some(&Kind::Assistant));
+
+        let bad = KVCache::new(vec![1, 2, 3], TokenTranscript::new());
+        assert!(e.set_kv(&bad).is_err());
+        assert_eq!(e.session.tokens(), toks);
+
+        e.warm_reset("sys").unwrap();
+        e.set_kv(&cache).unwrap();
+        assert_eq!(e.session.tokens(), toks);
+        assert_eq!(to_u32(e.transcript.tokens()), b"sys".map(u32::from));
+    }
+
+    /// A family whose truncation is not free says so, and the loop runs on.
+    #[test]
+    fn a_family_whose_truncation_is_not_free_says_so() {
+        let mut e = fake();
+        e.family.exact = false;
+        assert!(!e.kv_truncates_exactly());
+        pass(&mut e, T1, "ok");
+        pass(&mut e, &t2(), "");
+        assert_eq!(e.session.prefills.last(), Some(&5));
+        // An empty reply records nothing; the session holds its prefix.
+        let mut want = to_u32(e.transcript.tokens());
+        want.push(1);
+        assert_eq!(want, e.session.tokens());
+    }
+
+    /// Closing ids join the reply's span but not the session; the next
+    /// prompt keeps the whole session and evaluates them first.
+    #[test]
+    fn closing_ids_are_recorded_and_evaluated_with_the_next_prompt() {
+        let mut e = fake();
+        e.family.closing = vec![u32::from(b'!')];
+        pass(&mut e, T1, "ok");
+        let live = e.session.tokens().to_vec();
+        let recorded = to_u32(e.transcript.tokens());
+        assert_eq!(recorded[..live.len()], live[..]);
+        assert_eq!(recorded[live.len()..], [u32::from(b'!')]);
+
+        let probe = e.kv_reuse_probe(&t2(), ThinkMode::Medium).unwrap();
+        assert_eq!(
+            (probe.live, probe.common),
+            (count(live.len()), count(live.len()))
+        );
+        pass(&mut e, &t2(), "");
+        // "!", "more" and the generation prefix.
+        assert_eq!(e.session.prefills.last(), Some(&6));
+        assert_eq!(e.session.tokens()[live.len()], u32::from(b'!'));
+    }
+
+    /// The family hears of a reasoning change once, before the session is
+    /// dropped for it, and not of a repeat.
+    #[test]
+    fn the_family_is_told_of_a_think_change_only_when_it_changes() {
+        let mut e = fake();
+        pass(&mut e, T1, "ok");
+        e.set_think_mode(ThinkMode::default());
+        assert!(e.family.told.is_empty());
+        assert!(!e.session.tokens().is_empty());
+        e.set_think_mode(ThinkMode::Off);
+        e.set_think_mode(ThinkMode::Off);
+        assert_eq!(e.family.told, [ThinkMode::Off]);
+        assert!(e.session.tokens().is_empty() && e.transcript.is_empty());
     }
 }
