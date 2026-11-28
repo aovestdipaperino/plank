@@ -606,8 +606,11 @@ fn truncation(var: &str, tol: f64) {
     // The decode graph after a restore: truncate(65) restores the checkpoint
     // at 64 and replays token 64 as one decode-graph step, then 7 decode
     // steps follow. The uninterrupted run takes the same kernel paths:
-    // prefill(seq[..64]) (the same 64-token chunk the session's first
-    // prefill ran) then one decode step per token.
+    // prefill(seq[..64]) then one decode step per token. Since the backend
+    // prefills in chunks of 256, the session's first prefill of 75 tokens is
+    // one chunk, so its K/V rows 0..64 and checkpoint at 64 no longer come
+    // from the same 64-token chunk as this reference: the comparison is no
+    // longer bit-exact and only the TOL gate and equal argmax apply.
     let mut base = m.session(128).unwrap();
     base.prefill(&seq[..64]).unwrap();
     let want: Vec<Vec<f32>> = seq[64..72]

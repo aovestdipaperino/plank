@@ -2152,7 +2152,7 @@ mod tests {
     /// matmuls and the grouped experts, compounding over the layers):
     /// measured worst between 2e-6 and 3e-6 on Metal (the tiny model, 150 and
     /// 300 tokens; 2.866e-6 on the first pattern tried), a little over
-    /// [`TOL_CHUNKS`]'s 2.1e-6 for 7 tokens; gate about 2x. Identical (0.0) wherever both runs cut the same way.
+    /// [`TOL_CHUNKS`]'s 2.1e-6 for 7 tokens; gate about 2x. Identical (0.0, asserted) when both runs are the same single chunk of at most 64 tokens.
     const TOL_CHECKPOINT: f64 = 5e-6;
 
     /// The scalar model's snapshots at the same positions, from 30 to 300
@@ -2249,6 +2249,21 @@ mod tests {
                         &chunked,
                     ));
                 }
+            }
+            if start == 0 && len <= CHECKPOINT_EVERY {
+                // the same single chunk of at most 64 tokens: bit for bit
+                let from = chk.pos;
+                if from < toks.len() {
+                    p.forward_chunked(&mut chk, &toks[from..], 64).unwrap();
+                }
+                let same = cmp(
+                    &dev,
+                    "final conv vs the same single chunk",
+                    0.0,
+                    &st_a.snapshot().unwrap(),
+                    &chk.snapshot().unwrap(),
+                );
+                assert_eq!(same, 0.0);
             }
             worst = worst.max(cmp(
                 &dev,

@@ -1825,8 +1825,8 @@ it ends on a multiple of 64. A failed call returns no snapshots, and
 so there is no `KERNEL_MUTATIONS` entry.
 
 Numerics (tiny model, CPU and Metal): checkpoints taken inside a chunk equal
-those of a 64-token chunking bit for bit where both cut the same way, and
-within `TOL_CHECKPOINT` (5e-6, measured worst 2e-6 to 3e-6) where they cut
+those of a 64-token chunking bit for bit when both runs are the same single
+chunk of at most 64 tokens (asserted), and within `TOL_CHECKPOINT` (5e-6, measured worst 2e-6 to 3e-6) where they cut
 differently; against the scalar model they agree within `TOL_CKPT_SCALAR`
 (4e-5, measured worst 1.948e-5, f32 accumulation order). The 64-token
 chunking is not ground truth: with one token pattern tried first, the 64-chunk
@@ -1843,9 +1843,22 @@ the conv snapshot and K are untouched. A chunk larger than the token count is
 fine.
 
 Gates: `spec_d_gates.sh T17B all`, 14 of 14 ok (`/tmp/spec-d/gates-T17B`),
-every figure line equal to T16B's (mainline greedy 0 differing, top-32
-9.822e-2; unsloth 64/64, no flips, 1.313e-6; truncation M 4.367e-7 worst, U
-5.350e-7; prefill vs scalar 5.636e-7; verify M bit-identical, U 5.401e-7).
+the decode, greedy, unsloth, router-pick, prefill and verify figure lines equal
+T16B's, except the truncation figures, which moved: mainline truncation worst
+3.455e-7 to 4.367e-7 (truncate(37) 2.259e-7 to 3.071e-7, truncate(64) 0 to
+2.542e-7, truncate(70) 3.455e-7 to 4.367e-7); Unsloth worst 5.323e-7 to
+5.350e-7 (truncate(37) 4.514e-7 to 5.342e-7, truncate(64) 0 to 4.750e-7);
+`truncate(65) then decode vs uninterrupted decode` 0.000e0 to 6.384e-7
+(mainline) and 6.090e-7 (Unsloth), worst position 64 to 67; and `truncate(70)
+then 9 graph steps` 5.203e-7 to 5.644e-7. The cause is the new chunking: the
+session's first prefill of 75 tokens is now one chunk, so K/V rows 0..64 and
+the checkpoint at 64 come from a 75-token chunk, while the uninterrupted
+references cut elsewhere (the decode check's reference prefills 64 tokens as
+one chunk). A bit-exact property of those sub-checks (reference and restored
+state from the same 64-token chunk) was lost; they now agree only within the unchanged `TOL_TRUNCATE_*` gates,
+with argmax equal on every check. Greedy and the Unsloth no-flip gates did not
+move.
+
 Lib digests unchanged: f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325,
 prefill-then-decode 2c862b93ea2b90cf.
 
