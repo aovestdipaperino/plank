@@ -17,7 +17,8 @@
 //! file's layers 0-19): the grouped kernel agrees with the per-slot kernel
 //! of a single step within 3.3e-7 on its outputs, not bit for bit; at graph
 //! level on the real file a verified block differs from sequential steps by
-//! at most 5.401e-7 `rel_rms` in the logits (LAYOUTS.md "Spec D: verify"). A
+//! at most 5.401e-7 `rel_rms` in the logits, one prompt's figure (20 blocks of
+//! 1..=8 tokens over one oracle prompt; LAYOUTS.md "Spec D: verify"). A
 //! block of one token dispatches exactly what the single-token graph did.
 //!
 //! A block is failure-atomic: the graph never writes the live conv history.

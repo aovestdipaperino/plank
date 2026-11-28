@@ -450,9 +450,19 @@ impl<B: Backend> Session<B> {
                 .filter(|p| p.is_multiple_of(CHECKPOINT_EVERY))
                 .collect();
             let got: Vec<usize> = snaps.iter().map(|s| s.pos).collect();
+            // the backend has committed these positions by now, so a reply
+            // that breaks the contract leaves it ahead of the session: poison
+            // (undoing under `Undo::Atomic` restores nothing)
             if got != want {
-                return Err(err(format!(
+                return Err(self.poison(format!(
                     "the backend returned checkpoints at {got:?} for positions {}..={}",
+                    pos + 1,
+                    pos + n
+                )));
+            }
+            if logits.is_empty() {
+                return Err(self.poison(format!(
+                    "the backend returned no logits for positions {}..={}",
                     pos + 1,
                     pos + n
                 )));
@@ -478,7 +488,8 @@ impl<B: Backend> Session<B> {
             let n = (next - pos).min(tokens.len() - i);
             let part = self.backend.verify(&tokens[i..i + n])?;
             if part.len() != n {
-                return Err(err(format!(
+                // committed already: see `feed`
+                return Err(self.poison(format!(
                     "the backend returned {} logit rows for {n} tokens",
                     part.len()
                 )));
@@ -657,6 +668,123 @@ mod tests {
         let mut b = chunky(&c, &s, CHECKPOINT_EVERY);
         b.prefill(&all[..200]).unwrap();
         assert_eq!(bits(a.logits().unwrap()), bits(b.logits().unwrap()));
+    }
+
+    /// How a [`Liar`] breaks the backend contract.
+    #[derive(Clone, Copy)]
+    enum Lie {
+        /// Checkpoints at the wrong positions.
+        NoCheckpoints,
+        /// Empty logits from `forward_checkpointed`.
+        EmptyLogits,
+        /// One logit row too few from `verify`.
+        ShortVerify,
+    }
+
+    /// The scalar backend, claiming atomic single steps and blocks, that
+    /// commits the tokens and then answers against the contract.
+    struct Liar<'a> {
+        inner: RefBackend<'a>,
+        lie: Lie,
+        /// Tells the truth until set.
+        armed: bool,
+    }
+
+    impl Backend for Liar<'_> {
+        fn config(&self) -> &InklingConfig {
+            self.inner.config()
+        }
+        fn pos(&self) -> usize {
+            self.inner.pos()
+        }
+        fn cap(&self) -> usize {
+            self.inner.cap()
+        }
+        fn forward(&mut self, tokens: &[i32]) -> Result<Vec<f32>> {
+            self.inner.forward(tokens)
+        }
+        fn snapshot(&self) -> Result<ConvSnapshot> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
+            self.inner.restore(snap)
+        }
+        fn one_token_forward_is_atomic(&self) -> bool {
+            true
+        }
+        fn verify_is_atomic(&self) -> bool {
+            true
+        }
+        fn forward_checkpointed(
+            &mut self,
+            tokens: &[i32],
+        ) -> Result<(Vec<f32>, Vec<ConvSnapshot>)> {
+            let (logits, snaps) = self.inner.forward_checkpointed(tokens)?;
+            Ok(match (self.armed, self.lie) {
+                (true, Lie::NoCheckpoints) => (logits, Vec::new()),
+                (true, Lie::EmptyLogits) => (Vec::new(), snaps),
+                _ => (logits, snaps),
+            })
+        }
+        fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+            let mut rows = self.inner.verify(tokens)?;
+            if self.armed && matches!(self.lie, Lie::ShortVerify) {
+                rows.pop();
+            }
+            Ok(rows)
+        }
+    }
+
+    fn liar<'a>(c: &'a InklingConfig, s: &'a Synth, lie: Lie) -> Session<Liar<'a>> {
+        let m = RefModel::new(c, s, Emulate::default()).unwrap();
+        Session::new(Liar {
+            inner: RefBackend::new(m, 256).unwrap(),
+            lie,
+            armed: false,
+        })
+        .unwrap()
+    }
+
+    /// A reply against the contract arrives after the backend committed, so
+    /// an atomic claim restores nothing: the session is broken and refuses
+    /// the next call, instead of sitting at `start` with the backend ahead.
+    #[test]
+    fn a_backend_reply_against_the_contract_poisons_the_session() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(80);
+        // from 5 there is no checkpoint, so a single step takes the atomic
+        // path and the backend stays ahead; 70 tokens cross 64
+        for (lie, n) in [
+            (Lie::EmptyLogits, 1usize),
+            (Lie::EmptyLogits, 10),
+            (Lie::NoCheckpoints, 70),
+        ] {
+            let mut a = liar(&c, &s, lie);
+            a.prefill(&all[..5]).unwrap();
+            a.backend.armed = true;
+            let e = a.prefill(&all[5..5 + n]).unwrap_err();
+            assert!(
+                e.0.contains("no logits") || e.0.contains("checkpoints at"),
+                "{e}"
+            );
+            assert!(a.broken().is_some());
+            assert_eq!(a.pos(), 5);
+            assert!(a.logits().is_none());
+            assert!(a.decode_step(all[5]).unwrap_err().0.contains("broken"));
+            if n == 1 {
+                assert_eq!(a.backend.pos(), 6, "the backend really is ahead");
+            }
+        }
+        let mut a = liar(&c, &s, Lie::ShortVerify);
+        a.prefill(&all[..5]).unwrap();
+        a.backend.armed = true;
+        let e = a.verify(&all[5..9]).unwrap_err();
+        assert!(e.0.contains("logit rows"), "{e}");
+        assert!(a.broken().is_some());
+        assert_eq!(a.pos(), 5);
+        assert!(a.verify(&all[5..9]).unwrap_err().0.contains("broken"));
+        assert!(a.truncate(0).unwrap_err().0.contains("broken"));
     }
 
     #[test]

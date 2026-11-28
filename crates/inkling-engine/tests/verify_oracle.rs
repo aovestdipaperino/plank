@@ -43,6 +43,18 @@ fn metal() -> bool {
     }
 }
 
+/// The verify gates are f32-cache gates (the f16 set is the decode set's
+/// token gates only), so a run with `INKLING_KV_F16=1` set fails here
+/// instead of measuring an f16 cache against f32 tolerances.
+fn check_kv(b: &MetalBackend<'_>) {
+    use inkling_engine::prefill::KvType;
+    assert_eq!(
+        b.state().kv,
+        KvType::F32,
+        "the verify gates need the f32 K/V cache; unset INKLING_KV_F16"
+    );
+}
+
 fn argmax(v: &[f32]) -> usize {
     v.iter()
         .enumerate()
@@ -81,6 +93,7 @@ fn verify_gate(var: &str, tol: f64, tol_truncate: f64) {
     let p = g.prompt_tokens.len();
     let m = model(var);
     let mut base = m.session(128).unwrap();
+    check_kv(base.backend());
     base.prefill(&seq[..p]).unwrap();
     let mut want: Vec<Vec<f32>> = Vec::new();
     let mut want_routes = Vec::new();

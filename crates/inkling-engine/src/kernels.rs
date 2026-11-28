@@ -1635,7 +1635,8 @@ pub const ATTN_MAX_REL: usize = 32;
 const _: () = assert!(ATTN_MAX_HD <= 8 * 32 && ATTN_MAX_REL <= 32);
 /// The fewest keys per split; `source()` writes it as `IK_ATTN_SPLIT_MIN`.
 /// 32 had the least GPU time per call of 32, 64 and 128 at every position
-/// measured (LAYOUTS.md, Spec D, T3-attention).
+/// measured (LAYOUTS.md, Spec D, T3-attention; NOT QUIET: one run per
+/// binary, one round under a load spike).
 pub const ATTN_SPLIT_MIN: usize = 32;
 /// The most splits per query; `source()` writes it as
 /// `IK_ATTN_MAX_SPLITS`. Past `ATTN_SPLIT_MIN * ATTN_MAX_SPLITS` keys the
@@ -9230,6 +9231,13 @@ pub(crate) mod tests {
             TOL_MV_BF16,
         ),
         (
+            "multi f32: rows read at half their entry's stride",
+            "ik_f32_dot(w + (ulong)r * p.row_bytes[m], x, p.k[m], lane)",
+            "ik_f32_dot(w + (ulong)r * p.row_bytes[m] / 2, x, p.k[m], lane)",
+            mv_multi_ragged_f32,
+            TOL_MV_F32,
+        ),
+        (
             "multi bf16v: the second row of each simdgroup never written",
             "const uint row = (tgid * 4 + sg) * 2 + rr;",
             "const uint row = (tgid * 4 + sg) * 2;",
@@ -9356,7 +9364,7 @@ pub(crate) mod tests {
             TOL_ATTN_SPLIT,
         ),
         (
-            "mm: the last token of a partial tile dropped",
+            "mm: the last token of every tile dropped (full tiles included)",
             "const uint nt = min((uint)IK_MM_TILE, p.tokens - t0);",
             "const uint nt = min((uint)IK_MM_TILE, p.tokens - t0) - 1;",
             mm_q8_case,

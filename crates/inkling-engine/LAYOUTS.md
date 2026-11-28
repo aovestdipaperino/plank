@@ -926,7 +926,8 @@ M 2.259e-7 / 0 / 3.455e-7, U 4.514e-7 / 0 / 5.323e-7; decode logits / state
 M 2.148e-6 / 3.703e-6, U 1.313e-6 / 2.053e-6; decode router picks differing:
 none over 3024 (slot, step) on either file. `spec_d_gates.sh T13 prefill`
 also passed (prefill vs result_output 2.980e-2; vs scalar 5.636e-7; F32 dense
-9.514e-7). `spec_d_bench.sh T13`: decode median M 52.35 / U 48.07 tok/s.
+9.514e-7). `spec_d_bench.sh T13`: decode median M 52.35 / U 48.07 tok/s (NOT QUIET,
+load 2.3, see the speed log).
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
@@ -1619,7 +1620,10 @@ refused at build. The decode graph runs the conv, clip and V norm on f32 rows
 in a scratch buffer, then rounds each row into the cache (`ik_to_f16`, round
 to nearest even, bit-equal to the host's `half` and to candle's cast, which
 the prefill uses). Attention reads halves through `ik_attn_part_h`, the
-f32 kernel's arithmetic on widened values.
+f32 kernel's arithmetic on widened values. The order clip in f32, then
+round to f16 is not pinned by any graph test: the f16 graph tests compare
+against the f32 scalar within `TOL_DECODE_F16`, which a round-then-clip
+order would also meet, so only the code and the kernel gates fix it.
 
 **Kernel gates** (unchanged f32 gates; `kernels::tests`): the f16 attention
 against the scalar over the same rounded keys reads 4.237e-7 (12 queries at
@@ -1765,7 +1769,8 @@ experts' scratch (`ids`, route weights, `h`, `ys` and the grouped scratch) is
 allocated once per `PrefillModel` for `PREFILL_CHUNK` x `experts_used` slots
 (`MoeScratch`) and reused by every layer and call; every kernel writing it
 assigns rather than accumulates, as the decode graph's persistent scratch
-already relies on. The per-call `GroupScratch::for_slots` view sizes the
+already relies on. The per-call `GroupScratch::for_slots` view (its speed share was not
+measured separately from the rest of T16B) sizes the
 grouped dispatch for the chunk's own slots (a 25-token chunk dispatches 141
 tiles over 128 experts, not the 256 of a full chunk; the tiles past
 `n_tiles` return either way, so no result changes). `MetalBackend` builds the
@@ -1775,7 +1780,9 @@ once, when the file does not fit one Metal buffer). A chunk longer than
 `PREFILL_CHUNK` is refused by the MoE (`forward_chunked` callers pass at most
 3 today). The profile scopes `p kmat lm head`, `p kmat dense`, `p moe *`,
 `p syncs` and `p alloc` no longer exist (nothing runs on a queue of ours in
-the prefill; `INKLING_PROF=kernels` does not time these dispatches).
+the prefill). `INKLING_PROF=kernels` therefore no longer times any prefill
+dispatch (they are encoded on candle's command buffer, not on a queue it
+can time); its figures cover the decode graph only.
 
 No kernel source changed, so no `KERNEL_MUTATIONS` entry was added. The lib
 digests are unchanged (f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325,
@@ -1964,8 +1971,17 @@ and the T17B section say 1.948e-5, which this table follows.
 - `Backend` gained `verify`, `verify_is_atomic`, `prefill_chunk` and
   `forward_checkpointed`; it is a public trait and all four are defaulted.
 - Rollback after a partial acceptance is a full `truncate`: a checkpoint
-  restore plus a replay of up to 63 tokens through prefill. Spec C will measure
-  its cost.
+  restore plus a replay of up to 64 tokens through prefill (`Session::truncate`
+  replays 64 when `p` is a positive multiple of 64, from the checkpoint at
+  `p - 64`). Spec C must measure its cost, see the rollback-cost warning below.
+- **Rollback-cost warning for Spec C.** A rollback replays up to 64 tokens
+  through the candle prefill, about 0.22 s warm for 25 tokens (T17B, NOT
+  QUIET), against about 87 ms saved by one fully accepted k=8 block, so a
+  single rollback can cancel two accepted blocks. The likely fix is a
+  pre-block conv snapshot and re-verifying only the accepted prefix instead of
+  a truncate. Also: after any rollback even mainline is only token-identical
+  to plain decoding (worst 9.697e-7 in `verify_oracle`'s truncate check), not
+  bit-identical, because the replay runs through the prefill kernels.
 - The D3 branch taken was B (keep the candle prefill). The block graph's
   64-token prefill took 0.62, 0.75 and 0.65 of the candle time on mainline and
   1.03, 1.02 and 1.02 on unsloth against the required at most 0.50 and it takes

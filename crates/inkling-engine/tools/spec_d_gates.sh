@@ -11,6 +11,11 @@ set_=${2:-decode}
 cd "$(dirname "$0")/.."
 out=${SPEC_D_LOGS:-/tmp/spec-d}/gates-$label
 mkdir -p "$out"
+# only the f16 set runs on the f16 cache; an inherited setting must not
+# turn another set into an f16 run
+if [ "$set_" != f16 ]; then
+    unset INKLING_KV_F16
+fi
 fail=0
 run() {
     file=$1

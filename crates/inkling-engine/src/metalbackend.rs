@@ -424,9 +424,15 @@ mod tests {
         v.iter().map(|x| x.to_bits()).collect()
     }
 
+    /// The logits digests of the tiny models, pinned since Spec D began:
+    /// a change means an output changed. Stop and report; never re-pin.
+    const DIGEST_GRAPH_F32: u64 = 0x5f5e_9e6a_0463_4517;
+    const DIGEST_GRAPH_Q8_0: u64 = 0x64af_ce22_a4a0_d325;
+    const DIGEST_PREFILL_THEN_DECODE: u64 = 0x2c86_2b93_ea2b_90cf;
+
     /// FNV-1a over the bits of `v` folded into `h`: a bit-identity probe
-    /// across a refactor (printed, never asserted, since it is device
-    /// specific).
+    /// across a refactor, asserted against the pinned digests above on
+    /// the Apple GPU the figures were taken on.
     fn digest(h: u64, v: &[f32]) -> u64 {
         v.iter().fold(h, |h, x| {
             (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
@@ -598,6 +604,10 @@ mod tests {
         assert!(pre <= TOL_PREFILL_TINY, "prefill {pre:.3e}");
         assert!(worst <= TOL_PREFILL_THEN_DECODE, "{worst:.3e}");
         assert!(es <= TOL_PREFILL_THEN_DECODE, "state {es:.3e}");
+        assert_eq!(
+            dg, DIGEST_PREFILL_THEN_DECODE,
+            "the prefill-then-decode logits digest changed ({dg:016x}): STOP and report, do not re-pin"
+        );
     }
 
     /// `final_logit_softcapping` 0 means no cap: the graph skips the softcap
@@ -669,6 +679,15 @@ mod tests {
             };
             assert!(worst <= tol, "{label}: logits {worst:.3e} at {at}");
             assert!(es <= tol, "{label}: state {es:.3e}");
+            let want = if label == "f32" {
+                DIGEST_GRAPH_F32
+            } else {
+                DIGEST_GRAPH_Q8_0
+            };
+            assert_eq!(
+                dg, want,
+                "{label}: the graph-only logits digest changed ({dg:016x}): STOP and report, do not re-pin"
+            );
         }
     }
 
