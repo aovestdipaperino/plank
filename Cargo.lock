@@ -3403,6 +3403,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "serde_json",
+ "sha2 0.11.0",
  "tokenizers",
 ]
 

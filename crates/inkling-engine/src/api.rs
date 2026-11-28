@@ -54,6 +54,9 @@ use crate::{Result, err};
 pub struct InklingModel {
     file: GgufFile,
     weights: Weights,
+    /// SHA-256 over the header (metadata and tensor directory, no weights)
+    /// for snapshot signatures, computed at the first snapshot or restore.
+    header_digest: std::sync::OnceLock<[u8; 32]>,
 }
 
 /// Refuses a file whose tensors do not all lie inside it.
@@ -92,12 +95,22 @@ impl InklingModel {
         let file = GgufFile::open(path).map_err(|e| err(format!("{}: {e}", path.display())))?;
         let weights = Weights::new(file.header.clone())?;
         check_bounds(&file)?;
-        Ok(Self { file, weights })
+        Ok(Self {
+            file,
+            weights,
+            header_digest: std::sync::OnceLock::new(),
+        })
     }
 
     #[must_use]
     pub fn config(&self) -> &InklingConfig {
         &self.weights.cfg
+    }
+
+    /// The header digest snapshots are signed with, computed once.
+    fn header_digest(&self) -> &[u8; 32] {
+        self.header_digest
+            .get_or_init(|| crate::snapshot::header_digest(&self.file.header))
     }
 
     /// The K/V cache a session of `ctx` positions would allocate, of this
@@ -270,19 +283,19 @@ impl OwnedSession {
     /// The whole session as bytes for [`Self::restore`] (the `PLIK`
     /// layout, `snapshot.rs`): on Inkling-2-Mini 453,124 bytes per position
     /// (393,216 of f32 K/V, 59,904 of conv checkpoints, the token; an f16
-    /// cache's K/V travels as f32 too) plus 8,468,696 fixed (the position-0
+    /// cache's K/V travels as f32 too) plus 8,468,766 fixed (the position-0
     /// checkpoint, the conv history at the position, the last logits),
     /// measured by `tests/snapshot_real.rs` on both files.
     ///
     /// # Errors
     /// A broken session, or a device read failure.
     pub fn snapshot(&self) -> Result<Vec<u8>> {
-        crate::snapshot::write(&self.session)
+        crate::snapshot::write(&self.session, self.model.header_digest())
     }
 
     /// Replaces the session with a [`Self::snapshot`] of a session on the
-    /// same model shape and K/V cache type and of at most this session's
-    /// context. The restored session is the original bit for bit.
+    /// same model file header (metadata and tensor directory), config and
+    /// K/V cache type, and of at most this session's context. The restored session is the original bit for bit.
     ///
     /// # Errors
     /// A blob that does not match (the message starts with `snapshot:` and
@@ -290,7 +303,7 @@ impl OwnedSession {
     /// failure while writing, after which the session is broken (see
     /// [`Self::broken`]) and keeps the tokens it had.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
-        crate::snapshot::read(&mut self.session, bytes)
+        crate::snapshot::read(&mut self.session, self.model.header_digest(), bytes)
     }
 
     /// The model the session runs.
