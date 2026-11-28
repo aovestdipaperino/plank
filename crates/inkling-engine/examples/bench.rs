@@ -9,7 +9,7 @@
 //! - `INKLING_BENCH_WINDOW=n` prints the mean decode step time of every `n`
 //!   steps with the position, for the KV-length slope.
 //! - `INKLING_BENCH_VERIFY=2,4,8` then times, at the final position, a
-//!   prefill of k tokens (a verification pass) against k decode steps,
+//!   prefill of k tokens, one `Session::verify` of k, and k decode steps,
 //!   truncating back after each, `INKLING_BENCH_VERIFY_REPS` times (3).
 
 #[cfg(all(feature = "candle", target_os = "macos"))]
@@ -88,11 +88,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let p0 = sess.pos();
     let draft: Vec<i32> = seq.iter().copied().cycle().skip(7).take(vmax).collect();
     for &k in &verify {
-        let (mut pre, mut dec) = (f64::INFINITY, f64::INFINITY);
+        let (mut pre, mut dec, mut ver) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
         for _ in 0..reps {
             let t = Instant::now();
             sess.prefill(&draft[..k])?;
             pre = pre.min(t.elapsed().as_secs_f64());
+            sess.truncate(p0)?;
+            let t = Instant::now();
+            sess.verify(&draft[..k])?;
+            ver = ver.min(t.elapsed().as_secs_f64());
             sess.truncate(p0)?;
             let t = Instant::now();
             for &tok in &draft[..k] {
@@ -102,8 +106,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             sess.truncate(p0)?;
         }
         println!(
-            "verify k={k} at pos {p0}: prefill {:.2} ms, {k} decode steps {:.2} ms",
+            "verify k={k} at pos {p0}: prefill {:.2} ms, verify {:.2} ms, {k} decode steps {:.2} ms",
             pre * 1e3,
+            ver * 1e3,
             dec * 1e3
         );
     }

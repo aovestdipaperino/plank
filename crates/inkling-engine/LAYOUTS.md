@@ -695,6 +695,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T10-rows | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T11-block | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T12-verify | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+| T13-verify | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 
 
 `T11-block` (`spec_d_gates.sh T11-block all`): all twelve gates passed and
@@ -849,6 +850,78 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | T9-mm | n/a | n/a | n/a | n/a | n/a | n/a | no decode change: `matmul_small` (`ik_mm_q8_0`, `ik_mm_f32`, `ik_mm_bf16`, `ik_mm_bf16_v`, tile `MM_TILE` = 8) is not yet called by the decode or prefill path, so no bench and no real-file run; each token's output is bit-identical to its single-token `matvec` (1, 2, 7, 8, 9, 17 tokens, Q8_0, aligned and unaligned BF16, F32); the three tiny-model digests are unchanged |
 | T10-rows | 53.37 | 48.43 | 18.68 / 20.54 | 18.85 / 20.81 | 0.367 / 0.397 (repeats 1-2: M 0.367, 0.364; U 0.397, 0.403) | 81.3 / 99.9 (repeat 1; repeat 0 83.5 / 103.8) | NOT QUIET (load 2.8-2.9, a browser renderer at 60% CPU and a llama-server process present): `spec_d_bench.sh T10-rows`, logs `/tmp/spec-d/bench-T10-rows`. Not an A/B: faster than earlier rows mostly because the machine was less loaded. The decode graph's only change is `ik_mix`'s indexing (bit-identical); `mix_tokens` and `conv_block` (`ik_conv_block`, at most `CONV_MAX_TAPS` = 8 taps) are not yet called by decode or prefill |
 | T11-block | 53.15 | 48.25 | 18.74 / 20.63 | 18.89 / 20.87 | 0.371 / 0.374 (repeats 1-2: M 0.371, 0.368; U 0.374, 0.349) | 80.6 / 99.5 (repeat 1; repeat 0 82.2 / 101.0) | NOT QUIET (load 2.3-2.5, a llama-server process present, browser renderers at 5-7% CPU): `spec_d_bench.sh T11-block`, logs `/tmp/spec-d/bench-T11-block`. Equal to T10-rows within noise, as expected: the one-token decode path dispatches the same kernels; the only difference is the scratch sized for blocks of `VERIFY_MAX` (8) tokens. At T11 nothing on the session path ran a block of more than one token yet (Task 12 added `Session::verify`; no speed figure for it is recorded here) |
+| T13-verify | 52.35 | 48.07 | 19.00 / 20.72 | 19.15 / 20.86 | 0.366 / 0.312 (repeats 1-2: M 0.369, 0.372; U 0.320, 0.320) | 83.6 / 104.1 (repeat 0; repeat 1 81.3 / 101.8) | NOT QUIET (load 2.3, `duetexpertd` at 74% CPU at start, browser renderers, a llama-server process present): `spec_d_bench.sh T13`, logs `/tmp/spec-d/bench-T13`. No decode or prefill change in this task (equal to T11-block within noise); `Session::verify` timings in "Spec D: verify" below |
+
+### Spec D: verify
+
+`tests/verify_oracle.rs` (`spec_d_gates.sh <label> verify`) checks
+`Session::verify` against sequential `decode_step` on both real files. The
+oracle prompt (16 tokens) is prefilled and its 64 greedy tokens decoded one
+step at a time, keeping each step's logits and routed experts. Then 20
+(start, k) blocks, each on a fresh session brought to `start` by prefill plus
+decode steps, are verified: k from 1 to 8, starts 16 to 70, including blocks
+that end on 64 ((56, 8), (57, 7), (58, 6), (59, 5), (61, 3)), cross it
+((60, 8), (62, 2), (63, 4), (63, 8)) or start on it ((64, 8)), and one at
+70. Every row's argmax must
+equal the sequential step's, the logits rel_rms must be within the tolerance,
+and the last token's per-slot routed experts (`last_routes`) are compared
+and reported (not gated). Finally a verify of 8 at 24 is truncated to 27 and
+8 decode steps follow.
+
+Measured, identical on all of three runs (T13-verify-2, -3 and -4;
+T13-verify-1 had six blocks and measured unsloth 4.293e-7):
+
+| | verify vs sequential decode (20 blocks, 1..=8 tokens) | argmax | router picks differing (last token of 20 blocks, 960 slots) | verify, truncate(27), 8 decode steps |
+|---|---|---|---|---|
+| mainline | 0 (bit-identical on every logit) | all equal | 0 | 9.697e-7 |
+| unsloth | 5.401e-7 (block at 30, token 4) | all equal | 0 | 9.500e-7 |
+
+On the Unsloth file, layers 0-19 carry NVFP4 experts that the block path
+sends through `moe_grouped` against decode's per-slot `moe_slots` (kernel
+level 3.3e-7). The feared dispatch-size dependence of a token's logits is
+measured here at graph level and is small: 5.4e-7, the same size as the
+truncation replay's figures, with equal tokens and equal expert picks. The
+mainline file's experts are Q8_0, whose grouped and per-slot kernels are
+bit-equal, so its verify is bit-identical.
+
+Decisions: `TOL_VERIFY_MAINLINE` is 0.0 (the test then asserts bit-identity);
+`TOL_VERIFY_UNSLOTH` is 1.1e-6 (about 2x 5.401e-7);
+`TOL_VERIFY_TRUNCATE_MAINLINE` 2.0e-6 and `TOL_VERIFY_TRUNCATE_UNSLOTH` 1.9e-6
+(about 2x their worst). The truncation figures include the prefill replay of
+27 tokens from the checkpoint at 0, which is not the decode graph, so they
+sit where the existing truncation gates (3.5e-7 to 7.6e-7 against an
+uninterrupted run) do. The greedy tokens verify returns equal sequential
+decoding's on both files, which is what Spec C's identical-output promise
+needs; verify is not bit-identical on Unsloth, so a speculative decoder
+that must be bit-identical to plain decode on Unsloth would not be, though it
+is token-identical on this prompt (one prompt, 64 tokens: a larger sample
+before relying on it past a router near-tie).
+
+Speed (`INKLING_BENCH_VERIFY=2,4,8 INKLING_BENCH_VERIFY_REPS=5`, 230-token
+prompt, at position 231, best of five, M5 Max, release; **NOT QUIET**: load
+2.3, browser renderers busy, a llama-server process present; relative
+figures only, logs `/tmp/spec-d/T13-vM.out`, `T13-vU.out`):
+
+| k | prefill M / U (ms) | verify M / U (ms) | k decode steps M / U (ms) | verify / one step M / U | modelled T_verify(k)/T_dec |
+|---|---|---|---|---|---|
+| 2 | 258.9 / 222.7 | 29.2 / 35.1 | 38.9 / 46.4 | 1.50 / 1.52 | 1.34 |
+| 4 | 279.0 / 247.9 | 42.7 / 53.3 | 76.6 / 100.9 | 2.23 / 2.11 | 1.98 |
+| 8 | 335.0 / 292.2 | 70.4 / 99.1 | 165.6 / 205.4 | 3.40 / 3.86 | 3.12 |
+
+"verify / one step" divides verify by the mean decode step of the same row
+(k decode steps / k). Verify beats k sequential steps by 1.3x (k=2), 1.8-1.9x
+(k=4) and 2.1-2.4x (k=8), and the prefill used as a verification pass by
+about 6-9x, but it costs more than the profile's modelled ratios: 9% to
+13% over on mainline and 7% to 24% over on Unsloth (k=8 the worst).
+
+`spec_d_gates.sh T13 decode` (every figure line identical to T12-verify):
+mainline greedy 0 differing from llama.cpp, top-32 9.822e-2; unsloth greedy
+64/64, no argmax flips, 1.313e-6; unsloth vs mainline 3.181e-2; truncation
+M 2.259e-7 / 0 / 3.455e-7, U 4.514e-7 / 0 / 5.323e-7; decode logits / state
+M 2.148e-6 / 3.703e-6, U 1.313e-6 / 2.053e-6; decode router picks differing:
+none over 3024 (slot, step) on either file. `spec_d_gates.sh T13 prefill`
+also passed (prefill vs result_output 2.980e-2; vs scalar 5.636e-7; F32 dense
+9.514e-7). `spec_d_bench.sh T13`: decode median M 52.35 / U 48.07 tok/s.
 
 **The baseline is not a quiet-machine baseline.** The machine is shared with
 other sessions: during both runs `ps` showed `c2rs`, `tree-sitter`, `rustc`,
