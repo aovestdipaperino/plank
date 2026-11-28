@@ -703,6 +703,7 @@ same addresses and order), and `matvec`, `matvec_wide`, `matmul_small` and
 each `matvec_multi` job refuse an output over their input; the lib digests
 (f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325, prefill-then-decode
 2c862b93ea2b90cf) are unchanged. Logs: `/tmp/spec-d/gates-T10-rows`.
+
 `T8-f16-off` (`spec_d_gates.sh T8-f16-off all`, this tree with the variable
 unset): all twelve gates passed and all 37 figure lines of the console equal
 T7-fix's (decode tok/s aside), the router-pick gates (0 of 3024 differing,

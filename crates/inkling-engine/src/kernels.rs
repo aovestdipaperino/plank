@@ -8887,7 +8887,7 @@ pub(crate) mod tests {
         let e =
             g.q.run(|e| matmul_small(&g.k, e, &w, (&x, 0), (&y, 0), 3))
                 .unwrap_err();
-        assert!(!e.0.contains("overlap"), "Q8_0 rows of 33: {e}");
+        assert!(e.0.contains("whole Q8_0 blocks"), "Q8_0 rows of 33: {e}");
     }
 
     type Case = fn(&Gpu) -> (Vec<f32>, Vec<f32>);
@@ -10009,6 +10009,41 @@ pub(crate) mod tests {
             conv_block_static,
             TOL_CONV,
         ),
+        (
+            "conv block: the last channel skipped by the tail guard",
+            "if (ch >= p.channels) {\n        return;\n    }\n    const uint past = p.n_conv - 1;\n    float win",
+            "if (ch + 1 >= p.channels) {\n        return;\n    }\n    const uint past = p.n_conv - 1;\n    float win",
+            conv_block_tail,
+            TOL_CONV,
+        ),
+        (
+            "conv block: the newest input kept only past one history row",
+            "if (past > 0) {\n            win[past - 1] = cur;",
+            "if (past > 1) {\n            win[past - 1] = cur;",
+            conv_block_two_taps,
+            TOL_CONV,
+        ),
+        (
+            "conv block: residual dropped",
+            "y[(ulong)t * p.channels + ch] = (cur + acc) / p.norm;",
+            "y[(ulong)t * p.channels + ch] = acc / p.norm;",
+            conv_block_static,
+            TOL_CONV,
+        ),
+        (
+            "conv block: 1/sqrt(2 n_conv + 1) scale dropped",
+            "y[(ulong)t * p.channels + ch] = (cur + acc) / p.norm;",
+            "y[(ulong)t * p.channels + ch] = cur + acc;",
+            conv_block_dyn,
+            TOL_CONV,
+        ),
+        (
+            "conv block: every token written to row 0",
+            "y[(ulong)t * p.channels + ch] = (cur + acc) / p.norm;",
+            "y[ch] = (cur + acc) / p.norm;",
+            conv_block_static,
+            TOL_CONV,
+        ),
     ];
 
     #[test]
@@ -10385,6 +10420,36 @@ pub(crate) mod tests {
         );
         // states [0, 96) bytes (state 1 at [64, 96)): out [96, 128) fits,
         // out [64, 96) lies over state 1 of both tokens
+        let padded = vals(24, 182);
+        let pq = vals(4, 183);
+        let (pb, pqb) = (
+            shared_f32(&g.dev, &padded).unwrap(),
+            shared_f32(&g.dev, &pq).unwrap(),
+        );
+        let po = zeros_f32(&g.dev, 8).unwrap();
+        g.q.run(|en| mix_tokens(&g.k, en, (&pb, 0), 2, 16, (&pqb, 0), 1, (&po, 0), 4, 2))
+            .unwrap();
+        let got = read_f32(&po, 0, 8).unwrap();
+        // the padded-stride tokens against one single-token mix each
+        for t in 0..2 {
+            let own = [
+                &padded[t * 4..t * 4 + 4],
+                &padded[16 + t * 4..16 + t * 4 + 4],
+            ]
+            .concat();
+            let (ob1, sb1) = (
+                zeros_f32(&g.dev, 4).unwrap(),
+                shared_f32(&g.dev, &own).unwrap(),
+            );
+            g.q.run(|en| mix(&g.k, en, (&sb1, 0), 2, (&pqb, 0), 1, (&ob1, 0), 4))
+                .unwrap();
+            let one = read_f32(&ob1, 0, 4).unwrap();
+            assert_eq!(
+                bits(&got[t * 4..t * 4 + 4]),
+                bits(&one),
+                "padded stride, token {t}"
+            );
+        }
         assert!(
             g.q.run(|en| mix_tokens(&g.k, en, (&b, 0), 2, 16, (&b, 160), 1, (&b, 96), 4, 2))
                 .is_ok()
@@ -10477,7 +10542,20 @@ pub(crate) mod tests {
 
     /// The block conv against the scalar conv (outputs then history).
     fn conv_block_case(g: &Gpu, dynamic: bool) -> (Vec<f32>, Vec<f32>) {
-        let (ch, n_conv, t_n, heads) = (1024usize, 4usize, 9usize, 8usize);
+        conv_block_shape(g, 1024, 4, 9, dynamic.then_some(8))
+    }
+
+    /// `t_n` tokens of `ch` channels and `n_conv` taps (dynamic over `heads`
+    /// when given) through `conv_block` against the scalar conv.
+    fn conv_block_shape(
+        g: &Gpu,
+        ch: usize,
+        n_conv: usize,
+        t_n: usize,
+        heads: Option<usize>,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let dynamic = heads.is_some();
+        let heads = heads.unwrap_or(1);
         let c = vals(ch * t_n, 194);
         let taps = vals(ch * n_conv, 195);
         let d = vals(t_n * heads * n_conv, 196);
@@ -10516,6 +10594,17 @@ pub(crate) mod tests {
 
     fn conv_block_static(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
         conv_block_case(g, false)
+    }
+
+    /// 100 channels: the last threadgroup's threads past channel 99 return,
+    /// channel 99 is computed.
+    fn conv_block_tail(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        conv_block_shape(g, 100, 4, 5, Some(4))
+    }
+
+    /// Two taps: a one-row history, so the newest input is kept at row 0.
+    fn conv_block_two_taps(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
+        conv_block_shape(g, 64, 2, 5, None)
     }
 
     fn conv_block_dyn(g: &Gpu) -> (Vec<f32>, Vec<f32>) {
