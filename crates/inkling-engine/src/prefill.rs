@@ -1330,12 +1330,7 @@ impl<'a> PrefillModel<'a> {
             return Err(err("a prefill chunk holds at least one token"));
         }
         if st.pos + tokens.len() > st.cap {
-            return Err(err(format!(
-                "{} more tokens at position {} exceed the context of {}",
-                tokens.len(),
-                st.pos,
-                st.cap
-            )));
+            return Err(crate::state::context_exceeded(tokens.len(), st.pos, st.cap));
         }
         if st.k.len() != c.slots {
             return Err(err("the device state has another slot count"));

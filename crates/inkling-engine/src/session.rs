@@ -9,6 +9,10 @@
 //! `p` is itself a positive multiple of 64, since the logits of token
 //! `p - 1` must come back too. On the real model one checkpoint is
 //! 3,833,856 bytes of f32.
+//!
+//! [`Session::verify`] runs up to [`VERIFY_MAX`] tokens through
+//! [`Backend::verify`] (the Metal backend's block graph) and commits them; a
+//! speculative caller keeps an accepted prefix by truncating back to it.
 
 use std::collections::BTreeMap;
 
@@ -61,16 +65,35 @@ pub trait Backend {
     fn one_token_forward_is_atomic(&self) -> bool {
         false
     }
+    /// Runs `tokens` (1 ..= [`VERIFY_MAX`] of them) at positions `pos() ..`
+    /// as one batched pass and returns every token's logits (`vocab` wide,
+    /// after the softcap). The default runs one [`Self::forward`] per token.
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        tokens
+            .iter()
+            .map(|t| self.forward(std::slice::from_ref(t)))
+            .collect()
+    }
+    /// Whether a [`Self::verify`] that fails leaves the state exactly as it
+    /// was (position and conv history; K/V rows past `pos()` do not count),
+    /// so a [`Session`] can skip the undo snapshot of a block that reaches
+    /// no checkpoint. Claim it only when every error path guarantees it.
+    fn verify_is_atomic(&self) -> bool {
+        false
+    }
 }
 
-/// How a failed [`Session::prefill`] gets back to where it started.
+/// How a failed [`Session::prefill`] or [`Session::verify`] gets back to where it started.
 enum Undo {
     /// The checkpoint at the start position.
     Checkpoint,
     /// A snapshot taken before the call.
     Snapshot(ConvSnapshot),
-    /// Nothing to undo: one atomic single-token forward call is the only
-    /// fallible step (no checkpoint follows it).
+    /// Nothing to undo: one atomic backend call is the only fallible step
+    /// (no checkpoint follows it).
     Atomic,
 }
 
@@ -109,7 +132,11 @@ impl<B: Backend> Session<B> {
     }
 
     /// Why the session refuses further calls: a backend restore failed,
-    /// leaving the backend's state unknown. `None` while it is usable.
+    /// leaving the backend's state unknown. `None` while it is usable. A
+    /// broken session's [`Self::pos`] and [`Self::tokens`] are the sequence
+    /// the failed call was to leave (the target of `truncate(p)`, or the
+    /// tokens before a failed `prefill` or `verify`), never the backend's
+    /// state: feed them to a new session to carry on.
     #[must_use]
     pub fn broken(&self) -> Option<&str> {
         self.broken.as_deref()
@@ -168,12 +195,11 @@ impl<B: Backend> Session<B> {
             .checked_add(tokens.len())
             .is_none_or(|end| end > self.backend.cap())
         {
-            return Err(err(format!(
-                "{} more tokens at position {} exceed the context of {}",
+            return Err(crate::state::context_exceeded(
                 tokens.len(),
                 self.pos(),
-                self.backend.cap()
-            )));
+                self.backend.cap(),
+            ));
         }
         let vocab = self.backend.config().vocab_padded;
         if let Some(t) = tokens
@@ -203,21 +229,69 @@ impl<B: Backend> Session<B> {
         self.usable()?;
         self.check(tokens)?;
         let start = self.pos();
-        // off a boundary this costs one conv copy (3.8 MB on the real model),
-        // unless the backend guarantees a failed single token changes nothing
-        // and no checkpoint snapshot follows that token
+        // off a boundary the undo costs one conv copy (3.8 MB on the real
+        // model), unless the backend guarantees a failed single token
+        // changes nothing and no checkpoint snapshot follows that token
+        let atomic = tokens.len() == 1
+            && !(start + 1).is_multiple_of(CHECKPOINT_EVERY)
+            && self.backend.one_token_forward_is_atomic();
+        let logits = self.guarded(start, atomic, |s| s.feed(tokens))?;
+        Ok(self.logits.insert(logits))
+    }
+
+    /// Feeds up to [`VERIFY_MAX`] tokens as one batched pass and returns
+    /// every token's logits: entry `i` is what [`Self::decode_step`] returns
+    /// for `tokens[i]` after `tokens[..i]`, as far as the backend's block
+    /// pass agrees with its one-token pass (the scalar reference and the
+    /// tiny Metal models bit for bit; real models within a measured gate,
+    /// not claimed bit-identical here). The tokens are committed, K/V and
+    /// conv state included; to keep only an accepted prefix of `a` tokens,
+    /// call `truncate(pos_before + a)`, which restores a conv checkpoint and
+    /// replays as any truncation does. A block that reaches a multiple of 64
+    /// is split there so the checkpoint is taken.
+    ///
+    /// # Errors
+    /// More than [`VERIFY_MAX`] tokens, or any error of [`Self::prefill`],
+    /// with its guarantee: after a failure the session is as it was before
+    /// the call, or broken (see [`Self::broken`]) if undoing failed too.
+    pub fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        self.usable()?;
+        if tokens.len() > VERIFY_MAX {
+            return Err(err(format!(
+                "verify takes at most {VERIFY_MAX} tokens, got {}",
+                tokens.len()
+            )));
+        }
+        self.check(tokens)?;
+        let start = self.pos();
+        let reaches =
+            (start + 1..=start + tokens.len()).any(|p| p.is_multiple_of(CHECKPOINT_EVERY));
+        let atomic = !reaches && self.backend.verify_is_atomic();
+        let out = self.guarded(start, atomic, |s| s.feed_verify(tokens))?;
+        self.logits = out.last().cloned();
+        Ok(out)
+    }
+
+    /// Runs `f`, which feeds tokens from `start`, under one undo rule: the
+    /// checkpoint at `start`, else nothing when `atomic` (the caller proved
+    /// a failure changes nothing), else a snapshot taken first. On an error
+    /// the tokens and checkpoints past `start` are dropped and the state
+    /// restored; a failed restore breaks the session.
+    fn guarded<T>(
+        &mut self,
+        start: usize,
+        atomic: bool,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         let undo = if self.checkpoints.contains_key(&start) {
             Undo::Checkpoint
-        } else if tokens.len() == 1
-            && !(start + 1).is_multiple_of(CHECKPOINT_EVERY)
-            && self.backend.one_token_forward_is_atomic()
-        {
+        } else if atomic {
             Undo::Atomic
         } else {
             Undo::Snapshot(self.backend.snapshot()?)
         };
-        match self.feed(tokens) {
-            Ok(logits) => Ok(self.logits.insert(logits)),
+        match f(self) {
+            Ok(v) => Ok(v),
             Err(e) => {
                 let restored = match &undo {
                     Undo::Snapshot(s) => self.backend.restore(s),
@@ -271,11 +345,14 @@ impl<B: Backend> Session<B> {
         } else {
             p / CHECKPOINT_EVERY * CHECKPOINT_EVERY
         };
+        let target = self.tokens[..p].to_vec();
         let snap = self
             .checkpoints
             .get(&base)
             .ok_or_else(|| err(format!("no checkpoint at {base}")))?;
         if let Err(r) = self.backend.restore(snap) {
+            self.tokens = target;
+            self.checkpoints.retain(|k, _| *k <= base);
             return Err(self.poison(format!(
                 "truncate({p}): restoring the checkpoint at {base} failed: {r}"
             )));
@@ -297,6 +374,7 @@ impl<B: Backend> Session<B> {
                 // before where the failure left the tokens
                 let Some((&at, snap)) = self.checkpoints.range(..=self.tokens.len()).next_back()
                 else {
+                    self.tokens = target;
                     return Err(self.poison(format!("{e}; and no checkpoint to fall back to")));
                 };
                 let restored = self.backend.restore(snap);
@@ -304,7 +382,10 @@ impl<B: Backend> Session<B> {
                 self.checkpoints.retain(|key, _| *key <= at);
                 match restored {
                     Ok(()) => Err(e),
-                    Err(r) => Err(self.poison(format!("{e}; restoring after it failed too: {r}"))),
+                    Err(r) => {
+                        self.tokens = target;
+                        Err(self.poison(format!("{e}; restoring after it failed too: {r}")))
+                    }
                 }
             }
         }
@@ -330,6 +411,33 @@ impl<B: Backend> Session<B> {
             i += n;
         }
         Ok(last)
+    }
+
+    /// [`Self::feed`] through [`Backend::verify`], keeping every token's
+    /// logits.
+    fn feed_verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut i = 0;
+        while i < tokens.len() {
+            let pos = self.pos();
+            let next = (pos / CHECKPOINT_EVERY + 1) * CHECKPOINT_EVERY;
+            let n = (next - pos).min(tokens.len() - i);
+            let part = self.backend.verify(&tokens[i..i + n])?;
+            if part.len() != n {
+                return Err(err(format!(
+                    "the backend returned {} logit rows for {n} tokens",
+                    part.len()
+                )));
+            }
+            out.extend(part);
+            self.tokens.extend_from_slice(&tokens[i..i + n]);
+            if self.pos().is_multiple_of(CHECKPOINT_EVERY) {
+                let snap = self.backend.snapshot()?;
+                self.checkpoints.insert(self.pos(), snap);
+            }
+            i += n;
+        }
+        Ok(out)
     }
 }
 
@@ -372,6 +480,10 @@ impl Backend for RefBackend<'_> {
             .forward(&mut self.state, tokens, Want::Last, None)?
             .pop()
             .ok_or_else(|| err("forward returned no logits"))
+    }
+
+    fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        self.model.forward(&mut self.state, tokens, Want::All, None)
     }
 
     fn snapshot(&self) -> Result<ConvSnapshot> {
@@ -468,6 +580,8 @@ mod tests {
         /// With `Some(n)`, the restores after the next `n` do their work,
         /// then report a failure anyway: a restore that failed part way.
         restores_ok: Option<usize>,
+        /// The token count of every `verify` call.
+        verified: Vec<usize>,
     }
 
     impl Backend for Counting<'_> {
@@ -491,6 +605,19 @@ mod tests {
                 return Err(err("injected failure"));
             }
             self.inner.forward(tokens)
+        }
+        fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+            self.verified.push(tokens.len());
+            self.fed.push(tokens.len());
+            let n = self.fed.len();
+            if self
+                .fail_from
+                .is_some_and(|f| n >= f && n < self.fail_until)
+            {
+                self.inner.forward(&tokens[..1])?;
+                return Err(err("injected failure"));
+            }
+            self.inner.verify(tokens)
         }
         fn snapshot(&self) -> Result<ConvSnapshot> {
             self.inner.snapshot()
@@ -531,6 +658,7 @@ mod tests {
             fail_from,
             fail_until,
             restores_ok: None,
+            verified: Vec::new(),
         })
         .unwrap()
     }
@@ -701,6 +829,139 @@ mod tests {
     /// its backend no longer holds: truncate's own restore, the restore
     /// after a failed truncate replay, and the undo of a failed prefill.
     #[test]
+    fn verify_returns_what_decode_steps_return_and_commits_the_tokens() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(40);
+        for (p0, k) in [(10usize, 1usize), (10, 5), (0, 8), (20, 8)] {
+            let mut a = session(&c, &s);
+            let mut b = session(&c, &s);
+            if p0 > 0 {
+                a.prefill(&all[..p0]).unwrap();
+                b.prefill(&all[..p0]).unwrap();
+            }
+            let got = a.verify(&all[p0..p0 + k]).unwrap();
+            let want: Vec<Vec<f32>> = all[p0..p0 + k]
+                .iter()
+                .map(|t| b.decode_step(*t).unwrap().to_vec())
+                .collect();
+            assert_eq!(got.len(), k);
+            for (i, (x, y)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(bits(x), bits(y), "verify at {p0} of {k}, token {i}");
+            }
+            assert_eq!(a.pos(), p0 + k);
+            assert_eq!(a.tokens(), &all[..p0 + k]);
+            assert_eq!(bits(a.logits().unwrap()), bits(&want[k - 1]));
+            assert_eq!(
+                a.backend().snapshot().unwrap(),
+                b.backend().snapshot().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn verify_splits_at_a_checkpoint_like_prefill() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(80);
+        let mut a = counting(&c, &s, None);
+        a.prefill(&all[..60]).unwrap();
+        a.verify(&all[60..68]).unwrap();
+        assert_eq!(a.backend.verified, vec![4, 4], "split at 64");
+        assert_eq!(a.checkpoint_positions(), vec![0, 64]);
+        let mut b = session(&c, &s);
+        b.prefill(&all[..68]).unwrap();
+        assert_eq!(
+            a.backend().snapshot().unwrap(),
+            b.backend().snapshot().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_failed_verify_leaves_the_session_as_it_was() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(80);
+        // off a checkpoint (snapshot undo), and crossing one (the second
+        // part fails after the first committed its checkpoint)
+        for (p0, k, fail_call) in [(10usize, 5usize, 2usize), (60, 8, 3)] {
+            let mut a = counting(&c, &s, Some(fail_call));
+            a.prefill(&all[..p0]).unwrap();
+            let before = (
+                a.pos(),
+                a.tokens().to_vec(),
+                a.logits().map(bits),
+                a.checkpoint_positions(),
+                a.backend().snapshot().unwrap(),
+            );
+            assert!(
+                a.verify(&all[p0..p0 + k])
+                    .unwrap_err()
+                    .0
+                    .contains("injected")
+            );
+            let after = (
+                a.pos(),
+                a.tokens().to_vec(),
+                a.logits().map(bits),
+                a.checkpoint_positions(),
+                a.backend().snapshot().unwrap(),
+            );
+            assert_eq!(before, after, "verify at {p0} of {k}");
+            assert!(a.broken().is_none());
+            let got = a.verify(&all[p0..p0 + k]).unwrap();
+            let mut b = session(&c, &s);
+            b.prefill(&all[..p0]).unwrap();
+            let want = b.verify(&all[p0..p0 + k]).unwrap();
+            assert_eq!(
+                got.iter().map(|v| bits(v)).collect::<Vec<_>>(),
+                want.iter().map(|v| bits(v)).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn verify_then_truncate_keeps_the_accepted_prefix() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(60);
+        let mut a = session(&c, &s);
+        a.prefill(&all[..20]).unwrap();
+        let v = a.verify(&all[20..28]).unwrap();
+        // accept 3 of the 8: back to 23, exactly as if only all[..23] was fed
+        a.truncate(23).unwrap();
+        assert_eq!(bits(a.logits().unwrap()), bits(&v[2]));
+        let mut b = session(&c, &s);
+        b.prefill(&all[..23]).unwrap();
+        for t in &all[23..30] {
+            assert_eq!(
+                bits(a.decode_step(*t).unwrap()),
+                bits(b.decode_step(*t).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn verify_refuses_a_long_block_and_takes_no_undo_snapshot_when_atomic() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let all = seq(40);
+        let mut a = session(&c, &s);
+        let e = a.verify(&all[..=VERIFY_MAX]).unwrap_err();
+        assert!(e.0.contains("at most"), "{e}");
+        assert!(a.verify(&[]).is_err());
+        assert_eq!(a.pos(), 0);
+        // an atomic backend off a checkpoint: no snapshot; a non-atomic one: one
+        for (atomic, want) in [(true, 0usize), (false, 1)] {
+            let mut a = snapping(&c, &s, atomic, None);
+            a.prefill(&all[..10]).unwrap();
+            let before = a.backend().snaps.get();
+            a.verify(&all[10..15]).unwrap();
+            assert_eq!(a.backend().snaps.get() - before, want, "atomic {atomic}");
+        }
+    }
+
+    #[test]
     fn a_failed_restore_breaks_the_session_for_good() {
         let c = tiny_model_cfg();
         let s = synth_model(&c);
@@ -717,6 +978,12 @@ mod tests {
         );
         assert_eq!(a.backend().pos(), 64, "the restore did its work");
         assert_refuses_everything(&mut a, "truncate restore");
+        assert_eq!(
+            a.pos(),
+            100,
+            "a broken session reports the truncation's target"
+        );
+        assert_eq!(a.tokens(), &all[..100]);
         // the replay of truncate(100) fails (call 4), then the restore back
         // to 64 after it fails too
         let mut a = counting(&c, &s, Some(4));
@@ -728,6 +995,7 @@ mod tests {
             "{e}"
         );
         assert_refuses_everything(&mut a, "truncate fallback restore");
+        assert_eq!(a.pos(), 100);
         // a prefill that fails off a checkpoint (call 2), then its undo
         // restore fails
         let mut a = counting(&c, &s, Some(2));
@@ -736,11 +1004,31 @@ mod tests {
         let e = a.prefill(&all[10..20]).map(|_| ()).unwrap_err();
         assert!(e.0.contains("restoring after it failed too"), "{e}");
         assert_refuses_everything(&mut a, "prefill undo");
+        assert_eq!(a.pos(), 10, "the tokens before the failed call");
         // a healthy session is never marked
         let mut a = counting(&c, &s, None);
         a.prefill(&all).unwrap();
         a.truncate(70).unwrap();
         assert!(a.broken().is_none());
+    }
+
+    #[test]
+    fn the_full_context_error_reads_well_for_one_token_and_many() {
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let mut a = session(&c, &s);
+        a.prefill(&seq(255)).unwrap();
+        a.decode_step(1).unwrap();
+        let one = a.decode_step(1).map(|_| ()).unwrap_err();
+        assert_eq!(
+            one.0,
+            "1 more token at position 256 exceeds the context of 256"
+        );
+        let many = a.verify(&[1, 2]).unwrap_err();
+        assert_eq!(
+            many.0,
+            "2 more tokens at position 256 exceed the context of 256"
+        );
     }
 
     #[test]
@@ -985,6 +1273,16 @@ mod tests {
             self.inner.restore(snap)
         }
         fn one_token_forward_is_atomic(&self) -> bool {
+            self.atomic
+        }
+        fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+            self.calls += 1;
+            if self.fail_at == Some(self.calls) {
+                return Err(err("injected atomic failure"));
+            }
+            self.inner.verify(tokens)
+        }
+        fn verify_is_atomic(&self) -> bool {
             self.atomic
         }
     }

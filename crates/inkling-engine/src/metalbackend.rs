@@ -111,8 +111,10 @@ impl<'a> MetalBackend<'a> {
     /// the first backend is built).
     ///
     /// # Errors
-    /// No Metal device, `cap` outside the trained context, or a weight or
-    /// device failure.
+    /// No Metal device, `cap` outside the trained context, an expert count
+    /// above the grouped kernels' limit (`GROUP_MAX_EXPERTS`; the decode
+    /// graph sizes its grouped scratch for every backend, so this applies to
+    /// plain decode too), or a weight or device failure.
     pub fn new(file: &'a GgufFile, cfg: &InklingConfig, cap: usize) -> Result<Self> {
         Self::build(file, cfg, cap, false, KvType::from_env())
     }
@@ -229,6 +231,22 @@ impl Backend for MetalBackend<'_> {
 
     fn restore(&mut self, snap: &ConvSnapshot) -> Result<()> {
         self.state.restore(snap)
+    }
+
+    fn verify(&mut self, tokens: &[i32]) -> Result<Vec<Vec<f32>>> {
+        if tokens.is_empty() {
+            return Err(err("verify needs at least one token"));
+        }
+        let rows = embed_rows(&self.cfg, &GgufSource::new(self.file), tokens)?.concat();
+        self.graph
+            .step_block(&mut self.state, &rows, tokens.len(), true)
+    }
+
+    /// The block graph is failure-atomic like the one-token step (it never
+    /// writes the live conv history, and commits after the command buffer
+    /// and the logit read succeeded); the embedding lookup touches no state.
+    fn verify_is_atomic(&self) -> bool {
+        true
     }
 
     /// One token runs the decode graph, which never writes the live conv
@@ -1033,6 +1051,71 @@ mod tests {
                 .collect();
             assert_eq!(got, want_blk, "{fail:?}: the block after the failure");
         }
+    }
+
+    /// `Session::verify` on Metal against `decode_step` on Metal, bit for
+    /// bit (the tiny models' kernels are per-token identical), then a
+    /// truncation inside the block against an uninterrupted run, and a
+    /// failed verify that changes nothing (and whose router rows
+    /// `last_routes` still reads coherently).
+    #[test]
+    fn metal_verify_equals_decode_steps_and_rolls_back() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let all = seq(90);
+        let new = || Session::new(f32_backend(&file, &c, 128).unwrap()).unwrap();
+        let (mut a, mut b) = (new(), new());
+        a.prefill(&all[..5]).unwrap();
+        b.prefill(&all[..5]).unwrap();
+        // grow both by single steps to 58, then verify 8 crossing 64
+        for t in &all[5..58] {
+            a.decode_step(*t).unwrap();
+            b.decode_step(*t).unwrap();
+        }
+        let v = a.verify(&all[58..66]).unwrap();
+        let w: Vec<Vec<f32>> = all[58..66]
+            .iter()
+            .map(|t| b.decode_step(*t).unwrap().to_vec())
+            .collect();
+        for (i, (x, y)) in v.iter().zip(&w).enumerate() {
+            assert_eq!(bits(x), bits(y), "verify token {i}");
+        }
+        assert_eq!(a.checkpoint_positions(), vec![0, 64]);
+        // accept 2 of 8: truncate(60) restores 0 and replays 60 tokens
+        a.truncate(60).unwrap();
+        let mut u = new();
+        let want = u.prefill(&all[..60]).unwrap().to_vec();
+        let e = rel_rms(a.logits().unwrap(), &want);
+        println!("verify then truncate(60) vs prefill(60): {e:.3e}");
+        assert!(e <= TOL_TRUNCATE_TINY, "{e:.3e}");
+        assert_eq!(argmax(a.logits().unwrap()), argmax(&want));
+        // a failed verify off a checkpoint changes nothing
+        let before = (
+            a.pos(),
+            bits(a.logits().unwrap()),
+            a.backend().snapshot().unwrap(),
+        );
+        *a.backend().graph().fail.lock().unwrap() = Some(FailAt::AfterRun);
+        assert!(a.verify(&all[60..63]).is_err());
+        *a.backend().graph().fail.lock().unwrap() = None;
+        assert_eq!(
+            before,
+            (
+                a.pos(),
+                bits(a.logits().unwrap()),
+                a.backend().snapshot().unwrap()
+            )
+        );
+        assert!(a.broken().is_none());
+        // the failed block's router rows are read in its own layout: the
+        // same as after the same block succeeded
+        let failed_routes = a.backend().graph().last_routes().unwrap();
+        a.verify(&all[60..63]).unwrap();
+        assert_eq!(failed_routes, a.backend().graph().last_routes().unwrap());
     }
 
     #[test]

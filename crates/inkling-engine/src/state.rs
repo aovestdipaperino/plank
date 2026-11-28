@@ -79,6 +79,14 @@ impl ConvSnapshot {
     }
 }
 
+/// The error for `tokens` more positions at `pos` in a context of `cap`.
+pub(crate) fn context_exceeded(tokens: usize, pos: usize, cap: usize) -> crate::Error {
+    let (s, v) = if tokens == 1 { ("", "s") } else { ("s", "") };
+    err(format!(
+        "{tokens} more token{s} at position {pos} exceed{v} the context of {cap}"
+    ))
+}
+
 impl State {
     /// An empty sequence of at most `cap` positions.
     ///
@@ -114,10 +122,7 @@ impl State {
             .checked_add(tokens)
             .is_none_or(|end| end > self.cap)
         {
-            return Err(err(format!(
-                "{tokens} more tokens at position {} exceed the context of {}",
-                self.pos, self.cap
-            )));
+            return Err(context_exceeded(tokens, self.pos, self.cap));
         }
         Ok(())
     }

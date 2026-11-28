@@ -24,12 +24,20 @@
 //! cache is optional and not the default: it keeps the greedy tokens on the
 //! real files but fails the decode router-pick gates (LAYOUTS.md "Optional
 //! f16 K/V cache").
+//!
+//! # Verification
+//!
+//! `Session::verify` runs up to `VERIFY_MAX` tokens in one batched pass (the
+//! block graph) and commits them; the scratch for a block of 8 is allocated
+//! with the session (about `8 x` the one-token scratch plus the grouped-MoE
+//! lists).
 
 use std::path::Path;
 
 use flint_engine::file::GgufFile;
 
 pub use crate::metalbackend::{KvBytes, kv_bytes};
+pub use crate::session::VERIFY_MAX;
 
 use crate::config::InklingConfig;
 use crate::metalbackend::MetalBackend;

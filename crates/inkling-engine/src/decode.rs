@@ -11,9 +11,10 @@
 //! for one token, so a token's logits and state are those of single steps
 //! (`metalbackend::tests::a_block_of_k_tokens_equals_k_single_steps_bit_for_bit`).
 //! The one exception is the grouped NVFP4 experts of a block (the unsloth
-//! file's layers 0-19), which agree with the per-slot kernels of a single
-//! step within the gated 3.3e-7, not bit for bit. A block of one token
-//! dispatches exactly what the single-token graph did.
+//! file's layers 0-19): the grouped kernel agrees with the per-slot kernel
+//! of a single step within 3.3e-7 on its outputs, not bit for bit, and the
+//! graph-level gap on the real file is not yet measured (Task 13). A block
+//! of one token dispatches exactly what the single-token graph did.
 //!
 //! A block is failure-atomic: the graph never writes the live conv history.
 //! Every conv reads the live history and writes the advanced one into a
@@ -195,8 +196,10 @@ pub struct DecodeGraph {
     cap: usize,
     /// The most tokens one block runs.
     max_block: usize,
-    /// The token count of the last block encoded, so
-    /// [`Self::last_routes`] finds its last token's router rows.
+    /// The token count of the last block started (stored before its
+    /// command buffer runs, so also of a block that then failed), so
+    /// [`Self::last_routes`] finds the last token's router rows in the
+    /// layout those rows were written in.
     last_tn: AtomicUsize,
     /// The conv history the next block advances, `[slot][stream]`, swapped
     /// with the state's after a block succeeds.
@@ -289,7 +292,10 @@ impl DecodeGraph {
     /// controllers, a controller the kernels refuse (`kernels::ctrl_kernels`)
     /// or of another rank, more depth states than the mix kernel takes, a
     /// context outside the trained one, a `max_block` of 0, scratch sizes
-    /// that overflow, or an allocation failure.
+    /// that overflow, an expert count above the grouped kernels' limit
+    /// (`GROUP_MAX_EXPERTS`: the grouped scratch is sized for every graph,
+    /// so this refusal applies to plain one-token decode too, not only to
+    /// blocks), or an allocation failure.
     pub fn new(
         cfg: &InklingConfig,
         model: DevModel,
@@ -709,7 +715,7 @@ impl DecodeGraph {
     /// `all` (at most [`LOGIT_ROWS_MAX`] tokens), else the last token's.
     /// Every kernel computes each token with its one-token arithmetic, so a
     /// token's logits and state equal those of single steps (the grouped
-    /// NVFP4 experts within 3.3e-7, see the module doc).
+    /// NVFP4 experts are the exception, see the module doc).
     ///
     /// # Errors
     /// A block of 0 or more than [`Self::max_block`] tokens, more rows of
@@ -742,8 +748,9 @@ impl DecodeGraph {
             .checked_add(tn)
             .ok_or_else(|| err("decode block: position overflows"))?;
         if end > st.cap || end > self.cap {
+            let (s, v) = if tn == 1 { ("", "is") } else { ("s", "are") };
             return Err(err(format!(
-                "{tn} tokens at position {} are past the context of {}",
+                "{tn} token{s} at position {} {v} past the context of {}",
                 st.pos,
                 st.cap.min(self.cap)
             )));
@@ -859,6 +866,10 @@ impl DecodeGraph {
             prof::add("decode step", "2 sync+bind+write", prof::since(t));
         }
         let (pos, kv) = (st.pos, st.kv);
+        // the router rows below are laid out for `tn` tokens from here on,
+        // whether or not the block then completes: `last_routes` after a
+        // failed block reads that block's rows, coherently
+        self.last_tn.store(tn, Ordering::Relaxed);
         prof::set_scope("decode");
         self.q.run(|enc| {
             self.encode(enc, &bufs, &live, pos, tn, all, kv)?;
@@ -884,7 +895,6 @@ impl DecodeGraph {
         // nothing below can fail: commit the advanced history and the tokens
         std::mem::swap(&mut st.conv, spare);
         st.pos += tn;
-        self.last_tn.store(tn, Ordering::Relaxed);
         Ok(logits)
     }
 

@@ -707,7 +707,9 @@ prefill-then-decode 2c862b93ea2b90cf) are unchanged. Nothing on the session
 path calls a block of more than one token yet (Task 12). On the tiny models a
 block equals single steps bit for bit (logits, K/V, conv, router rows) with
 F32 experts (`moe_slots`), grouped `Q8_0` experts and an f16 cache; the grouped
-NVFP4 experts (unsloth layers 0-19) are the known exception (within 3.3e-7).
+NVFP4 experts (unsloth layers 0-19) are the known exception: the grouped kernel
+agrees with the per-slot one within 3.3e-7 on its outputs, and the graph-level
+gap is not yet measured (Task 13).
 Logs: `/tmp/spec-d/gates-T11-block`.
 
 `T10-rows` (`spec_d_gates.sh T10-rows all`): all twelve gates passed and
