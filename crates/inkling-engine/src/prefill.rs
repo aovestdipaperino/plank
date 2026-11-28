@@ -4,11 +4,13 @@
 //! oracle (the same pattern as Spec A's `metal.rs`). Dense weights are
 //! resident on the device (`Q8_0` through this crate's f32 matvec kernel on
 //! Metal, see `KMat`; BF16 widened at each use; F32 as is), so the
-//! prefill holds f32 weights like the scalar pass and the decode. The
-//! router's top-k and the experts run on the host here; Task 17 moves the
-//! experts to the grouped kernels. Only the `Q8_0` matvec is Metal
-//! specific (the CPU dequantizes `Q8_0` to F32 at load), so the tests also
-//! run the prefill on candle's CPU device.
+//! prefill holds f32 weights like the scalar pass and the decode. On Metal
+//! the router's top-k and the routed experts run on this crate's kernels
+//! (`moe_on_device`); off Metal they run on the host. Our kernels are
+//! encoded on candle's own command stream (`kernels::Enc::candle`), so
+//! Metal's hazard tracking orders them with candle's work and the prefill
+//! never waits mid-chunk. The CPU dequantizes `Q8_0` to F32 at load, so the
+//! tests also run the prefill on candle's CPU device.
 
 use std::collections::HashMap;
 
@@ -20,7 +22,7 @@ use flint_engine::file::GgufFile;
 
 use crate::config::InklingConfig;
 #[cfg(target_os = "macos")]
-use crate::kernels::{DevMat, Kernels, Queue, kernels, matvec, shared_bytes};
+use crate::kernels::{DevMat, Enc, Kernels, kernels, matvec, shared_bytes};
 use crate::layout::{Ctrl, Global, LayerTensor, LoopPart, global_name, loop_ctrl_name, name};
 use crate::loops::message_queries;
 use crate::quant::{GGML_BF16, GGML_F32, GGML_Q8_0, read_rows, tensor_len};
@@ -261,12 +263,12 @@ pub enum DenseMode {
 }
 
 /// What a dense weight is loaded with: the device, the mode and, on Metal,
-/// the compiled kernels and a queue of our own for the `Q8_0` matvec.
+/// the compiled kernels for the `Q8_0` (and BF16 head) matvec.
 pub struct DenseCtx {
     dev: Device,
     mode: DenseMode,
     #[cfg(target_os = "macos")]
-    mv: Option<(Arc<Kernels>, Arc<Queue>)>,
+    mv: Option<Arc<Kernels>>,
 }
 
 impl std::fmt::Debug for DenseCtx {
@@ -280,14 +282,11 @@ impl std::fmt::Debug for DenseCtx {
 
 impl DenseCtx {
     /// # Errors
-    /// The Metal kernels do not compile, or the device makes no queue.
+    /// The Metal kernels do not compile.
     pub fn new(dev: &Device, cfg: &InklingConfig, mode: DenseMode) -> Result<Self> {
         #[cfg(target_os = "macos")]
         let mv = match dev {
-            Device::Metal(m) => Some((
-                kernels(m, cfg.situ_beta, cfg.situ_linear_beta)?,
-                Arc::new(Queue::new(m)?),
-            )),
+            Device::Metal(m) => Some(kernels(m, cfg.situ_beta, cfg.situ_linear_beta)?),
             _ => None,
         };
         #[cfg(not(target_os = "macos"))]
@@ -309,12 +308,12 @@ impl DenseCtx {
 /// QUIET: load 15 to 35) read 23.3 ms minimum / 29.4 ms median through
 /// candle's widening matmul (9045ce0) against 2.06 ms / 2.77 ms through
 /// this kernel (LAYOUTS.md, "T7-fix"); the plan's profile had put the
-/// widening at 15 ms. Sections mode synchronizes the device before the
-/// lap, so the lap cannot show what `metal_fwd` costs in a normal run: its
-/// `wait_until_completed` drains candle's pending work and our queue then
-/// runs synchronously, where candle's matmul was only enqueued; that lost
-/// overlap may absorb part of the gain (the end-to-end unsloth prefill did
-/// not measurably fall under load). Each `(row, token)`
+/// widening at 15 ms. Since Spec D Task 16B the product is encoded on
+/// candle's own command buffer ([`Enc::candle`]): Metal's hazard tracking
+/// orders it after the candle work that wrote the input and before the
+/// candle work that reads the output, so nothing waits (it used to drain
+/// candle with `wait_until_completed` and run on a queue of ours, one
+/// round trip per product). Each `(row, token)`
 /// is one f32 dot product, so a token's result does not depend on how many
 /// tokens share the call. For `Q8_0`, candle's own multi-token matmul
 /// (`kernel_mul_mm_q8_0_f32`) dequantizes the weights to half and, in
@@ -324,7 +323,6 @@ impl DenseCtx {
 pub struct KMat {
     w: DevMat,
     k: Arc<Kernels>,
-    q: Arc<Queue>,
 }
 
 #[cfg(target_os = "macos")]
@@ -366,31 +364,21 @@ impl candle_core::CustomOp1 for KMat {
             );
         }
         let dev = s.device();
-        // our queue is not candle's: let candle finish writing the input
-        let t0 = crate::prof::on().then(std::time::Instant::now);
-        dev.wait_until_completed()?;
-        if let Some(t) = t0 {
-            crate::prof::add("p syncs", "dense: candle wait", crate::prof::since(t));
-        }
         let n = t_n * self.w.rows;
+        // allocate before opening the encoder: candle hands out no second
+        // encoder while ours is open
         let out = dev.new_buffer(n, DType::F32, "ik_matvec")?;
-        crate::prof::set_scope(if self.w.rows > 100_000 {
-            "p kmat lm head"
-        } else {
-            "p kmat dense"
-        });
-        self.q
-            .run(|enc| {
-                matvec(
-                    &self.k,
-                    enc,
-                    &self.w,
-                    (s.buffer(), l.start_offset() * 4),
-                    (&out, 0),
-                    t_n,
-                )
-            })
-            .map_err(candle_core::Error::msg)?;
+        let enc = Enc::candle(dev.command_encoder()?);
+        matvec(
+            &self.k,
+            &enc,
+            &self.w,
+            (s.buffer(), l.start_offset() * 4),
+            (&out, 0),
+            t_n,
+        )
+        .map_err(candle_core::Error::msg)?;
+        drop(enc);
         Ok((
             candle_core::MetalStorage::new(out, dev.clone(), n, DType::F32),
             candle_core::Shape::from((t_n, self.w.rows)),
@@ -433,7 +421,7 @@ impl PMat {
         #[cfg(target_os = "macos")]
         if ty == GGML_BF16
             && cx.mode == DenseMode::Native
-            && let (Device::Metal(m), Some((k, q))) = (&cx.dev, &cx.mv)
+            && let (Device::Metal(m), Some(k)) = (&cx.dev, &cx.mv)
         {
             let want = rows
                 .checked_mul(cols)
@@ -454,7 +442,6 @@ impl PMat {
                     rows,
                 },
                 k: Arc::clone(k),
-                q: Arc::clone(q),
             }));
         }
         Self::from_bytes(bytes, ty, rows, cols, cx)
@@ -495,7 +482,7 @@ impl PMat {
         Ok(match ty {
             GGML_Q8_0 => {
                 #[cfg(target_os = "macos")]
-                if let (Device::Metal(m), Some((k, q))) = (dev, &cx.mv) {
+                if let (Device::Metal(m), Some(k)) = (dev, &cx.mv) {
                     return Ok(Self::K(KMat {
                         w: DevMat {
                             buf: shared_bytes(m, bytes)?,
@@ -505,7 +492,6 @@ impl PMat {
                             rows,
                         },
                         k: Arc::clone(k),
-                        q: Arc::clone(q),
                     }));
                 }
                 // candle's CPU Q8_0 matmul quantizes the activations to
@@ -674,16 +660,77 @@ pub struct PrefillModel<'a> {
     metal: Option<PrefillMetal>,
 }
 
-/// The Metal part of the prefill: kernels, a queue of our own, and every
-/// layer's expert tensors bound as the decode graph binds them.
+/// The Metal part of the prefill: kernels, every layer's expert tensors
+/// (bound as the decode graph binds them, or the decode graph's own), and
+/// the routed experts' scratch. Our kernels are encoded on candle's command
+/// stream ([`Enc::candle`]), so the prefill has no queue of its own.
 #[cfg(target_os = "macos")]
 struct PrefillMetal {
     k: Arc<Kernels>,
-    q: Queue,
     dev: candle_core::MetalDevice,
     /// Per physical layer: gate/up, down, and the selection bias.
     experts: Vec<crate::devweights::LayerExperts>,
+    /// Behind a lock because the prefill takes `&self`.
+    scratch: std::sync::Mutex<MoeScratch>,
 }
+
+/// The routed experts' scratch of one prefill chunk, allocated once and
+/// reused by every layer: Metal's hazard tracking orders each layer's
+/// writes after the previous layer's reads on candle's stream. Every
+/// kernel writing it assigns rather than accumulates (as the decode graph's
+/// persistent scratch already relies on), so it is never re-zeroed.
+#[cfg(target_os = "macos")]
+struct MoeScratch {
+    /// The most slots (tokens x experts used) one chunk routes.
+    slots: usize,
+    ids: candle_metal_kernels::metal::Buffer,
+    rw: candle_metal_kernels::metal::Buffer,
+    moe_h: candle_metal_kernels::metal::Buffer,
+    ys: candle_metal_kernels::metal::Buffer,
+    /// For the grouped kernels, when any layer's experts are `Q8_0` or NVFP4.
+    group: Option<crate::kernels::GroupScratch>,
+}
+
+#[cfg(target_os = "macos")]
+impl MoeScratch {
+    /// Scratch for chunks of at most [`PREFILL_CHUNK`] tokens over `experts`.
+    fn new(
+        md: &candle_core::MetalDevice,
+        cfg: &InklingConfig,
+        experts: &[crate::devweights::LayerExperts],
+    ) -> Result<Self> {
+        use crate::kernels::{GroupScratch, zeros_f32};
+        let slots = PREFILL_CHUNK
+            .checked_mul(cfg.experts_used)
+            .ok_or_else(|| err("prefill MoE scratch: slots overflow"))?;
+        let times = |n: usize| {
+            slots
+                .checked_mul(n)
+                .ok_or_else(|| err("prefill MoE scratch: size overflows"))
+        };
+        let grouped = experts
+            .iter()
+            .any(|(gu, _, _)| gu.ty == GGML_Q8_0 || gu.ty == crate::quant::GGML_NVFP4);
+        Ok(Self {
+            slots,
+            ids: zeros_f32(md, slots)?,
+            rw: zeros_f32(md, slots)?,
+            moe_h: zeros_f32(md, times(cfg.expert_ffn)?)?,
+            ys: zeros_f32(md, times(cfg.hidden)?)?,
+            group: if grouped {
+                Some(GroupScratch::new(md, slots, cfg.experts)?)
+            } else {
+                None
+            },
+        })
+    }
+}
+
+/// One layer's experts as the prefill holds them (none off macOS).
+#[cfg(target_os = "macos")]
+type ExpertsOf = crate::devweights::LayerExperts;
+#[cfg(not(target_os = "macos"))]
+type ExpertsOf = std::convert::Infallible;
 
 /// The routed experts of one layer's tokens on the device, with the
 /// router's logits and picks when a trace asked for them.
@@ -730,6 +777,52 @@ impl<'a> PrefillModel<'a> {
         cfg: &InklingConfig,
         dev: &Device,
         mode: DenseMode,
+    ) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        let experts = match dev {
+            Device::Metal(md) => Some(crate::devweights::bind_experts(file, cfg, md)?),
+            _ => None,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let experts = None;
+        Self::build(file, cfg, dev, mode, experts)
+    }
+
+    /// [`PrefillModel::with_dense`] over experts already bound on the
+    /// device (the decode graph's, [`crate::devweights::DevModel::experts`]),
+    /// one per physical layer, instead of binding them a second time.
+    ///
+    /// # Errors
+    /// As [`PrefillModel::new`], a device other than Metal, or another
+    /// layer count.
+    #[cfg(target_os = "macos")]
+    pub fn with_experts(
+        file: &'a GgufFile,
+        cfg: &InklingConfig,
+        dev: &Device,
+        mode: DenseMode,
+        experts: Vec<crate::devweights::LayerExperts>,
+    ) -> Result<Self> {
+        if !matches!(dev, Device::Metal(_)) {
+            return Err(err("shared experts need a Metal device"));
+        }
+        if experts.len() != cfg.physical_layers {
+            return Err(err(format!(
+                "{} layers of experts for {} physical layers",
+                experts.len(),
+                cfg.physical_layers
+            )));
+        }
+        Self::build(file, cfg, dev, mode, Some(experts))
+    }
+
+    /// Loads the dense weights; `experts` is `Some` exactly on Metal.
+    fn build(
+        file: &'a GgufFile,
+        cfg: &InklingConfig,
+        dev: &Device,
+        mode: DenseMode,
+        experts: Option<Vec<ExpertsOf>>,
     ) -> Result<Self> {
         let src = GgufSource::new(file);
         let cx = DenseCtx::new(dev, cfg, mode)?;
@@ -783,15 +876,20 @@ impl<'a> PrefillModel<'a> {
             })
             .collect::<Result<Vec<_>>>()?;
         #[cfg(target_os = "macos")]
-        let metal = match dev {
-            Device::Metal(md) => Some(PrefillMetal {
+        let metal = match (dev, experts) {
+            (Device::Metal(md), Some(experts)) => Some(PrefillMetal {
                 k: kernels(md, cfg.situ_beta, cfg.situ_linear_beta)?,
-                q: Queue::new(md)?,
                 dev: md.clone(),
-                experts: crate::devweights::bind_experts(file, cfg, md)?,
+                scratch: std::sync::Mutex::new(MoeScratch::new(md, cfg, &experts)?),
+                experts,
             }),
+            (Device::Metal(_), None) => {
+                return Err(err("a Metal prefill needs its experts bound"));
+            }
             _ => None,
         };
+        #[cfg(not(target_os = "macos"))]
+        drop(experts);
         Ok(Self {
             cfg: cfg.clone(),
             src,
@@ -806,17 +904,16 @@ impl<'a> PrefillModel<'a> {
 
     /// The router's top-k and the experts on the GPU when the device is
     /// Metal (`moe_grouped` for `Q8_0` and NVFP4, `moe_slots` for BF16 and
-    /// F32), or `None` for the host path. Runs on our own queue into a
-    /// fresh candle tensor's buffer, after the candle work it reads (and
-    /// the zero fill of that tensor) has landed; candle's later commands
-    /// are encoded after this returns. With `traced`, also reads back the
-    /// router's logits and picks.
+    /// F32), or `None` for the host path. Encoded on candle's command
+    /// stream into a fresh candle tensor's buffer and the persistent
+    /// [`MoeScratch`]: Metal's hazard tracking orders it after the candle
+    /// work it reads (and the zero fill of that tensor) and before candle's
+    /// later commands, so nothing waits. Only `traced` waits, to read back
+    /// the router's logits and picks.
     #[cfg(target_os = "macos")]
     fn moe_on_device(&self, phys: usize, h: &Tensor, traced: bool) -> Result<Option<DeviceMoe>> {
         use crate::devweights::tensor_at;
-        use crate::kernels::{
-            GroupScratch, MoeArgs, moe_grouped, moe_slots, read_f32, route as gpu_route, zeros_f32,
-        };
+        use crate::kernels::{MoeArgs, moe_grouped, moe_slots, read_f32, route as gpu_route};
         let Some(mt) = &self.metal else {
             return Ok(None);
         };
@@ -835,63 +932,64 @@ impl<'a> PrefillModel<'a> {
             .forward(&h)?
             .contiguous()?;
         let out = Tensor::zeros((t_n, hid), DType::F32, &self.dev)?;
-        let t0 = crate::prof::on().then(std::time::Instant::now);
-        self.dev.synchronize()?;
-        if let Some(t) = t0 {
-            crate::prof::add("p syncs", "moe: candle sync", crate::prof::since(t));
+        let sc = mt
+            .scratch
+            .lock()
+            .map_err(|_| err("prefill MoE: scratch lock poisoned"))?;
+        if slots > sc.slots {
+            return Err(err(format!(
+                "prefill MoE: {slots} slots exceed the chunk scratch's {} (chunks of at most {PREFILL_CHUNK} tokens)",
+                sc.slots
+            )));
         }
-        let t0 = crate::prof::on().then(std::time::Instant::now);
+        // buffer references only: the work that fills them is already
+        // encoded on candle's stream, and ours is ordered after it
         let (hb, ho) = tensor_at(&h)?;
         let (lb, lo) = tensor_at(&logits)?;
         let (ob, oo) = tensor_at(&out)?;
-        let ids = zeros_f32(&mt.dev, slots)?;
-        let rw = zeros_f32(&mt.dev, slots)?;
-        let moe_h = zeros_f32(&mt.dev, slots * c.expert_ffn)?;
-        let ys = zeros_f32(&mt.dev, slots * hid)?;
         let a = MoeArgs {
             x: (&hb, ho),
-            ids: (&ids, 0),
-            route: (&rw, 0),
-            h: (&moe_h, 0),
-            ys: (&ys, 0),
+            ids: (&sc.ids, 0),
+            route: (&sc.rw, 0),
+            h: (&sc.moe_h, 0),
+            ys: (&sc.ys, 0),
             out: (&ob, oo),
         };
         let grouped = gu.ty == GGML_Q8_0 || gu.ty == crate::quant::GGML_NVFP4;
-        let gs = if grouped {
-            Some(GroupScratch::new(&mt.dev, slots, gu.experts)?)
-        } else {
-            None
+        // the grouped dispatch sized for this chunk's slots, not the
+        // scratch's whole chunk (results equal: extra tiles return)
+        let group = match (&sc.group, grouped) {
+            (Some(gs), true) => Some(gs.for_slots(slots, gu.experts)?),
+            _ => None,
         };
         let (beta, lb_) = (c.situ_beta, c.situ_linear_beta);
-        if let Some(t) = t0 {
-            crate::prof::add("p alloc", "moe scratch", crate::prof::since(t));
-        }
-        crate::prof::set_scope(match gu.ty {
-            GGML_Q8_0 => "p moe q8 grouped",
-            crate::quant::GGML_NVFP4 => "p moe nvfp4 grouped",
-            _ => "p moe per-slot",
-        });
-        mt.q.run(|enc| {
+        {
+            // no candle call while this encoder is open (see `Enc::candle`)
+            let enc = Enc::candle(mt.dev.command_encoder()?);
             gpu_route(
                 &mt.k,
-                enc,
+                &enc,
                 (&lb, lo),
                 bias.as_ref().map(crate::devweights::DevVec::at),
-                (&ids, 0),
-                (&rw, 0),
+                (&sc.ids, 0),
+                (&sc.rw, 0),
                 c.experts,
                 c.experts_used,
                 c.weights_scale,
                 t_n,
             )?;
-            match &gs {
-                Some(gs) => moe_grouped(&mt.k, enc, gu, dn, &a, gs, t_n, c.experts_used, beta, lb_),
-                None => moe_slots(&mt.k, enc, gu, dn, &a, t_n, c.experts_used, beta, lb_),
+            match &group {
+                Some(gs) => {
+                    moe_grouped(&mt.k, &enc, gu, dn, &a, gs, t_n, c.experts_used, beta, lb_)?;
+                }
+                None => moe_slots(&mt.k, &enc, gu, dn, &a, t_n, c.experts_used, beta, lb_)?,
             }
-        })?;
+        }
         let routed = if traced {
-            let idv = read_f32(&ids, 0, slots)?;
-            let wv = read_f32(&rw, 0, slots)?;
+            // only a trace reads back, so only a trace waits
+            self.dev.synchronize()?;
+            let idv = read_f32(&sc.ids, 0, slots)?;
+            let wv = read_f32(&sc.rw, 0, slots)?;
             let picks = idv
                 .chunks(c.experts_used)
                 .zip(wv.chunks(c.experts_used))
@@ -1796,6 +1894,54 @@ mod tests {
                 );
                 assert!(got > 10.0 * TOL_Q8_EXPERTS_PREFILL, "{got:.3e}");
             }
+        }
+    }
+
+    /// The persistent `MoeScratch` carries nothing from one call to the
+    /// next: on the `Q8_0`-experts tiny model (grouped experts) and the F32
+    /// one (per-slot experts), a prefill of 3 tokens after one of 7 on the
+    /// same model equals, bit for bit, the 3 on a fresh model; and the
+    /// prefill over the decode graph's experts
+    /// ([`PrefillModel::with_experts`]) equals the one binding its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_kept_moe_scratch_and_shared_experts_change_no_bit() {
+        use crate::testmodel::{gguf_bytes_q8_experts, tiny_q8_experts_cfg};
+        let Ok(dev) = Device::new_metal(0) else {
+            return;
+        };
+        let Device::Metal(md) = &dev else {
+            return;
+        };
+        let q8 = tiny_q8_experts_cfg();
+        let f32c = tiny_model_cfg();
+        let files = [
+            (
+                q8.clone(),
+                GgufFile::from_bytes(&gguf_bytes_q8_experts(&q8, &synth_model(&q8))).unwrap(),
+            ),
+            (
+                f32c.clone(),
+                GgufFile::from_bytes(&gguf_bytes(&f32c, &synth_model(&f32c))).unwrap(),
+            ),
+        ];
+        for (c, file) in &files {
+            let fresh = PrefillModel::new(file, c, &dev).unwrap();
+            let want = run_cuts(&fresh, c, &dev, &[3]);
+            let used = PrefillModel::new(file, c, &dev).unwrap();
+            let _ = run_cuts(&used, c, &dev, &[7]);
+            let got = run_cuts(&used, c, &dev, &[3]);
+            assert_eq!(got.0, want.0, "logits after a longer call");
+            assert_eq!(got.1, want.1, "K/V after a longer call");
+            assert_eq!(got.2, want.2, "conv after a longer call");
+            let model = crate::devweights::DevModel::new(file, c, md).unwrap();
+            let shared =
+                PrefillModel::with_experts(file, c, &dev, DenseMode::Native, model.experts())
+                    .unwrap();
+            let got = run_cuts(&shared, c, &dev, &[3]);
+            assert_eq!(got.0, want.0, "logits over shared experts");
+            assert_eq!(got.1, want.1, "K/V over shared experts");
+            assert_eq!(got.2, want.2, "conv over shared experts");
         }
     }
 

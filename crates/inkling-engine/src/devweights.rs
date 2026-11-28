@@ -252,6 +252,17 @@ impl Binder<'_> {
 }
 
 impl DevModel {
+    /// Every layer's gate/up, down and selection bias: clones of the bound
+    /// references (the same buffers, no copy), for the prefill to share
+    /// ([`crate::prefill::PrefillModel::with_experts`]).
+    #[must_use]
+    pub fn experts(&self) -> Vec<LayerExperts> {
+        self.layers
+            .iter()
+            .map(|l| (l.gate_up.clone(), l.down.clone(), l.exp_bias.clone()))
+            .collect()
+    }
+
     /// Binds every tensor the graph reads, on the whole-file buffer when
     /// Metal accepts one.
     ///
@@ -410,7 +421,7 @@ impl DevModel {
 
 /// One layer's routed experts for the prefill: gate/up, down and the
 /// selection bias.
-pub(crate) type LayerExperts = (DevExperts, DevExperts, Option<DevVec>);
+pub type LayerExperts = (DevExperts, DevExperts, Option<DevVec>);
 
 /// Every layer's expert tensors and selection bias, bound as the decode
 /// graph binds them: on the whole-file no-copy buffer when Metal accepts

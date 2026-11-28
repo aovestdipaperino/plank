@@ -698,6 +698,7 @@ Figures as each gate test prints them (`rel_rms`; tokens as counts).
 | T11-block | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T12-verify | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 | T13-verify | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
+| T16B | 2.148e-6 / 3.703e-6 | 1.313e-6 / 2.053e-6 | 9.822e-2 | 0 differing | 1.313e-6, no argmax flips | 3.181e-2 | 2.259e-7 / 0 / 3.455e-7, 0 | 4.514e-7 / 0 / 5.323e-7, 0 |
 
 
 `T11-block` (`spec_d_gates.sh T11-block all`): all twelve gates passed and
@@ -853,6 +854,7 @@ Median of three interleaved runs (`spec_d_bench.sh`), M5 Max, release.
 | T10-rows | 53.37 | 48.43 | 18.68 / 20.54 | 18.85 / 20.81 | 0.367 / 0.397 (repeats 1-2: M 0.367, 0.364; U 0.397, 0.403) | 81.3 / 99.9 (repeat 1; repeat 0 83.5 / 103.8) | NOT QUIET (load 2.8-2.9, a browser renderer at 60% CPU and a llama-server process present): `spec_d_bench.sh T10-rows`, logs `/tmp/spec-d/bench-T10-rows`. Not an A/B: faster than earlier rows mostly because the machine was less loaded. The decode graph's only change is `ik_mix`'s indexing (bit-identical); `mix_tokens` and `conv_block` (`ik_conv_block`, at most `CONV_MAX_TAPS` = 8 taps) are not yet called by decode or prefill |
 | T11-block | 53.15 | 48.25 | 18.74 / 20.63 | 18.89 / 20.87 | 0.371 / 0.374 (repeats 1-2: M 0.371, 0.368; U 0.374, 0.349) | 80.6 / 99.5 (repeat 1; repeat 0 82.2 / 101.0) | NOT QUIET (load 2.3-2.5, a llama-server process present, browser renderers at 5-7% CPU): `spec_d_bench.sh T11-block`, logs `/tmp/spec-d/bench-T11-block`. Equal to T10-rows within noise, as expected: the one-token decode path dispatches the same kernels; the only difference is the scratch sized for blocks of `VERIFY_MAX` (8) tokens. At T11 nothing on the session path ran a block of more than one token yet (Task 12 added `Session::verify`; no speed figure for it is recorded here) |
 | T13-verify | 52.35 | 48.07 | 19.00 / 20.72 | 19.15 / 20.86 | 0.366 / 0.312 (repeats 1-2: M 0.369, 0.372; U 0.320, 0.320) | 83.6 / 104.1 (repeat 0; repeat 1 81.3 / 101.8) | NOT QUIET (load 2.3, `duetexpertd` at 74% CPU at start, browser renderers, a llama-server process present): `spec_d_bench.sh T13`, logs `/tmp/spec-d/bench-T13`. No decode or prefill change in this task (equal to T11-block within noise); `Session::verify` timings in "Spec D: verify" below |
+| T16B | n/a | n/a | n/a | n/a | 0.2205 / 0.2555 (old 0.371 / 0.3325; medians of 12 repeats) | 100.5-102.4 / 111.2-112.8 (old 84.2-87.3 / 100.2-105.0; one run each) | NOT QUIET (load 3.5): not from `spec_d_bench.sh`: A/B of the prefill only against 3240352, logs `/tmp/spec-d/ab-T16B`, see "T16B: the candle prefill on candle's command stream". No decode change |
 
 ### Spec D: verify
 
@@ -1743,3 +1745,65 @@ own command stream with persistent scratch and shared experts; Task 17B
 gives it 256-token chunks with conv checkpoints inside them, and the paths
 stay separate; Tasks 16A and 17A (the graph prefill, deleting the candle
 one) are not run.
+
+#### T16B: the candle prefill on candle's command stream
+
+Our kernels in the candle prefill (the `KMat` dense and head products, the
+router top-k and the routed experts) are now encoded on candle's own command
+buffer through `kernels::Enc::candle` (an `Enc` holding candle's
+`ComputeCommandEncoder`) instead of on a queue of ours after a wait. Metal's
+hazard tracking (every buffer involved, candle's and ours, is tracked)
+orders them after the candle work that wrote their inputs and before the
+candle work that reads their outputs, so the prefill no longer waits inside a
+chunk: gone are `KMat::metal_fwd`'s `wait_until_completed` before every dense
+product and `moe_on_device`'s `synchronize` before every layer's experts.
+Only a traced prefill (`forward_traced`) still waits, to read the router's
+picks back. The chunk's last logits read (`to_vec1`) drains candle's stream,
+so the decode graph's own queue still sees a finished prefill. The routed
+experts' scratch (`ids`, route weights, `h`, `ys` and the grouped scratch) is
+allocated once per `PrefillModel` for `PREFILL_CHUNK` x `experts_used` slots
+(`MoeScratch`) and reused by every layer and call; every kernel writing it
+assigns rather than accumulates, as the decode graph's persistent scratch
+already relies on. The per-call `GroupScratch::for_slots` view sizes the
+grouped dispatch for the chunk's own slots (a 25-token chunk dispatches 141
+tiles over 128 experts, not the 256 of a full chunk; the tiles past
+`n_tiles` return either way, so no result changes). `MetalBackend` builds the
+prefill with `PrefillModel::with_experts` over `DevModel::experts()`, the
+decode graph's own expert bindings, so the experts are bound once (and copied
+once, when the file does not fit one Metal buffer). A chunk longer than
+`PREFILL_CHUNK` is refused by the MoE (`forward_chunked` callers pass at most
+3 today). The profile scopes `p kmat lm head`, `p kmat dense`, `p moe *`,
+`p syncs` and `p alloc` no longer exist (nothing runs on a queue of ours in
+the prefill; `INKLING_PROF=kernels` does not time these dispatches).
+
+No kernel source changed, so no `KERNEL_MUTATIONS` entry was added. The lib
+digests are unchanged (f32 5f5e9e6a04634517, q8_0 64afce22a4a0d325,
+prefill-then-decode 2c862b93ea2b90cf), and the new
+`the_kept_moe_scratch_and_shared_experts_change_no_bit` shows, on the grouped
+`Q8_0`-experts and the per-slot F32 tiny models, that a 3-token prefill after a
+7-token one on the same model, and one over the decode graph's experts, equal
+a fresh model's bit for bit.
+
+`spec_d_gates.sh T16B all`: all fourteen gates passed (decode, prefill and
+verify sets), and every figure line of the per-test logs equals `T15`'s
+(timings aside): mainline greedy 0 differing from llama.cpp, top-32 9.822e-2;
+unsloth greedy 64/64, no argmax flips, 1.313e-6; unsloth vs mainline
+3.181e-2; truncation M 2.259e-7 / 0 / 3.455e-7, U 4.514e-7 / 0 / 5.323e-7;
+prefill vs result_output 2.980e-2, vs scalar logits 5.636e-7 (worst token K/V
+2.994e-6, router picks differing none), F32 dense 9.514e-7; verify M
+bit-identical, U 5.401e-7. The ordering changed, the arithmetic did not, so
+the figures should not move, and none did. Logs: `/tmp/spec-d/gates-T16B`.
+
+Speed, A/B against 3240352 (NOT QUIET: load 3.5, other sessions running; one
+release `bench` binary per side, `/tmp/spec-d/ab-T16B`): warm prefill of 25
+tokens, three interleaved rounds of four repeats each, seconds per repeat:
+
+| file | old (3240352) | new (T16B) |
+|---|---|---|
+| mainline | 0.365 to 0.389 (median 0.371) | 0.219 to 0.224 (median 0.2205) |
+| unsloth | 0.291 to 0.398 (median 0.3325) | 0.254 to 0.259 (median 0.2555) |
+
+Prefill of 256 tokens (one run of two repeats each, not a claim): mainline
+2.931 / 3.041 s old against 2.499 / 2.548 s new; unsloth 2.439 / 2.556 s old
+against 2.270 / 2.303 s new. The decode path did not change (`spec_d_bench.sh`
+not run for this task).

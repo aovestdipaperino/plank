@@ -8,7 +8,7 @@ use objc2_metal::MTLDevice as _;
 use crate::config::InklingConfig;
 use crate::decode::DecodeGraph;
 use crate::devweights::DevModel;
-use crate::prefill::{DevState, KvType, PrefillModel};
+use crate::prefill::{DenseMode, DevState, KvType, PrefillModel};
 use crate::reflayer0::{GgufSource, embed_rows};
 use crate::session::{Backend, VERIFY_MAX};
 use crate::state::ConvSnapshot;
@@ -215,8 +215,11 @@ impl<'a> MetalBackend<'a> {
         } else {
             DevModel::new(file, cfg, md)?
         };
+        // the prefill shares the graph's experts: one binding, and no
+        // second copy when the file does not fit one Metal buffer
+        let experts = model.experts();
         let graph = DecodeGraph::new(cfg, model, md, cap, max_block)?;
-        let prefill = PrefillModel::new(file, cfg, &dev)?;
+        let prefill = PrefillModel::with_experts(file, cfg, &dev, DenseMode::Native, experts)?;
         Ok(Self {
             cfg: cfg.clone(),
             file,

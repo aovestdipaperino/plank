@@ -203,10 +203,13 @@ fn compile(dev: &MetalDevice, src: &str, situ: (f32, f32)) -> Result<Kernels> {
 
 /// A serial compute encoder: each dispatch sees the previous one's writes.
 /// Under `INKLING_PROF=kernels` it holds no encoder: it records the bound
-/// state and opens one timestamped encoder per dispatch ([`KProf`]).
+/// state and opens one timestamped encoder per dispatch ([`KProf`]). The
+/// third form ([`Enc::candle`]) is an encoder on candle's current command
+/// buffer, which the candle prefill encodes our kernels into.
 pub struct Enc(
     Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     Option<KProf>,
+    Option<candle_metal_kernels::metal::ComputeCommandEncoder>,
 );
 
 /// The per-dispatch encoders of an `INKLING_PROF=kernels` run: the command
@@ -326,8 +329,25 @@ impl std::fmt::Debug for Enc {
 }
 
 impl Enc {
+    /// An encoder on candle's current command buffer, so our dispatches are
+    /// ordered with candle's own work by Metal's hazard tracking (candle's
+    /// and our buffers are tracked) instead of by a wait. Dropping the
+    /// `Enc` ends that encoder (candle's own `Drop`), and the command buffer
+    /// retains every buffer bound to it until it completes. While it is
+    /// alive, nothing may ask candle for another encoder (no tensor op,
+    /// allocation, read back or synchronize): candle would hand out another
+    /// pool entry, or block on this one.
+    #[must_use]
+    pub fn candle(e: candle_metal_kernels::metal::ComputeCommandEncoder) -> Self {
+        Self(None, None, Some(e))
+    }
+
     /// Binds `p` for the dispatches that follow.
     pub fn pipeline(&self, p: &ComputePipeline) {
+        if let Some(c) = &self.2 {
+            c.set_compute_pipeline_state(p);
+            return;
+        }
         if let Some(k) = &self.1 {
             *k.pipe.borrow_mut() = Some(p.clone());
         } else if let Some(e) = &self.0 {
@@ -346,6 +366,11 @@ impl Enc {
                 b.length()
             )));
         }
+        if let Some(c) = &self.2 {
+            // candle's command buffer retains `b` until it completes
+            c.set_buffer(index, Some(b), offset);
+            return Ok(());
+        }
         if let Some(k) = &self.1 {
             // a slot holds a buffer or bytes, whichever was bound last
             k.bytes.borrow_mut().retain(|(i, _)| *i != index);
@@ -355,9 +380,9 @@ impl Enc {
             return Ok(());
         }
         if let Some(e) = &self.0 {
-            // SAFETY: the caller keeps `b` alive until the command buffer
-            // completes (`Queue::run` waits for it), and `offset` was just
-            // checked to be inside it.
+            // SAFETY: the command buffer retains `b` until it completes
+            // (and `Queue::run` waits for it), and `offset` was just checked
+            // to be inside it.
             unsafe {
                 e.setBuffer_offset_atIndex(Some(b.as_ref()), offset, index);
             }
@@ -368,6 +393,11 @@ impl Enc {
     /// Copies `v` into the kernel's constant slot `index`. `T` must be
     /// `repr(C)` without padding bytes, mirroring the kernel's struct.
     pub fn bytes<T: Copy>(&self, index: usize, v: &T) {
+        if let Some(c) = &self.2 {
+            // Metal copies `size_of::<T>()` bytes from `v` during this call
+            c.set_bytes(index, v);
+            return;
+        }
         if let Some(k) = &self.1 {
             // SAFETY: `T` is `Copy` and `repr(C)` without padding (the
             // contract above), so its bytes are initialized.
@@ -392,6 +422,10 @@ impl Enc {
     /// Dispatches `groups` threadgroups of `threads` threads of the bound
     /// pipeline. Neither may be empty: Metal rejects a zero-size dispatch.
     pub fn dispatch(&self, groups: MTLSize, threads: MTLSize) {
+        if let Some(c) = &self.2 {
+            c.dispatch_thread_groups(groups, threads);
+            return;
+        }
         if let Some(k) = &self.1 {
             k.dispatch(groups, threads);
         } else if let Some(e) = &self.0 {
@@ -470,7 +504,7 @@ impl Queue {
         let raw = cb
             .computeCommandEncoder()
             .ok_or_else(|| err("no Metal compute encoder"))?;
-        let enc = Enc(Some(raw), None);
+        let enc = Enc(Some(raw), None, None);
         let encoded = f(&enc);
         if let Some(e) = &enc.0 {
             e.endEncoding();
@@ -517,12 +551,12 @@ impl Queue {
             None
         };
         let enc = if kp.is_some() {
-            Enc(None, kp)
+            Enc(None, kp, None)
         } else {
             let raw = cb
                 .computeCommandEncoder()
                 .ok_or_else(|| err("no Metal compute encoder"))?;
-            Enc(Some(raw), None)
+            Enc(Some(raw), None, None)
         };
         let t0 = Instant::now();
         let encoded = f(&enc);
@@ -2805,6 +2839,30 @@ impl GroupScratch {
             // a uint3 takes 16 bytes in a Metal buffer
             tiles: zeros_f32(dev, tile_words)?,
             n_tiles: zeros_f32(dev, 1)?,
+            max_tiles,
+        })
+    }
+
+    /// This scratch's buffers (no copy) with [`moe_grouped`]'s dispatch
+    /// sized for `slots` slots over `experts` experts rather than the most
+    /// the scratch holds: a persistent scratch sized for a whole prefill
+    /// chunk would otherwise dispatch a chunk's tiles for a short prompt.
+    /// The tiles past `n_tiles` return either way, so no result changes.
+    ///
+    /// # Errors
+    /// The scratch holds fewer slots or tiles than that.
+    pub fn for_slots(&self, slots: usize, experts: usize) -> Result<Self> {
+        let max_tiles = group_max_tiles(slots, experts);
+        if max_tiles > self.max_tiles || slots.saturating_mul(4) > self.perm.length() {
+            return Err(err(format!(
+                "moe_grouped scratch of {} tiles cannot serve {slots} slots over {experts} experts",
+                self.max_tiles
+            )));
+        }
+        Ok(Self {
+            perm: self.perm.clone(),
+            tiles: self.tiles.clone(),
+            n_tiles: self.n_tiles.clone(),
             max_tiles,
         })
     }
