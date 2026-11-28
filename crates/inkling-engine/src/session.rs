@@ -20,6 +20,10 @@ use crate::{Result, err};
 /// Positions between conv checkpoints.
 pub const CHECKPOINT_EVERY: usize = 64;
 
+/// The most tokens one verify checks: the decode graph's block size
+/// (`DecodeGraph::max_block` on the Metal backend).
+pub const VERIFY_MAX: usize = 8;
+
 /// Where the forward pass runs: the scalar reference or Metal.
 pub trait Backend {
     fn config(&self) -> &InklingConfig;

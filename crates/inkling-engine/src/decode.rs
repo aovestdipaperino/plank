@@ -1,26 +1,34 @@
-//! The single-token decode graph: the whole forward of one token, all 48
-//! slots, in one command buffer with one serial encoder, over scratch
-//! buffers allocated once, writing K and V straight into the device state
-//! (the flint pattern). The router's top-k runs on the GPU (`ik_route`), so
-//! a token needs no host round trip until its logits.
-//! The block bank and the message bank live in two small depth buffers; the
-//! host tracks which rows hold what while it encodes, since the schedule is
-//! the same for every token.
+//! The decode graph: the whole forward of a block of `1 ..= max_block`
+//! tokens, all 48 slots, in one command buffer with one serial encoder, over
+//! scratch buffers allocated once for the largest block, writing K and V
+//! straight into the device state (the flint pattern). The router's top-k
+//! runs on the GPU (`ik_route`), so a block needs no host round trip until
+//! its logits. The block bank and the message bank live in two small depth
+//! buffers; the host tracks which rows hold what while it encodes, since the
+//! schedule is the same for every token.
 //!
-//! A step is failure-atomic: the graph never writes the live conv history.
-//! Every conv step reads the live history and writes the advanced one into
-//! a spare set of tensors, which is swapped into the state only after the
+//! Every kernel computes each token of a block with the arithmetic it uses
+//! for one token, so a token's logits and state are those of single steps
+//! (`metalbackend::tests::a_block_of_k_tokens_equals_k_single_steps_bit_for_bit`).
+//! The one exception is the grouped NVFP4 experts of a block (the unsloth
+//! file's layers 0-19), which agree with the per-slot kernels of a single
+//! step within the gated 3.3e-7, not bit for bit. A block of one token
+//! dispatches exactly what the single-token graph did.
+//!
+//! A block is failure-atomic: the graph never writes the live conv history.
+//! Every conv reads the live history and writes the advanced one into a
+//! spare set of tensors, which is swapped into the state only after the
 //! command buffer completed without error and the logits were read. On any
 //! failure the state's conv history and position are as before the call;
-//! the only other state write, K and V row `pos`, lies past the state's
-//! position and is overwritten by the next step there.
+//! the only other state writes, K and V rows `pos .. pos + tn`, lie past the
+//! state's position and are overwritten by the next block there.
 
 #![expect(
     clippy::many_single_char_names,
     reason = "reflayer's names: c config, k kernels, s scratch, m model, l layer, h hidden"
 )]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use candle_core::{DType, Device, MetalDevice, Tensor};
@@ -29,29 +37,42 @@ use candle_metal_kernels::metal::Buffer;
 use crate::config::InklingConfig;
 use crate::devweights::{DevLayer, DevModel, tensor_at, tensor_bytes_at};
 use crate::kernels::{
-    ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew, Kernels,
-    KvType, MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block, attn_part_floats, clip_rows,
-    control, conv_step, ctrl_kernels, ew, kernels, matvec_wide, matvec_wide_kernel, mix, moe_slots,
-    read_f32, rms_norm, route, to_f16, write_f32, zeros_f32,
+    ATTN_MAX_GROUP, ATTN_MAX_HD, ATTN_MAX_REL, At, AttnBlockArgs, CtrlScratch, Enc, Ew,
+    GroupScratch, Kernels, KvType, MIX_MAX_STATES, MoeArgs, MvJob, Queue, attn_block,
+    attn_part_floats, clip_rows, control, conv_block, conv_step, ctrl_kernels, ew, kernels,
+    matmul_small, matvec_wide, matvec_wide_kernel, mix_tokens, moe_grouped, moe_slots, read_f32,
+    rms_norm, route, to_f16, write_f32, zeros_f32,
 };
 use crate::prefill::DevState;
 use crate::refops::{sigmoid, tau};
+use crate::session::VERIFY_MAX;
 use crate::slots::{Step, slot_of};
 use crate::state::STREAMS;
 use crate::{Result, err, prof};
 
-/// Scratch buffers, sized for the model.
+/// The most logit rows one block returns (`step_block` with `all`): a
+/// verify's tokens. A prefill block asks for its last row only.
+pub const LOGIT_ROWS_MAX: usize = VERIFY_MAX;
+
+/// Scratch buffers, sized for the model and the largest block (`mb`
+/// tokens). Every per-token buffer holds a block's tokens contiguously,
+/// `[mb][width]`; a buffer of several rows holds each row's block,
+/// `[rows][tn][width]` for the block being run ([`blk`]).
 #[derive(Debug)]
 struct Scratch {
+    /// The raw embedding rows: `[mb][hidden]`.
     x: Buffer,
     cur: Buffer,
     ffn_inp: Buffer,
     prelude: Buffer,
-    /// Blocks then the current stream: `[MIX_MAX_STATES][hidden]`.
+    /// Blocks then the current stream: `[MIX_MAX_STATES][tn][hidden]`.
     depth: Buffer,
-    /// The previous pass's bank blocks then its output.
+    /// The previous pass's bank blocks then its output:
+    /// `[MIX_MAX_STATES][tn][hidden]`.
     bank: Buffer,
+    /// The four messages: `[4][tn][hidden]`.
     msgs: Buffer,
+    /// The Q, K and V inputs: `[3][tn][hidden]`.
     in3: Buffer,
     ctrl: CtrlScratch,
     q: Buffer,
@@ -66,22 +87,27 @@ struct Scratch {
     proj: Buffer,
     attn_out: Buffer,
     h: Buffer,
-    /// The router logits, one row of `experts` per slot, so a finished
-    /// step still holds every slot's ([`DecodeGraph::last_routes`]).
+    /// The router logits, `[slot][tn][experts]`, so a finished block still
+    /// holds every slot's ([`DecodeGraph::last_routes`]).
     rlog: Buffer,
-    /// The routed expert ids (u32), one row of `experts_used` per slot.
+    /// The routed expert ids (u32), `[slot][tn][experts_used]`.
     ids: Buffer,
     route_w: Buffer,
     moe_h: Buffer,
     ys: Buffer,
     moe: Buffer,
     ffn_out: Buffer,
+    /// `[min(mb, LOGIT_ROWS_MAX)][vocab_padded]`.
     logits: Buffer,
-    /// The split attention partials of one query.
+    /// The split attention partials of a block's queries.
     part: Buffer,
-    /// An f16 step's K then V row in f32 (`[2][kv_heads * head_dim]`),
-    /// before each is rounded into the cache.
+    /// An f16 block's K then V rows in f32 (`[2][tn][kv_heads *
+    /// head_dim]`), before each is rounded into the cache.
     kv32: Buffer,
+    /// The grouped experts' scratch for `mb * experts_used` slots: only with
+    /// blocks of more than one token and a layer of `Q8_0` or NVFP4
+    /// experts (the kinds `moe_grouped` runs).
+    group: Option<GroupScratch>,
 }
 
 /// The device buffers of one slot's state: its live K and V, and the spare
@@ -126,6 +152,10 @@ pub(crate) enum Mutation {
     ConvReadsSpare,
     /// The FFN controller reads the Q message.
     FfnReadsQMessage,
+    /// Every token of a block scales Q and R by the first token's tau.
+    BlockTauOfFirst,
+    /// A block returning its last row only mixes its first token's output.
+    LastRowOfFirst,
 }
 
 /// One one-token matvec dispatch of a recorded step
@@ -163,8 +193,13 @@ pub struct DecodeGraph {
     model: DevModel,
     s: Scratch,
     cap: usize,
-    /// The conv history the next step advances, `[slot][stream]`, swapped
-    /// with the state's after a step succeeds.
+    /// The most tokens one block runs.
+    max_block: usize,
+    /// The token count of the last block encoded, so
+    /// [`Self::last_routes`] finds its last token's router rows.
+    last_tn: AtomicUsize,
+    /// The conv history the next block advances, `[slot][stream]`, swapped
+    /// with the state's after a block succeeds.
     spare: Mutex<Vec<[Tensor; STREAMS]>>,
     /// Whether [`Self::mv`] records its dispatches into `mv_log`.
     mv_rec: AtomicBool,
@@ -177,8 +212,10 @@ pub struct DecodeGraph {
 
 const F: usize = 4; // bytes per f32
 
-fn row(b: &Buffer, i: usize, width: usize) -> At<'_> {
-    (b, i * width * F)
+/// Row `i` of a `[rows][tn][width]` scratch: its token 0. With `tn` 1 this
+/// is row `i` of `[rows][width]`.
+fn blk(b: &Buffer, i: usize, tn: usize, width: usize) -> At<'_> {
+    (b, i * tn * width * F)
 }
 
 /// A slot state buffer as an [`At`].
@@ -251,12 +288,14 @@ impl DecodeGraph {
     /// A model of another layer count or without a core layer's
     /// controllers, a controller the kernels refuse (`kernels::ctrl_kernels`)
     /// or of another rank, more depth states than the mix kernel takes, a
-    /// context outside the trained one, or an allocation failure.
+    /// context outside the trained one, a `max_block` of 0, scratch sizes
+    /// that overflow, or an allocation failure.
     pub fn new(
         cfg: &InklingConfig,
         model: DevModel,
         dev: &MetalDevice,
         cap: usize,
+        max_block: usize,
     ) -> Result<Self> {
         let c = cfg;
         if cap == 0 || cap > c.context_length {
@@ -264,6 +303,11 @@ impl DecodeGraph {
                 "a context of {cap} positions is outside 1..={}, the trained context",
                 c.context_length
             )));
+        }
+        if max_block == 0 {
+            return Err(err(
+                "decode graph: blocks of 0 tokens (a block of at least one token)",
+            ));
         }
         if model.layers.len() != c.physical_layers
             || model
@@ -290,41 +334,7 @@ impl DecodeGraph {
             )));
         }
         attention_fits(c)?;
-        let (h, q_w, kv_w) = (c.hidden, c.heads * c.head_dim, c.kv_heads * c.head_dim);
-        let z = |n: usize| zeros_f32(dev, n);
-        let s = Scratch {
-            x: z(h)?,
-            cur: z(h)?,
-            ffn_inp: z(h)?,
-            prelude: z(h)?,
-            depth: z(MIX_MAX_STATES * h)?,
-            bank: z(MIX_MAX_STATES * h)?,
-            msgs: z(4 * h)?,
-            in3: z(3 * h)?,
-            ctrl: CtrlScratch::new(dev, c.gate_rank, 1)?,
-            q: z(q_w)?,
-            kraw: z(kv_w)?,
-            vraw: z(kv_w)?,
-            kd: z(c.conv_len * c.kv_heads)?,
-            vd: z(c.conv_len * c.kv_heads)?,
-            r: z(c.heads * c.n_relative)?,
-            sinks: z(c.heads)?,
-            gate: z(q_w)?,
-            ctx: z(q_w)?,
-            proj: z(h)?,
-            attn_out: z(h)?,
-            h: z(h)?,
-            rlog: z(c.slots * c.experts)?,
-            ids: z(c.slots * c.experts_used)?,
-            route_w: z(c.experts_used)?,
-            moe_h: z(c.experts_used * c.expert_ffn)?,
-            ys: z(c.experts_used * h)?,
-            moe: z(h)?,
-            ffn_out: z(h)?,
-            logits: z(c.vocab_padded)?,
-            part: z(attn_part_floats(1, c.heads, c.head_dim)?)?,
-            kv32: z(2 * kv_w)?,
-        };
+        let s = Self::scratch(c, &model, dev, max_block)?;
         let cdev = Device::Metal(dev.clone());
         let past = c.conv_len.saturating_sub(1);
         let w = stream_widths(c);
@@ -345,6 +355,8 @@ impl DecodeGraph {
             model,
             s,
             cap,
+            max_block,
+            last_tn: AtomicUsize::new(1),
             spare: Mutex::new(spare),
             mv_rec: AtomicBool::new(false),
             mv_log: Mutex::new(Vec::new()),
@@ -353,6 +365,91 @@ impl DecodeGraph {
             #[cfg(test)]
             mutation: Mutex::new(None),
         })
+    }
+
+    /// The scratch of blocks of up to `mb` tokens, every size checked.
+    fn scratch(
+        c: &InklingConfig,
+        model: &DevModel,
+        dev: &MetalDevice,
+        mb: usize,
+    ) -> Result<Scratch> {
+        let n = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| err("decode graph: scratch sizes overflow"))
+        };
+        let z = |len: usize| zeros_f32(dev, len);
+        let (h, q_w, kv_w) = (
+            c.hidden,
+            n(c.heads, c.head_dim)?,
+            n(c.kv_heads, c.head_dim)?,
+        );
+        let lr = mb.min(LOGIT_ROWS_MAX);
+        let mbh = n(mb, h)?;
+        let used = n(mb, c.experts_used)?;
+        let grouped = mb > 1
+            && model.layers.iter().any(|l| {
+                matches!(
+                    l.gate_up.ty,
+                    crate::quant::GGML_Q8_0 | crate::quant::GGML_NVFP4
+                )
+            });
+        Ok(Scratch {
+            x: z(mbh)?,
+            cur: z(mbh)?,
+            ffn_inp: z(mbh)?,
+            prelude: z(mbh)?,
+            depth: z(n(MIX_MAX_STATES, mbh)?)?,
+            bank: z(n(MIX_MAX_STATES, mbh)?)?,
+            msgs: z(n(4, mbh)?)?,
+            in3: z(n(3, mbh)?)?,
+            ctrl: CtrlScratch::new(dev, c.gate_rank, mb)?,
+            q: z(n(mb, q_w)?)?,
+            kraw: z(n(mb, kv_w)?)?,
+            vraw: z(n(mb, kv_w)?)?,
+            kd: z(n(mb, n(c.conv_len, c.kv_heads)?)?)?,
+            vd: z(n(mb, n(c.conv_len, c.kv_heads)?)?)?,
+            r: z(n(mb, n(c.heads, c.n_relative)?)?)?,
+            sinks: z(n(mb, c.heads)?)?,
+            gate: z(n(mb, q_w)?)?,
+            ctx: z(n(mb, q_w)?)?,
+            proj: z(mbh)?,
+            attn_out: z(mbh)?,
+            h: z(mbh)?,
+            rlog: z(n(c.slots, n(mb, c.experts)?)?)?,
+            ids: z(n(c.slots, used)?)?,
+            route_w: z(used)?,
+            moe_h: z(n(used, c.expert_ffn)?)?,
+            ys: z(n(used, h)?)?,
+            moe: z(mbh)?,
+            ffn_out: z(mbh)?,
+            logits: z(n(lr, c.vocab_padded)?)?,
+            part: z(attn_part_floats(mb, c.heads, c.head_dim)?)?,
+            kv32: z(n(2, n(mb, kv_w)?)?)?,
+            group: if grouped {
+                Some(GroupScratch::new(dev, used, c.experts)?)
+            } else {
+                None
+            },
+        })
+    }
+
+    /// The most tokens one block runs.
+    #[must_use]
+    pub fn max_block(&self) -> usize {
+        self.max_block
+    }
+
+    /// The device layers, for tests that check which kernels a model takes.
+    #[cfg(test)]
+    pub(crate) fn model_layers(&self) -> &[DevLayer] {
+        &self.model.layers
+    }
+
+    /// Whether the grouped experts' scratch was allocated.
+    #[cfg(test)]
+    pub(crate) fn has_group_scratch(&self) -> bool {
+        self.s.group.is_some()
     }
 
     /// How many controller projections the loader narrowed to BF16.
@@ -425,10 +522,26 @@ impl DecodeGraph {
         }
     }
 
-    /// A few-row one-token matvec (the router) through the wide kernel,
-    /// logged like [`Self::mv`]'s dispatches; a type without one (`Q8_0`,
-    /// accepted at build by `router_fits`) goes through [`Self::mv`].
-    fn mv_wide(&self, enc: &Enc, site: std::fmt::Arguments<'_>, j: &MvJob<'_>) -> Result<()> {
+    /// A few-row matvec (the router) of `tn` tokens through the wide
+    /// kernel, whose per-token result does not depend on the token count; a
+    /// type without one (`Q8_0`, accepted at build by `router_fits`) goes
+    /// through [`Self::mv`] for one token and [`matmul_small`] (the same
+    /// bits per token) for more. One token is logged like [`Self::mv`]'s
+    /// dispatches; a block records nothing.
+    fn mv_wide(
+        &self,
+        enc: &Enc,
+        site: std::fmt::Arguments<'_>,
+        j: &MvJob<'_>,
+        tn: usize,
+    ) -> Result<()> {
+        if tn > 1 {
+            return if matvec_wide_kernel(j.w.ty).is_some() {
+                matvec_wide(&self.k, enc, j.w, j.x, j.y, tn)
+            } else {
+                matmul_small(&self.k, enc, j.w, j.x, j.y, tn)
+            };
+        }
         if matvec_wide_kernel(j.w.ty).is_none() {
             let job = MvJob {
                 w: j.w,
@@ -455,8 +568,9 @@ impl DecodeGraph {
 
     /// Turns the recording of one-token matvec dispatches on or off: while
     /// on, each step the graph encodes replaces the record with its own
-    /// dispatches ([`Self::recorded_matvecs`]). A guard against a quiet
-    /// fallback to a slower kernel; off by default.
+    /// dispatches ([`Self::recorded_matvecs`]); a block of more than one
+    /// token leaves the record empty (its products are tiled). A guard
+    /// against a quiet fallback to a slower kernel; off by default.
     ///
     /// # Errors
     /// A poisoned record lock.
@@ -482,21 +596,23 @@ impl DecodeGraph {
             .clone())
     }
 
-    /// Every slot's routing in the last step run, indexed by slot, read
-    /// back from the per-slot router rows the step leaves on the device
-    /// (zeros before the first step). For the real-file gates that check
-    /// the decode graph's expert choices against the scalar reference
-    /// (`session_oracle.rs`); not used on the decode path.
+    /// Every slot's routing for the last token of the last block run (the
+    /// token of the last step), indexed by slot, read back from the per-slot
+    /// router rows the block leaves on the device (zeros before the first
+    /// step). For the real-file gates that check the decode graph's expert
+    /// choices against the scalar reference (`session_oracle.rs`); not used
+    /// on the decode path.
     ///
     /// # Errors
     /// A poisoned lock, or a slot schedule that does not fit the buffers.
     pub fn last_routes(&self) -> Result<Vec<SlotRoute>> {
         let c = &self.cfg;
-        // a step holds this lock until its command buffer has completed
+        // a block holds this lock until its command buffer has completed
         let _guard = self
             .spare
             .lock()
             .map_err(|_| err("decode graph: spare conv lock poisoned"))?;
+        let tn = self.last_tn.load(Ordering::Relaxed);
         let mut out = vec![SlotRoute::default(); c.slots];
         for step in crate::slots::schedule(c) {
             let l = &self.model.layers[step.phys];
@@ -505,8 +621,10 @@ impl DecodeGraph {
                 Some(_) => return Err(err("a router bias at an unaligned offset")),
                 None => Vec::new(),
             };
-            let logits = read_f32(&self.s.rlog, step.slot * c.experts, c.experts)?;
-            let ids = read_f32(&self.s.ids, step.slot * c.experts_used, c.experts_used)?;
+            // the slot's last token: row `slot * tn + tn - 1`
+            let last = (step.slot * tn + tn).saturating_sub(1);
+            let logits = read_f32(&self.s.rlog, last * c.experts, c.experts)?;
+            let ids = read_f32(&self.s.ids, last * c.experts_used, c.experts_used)?;
             let r = out
                 .get_mut(step.slot)
                 .ok_or_else(|| err(format!("slot {} past the slot count", step.slot)))?;
@@ -576,23 +694,66 @@ impl DecodeGraph {
         jobs
     }
 
-    /// One token at `st.pos` from its raw embedding row.
+    /// One token at `st.pos` from its raw embedding row: a block of one.
     ///
     /// # Errors
-    /// A full context, a state on another device or of another shape, or a
-    /// GPU failure. On every error the state's position and conv history
-    /// are as before the call.
+    /// As [`Self::step_block`].
     pub fn step(&self, st: &mut DevState, embed: &[f32]) -> Result<Vec<f32>> {
+        self.step_block(st, embed, 1, true)?
+            .pop()
+            .ok_or_else(|| err("decode step: no logits"))
+    }
+
+    /// `tn` tokens at `st.pos ..` from their raw embedding rows (`tn *
+    /// hidden` floats) in one command buffer: every token's logits when
+    /// `all` (at most [`LOGIT_ROWS_MAX`] tokens), else the last token's.
+    /// Every kernel computes each token with its one-token arithmetic, so a
+    /// token's logits and state equal those of single steps (the grouped
+    /// NVFP4 experts within 3.3e-7, see the module doc).
+    ///
+    /// # Errors
+    /// A block of 0 or more than [`Self::max_block`] tokens, more rows of
+    /// logits than [`LOGIT_ROWS_MAX`], embedding rows of another size, a
+    /// block past the context, a state on another device or of another
+    /// shape, or a GPU failure. On every error the state's position and conv
+    /// history are as before the call (K/V rows past `st.pos` may hold
+    /// partial work, which the next block there overwrites).
+    pub fn step_block(
+        &self,
+        st: &mut DevState,
+        embeds: &[f32],
+        tn: usize,
+        all: bool,
+    ) -> Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
-        if st.pos >= st.cap || st.pos >= self.cap {
+        if tn == 0 || tn > self.max_block {
             return Err(err(format!(
-                "position {} is past the context of {}",
+                "a block of {tn} tokens is outside 1..={}",
+                self.max_block
+            )));
+        }
+        if all && tn > LOGIT_ROWS_MAX {
+            return Err(err(format!(
+                "a block of {tn} tokens cannot return more than {LOGIT_ROWS_MAX} logit rows"
+            )));
+        }
+        let end = st
+            .pos
+            .checked_add(tn)
+            .ok_or_else(|| err("decode block: position overflows"))?;
+        if end > st.cap || end > self.cap {
+            return Err(err(format!(
+                "{tn} tokens at position {} are past the context of {}",
                 st.pos,
                 st.cap.min(self.cap)
             )));
         }
-        if embed.len() != c.hidden {
-            return Err(err("decode step: bad embedding row"));
+        if Some(embeds.len()) != tn.checked_mul(c.hidden) {
+            return Err(err(format!(
+                "decode block: {} embedding floats for {tn} rows of {}",
+                embeds.len(),
+                c.hidden
+            )));
         }
         self.check_shapes(st)?;
         let mut spare = self
@@ -614,7 +775,7 @@ impl DecodeGraph {
         {
             return Err(err("decode step: a state tensor is on another device"));
         }
-        self.run_step(st, embed, &mut spare)
+        self.run_block(st, embeds, tn, all, &mut spare)
     }
 
     /// Every slot's K, V and conv tensors have the graph's shapes, and K
@@ -651,13 +812,15 @@ impl DecodeGraph {
         Ok(())
     }
 
-    /// The step after its checks: encode, run, read the logits, commit.
-    fn run_step(
+    /// The block after its checks: encode, run, read the logits, commit.
+    fn run_block(
         &self,
         st: &mut DevState,
-        embed: &[f32],
+        embeds: &[f32],
+        tn: usize,
+        all: bool,
         spare: &mut Vec<[Tensor; STREAMS]>,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<Vec<Vec<f32>>> {
         let c = &self.cfg;
         let t0 = prof::on().then(std::time::Instant::now);
         // candle work on the state (a prefill, a restore) must land first
@@ -691,14 +854,14 @@ impl DecodeGraph {
                 ])
             })
             .collect::<Result<_>>()?;
-        write_f32(&self.s.x, 0, embed)?;
+        write_f32(&self.s.x, 0, embeds)?;
         if let Some(t) = t0 {
             prof::add("decode step", "2 sync+bind+write", prof::since(t));
         }
         let (pos, kv) = (st.pos, st.kv);
         prof::set_scope("decode");
         self.q.run(|enc| {
-            self.encode(enc, &bufs, &live, pos, kv)?;
+            self.encode(enc, &bufs, &live, pos, tn, all, kv)?;
             prof::set_scope("decode");
             Ok(())
         })?;
@@ -709,20 +872,117 @@ impl DecodeGraph {
         if self.fails_at(FailAt::AfterRun) {
             return Err(err("decode step: injected failure after the run"));
         }
-        let mut logits = read_f32(&self.s.logits, 0, c.vocab_padded)?;
-        logits.truncate(c.vocab);
+        let rows = if all { tn } else { 1 };
+        let flat = read_f32(&self.s.logits, 0, rows * c.vocab_padded)?;
+        let logits: Vec<Vec<f32>> = flat
+            .chunks(c.vocab_padded)
+            .map(|r| r[..c.vocab].to_vec())
+            .collect();
         if let Some(t) = t0 {
             prof::add("decode step", "4 ..logits read (step wall)", prof::since(t));
         }
-        // nothing below can fail: commit the advanced history and the token
+        // nothing below can fail: commit the advanced history and the tokens
         std::mem::swap(&mut st.conv, spare);
-        st.pos += 1;
+        st.pos += tn;
+        self.last_tn.store(tn, Ordering::Relaxed);
         Ok(logits)
+    }
+
+    /// The short conv of `tn` tokens, reading the live history `hin` and
+    /// writing the advanced one to the spare `hout`: one token through
+    /// `conv_step` (D1's kernel), more through `conv_block` (the same
+    /// arithmetic per token).
+    #[expect(clippy::too_many_arguments, reason = "one conv's operands")]
+    fn conv(
+        &self,
+        enc: &Enc,
+        tn: usize,
+        x: At<'_>,
+        hin: &(Buffer, usize),
+        hout: &(Buffer, usize),
+        taps: At<'_>,
+        dynamic: Option<(At<'_>, usize)>,
+        y: At<'_>,
+        channels: usize,
+    ) -> Result<()> {
+        let n_conv = self.cfg.conv_len;
+        if tn == 1 {
+            conv_step(
+                &self.k,
+                enc,
+                x,
+                at(hin),
+                Some(at(hout)),
+                taps,
+                dynamic,
+                y,
+                channels,
+                n_conv,
+            )
+        } else {
+            conv_block(
+                &self.k,
+                enc,
+                x,
+                at(hin),
+                at(hout),
+                taps,
+                dynamic,
+                y,
+                channels,
+                n_conv,
+                tn,
+            )
+        }
+    }
+
+    /// `clip_rows` over `taus.len()` tokens of `heads` rows of `width`, each
+    /// token with its own tau: one dispatch per run of equal taus (one on
+    /// SWA layers and below the log-scale floor).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "clip_rows' operands and the taus"
+    )]
+    fn clip_tau(
+        &self,
+        enc: &Enc,
+        x: At<'_>,
+        scale: Option<At<'_>>,
+        width: usize,
+        heads: usize,
+        threshold: f32,
+        taus: &[f32],
+    ) -> Result<()> {
+        let mut t = 0;
+        while t < taus.len() {
+            let mut e = t + 1;
+            while e < taus.len() && taus[e].to_bits() == taus[t].to_bits() {
+                e += 1;
+            }
+            let off = x.1 + t * heads * width * F;
+            clip_rows(
+                &self.k,
+                enc,
+                (x.0, off),
+                scale,
+                width,
+                (e - t) * heads,
+                heads,
+                threshold,
+                taus[t],
+            )?;
+            t = e;
+        }
+        Ok(())
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "the slot schedule of RefModel::forward in one place"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the block's buffers, position, size, output and cache type"
     )]
     fn encode(
         &self,
@@ -730,10 +990,13 @@ impl DecodeGraph {
         bufs: &[SlotBufs],
         live: &[[(Buffer, usize); STREAMS]],
         pos: usize,
+        tn: usize,
+        all: bool,
         kv: KvType,
     ) -> Result<()> {
         let (c, k, s, m) = (&self.cfg, &*self.k, &self.s, &self.model);
         let h = c.hidden;
+        let th = tn * h;
         if self.mv_rec.load(Ordering::Relaxed) {
             self.mv_log
                 .lock()
@@ -748,7 +1011,7 @@ impl DecodeGraph {
             Some(m.tok_norm.at()),
             (&s.cur, 0),
             h,
-            1,
+            tn,
             c.rms_eps,
         )?;
         let mut nb = 0usize;
@@ -759,9 +1022,9 @@ impl DecodeGraph {
             pass: 0,
         };
         for ip in 0..c.loop_start {
-            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos, kv)?;
+            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos, tn, kv)?;
         }
-        self.copy(enc, (&s.cur, 0), (&s.prelude, 0), h)?;
+        self.copy(enc, (&s.cur, 0), (&s.prelude, 0), th)?;
         let prelude_nb = nb;
         for pass in 0..c.passes {
             let mut nbank = 0;
@@ -783,12 +1046,17 @@ impl DecodeGraph {
                 }
                 prof::set_scope("d bank");
                 for i in first..nb {
-                    self.copy(enc, row(&s.depth, i, h), row(&s.bank, i - first, h), h)?;
+                    self.copy(
+                        enc,
+                        blk(&s.depth, i, tn, h),
+                        blk(&s.bank, i - first, tn, h),
+                        th,
+                    )?;
                 }
                 nbank = nb - first;
-                self.copy(enc, (&s.cur, 0), row(&s.bank, nbank, h), h)?;
+                self.copy(enc, (&s.cur, 0), blk(&s.bank, nbank, tn, h), th)?;
                 nbank += 1;
-                self.copy(enc, (&s.prelude, 0), (&s.cur, 0), h)?;
+                self.copy(enc, (&s.prelude, 0), (&s.cur, 0), th)?;
                 nb = prelude_nb;
             }
             for ip in c.loop_start..c.loop_end {
@@ -797,7 +1065,18 @@ impl DecodeGraph {
                         return Err(err(format!("core layer {ip} has no message queries")));
                     };
                     prof::set_scope("d msg mix");
-                    mix(k, enc, (&s.bank, 0), nbank, q.at(), 4, (&s.msgs, 0), h)?;
+                    mix_tokens(
+                        k,
+                        enc,
+                        (&s.bank, 0),
+                        nbank,
+                        th,
+                        q.at(),
+                        4,
+                        (&s.msgs, 0),
+                        h,
+                        tn,
+                    )?;
                 }
                 let step = Step {
                     slot: slot_of(c, pass, ip)?,
@@ -805,23 +1084,33 @@ impl DecodeGraph {
                     ip,
                     pass,
                 };
-                self.layer(enc, bufs, live, step, &mut nb, pass > 0, pos, kv)?;
+                self.layer(enc, bufs, live, step, &mut nb, pass > 0, pos, tn, kv)?;
             }
         }
         for ip in c.loop_end..c.physical_layers {
-            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos, kv)?;
+            self.layer(enc, bufs, live, step0(ip), &mut nb, false, pos, tn, kv)?;
         }
         prof::set_scope("d out mix+norm");
-        self.copy(enc, (&s.cur, 0), row(&s.depth, nb, h), h)?;
-        mix(
+        self.copy(enc, (&s.cur, 0), blk(&s.depth, nb, tn, h), th)?;
+        // every token's output for a verify, the last one's for a prefill
+        let (t0, rows) = if all { (0, tn) } else { (tn - 1, 1) };
+        #[cfg(test)]
+        let t0 = if self.mutated(Mutation::LastRowOfFirst) {
+            0
+        } else {
+            t0
+        };
+        mix_tokens(
             k,
             enc,
-            (&s.depth, 0),
+            (&s.depth, t0 * h * F),
             nb + 1,
+            th,
             m.out_res_query.at(),
             1,
             (&s.h, 0),
             h,
+            rows,
         )?;
         rms_norm(
             k,
@@ -830,19 +1119,20 @@ impl DecodeGraph {
             Some(m.out_norm.at()),
             (&s.h, 0),
             h,
-            1,
+            rows,
             c.rms_eps,
         )?;
         prof::set_scope("d lm head");
-        self.mv(
-            enc,
-            format_args!("output"),
-            &[MvJob {
-                w: &m.output,
-                x: (&s.h, 0),
-                y: (&s.logits, 0),
-            }],
-        )?;
+        let head = MvJob {
+            w: &m.output,
+            x: (&s.h, 0),
+            y: (&s.logits, 0),
+        };
+        if tn == 1 {
+            self.mv(enc, format_args!("output"), &[head])?;
+        } else {
+            matmul_small(k, enc, head.w, head.x, head.y, rows)?;
+        }
         // a cap of 0 means no cap, as in llama.cpp `build_output`
         if c.softcap != 0.0 {
             ew(
@@ -852,7 +1142,7 @@ impl DecodeGraph {
                 (&s.logits, 0),
                 (&s.logits, 0),
                 (&s.logits, 0),
-                c.vocab_padded,
+                rows * c.vocab_padded,
             )?;
         }
         Ok(())
@@ -864,7 +1154,7 @@ impl DecodeGraph {
     )]
     #[expect(
         clippy::too_many_arguments,
-        reason = "the graph's buffers and the step's place in the schedule"
+        reason = "the block's state, schedule step, size and cache type"
     )]
     fn layer(
         &self,
@@ -875,6 +1165,7 @@ impl DecodeGraph {
         nb: &mut usize,
         msgs: bool,
         pos: usize,
+        tn: usize,
         kv: KvType,
     ) -> Result<()> {
         let (c, k, s) = (&self.cfg, &*self.k, &self.s);
@@ -891,15 +1182,9 @@ impl DecodeGraph {
         } else {
             lv
         };
-        let (h, heads, kvh, hd, n_rel, n_conv) = (
-            c.hidden,
-            c.heads,
-            c.kv_heads,
-            c.head_dim,
-            c.n_relative,
-            c.conv_len,
-        );
-        let (q_w, kv_w) = (heads * hd, kvh * hd);
+        let (h, heads, kvh, hd, n_rel) = (c.hidden, c.heads, c.kv_heads, c.head_dim, c.n_relative);
+        let (q_w, kv_w, th) = (heads * hd, kvh * hd, tn * h);
+        let b3 = |i: usize| blk(&s.in3, i, tn, h);
 
         #[cfg(test)]
         if self.fails_at(FailAt::Encode) && step.slot == c.slots / 2 {
@@ -915,17 +1200,28 @@ impl DecodeGraph {
         let shared_norm =
             shared_norm || (l.swa && self.mutated(Mutation::SwaSharedNormWithMessages));
         if let Some(qs) = &l.attn_res_query {
-            self.copy(enc, (&s.cur, 0), row(&s.depth, *nb, h), h)?;
+            self.copy(enc, (&s.cur, 0), blk(&s.depth, *nb, tn, h), th)?;
             let nq = if l.swa { 1 } else { 3 };
-            mix(k, enc, (&s.depth, 0), *nb + 1, qs.at(), nq, (&s.in3, 0), h)?;
+            mix_tokens(
+                k,
+                enc,
+                (&s.depth, 0),
+                *nb + 1,
+                th,
+                qs.at(),
+                nq,
+                (&s.in3, 0),
+                h,
+                tn,
+            )?;
         } else {
-            self.copy(enc, (&s.cur, 0), (&s.in3, 0), h)?;
+            self.copy(enc, (&s.cur, 0), b3(0), th)?;
         }
         // one mixed row feeds Q, K and V on SWA layers and layer 0: three
         // copies of it unless a single shared norm serves all three
         if !shared_norm && (l.swa || l.attn_res_query.is_none()) {
-            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 1, h), h)?;
-            self.copy(enc, row(&s.in3, 0, h), row(&s.in3, 2, h), h)?;
+            self.copy(enc, b3(0), b3(1), th)?;
+            self.copy(enc, b3(0), b3(2), th)?;
         }
         let ctrl = if msgs {
             let Some((mats, _)) = &l.ctrl else {
@@ -943,11 +1239,11 @@ impl DecodeGraph {
                     enc,
                     mat,
                     &s.ctrl,
-                    row(&s.in3, j, h),
-                    row(&s.msgs, j, h),
-                    row(&s.in3, j, h),
+                    b3(j),
+                    blk(&s.msgs, j, tn, h),
+                    b3(j),
                     h,
-                    1,
+                    tn,
                 )?;
             }
         }
@@ -956,47 +1252,55 @@ impl DecodeGraph {
             rms_norm(
                 k,
                 enc,
-                row(&s.in3, 0, h),
+                b3(0),
                 Some(l.norms[0].at()),
-                row(&s.in3, 0, h),
+                b3(0),
                 h,
-                1,
+                tn,
                 c.rms_eps,
             )?;
-            [row(&s.in3, 0, h); 3]
+            [b3(0); 3]
         } else {
             for j in 0..3 {
                 rms_norm(
                     k,
                     enc,
-                    row(&s.in3, j, h),
+                    b3(j),
                     Some(l.norms[j].at()),
-                    row(&s.in3, j, h),
+                    b3(j),
                     h,
-                    1,
+                    tn,
                     c.rms_eps,
                 )?;
             }
-            [row(&s.in3, 0, h), row(&s.in3, 1, h), row(&s.in3, 2, h)]
+            [b3(0), b3(1), b3(2)]
         };
 
-        // projections in one dispatch, convs (dynamic taps on full attention)
+        // projections (fused in one dispatch for one token, token-tiled for
+        // a block), convs (dynamic taps on full attention)
         prof::set_scope("d attn proj");
         let jobs = self.proj_jobs(l, ins);
-        self.mv(
-            enc,
-            format_args!("slot {} blk.{} attention projections", step.slot, step.phys),
-            &jobs,
-        )?;
+        if tn == 1 {
+            self.mv(
+                enc,
+                format_args!("slot {} blk.{} attention projections", step.slot, step.phys),
+                &jobs,
+            )?;
+        } else {
+            for j in &jobs {
+                matmul_small(k, enc, j.w, j.x, j.y, tn)?;
+            }
+        }
         let (kd, vd) = if l.kconv_proj.is_some() && l.vconv_proj.is_some() {
             (Some(((&s.kd, 0), kvh)), Some(((&s.vd, 0), kvh)))
         } else {
             (None, None)
         };
-        // K and V go through the conv straight into cache row `pos`, where
-        // their clip and norm then run in place. An f16 cache: the conv, clip
-        // and norm run on f32 rows in `kv32`, then one rounding each into
-        // cache row `pos` (below, before the attention)
+        // K and V of positions pos .. pos + tn go through the conv straight
+        // into cache rows `pos ..`, where their clip and norm then run in
+        // place. An f16 cache: the conv, clip and norm run on f32 rows in
+        // `kv32`, then one rounding each into the cache rows (below, before
+        // the attention)
         let kv_row = pos;
         #[cfg(test)]
         let kv_row = if self.mutated(Mutation::KvRowBefore) {
@@ -1009,75 +1313,87 @@ impl DecodeGraph {
                 (&sb.k.0, sb.k.1 + kv_row * kv_w * F),
                 (&sb.v.0, sb.v.1 + kv_row * kv_w * F),
             ),
-            KvType::F16 => ((&s.kv32, 0), (&s.kv32, kv_w * F)),
+            KvType::F16 => ((&s.kv32, 0), (&s.kv32, tn * kv_w * F)),
         };
         prof::set_scope("d conv");
-        conv_step(
-            k,
+        self.conv(
             enc,
+            tn,
             (&s.kraw, 0),
-            at(&lv[0]),
-            Some(at(&sb.conv[0])),
+            &lv[0],
+            &sb.conv[0],
             l.k_conv.at(),
             kd,
             k_at,
             kv_w,
-            n_conv,
         )?;
-        conv_step(
-            k,
+        self.conv(
             enc,
+            tn,
             (&s.vraw, 0),
-            at(&lv[1]),
-            Some(at(&sb.conv[1])),
+            &lv[1],
+            &sb.conv[1],
             l.v_conv.at(),
             vd,
             v_at,
             kv_w,
-            n_conv,
         )?;
 
-        // clips, the V norm, tau on full attention
+        // clips, the V norm, tau of each token's position on full attention
         prof::set_scope("d clip+vnorm");
-        let t = if l.swa {
-            1.0
-        } else {
-            tau(pos, c.log_scale_floor, c.log_scale_alpha)
-        };
+        let taus: Vec<f32> = (0..tn)
+            .map(|t| {
+                if l.swa {
+                    1.0
+                } else {
+                    tau(pos + t, c.log_scale_floor, c.log_scale_alpha)
+                }
+            })
+            .collect();
         #[cfg(test)]
-        let t = if self.mutated(Mutation::NoTau) {
-            1.0
+        let taus = if self.mutated(Mutation::NoTau) {
+            vec![1.0; tn]
+        } else if self.mutated(Mutation::BlockTauOfFirst) {
+            vec![taus[0]; tn]
         } else {
-            t
+            taus
         };
-        clip_rows(
-            k,
+        self.clip_tau(
             enc,
             (&s.q, 0),
             Some(l.q_clip.at()),
             hd,
             heads,
-            heads,
             c.qk_clip,
-            t,
+            &taus,
         )?;
-        clip_rows(k, enc, k_at, None, hd, kvh, kvh, c.qk_clip, 1.0)?;
-        rms_norm(k, enc, v_at, None, v_at, hd, kvh, c.rms_eps)?;
-        clip_rows(
-            k,
+        clip_rows(k, enc, k_at, None, hd, tn * kvh, kvh, c.qk_clip, 1.0)?;
+        rms_norm(k, enc, v_at, None, v_at, hd, tn * kvh, c.rms_eps)?;
+        self.clip_tau(
             enc,
             (&s.r, 0),
             Some(l.rel_clip.at()),
             n_rel,
             heads,
-            heads,
             c.relative_clip,
-            t,
+            &taus,
         )?;
         if kv == KvType::F16 {
             let hb = kv.bytes();
-            to_f16(k, enc, k_at, (&sb.k.0, sb.k.1 + kv_row * kv_w * hb), kv_w)?;
-            to_f16(k, enc, v_at, (&sb.v.0, sb.v.1 + kv_row * kv_w * hb), kv_w)?;
+            to_f16(
+                k,
+                enc,
+                k_at,
+                (&sb.k.0, sb.k.1 + kv_row * kv_w * hb),
+                tn * kv_w,
+            )?;
+            to_f16(
+                k,
+                enc,
+                v_at,
+                (&sb.v.0, sb.v.1 + kv_row * kv_w * hb),
+                tn * kv_w,
+            )?;
         }
 
         let extent = if l.swa {
@@ -1101,7 +1417,7 @@ impl DecodeGraph {
             enc,
             &a,
             pos,
-            1,
+            tn,
             heads,
             kvh,
             hd,
@@ -1120,30 +1436,34 @@ impl DecodeGraph {
             (&s.ctx, 0),
             (&s.gate, 0),
             (&s.ctx, 0),
-            q_w,
+            tn * q_w,
         )?;
         prof::set_scope("d attn proj");
-        self.mv(
-            enc,
-            format_args!("slot {} blk.{} attn_output", step.slot, step.phys),
-            &[MvJob {
-                w: &l.wo,
-                x: (&s.ctx, 0),
-                y: (&s.proj, 0),
-            }],
-        )?;
+        let wo = MvJob {
+            w: &l.wo,
+            x: (&s.ctx, 0),
+            y: (&s.proj, 0),
+        };
+        if tn == 1 {
+            self.mv(
+                enc,
+                format_args!("slot {} blk.{} attn_output", step.slot, step.phys),
+                &[wo],
+            )?;
+        } else {
+            matmul_small(k, enc, wo.w, wo.x, wo.y, tn)?;
+        }
         prof::set_scope("d conv");
-        conv_step(
-            k,
+        self.conv(
             enc,
+            tn,
             (&s.proj, 0),
-            at(&lv[2]),
-            Some(at(&sb.conv[2])),
+            &lv[2],
+            &sb.conv[2],
             l.post_conv.at(),
             None,
             (&s.attn_out, 0),
             h,
-            n_conv,
         )?;
 
         // residual blocks: the first layer of a block starts a new stream,
@@ -1160,9 +1480,9 @@ impl DecodeGraph {
             } else {
                 pushed
             };
-            self.copy(enc, (pushed, 0), row(&s.depth, *nb, h), h)?;
+            self.copy(enc, (pushed, 0), blk(&s.depth, *nb, tn, h), th)?;
             *nb += 1;
-            self.copy(enc, (&s.attn_out, 0), (&s.ffn_inp, 0), h)?;
+            self.copy(enc, (&s.attn_out, 0), (&s.ffn_inp, 0), th)?;
         } else {
             ew(
                 k,
@@ -1171,22 +1491,24 @@ impl DecodeGraph {
                 (&s.cur, 0),
                 (&s.attn_out, 0),
                 (&s.ffn_inp, 0),
-                h,
+                th,
             )?;
         }
 
         // FFN input: mix, messages, norm
         prof::set_scope("d ffn in mix");
-        self.copy(enc, (&s.ffn_inp, 0), row(&s.depth, *nb, h), h)?;
-        mix(
+        self.copy(enc, (&s.ffn_inp, 0), blk(&s.depth, *nb, tn, h), th)?;
+        mix_tokens(
             k,
             enc,
             (&s.depth, 0),
             *nb + 1,
+            th,
             l.ffn_res_query.at(),
             1,
             (&s.h, 0),
             h,
+            tn,
         )?;
         prof::set_scope("d control");
         if let Some(mats) = ctrl {
@@ -1203,10 +1525,10 @@ impl DecodeGraph {
                 &mats[3],
                 &s.ctrl,
                 (&s.h, 0),
-                row(&s.msgs, m_row, h),
+                blk(&s.msgs, m_row, tn, h),
                 (&s.h, 0),
                 h,
-                1,
+                tn,
             )?;
         }
         prof::set_scope("d norms");
@@ -1217,15 +1539,16 @@ impl DecodeGraph {
             Some(l.ffn_norm.at()),
             (&s.h, 0),
             h,
-            1,
+            tn,
             c.rms_eps,
         )?;
 
-        // router on the GPU, routed experts, post conv, residual; the
-        // slot's own router rows, kept after the step (`last_routes`)
+        // router on the GPU, routed experts (grouped by expert for a block of
+        // Q8_0 or NVFP4 experts), post conv, residual; the slot's own router
+        // rows, kept after the block (`last_routes`)
         prof::set_scope("d router");
-        let rlog = row(&s.rlog, step.slot, c.experts);
-        let ids = row(&s.ids, step.slot, c.experts_used);
+        let rlog = blk(&s.rlog, step.slot, tn, c.experts);
+        let ids = blk(&s.ids, step.slot, tn, c.experts_used);
         self.mv_wide(
             enc,
             format_args!("slot {} blk.{} router", step.slot, step.phys),
@@ -1234,6 +1557,7 @@ impl DecodeGraph {
                 x: (&s.h, 0),
                 y: rlog,
             },
+            tn,
         )?;
         route(
             k,
@@ -1245,7 +1569,7 @@ impl DecodeGraph {
             c.experts,
             c.experts_used,
             c.weights_scale,
-            1,
+            tn,
         )?;
         let ma = MoeArgs {
             x: (&s.h, 0),
@@ -1260,29 +1584,54 @@ impl DecodeGraph {
         } else {
             "d moe"
         });
-        moe_slots(
-            k,
-            enc,
-            &l.gate_up,
-            &l.down,
-            &ma,
-            1,
-            c.experts_used,
-            c.situ_beta,
-            c.situ_linear_beta,
-        )?;
+        let grouped = tn > 1
+            && matches!(
+                l.gate_up.ty,
+                crate::quant::GGML_Q8_0 | crate::quant::GGML_NVFP4
+            );
+        if grouped {
+            let gs = s.group.as_ref().ok_or_else(|| {
+                err(format!(
+                    "layer {}: a block of grouped experts without the grouped scratch",
+                    step.phys
+                ))
+            })?;
+            moe_grouped(
+                k,
+                enc,
+                &l.gate_up,
+                &l.down,
+                &ma,
+                gs,
+                tn,
+                c.experts_used,
+                c.situ_beta,
+                c.situ_linear_beta,
+            )?;
+        } else {
+            moe_slots(
+                k,
+                enc,
+                &l.gate_up,
+                &l.down,
+                &ma,
+                tn,
+                c.experts_used,
+                c.situ_beta,
+                c.situ_linear_beta,
+            )?;
+        }
         prof::set_scope("d conv");
-        conv_step(
-            k,
+        self.conv(
             enc,
+            tn,
             (&s.moe, 0),
-            at(&lv[3]),
-            Some(at(&sb.conv[3])),
+            &lv[3],
+            &sb.conv[3],
             l.ffn_post_conv.at(),
             None,
             (&s.ffn_out, 0),
             h,
-            n_conv,
         )?;
         prof::set_scope("d residual");
         ew(
@@ -1292,7 +1641,7 @@ impl DecodeGraph {
             (&s.ffn_inp, 0),
             (&s.ffn_out, 0),
             (&s.cur, 0),
-            h,
+            th,
         )
     }
 }

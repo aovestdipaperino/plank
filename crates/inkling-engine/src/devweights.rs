@@ -590,11 +590,14 @@ mod tests {
         let c = tiny_model_cfg();
         let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
         assert!(
-            DecodeGraph::new(&c, DevModel::new(&file, &c, &g.dev).unwrap(), &g.dev, 32).is_ok()
+            DecodeGraph::new(&c, DevModel::new(&file, &c, &g.dev).unwrap(), &g.dev, 32, 1).is_ok()
         );
+        let e = DecodeGraph::new(&c, DevModel::new(&file, &c, &g.dev).unwrap(), &g.dev, 32, 0)
+            .unwrap_err();
+        assert!(format!("{e:?}").contains("at least one token"), "{e:?}");
         let mut m = DevModel::new(&file, &c, &g.dev).unwrap();
         m.layers[c.loop_start].ctrl.as_mut().unwrap().0[1].gain.ty = GGML_BF16;
-        let e = DecodeGraph::new(&c, m, &g.dev, 32).unwrap_err();
+        let e = DecodeGraph::new(&c, m, &g.dev, 32, 1).unwrap_err();
         assert!(format!("{e:?}").contains("must share one type"), "{e:?}");
     }
 
@@ -630,7 +633,7 @@ mod tests {
         assert_eq!(plain.ctrl_bf16, 0);
         let cdev = candle_core::Device::Metal(g.dev.clone());
         let run = |m: DevModel| {
-            let graph = DecodeGraph::new(&c, m, &g.dev, 32).unwrap();
+            let graph = DecodeGraph::new(&c, m, &g.dev, 32, 1).unwrap();
             let mut st = DevState::new(&c, 32, &cdev).unwrap();
             let src = GgufSource::new(&file);
             (0..12i32)

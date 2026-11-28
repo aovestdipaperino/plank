@@ -10,7 +10,7 @@ use crate::decode::DecodeGraph;
 use crate::devweights::DevModel;
 use crate::prefill::{DevState, KvType, PrefillModel};
 use crate::reflayer0::{GgufSource, embed_rows};
-use crate::session::Backend;
+use crate::session::{Backend, VERIFY_MAX};
 use crate::state::ConvSnapshot;
 use crate::{Result, err};
 
@@ -173,7 +173,7 @@ impl<'a> MetalBackend<'a> {
         } else {
             DevModel::new(file, cfg, md)?
         };
-        let graph = DecodeGraph::new(cfg, model, md, cap)?;
+        let graph = DecodeGraph::new(cfg, model, md, cap, VERIFY_MAX)?;
         let prefill = PrefillModel::new(file, cfg, &dev)?;
         Ok(Self {
             cfg: cfg.clone(),
@@ -801,6 +801,358 @@ mod tests {
                 e.is_nan() || e > 10.0 * TOL_DECODE_F32,
                 "{mutation:?}: the gate {TOL_DECODE_F32:.1e} cannot see it ({e:.3e})"
             );
+        }
+    }
+
+    /// Feeds `toks` one decode step at a time on the backend.
+    fn steps(b: &mut MetalBackend<'_>, toks: &[i32]) -> Vec<Vec<f32>> {
+        toks.iter().map(|t| b.forward(&[*t]).unwrap()).collect()
+    }
+
+    /// The block graph over k tokens gives the logits, K/V and conv history
+    /// of k single steps, bit for bit: every kernel computes a token alone
+    /// and in a block with the same arithmetic (each has its own bit test),
+    /// and these models' experts take the per-slot (F32) and grouped `Q8_0`
+    /// (bit-equal to per-slot) kernels. The router rows `last_routes` reads
+    /// are the last token's.
+    #[test]
+    fn a_block_of_k_tokens_equals_k_single_steps_bit_for_bit() {
+        use crate::quant::{GGML_F32, GGML_Q8_0};
+        use crate::testmodel::{gguf_bytes_q8_experts, tiny_q8_experts_cfg};
+        if !metal() {
+            return;
+        }
+        // (label, config, the routed experts' type): F32 experts take
+        // `moe_slots` in a block, `Q8_0` experts `moe_grouped`
+        for (label, c, experts) in [
+            ("f32", tiny_model_cfg(), GGML_F32),
+            ("q8_0 dense", tiny_q8_cfg(), GGML_F32),
+            ("q8_0 dense and experts", tiny_q8_experts_cfg(), GGML_Q8_0),
+        ] {
+            let s = synth_model(&c);
+            let bytes = match label {
+                "f32" => gguf_bytes(&c, &s),
+                "q8_0 dense" => gguf_bytes_q8(&c, &s),
+                _ => gguf_bytes_q8_experts(&c, &s),
+            };
+            let file = GgufFile::from_bytes(&bytes).unwrap();
+            let src = GgufSource::new(&file);
+            let probe = f32_backend(&file, &c, 8).unwrap();
+            assert!(
+                probe
+                    .graph
+                    .model_layers()
+                    .iter()
+                    .all(|l| l.gate_up.ty == experts),
+                "{label}: the experts are not of the expected type"
+            );
+            assert_eq!(
+                probe.graph.has_group_scratch(),
+                experts == GGML_Q8_0,
+                "{label}"
+            );
+            drop(probe);
+            let toks = seq(80);
+            // (start, k): from position 0, inside the window, a full block,
+            // one ending on 64, one crossing it
+            for (p0, kk) in [(0usize, 2usize), (5, 3), (9, 8), (60, 4), (61, 8)] {
+                let mut a = f32_backend(&file, &c, 128).unwrap();
+                let mut b = f32_backend(&file, &c, 128).unwrap();
+                assert_eq!(a.graph.max_block(), VERIFY_MAX);
+                steps(&mut a, &toks[..p0]);
+                steps(&mut b, &toks[..p0]);
+                let rows = embed_rows(&c, &src, &toks[p0..p0 + kk]).unwrap().concat();
+                let blk = a.graph.step_block(&mut a.state, &rows, kk, true).unwrap();
+                let one = steps(&mut b, &toks[p0..p0 + kk]);
+                assert_eq!(blk.len(), kk);
+                for (i, (x, y)) in blk.iter().zip(&one).enumerate() {
+                    assert_eq!(
+                        bits(x),
+                        bits(y),
+                        "{label}: block at {p0} of {kk}, token {i}"
+                    );
+                }
+                assert_eq!(a.state.pos, b.state.pos);
+                assert_eq!(
+                    a.snapshot().unwrap(),
+                    b.snapshot().unwrap(),
+                    "{label}: conv history"
+                );
+                for slot in 0..c.slots {
+                    assert_eq!(
+                        a.state.kv_host(slot).unwrap(),
+                        b.state.kv_host(slot).unwrap(),
+                        "{label}: slot {slot} K/V"
+                    );
+                }
+                assert_eq!(
+                    a.graph.last_routes().unwrap(),
+                    b.graph.last_routes().unwrap(),
+                    "{label}: the last token's router rows"
+                );
+                // the last-row form returns the block's last logits only
+                let mut d = f32_backend(&file, &c, 128).unwrap();
+                steps(&mut d, &toks[..p0]);
+                let last = d.graph.step_block(&mut d.state, &rows, kk, false).unwrap();
+                assert_eq!(last.len(), 1);
+                assert_eq!(bits(&last[0]), bits(&one[kk - 1]), "{label}: last row only");
+            }
+        }
+    }
+
+    /// On an f16 cache too a block equals single steps bit for bit: each
+    /// token's K and V are rounded into the cache once, before the
+    /// attention, as one step rounds its own.
+    #[test]
+    fn a_block_on_an_f16_cache_equals_single_steps_bit_for_bit() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let src = GgufSource::new(&file);
+        let toks = seq(80);
+        for (p0, kk) in [(0usize, 3usize), (9, 8), (61, 8)] {
+            let f16 = || MetalBackend::new_with_kv(&file, &c, 128, KvType::F16).unwrap();
+            let (mut a, mut b) = (f16(), f16());
+            steps(&mut a, &toks[..p0]);
+            steps(&mut b, &toks[..p0]);
+            let rows = embed_rows(&c, &src, &toks[p0..p0 + kk]).unwrap().concat();
+            let blk = a.graph.step_block(&mut a.state, &rows, kk, true).unwrap();
+            let one = steps(&mut b, &toks[p0..p0 + kk]);
+            for (i, (x, y)) in blk.iter().zip(&one).enumerate() {
+                assert_eq!(bits(x), bits(y), "f16: block at {p0} of {kk}, token {i}");
+            }
+            assert_eq!(
+                a.snapshot().unwrap(),
+                b.snapshot().unwrap(),
+                "f16: conv history"
+            );
+            for slot in 0..c.slots {
+                assert_eq!(
+                    a.state.kv_host(slot).unwrap(),
+                    b.state.kv_host(slot).unwrap(),
+                    "f16: slot {slot} K/V"
+                );
+            }
+        }
+    }
+
+    /// A graph of blocks larger than [`LOGIT_ROWS_MAX`] refuses to return
+    /// every row of one, and its last-row form equals single steps bit for
+    /// bit across a token tile ([`crate::kernels::MM_TILE`] 8) inside the
+    /// graph.
+    #[test]
+    fn a_block_past_the_logit_rows_returns_its_last_row_only() {
+        use crate::decode::LOGIT_ROWS_MAX;
+        if !metal() {
+            return;
+        }
+        let c = tiny_q8_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes_q8(&c, &s)).unwrap();
+        let src = GgufSource::new(&file);
+        let toks = seq(30);
+        let kk = LOGIT_ROWS_MAX + 2;
+        let mut a = f32_backend(&file, &c, 64).unwrap();
+        let candle_core::Device::Metal(md) = a.state.k[0].device().clone() else {
+            panic!("a Metal backend's state is on Metal");
+        };
+        a.graph =
+            DecodeGraph::new(&c, DevModel::new(&file, &c, &md).unwrap(), &md, 64, kk).unwrap();
+        assert_eq!(a.graph.max_block(), kk);
+        let mut b = f32_backend(&file, &c, 64).unwrap();
+        steps(&mut a, &toks[..3]);
+        steps(&mut b, &toks[..3]);
+        let rows = embed_rows(&c, &src, &toks[3..3 + kk]).unwrap().concat();
+        let e = a
+            .graph
+            .step_block(&mut a.state, &rows, kk, true)
+            .unwrap_err();
+        assert!(e.0.contains("logit rows"), "{e}");
+        assert_eq!(a.state.pos, 3);
+        let last = a.graph.step_block(&mut a.state, &rows, kk, false).unwrap();
+        let one = steps(&mut b, &toks[3..3 + kk]);
+        assert_eq!(last.len(), 1);
+        assert_eq!(bits(&last[0]), bits(&one[kk - 1]));
+        assert_eq!(a.snapshot().unwrap(), b.snapshot().unwrap());
+        for slot in 0..c.slots {
+            assert_eq!(
+                a.state.kv_host(slot).unwrap(),
+                b.state.kv_host(slot).unwrap()
+            );
+        }
+    }
+
+    /// A block that fails while encoding or after its command buffer ran
+    /// changes nothing, and the run continues bit for bit.
+    #[test]
+    fn a_failed_block_changes_nothing_and_the_run_continues_exactly() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let src = GgufSource::new(&file);
+        let toks = seq(20);
+        let rows = embed_rows(&c, &src, &toks[8..13]).unwrap().concat();
+        let mut want = f32_backend(&file, &c, 64).unwrap();
+        steps(&mut want, &toks[..8]);
+        let want_blk: Vec<Vec<u32>> = want
+            .graph
+            .step_block(&mut want.state, &rows, 5, true)
+            .unwrap()
+            .iter()
+            .map(|v| bits(v))
+            .collect();
+        for fail in [FailAt::Encode, FailAt::AfterRun] {
+            let mut a = f32_backend(&file, &c, 64).unwrap();
+            steps(&mut a, &toks[..8]);
+            let before = a.snapshot().unwrap();
+            let kv: Vec<_> = (0..c.slots).map(|i| a.state.kv_host(i).unwrap()).collect();
+            *a.graph.fail.lock().unwrap() = Some(fail);
+            let e = a
+                .graph
+                .step_block(&mut a.state, &rows, 5, true)
+                .unwrap_err();
+            assert!(e.0.contains("injected"), "{fail:?}: {e}");
+            *a.graph.fail.lock().unwrap() = None;
+            assert_eq!(a.state.pos, 8, "{fail:?}");
+            assert_eq!(a.snapshot().unwrap(), before, "{fail:?}");
+            for (i, x) in kv.iter().enumerate() {
+                assert_eq!(&a.state.kv_host(i).unwrap(), x, "{fail:?}");
+            }
+            let got: Vec<Vec<u32>> = a
+                .graph
+                .step_block(&mut a.state, &rows, 5, true)
+                .unwrap()
+                .iter()
+                .map(|v| bits(v))
+                .collect();
+            assert_eq!(got, want_blk, "{fail:?}: the block after the failure");
+        }
+    }
+
+    #[test]
+    fn step_block_refuses_bad_sizes() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &synth_model(&c))).unwrap();
+        let mut b = f32_backend(&file, &c, 16).unwrap();
+        let row = vec![0.0; c.hidden];
+        let e = |r: Result<Vec<Vec<f32>>>| r.unwrap_err().0;
+        assert!(e(b.graph.step_block(&mut b.state, &[], 0, true)).contains("block of 0"));
+        assert!(
+            e(b.graph.step_block(&mut b.state, &row.repeat(9), 9, true)).contains("block of 9")
+        );
+        assert!(
+            e(b.graph.step_block(&mut b.state, &row.repeat(9), 9, false)).contains("block of 9")
+        );
+        assert!(e(b.graph.step_block(&mut b.state, &row.repeat(2), 3, true)).contains("embedding"));
+        b.state.pos = 14;
+        assert!(e(b.graph.step_block(&mut b.state, &row.repeat(3), 3, true)).contains("context"));
+        assert_eq!(b.state.pos, 14);
+        // the last two positions still take a block of two
+        assert_eq!(
+            b.graph
+                .step_block(&mut b.state, &row.repeat(2), 2, true)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(b.state.pos, 16);
+    }
+
+    /// The worst `rel_rms` over every slot's K, V (rows `0..pos`) and conv
+    /// stream between a Metal backend and a scalar one.
+    fn backend_state_err(m: &MetalBackend<'_>, r: &RefBackend<'_>) -> f64 {
+        let mut worst = 0f64;
+        for (slot, want) in r.state().slots.iter().enumerate() {
+            let (k, v) = m.state.kv_host(slot).unwrap();
+            worst = worst.max(rel_rms(&k, &want.k)).max(rel_rms(&v, &want.v));
+        }
+        for (x, y) in m
+            .snapshot()
+            .unwrap()
+            .slots
+            .iter()
+            .zip(&r.snapshot().unwrap().slots)
+        {
+            for st in 0..STREAMS {
+                worst = worst.max(rel_rms(&x.hist[st], &y.hist[st]));
+            }
+        }
+        worst
+    }
+
+    /// `every_graph_mutation_moves_the_decode_gate` with the nine tokens in
+    /// three blocks of three, the middle one returning its last row only,
+    /// plus the two block-only sites (each token's own tau, the last row's
+    /// output mix).
+    #[test]
+    fn every_graph_mutation_moves_the_block_gate() {
+        if !metal() {
+            return;
+        }
+        let c = tiny_model_cfg();
+        let s = synth_model(&c);
+        let file = GgufFile::from_bytes(&gguf_bytes(&c, &s)).unwrap();
+        let src = GgufSource::new(&file);
+        let run = |mutation: Option<Mutation>| {
+            let mut m = f32_backend(&file, &c, 64).unwrap();
+            let r = RefModel::new(&c, &s, Emulate::default()).unwrap();
+            let mut sref = RefBackend::new(r, 64).unwrap();
+            m.forward(&[3, 1, 4, 1, 5]).unwrap();
+            sref.forward(&[3, 1, 4, 1, 5]).unwrap();
+            *m.graph.mutation.lock().unwrap() = mutation;
+            let mut worst = 0f64;
+            for (i, chunk) in seq(9).chunks(3).enumerate() {
+                let rows = embed_rows(&c, &src, chunk).unwrap().concat();
+                let all = i != 1;
+                let a = m.graph.step_block(&mut m.state, &rows, 3, all)?;
+                let want: Vec<Vec<f32>> =
+                    chunk.iter().map(|t| sref.forward(&[*t]).unwrap()).collect();
+                let want = if all { &want[..] } else { &want[2..] };
+                assert_eq!(a.len(), want.len());
+                for (row, w) in a.iter().zip(want) {
+                    worst = worst.max(rel_rms(row, w));
+                }
+            }
+            Ok::<f64, crate::Error>(worst.max(backend_state_err(&m, &sref)))
+        };
+        let clean = run(None).unwrap();
+        println!("block, unmutated: {clean:.3e}");
+        assert!(clean <= TOL_DECODE_F32, "{clean:.3e}");
+        for mutation in [
+            Mutation::NoTau,
+            Mutation::BankFirst,
+            Mutation::SwaSharedNormWithMessages,
+            Mutation::NoBlocks,
+            Mutation::WrongBlockPushed,
+            Mutation::KvRowBefore,
+            Mutation::ConvReadsSpare,
+            Mutation::FfnReadsQMessage,
+            Mutation::BlockTauOfFirst,
+            Mutation::LastRowOfFirst,
+        ] {
+            match run(Some(mutation)) {
+                Ok(e) => {
+                    println!("block, {mutation:?} (mutated): {e:.3e}");
+                    assert!(
+                        e.is_nan() || e > 10.0 * TOL_DECODE_F32,
+                        "{mutation:?}: the gate cannot see it ({e:.3e})"
+                    );
+                }
+                Err(e) => {
+                    assert_eq!(mutation, Mutation::NoBlocks, "{mutation:?} errored: {e}");
+                    assert!(e.0.contains("the previous pass left 0 blocks"), "{e}");
+                    println!("block, {mutation:?} (mutated): refused: {e}");
+                }
+            }
         }
     }
 

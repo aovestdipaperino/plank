@@ -1885,9 +1885,11 @@ pub fn attn_block(
         (a.table, tn * 4),
         (a.part, pn * 4), // out only: part is written, checked below
     ];
+    // part is checked against every true input, out against those and part
+    let n_inputs = inputs.len() - 1;
     for (w, wb, what, n_in) in [
-        (a.part, pn * 4, "attn_block part", 6),
-        (a.out, qn * 4, "attn_block out", 7),
+        (a.part, pn * 4, "attn_block part", n_inputs),
+        (a.out, qn * 4, "attn_block out", n_inputs + 1),
     ] {
         if inputs[..n_in]
             .iter()
