@@ -265,6 +265,44 @@ impl DevState {
                 .to_vec1()?,
         ))
     }
+
+    /// Overwrites rows `0..rows` of slot `slot`'s K and V with host f32
+    /// values (converted to the cache's element type: exact for values
+    /// [`Self::kv_host`] widened from an f16 cache). `pos` is not touched.
+    ///
+    /// # Errors
+    /// No such slot, a slice of another size, more rows than `cap`, or a
+    /// device failure.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn load_kv(&mut self, slot: usize, rows: usize, k: &[f32], v: &[f32]) -> Result<()> {
+        let kt = self
+            .k
+            .get(slot)
+            .ok_or_else(|| err(format!("no slot {slot}")))?;
+        let vt = &self.v[slot];
+        let (cap, w) = kt.dims2()?;
+        let n = rows.checked_mul(w);
+        if rows > cap || n != Some(k.len()) || n != Some(v.len()) {
+            return Err(err(format!(
+                "slot {slot}: {rows} rows do not fit the cache"
+            )));
+        }
+        if rows == 0 {
+            return Ok(());
+        }
+        let dt = kt.dtype();
+        kt.slice_set(
+            &Tensor::from_slice(k, (rows, w), kt.device())?.to_dtype(dt)?,
+            0,
+            0,
+        )?;
+        vt.slice_set(
+            &Tensor::from_slice(v, (rows, w), vt.device())?.to_dtype(dt)?,
+            0,
+            0,
+        )?;
+        Ok(())
+    }
 }
 
 /// How the prefill holds its dense weights.

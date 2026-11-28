@@ -36,6 +36,8 @@ pub mod refmodel;
 pub mod refops;
 pub mod session;
 pub mod slots;
+#[cfg(all(feature = "candle", target_os = "macos"))]
+mod snapshot;
 pub mod state;
 #[cfg(test)]
 mod testmodel;

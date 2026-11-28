@@ -173,9 +173,10 @@ impl InklingModel {
         // `Send + Sync` protocols, and `candle-metal-kernels` 0.9 has
         // `unsafe impl Send + Sync` for its `Device`, `Buffer`,
         // `ComputePipeline`, `Library`, `CommandBuffer` and `Commands`.
-        // candle keeps one device-wide command-buffer pool, not one per
-        // thread, so a move between calls changes nothing it submits to
-        // (`an_owned_session_gives_the_same_bits_across_threads`). Moving
+        // Each session owns its candle device and command stream (every
+        // backend opens its own `Device::new_metal(0)`, with its own queue
+        // and command-buffer pool), so a move between calls changes nothing
+        // it submits to (`an_owned_session_gives_the_same_bits_across_threads`). Moving
         // the pair moves the `Arc` and the reference together, which also
         // needs `GgufFile: Sync`, again checked by the compiler.
         let file: &'static GgufFile = unsafe { &*std::ptr::from_ref(&model.file) };
@@ -189,6 +190,14 @@ impl InklingModel {
 /// the session inside is typed for a lifetime the model's `Arc` backs, and
 /// that type never leaves this struct. One owner moves it between threads;
 /// it is not shared.
+///
+/// It is `Send`, and sharing it (`Sync`) is not a supported use: the
+/// methods taking `&self` must stay read-only with respect to the session
+/// state (`pos`, `tokens`, `snapshot`, which reads the device back), but
+/// they still submit work on the session's one command stream, and nothing
+/// here is designed for two threads doing that at once. Whatever the
+/// compiler derives for `Sync`, hold it through one owner (a `Mutex` if it
+/// must be reached from several threads).
 ///
 /// A borrow from it ends with it:
 ///
@@ -256,6 +265,32 @@ impl OwnedSession {
     /// As [`Session::truncate`].
     pub fn truncate(&mut self, p: usize) -> Result<()> {
         self.session.truncate(p)
+    }
+
+    /// The whole session as bytes for [`Self::restore`] (the `PLIK`
+    /// layout, `snapshot.rs`): on Inkling-2-Mini 453,124 bytes per position
+    /// (393,216 of f32 K/V, 59,904 of conv checkpoints, the token; an f16
+    /// cache's K/V travels as f32 too) plus 8,468,696 fixed (the position-0
+    /// checkpoint, the conv history at the position, the last logits),
+    /// measured by `tests/snapshot_real.rs` on both files.
+    ///
+    /// # Errors
+    /// A broken session, or a device read failure.
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        crate::snapshot::write(&self.session)
+    }
+
+    /// Replaces the session with a [`Self::snapshot`] of a session on the
+    /// same model shape and K/V cache type and of at most this session's
+    /// context. The restored session is the original bit for bit.
+    ///
+    /// # Errors
+    /// A blob that does not match (the message starts with `snapshot:` and
+    /// the session is exactly as before), a broken session, or a device
+    /// failure while writing, after which the session is broken (see
+    /// [`Self::broken`]) and keeps the tokens it had.
+    pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
+        crate::snapshot::read(&mut self.session, bytes)
     }
 
     /// The model the session runs.
@@ -476,6 +511,6 @@ mod tests {
             "OwnedSession must hold exactly these fields in this order"
         );
         // and no Drop impl that could touch the model before the session
-        assert!(!src.contains(concat!("impl Drop ", "for OwnedSession")));
+        assert!(!src.contains(concat!("Drop ", "for OwnedSession")));
     }
 }

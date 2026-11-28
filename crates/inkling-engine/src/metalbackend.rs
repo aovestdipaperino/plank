@@ -235,6 +235,11 @@ impl<'a> MetalBackend<'a> {
         &self.state
     }
 
+    /// The device state, for the snapshot reader.
+    pub(crate) fn state_mut(&mut self) -> &mut DevState {
+        &mut self.state
+    }
+
     /// The decode graph, for tests and tools.
     #[must_use]
     pub fn graph(&self) -> &DecodeGraph {

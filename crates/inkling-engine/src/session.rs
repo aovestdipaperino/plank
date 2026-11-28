@@ -165,8 +165,9 @@ impl<B: Backend> Session<B> {
     /// leaving the backend's state unknown. `None` while it is usable. A
     /// broken session's [`Self::pos`] and [`Self::tokens`] are the sequence
     /// the failed call was to leave (the target of `truncate(p)`, or the
-    /// tokens before a failed `prefill` or `verify`), never the backend's
-    /// state: feed them to a new session to carry on.
+    /// tokens before a failed `prefill` or `verify`, or the tokens before a
+    /// snapshot restore that failed part way), never the backend's state:
+    /// feed them to a new session to carry on.
     #[must_use]
     pub fn broken(&self) -> Option<&str> {
         self.broken.as_deref()
@@ -214,6 +215,36 @@ impl<B: Backend> Session<B> {
     #[must_use]
     pub fn checkpoint_positions(&self) -> Vec<usize> {
         self.checkpoints.keys().copied().collect()
+    }
+
+    #[cfg(all(feature = "candle", target_os = "macos"))]
+    pub(crate) fn checkpoints(&self) -> &BTreeMap<usize, ConvSnapshot> {
+        &self.checkpoints
+    }
+
+    #[cfg(all(feature = "candle", target_os = "macos"))]
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Replaces the bookkeeping after the backend was loaded with the state
+    /// of `tokens` (the snapshot reader).
+    #[cfg(all(feature = "candle", target_os = "macos"))]
+    pub(crate) fn replace(
+        &mut self,
+        tokens: Vec<i32>,
+        checkpoints: BTreeMap<usize, ConvSnapshot>,
+        logits: Option<Vec<f32>>,
+    ) {
+        self.tokens = tokens;
+        self.checkpoints = checkpoints;
+        self.logits = logits;
+    }
+
+    /// [`Self::poison`] for the snapshot reader.
+    #[cfg(all(feature = "candle", target_os = "macos"))]
+    pub(crate) fn mark_broken(&mut self, msg: String) -> crate::Error {
+        self.poison(msg)
     }
 
     fn check(&self, tokens: &[i32]) -> Result<()> {
