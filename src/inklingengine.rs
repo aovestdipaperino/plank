@@ -48,6 +48,23 @@ use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_de
 // because the engine menu (`enginefit`) dims Inkling rows with the same
 // predicate.
 use crate::inklingbudget::positions_that_fit;
+
+#[cfg(test)]
+thread_local! {
+    /// The RAM a test pretends this machine has, in place of
+    /// [`crate::nativeengine::physical_memory`], so the refusal inside
+    /// [`NativeFamily::open`] can be reached on a large Mac.
+    static RAM_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// This machine's RAM, as the window and the refusal read it.
+fn physical_memory() -> usize {
+    #[cfg(test)]
+    if let Some(ram) = RAM_FOR_TEST.with(std::cell::Cell::get) {
+        return ram;
+    }
+    crate::nativeengine::physical_memory()
+}
 use crate::nativeengine::{NativeFamily, NativeSession};
 use crate::sysprompt::{INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN};
 
@@ -339,9 +356,11 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     /// What `Engine::get_kv` captures: one `Vec<u8>` of every live position
     /// (453,124 bytes each on the real shape, 14.86 GB at 32,768, plus 8.5 MB
     /// fixed), held beside the resident state until the caller drops it.
-    /// [`default_window`] sizes the window so the two fit together
-    /// ([`SNAPSHOT_PEAK_RAM_PERCENT`](crate::inklingbudget::SNAPSHOT_PEAK_RAM_PERCENT));
-    /// the format is unchanged.
+    /// Saving it (`KVCache::persist`) serializes a second copy before the
+    /// first is dropped, so a turn end holds two; [`default_window`] sizes the
+    /// window so the resident state and both fit together
+    /// ([`SNAPSHOT_COPIES`](crate::inklingbudget::SNAPSHOT_COPIES)). The format
+    /// is unchanged.
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
         let seq = self.seq.as_ref().ok_or_else(|| {
             EngineError::new("inkling: no session to snapshot (reopening it failed)")
@@ -415,8 +434,9 @@ pub(crate) fn bytes_per_position(c: &InklingConfig) -> usize {
 }
 
 /// The most positions Inkling opens by default. Its K/V is allocated when
-/// the session opens (393 KB a position), so the shared third-of-RAM rule
-/// would allocate tens of gigabytes at launch; `-c` asks for more.
+/// the session opens (393,216 bytes a position, 453,120 with the conv
+/// checkpoints), so the shared third-of-RAM rule would allocate tens of
+/// gigabytes at launch; `-c` asks for more.
 pub(crate) const DEFAULT_CTX_CAP: usize = 32_768;
 
 /// The smallest window Inkling opens: [`crate::inklingbudget::MIN_WINDOW`]
@@ -430,18 +450,20 @@ fn floor_window(trained: usize) -> usize {
 }
 
 /// The window `probe` reports: the positions that fit
-/// ([`RESIDENT_RAM_PERCENT`](crate::inklingbudget::RESIDENT_RAM_PERCENT)
-/// and [`SNAPSHOT_PEAK_RAM_PERCENT`](crate::inklingbudget::SNAPSHOT_PEAK_RAM_PERCENT))
-/// beside the file and the dense upload, in whole 1024-token steps, at least [`floor_window`] and at most
+/// ([`RESIDENT_RAM_PERCENT`](crate::inklingbudget::RESIDENT_RAM_PERCENT),
+/// and [`SNAPSHOT_PEAK_RAM_PERCENT`](crate::inklingbudget::SNAPSHOT_PEAK_RAM_PERCENT)
+/// with two snapshot copies) beside the file and the dense upload, in whole
+/// 1024-token steps, at least [`floor_window`] and at most
 /// [`DEFAULT_CTX_CAP`] and the trained context. `ram` of 0 or `usize::MAX`
 /// (unknown) gives the floor. A machine on which the floor does not fit is
-/// refused when the model opens ([`memory_refusal`]), so the floor here is
+/// refused when the model opens ([`refusal_before_load`]), so the floor here is
 /// only ever opened where it fits.
 ///
-/// The transient snapshot is counted at the full window, the most it can
-/// be: a snapshot covers the live positions only, so a shorter conversation
-/// costs less. At 48 GiB on the Unsloth file the window is 23,552: 34.94 GB
-/// resident (67.8%) and 45.62 GB with a snapshot (88.5%).
+/// The transient snapshots are counted at the full window, the most they
+/// can be: a snapshot covers the live positions only, so a shorter
+/// conversation costs less. At 48 GiB on the Unsloth file the window is
+/// 15,360: 31.23 GB resident (60.6%) and 45.16 GB with two snapshots
+/// (87.6%), where the peak share binds.
 pub(crate) fn default_window(
     ram: usize,
     file_len: u64,
@@ -459,16 +481,20 @@ pub(crate) fn default_window(
 
 /// Why a `window`-position session of a `file_len`-byte model does not fit
 /// in `ram`, or `None` when it does ([`positions_that_fit`]). `ram` of 0 or
-/// `usize::MAX` (unknown) never refuses.
-///
-/// The model opens at the window it is asked for, never below
-/// [`floor_window`] ([`crate::inklingbudget::window_refusal`] refuses a
-/// smaller one first), so this, checked at the floor, is what keeps a small
-/// Mac from copying the whole file into memory (the engine binds a file
-/// larger than the GPU's buffer limit by copying it) only to page or fail. The RAM it names is
-/// the least that passes both shares. The text is
+/// `usize::MAX` (unknown) never refuses. The RAM it names is the least that
+/// passes both shares; the text is
 /// [`crate::inklingbudget::memory_refusal`]'s, which the launch also prints
 /// before downloading a managed engine.
+///
+/// The open checks it at the window it opens ([`refusal_before_load`]):
+/// `-c` within the trained context, or with no `-c` the default window,
+/// which is the floor only where nothing larger fits. That is what keeps a
+/// small Mac from copying the whole file into memory (the engine binds a
+/// file larger than the GPU's buffer limit by copying it) only to page or
+/// fail, and an explicit `-c` from opening past the budget. The tests and
+/// the menu's agreement test call it with `usize` figures, as the open has
+/// them.
+#[cfg(test)]
 pub(crate) fn memory_refusal(
     ram: usize,
     file_len: u64,
@@ -479,6 +505,28 @@ pub(crate) fn memory_refusal(
         return None;
     }
     crate::inklingbudget::memory_refusal(ram as u64, file_len, per_position as u64, window as u64)
+}
+
+/// Why the open of a `cap`-position session of a model trained on
+/// `trained` is refused before the file is loaded, or `None`: a window below
+/// the floor, then one the RAM cannot hold at `cap.min(trained)`
+/// ([`crate::inklingbudget::open_refusal`]). `ram` of `usize::MAX`
+/// (unknown) checks only the window.
+pub(crate) fn refusal_before_load(
+    ram: usize,
+    file_len: u64,
+    per_position: usize,
+    cap: usize,
+    trained: usize,
+) -> Option<String> {
+    let ram = if ram == usize::MAX { 0 } else { ram as u64 };
+    crate::inklingbudget::open_refusal(
+        ram,
+        file_len,
+        per_position as u64,
+        cap as u64,
+        trained as u64,
+    )
 }
 
 /// The trained context, refusing 0: a window is never longer than it, and a
@@ -975,6 +1023,24 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?;
         let cfg = InklingConfig::from_header(&file.header)
             .map_err(|e| EngineError::new(e.to_string()))?;
+        let trained = trained_context(path, cfg.context_length)?;
+        // Before the load, which maps (or copies) the whole file: a window
+        // too small for the tools system prompt, then a window the RAM
+        // cannot hold. Off Metal the load refuses anyway.
+        if device.is_metal() {
+            let file_len = std::fs::metadata(path)
+                .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
+                .len();
+            if let Some(why) = refusal_before_load(
+                physical_memory(),
+                file_len,
+                bytes_per_position(&cfg),
+                cap,
+                trained,
+            ) {
+                return Err(EngineError::new(format!("{}: {why}", path.display())));
+            }
+        }
         let tok = InklingTokenizer::from_header(&file.header)
             .map_err(|e| EngineError::new(e.to_string()))?;
         let ids = ChatIds::resolve(|s| tok.control_id(s)).map_err(EngineError::new)?;
@@ -994,27 +1060,6 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             need(chat::MESSAGE_TOOL)?,
         ];
         need(chat::CONTENT_XML)?;
-        let trained = trained_context(path, cfg.context_length)?;
-        // Before the load, which maps (or copies) the whole file: a window
-        // too small for the tools system prompt, then a floor the RAM cannot
-        // hold. Off Metal the load refuses anyway.
-        if device.is_metal() {
-            let file_len = std::fs::metadata(path)
-                .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
-                .len();
-            if let Some(why) = crate::inklingbudget::window_refusal(cap as u64, trained as u64) {
-                return Err(EngineError::new(format!("{}: {why}", path.display())));
-            }
-            let window = floor_window(trained);
-            if let Some(why) = memory_refusal(
-                crate::nativeengine::physical_memory(),
-                file_len,
-                bytes_per_position(&cfg),
-                window,
-            ) {
-                return Err(EngineError::new(format!("{}: {why}", path.display())));
-            }
-        }
         let handle = S::load(path, device)?;
         let shared = Arc::new(InklingShared {
             handle,
@@ -1041,8 +1086,9 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
     /// allocated when the session opens, so the shared default (the whole
     /// context when it fits in half of RAM, else a third of RAM) would
     /// allocate tens of gigabytes at launch. A machine on which even the
-    /// floor does not fit is refused by [`NativeFamily::open`], which every
-    /// path reaches (`-c` skips the probe).
+    /// floor does not fit, and a `-c` the RAM cannot hold, are refused by
+    /// [`NativeFamily::open`], which every path reaches (`-c` skips the
+    /// probe).
     fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
         let file = GgufFile::open(path)
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?;
@@ -1053,12 +1099,7 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
             .len();
         let per = bytes_per_position(&cfg);
-        let window = default_window(
-            crate::nativeengine::physical_memory(),
-            file_len,
-            trained,
-            per,
-        );
+        let window = default_window(physical_memory(), file_len, trained, per);
         Ok((window, per))
     }
 
@@ -1183,6 +1224,16 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
     /// stanza, written as soon as its body is a whole call
     /// (`InklingTranslator::tool_bytes`), else when the block closes. Control
     /// ids add no text.
+    ///
+    /// A header the model writes before `<|content_text|>` or
+    /// `<|content_thinking|>` (the template writes one only before a tool
+    /// call's content marker) is dropped from the text and kept in the
+    /// recorded ids. The text form has no spelling for a header on a text
+    /// or reasoning block, so no translation could render back to those ids:
+    /// the KV keeps what the model wrote, and only a re-render from text
+    /// (a resume without KV, a compaction, a rollback) writes the block
+    /// without it, as it does for a string value that looks like a number
+    /// (`a_header_before_a_text_block_is_dropped_from_the_text_only`).
     fn translate(&self, tr: &mut InklingTranslator, id: u32, utf8: &mut Utf8Stream) -> String {
         let control = self.tok.is_control(id);
         let reader = tr.reader.get_or_insert_with(|| ReplyReader::new(self.ids));
@@ -1291,14 +1342,16 @@ impl InklingSeq for MetalSeq {
 
     /// `NativeEngine::open` picks Metal first on macOS and hands that candle
     /// device here; the engine builds its own Metal device per session, so
-    /// the candle one only proves that Metal exists. A CPU device is refused:
-    /// with no flag it means no Metal device was found, which is what the
-    /// error says; [`backend_refusal`] refuses `--cpu` by name before it
-    /// gets here (the launch checks it ahead of the download).
+    /// the candle one only proves that Metal exists. A CPU device is refused.
+    /// Through the launch it means no Metal device was found, since
+    /// [`backend_refusal`] refuses `--cpu` by name before it gets here; a
+    /// direct caller asking for the CPU (`InklingEngine::open` with
+    /// `Backend::Cpu`) gets the same refusal, so the text names both.
     fn load(path: &Path, device: &Device) -> Result<Arc<Self::Handle>, EngineError> {
         if !device.is_metal() {
             return Err(EngineError::new(format!(
-                "{NEEDS_METAL}: no Metal device was found, and it has no CPU or CUDA kernels yet"
+                "{NEEDS_METAL}: it was given the CPU (no Metal device was found, or the CPU was \
+                 asked for), and it has no CPU or CUDA kernels yet"
             )));
         }
         inkling_engine::InklingModel::open(path)
@@ -1392,7 +1445,8 @@ pub(crate) mod fake {
         };
         /// Calls seen, for assertions: ("feed", n), ("truncate", p),
         /// ("open", ctx), ("restore", n).
-        pub(crate) static LOG: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static LOG: RefCell<Vec<(&'static str, usize)>> =
+            const { RefCell::new(Vec::new()) };
     }
 
     /// How a scripted failure leaves the sequence.
@@ -2486,6 +2540,27 @@ mod family_tests {
         );
     }
 
+    /// A stray header before a text block: the text leaves it out, the
+    /// recorded ids keep it, and the text renders back to the block without
+    /// it. Pinned so the difference stays the documented one.
+    #[test]
+    fn a_header_before_a_text_block_is_dropped_from_the_text_only() {
+        let f = family();
+        let ids = f.encode(&[
+            Piece::Control(MESSAGE_MODEL),
+            Piece::Text("stray".into()),
+            Piece::Control(chat::CONTENT_TEXT),
+            Piece::Text("hello".into()),
+            Piece::Control(END_MESSAGE),
+        ]);
+        let (text, tr) = stream(&f, &ids);
+        assert_eq!(text, "hello");
+        assert!(f.reply_closing(&tr).is_empty());
+        let rendered = f.render(Kind::Assistant, &text, Some(Kind::User), true, 0);
+        assert_eq!(rendered, f.encode(&chat::text_block("hello")));
+        assert_ne!(rendered, ids, "the header has no text form");
+    }
+
     #[test]
     fn values_keep_their_json_type_through_the_text_form() {
         let args = vec![
@@ -2774,8 +2849,8 @@ mod family_tests {
         assert_eq!(text, format!("{READ_STANZA}x"));
     }
 
-    /// Task 8's real prompt through the family: every fenced line becomes
-    /// one declared tool (the family skips a line it cannot read, so a
+    /// The real Inkling tools prompt through the family: every fenced line
+    /// becomes one declared tool (the family skips a line it cannot read, so a
     /// mismatch with the builder would otherwise leave the model without
     /// tools and without a failure).
     #[test]
@@ -3679,21 +3754,23 @@ mod engine_tests {
     const TRAINED: usize = 1_048_576;
 
     /// The default window and whether the floor is refused, per RAM and
-    /// file. The floor needs 40.3 GiB under the 70% share on the Unsloth
-    /// file, 46.9 GiB on mainline; the engine menu (`enginefit`) dims the
-    /// rows below that with the same predicate (`inklingbudget`).
+    /// file. With two snapshot copies counted the floor needs 43.9 GiB on the
+    /// Unsloth file and 49.0 GiB on mainline; the engine menu (`enginefit`)
+    /// dims the rows below that with the same predicate (`inklingbudget`).
     #[test]
     fn the_default_window_and_the_refusal_per_machine() {
         // (RAM GiB, file, window when it opens, refused at the floor)
         let table = [
             (128, UNSLOTH, 32_768, false),
             (128, MAINLINE, 32_768, false),
-            (64, UNSLOTH, 32_768, false),
-            (64, MAINLINE, 32_768, false),
-            (52, UNSLOTH, 27_648, false),
-            (52, MAINLINE, 21_504, false),
-            (48, UNSLOTH, 23_552, false),
-            (48, MAINLINE, 14_336, false),
+            (96, UNSLOTH, 32_768, false),
+            (96, MAINLINE, 32_768, false),
+            (64, UNSLOTH, 26_624, false),
+            (64, MAINLINE, 23_552, false),
+            (52, UNSLOTH, 18_432, false),
+            (52, MAINLINE, 15_360, false),
+            (48, UNSLOTH, 15_360, false),
+            (48, MAINLINE, 0, true),
             (40, UNSLOTH, 0, true),
             (40, MAINLINE, 0, true),
             (36, UNSLOTH, 0, true),
@@ -3719,7 +3796,7 @@ mod engine_tests {
             assert!(memory_refusal(ram, file, PER, window).is_none());
             let (ram, w, per) = (ram as u64, window as u64, PER as u64);
             let resident = file + DENSE_UPLOAD_BYTES + w * per;
-            let peak = resident + snapshot_bytes(w, per);
+            let peak = resident + 2 * snapshot_bytes(w, per);
             assert!(
                 resident * 100 <= ram * RESIDENT_RAM_PERCENT,
                 "{gib} GiB, {file}: resident {resident} of {ram}"
@@ -3748,10 +3825,63 @@ mod engine_tests {
     fn the_refusal_names_what_is_needed_and_what_there_is() {
         let why = memory_refusal(24 * GIB, UNSLOTH, PER, 13_312).expect("refused");
         assert_eq!(
-            why,
-            "Inkling needs 40.3 GB of RAM for a 13312-token window (21.3 GB file, 1.3 GB dense \
-             upload, 5.6 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
+            Some(why),
+            crate::inklingbudget::memory_refusal(24 << 30, UNSLOTH, 453_120, 13_312)
         );
+    }
+
+    /// An explicit `-c` is checked at the window it opens, not at the floor:
+    /// on 48 GiB, `-c 32768` of the Unsloth file is refused with the memory
+    /// text at 32,768, while the default window (15,360) opens; a `-c` past
+    /// the trained context is checked at the trained context.
+    #[test]
+    fn an_explicit_window_above_what_fits_is_refused_before_the_load() {
+        let ram = 48 * GIB;
+        let default = default_window(ram, UNSLOTH, TRAINED, PER);
+        assert_eq!(default, 15_360);
+        assert_eq!(
+            refusal_before_load(ram, UNSLOTH, PER, default, TRAINED),
+            None
+        );
+        assert_eq!(
+            refusal_before_load(ram, UNSLOTH, PER, 32_768, TRAINED),
+            memory_refusal(ram, UNSLOTH, PER, 32_768)
+        );
+        assert!(memory_refusal(ram, UNSLOTH, PER, 32_768).is_some());
+        assert_eq!(refusal_before_load(ram, UNSLOTH, PER, 32_768, 15_360), None);
+        // unknown RAM checks the window alone
+        assert_eq!(
+            refusal_before_load(usize::MAX, UNSLOTH, PER, 1 << 20, TRAINED),
+            None
+        );
+        assert!(refusal_before_load(usize::MAX, UNSLOTH, PER, 8_192, TRAINED).is_some());
+    }
+
+    /// The figures the budget is sized from are the engine's own measured
+    /// snapshot size ([`inkling_engine::SNAPSHOT_FIXED_BYTES`], which
+    /// `crates/inkling-engine/tests/snapshot_real.rs` asserts on both files).
+    #[test]
+    fn the_budget_s_snapshot_size_is_the_engine_s() {
+        assert_eq!(
+            crate::inklingbudget::SNAPSHOT_FIXED_BYTES,
+            inkling_engine::SNAPSHOT_FIXED_BYTES as u64
+        );
+        assert_eq!(
+            snapshot_bytes(1, PER as u64) - snapshot_bytes(0, PER as u64),
+            inkling_engine::SNAPSHOT_BYTES_PER_POSITION as u64
+        );
+    }
+
+    /// On the CPU (the fake) the RAM refusal is not consulted, since the
+    /// Metal load refuses the CPU anyway: a 1 GiB machine opens the fake.
+    #[test]
+    fn the_ram_refusal_is_a_metal_check() {
+        RAM_FOR_TEST.with(|r| r.set(Some(GIB)));
+        let path = tiny_path();
+        let e = FakeEngine::open_on_cpu(&path, 256);
+        RAM_FOR_TEST.with(|r| r.set(None));
+        std::fs::remove_file(&path).ok();
+        assert!(e.is_ok());
     }
 
     #[test]
@@ -3782,6 +3912,31 @@ mod engine_tests {
         let e = InklingEngine::open(&p, 512, None);
         std::fs::remove_file(&p).ok(); // the open model keeps its mapping
         Some(e.unwrap())
+    }
+
+    /// A window the RAM cannot hold is refused inside the family's open, on
+    /// Metal, before the model loads, with the budget's text.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_open_refuses_a_window_the_ram_cannot_hold() {
+        if gemma_engine::Device::new_metal(0).is_err() {
+            eprintln!("SKIPPED: no Metal device");
+            return;
+        }
+        let p = temp_gguf("small-ram", &inkling_engine::testgguf::tiny_chat_model());
+        RAM_FOR_TEST.with(|r| r.set(Some(GIB)));
+        let res = InklingEngine::open(&p, 512, None);
+        RAM_FOR_TEST.with(|r| r.set(None));
+        let len = std::fs::metadata(&p).unwrap().len();
+        let cfg = InklingConfig::from_header(&GgufFile::open(&p).unwrap().header).unwrap();
+        std::fs::remove_file(&p).ok();
+        let Err(err) = res else {
+            panic!("1 GiB holds no Inkling session");
+        };
+        let want =
+            refusal_before_load(GIB, len, bytes_per_position(&cfg), 512, 512).expect("refused");
+        assert!(want.starts_with("Inkling needs "), "{want}");
+        assert!(err.to_string().ends_with(&want), "{err}");
     }
 
     /// A window below the floor is refused at open, on Metal, before the
@@ -4142,7 +4297,7 @@ mod real_tests {
         (p.calls().to_vec(), p.error().map(str::to_owned))
     }
 
-    /// The case the Task 8 review flagged: a model that writes its call as
+    /// The case a review flagged: a model that writes its call as
     /// answer text (`<|content_text|>`) instead of the native tool block.
     /// The translator passes answer text on as is, so a call spelled as the
     /// stanza the prompt shows is still read by the agent, and anything else
@@ -4278,7 +4433,7 @@ mod real_tests {
     /// the default is not bit-exact. A measurement: it asserts only that both ways end on the
     /// parent's tokens.
     #[test]
-    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; prints the U1 figures"]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; prints the side-pass figures"]
     fn unsloth_side_pass_cost_at_two_depths() {
         let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 16_384) else {
             return;
@@ -4324,8 +4479,12 @@ mod real_tests {
             let (after_sync, _, _) = say(&mut e, &follow, 64);
             let sync_ids = last_reply_spelled(&e).1;
             e.sync_to_prefix(&parent);
-            println!("U1 depth {depth}: greedy follow-up after set_kv:         {after_restore:?}");
-            println!("U1 depth {depth}: greedy follow-up after sync_to_prefix: {after_sync:?}");
+            println!(
+                "side pass depth {depth}: greedy follow-up after set_kv:         {after_restore:?}"
+            );
+            println!(
+                "side pass depth {depth}: greedy follow-up after sync_to_prefix: {after_sync:?}"
+            );
             // a measurement: the replayed state is not bit-exact, so the
             // recorded ids may part; the first index where they do is printed
             let first_diff = restore_ids
@@ -4335,13 +4494,13 @@ mod real_tests {
                 .or((restore_ids.len() != sync_ids.len())
                     .then(|| restore_ids.len().min(sync_ids.len())));
             println!(
-                "U1 depth {depth}: follow-up ids ({} / {}) {}",
+                "side pass depth {depth}: follow-up ids ({} / {}) {}",
                 restore_ids.len(),
                 sync_ids.len(),
                 first_diff.map_or_else(|| "EQUAL".to_owned(), |i| format!("DIFFER from id {i}"))
             );
             println!(
-                "U1 depth {depth}: snapshot {bytes} bytes, get_kv {get_s:.3} s + set_kv {set_s:.3} s = {:.3} s; sync_to_prefix {sync_s:.3} s; side pass {side_a:.2} s / {side_b:.2} s",
+                "side pass depth {depth}: snapshot {bytes} bytes, get_kv {get_s:.3} s + set_kv {set_s:.3} s = {:.3} s; sync_to_prefix {sync_s:.3} s; side pass {side_a:.2} s / {side_b:.2} s",
                 get_s + set_s
             );
         }

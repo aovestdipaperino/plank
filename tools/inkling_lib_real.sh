@@ -8,14 +8,14 @@
 # last run repeats the Unsloth two-turn test under PLANK_INKLING_EXACT=0 and
 # must log kv_truncates_exactly false, which checks only that the variable
 # switches the flag (it compares nothing between the two runs).
-# Logs: ${INKLING_B3_LOGS:-$HOME/.cache/inkling-b3}/lib-<label>/<test>.txt
+# Logs: ${INKLING_LOGS:-${XDG_CACHE_HOME:-$HOME/.cache}/inkling-logs}/lib-<label>/<test>.txt
 set -eu
 if [ $# -ne 1 ]; then
     echo "usage: $0 <label>" >&2
     exit 2
 fi
 label=$1
-out="${INKLING_B3_LOGS:-$HOME/.cache/inkling-b3}/lib-$label"
+out="${INKLING_LOGS:-${XDG_CACHE_HOME:-$HOME/.cache}/inkling-logs}/lib-$label"
 mkdir -p "$out"
 load=$(uptime | sed -E 's/.*load averages?: *([0-9.]+).*/\1/')
 case $(awk -v l="$load" 'BEGIN{print (l < 1.0) ? "q" : "n"}') in
@@ -55,7 +55,7 @@ for run in unsloth_a_call_written_as_answer_text unsloth_two_turns_reuse_the_fir
     elif [ -n "$flag" ] && ! grep -q "$flag" "$log"; then
         why="the log does not say $flag"
     fi
-    grep -E "SKIPPED|opened in|turn [12]|probe|get_kv|set_kv|after|recovery|RECOVERY|U1 depth|PLAIN-TEXT|TOOL CALL|PARSED|RESULT|reply [12]|test result" "$log" || true
+    grep -E "SKIPPED|opened in|turn [12]|probe|get_kv|set_kv|after|recovery|RECOVERY|side pass depth|PLAIN-TEXT|TOOL CALL|PARSED|RESULT|reply [12]|test result" "$log" || true
     if [ -n "$why" ]; then
         echo "FAILED ($why): see $log"
         fail=1

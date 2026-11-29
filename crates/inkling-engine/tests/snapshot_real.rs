@@ -44,6 +44,13 @@ fn round_trip(var: &str) {
          (K/V, token, checkpoints amortized), fixed {} bytes",
         at64 - 64 * per
     );
+    // the figures plank's memory budget is sized from
+    assert_eq!(per, inkling_engine::SNAPSHOT_BYTES_PER_POSITION, "{var}");
+    assert_eq!(
+        at64 - 64 * per,
+        inkling_engine::SNAPSHOT_FIXED_BYTES,
+        "{var}"
+    );
 
     a.prefill(&seq(60, 3)).unwrap();
     for t in [1001, 2002, 3003] {

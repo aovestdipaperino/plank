@@ -292,6 +292,7 @@ mod tests {
             metal_max_buffer: Some(48 << 30),
             gpu_memory: None,
             backend: None,
+            ctx: None,
         };
         let rows = evaluate(
             std::path::Path::new("/r"),
@@ -303,13 +304,15 @@ mod tests {
         );
         let at = |n: &str| rows.iter().position(|r| r.name == n).expect(n);
         let (a, b) = (at("inkling2-mini"), at("inkling2-mini-q8"));
+        // A build with the feature lacks the cap only off macOS.
+        let want = if cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
+            "needs macOS (Metal)"
+        } else {
+            "built without inkling"
+        };
         for i in [a, b] {
             assert!(!rows[i].selectable(), "{}", rows[i].name);
-            let label = state_label(&rows[i].fit);
-            assert!(
-                label == "needs macOS (Metal)" || label == "built without inkling",
-                "{label}"
-            );
+            assert_eq!(state_label(&rows[i].fit), want, "{}", rows[i].name);
         }
         // Not the initial cursor, even when named as the current engine.
         for current in [Some("inkling2-mini"), Some("inkling2-mini-q8"), None] {

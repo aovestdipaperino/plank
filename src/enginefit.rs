@@ -89,6 +89,10 @@ pub struct Machine {
     /// `None` for none. An engine with no kernels for it is dimmed, so the
     /// menu never downloads a model the open then refuses for the flag.
     pub backend: Option<crate::config::Backend>,
+    /// The explicit `-c` the launch was given, `None` for none. Inkling is
+    /// dimmed under one its open refuses (below its floor, or more than the
+    /// RAM holds), so the menu never downloads a model for a doomed window.
+    pub ctx: Option<u64>,
 }
 
 /// This machine, with downloads landing under `root`.
@@ -101,6 +105,7 @@ pub fn machine(root: &Path) -> Machine {
         metal_max_buffer: metal_max_buffer(),
         gpu_memory: gpu_memory_total(),
         backend: None,
+        ctx: None,
     }
 }
 
@@ -288,18 +293,33 @@ fn native_kv_reserve(entry: &EngineEntry) -> u64 {
         })
 }
 
-/// The RAM an Inkling engine needs at the smallest window it opens, or
-/// `None` when `ram` holds it: the engine's own rule
-/// (`inklingbudget::ram_shortfall`, which `inklingengine` refuses an open
-/// with), not the 80% rule of the other native families. The window is
-/// `inklingbudget::MIN_WINDOW` and a position costs the entry's
-/// `kvBytesPerToken` (the share of [`NATIVE_KV_RESERVE_BYTES`] when absent).
-fn inkling_ram_shortfall(entry: &EngineEntry, main_bytes: u64, ram: u64) -> Option<u64> {
+/// The window an Inkling open is checked at for RAM: the explicit `-c`
+/// (`ctx`, 0 or `None` for none), else `inklingbudget::MIN_WINDOW`, since
+/// with no `-c` the engine opens the default window, which fits wherever
+/// the floor does. The trained context is not known before the download;
+/// both shipped files are trained far past any window plank opens.
+fn inkling_window(ctx: Option<u64>) -> u64 {
+    ctx.filter(|&c| c > 0)
+        .unwrap_or(crate::inklingbudget::MIN_WINDOW)
+}
+
+/// The RAM an Inkling engine needs at the window it would open
+/// ([`inkling_window`]), or `None` when `ram` holds it: the engine's own
+/// rule (`inklingbudget::ram_shortfall`, which `inklingengine` refuses an
+/// open with), not the 80% rule of the other native families. A position
+/// costs the entry's `kvBytesPerToken` (the share of
+/// [`NATIVE_KV_RESERVE_BYTES`] when absent).
+fn inkling_ram_shortfall(
+    entry: &EngineEntry,
+    main_bytes: u64,
+    ram: u64,
+    ctx: Option<u64>,
+) -> Option<u64> {
     crate::inklingbudget::ram_shortfall(
         ram,
         main_bytes,
         inkling_per_position(entry),
-        crate::inklingbudget::MIN_WINDOW,
+        inkling_window(ctx),
     )
 }
 
@@ -315,15 +335,16 @@ fn inkling_per_position(entry: &EngineEntry) -> u64 {
 /// already on disk).
 ///
 /// The engine refuses an open the RAM cannot hold
-/// (`inklingengine::memory_refusal`), but only once the file exists, which
+/// (`inklingbudget::open_refusal`), but only once the file exists, which
 /// for a managed engine means after a 23-28 GB download. This is the same
 /// refusal, the same text, read from the catalog's byte count instead of
 /// the file, so the launch can refuse before `download::ensure_model`.
 /// `ctx` is the explicit `-c` (0 or less for none): one below
 /// `inklingbudget::MIN_WINDOW` is refused as too small for the tools
 /// system prompt (`inklingbudget::window_refusal`, the engine's own text,
-/// whatever the RAM), and otherwise the RAM is checked at the floor, the
-/// window the engine checks it at.
+/// whatever the RAM), and otherwise the RAM is checked at that `-c`, or at
+/// the floor with none, the window the engine checks it at
+/// (`inklingbudget::open_refusal`).
 #[must_use]
 pub fn inkling_refusal_before_download(
     sel: &crate::engines::Selection,
@@ -359,17 +380,13 @@ pub fn inkling_refusal_before_download_in(
     }
     let main = entry.files.get("main")?;
     // The trained context is not known before the download; both shipped
-    // files are trained far past the floor.
-    if let Some(c) = u64::try_from(ctx).ok().filter(|&c| c > 0)
-        && let Some(why) = crate::inklingbudget::window_refusal(c, u64::MAX)
-    {
-        return Some(why);
-    }
-    crate::inklingbudget::memory_refusal(
-        ram?,
+    // files are trained far past any window plank opens.
+    crate::inklingbudget::open_refusal(
+        ram.unwrap_or(0),
         main.bytes,
         inkling_per_position(entry),
-        crate::inklingbudget::MIN_WINDOW,
+        inkling_window(u64::try_from(ctx).ok()),
+        u64::MAX,
     )
 }
 
@@ -491,13 +508,19 @@ fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
 
 /// Why the Metal device cannot take an engine of `family`, or `None`: Inkling
 /// needs a device at all (on a Mac with none the entry is dimmed; for Flint
-/// the same case falls through to the open-time check), and both families
-/// need the main file, rounded up to whole pages, within `maxBufferLength`.
+/// the same case falls through to the open-time check), and Flint needs the
+/// main file, rounded up to whole pages, within `maxBufferLength`.
+///
+/// Inkling has no buffer rule: its engine binds a file larger than one
+/// Metal buffer by copying each tensor into a buffer of its own
+/// (`DevModel::new_copied`) instead of refusing, and its RAM rule already
+/// counts the whole file as resident, mapped or copied
+/// (`inklingbudget::positions_that_fit`), so the RAM check is the only one.
 fn metal_refusal(entry: &EngineEntry, family: Option<&str>, m: &Machine) -> Option<String> {
     if family == Some("inkling") && cfg!(target_os = "macos") && m.metal_max_buffer.is_none() {
         return Some("needs a Metal GPU".to_owned());
     }
-    if matches!(family, Some("flint" | "inkling"))
+    if family == Some("flint")
         && let (Some(lim), Some(main)) = (m.metal_max_buffer, entry.files.get("main"))
         && main.bytes.div_ceil(METAL_PAGE_BYTES) * METAL_PAGE_BYTES > lim
     {
@@ -508,6 +531,21 @@ fn metal_refusal(entry: &EngineEntry, family: Option<&str>, m: &Machine) -> Opti
         ));
     }
     None
+}
+
+/// Why the launch's flags rule Inkling out, before its RAM is looked at: a
+/// backend it has no kernels for, or an explicit `-c` below its floor.
+fn inkling_flag_refusal(m: &Machine) -> Option<String> {
+    if let Some(flag) = inkling_backend_flag(m.backend) {
+        return Some(format!("Metal only (drop {flag})"));
+    }
+    let c = m.ctx.filter(|&c| c > 0)?;
+    crate::inklingbudget::window_refusal(c, u64::MAX).map(|_| {
+        format!(
+            "-c {c} is below its {}-token floor",
+            crate::inklingbudget::MIN_WINDOW
+        )
+    })
 }
 
 fn fit_of(
@@ -553,18 +591,16 @@ fn fit_of(
         return Fit::Disabled { reason };
     }
     if family.as_deref() == Some("inkling")
-        && let Some(flag) = inkling_backend_flag(m.backend)
+        && let Some(reason) = inkling_flag_refusal(m)
     {
-        return Fit::Disabled {
-            reason: format!("Metal only (drop {flag})"),
-        };
+        return Fit::Disabled { reason };
     }
     if let Some(ram) = m.ram {
         let need = if family.as_deref() == Some("inkling") {
             entry
                 .files
                 .get("main")
-                .and_then(|f| inkling_ram_shortfall(entry, f.bytes, ram))
+                .and_then(|f| inkling_ram_shortfall(entry, f.bytes, ram, m.ctx))
         } else if native {
             entry.files.get("main").map(|f| {
                 f.bytes.saturating_add(native_kv_reserve(entry))
@@ -578,9 +614,14 @@ fn fit_of(
             Some(MIN_RAM_BYTES)
         };
         if let Some(need) = need.filter(|&n| ram < n) {
+            // An Inkling row checked at an explicit `-c` says so.
+            let window = m
+                .ctx
+                .filter(|&c| c > 0 && family.as_deref() == Some("inkling"))
+                .map_or_else(String::new, |c| format!(" for -c {c}"));
             return Fit::Disabled {
                 reason: format!(
-                    "needs {} GB RAM (this machine: {} GB)",
+                    "needs {} GB RAM{window} (this machine: {} GB)",
                     need_gb(need),
                     have_gb(ram)
                 ),
@@ -660,6 +701,7 @@ mod tests {
             metal_max_buffer: None,
             gpu_memory: None,
             backend: None,
+            ctx: None,
         }
     }
 
@@ -757,9 +799,9 @@ mod tests {
     fn inkling_needs_its_weights_the_floor_window_the_dense_upload_and_macos() {
         // The engine's rule (`inklingbudget`): the file, the 1.4e9 dense
         // upload and 13,312 positions of 453,120 bytes within 70% of RAM, and
-        // with a snapshot of them within 90%. The floor needs 40.3 GiB on the
-        // Unsloth file and 46.9 GiB on mainline, named rounded up.
-        for (name, short, enough) in [("inkling2-mini", 40, 41), ("inkling2-mini-q8", 46, 47)] {
+        // with two snapshots of them within 90%. The floor needs 43.9 GiB on
+        // the Unsloth file and 49.0 GiB on mainline, named rounded up.
+        for (name, short, enough) in [("inkling2-mini", 43, 44), ("inkling2-mini-q8", 48, 49)] {
             assert!(
                 offered(&fit_named(name, &inkling_machine(enough))),
                 "{name} at {enough} GiB"
@@ -789,11 +831,12 @@ mod tests {
                 }
             );
         }
+        // A buffer smaller than the file is no refusal: the engine copies
+        // the tensors into buffers of their own (`metal_refusal`), and the
+        // RAM rule already counts the whole file.
         m.metal_max_buffer = Some(16 << 30);
-        let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
-            panic!("offered with a 16 GiB buffer");
-        };
-        assert!(reason.contains("GPU buffer"), "{reason}");
+        assert!(offered(&fit_named("inkling2-mini", &m)));
+        assert!(offered(&fit_named("inkling2-mini-q8", &m)));
         // The Flint rule is untouched: no Metal device is no refusal there.
         let mut m = machine(Some(64), Some(500));
         m.metal_max_buffer = None;
@@ -893,6 +936,56 @@ mod tests {
         }
     }
 
+    /// An explicit `-c` dims Inkling where its open refuses that window:
+    /// below the floor whatever the RAM, and past what the RAM holds (on
+    /// 48 GiB the Unsloth file holds its 15,360 default, not 32,768); no
+    /// `-c`, or one that fits, leaves it offered, and other families ignore
+    /// it.
+    #[test]
+    fn inkling_is_dimmed_under_a_ctx_its_open_refuses() {
+        let mut m = inkling_machine(128);
+        m.ctx = Some(8_192);
+        for name in ["inkling2-mini", "inkling2-mini-q8"] {
+            assert_eq!(
+                fit_named(name, &m),
+                Fit::Disabled {
+                    reason: "-c 8192 is below its 13312-token floor".into()
+                },
+                "{name}"
+            );
+        }
+        let mut f = machine(Some(64), Some(500));
+        f.ctx = Some(8_192);
+        assert!(
+            flint_row(&f).selectable(),
+            "flint ignores the Inkling floor"
+        );
+        let mut m = inkling_machine(48);
+        for ctx in [None, Some(13_312), Some(15_360)] {
+            m.ctx = ctx;
+            assert!(offered(&fit_named("inkling2-mini", &m)), "{ctx:?}");
+        }
+        m.ctx = Some(32_768);
+        let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
+            panic!("-c 32768 offered on 48 GiB");
+        };
+        assert!(
+            reason.starts_with("needs ")
+                && reason.ends_with("GB RAM for -c 32768 (this machine: 48 GB)"),
+            "{reason}"
+        );
+        // the menu and the pre-download refusal agree on it
+        let (cat, sel) = inkling_selection("inkling2-mini");
+        for ctx in [13_312_i32, 15_360, 16_384, 32_768] {
+            m.ctx = Some(u64::try_from(ctx).unwrap());
+            assert_eq!(
+                offered(&fit_named("inkling2-mini", &m)),
+                inkling_refusal_before_download_in(&cat, &sel, m.ram, ctx).is_none(),
+                "-c {ctx}"
+            );
+        }
+    }
+
     /// The selection `--model inkling2-mini` resolves to on the fixture.
     fn inkling_selection(name: &str) -> (Catalog, crate::engines::Selection) {
         let cat = parse(INKLING, Layer::Published, &mut Vec::new()).expect("parses");
@@ -911,28 +1004,19 @@ mod tests {
             inkling_refusal_before_download_in(&cat, &sel, Some(gib * GIB), 0)
         };
         assert_eq!(
-            refused("inkling2-mini", 24).as_deref(),
-            Some(
-                "Inkling needs 40.3 GB of RAM for a 13312-token window (21.3 GB file, 1.3 GB \
-                 dense upload, 5.6 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
-            )
-        );
-        assert_eq!(
-            refused("inkling2-mini-q8", 24).as_deref(),
-            Some(
-                "Inkling needs 46.9 GB of RAM for a 13312-token window (25.9 GB file, 1.3 GB \
-                 dense upload, 5.6 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
-            )
+            refused("inkling2-mini", 24),
+            crate::inklingbudget::memory_refusal(24 * GIB, 22_867_451_616, 453_120, 13_312)
         );
         for (name, file, need) in [
-            ("inkling2-mini", 22_867_451_616_u64, "40.3"),
-            ("inkling2-mini-q8", 27_820_099_264, "46.9"),
+            ("inkling2-mini", 22_867_451_616_u64, "43.9"),
+            ("inkling2-mini-q8", 27_820_099_264, "49.0"),
         ] {
-            for gib in [24, 32, 36, 40] {
+            for gib in [24, 32, 36, 40, 43] {
                 let why = refused(name, gib).unwrap_or_else(|| panic!("{name} at {gib} GiB"));
                 assert!(
-                    why.starts_with(&format!("Inkling needs {need} GB of RAM"))
-                        && why.ends_with(&format!("this Mac has {gib}.0 GB")),
+                    why.starts_with(&format!(
+                        "Inkling needs {need} GiB of RAM for a 13312-token window"
+                    )) && why.ends_with(&format!("this Mac has {gib}.0 GiB")),
                     "{name} at {gib} GiB: {why}"
                 );
                 // The engine's refusal at open, from the same size, is the
@@ -953,6 +1037,11 @@ mod tests {
             }
             assert_eq!(refused(name, 64), None, "{name} at 64 GiB");
         }
+        assert_eq!(refused("inkling2-mini", 48), None, "Unsloth at 48 GiB");
+        assert!(
+            refused("inkling2-mini-q8", 48).is_some(),
+            "mainline at 48 GiB"
+        );
         // The shipped catalog's entries give the same verdicts.
         let shipped = parse(
             crate::engines::COMPILED_IN,
@@ -981,8 +1070,8 @@ mod tests {
     /// An explicit `-c` below the floor is refused before the download as
     /// too small, whatever the RAM (unknown included), with the text the
     /// engine refuses it with at open; a larger `-c` is checked for RAM at
-    /// the floor; unknown RAM, a bare path and another family never refuse
-    /// otherwise.
+    /// that `-c`, as the open checks it; unknown RAM, a bare path and
+    /// another family never refuse otherwise.
     #[test]
     fn the_pre_download_refusal_follows_ctx_and_stays_out_of_other_paths() {
         let (cat, sel) = inkling_selection("inkling2-mini");
@@ -1004,9 +1093,26 @@ mod tests {
             inkling_refusal_before_download_in(&cat, &sel, Some(128 * GIB), 13_312),
             None
         );
-        let at_floor = inkling_refusal_before_download_in(&cat, &sel, Some(24 * GIB), 1 << 20)
+        let huge = inkling_refusal_before_download_in(&cat, &sel, Some(24 * GIB), 1 << 20)
             .expect("refused");
-        assert!(at_floor.contains("for a 13312-token window"), "{at_floor}");
+        assert!(huge.contains("for a 1048576-token window"), "{huge}");
+        // 48 GiB holds the Unsloth file's 15,360-token default window, not
+        // an explicit 32,768: refused before the download, with the text the
+        // engine's open prints for the same `-c`.
+        let ram48 = Some(48 * GIB);
+        assert_eq!(
+            inkling_refusal_before_download_in(&cat, &sel, ram48, 0),
+            None
+        );
+        assert_eq!(
+            inkling_refusal_before_download_in(&cat, &sel, ram48, 15_360),
+            None
+        );
+        assert_eq!(
+            inkling_refusal_before_download_in(&cat, &sel, ram48, 32_768),
+            crate::inklingbudget::memory_refusal(48 * GIB, 22_867_451_616, 453_120, 32_768)
+        );
+        assert!(inkling_refusal_before_download_in(&cat, &sel, ram48, 32_768).is_some());
         assert_eq!(
             inkling_refusal_before_download_in(&cat, &sel, None, 0),
             None
@@ -1027,9 +1133,9 @@ mod tests {
     }
 
     /// The shipped catalog's Inkling byte counts give the thresholds the
-    /// engine's rule names: dimmed at 40 / 46 GiB, offered at 41 / 47.
+    /// engine's rule names: dimmed at 43 / 48 GiB, offered at 44 / 49.
     #[test]
-    fn the_shipped_inkling_entries_need_41_and_47_gib() {
+    fn the_shipped_inkling_entries_need_44_and_49_gib() {
         let cat = parse(
             crate::engines::COMPILED_IN,
             Layer::Published,
@@ -1047,7 +1153,7 @@ mod tests {
             );
             row(&rows, name).fit.clone()
         };
-        for (name, short, enough) in [("inkling2-mini", 40, 41), ("inkling2-mini-q8", 46, 47)] {
+        for (name, short, enough) in [("inkling2-mini", 43, 44), ("inkling2-mini-q8", 48, 49)] {
             assert!(offered(&fit(name, enough)), "{name} at {enough} GiB");
             assert_eq!(
                 fit(name, short),

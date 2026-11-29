@@ -281,11 +281,12 @@ impl OwnedSession {
     }
 
     /// The whole session as bytes for [`Self::restore`] (the `PLIK`
-    /// layout, `snapshot.rs`): on Inkling-2-Mini 453,124 bytes per position
-    /// (393,216 of f32 K/V, 59,904 of conv checkpoints, the token; an f16
-    /// cache's K/V travels as f32 too) plus 8,468,766 fixed (the position-0
-    /// checkpoint, the conv history at the position, the last logits),
-    /// measured by `tests/snapshot_real.rs` on both files.
+    /// layout, `snapshot.rs`): on Inkling-2-Mini
+    /// [`crate::SNAPSHOT_BYTES_PER_POSITION`] bytes per position (393,216 of
+    /// f32 K/V, 59,904 of conv checkpoints, the token; an f16 cache's K/V
+    /// travels as f32 too) plus [`crate::SNAPSHOT_FIXED_BYTES`] fixed (the
+    /// position-0 checkpoint, the conv history at the position, the last
+    /// logits), measured by `tests/snapshot_real.rs` on both files.
     ///
     /// # Errors
     /// A broken session, or a device read failure.

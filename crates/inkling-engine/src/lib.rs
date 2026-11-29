@@ -79,6 +79,19 @@ impl From<candle_core::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Bytes a position adds to a session snapshot (`api::OwnedSession::snapshot`,
+/// the `PLIK` layout) on Inkling-2-Mini: 393,216 of f32 K/V, 59,904 of conv
+/// checkpoints amortized over their 64-position interval, and the 4-byte
+/// token. Measured on both real files by `tests/snapshot_real.rs`, which
+/// asserts it.
+pub const SNAPSHOT_BYTES_PER_POSITION: usize = 453_124;
+
+/// A snapshot's bytes beside its positions on Inkling-2-Mini (the header and
+/// signature, the position-0 checkpoint, the conv history at the position
+/// and the last logits). Measured on both real files by
+/// `tests/snapshot_real.rs`, which asserts it.
+pub const SNAPSHOT_FIXED_BYTES: usize = 8_468_766;
+
 pub(crate) fn err(msg: impl Into<String>) -> Error {
     Error(msg.into())
 }

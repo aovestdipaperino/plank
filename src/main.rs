@@ -516,9 +516,15 @@ fn pick_engine_before_resolve(
     // and takes the cursor: picking it goes straight back to the wait.
     let downloading = plank::download::downloading_in(root, &catalog);
     // The backend flag dims an engine with no kernels for it (Inkling under
-    // `--cpu`/`--cuda`), so the pick never downloads a doomed model.
+    // `--cpu`/`--cuda`), and an explicit `-c` one whose open refuses that
+    // window (Inkling below its floor or past the RAM), so the pick never
+    // downloads a doomed model.
     let mut machine = plank::enginefit::machine(root);
     machine.backend = cfg.backend;
+    machine.ctx = cfg
+        .ctx_size_explicit
+        .then(|| u64::try_from(cfg.generation.ctx_size).ok())
+        .flatten();
     let rows = plank::enginefit::evaluate(
         root,
         &catalog,

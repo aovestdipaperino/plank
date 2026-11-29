@@ -14162,6 +14162,12 @@ impl Agent<'_> {
                 ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
             )]);
         }
+        if let Some(warning) = self.inkling_window_warning() {
+            log.push_spans(vec![ratatui::text::Span::styled(
+                warning,
+                ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
+            )]);
+        }
         // Only the echo stub has no model name, and it answers nothing useful.
         if self.engine.model_name().is_empty() {
             log.push_plain(String::new());
@@ -15746,6 +15752,33 @@ impl Agent<'_> {
     /// model actually generating.
     fn tool_syntax(&self) -> crate::sysprompt::ToolSyntax {
         crate::sysprompt::ToolSyntax::for_model_name(&self.engine.model_name())
+    }
+
+    /// Inkling only: a warning when this session's real system prompt (the
+    /// tools prompt plus the folder's session-start context) leaves its
+    /// window refusing every prompt or compacting every turn
+    /// (`inklingbudget::session_start_warning`). Its floor is sized for an
+    /// empty folder, and the engine cannot see the prompt when it opens.
+    fn inkling_window_warning(&self) -> Option<String> {
+        if self.tool_syntax() != crate::sysprompt::ToolSyntax::Inkling {
+            return None;
+        }
+        // What a fresh session starts with: the system prompt and the
+        // session-context messages (`push_session_context`), whatever a
+        // resumed transcript holds after them.
+        let context: Vec<Message> = [
+            self.context_content.stable_context(),
+            self.context_content.volatile_context(),
+        ]
+        .into_iter()
+        .filter(|c| !c.is_empty())
+        .map(Message::user)
+        .collect();
+        let prompt = render_messages(&self.system, &self.session.prefix, &context);
+        crate::inklingbudget::session_start_warning(
+            self.engine.ctx_size(),
+            self.engine.count_tokens(&prompt),
+        )
     }
 
     fn kv_tiers_for(&self, model: &str) -> Vec<crate::kvtier::TierSpec> {
@@ -23243,6 +23276,9 @@ fn run_plain_flow(
     // reading a line from stdin (issue #34).
     agent.tool_ctx.asker = Some(Box::new(StdinAsker { color: agent.color }));
     agent.warm_plain()?;
+    if let Some(warning) = agent.inkling_window_warning() {
+        eprintln!("plank: {warning}");
+    }
     // The plain mirror of the TUI banner's sandbox notice.
     if let Some(notice) = agent.tool_ctx.sandbox.startup_notice() {
         println!("plank: {notice}");
@@ -24292,6 +24328,9 @@ pub fn run_headless(
     // The notification mode is seeded (and kept live) by
     // `settings::install`/`reinstall`, not here — see their doc comments.
     agent.warm_plain()?;
+    if let Some(warning) = agent.inkling_window_warning() {
+        eprintln!("plank: {warning}");
+    }
     agent.fire_session_start("startup", &mut |w| eprintln!("{w}"));
     if let Some(prompt) = cfg.prompt.as_deref() {
         // `/init` is the one command this path understands. It is not text
@@ -25932,6 +25971,32 @@ mod tests {
             seen[1]
         );
         assert!(seen[1].contains("hi from file"), "{}", seen[1]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An Inkling session whose real system prompt does not work in its
+    /// window is warned at start; one with room, and any other family in
+    /// the same window, is not.
+    #[test]
+    fn an_inkling_session_is_warned_when_its_prompt_does_not_fit_the_window() {
+        let dir = scratch_dir("inkling-window-warning");
+        let cfg = test_cfg();
+        let warning = |model: &str, ctx: i32| {
+            let engine = ScriptedEngine {
+                model: Some(model.to_owned()),
+                ctx_override: Some(ctx),
+                ..ScriptedEngine::default()
+            };
+            test_agent(&dir, engine, &cfg).inkling_window_warning()
+        };
+        let small = warning("Inkling-2-Mini", 2_048).expect("warned");
+        assert!(
+            small.contains("of Inkling's 2048-token window")
+                && small.contains("every prompt will be refused"),
+            "{small}"
+        );
+        assert_eq!(warning("Inkling-2-Mini", 100_000), None);
+        assert_eq!(warning("Gemma 4 E4B", 2_048), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -5,7 +5,7 @@
 # call a tool. Headless (--ui console -p), release binary, in a scratch HOME so
 # the real ~/.plank is never touched.
 # Usage: tools/inkling_smoke.sh <model.gguf> [label]
-# Logs: ${INKLING_B3_LOGS:-$HOME/.cache/inkling-b3}/smoke-<label>/
+# Logs: ${INKLING_LOGS:-${XDG_CACHE_HOME:-$HOME/.cache}/inkling-logs}/smoke-<label>/
 # Each run's stderr is stamped with seconds since launch (<name>.err). The
 # script reports what happened; it exits non-zero only when the binary fails
 # or the disk runs low. Every launch also lists the KV blobs it left (the
@@ -31,7 +31,7 @@ label=${2:-run}
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin="$root/target/release/plank"
 [ -x "$bin" ] || { echo "build first: PLANK_NO_DS4=1 cargo build --release -p plank" >&2; exit 2; }
-out="${INKLING_B3_LOGS:-$HOME/.cache/inkling-b3}/smoke-$label"
+out="${INKLING_LOGS:-${XDG_CACHE_HOME:-$HOME/.cache}/inkling-logs}/smoke-$label"
 mkdir -p "$out"
 # A scratch home WITH .plank inside: without it a development build falls
 # back to the shared home and touches real user state.
