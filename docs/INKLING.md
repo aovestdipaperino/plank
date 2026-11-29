@@ -189,6 +189,22 @@ to the same stanza when it is the stanza or a native block and to no call when
 it is template JSON or prose. Whether the model always emits native blocks at
 the default effort is not known.
 
+Through the release binary (`tools/inkling_smoke.sh`, headless, plank's own
+settings, asked to read `notes.txt` and quote its second line), both files
+completed the round trip in every run at `d469b74` and `700ebab` (three on
+the Unsloth file, two on the mainline one), and the model did not always take
+the short path. The Unsloth file called
+`read` once and answered in two generate passes, reusing the whole prefix
+each time (6,421 then 6,501 tokens). The mainline file, in both of its runs,
+first ran `cat -A notes.txt`, a GNU-only flag that fails on macOS, said so,
+then called `read`, then ran `sed -n '2p' notes.txt | od -c | head` to check
+the bytes, and only then answered, correctly but with a stray trailing
+backtick. At `700ebab` its KV log shows four generate passes for the turn
+(three calls and the answer), each reusing everything before it except the
+new tool result, then two more passes on a 781-token longer prompt that
+`sync_to_prefix` trimmed back to the 6,873-token transcript afterwards: side
+passes after the turn, as the exactness flag intends.
+
 ## KV
 
 The session's K/V is not a prefix cache that drops rows. A truncation to a
@@ -220,9 +236,10 @@ rebuild from zero", not as a claim of bit-exactness. Per family the choice is:
 
 A truncation on Inkling restores a conv checkpoint and replays up to 64 tokens through the prefill kernels, so the state it leaves is within the Spec D truncation gates of the original (equal tokens on every gate so far) and is not bit-exact.
 
-The `PLANK_INKLING_EXACT=0` rerun in `tools/inkling_lib_real.sh` only flips
-`kv_truncates_exactly` and checks the replies are unchanged; the real
-snapshot-against-truncation comparison is the U1 side-pass test.
+The `PLANK_INKLING_EXACT=0` rerun in `tools/inkling_lib_real.sh` only checks
+that the variable flips `kv_truncates_exactly` (its log must say `false`); it
+compares nothing between the two runs. The snapshot-against-truncation
+comparison is the U1 side-pass test, measured below.
 
 `PLANK_INKLING_EXACT=0` (only the exact value `0`) makes the family report
 `false`: the agent then takes the snapshot discipline for side passes, which
@@ -237,7 +254,17 @@ Snapshots the flag does not gate: a tier checkpoint at launch, the session
 payload after `/save` and at exit, `/checkpoint` and the tail `/rollback`
 discards. None fires per turn.
 
-Measured figures: see Measurements.
+Measured (U1, `unsloth_side_pass_cost_at_two_depths`, Unsloth, both ways in
+one process, so one load label per run): at 2,002 tokens the two ways cost
+about the same, half a second each, and the faster one changed between runs;
+at 12,622 tokens the snapshot way was faster in both runs, by 0.29 s and
+0.44 s, at the price of a 5.73 GB host copy held during the pass (and 914 MB
+at 2,002). In every run the greedy follow-up after `sync_to_prefix` equalled
+the one after `set_kv` token for token (51 of 51 ids at 2,002, 64 of 64 at
+12,622), as it did on every Spec D truncation gate. The default stays `true`:
+the truncation is within the gates and not bit-exact, costs no extra memory,
+and its time is within half a second of the snapshot's at the depths
+measured. Figures and labels: see Measurements.
 
 ## Not in v1
 
@@ -263,15 +290,29 @@ the weights are memory-mapped. With no `-c`, the window comes from
 `inklingengine::default_window` (see Memory). The first launch in a home then
 says `· System prompt (will rebuild)` and `Updating system prompt cache...`
 and prefills the whole system prompt with the tools block, about 6,400
-tokens. That is the long wait: 83 s on the Unsloth file and 117 s on the
-mainline one in the smoke runs at `d469b74` (NOT QUIET, 1-minute load 2.03
-and 1.54). It writes a `sysprompt-<fingerprint>.kv_raw` checkpoint of about
-2.9 GB to `~/.plank/kvcache`. Every later launch restores the checkpoint
+tokens (6,421 by the engine's count). That is the long wait: 83.5 s on the
+Unsloth file and 116.8 s on the mainline one at `d469b74`, about 77 and 55
+tok/s (NOT QUIET, 1-minute load 2.03 and 1.54), and two to three times
+longer at `700ebab` on a machine under memory pressure (see Measurements).
+It writes a `sysprompt-<fingerprint>.kv_raw` checkpoint of 2,901,923,739
+bytes to `~/.plank/kvcache`. Every later launch restores the checkpoint
 instead, skips that line, and goes straight to `Updating session context...`:
-a one-word answer took 6.5 s in total there, against 1 min 30 s for the cold
-launch (Unsloth, NOT QUIET). Each launch also leaves a session KV blob of
-about the same size, even under `--no-session`, so the cache directory grows
-by about 3 GB a launch until its GC runs.
+a one-word answer took 6.5 s in total at `d469b74`, against 1 min 30 s for
+the cold launch (Unsloth, NOT QUIET). Each launch also leaves a session KV
+blob of about the same size (2.92 to 3.12 GB in the smoke runs), even under
+`--no-session`, so the cache directory grows by about 3 GB a launch until its
+GC runs.
+
+At `-c 8192` the tools system prompt leaves no room for any message: plank
+opens the model, then refuses even `hi` with `user message is too large for
+--ctx 8192`, because a prompt must fit in the window minus the compaction
+reserve (`compact::compact_reserve`: 1,024 + 64 + an eighth of the window)
+minus 128, which is 5,952 tokens at 8,192, against about 6,425 for the system
+prompt and `hi`. By that arithmetic the smallest window that accepts a short
+message is about 8,750. The `default_window` floor is 8,192, so a machine
+whose default lands on the floor (none of the RAM sizes in the Memory table
+does; a RAM size just above the refusal line would) gets a session that
+refuses every prompt, and so does an explicit `-c 8192`.
 
 A development build run where the real home must not be touched needs a
 scratch `HOME` with `.plank` already inside (`H=$(mktemp -d); mkdir
@@ -318,28 +359,167 @@ machine load as QUIET or NOT QUIET at the top. The engine's own gates are
 
 ## Measurements
 
-Figures from the real-file runs at `d632ca3` (Metal, 128 GiB machine), all
-NOT QUIET (1-minute load 2.26), so none is a speed claim and none may be
-compared with a QUIET figure:
+All on one 128 GiB Apple-silicon Mac, Metal, release builds. A figure is
+QUIET only when the 1-minute load stayed below about 1.0 from start to end;
+none here did, so every figure is NOT QUIET, labelled with the load sampled
+before and after its run, and none is a speed claim. Two more things the
+load does not show: from 10:44 on 2026-11-29, when it was first sampled, the
+machine had 20.0 to 20.6 GB of its 21.5 GB swap in use and 81 to 105 GB
+wired (down to 6 to 7 GB wired by 12:21, cause not traced; the interactive
+plank below had exited by then, and whether it held a model is not known),
+and another
+agent's cargo builds ran during the engine-alone runs. Two other processes
+sat stopped throughout (a `plank --model flint` and its `pt tune eval`
+parent, state T), and an interactive plank in another directory started at
+10:32, so it ran beside every `700ebab` smoke launch and the memory figures,
+but not beside the engine-alone runs or the `real_tests` run, which ended
+before it started. Rows from `d469b74` (Task 16) and `700ebab` (this branch's final
+code, measured 2026-11-29) are kept apart: the same launch took two to three
+times longer in the later runs, at a similar load, which points at the
+memory pressure, not at the code (the inference code did not change between
+them).
 
-| file | load label | prefill tok/s | decode tok/s | first text | reuse |
+### Prefill
+
+Measured directly: through plank, the stamped interval from `Updating system
+prompt cache...` to `Updating session context...` on a cold launch (it
+includes writing the 2.9 GB checkpoint, about a second of `get_kv` and the
+write); the engine alone, the `prefill N tok in S s` line of
+`examples/chat.rs --bench --ctx 8192` after its warm-up pass.
+
+| path | file | tokens | seconds | tok/s | commit, load (1-min, before / after) |
 |---|---|---|---|---|---|
-| Unsloth | NOT QUIET | not measured | 45.6 (turn 1), 49.7 (turn 2) | 6.49 s cold, 0.230 s turn 2 | probe 68/68 |
-| mainline | NOT QUIET | not measured | 51.2 (turn 1), 54.0 (turn 2) | 0.448 s, 0.180 s turn 2 | probe 79/79 |
+| plank, cold system prompt | Unsloth | 6,421 | 83.5 | 76.9 | `d469b74`, NOT QUIET 2.03 |
+| plank, cold system prompt | mainline | 6,421 | 116.8 | 55.0 | `d469b74`, NOT QUIET 1.54 |
+| plank, cold system prompt | Unsloth | 6,421 | 153.6 | 41.8 | `700ebab`, NOT QUIET 3.69 / 2.90 |
+| plank, cold system prompt | Unsloth | 6,421 | 267.7 | 24.0 | `700ebab`, NOT QUIET 3.44 / 6.39, swap full |
+| plank, cold system prompt | mainline | 6,421 | 298.0 | 21.5 | `700ebab`, NOT QUIET 2.90 / 3.87, swap full |
+| engine alone, one prefill | Unsloth | 7,051 | 169.9 | 41.5 | `700ebab`, NOT QUIET 10.52 / 12.49 |
+| engine alone, one prefill | mainline | 7,051 | 176.6 | 39.9 | `700ebab`, NOT QUIET 10.83 / 3.58 |
+| engine alone, 33-token prompt | Unsloth | 33 | 0.313 | 105.5 | `700ebab`, NOT QUIET 11.58 / 10.52 |
+| engine alone, 33-token prompt | mainline | 33 | 0.273 | 120.8 | `700ebab`, NOT QUIET 12.49 / 10.83 |
 
-Derived, not measured: a 6,379-token tool-round-trip session took 119.6 s in
-total, which puts cold prefill near 55 tok/s, about decode speed. If that
-holds, a first launch with the tools prompt may wait about two minutes before
-the first token. Task 17 owes a direct measurement and the final table.
+This replaces the earlier "about 55 tok/s, derived" (a 6,379-token
+tool-round-trip test took 119.6 s in total, decode included): prefill of a
+6,400-token prompt runs at a fraction of the short-prompt rate, from about 77
+tok/s (Unsloth) and 55 tok/s (mainline) on the less loaded machine down to
+21 to 42 tok/s under load and memory pressure, so the first launch in a home
+waits one and a half to five minutes before its first token. plank's adapter
+cost against the engine alone is not stated: no pair of runs shared a load
+label.
 
-Side-pass cost (U1, Unsloth, NOT QUIET), snapshot against truncation, with
-the follow-up greedy replies equal in both:
+### Decode and first text
 
-| depth | snapshot | get_kv + set_kv | sync_to_prefix |
+| path | file | decode tok/s | first text | load (1-min, before / after) |
+|---|---|---|---|---|
+| plank `real_tests` two turns | Unsloth | 38.86 turn 1, 30.84 turn 2 | 6.688 s cold, 0.330 s turn 2 | NOT QUIET 3.19 / 4.00 |
+| same, `PLANK_INKLING_EXACT=0` | Unsloth | 38.73, 36.51 | 0.437 s, 0.249 s | NOT QUIET 3.19 / 4.00 |
+| plank `real_tests` two turns | mainline | 40.88, 43.01 | 0.558 s, 0.235 s | NOT QUIET 3.19 / 4.00 |
+| engine alone, 289 steps | Unsloth | 28.14 | 0.315 s | NOT QUIET 11.58 / 10.52 |
+| engine alone, 289 steps | mainline | 31.32 | 0.275 s | NOT QUIET 12.49 / 10.83 |
+| engine alone, 127 steps after 7,051 | Unsloth / mainline | 25.46 / 30.36 | | NOT QUIET 10.52 / 12.49 (Unsloth), 10.83 / 3.58 (mainline) |
+
+Earlier, at `d632ca3` (NOT QUIET 2.26): Unsloth 45.6 and 49.7, mainline 51.2
+and 54.0. Again no ratio: plank's figures were taken at a load of 3 to 4 and
+the engine's at 10 to 12, which is why plank looks faster than the engine
+under it here.
+
+### End to end (`tools/inkling_smoke.sh`, `-c 16384`)
+
+| launch | file | wall | generate line | max RSS | peak footprint | commit, load |
+|---|---|---|---|---|---|---|
+| cold (prefills the system prompt) | Unsloth | 1:30 | `prompt=6435 live=6421 reused=6421` | 17.4 GB | 30.9 GB | `d469b74`, NOT QUIET 2.03 |
+| with checkpoint | Unsloth | 6.5 s | same | | | `d469b74`, NOT QUIET 2.03 |
+| cold | mainline | 2:02 | same | 15.5 GB | 24.3 GB | `d469b74`, NOT QUIET 1.54 |
+| with checkpoint | mainline | 6.2 s | same | | | `d469b74`, NOT QUIET 1.54 |
+| cold | Unsloth | 2:45 / 4:49 | same | 12.1 / 8.6 GB | 31.1 / 29.7 GB | `700ebab`, NOT QUIET 3.69 / 3.44 at start |
+| with checkpoint | Unsloth | 21.3 s / 20.9 s | same | 12.6 / 12.7 GB | 17.1 / 19.2 GB | `700ebab`, same runs |
+| tool round trip | Unsloth | 37.7 s / 34.2 s | `6445/6421/6421`, `6529/6501/6501` | 11.8 / 11.9 GB | 18.7 / 21.7 GB | `700ebab`, same runs |
+| cold | mainline | 5:23 | same | 7.8 GB | 20.0 GB | `700ebab`, NOT QUIET 2.90 / 3.87 |
+| with checkpoint | mainline | 29.1 s | same | 11.0 GB | 16.3 GB | `700ebab`, same run |
+| tool round trip | mainline | 3:29 | six passes, each reusing all but the new tool result | 11.2 GB | 18.1 GB | `700ebab`, same run |
+
+Wall is plank's own `total time`. The cold launch's generate line shows full
+reuse too, because every launch warms the system prompt before its first
+generate; the checkpoint shows only as the missing `Updating system prompt
+cache...` line, which both second launches lacked.
+
+On disk, per smoke run: the system-prompt checkpoint was 2,901,923,739 bytes
+(Unsloth) and 2,901,923,740 (mainline), and each session payload 2.92 to
+3.12 GB (2,947,341,306 bytes after the cold Unsloth launch, 3,121,343,771
+after the mainline tool run), against a default `kvcache.maxBytes` of 20 GiB.
+
+### Memory at open (U4)
+
+Checkpoint-restored launches of the Unsloth file in one scratch home
+(`700ebab`, NOT QUIET 3.44 / 6.39, swap full):
+
+| `-c` | K/V allocated | max RSS | peak footprint |
 |---|---|---|---|
-| 2,002 tokens | 914,544,981 B | 0.575 s | 0.420 s |
-| 12,622 tokens | 5,726,962,805 B | 1.974 s | 2.202 s |
+| 8,192 | 3.2 GB | 12.9 GB (12.3 GB in an earlier run) | 18.2 GB (15.4 GB earlier) |
+| 16,384 | 6.4 GB | 12.7 GB | 19.2 GB |
+| 32,768 | 12.9 GB | 13.0 GB | 24.0 GB |
 
-Still owed by Task 17 (placeholders): QUIET prefill and decode through plank,
-launch time with and without the system-prompt checkpoint, and resident memory
-at 8,192 and 32,768 positions.
+The 8,192 launches opened the model and were then refused (see Running it),
+so they count for memory only. All of these restored the same checkpoint of
+about 6,400 positions, so K/V pages committed only when written would add
+nothing between them. From 8,192 to 32,768 the K/V allocation grows by 9.7
+GB and the peak footprint by 5.8 GB (or 8.6 GB against the earlier 8,192
+sample): most of the allocation is charged to the process at open, whether
+or not it is written. The resident size does not follow it, and is no guide
+here: these are single samples on a machine whose pager was squeezing every
+process (the same cold launch's max RSS read 17.4, 12.1 and 8.6 GB in three
+runs while its peak footprint held at 29.7 to 31.1 GB), so read them within
+2 to 3 GB.
+
+### Side passes and truncation (U1)
+
+`unsloth_side_pass_cost_at_two_depths`, both ways in one process:
+
+| depth | snapshot | get_kv + set_kv | sync_to_prefix | follow-up | run, load |
+|---|---|---|---|---|---|
+| 2,002 tokens | 914,544,981 B | 0.440 + 0.098 = 0.538 s | 0.403 s | ids 51/51 equal | `B3-13b`, NOT QUIET 1.73 at start |
+| 12,622 tokens | 5,726,962,805 B | 1.313 + 0.672 = 1.985 s | 2.272 s | ids 64/64 equal | `B3-13b`, same |
+| 2,002 tokens | 914,544,981 B | 0.408 + 0.100 = 0.508 s | 0.576 s | ids 51/51 equal | `B3-final` (`700ebab`), NOT QUIET 3.19 / 4.00 |
+| 12,622 tokens | 5,726,962,805 B | 1.218 + 0.474 = 1.692 s | 2.130 s | ids 64/64 equal | `B3-final`, same |
+
+At 2,002 tokens the two are a tie (each was faster in one run); at 12,622
+the snapshot way was faster in both, by 0.29 s and 0.44 s, for a 5.73 GB
+copy. Truncation in the snapshot test (`B3-final`): the turn after a
+divergence, truncated from 85 to 25 tokens, took 2.357 s including its generated
+reply (1.551 s in `B3-13b`); `get_kv` at 85 tokens 45,726,321 bytes in 0.171 s,
+`set_kv` 0.011 s.
+
+### What the default build pays for Inkling
+
+The feature is on by default, so its cost falls on every build. Clean
+`PLANK_NO_DS4=1 cargo build --release --locked` in fresh target directories,
+with the defaults and with the defaults minus `inkling` (`--no-default-features
+--features use_obscura,builtin_editor,docparse,images,plugins,gemma,flint`),
+the user's `kache` rustc wrapper switched off (`RUSTC_WRAPPER=` and
+`CARGO_BUILD_RUSTC_WRAPPER=`) so nothing came from a compile cache, at
+`700ebab`, 2026-11-29, on battery power, two pairs run back to back:
+
+| build | order | wall | user + sys CPU | binary | load (1-min, before / after) |
+|---|---|---|---|---|---|
+| with `inkling` | pair 1, first | 109.5 s | 1,337 + 77 s | 169,106,096 B | NOT QUIET 7.61 / 14.24 |
+| without | pair 1, second | 127.0 s | 1,500 + 87 s | 166,944,992 B | NOT QUIET 14.24 / 16.93 |
+| without | pair 2, first | 120.9 s | 1,530 + 89 s | 166,944,992 B | NOT QUIET 13.40 / 15.34 |
+| with `inkling` | pair 2, second | 149.8 s | 1,656 + 103 s | 169,106,096 B | NOT QUIET 15.34 / 19.23 |
+
+The binary grows by 2,161,104 bytes (2.1 MiB, 1.3%) with the feature. The
+build time difference is not measured in any useful sense: in each pair the
+second build was the slower one, by 17 s and 29 s, whichever it was, so the
+order and the rising load (the builds' own and others') outweigh whatever
+`inkling-engine` adds. With the wrapper on, the same two builds took 109.2 s
+and 94.7 s, and their binaries were 33,024 bytes smaller each (169,073,072
+and 166,911,968 bytes; the cause of that difference was not traced).
+
+Linux: `PLANK_NO_DS4=1 cargo check --target x86_64-unknown-linux-gnu` with the
+default features does not get past the C build scripts on this Mac (`ring`,
+`aws-lc-sys`, `libz-sys`, the `tree-sitter` grammars need
+`x86_64-linux-gnu-gcc`), and neither does `--no-default-features --features
+gemma,flint,inkling`, since `ring` is not optional. `inkling-engine` alone
+checks for Linux (`cargo check -p inkling-engine --features candle --target
+x86_64-unknown-linux-gnu`). The full default Linux build is proven only by
+CI's Linux job.

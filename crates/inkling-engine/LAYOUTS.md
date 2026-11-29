@@ -2160,6 +2160,14 @@ Checked after each engine-crate task with `spec_d_gates.sh <label> all`, whose
 figure lines `spec_c_figdiff.sh` compares with the reference run: 14 of 14
 figure lines equal at the B0 baseline and after the snapshot work (labels
 `B0-base`, `B3-T3`, `B3-T3b`), all NOT QUIET (load 3 to 10), so no speed is
-claimed from them. The gates after the whole of B3, with the three lib
-digests (`5f5e9e6a04634517`, `64afce22a4a0d325`, `2c862b93ea2b90cf`), are
-owed by Task 17 and not recorded here yet.
+claimed from them. After the whole of B3 (label `B3-final`, at `700ebab`,
+2026-11-29): `spec_d_gates.sh B3-final all` 14 of 14 ok, exit 0, each of the
+14 logs saying one test passed, and `spec_c_figdiff.sh` against
+`gates-C0-base`: `figure lines equal`. The three lib digests (f32
+`5f5e9e6a04634517`, q8_0 `64afce22a4a0d325`, prefill-then-decode
+`2c862b93ea2b90cf`) are the constants `metalbackend.rs` asserts, and
+`cargo test -p inkling-engine --features candle --lib` passed on the same tree
+(314 passed, 1 ignored), so they are unchanged. NOT QUIET (1-minute load 5.72
+at the start, 2.23 at the end); the run also crossed a switch from AC to
+battery and a system sleep, so its timings mean nothing, and the figure diff
+masks them anyway.
