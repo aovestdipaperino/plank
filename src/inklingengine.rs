@@ -332,6 +332,11 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
         self.feed(&[tok])
     }
 
+    /// What `Engine::get_kv` captures: one `Vec<u8>` of every live position
+    /// (453,124 bytes each on the real shape, 14.86 GB at 32,768, plus 8.5 MB
+    /// fixed), held beside the resident state until the caller drops it.
+    /// [`default_window`] sizes the window so the two fit together
+    /// ([`SNAPSHOT_PEAK_RAM_PERCENT`]); the format is unchanged.
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
         let seq = self.seq.as_ref().ok_or_else(|| {
             EngineError::new("inkling: no session to snapshot (reopening it failed)")
@@ -413,24 +418,153 @@ pub(crate) const DEFAULT_CTX_CAP: usize = 32_768;
 /// Unsloth file, 0.7 GB on mainline), rounded up.
 pub(crate) const DENSE_UPLOAD_BYTES: u64 = 1_400_000_000;
 
-/// The window `probe` reports: what fits in 80% of `ram` beside the file
-/// and the dense upload, in whole 1024-token steps, at least
-/// `enginefit::NATIVE_MIN_CTX` and at most [`DEFAULT_CTX_CAP`] and the
-/// trained context. `ram` of 0 or `usize::MAX` (unknown) gives the floor.
+/// The share of RAM the resident state may take: the mapped file, the
+/// [`DENSE_UPLOAD_BYTES`] and the K/V plus checkpoints of every position.
+///
+/// All of it is GPU memory, and Metal caps a process's GPU working set at
+/// the device's `recommendedMaxWorkingSetSize`, about two thirds of RAM on
+/// the smaller Apple Silicon machines and three quarters on the larger ones.
+/// The engine's own check (`metalbackend::check_kv_fits`) compares the K/V
+/// alone against it, so a window sized from a larger share of RAM opens and
+/// then pages or fails on the GPU. 70% sits between the two caps; the
+/// constant is used instead of a query because the default window is sized
+/// before any Metal device exists.
+pub(crate) const RESIDENT_RAM_PERCENT: u64 = 70;
+
+/// The share of RAM the resident state plus one snapshot of a full window
+/// may take ([`snapshot_bytes`]).
+///
+/// `Engine::get_kv` copies the whole live state into one `Vec<u8>`
+/// (`OwnedSession::snapshot`), 453,124 bytes a position on the real shape,
+/// beside the resident copy. With the exactness flag on (the default) it is
+/// not taken for fork snapshots, ladder rungs or memory prefills, but it is
+/// at every turn end that moved the transcript (the session payload), at
+/// exit, `/save`, a checkpoint, a rollback and a GPU yield, so a full window
+/// pays it every turn. Under [`RESIDENT_RAM_PERCENT`] alone the peak reaches
+/// 96.6% of RAM where 32,768 positions first fit (52 GiB on the Unsloth
+/// file: 39.12 GB resident + 14.86 GB snapshot of 55.88 GB); 90% leaves the
+/// system a tenth of RAM during the copy.
+pub(crate) const SNAPSHOT_PEAK_RAM_PERCENT: u64 = 90;
+
+/// A snapshot's bytes beside each position's state: its token id.
+const SNAPSHOT_TOKEN_BYTES: u64 = 4;
+
+/// A snapshot's fixed bytes on the real shape (header and the recurrent
+/// state that does not grow with the window).
+const SNAPSHOT_FIXED_BYTES: u64 = 8_468_696;
+
+/// The bytes of a snapshot of `positions` positions of `per_position` bytes.
+fn snapshot_bytes(positions: u64, per_position: u64) -> u64 {
+    positions
+        .saturating_mul(per_position.saturating_add(SNAPSHOT_TOKEN_BYTES))
+        .saturating_add(SNAPSHOT_FIXED_BYTES)
+}
+
+/// The most positions `ram` holds beside the file: the resident state within
+/// [`RESIDENT_RAM_PERCENT`], and the resident state plus a snapshot of every
+/// position within [`SNAPSHOT_PEAK_RAM_PERCENT`].
+fn positions_that_fit(ram: u64, file_len: u64, per_position: u64) -> u64 {
+    if per_position == 0 {
+        return u64::MAX;
+    }
+    let base = file_len.saturating_add(DENSE_UPLOAD_BYTES);
+    let resident = (ram / 100 * RESIDENT_RAM_PERCENT).saturating_sub(base) / per_position;
+    let peak = (ram / 100 * SNAPSHOT_PEAK_RAM_PERCENT)
+        .saturating_sub(base.saturating_add(snapshot_bytes(0, per_position)))
+        / per_position
+            .saturating_mul(2)
+            .saturating_add(SNAPSHOT_TOKEN_BYTES);
+    resident.min(peak)
+}
+
+/// The smallest window Inkling opens by default: `enginefit::NATIVE_MIN_CTX`,
+/// or the trained context when shorter, and never 0.
+fn floor_window(trained: usize) -> usize {
+    crate::enginefit::NATIVE_MIN_CTX.min(trained).max(1)
+}
+
+/// The window `probe` reports: the positions that fit ([`RESIDENT_RAM_PERCENT`]
+/// and [`SNAPSHOT_PEAK_RAM_PERCENT`]) beside the file and the dense upload,
+/// in whole 1024-token steps, at least [`floor_window`] and at most
+/// [`DEFAULT_CTX_CAP`] and the trained context. `ram` of 0 or `usize::MAX`
+/// (unknown) gives the floor. A machine on which the floor does not fit is
+/// refused when the model opens ([`memory_refusal`]), so the floor here is
+/// only ever opened where it fits.
+///
+/// The transient snapshot is counted at the full window, the most it can
+/// be: a snapshot covers the live positions only, so a shorter conversation
+/// costs less. At 48 GiB on the Unsloth file the window is 23,552: 34.94 GB
+/// resident (67.8%) and 45.62 GB with a snapshot (88.5%).
 pub(crate) fn default_window(
     ram: usize,
     file_len: u64,
     trained: usize,
     per_position: usize,
 ) -> usize {
-    let floor = crate::enginefit::NATIVE_MIN_CTX.min(trained);
+    let floor = floor_window(trained);
     if ram == 0 || ram == usize::MAX || per_position == 0 {
         return floor;
     }
-    let budget =
-        (ram as u64 / 100 * 80).saturating_sub(file_len.saturating_add(DENSE_UPLOAD_BYTES));
-    let fits = usize::try_from(budget / per_position as u64).unwrap_or(usize::MAX) / 1024 * 1024;
+    let fits = positions_that_fit(ram as u64, file_len, per_position as u64);
+    let fits = usize::try_from(fits).unwrap_or(usize::MAX) / 1024 * 1024;
     fits.clamp(floor, DEFAULT_CTX_CAP.min(trained).max(floor))
+}
+
+/// Gigabytes (2^30 bytes) with one decimal, for the refusal message.
+#[allow(clippy::cast_precision_loss)]
+fn gb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
+}
+
+/// Why a `window`-position session of a `file_len`-byte model does not fit
+/// in `ram`, or `None` when it does ([`positions_that_fit`]). `ram` of 0 or
+/// `usize::MAX` (unknown) never refuses.
+///
+/// The model opens at the window it is asked for or [`floor_window`],
+/// whichever is smaller, so this is what keeps a small Mac from copying the
+/// whole file into memory (the engine binds a file larger than the GPU's
+/// buffer limit by copying it) only to page or fail. The RAM it names is
+/// the least that passes both shares.
+pub(crate) fn memory_refusal(
+    ram: usize,
+    file_len: u64,
+    per_position: usize,
+    window: usize,
+) -> Option<String> {
+    if ram == 0 || ram == usize::MAX {
+        return None;
+    }
+    let (ram, per, w) = (ram as u64, per_position as u64, window as u64);
+    if positions_that_fit(ram, file_len, per) >= w {
+        return None;
+    }
+    let base = file_len.saturating_add(DENSE_UPLOAD_BYTES);
+    let resident = base.saturating_add(w.saturating_mul(per));
+    let peak = resident.saturating_add(snapshot_bytes(w, per));
+    let need = (resident.div_ceil(RESIDENT_RAM_PERCENT))
+        .max(peak.div_ceil(SNAPSHOT_PEAK_RAM_PERCENT))
+        .saturating_mul(100);
+    Some(format!(
+        "Inkling needs {} GB of RAM for a {window}-token window ({} GB file, {} GB dense \
+         upload, {} GB of K/V, kept within {RESIDENT_RAM_PERCENT}% of RAM); this Mac has {} GB",
+        gb(need),
+        gb(file_len),
+        gb(DENSE_UPLOAD_BYTES),
+        gb(w.saturating_mul(per)),
+        gb(ram)
+    ))
+}
+
+/// The trained context, refusing 0: a window is never longer than it, and a
+/// 0-token session cannot hold a prompt.
+fn trained_context(path: &Path, context_length: usize) -> Result<usize, EngineError> {
+    if context_length == 0 {
+        return Err(EngineError::new(format!(
+            "{}: the model's context_length is 0",
+            path.display()
+        )));
+    }
+    Ok(context_length)
 }
 
 /// [`Engine::kv_truncates_exactly`](crate::engine::Engine::kv_truncates_exactly)
@@ -934,10 +1068,27 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             need(chat::MESSAGE_TOOL)?,
         ];
         need(chat::CONTENT_XML)?;
+        let trained = trained_context(path, cfg.context_length)?;
+        // Before the load, which maps (or copies) the whole file. Off Metal
+        // the load refuses anyway.
+        if device.is_metal() {
+            let file_len = std::fs::metadata(path)
+                .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
+                .len();
+            let window = cap.min(floor_window(trained));
+            if let Some(why) = memory_refusal(
+                crate::nativeengine::physical_memory(),
+                file_len,
+                bytes_per_position(&cfg),
+                window,
+            ) {
+                return Err(EngineError::new(format!("{}: {why}", path.display())));
+            }
+        }
         let handle = S::load(path, device)?;
         let shared = Arc::new(InklingShared {
             handle,
-            ctx: cap.min(cfg.context_length).max(1),
+            ctx: cap.min(trained).max(1),
             bytes_per_position: bytes_per_position(&cfg),
         });
         let family = Self {
@@ -959,12 +1110,15 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
     /// The window is [`default_window`], not the trained context: the K/V is
     /// allocated when the session opens, so the shared default (the whole
     /// context when it fits in half of RAM, else a third of RAM) would
-    /// allocate tens of gigabytes at launch.
+    /// allocate tens of gigabytes at launch. A machine on which even the
+    /// floor does not fit is refused by [`NativeFamily::open`], which every
+    /// path reaches (`-c` skips the probe).
     fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
         let file = GgufFile::open(path)
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?;
         let cfg = InklingConfig::from_header(&file.header)
             .map_err(|e| EngineError::new(e.to_string()))?;
+        let trained = trained_context(path, cfg.context_length)?;
         let file_len = std::fs::metadata(path)
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
             .len();
@@ -972,7 +1126,7 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         let window = default_window(
             crate::nativeengine::physical_memory(),
             file_len,
-            cfg.context_length,
+            trained,
             per,
         );
         Ok((window, per))
@@ -1207,12 +1361,14 @@ impl InklingSeq for MetalSeq {
 
     /// `NativeEngine::open` picks Metal first on macOS and hands that candle
     /// device here; the engine builds its own Metal device per session, so
-    /// the candle one only proves that Metal exists. `--cpu` arrives with a
-    /// CPU device and is refused.
+    /// the candle one only proves that Metal exists. A CPU device is refused:
+    /// with no flag it means no Metal device was found, which is what the
+    /// error says; [`open_engine`] refuses `--cpu` by name before it gets
+    /// here.
     fn load(path: &Path, device: &Device) -> Result<Arc<Self::Handle>, EngineError> {
         if !device.is_metal() {
             return Err(EngineError::new(format!(
-                "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop --cpu)"
+                "{NEEDS_METAL}: no Metal device was found, and it has no CPU or CUDA kernels yet"
             )));
         }
         inkling_engine::InklingModel::open(path)
@@ -1262,8 +1418,8 @@ impl InklingSeq for MetalSeq {
 pub type InklingEngine = crate::nativeengine::NativeEngine<InklingFamily<MetalSeq>>;
 
 /// Opens an Inkling GGUF behind [`Engine`](crate::engine::Engine). On macOS
-/// this is [`InklingEngine::open`], with `--cuda` and a missing Metal device
-/// reported as [`NEEDS_METAL`]; anywhere else the engine's Metal half is not
+/// this is [`InklingEngine::open`], with `--cuda`, `--cpu` and a missing Metal
+/// device reported as [`NEEDS_METAL`] (the flag named when one was given); anywhere else the engine's Metal half is not
 /// compiled, and this is the error instead of a link failure.
 ///
 /// # Errors
@@ -1276,9 +1432,14 @@ pub fn open_engine(
 ) -> Result<Box<dyn crate::engine::Engine>, EngineError> {
     #[cfg(target_os = "macos")]
     {
-        if backend == Some(crate::config::Backend::Cuda) {
+        let flag = match backend {
+            Some(crate::config::Backend::Cuda) => Some("--cuda"),
+            Some(crate::config::Backend::Cpu) => Some("--cpu"),
+            _ => None,
+        };
+        if let Some(flag) = flag {
             return Err(EngineError::new(format!(
-                "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop --cuda)"
+                "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop {flag})"
             )));
         }
         InklingEngine::open(path, ctx, backend)
@@ -3598,21 +3759,100 @@ mod engine_tests {
         assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
     }
 
+    const GIB: usize = 1 << 30;
+    const UNSLOTH: u64 = 22_867_451_616;
+    const MAINLINE: u64 = 27_820_099_264;
+    const PER: usize = 453_120;
+    const TRAINED: usize = 1_048_576;
+
+    /// The default window and whether the floor is refused, per RAM and
+    /// file. 36 GiB on the Unsloth file is refused here although the engine
+    /// menu (`enginefit`, 80% of RAM) offers it from about 33 GiB: the floor
+    /// needs 37.2 GiB under the 70% share, mainline 43.8 GiB.
     #[test]
-    fn the_default_window_leaves_room_for_the_weights() {
-        const GIB: usize = 1 << 30;
-        let (file, per, trained) = (22_867_451_616_u64, 453_120, 1_048_576);
-        assert_eq!(default_window(128 * GIB, file, trained, per), 32_768);
-        assert_eq!(default_window(48 * GIB, file, trained, per), 32_768);
-        assert_eq!(default_window(36 * GIB, file, trained, per), 14_336);
+    fn the_default_window_and_the_refusal_per_machine() {
+        // (RAM GiB, file, window when it opens, refused at the floor)
+        let table = [
+            (128, UNSLOTH, 32_768, false),
+            (128, MAINLINE, 32_768, false),
+            (64, UNSLOTH, 32_768, false),
+            (64, MAINLINE, 32_768, false),
+            (52, UNSLOTH, 27_648, false),
+            (52, MAINLINE, 21_504, false),
+            (48, UNSLOTH, 23_552, false),
+            (48, MAINLINE, 14_336, false),
+            (40, UNSLOTH, 12_288, false),
+            (40, MAINLINE, 0, true),
+            (36, UNSLOTH, 0, true),
+            (36, MAINLINE, 0, true),
+            (32, UNSLOTH, 0, true),
+            (32, MAINLINE, 0, true),
+            (24, UNSLOTH, 0, true),
+            (24, MAINLINE, 0, true),
+            (16, UNSLOTH, 0, true),
+            (16, MAINLINE, 0, true),
+        ];
+        for (gib, file, want, refused) in table {
+            let ram = gib * GIB;
+            let window = default_window(ram, file, TRAINED, PER);
+            let why = memory_refusal(ram, file, PER, floor_window(TRAINED));
+            assert_eq!(why.is_some(), refused, "{gib} GiB, {file}: {why:?}");
+            if refused {
+                // probe still reports the floor; the open refuses it
+                assert_eq!(window, 8_192, "{gib} GiB, {file}");
+                continue;
+            }
+            assert_eq!(window, want, "{gib} GiB, {file}");
+            assert!(memory_refusal(ram, file, PER, window).is_none());
+            let (ram, w, per) = (ram as u64, window as u64, PER as u64);
+            let resident = file + DENSE_UPLOAD_BYTES + w * per;
+            let peak = resident + snapshot_bytes(w, per);
+            assert!(
+                resident * 100 <= ram * RESIDENT_RAM_PERCENT,
+                "{gib} GiB, {file}: resident {resident} of {ram}"
+            );
+            assert!(
+                peak * 100 <= ram * SNAPSHOT_PEAK_RAM_PERCENT,
+                "{gib} GiB, {file}: peak {peak} of {ram}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_window_edges() {
+        assert_eq!(default_window(0, UNSLOTH, TRAINED, PER), 8_192);
+        assert_eq!(default_window(usize::MAX, UNSLOTH, TRAINED, PER), 8_192);
+        assert_eq!(default_window(128 * GIB, UNSLOTH, 4_096, PER), 4_096);
+        // a trained context of 0 never gives a 0-token window
+        assert_eq!(floor_window(0), 1);
+        assert_eq!(default_window(128 * GIB, UNSLOTH, 0, PER), 1);
+        // unknown RAM never refuses
+        assert!(memory_refusal(0, UNSLOTH, PER, 8_192).is_none());
+        assert!(memory_refusal(usize::MAX, UNSLOTH, PER, 8_192).is_none());
+    }
+
+    /// The snapshot figure matches the PLIK layout of the real shape.
+    #[test]
+    fn a_full_window_snapshot_is_counted_at_its_real_size() {
+        assert_eq!(snapshot_bytes(1, PER as u64), 453_124 + 8_468_696);
+        assert_eq!(snapshot_bytes(32_768, PER as u64), 14_856_435_928);
+    }
+
+    #[test]
+    fn the_refusal_names_what_is_needed_and_what_there_is() {
+        let why = memory_refusal(24 * GIB, UNSLOTH, PER, 8_192).expect("refused");
         assert_eq!(
-            default_window(32 * GIB, file, trained, per),
-            8_192,
-            "the floor, though only 6,144 fit beside the upload"
+            why,
+            "Inkling needs 37.2 GB of RAM for a 8192-token window (21.3 GB file, 1.3 GB dense \
+             upload, 3.5 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
         );
-        assert_eq!(default_window(0, file, trained, per), 8_192);
-        assert_eq!(default_window(usize::MAX, file, trained, per), 8_192);
-        assert_eq!(default_window(128 * GIB, file, 4_096, per), 4_096);
+    }
+
+    #[test]
+    fn a_trained_context_of_zero_is_refused_by_name() {
+        let e = trained_context(Path::new("m.gguf"), 0).unwrap_err();
+        assert_eq!(e.to_string(), "m.gguf: the model's context_length is 0");
+        assert_eq!(trained_context(Path::new("m.gguf"), 64).unwrap(), 64);
     }
 
     /// The error of an open that must fail (a boxed engine is not `Debug`).
@@ -3681,10 +3921,17 @@ mod engine_tests {
     #[test]
     fn the_cpu_and_cuda_are_refused_by_name() {
         let p = temp_gguf("model", &inkling_engine::testgguf::tiny_chat_model());
-        let cpu = InklingEngine::open(&p, 64, Some(crate::config::Backend::Cpu)).unwrap_err();
+        let direct = InklingEngine::open(&p, 64, Some(crate::config::Backend::Cpu)).unwrap_err();
+        let cpu = refused(open_engine(&p, 64, Some(crate::config::Backend::Cpu)));
         let cuda = refused(open_engine(&p, 64, Some(crate::config::Backend::Cuda)));
+        // a CPU device with no flag: no Metal device was found, no flag named
+        let unflagged = MetalSeq::load(&p, &Device::Cpu).unwrap_err();
         std::fs::remove_file(&p).ok();
-        assert!(cpu.to_string().contains(NEEDS_METAL), "{cpu}");
-        assert!(cuda.to_string().contains(NEEDS_METAL), "{cuda}");
+        assert!(direct.to_string().contains(NEEDS_METAL), "{direct}");
+        assert!(cpu.to_string().contains("drop --cpu"), "{cpu}");
+        assert!(cuda.to_string().contains("drop --cuda"), "{cuda}");
+        assert!(unflagged.to_string().contains(NEEDS_METAL), "{unflagged}");
+        assert!(unflagged.to_string().contains("no Metal device was found"));
+        assert!(!unflagged.to_string().contains("--cpu"), "{unflagged}");
     }
 }
