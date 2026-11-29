@@ -28,7 +28,7 @@ ran=0
 for run in unsloth_a_call_written_as_answer_text unsloth_two_turns_reuse_the_first \
            mainline_two_turns_reuse_the_first \
            unsloth_a_snapshot_resumes_and_a_divergence_truncates \
-           unsloth_an_off_pass_in_a_reasoning_session_answers_after_a_closed_block \
+           unsloth_closed_think_recovery_characterisation \
            unsloth_side_pass_cost_at_two_depths unsloth_a_tool_call_round_trip \
            unsloth_two_turns_reuse_the_first:exact0; do
     t=${run%%:*}
@@ -55,7 +55,7 @@ for run in unsloth_a_call_written_as_answer_text unsloth_two_turns_reuse_the_fir
     elif [ -n "$flag" ] && ! grep -q "$flag" "$log"; then
         why="the log does not say $flag"
     fi
-    grep -E "SKIPPED|opened in|turn [12]|probe|get_kv|set_kv|after|recovery|U1 depth|PLAIN-TEXT|TOOL CALL|PARSED|RESULT|reply [12]|test result" "$log" || true
+    grep -E "SKIPPED|opened in|turn [12]|probe|get_kv|set_kv|after|recovery|RECOVERY|U1 depth|PLAIN-TEXT|TOOL CALL|PARSED|RESULT|reply [12]|test result" "$log" || true
     if [ -n "$why" ]; then
         echo "FAILED ($why): see $log"
         fail=1

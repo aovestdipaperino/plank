@@ -129,8 +129,19 @@ plank renders exactly what the template specifies (`effort_of(Off)` is `Effort::
 
 plank does not force a closed think block on a session that is itself Off. The
 closed-think recovery (`<think></think>` recorded in the ids) applies only when
-the session is not Off and a single pass is Off. Forcing it for Off sessions
-would be a product decision and has not been made.
+the session is not Off and a single pass is Off, and on Inkling it does not
+stop the reasoning either. In the real-file characterisation
+(`unsloth_closed_think_recovery_characterisation`, Unsloth, 2026-11-29, NOT
+QUIET) a `Medium` session given an `Off` pass wrote the forced empty block
+(`<|message_model|><|content_thinking|><|end_message|>`) and then opened a
+second reasoning block of its own before answering:
+`<think></think><think>The user asks: ...</think>Paris`.
+
+So Inkling reasons briefly even under `/think off`, and the closed-block
+recovery does not prevent it. Decision: ship as is. Two changes remain possible
+later: suppress the reasoning by banning the think-open id
+(`<|content_thinking|>` after `<|message_model|>`) once the closed block is
+written, or hide the block from the display.
 
 ## Tool calls
 
@@ -249,8 +260,10 @@ tools/inkling_lib_real.sh <label>
 
 The script runs each real-file test in its own release cargo process (two
 turns with reuse on both files, a snapshot and a divergence, the U1 side-pass
-cost at two depths, a tool round trip, a call written as answer text) and
-repeats the Unsloth two-turn test under `PLANK_INKLING_EXACT=0`. It prints the
+cost at two depths, a tool round trip, a call written as answer text, the
+closed-think recovery characterisation) and repeats the Unsloth two-turn test
+under `PLANK_INKLING_EXACT=0`, whose log must say `kv_truncates_exactly false`
+(every other engine log must say `true`). A `SKIPPED` line fails the run. It prints the
 machine load as QUIET or NOT QUIET at the top. The engine's own gates are
 `crates/inkling-engine/tools/spec_d_gates.sh <label> all`, whose figure lines
 `spec_c_figdiff.sh` compares against a reference run; see `LAYOUTS.md`.

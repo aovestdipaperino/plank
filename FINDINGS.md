@@ -4040,7 +4040,12 @@ behaviour at effort 0: plank renders the template's `none` as the literal `0`
 and the session is Off, so no closed block is forced (closed-think recovery
 applies only when the session is not Off and one pass is). Forcing it for Off
 sessions would be a product decision, not made. So "off"
-means short. And the Inkling memory rule is 70% of RAM resident and 90% with a
+means short. Nor does the recovery stop it: a `Medium` session given an `Off`
+pass writes the forced `<think></think>` and the model then opens a second
+reasoning block before answering (Unsloth, 2026-11-29, NOT QUIET,
+`unsloth_closed_think_recovery_characterisation`). Decision: ship as is;
+banning the think-open id after the closed block, or hiding the block, are
+possible later changes. And the Inkling memory rule is 70% of RAM resident and 90% with a
 full snapshot (`inklingbudget.rs`), not the 80% the other native families use:
 the 80% rule offered Unsloth from about 33 GiB while the engine needs 37.2 GiB
 (43.8 GiB for mainline), so the menu and the engine now share one predicate
