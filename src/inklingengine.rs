@@ -3865,3 +3865,398 @@ mod engine_tests {
         assert!(!unflagged.to_string().contains("--cpu"), "{unflagged}");
     }
 }
+
+/// Real-file tests at the [`Engine`](crate::engine::Engine) level: the
+/// Unsloth and mainline GGUFs named by `INKLING_UNSLOTH_GGUF` and
+/// `INKLING_MAINLINE_GGUF`, on Metal. Each is `#[ignore]`d and prints
+/// `SKIPPED` and passes when its variable is unset;
+/// `tools/inkling_lib_real.sh` runs them one per process and keeps the logs.
+#[cfg(all(test, target_os = "macos"))]
+mod real_tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::engine::{
+        Engine, EngineEvent, GenerationOptions, GenerationStats, Prompt, ThinkMode,
+    };
+
+    /// The engine on the file `var` names, a `ctx`-token window, reasoning
+    /// off (effort 0 in the rendered system turns, as `/think off` sets it),
+    /// so a pass with `ThinkMode::Off` is a plain pass and not the
+    /// closed-think recovery.
+    fn real(var: &str, ctx: i32) -> Option<InklingEngine> {
+        let Ok(path) = std::env::var(var) else {
+            eprintln!("SKIPPED: set {var}");
+            return None;
+        };
+        let t = std::time::Instant::now();
+        let mut e = InklingEngine::open(Path::new(&path), ctx, None).unwrap();
+        e.set_think_mode(ThinkMode::Off);
+        println!(
+            "{var}: opened in {:.1} s, context {}, kv_truncates_exactly {}",
+            t.elapsed().as_secs_f64(),
+            e.ctx_size(),
+            e.kv_truncates_exactly()
+        );
+        Some(e)
+    }
+
+    /// One greedy pass: the streamed text, its stats, and the seconds to the
+    /// first text.
+    fn say(e: &mut InklingEngine, transcript: &str, n: i32) -> (String, GenerationStats, f64) {
+        let o = GenerationOptions {
+            n_predict: n,
+            ctx_size: e.ctx_size(),
+            temperature: 0.0,
+            think_mode: ThinkMode::Off,
+            ..GenerationOptions::default()
+        };
+        let mut text = String::new();
+        let t = std::time::Instant::now();
+        let mut first = None;
+        let stats = e
+            .generate(
+                Prompt::Flat(transcript),
+                &o,
+                &|| false,
+                &|| true,
+                &mut |ev| {
+                    if let EngineEvent::Text(s) = ev {
+                        first.get_or_insert_with(|| t.elapsed().as_secs_f64());
+                        text.push_str(&s);
+                    }
+                },
+            )
+            .unwrap();
+        (text, stats, first.unwrap_or(0.0))
+    }
+
+    /// The ids of the last recorded reply, markers spelled.
+    fn last_reply_spelled(e: &InklingEngine) -> (String, Vec<u32>) {
+        let toks = e.transcript.tokens();
+        let n = e
+            .transcript
+            .spans()
+            .last()
+            .filter(|s| s.role == crate::ds4tokens::SpanRole::Assistant)
+            .map_or(0, |s| s.ntokens);
+        let ids: Vec<u32> = crate::nativeengine::to_u32(&toks[toks.len() - n..]);
+        let spelled = String::from_utf8_lossy(&e.family.tok.decode(&ids)).into_owned();
+        (spelled, ids)
+    }
+
+    fn two_turns(var: &str) {
+        let Some(mut e) = real(var, 8192) else { return };
+        let t1 = "[system]\nYou are a terse assistant.\n[user]\nWhat is the capital of France? One word.\n";
+        let (a1, s1, ttft1) = say(&mut e, t1, 200);
+        println!(
+            "turn 1: {a1:?}\n  {} tok, {:.2} tok/s, first text after {ttft1:.3} s",
+            s1.generated, s1.tps
+        );
+        println!("turn 1 ids spelled: {:?}", last_reply_spelled(&e).0);
+        assert!(a1.to_lowercase().contains("paris"), "{a1}");
+        let live = e.session.tokens().len();
+        let t2 = format!("{t1}[assistant]\n{a1}\n[user]\nAnd of Italy? One word.\n");
+        let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
+        println!(
+            "turn 2 probe: live {} common {} of {live}; reply ends in {:?}",
+            probe.live,
+            probe.common,
+            a1.as_bytes()[a1.len().saturating_sub(8)..]
+                .escape_ascii()
+                .to_string()
+        );
+        assert_eq!(
+            usize::try_from(probe.common).unwrap(),
+            live,
+            "the whole first turn is reused"
+        );
+        let (a2, s2, ttft2) = say(&mut e, &t2, 200);
+        println!(
+            "turn 2: {a2:?}\n  {} tok, {:.2} tok/s, first text after {ttft2:.3} s",
+            s2.generated, s2.tps
+        );
+        assert!(a2.to_lowercase().contains("rome"), "{a2}");
+    }
+
+    #[test]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device"]
+    fn unsloth_two_turns_reuse_the_first() {
+        two_turns("INKLING_UNSLOTH_GGUF");
+    }
+
+    #[test]
+    #[ignore = "needs INKLING_MAINLINE_GGUF and a Metal device"]
+    fn mainline_two_turns_reuse_the_first() {
+        two_turns("INKLING_MAINLINE_GGUF");
+    }
+
+    #[test]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device"]
+    fn unsloth_a_snapshot_resumes_and_a_divergence_truncates() {
+        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 8192) else {
+            return;
+        };
+        let t1 = "[system]\nYou are a terse assistant.\n[user]\nCount from one to five in words.\n";
+        let (a1, _, _) = say(&mut e, t1, 200);
+        println!("turn 1: {a1:?}");
+        let t = std::time::Instant::now();
+        let snap = e.get_kv().expect("snapshot");
+        println!(
+            "get_kv at {} tokens: {} bytes in {:.3} s",
+            e.session.tokens().len(),
+            snap.kv().len(),
+            t.elapsed().as_secs_f64()
+        );
+        // a divergence inside the user message: truncate, replay, answer
+        let other =
+            "[system]\nYou are a terse assistant.\n[user]\nCount from one to three in words.\n";
+        let probe = e.kv_reuse_probe(other, ThinkMode::Off).unwrap();
+        println!(
+            "divergence probe: live {} common {}",
+            probe.live, probe.common
+        );
+        assert!(probe.common > 0 && probe.live == probe.common, "{probe:?}");
+        let t = std::time::Instant::now();
+        let (a2, _, _) = say(&mut e, other, 200);
+        println!(
+            "after a truncation to {}: {a2:?} ({:.3} s for the turn)",
+            probe.common,
+            t.elapsed().as_secs_f64()
+        );
+        assert!(
+            a2.to_lowercase().contains("three") && !a2.to_lowercase().contains("five"),
+            "{a2}"
+        );
+        // the snapshot puts the first conversation back
+        let t = std::time::Instant::now();
+        e.set_kv(&snap).unwrap();
+        println!("set_kv: {:.3} s", t.elapsed().as_secs_f64());
+        let t2 = format!("{t1}[assistant]\n{a1}\n[user]\nNow backwards.\n");
+        let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
+        println!(
+            "after restore probe: live {} common {}",
+            probe.live, probe.common
+        );
+        assert_eq!(
+            probe.common, probe.live,
+            "the restored state is the first turn's"
+        );
+        let (a3, _, _) = say(&mut e, &t2, 200);
+        println!("after restore: {a3:?}");
+    }
+
+    /// Runs `ids` through the family's translator as `generate` does, then
+    /// what `FlintParser` (the agent's Inkling tool parser) makes of the text.
+    fn translate_and_parse<S: InklingSeq>(
+        f: &InklingFamily<S>,
+        ids: &[u32],
+    ) -> (String, Vec<trace_stream::dsml::ToolCall>, Option<String>) {
+        let mut tr = InklingTranslator::default();
+        let mut utf8 = Utf8Stream::default();
+        let mut text = String::new();
+        for &id in ids {
+            text.push_str(&f.translate(&mut tr, id, &mut utf8));
+        }
+        text.push_str(&utf8.flush());
+        let mut p = FlintParser::new();
+        if let Some(at) = text.find(CALL_OPEN) {
+            p.feed(&text.as_bytes()[at..]);
+            p.finish();
+        }
+        (text, p.calls().to_vec(), p.error().map(str::to_owned))
+    }
+
+    /// The case the Task 8 review flagged: a model that writes its call as
+    /// answer text (`<|content_text|>`) instead of the native tool block.
+    /// The translator passes answer text on as is, so a call spelled as the
+    /// stanza the prompt shows is still read by the agent, and anything else
+    /// (the template's JSON, prose) is an answer, not a call; the native
+    /// block is the reference. Uses the real tokenizer only (no weights).
+    #[test]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF; reads its tokenizer only"]
+    fn unsloth_a_call_written_as_answer_text() {
+        let Ok(path) = std::env::var("INKLING_UNSLOTH_GGUF") else {
+            eprintln!("SKIPPED: set INKLING_UNSLOTH_GGUF");
+            return;
+        };
+        let f = <InklingFamily<fake::FakeSeq> as NativeFamily>::open(
+            Path::new(&path),
+            &Device::Cpu,
+            8192,
+        )
+        .unwrap()
+        .1;
+        let json = r#"{"name":"read","args":{"path":"Cargo.toml"}}"#;
+        let stanza =
+            "<tool_call>read<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value></tool_call>";
+        let wrap = |header: &str, content: &str, body: &str| {
+            let mut ids = vec![f.ids.message_model];
+            ids.extend(f.tok.encode(header));
+            ids.push(f.tok.control_id(content).unwrap());
+            ids.extend(f.tok.encode(body));
+            ids.push(f.ids.end_message);
+            ids
+        };
+        let cases = [
+            (
+                "native block",
+                wrap("read", chat::CONTENT_INVOKE_TOOL_JSON, json),
+            ),
+            ("text: the stanza", wrap("", chat::CONTENT_TEXT, stanza)),
+            ("text: template JSON", wrap("", chat::CONTENT_TEXT, json)),
+            (
+                "text: prose",
+                wrap(
+                    "",
+                    chat::CONTENT_TEXT,
+                    &format!("read with arguments {json}"),
+                ),
+            ),
+        ];
+        let mut got = Vec::new();
+        for (what, ids) in &cases {
+            let (text, calls, err) = translate_and_parse(&f, ids);
+            println!("PLAIN-TEXT CASE {what}: text {text:?} -> calls {calls:?}, error {err:?}");
+            got.push((text, calls.len()));
+        }
+        // the native block and the stanza spelled as text both reach the
+        // agent as the same one call; the JSON and the prose do not
+        assert_eq!(got[0].0, stanza);
+        assert_eq!(got[0].1, 1);
+        assert_eq!(got[1].0, stanza);
+        assert_eq!(got[1].1, 1);
+        assert_eq!(got[2].0, json);
+        assert_eq!(got[2].1, 0);
+        assert_eq!(got[3].1, 0);
+    }
+
+    /// A measurement of the tool format: it asserts nothing about what the
+    /// model writes, and prints how it wrote its call (the native block, the
+    /// stanza or something else as answer text, or no call), what the
+    /// agent's parser reads, and the reuse after the tool result.
+    #[test]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; a measurement of the tool format, see its output"]
+    fn unsloth_a_tool_call_round_trip() {
+        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 8192) else {
+            return;
+        };
+        let system = crate::sysprompt::build_system_prompt_parts_with_wasm(
+            "",
+            &[],
+            &[],
+            true,
+            crate::sysprompt::ToolSyntax::Inkling,
+            false,
+        )
+        .text;
+        let t1 = format!(
+            "[system]\n{system}\n[user]\nUse the read tool to read the file Cargo.toml, then tell me its first line.\n"
+        );
+        let (a1, s1, _) = say(&mut e, &t1, 400);
+        println!("reply 1 ({} tok): {a1:?}", s1.generated);
+        let (spelled, ids) = last_reply_spelled(&e);
+        println!("reply 1 ids spelled: {spelled:?}");
+        let native = e.family.invoke_json.is_some_and(|j| ids.contains(&j));
+        let stanza = a1.contains(CALL_OPEN);
+        let form = match (native, stanza) {
+            (true, _) => "native",
+            (false, true) => "plain-text stanza",
+            (false, false) if a1.contains("Cargo.toml") && a1.contains('{') => {
+                "plain-text other (not read as a call)"
+            }
+            (false, false) => "none",
+        };
+        println!("TOOL CALL FORM: {form}");
+        println!("TOOL CALL EMITTED: {stanza}");
+        let Some(start) = a1.find(CALL_OPEN) else {
+            println!("RESULT: no stanza reached the text; see reply 1");
+            return;
+        };
+        let mut p = FlintParser::new();
+        p.feed(&a1.as_bytes()[start..]);
+        p.finish();
+        println!("PARSED: calls {:?}, error {:?}", p.calls(), p.error());
+        let t2 = format!(
+            "{t1}[assistant]\n{a1}\n[user]\n<tool_result>Tool result 1 (read):\n[workspace]\nmembers = [\"crates/*\"]\n</tool_result>\n"
+        );
+        let live = e.session.tokens().len();
+        let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
+        println!("after the call: live {live}, common {}", probe.common);
+        let (a2, _, _) = say(&mut e, &t2, 300);
+        println!("reply 2: {a2:?}");
+        println!(
+            "RESULT: mentions [workspace]: {}",
+            a2.contains("[workspace]")
+        );
+    }
+
+    /// What a side pass costs each way, at two depths: `sync_to_prefix`
+    /// (`kv_truncates_exactly() == true`, the shipped default) against a
+    /// fork snapshot and its restore (`false`, `PLANK_INKLING_EXACT=0`).
+    /// It also prints how far the replayed state is from the snapshot's, as
+    /// the greedy follow-up reply after each, since the default is not
+    /// bit-exact. A measurement: it asserts only that both ways end on the
+    /// parent's tokens.
+    #[test]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; prints the U1 figures"]
+    fn unsloth_side_pass_cost_at_two_depths() {
+        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 16_384) else {
+            return;
+        };
+        let para = "The quick brown fox jumps over the lazy dog near the river bank at dawn. ";
+        for reps in [110, 700] {
+            // about 2K and about 12K tokens of user text; the printed depth is the real one
+            let parent = format!(
+                "[system]\nYou are a terse assistant.\n[user]\n{}\n",
+                para.repeat(reps)
+            );
+            let side = format!("{parent}[user]\nSummarise the text above in three sentences.\n");
+            let follow = format!("{parent}[user]\nName one animal from the text.\n");
+            say(&mut e, &parent, 1);
+            e.sync_to_prefix(&parent);
+            let depth = e.session.tokens().len();
+            // (a) snapshot, side pass, restore
+            let t = std::time::Instant::now();
+            let snap = e.get_kv().expect("snapshot");
+            let get_s = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            say(&mut e, &side, 240);
+            let side_a = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            e.set_kv(&snap).unwrap();
+            let set_s = t.elapsed().as_secs_f64();
+            assert_eq!(e.session.tokens().len(), depth);
+            let (after_restore, _, _) = say(&mut e, &follow, 24);
+            // back to the snapshot's exact state before the other way
+            e.set_kv(&snap).unwrap();
+            assert_eq!(e.session.tokens().len(), depth);
+            let bytes = snap.kv().len();
+            drop(snap);
+            // (b) side pass, then trim back
+            let t = std::time::Instant::now();
+            say(&mut e, &side, 240);
+            let side_b = t.elapsed().as_secs_f64();
+            let t = std::time::Instant::now();
+            e.sync_to_prefix(&parent);
+            let sync_s = t.elapsed().as_secs_f64();
+            assert_eq!(e.session.tokens().len(), depth);
+            let (after_sync, _, _) = say(&mut e, &follow, 24);
+            e.sync_to_prefix(&parent);
+            println!("U1 depth {depth}: greedy follow-up after set_kv:         {after_restore:?}");
+            println!("U1 depth {depth}: greedy follow-up after sync_to_prefix: {after_sync:?}");
+            println!(
+                "U1 depth {depth}: follow-ups {}",
+                if after_restore == after_sync {
+                    "EQUAL"
+                } else {
+                    "DIFFER"
+                }
+            );
+            println!(
+                "U1 depth {depth}: snapshot {bytes} bytes, get_kv {get_s:.3} s + set_kv {set_s:.3} s = {:.3} s; sync_to_prefix {sync_s:.3} s; side pass {side_a:.2} s / {side_b:.2} s",
+                get_s + set_s
+            );
+        }
+    }
+}
