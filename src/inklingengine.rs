@@ -1284,8 +1284,8 @@ impl InklingSeq for MetalSeq {
     /// device here; the engine builds its own Metal device per session, so
     /// the candle one only proves that Metal exists. A CPU device is refused:
     /// with no flag it means no Metal device was found, which is what the
-    /// error says; [`open_engine`] refuses `--cpu` by name before it gets
-    /// here.
+    /// error says; [`backend_refusal`] refuses `--cpu` by name before it
+    /// gets here (the launch checks it ahead of the download).
     fn load(path: &Path, device: &Device) -> Result<Arc<Self::Handle>, EngineError> {
         if !device.is_metal() {
             return Err(EngineError::new(format!(
@@ -1339,16 +1339,14 @@ impl InklingSeq for MetalSeq {
 pub type InklingEngine = crate::nativeengine::NativeEngine<InklingFamily<MetalSeq>>;
 
 /// The refusal for a backend flag Inkling has no kernels for (`--cuda`,
-/// `--cpu`), naming the flag, or `None` for Metal or no flag. Checked before
-/// anything is downloaded or opened.
+/// `--cpu`), naming the flag, or `None` for Metal or no flag
+/// ([`crate::enginefit::inkling_backend_flag`]). The launch checks it before
+/// `download::ensure_model`, and the engine menu dims Inkling under the same
+/// flags, so neither path downloads a model this refuses.
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn backend_refusal(backend: Option<crate::config::Backend>) -> Option<String> {
-    let flag = match backend {
-        Some(crate::config::Backend::Cuda) => "--cuda",
-        Some(crate::config::Backend::Cpu) => "--cpu",
-        _ => return None,
-    };
+    let flag = crate::enginefit::inkling_backend_flag(backend)?;
     Some(format!(
         "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop {flag})"
     ))
@@ -1361,35 +1359,6 @@ pub fn backend_refusal(backend: Option<crate::config::Backend>) -> Option<String
 pub fn no_metal_device_error(text: &str) -> Option<String> {
     text.starts_with("no Metal device")
         .then(|| format!("{NEEDS_METAL}: {text}"))
-}
-
-/// Opens an Inkling GGUF behind [`Engine`](crate::engine::Engine). On macOS
-/// this is [`InklingEngine::open`], with `--cuda`, `--cpu` and a missing Metal
-/// device reported as [`NEEDS_METAL`] (the flag named when one was given); anywhere else the engine's Metal half is not
-/// compiled, and this is the error instead of a link failure.
-///
-/// # Errors
-/// [`NEEDS_METAL`] off macOS; on macOS as
-/// [`NativeEngine::open`](crate::nativeengine::NativeEngine::open).
-pub fn open_engine(
-    path: &Path,
-    ctx: i32,
-    backend: Option<crate::config::Backend>,
-) -> Result<Box<dyn crate::engine::Engine>, EngineError> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(refusal) = backend_refusal(backend) {
-            return Err(EngineError::new(refusal));
-        }
-        InklingEngine::open(path, ctx, backend)
-            .map(|e| Box::new(e) as Box<dyn crate::engine::Engine>)
-            .map_err(|e| no_metal_device_error(&e.to_string()).map_or(e, EngineError::new))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (path, ctx, backend);
-        Err(EngineError::new(NEEDS_METAL))
-    }
 }
 
 /// A scripted [`InklingSeq`] with no model, for the adapter's tests.
@@ -3783,22 +3752,12 @@ mod engine_tests {
         assert_eq!(trained_context(Path::new("m.gguf"), 64).unwrap(), 64);
     }
 
-    /// The error of an open that must fail (a boxed engine is not `Debug`).
-    fn refused(opened: Result<Box<dyn Engine>, EngineError>) -> EngineError {
-        match opened {
-            Ok(_) => panic!("the model opened"),
-            Err(e) => e,
-        }
-    }
-
+    /// Off macOS the Metal half is not compiled (the launch answers
+    /// [`NEEDS_METAL`] there, `main::route_native`), and everything
+    /// model-free still works: the family opens on the fake.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn off_macos_an_inkling_model_is_a_runtime_error_not_a_link_failure() {
-        let path = tiny_path();
-        let e = refused(open_engine(&path, 64, None));
-        std::fs::remove_file(&path).ok();
-        assert_eq!(e.to_string(), NEEDS_METAL);
-        // everything model-free still works here: the family opens on the fake
+    fn off_macos_the_model_free_family_still_works() {
         let _ = engine(64);
     }
 
@@ -3850,14 +3809,22 @@ mod engine_tests {
     fn the_cpu_and_cuda_are_refused_by_name() {
         let p = temp_gguf("model", &inkling_engine::testgguf::tiny_chat_model());
         let direct = InklingEngine::open(&p, 64, Some(crate::config::Backend::Cpu)).unwrap_err();
-        let cpu = refused(open_engine(&p, 64, Some(crate::config::Backend::Cpu)));
-        let cuda = refused(open_engine(&p, 64, Some(crate::config::Backend::Cuda)));
+        let cpu = backend_refusal(Some(crate::config::Backend::Cpu)).expect("--cpu");
+        let cuda = backend_refusal(Some(crate::config::Backend::Cuda)).expect("--cuda");
+        assert_eq!(backend_refusal(Some(crate::config::Backend::Metal)), None);
+        assert_eq!(backend_refusal(None), None);
         // a CPU device with no flag: no Metal device was found, no flag named
         let unflagged = MetalSeq::load(&p, &Device::Cpu).unwrap_err();
         std::fs::remove_file(&p).ok();
         assert!(direct.to_string().contains(NEEDS_METAL), "{direct}");
-        assert!(cpu.to_string().contains("drop --cpu"), "{cpu}");
-        assert!(cuda.to_string().contains("drop --cuda"), "{cuda}");
+        assert!(
+            cpu.starts_with(NEEDS_METAL) && cpu.contains("drop --cpu"),
+            "{cpu}"
+        );
+        assert!(
+            cuda.starts_with(NEEDS_METAL) && cuda.contains("drop --cuda"),
+            "{cuda}"
+        );
         assert!(unflagged.to_string().contains(NEEDS_METAL), "{unflagged}");
         assert!(unflagged.to_string().contains("no Metal device was found"));
         assert!(!unflagged.to_string().contains("--cpu"), "{unflagged}");

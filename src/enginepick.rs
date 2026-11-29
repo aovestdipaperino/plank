@@ -291,6 +291,7 @@ mod tests {
             },
             metal_max_buffer: Some(48 << 30),
             gpu_memory: None,
+            backend: None,
         };
         let rows = evaluate(
             std::path::Path::new("/r"),

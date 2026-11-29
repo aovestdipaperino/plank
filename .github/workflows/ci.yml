@@ -247,6 +247,12 @@ jobs:
       - name: Test
         run: cargo test --release --lib
 
+      # The binary's Inkling routing tests, which hold the off-macOS arm (an
+      # Inkling selection is a runtime error, never the C engine). Filtered
+      # to keep the step cheap.
+      - name: Test the binary's Inkling routing
+        run: cargo test --release --bins -- inkling
+
       # The native engines on the CPU (#89 step 5): workspace members the
       # steps above miss. Their kernels sit behind `candle`, and the
       # real-GGUF reference tests are `#[ignore]`d without a model, so this

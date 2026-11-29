@@ -515,10 +515,14 @@ fn pick_engine_before_resolve(
     // An engine the background helper is fetching reads `downloading N%`
     // and takes the cursor: picking it goes straight back to the wait.
     let downloading = plank::download::downloading_in(root, &catalog);
+    // The backend flag dims an engine with no kernels for it (Inkling under
+    // `--cpu`/`--cuda`), so the pick never downloads a doomed model.
+    let mut machine = plank::enginefit::machine(root);
+    machine.backend = cfg.backend;
     let rows = plank::enginefit::evaluate(
         root,
         &catalog,
-        &plank::enginefit::machine(root),
+        &machine,
         &|p| p.exists(),
         downloading.as_ref().map(|(n, pct)| (n.as_str(), *pct)),
         &|n| {
@@ -1827,8 +1831,9 @@ fn make_flint_engine(
 
 /// Loads an Inkling 2 model on [`plank::inklingengine::InklingEngine`].
 ///
-/// `--cuda` and `--cpu` are refused by name before anything is downloaded:
-/// the engine has Metal kernels only.
+/// [`inkling_refusal_before_load`] runs first, so `--cuda`, `--cpu` and a
+/// managed engine the RAM cannot hold are refused by name before anything
+/// is downloaded (the engine menu dims the same cases, `enginefit`).
 ///
 /// # Errors
 /// As [`make_native_engine`], with a missing Metal device reported as
@@ -1839,24 +1844,59 @@ fn make_inkling_engine(
     sel: &plank::engines::Selection,
     model: std::path::PathBuf,
 ) -> Result<LocalEngine, String> {
-    if let Some(refusal) = plank::inklingengine::backend_refusal(cfg.backend) {
+    make_inkling_engine_with(
+        cfg,
+        sel,
+        model,
+        make_native_engine::<plank::inklingengine::InklingFamily<plank::inklingengine::MetalSeq>>,
+    )
+}
+
+/// [`make_inkling_engine`] over an injected `load` (the download and the
+/// open), so a test proves the refusals come first without touching the
+/// real `~/.plank` or the network.
+#[cfg(all(feature = "inkling", target_os = "macos"))]
+fn make_inkling_engine_with(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: std::path::PathBuf,
+    load: impl FnOnce(
+        &AgentConfig,
+        &plank::engines::Selection,
+        std::path::PathBuf,
+    ) -> Result<LocalEngine, String>,
+) -> Result<LocalEngine, String> {
+    if let Some(refusal) = inkling_refusal_before_load(cfg, sel, &model) {
         return Err(refusal);
     }
-    // Before `ensure_model`: the engine's own RAM refusal reads the file, so
-    // a managed engine would otherwise download 23-28 GB first. A file given
-    // by path is still checked by the engine when it opens.
+    load(cfg, sel, model).map_err(|e| plank::inklingengine::no_metal_device_error(&e).unwrap_or(e))
+}
+
+/// Why an Inkling model must not be downloaded or opened under `cfg`, or
+/// `None`: a backend flag it has no kernels for, then (before
+/// `ensure_model`, since the engine's own RAM refusal reads the file and a
+/// managed engine would otherwise download 23-28 GB first) a managed engine
+/// this machine's RAM cannot hold, from the catalog's byte count. A file
+/// given by path is still checked by the engine when it opens.
+///
+/// Not covered: a Mac with no Metal device and no flag. The CPU fallback is
+/// only refused when `MetalSeq::load` sees it, after the download.
+#[cfg(all(feature = "inkling", target_os = "macos"))]
+fn inkling_refusal_before_load(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: &std::path::Path,
+) -> Option<String> {
+    if let Some(refusal) = plank::inklingengine::backend_refusal(cfg.backend) {
+        return Some(refusal);
+    }
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size
     } else {
         0
     };
-    if let Some(why) = plank::enginefit::inkling_refusal_before_download(sel, ctx) {
-        return Err(format!("{}: {why}", model.display()));
-    }
-    make_native_engine::<plank::inklingengine::InklingFamily<plank::inklingengine::MetalSeq>>(
-        cfg, sel, model,
-    )
-    .map_err(|e| plank::inklingengine::no_metal_device_error(&e).unwrap_or(e))
+    plank::enginefit::inkling_refusal_before_download(sel, ctx)
+        .map(|why| format!("{}: {why}", model.display()))
 }
 
 /// What a build without the `inkling` feature says to an Inkling model.
@@ -1884,7 +1924,13 @@ fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
 ///
 /// # Errors
 /// When the model is absent and cannot be fetched, or fails to open.
-#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+// Not under `inkling` alone off macOS: there the Inkling arm of
+// `route_native` is a runtime error and nothing else calls this.
+#[cfg(any(
+    feature = "gemma",
+    feature = "flint",
+    all(feature = "inkling", target_os = "macos")
+))]
 fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     cfg: &AgentConfig,
     sel: &plank::engines::Selection,
@@ -2102,6 +2148,21 @@ fn run_serve(args: &[String]) -> ExitCode {
 /// `plank serve --shared-engine`: the real ds4 model warmed once on macOS, or
 /// the echo stub elsewhere. The host owns the single GPU thread and hands out a
 /// session per network client (design §4, §8).
+/// Why `--shared-engine` cannot host `cfg`'s model, or `None`. The shared
+/// host is built on the ds4 engine's shared model; a Gemma, Flint or Inkling
+/// model must not fall into its DeepSeek-sized gates and C open. Pure (it
+/// reads the selection, or the file's header), and the first thing
+/// [`make_host`] checks.
+fn shared_engine_refusal(cfg: &AgentConfig) -> Option<String> {
+    matches!(
+        selection_family_or_file(cfg),
+        plank::gguf::ModelFamily::Gemma
+            | plank::gguf::ModelFamily::Flint
+            | plank::gguf::ModelFamily::Inkling
+    )
+    .then(|| "--shared-engine does not support Gemma, Flint or Inkling models yet".to_string())
+}
+
 fn make_host(cfg: &AgentConfig) -> Result<plank::host::EngineHost, String> {
     use plank::host::{DEFAULT_SLICE_TOKENS, EngineHost, HostConfig};
 
@@ -2116,18 +2177,8 @@ fn make_host(cfg: &AgentConfig) -> Result<plank::host::EngineHost, String> {
         session_ctx_size: (cfg.session_ctx_size > 0).then_some(cfg.session_ctx_size),
         kv_budget_bytes: (cfg.kv_budget_bytes > 0).then_some(cfg.kv_budget_bytes),
     };
-    // The shared host is built on the ds4 engine's shared model; a Gemma,
-    // Flint or Inkling model must not fall into its DeepSeek-sized gates and
-    // C open.
-    if matches!(
-        selection_family_or_file(cfg),
-        plank::gguf::ModelFamily::Gemma
-            | plank::gguf::ModelFamily::Flint
-            | plank::gguf::ModelFamily::Inkling
-    ) {
-        return Err(
-            "--shared-engine does not support Gemma, Flint or Inkling models yet".to_string(),
-        );
+    if let Some(refusal) = shared_engine_refusal(cfg) {
+        return Err(refusal);
     }
     #[cfg(ds4_engine)]
     {
@@ -2579,11 +2630,19 @@ mod tests {
     #[test]
     fn an_inkling_file_routes_by_its_architecture() {
         use std::io::Write;
+        /// Removes the file when dropped, a failed assert included.
+        struct Removed(std::path::PathBuf);
+        impl Drop for Removed {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
         for arch in ["inkling2", "inkling2_loop"] {
-            let path = std::env::temp_dir().join(format!(
+            let guard = Removed(std::env::temp_dir().join(format!(
                 "plank-inkling-arch-{}-{arch}.gguf",
                 std::process::id()
-            ));
+            )));
+            let path = &guard.0;
             let put = |kv: &mut Vec<u8>, s: &str| {
                 kv.extend_from_slice(&(s.len() as u64).to_le_bytes());
                 kv.extend_from_slice(s.as_bytes());
@@ -2592,7 +2651,7 @@ mod tests {
             put(&mut kv, "general.architecture");
             kv.extend_from_slice(&8u32.to_le_bytes());
             put(&mut kv, arch);
-            let mut f = std::fs::File::create(&path).unwrap();
+            let mut f = std::fs::File::create(path).unwrap();
             f.write_all(b"GGUF").unwrap();
             f.write_all(&3u32.to_le_bytes()).unwrap();
             f.write_all(&0u64.to_le_bytes()).unwrap(); // tensors
@@ -2600,18 +2659,19 @@ mod tests {
             f.write_all(&kv).unwrap();
             drop(f);
             for hint in [None, Some("gemma")] {
-                let sel = inkling_test_selection(&path, hint);
-                let family = selection_family(&sel, &path);
+                let sel = inkling_test_selection(path, hint);
+                let family = selection_family(&sel, path);
                 assert_eq!(family, plank::gguf::ModelFamily::Inkling, "{arch} {hint:?}");
                 assert_eq!(plank::session::family_ext(family), ".inkling.kv");
             }
-            let _ = std::fs::remove_file(&path);
         }
     }
 
     /// An Inkling selection never falls through to the C engine: it opens
     /// `InklingEngine` on macOS (here refused for `--cpu`, by name, before
-    /// any download), and is a runtime error everywhere else.
+    /// the download, which the injected loader proves is never reached), and
+    /// is a runtime error everywhere else. Every call made here is pure, so
+    /// the test never reads or writes the real `~/.plank`.
     #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
     #[test]
     fn route_native_takes_every_inkling_selection() {
@@ -2619,10 +2679,24 @@ mod tests {
             "plank-inkling-route-{}-absent.gguf",
             std::process::id()
         ));
-        let cfg = inkling_test_config(
-            inkling_test_selection(&absent, Some("inkling")),
-            Some(plank::config::Backend::Cpu),
-        );
+        let sel = inkling_test_selection(&absent, Some("inkling"));
+        let cfg = inkling_test_config(sel.clone(), Some(plank::config::Backend::Cpu));
+        // On macOS the arm is `make_inkling_engine`, which would download:
+        // drive its refusal step with a loader that must not run.
+        #[cfg(all(feature = "inkling", target_os = "macos"))]
+        let err = {
+            assert_eq!(
+                selection_family(&sel, &absent),
+                plank::gguf::ModelFamily::Inkling
+            );
+            match make_inkling_engine_with(&cfg, &sel, absent.clone(), |_, _, _| {
+                panic!("the download was reached before the --cpu refusal")
+            }) {
+                Ok(_) => panic!("an Inkling selection must be refused here"),
+                Err(e) => e,
+            }
+        };
+        #[cfg(not(all(feature = "inkling", target_os = "macos")))]
         let Some(Err(err)) = route_native(&cfg) else {
             panic!("an Inkling selection must be refused here");
         };
@@ -2662,10 +2736,10 @@ mod tests {
             std::process::id()
         ));
         let cfg = inkling_test_config(inkling_test_selection(&absent, Some("inkling")), None);
-        let Err(err) = make_host(&cfg) else {
-            panic!("--shared-engine must refuse an Inkling model");
-        };
+        let err = shared_engine_refusal(&cfg).expect("--shared-engine must refuse Inkling");
         assert!(err.contains("Inkling"), "{err}");
+        let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
+        assert_eq!(shared_engine_refusal(&ds4), None);
     }
 
     #[test]

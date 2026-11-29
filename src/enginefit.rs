@@ -84,6 +84,10 @@ pub struct Machine {
     /// The total VRAM of the GPUs a CUDA or `ROCm` ds4 core can place layers on
     /// ([`gpu_memory_total`]), when there are any.
     pub gpu_memory: Option<u64>,
+    /// The backend flag the launch was given (`--metal`, `--cuda`, `--cpu`),
+    /// `None` for none. An engine with no kernels for it is dimmed, so the
+    /// menu never downloads a model the open then refuses for the flag.
+    pub backend: Option<crate::config::Backend>,
 }
 
 /// This machine, with downloads landing under `root`.
@@ -95,6 +99,20 @@ pub fn machine(root: &Path) -> Machine {
         caps: BuildCaps::current(),
         metal_max_buffer: metal_max_buffer(),
         gpu_memory: gpu_memory_total(),
+        backend: None,
+    }
+}
+
+/// The flag Inkling has no kernels for (`--cuda`, `--cpu`), or `None` for
+/// Metal or no flag: Inkling has Metal kernels only. The one rule both the
+/// engine menu (which dims Inkling under it) and the open
+/// (`inklingengine::backend_refusal`) read.
+#[must_use]
+pub fn inkling_backend_flag(backend: Option<crate::config::Backend>) -> Option<&'static str> {
+    match backend {
+        Some(crate::config::Backend::Cuda) => Some("--cuda"),
+        Some(crate::config::Backend::Cpu) => Some("--cpu"),
+        _ => None,
     }
 }
 
@@ -519,6 +537,13 @@ fn fit_of(
     if let Some(reason) = unsupported_family(family.as_deref(), m.caps) {
         return Fit::Disabled { reason };
     }
+    if family.as_deref() == Some("inkling")
+        && let Some(flag) = inkling_backend_flag(m.backend)
+    {
+        return Fit::Disabled {
+            reason: format!("Metal only (drop {flag})"),
+        };
+    }
     if let Some(ram) = m.ram {
         let need = if family.as_deref() == Some("inkling") {
             entry
@@ -619,6 +644,7 @@ mod tests {
             },
             metal_max_buffer: None,
             gpu_memory: None,
+            backend: None,
         }
     }
 
@@ -819,6 +845,35 @@ mod tests {
                     "{name} at {ram} bytes"
                 );
             }
+        }
+    }
+
+    /// Under `--cpu` or `--cuda` the menu dims Inkling, naming the flag, so
+    /// picking it never downloads a model the open refuses; `--metal` and no
+    /// flag leave it offered, and other families are untouched.
+    #[test]
+    fn inkling_is_dimmed_under_a_backend_it_has_no_kernels_for() {
+        use crate::config::Backend;
+        for (backend, flag) in [(Backend::Cpu, "--cpu"), (Backend::Cuda, "--cuda")] {
+            let mut m = inkling_machine(128);
+            m.backend = Some(backend);
+            for name in ["inkling2-mini", "inkling2-mini-q8"] {
+                assert_eq!(
+                    fit_named(name, &m),
+                    Fit::Disabled {
+                        reason: format!("Metal only (drop {flag})")
+                    },
+                    "{name} under {flag}"
+                );
+            }
+            let mut f = machine(Some(64), Some(500));
+            f.backend = Some(backend);
+            assert!(flint_row(&f).selectable(), "flint under {flag}");
+        }
+        for backend in [None, Some(Backend::Metal)] {
+            let mut m = inkling_machine(128);
+            m.backend = backend;
+            assert!(offered(&fit_named("inkling2-mini", &m)), "{backend:?}");
         }
     }
 
