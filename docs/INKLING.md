@@ -117,11 +117,19 @@ plank level. The effort message is part of the first non-system section, so a
 level change invalidates the session below the system prompt (the
 system-prompt checkpoint is shared by every level).
 
-Reasoning Off does not switch thinking off on this model. In the real-file
-runs (Task 13, effort 0, both files) every reply still began with a
-`<think>` block. Replies stayed short, but "off" here means "short". The cause
-is not established: it may be the model's behaviour at effort 0 or how effort 0
-is rendered.
+Reasoning Off does not switch thinking off on this model. `/think off`
+renders effort 0 exactly as the GGUF chat template does (`effort_map` maps
+`none` to 0.0, rendered as the literal `0`), and Inkling still writes a short
+reasoning block at level 0. That is the model's behaviour, not plank's: the
+engine's own `chat` example does the same (`crates/inkling-engine/LAYOUTS.md`,
+the Chat example section, lines 605-606), and the plank side was ruled out.
+The real-file runs (Task 13, effort 0, both files) showed a `<think>` block on
+every reply; replies stayed short, so "off" here means "short".
+
+plank does not force a closed think block on a session that is itself Off. The
+closed-think recovery (`<think></think>` recorded in the ids) applies only when
+the session is not Off and a single pass is Off. Forcing it for Off sessions
+would be a product decision and has not been made.
 
 ## Tool calls
 
@@ -192,6 +200,10 @@ rebuild from zero", not as a claim of bit-exactness. Per family the choice is:
 | `false` with no `get_kv` | nothing saved anywhere | rejected: it would lose resume and the system-prompt checkpoint |
 
 A truncation on Inkling restores a conv checkpoint and replays up to 64 tokens through the prefill kernels, so the state it leaves is within the Spec D truncation gates of the original (equal tokens on every gate so far) and is not bit-exact.
+
+The `PLANK_INKLING_EXACT=0` rerun in `tools/inkling_lib_real.sh` only flips
+`kv_truncates_exactly` and checks the replies are unchanged; the real
+snapshot-against-truncation comparison is the U1 side-pass test.
 
 `PLANK_INKLING_EXACT=0` (only the exact value `0`) makes the family report
 `false`: the agent then takes the snapshot discipline for side passes, which
