@@ -4035,7 +4035,11 @@ restore rungs and skip suggestions for nothing. A cut-short reply records
 section renders it.
 
 Two more traps from the same work. With reasoning Off (effort 0) both GGUFs
-still write a `<think>` block on every reply, cause not established, so "off"
+still write a short `<think>` block on every reply. That is the model's own
+behaviour at effort 0: plank renders the template's `none` as the literal `0`
+and the session is Off, so no closed block is forced (closed-think recovery
+applies only when the session is not Off and one pass is). Forcing it for Off
+sessions would be a product decision, not made. So "off"
 means short. And the Inkling memory rule is 70% of RAM resident and 90% with a
 full snapshot (`inklingbudget.rs`), not the 80% the other native families use:
 the 80% rule offered Unsloth from about 33 GiB while the engine needs 37.2 GiB

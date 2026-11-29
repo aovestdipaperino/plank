@@ -125,6 +125,7 @@ engine's own `chat` example does the same (`crates/inkling-engine/LAYOUTS.md`,
 the Chat example section, lines 605-606), and the plank side was ruled out.
 The real-file runs (Task 13, effort 0, both files) showed a `<think>` block on
 every reply; replies stayed short, so "off" here means "short".
+plank renders exactly what the template specifies (`effort_of(Off)` is `Effort::None`, literal `0`, and `generation_prefix` is empty), so the cause is the model's own behaviour at effort 0.
 
 plank does not force a closed think block on a session that is itself Off. The
 closed-think recovery (`<think></think>` recorded in the ids) applies only when
