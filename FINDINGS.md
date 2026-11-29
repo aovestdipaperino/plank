@@ -4007,6 +4007,14 @@ in, so they see it without the bump. The next catalog bump must wait until
 the 7.0.x clients have aged out, or the old fit rule has to be reckoned with
 (`enginefit.rs` in v7.0.8, `raw_str(entry, "family") == Some("gemma")`).
 
+The same holds for the two Inkling entries (`inkling2-mini`,
+`inkling2-mini-q8`), which also went in with the version left at 2. New
+builds carry them compiled in; 7.0.0 to 7.0.8 would adopt a higher remote
+catalog and treat the `inkling` family as ds4, downloading 23 to 28 GB for a
+C engine that cannot open it. This deliberately departs from the Inkling
+adapter spec, which asked for "version 2 to 3": the rule above wins, and the
+release notes should say the catalog version did not move.
+
 
 ## Write containment on Windows: canonical roots against a lexical target
 

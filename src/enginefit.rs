@@ -23,16 +23,18 @@ pub const MIN_RAM_BYTES: u64 = 96 * GIB;
 /// of KV at up to ~500 KB a token). An entry's `kvBytesPerToken` replaces it.
 pub const NATIVE_KV_RESERVE_BYTES: u64 = 4 * GIB;
 
-/// Share of physical RAM a native-engine family's (Gemma, Flint, Inkling) default
+/// Share of physical RAM a native-engine family's (Gemma, Flint) default
 /// context may spend on its KV cache, as a divisor: a third
-/// (`nativeengine::default_ctx`).
+/// (`nativeengine::default_ctx`). Inkling sizes its window by its own
+/// budget instead (`inklingbudget`).
 pub const NATIVE_KV_RAM_DIVISOR: usize = 3;
 
 /// The smallest context a native-engine family (Gemma, Flint, Inkling) opens by
 /// default, however little RAM there is: below this an agent session cannot
 /// hold its own system prompt and a few tool results. Also what the fit rule
 /// reserves KV for, since a machine that can hold the weights and this much
-/// KV can run the engine.
+/// KV can run the engine. Inkling refuses to open where this window does
+/// not fit its budget, and the menu dims it by the same rule.
 pub const NATIVE_MIN_CTX: usize = 8_192;
 
 /// Free space a download must leave behind, so the disk is not filled to the
@@ -265,9 +267,16 @@ fn native_kv_reserve(entry: &EngineEntry) -> u64 {
         })
 }
 
-/// The dense weights Inkling's prefill uploads per session, which no catalog
-/// size counts (mirrors `inklingengine::DENSE_UPLOAD_BYTES`, pinned by a test).
-const INKLING_DENSE_UPLOAD_BYTES: u64 = 1_400_000_000;
+/// The RAM an Inkling engine needs at the smallest window it opens by
+/// default, or `None` when `ram` holds it: the engine's own rule
+/// (`inklingbudget::ram_shortfall`, which `inklingengine` refuses an open
+/// with), not the 80% rule of the other native families. The window is
+/// [`NATIVE_MIN_CTX`] and a position costs the entry's `kvBytesPerToken`
+/// (the share of [`NATIVE_KV_RESERVE_BYTES`] when absent).
+fn inkling_ram_shortfall(entry: &EngineEntry, main_bytes: u64, ram: u64) -> Option<u64> {
+    let per_position = native_kv_reserve(entry) / NATIVE_MIN_CTX as u64;
+    crate::inklingbudget::ram_shortfall(ram, main_bytes, per_position, NATIVE_MIN_CTX as u64)
+}
 
 /// A top-level string field of the engine's verbatim JSON.
 fn raw_str(entry: &EngineEntry, key: &str) -> Option<String> {
@@ -449,16 +458,14 @@ fn fit_of(
         return Fit::Disabled { reason };
     }
     if let Some(ram) = m.ram {
-        let need = if native {
+        let need = if family.as_deref() == Some("inkling") {
+            entry
+                .files
+                .get("main")
+                .and_then(|f| inkling_ram_shortfall(entry, f.bytes, ram))
+        } else if native {
             entry.files.get("main").map(|f| {
-                let upload = if family.as_deref() == Some("inkling") {
-                    INKLING_DENSE_UPLOAD_BYTES
-                } else {
-                    0
-                };
-                f.bytes
-                    .saturating_add(native_kv_reserve(entry))
-                    .saturating_add(upload)
+                f.bytes.saturating_add(native_kv_reserve(entry))
                     / crate::download::SSD_STREAMING_RAM_PERCENT
                     * 100
             })
@@ -622,7 +629,7 @@ mod tests {
         assert!(flint_row(&m).selectable());
     }
 
-    const INKLING: &str = r#"{"version": 3, "engines": {
+    const INKLING: &str = r#"{"version": 2, "engines": {
       "inkling2-mini": {"version": 1, "family": "inkling", "kvBytesPerToken": 453120,
         "main": {"name": "u.gguf", "url": "https://h/u", "bytes": 22867451616,
           "sha256": "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41"}},
@@ -645,37 +652,29 @@ mod tests {
 
     #[test]
     fn inkling_needs_its_weights_the_8k_window_the_dense_upload_and_macos() {
-        let disabled = |f: Fit| matches!(f, Fit::Disabled { .. });
-        // (22.87e9 + 3.71e9 KV at 8K + 1.4e9 upload) / 0.8 = 34.97e9.
-        let m = inkling_machine(36);
-        assert!(
-            !disabled(fit_named("inkling2-mini", &m)),
-            "35.0e9 of 38.7e9"
-        );
-        assert!(
-            disabled(fit_named("inkling2-mini-q8", &m)),
-            "41.2e9 of 38.7e9"
-        );
-        let m = inkling_machine(33);
-        assert!(
-            !disabled(fit_named("inkling2-mini", &m)),
-            "35.0e9 of 35.4e9, narrowly"
-        );
-        // Without the upload this would pass at 32 GiB (33.2e9 of 34.4e9).
-        let m = inkling_machine(32);
-        let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
-            panic!("offered at 32 GiB");
-        };
-        assert!(reason.contains("GB RAM"), "{reason}");
+        // The engine's rule (`inklingbudget`): the file, the 1.4e9 dense
+        // upload and 8,192 positions of 453,120 bytes within 70% of RAM, and
+        // with a snapshot of them within 90%. The floor needs 37.2 GiB on the
+        // Unsloth file and 43.8 GiB on mainline, named rounded up.
+        for (name, short, enough) in [("inkling2-mini", 37, 38), ("inkling2-mini-q8", 43, 44)] {
+            assert!(
+                offered(&fit_named(name, &inkling_machine(enough))),
+                "{name} at {enough} GiB"
+            );
+            assert_eq!(
+                fit_named(name, &inkling_machine(short)),
+                Fit::Disabled {
+                    reason: format!("needs {enough} GB RAM (this machine: {short} GB)")
+                },
+                "{name} at {short} GiB"
+            );
+        }
         let mut m = inkling_machine(128);
         m.caps.inkling = false;
         let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
             panic!("offered without the cap");
         };
-        assert!(
-            reason == "needs macOS (Metal)" || reason == "built without inkling",
-            "{reason}"
-        );
+        assert_eq!(reason, no_inkling_reason());
         m.caps.inkling = true;
         // A Mac on which no Metal device was found: dimmed, with the reason.
         m.metal_max_buffer = None;
@@ -707,11 +706,7 @@ mod tests {
             inkling: false,
         };
         let reason = unsupported_family(Some("inkling"), caps).expect("refused");
-        if cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
-            assert_eq!(reason, "needs macOS (Metal)");
-        } else {
-            assert_eq!(reason, "built without inkling");
-        }
+        assert_eq!(reason, no_inkling_reason());
         let on = BuildCaps {
             inkling: true,
             ..caps
@@ -719,13 +714,83 @@ mod tests {
         assert_eq!(unsupported_family(Some("inkling"), on), None);
     }
 
+    /// Whether the menu may pick an engine of this fit.
+    fn offered(f: &Fit) -> bool {
+        !matches!(f, Fit::Disabled { .. })
+    }
+
+    /// What a build without the Inkling cap says, per build: a build with
+    /// the feature lacks the cap only off macOS.
+    fn no_inkling_reason() -> &'static str {
+        if cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
+            "needs macOS (Metal)"
+        } else {
+            "built without inkling"
+        }
+    }
+
+    /// The menu dims an Inkling row exactly where the engine refuses to open
+    /// it, byte for byte at the boundary, on both shipped files.
     #[cfg(feature = "inkling")]
     #[test]
-    fn the_dense_upload_figure_matches_the_engines() {
-        assert_eq!(
-            INKLING_DENSE_UPLOAD_BYTES,
-            crate::inklingengine::DENSE_UPLOAD_BYTES
-        );
+    fn the_menu_dims_inkling_exactly_where_the_engine_refuses() {
+        for (name, file) in [
+            ("inkling2-mini", 22_867_451_616_u64),
+            ("inkling2-mini-q8", 27_820_099_264),
+        ] {
+            let need = crate::inklingbudget::ram_shortfall(0, file, 453_120, 8_192)
+                .expect("0 bytes holds nothing");
+            let probes = (16..=64).map(|g| g * GIB).chain([need - 1, need, need + 1]);
+            for ram in probes {
+                let mut m = inkling_machine(0);
+                m.ram = Some(ram);
+                let refused = crate::inklingengine::memory_refusal(
+                    usize::try_from(ram).unwrap(),
+                    file,
+                    453_120,
+                    8_192,
+                )
+                .is_some();
+                assert_eq!(
+                    !offered(&fit_named(name, &m)),
+                    refused,
+                    "{name} at {ram} bytes"
+                );
+            }
+        }
+    }
+
+    /// The shipped catalog's Inkling byte counts give the thresholds the
+    /// engine's rule names: dimmed at 37 / 43 GiB, offered at 38 / 44.
+    #[test]
+    fn the_shipped_inkling_entries_need_38_and_44_gib() {
+        let cat = parse(
+            crate::engines::COMPILED_IN,
+            Layer::Published,
+            &mut Vec::new(),
+        )
+        .expect("parses");
+        let fit = |name: &str, gib: u64| {
+            let rows = evaluate(
+                Path::new("/r"),
+                &cat,
+                &inkling_machine(gib),
+                &none,
+                None,
+                &no_staged,
+            );
+            row(&rows, name).fit.clone()
+        };
+        for (name, short, enough) in [("inkling2-mini", 37, 38), ("inkling2-mini-q8", 43, 44)] {
+            assert!(offered(&fit(name, enough)), "{name} at {enough} GiB");
+            assert_eq!(
+                fit(name, short),
+                Fit::Disabled {
+                    reason: format!("needs {enough} GB RAM (this machine: {short} GB)")
+                },
+                "{name} at {short} GiB"
+            );
+        }
     }
 
     fn family_row(family: &str, caps: BuildCaps) -> EngineRow {

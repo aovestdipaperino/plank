@@ -44,6 +44,12 @@ use serde_json::{Map, Value as Json};
 use trace_stream::flint::FlintParser;
 
 use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
+// The memory budget lives in `inklingbudget`, compiled in every build,
+// because the engine menu (`enginefit`) dims Inkling rows with the same
+// predicate.
+use crate::inklingbudget::{
+    DENSE_UPLOAD_BYTES, RESIDENT_RAM_PERCENT, positions_that_fit, ram_shortfall,
+};
 use crate::nativeengine::{NativeFamily, NativeSession};
 use crate::sysprompt::{INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN};
 
@@ -336,7 +342,8 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     /// (453,124 bytes each on the real shape, 14.86 GB at 32,768, plus 8.5 MB
     /// fixed), held beside the resident state until the caller drops it.
     /// [`default_window`] sizes the window so the two fit together
-    /// ([`SNAPSHOT_PEAK_RAM_PERCENT`]); the format is unchanged.
+    /// ([`SNAPSHOT_PEAK_RAM_PERCENT`](crate::inklingbudget::SNAPSHOT_PEAK_RAM_PERCENT));
+    /// the format is unchanged.
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
         let seq = self.seq.as_ref().ok_or_else(|| {
             EngineError::new("inkling: no session to snapshot (reopening it failed)")
@@ -414,69 +421,6 @@ pub(crate) fn bytes_per_position(c: &InklingConfig) -> usize {
 /// would allocate tens of gigabytes at launch; `-c` asks for more.
 pub(crate) const DEFAULT_CTX_CAP: usize = 32_768;
 
-/// The dense weights the candle prefill uploads per session (1.3 GB on the
-/// Unsloth file, 0.7 GB on mainline), rounded up.
-pub(crate) const DENSE_UPLOAD_BYTES: u64 = 1_400_000_000;
-
-/// The share of RAM the resident state may take: the mapped file, the
-/// [`DENSE_UPLOAD_BYTES`] and the K/V plus checkpoints of every position.
-///
-/// All of it is GPU memory, and Metal caps a process's GPU working set at
-/// the device's `recommendedMaxWorkingSetSize`, about two thirds of RAM on
-/// the smaller Apple Silicon machines and three quarters on the larger ones.
-/// The engine's own check (`metalbackend::check_kv_fits`) compares the K/V
-/// alone against it, so a window sized from a larger share of RAM opens and
-/// then pages or fails on the GPU. 70% sits between the two caps; the
-/// constant is used instead of a query because the default window is sized
-/// before any Metal device exists.
-pub(crate) const RESIDENT_RAM_PERCENT: u64 = 70;
-
-/// The share of RAM the resident state plus one snapshot of a full window
-/// may take ([`snapshot_bytes`]).
-///
-/// `Engine::get_kv` copies the whole live state into one `Vec<u8>`
-/// (`OwnedSession::snapshot`), 453,124 bytes a position on the real shape,
-/// beside the resident copy. With the exactness flag on (the default) it is
-/// not taken for fork snapshots, ladder rungs or memory prefills, but it is
-/// at every turn end that moved the transcript (the session payload), at
-/// exit, `/save`, a checkpoint, a rollback and a GPU yield, so a full window
-/// pays it every turn. Under [`RESIDENT_RAM_PERCENT`] alone the peak reaches
-/// 96.6% of RAM where 32,768 positions first fit (52 GiB on the Unsloth
-/// file: 39.12 GB resident + 14.86 GB snapshot of 55.88 GB); 90% leaves the
-/// system a tenth of RAM during the copy.
-pub(crate) const SNAPSHOT_PEAK_RAM_PERCENT: u64 = 90;
-
-/// A snapshot's bytes beside each position's state: its token id.
-const SNAPSHOT_TOKEN_BYTES: u64 = 4;
-
-/// A snapshot's fixed bytes on the real shape (header and the recurrent
-/// state that does not grow with the window).
-const SNAPSHOT_FIXED_BYTES: u64 = 8_468_696;
-
-/// The bytes of a snapshot of `positions` positions of `per_position` bytes.
-fn snapshot_bytes(positions: u64, per_position: u64) -> u64 {
-    positions
-        .saturating_mul(per_position.saturating_add(SNAPSHOT_TOKEN_BYTES))
-        .saturating_add(SNAPSHOT_FIXED_BYTES)
-}
-
-/// The most positions `ram` holds beside the file: the resident state within
-/// [`RESIDENT_RAM_PERCENT`], and the resident state plus a snapshot of every
-/// position within [`SNAPSHOT_PEAK_RAM_PERCENT`].
-fn positions_that_fit(ram: u64, file_len: u64, per_position: u64) -> u64 {
-    if per_position == 0 {
-        return u64::MAX;
-    }
-    let base = file_len.saturating_add(DENSE_UPLOAD_BYTES);
-    let resident = (ram / 100 * RESIDENT_RAM_PERCENT).saturating_sub(base) / per_position;
-    let peak = (ram / 100 * SNAPSHOT_PEAK_RAM_PERCENT)
-        .saturating_sub(base.saturating_add(snapshot_bytes(0, per_position)))
-        / per_position
-            .saturating_mul(2)
-            .saturating_add(SNAPSHOT_TOKEN_BYTES);
-    resident.min(peak)
-}
-
 /// The smallest window Inkling opens by default: `enginefit::NATIVE_MIN_CTX`,
 /// or the trained context when shorter, and never 0.
 fn floor_window(trained: usize) -> usize {
@@ -484,8 +428,8 @@ fn floor_window(trained: usize) -> usize {
 }
 
 /// The window `probe` reports: the positions that fit ([`RESIDENT_RAM_PERCENT`]
-/// and [`SNAPSHOT_PEAK_RAM_PERCENT`]) beside the file and the dense upload,
-/// in whole 1024-token steps, at least [`floor_window`] and at most
+/// and [`SNAPSHOT_PEAK_RAM_PERCENT`](crate::inklingbudget::SNAPSHOT_PEAK_RAM_PERCENT))
+/// beside the file and the dense upload, in whole 1024-token steps, at least [`floor_window`] and at most
 /// [`DEFAULT_CTX_CAP`] and the trained context. `ram` of 0 or `usize::MAX`
 /// (unknown) gives the floor. A machine on which the floor does not fit is
 /// refused when the model opens ([`memory_refusal`]), so the floor here is
@@ -535,15 +479,7 @@ pub(crate) fn memory_refusal(
         return None;
     }
     let (ram, per, w) = (ram as u64, per_position as u64, window as u64);
-    if positions_that_fit(ram, file_len, per) >= w {
-        return None;
-    }
-    let base = file_len.saturating_add(DENSE_UPLOAD_BYTES);
-    let resident = base.saturating_add(w.saturating_mul(per));
-    let peak = resident.saturating_add(snapshot_bytes(w, per));
-    let need = (resident.div_ceil(RESIDENT_RAM_PERCENT))
-        .max(peak.div_ceil(SNAPSHOT_PEAK_RAM_PERCENT))
-        .saturating_mul(100);
+    let need = ram_shortfall(ram, file_len, per, w)?;
     Some(format!(
         "Inkling needs {} GB of RAM for a {window}-token window ({} GB file, {} GB dense \
          upload, {} GB of K/V, kept within {RESIDENT_RAM_PERCENT}% of RAM); this Mac has {} GB",
@@ -3487,6 +3423,7 @@ mod engine_tests {
     use super::fake::{self, FakeSeq, How};
     use super::*;
     use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
+    use crate::inklingbudget::{SNAPSHOT_PEAK_RAM_PERCENT, snapshot_bytes};
     use crate::nativeengine::{NativeFamily, to_u32};
     use gemma_engine::template::Kind;
     use inkling_engine::chat::Piece;
@@ -3766,9 +3703,9 @@ mod engine_tests {
     const TRAINED: usize = 1_048_576;
 
     /// The default window and whether the floor is refused, per RAM and
-    /// file. 36 GiB on the Unsloth file is refused here although the engine
-    /// menu (`enginefit`, 80% of RAM) offers it from about 33 GiB: the floor
-    /// needs 37.2 GiB under the 70% share, mainline 43.8 GiB.
+    /// file. The floor needs 37.2 GiB under the 70% share on the Unsloth
+    /// file, 43.8 GiB on mainline; the engine menu (`enginefit`) dims the
+    /// rows below that with the same predicate (`inklingbudget`).
     #[test]
     fn the_default_window_and_the_refusal_per_machine() {
         // (RAM GiB, file, window when it opens, refused at the floor)
@@ -3829,13 +3766,6 @@ mod engine_tests {
         // unknown RAM never refuses
         assert!(memory_refusal(0, UNSLOTH, PER, 8_192).is_none());
         assert!(memory_refusal(usize::MAX, UNSLOTH, PER, 8_192).is_none());
-    }
-
-    /// The snapshot figure matches the PLIK layout of the real shape.
-    #[test]
-    fn a_full_window_snapshot_is_counted_at_its_real_size() {
-        assert_eq!(snapshot_bytes(1, PER as u64), 453_124 + 8_468_696);
-        assert_eq!(snapshot_bytes(32_768, PER as u64), 14_856_435_928);
     }
 
     #[test]

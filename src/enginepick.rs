@@ -127,8 +127,8 @@ fn menu_loop(
             Action::Up => state.select(at.map(|i| step(rows, i, false))),
             Action::Down => state.select(at.map(|i| step(rows, i, true))),
             Action::Pick => {
-                if let Some(i) = at {
-                    return Ok(Some(rows[i].name.clone()));
+                if let Some(name) = picked(rows, at) {
+                    return Ok(Some(name.to_owned()));
                 }
             }
             Action::Cancel => return Ok(None),
@@ -136,6 +136,28 @@ fn menu_loop(
         }
     }
 }
+
+/// The engine Enter picks with the cursor at `at`: none on a dimmed row,
+/// which the cursor should never reach, so a stray selection cannot pick an
+/// engine this machine cannot run.
+fn picked(rows: &[EngineRow], at: Option<usize>) -> Option<&str> {
+    at.and_then(|i| rows.get(i))
+        .filter(|r| r.selectable())
+        .map(|r| r.name.as_str())
+}
+
+/// The width of the name column: the longest name plus two spaces, at least
+/// [`MIN_NAME_WIDTH`], so a long name never runs into its notes.
+fn name_width(rows: &[EngineRow]) -> usize {
+    rows.iter()
+        .map(|r| r.name.chars().count() + 2)
+        .max()
+        .unwrap_or(0)
+        .max(MIN_NAME_WIDTH)
+}
+
+/// The name column's width when every name is short.
+const MIN_NAME_WIDTH: usize = 14;
 
 fn draw(frame: &mut Frame, rows: &[EngineRow], state: &mut ListState) {
     let [title, list, help] = Layout::vertical([
@@ -148,6 +170,7 @@ fn draw(frame: &mut Frame, rows: &[EngineRow], state: &mut ListState) {
         Paragraph::new("Choose an engine. It becomes the default for future runs."),
         title,
     );
+    let width = name_width(rows);
     let items: Vec<ListItem> = rows
         .iter()
         .map(|r| {
@@ -157,7 +180,7 @@ fn draw(frame: &mut Frame, rows: &[EngineRow], state: &mut ListState) {
             } else {
                 Style::default()
             };
-            let mut spans = vec![Span::styled(format!("{:<14}", r.name), style)];
+            let mut spans = vec![Span::styled(format!("{:<width$}", r.name), style)];
             if !r.notes.is_empty() {
                 spans.push(Span::styled(format!("{}  ", r.notes), style));
             }
@@ -304,6 +327,42 @@ mod tests {
             .filter(|r| r.name.starts_with("inkling"))
             .collect();
         assert_eq!(initial_cursor(&only, Some("inkling2-mini")), None);
+    }
+
+    /// Enter on a dimmed row, or with no row under the cursor, picks nothing.
+    #[test]
+    fn enter_picks_only_a_selectable_row() {
+        let r = rows();
+        for i in 0..r.len() {
+            let want = r[i].selectable().then_some(r[i].name.as_str());
+            assert_eq!(picked(&r, Some(i)), want, "{}", r[i].name);
+        }
+        assert!((0..r.len()).any(|i| !r[i].selectable()));
+        assert_eq!(picked(&r, None), None);
+        assert_eq!(picked(&r, Some(r.len())), None);
+    }
+
+    /// Every shipped engine name leaves at least two spaces before its notes.
+    #[test]
+    fn the_name_column_fits_the_longest_catalog_name() {
+        use crate::engines::{COMPILED_IN, Layer, parse};
+        let cat = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
+        let named: Vec<EngineRow> = cat
+            .engines
+            .keys()
+            .map(|n| EngineRow {
+                name: n.clone(),
+                notes: String::new(),
+                fit: Fit::Installed,
+            })
+            .collect();
+        let width = name_width(&named);
+        assert!(named.iter().any(|r| r.name == "inkling2-mini-q8"));
+        for r in &named {
+            assert!(r.name.chars().count() + 2 <= width, "{}", r.name);
+        }
+        assert_eq!(name_width(&rows()), MIN_NAME_WIDTH);
+        assert_eq!(name_width(&[]), MIN_NAME_WIDTH);
     }
 
     #[test]
