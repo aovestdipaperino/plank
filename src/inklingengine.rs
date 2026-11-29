@@ -1353,6 +1353,31 @@ impl InklingSeq for MetalSeq {
 #[cfg(target_os = "macos")]
 pub type InklingEngine = crate::nativeengine::NativeEngine<InklingFamily<MetalSeq>>;
 
+/// The refusal for a backend flag Inkling has no kernels for (`--cuda`,
+/// `--cpu`), naming the flag, or `None` for Metal or no flag. Checked before
+/// anything is downloaded or opened.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn backend_refusal(backend: Option<crate::config::Backend>) -> Option<String> {
+    let flag = match backend {
+        Some(crate::config::Backend::Cuda) => "--cuda",
+        Some(crate::config::Backend::Cpu) => "--cpu",
+        _ => return None,
+    };
+    Some(format!(
+        "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop {flag})"
+    ))
+}
+
+/// An open error that means no Metal device was found, restated as
+/// [`NEEDS_METAL`]; `None` for any other error, which reads as it is.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn no_metal_device_error(text: &str) -> Option<String> {
+    text.starts_with("no Metal device")
+        .then(|| format!("{NEEDS_METAL}: {text}"))
+}
+
 /// Opens an Inkling GGUF behind [`Engine`](crate::engine::Engine). On macOS
 /// this is [`InklingEngine::open`], with `--cuda`, `--cpu` and a missing Metal
 /// device reported as [`NEEDS_METAL`] (the flag named when one was given); anywhere else the engine's Metal half is not
@@ -1368,26 +1393,12 @@ pub fn open_engine(
 ) -> Result<Box<dyn crate::engine::Engine>, EngineError> {
     #[cfg(target_os = "macos")]
     {
-        let flag = match backend {
-            Some(crate::config::Backend::Cuda) => Some("--cuda"),
-            Some(crate::config::Backend::Cpu) => Some("--cpu"),
-            _ => None,
-        };
-        if let Some(flag) = flag {
-            return Err(EngineError::new(format!(
-                "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop {flag})"
-            )));
+        if let Some(refusal) = backend_refusal(backend) {
+            return Err(EngineError::new(refusal));
         }
         InklingEngine::open(path, ctx, backend)
             .map(|e| Box::new(e) as Box<dyn crate::engine::Engine>)
-            .map_err(|e| {
-                let text = e.to_string();
-                if text.starts_with("no Metal device") {
-                    EngineError::new(format!("{NEEDS_METAL}: {text}"))
-                } else {
-                    e
-                }
-            })
+            .map_err(|e| no_metal_device_error(&e.to_string()).map_or(e, EngineError::new))
     }
     #[cfg(not(target_os = "macos"))]
     {

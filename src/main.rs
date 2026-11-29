@@ -915,9 +915,9 @@ fn select_session_family(cfg: &plank::config::AgentConfig) {
 }
 
 /// The model family a selection runs as: the file's own when it is on disk,
-/// else the catalog's declared `family` (so a Gemma or Flint engine not
-/// downloaded yet still routes to its native engine and names `.gemma.kv` or
-/// `.flint.kv` files), else `Ds4`.
+/// else the catalog's declared `family` (so a Gemma, Flint or Inkling engine
+/// not downloaded yet still routes to its native engine and names `.gemma.kv`,
+/// `.flint.kv` or `.inkling.kv` files), else `Ds4`.
 fn selection_family(
     sel: &plank::engines::Selection,
     path: &std::path::Path,
@@ -928,6 +928,8 @@ fn selection_family(
         plank::gguf::ModelFamily::Gemma
     } else if sel.family.as_deref() == Some("flint") {
         plank::gguf::ModelFamily::Flint
+    } else if sel.family.as_deref() == Some("inkling") {
+        plank::gguf::ModelFamily::Inkling
     } else {
         plank::gguf::ModelFamily::Ds4
     }
@@ -1607,10 +1609,17 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
         return Ok((make_fake_engine(cfg), None));
     }
     // The native families first, in both cfgs: none of the DeepSeek-sized
-    // gates below apply to Gemma or Flint.
-    #[cfg(any(feature = "gemma", feature = "flint"))]
+    // gates below apply to Gemma, Flint or Inkling.
+    #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
     if let Some(native) = route_native(cfg) {
         return native;
+    }
+    // With no native engine built there is no `route_native`; an Inkling file
+    // must still never reach the C engine, which exits on a file it cannot
+    // load.
+    #[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
+    if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
+        return Err(refusal);
     }
     #[cfg(ds4_engine)]
     {
@@ -1748,8 +1757,8 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 }
 
 /// The echo stub, on a build without the ds4 engine. A named model is refused
-/// rather than silently answered by the stub; a Gemma or Flint model never
-/// gets here (see [`route_native`]).
+/// rather than silently answered by the stub; a Gemma, Flint or Inkling model
+/// never gets here (see `route_native`).
 #[cfg(not(ds4_engine))]
 fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(model) = &cfg.model_spec {
@@ -1763,11 +1772,11 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 /// A local engine and the factory that reopens it after a GPU yield.
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
 
-/// Opens the model on its native Rust engine when it is a Gemma or Flint
-/// model, `None` when it is neither. Decided ahead of every DeepSeek-sized
-/// gate in [`make_local_engine`] (the RAM floor and the single-instance model
-/// lock).
-#[cfg(any(feature = "gemma", feature = "flint"))]
+/// Opens the model on its native Rust engine when it is a Gemma, Flint or
+/// Inkling model, `None` when it is none of them. Decided ahead of every
+/// DeepSeek-sized gate in [`make_local_engine`] (the RAM floor and the
+/// single-instance model lock).
+#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
 fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     let model = cfg.model_path.clone()?;
     let sel = cfg.selection.as_ref()?;
@@ -1776,6 +1785,16 @@ fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
         plank::gguf::ModelFamily::Gemma => Some(make_gemma_engine(cfg, sel, model)),
         #[cfg(feature = "flint")]
         plank::gguf::ModelFamily::Flint => Some(make_flint_engine(cfg, sel, model)),
+        #[cfg(all(feature = "inkling", target_os = "macos"))]
+        plank::gguf::ModelFamily::Inkling => Some(make_inkling_engine(cfg, sel, model)),
+        // The feature is a default, so this arm is what Linux and Windows
+        // builds reach: a runtime error, never a link failure.
+        #[cfg(all(feature = "inkling", not(target_os = "macos")))]
+        plank::gguf::ModelFamily::Inkling => {
+            Some(Err(plank::inklingengine::NEEDS_METAL.to_string()))
+        }
+        #[cfg(not(feature = "inkling"))]
+        plank::gguf::ModelFamily::Inkling => Some(Err(INKLING_NOT_BUILT.to_string())),
         _ => None,
     }
 }
@@ -1806,17 +1825,55 @@ fn make_flint_engine(
     make_native_engine::<plank::flintengine::FlintFamily>(cfg, sel, model)
 }
 
+/// Loads an Inkling 2 model on [`plank::inklingengine::InklingEngine`].
+///
+/// `--cuda` and `--cpu` are refused by name before anything is downloaded:
+/// the engine has Metal kernels only.
+///
+/// # Errors
+/// As [`make_native_engine`], with a missing Metal device reported as
+/// [`plank::inklingengine::NEEDS_METAL`].
+#[cfg(all(feature = "inkling", target_os = "macos"))]
+fn make_inkling_engine(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: std::path::PathBuf,
+) -> Result<LocalEngine, String> {
+    if let Some(refusal) = plank::inklingengine::backend_refusal(cfg.backend) {
+        return Err(refusal);
+    }
+    make_native_engine::<plank::inklingengine::InklingFamily<plank::inklingengine::MetalSeq>>(
+        cfg, sel, model,
+    )
+    .map_err(|e| plank::inklingengine::no_metal_device_error(&e).unwrap_or(e))
+}
+
+/// What a build without the `inkling` feature says to an Inkling model.
+#[cfg(not(feature = "inkling"))]
+const INKLING_NOT_BUILT: &str =
+    "this build has no Inkling engine; rebuild with the inkling feature";
+
+/// [`INKLING_NOT_BUILT`] when the selection is an Inkling model, on a build
+/// with no native engine at all (so no `route_native`).
+#[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
+fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
+    let model = cfg.model_path.as_ref()?;
+    let sel = cfg.selection.as_ref()?;
+    (selection_family(sel, model) == plank::gguf::ModelFamily::Inkling)
+        .then(|| INKLING_NOT_BUILT.to_string())
+}
+
 /// Loads a model on the native Rust engine of family `F`
 /// ([`plank::nativeengine::NativeEngine`]).
 ///
 /// Downloads a missing managed main like the ds4 path does, but takes none of
-/// its DeepSeek-sized gates and no side artifacts: neither Gemma nor Flint has
-/// an `mtp` or `vision` companion. The reopen factory only re-checks the file,
-/// since the native engine holds no process lock.
+/// its DeepSeek-sized gates and no side artifacts: no native family (Gemma,
+/// Flint, Inkling) has an `mtp` or `vision` companion. The reopen factory only
+/// re-checks the file, since the native engine holds no process lock.
 ///
 /// # Errors
 /// When the model is absent and cannot be fetched, or fails to open.
-#[cfg(any(feature = "gemma", feature = "flint"))]
+#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
 fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     cfg: &AgentConfig,
     sel: &plank::engines::Selection,
@@ -2048,13 +2105,18 @@ fn make_host(cfg: &AgentConfig) -> Result<plank::host::EngineHost, String> {
         session_ctx_size: (cfg.session_ctx_size > 0).then_some(cfg.session_ctx_size),
         kv_budget_bytes: (cfg.kv_budget_bytes > 0).then_some(cfg.kv_budget_bytes),
     };
-    // The shared host is built on the ds4 engine's shared model; a Gemma or
-    // Flint model must not fall into its DeepSeek-sized gates and C open.
+    // The shared host is built on the ds4 engine's shared model; a Gemma,
+    // Flint or Inkling model must not fall into its DeepSeek-sized gates and
+    // C open.
     if matches!(
         selection_family_or_file(cfg),
-        plank::gguf::ModelFamily::Gemma | plank::gguf::ModelFamily::Flint
+        plank::gguf::ModelFamily::Gemma
+            | plank::gguf::ModelFamily::Flint
+            | plank::gguf::ModelFamily::Inkling
     ) {
-        return Err("--shared-engine does not support Gemma or Flint models yet".to_string());
+        return Err(
+            "--shared-engine does not support Gemma, Flint or Inkling models yet".to_string(),
+        );
     }
     #[cfg(ds4_engine)]
     {
@@ -2455,6 +2517,144 @@ mod tests {
             selection_family(&sel, &missing),
             plank::gguf::ModelFamily::Ds4
         );
+    }
+
+    /// A catalog selection whose main is `main`, with family hint `family`.
+    fn inkling_test_selection(
+        main: &std::path::Path,
+        family: Option<&str>,
+    ) -> plank::engines::Selection {
+        plank::engines::Selection {
+            id: None,
+            main: main.to_path_buf(),
+            mtp: None,
+            vision: None,
+            managed_main: true,
+            urls: std::collections::BTreeMap::new(),
+            family: family.map(str::to_string),
+        }
+    }
+
+    /// A config that selected `sel`, with nothing else set.
+    fn inkling_test_config(
+        sel: plank::engines::Selection,
+        backend: Option<plank::config::Backend>,
+    ) -> AgentConfig {
+        AgentConfig {
+            model_path: Some(sel.main.clone()),
+            selection: Some(sel),
+            backend,
+            ..AgentConfig::default()
+        }
+    }
+
+    /// An Inkling engine not downloaded yet routes by the catalog's hint, so
+    /// it reaches `InklingEngine` and names `.inkling.kv` transcripts, not
+    /// `.ds4.kv` ones.
+    #[test]
+    fn a_missing_inkling_engine_routes_by_its_catalog_hint() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-inkling-hint-{}-absent.gguf",
+            std::process::id()
+        ));
+        let sel = inkling_test_selection(&absent, Some("inkling"));
+        let family = selection_family(&sel, &absent);
+        assert_eq!(family, plank::gguf::ModelFamily::Inkling);
+        assert_eq!(plank::session::family_ext(family), ".inkling.kv");
+    }
+
+    /// A file on disk is classified by its own `general.architecture`, in
+    /// both spellings, whatever (or whether) the catalog hints.
+    #[test]
+    fn an_inkling_file_routes_by_its_architecture() {
+        use std::io::Write;
+        for arch in ["inkling2", "inkling2_loop"] {
+            let path = std::env::temp_dir().join(format!(
+                "plank-inkling-arch-{}-{arch}.gguf",
+                std::process::id()
+            ));
+            let put = |kv: &mut Vec<u8>, s: &str| {
+                kv.extend_from_slice(&(s.len() as u64).to_le_bytes());
+                kv.extend_from_slice(s.as_bytes());
+            };
+            let mut kv = Vec::new();
+            put(&mut kv, "general.architecture");
+            kv.extend_from_slice(&8u32.to_le_bytes());
+            put(&mut kv, arch);
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"GGUF").unwrap();
+            f.write_all(&3u32.to_le_bytes()).unwrap();
+            f.write_all(&0u64.to_le_bytes()).unwrap(); // tensors
+            f.write_all(&1u64.to_le_bytes()).unwrap(); // metadata keys
+            f.write_all(&kv).unwrap();
+            drop(f);
+            for hint in [None, Some("gemma")] {
+                let sel = inkling_test_selection(&path, hint);
+                let family = selection_family(&sel, &path);
+                assert_eq!(family, plank::gguf::ModelFamily::Inkling, "{arch} {hint:?}");
+                assert_eq!(plank::session::family_ext(family), ".inkling.kv");
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// An Inkling selection never falls through to the C engine: it opens
+    /// `InklingEngine` on macOS (here refused for `--cpu`, by name, before
+    /// any download), and is a runtime error everywhere else.
+    #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+    #[test]
+    fn route_native_takes_every_inkling_selection() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-inkling-route-{}-absent.gguf",
+            std::process::id()
+        ));
+        let cfg = inkling_test_config(
+            inkling_test_selection(&absent, Some("inkling")),
+            Some(plank::config::Backend::Cpu),
+        );
+        let Some(Err(err)) = route_native(&cfg) else {
+            panic!("an Inkling selection must be refused here");
+        };
+        #[cfg(feature = "inkling")]
+        assert!(err.starts_with(plank::inklingengine::NEEDS_METAL), "{err}");
+        #[cfg(all(feature = "inkling", target_os = "macos"))]
+        assert!(err.contains("drop --cpu"), "{err}");
+        #[cfg(not(feature = "inkling"))]
+        assert_eq!(err, INKLING_NOT_BUILT);
+        // A DeepSeek selection is not a native one.
+        let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
+        assert!(route_native(&ds4).is_none());
+    }
+
+    /// With no native engine built there is no `route_native`, and an
+    /// Inkling model is still refused ahead of the C engine.
+    #[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
+    #[test]
+    fn a_build_without_native_engines_refuses_an_inkling_model() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-inkling-unbuilt-{}-absent.gguf",
+            std::process::id()
+        ));
+        let cfg = inkling_test_config(inkling_test_selection(&absent, Some("inkling")), None);
+        assert_eq!(
+            refuse_unbuilt_inkling(&cfg).as_deref(),
+            Some(INKLING_NOT_BUILT)
+        );
+        let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
+        assert_eq!(refuse_unbuilt_inkling(&ds4), None);
+    }
+
+    #[test]
+    fn the_shared_engine_refuses_an_inkling_model() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-inkling-shared-{}-absent.gguf",
+            std::process::id()
+        ));
+        let cfg = inkling_test_config(inkling_test_selection(&absent, Some("inkling")), None);
+        let Err(err) = make_host(&cfg) else {
+            panic!("--shared-engine must refuse an Inkling model");
+        };
+        assert!(err.contains("Inkling"), "{err}");
     }
 
     #[test]
