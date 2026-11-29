@@ -1782,6 +1782,32 @@ type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
 /// single-instance model lock).
 #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
 fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
+    #[cfg(all(feature = "inkling", target_os = "macos"))]
+    let inkling = make_inkling_engine;
+    #[cfg(not(all(feature = "inkling", target_os = "macos")))]
+    let inkling = |_: &AgentConfig,
+                   _: &plank::engines::Selection,
+                   _: std::path::PathBuf|
+     -> Result<LocalEngine, String> {
+        unreachable!("no Inkling arm loads in this build")
+    };
+    route_native_with(cfg, inkling)
+}
+
+/// [`route_native`] with the Inkling loader injected: the macOS arm calls
+/// it (elsewhere the arm is a runtime error and it is never called), so a
+/// test takes that arm without downloading or opening anything.
+#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+fn route_native_with(
+    cfg: &AgentConfig,
+    inkling: impl FnOnce(
+        &AgentConfig,
+        &plank::engines::Selection,
+        std::path::PathBuf,
+    ) -> Result<LocalEngine, String>,
+) -> Option<Result<LocalEngine, String>> {
+    #[cfg(not(all(feature = "inkling", target_os = "macos")))]
+    let _ = inkling;
     let model = cfg.model_path.clone()?;
     let sel = cfg.selection.as_ref()?;
     match selection_family(sel, &model) {
@@ -1790,7 +1816,7 @@ fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
         #[cfg(feature = "flint")]
         plank::gguf::ModelFamily::Flint => Some(make_flint_engine(cfg, sel, model)),
         #[cfg(all(feature = "inkling", target_os = "macos"))]
-        plank::gguf::ModelFamily::Inkling => Some(make_inkling_engine(cfg, sel, model)),
+        plank::gguf::ModelFamily::Inkling => Some(inkling(cfg, sel, model)),
         // The feature is a default, so this arm is what Linux and Windows
         // builds reach: a runtime error, never a link failure.
         #[cfg(all(feature = "inkling", not(target_os = "macos")))]
@@ -2679,25 +2705,21 @@ mod tests {
             "plank-inkling-route-{}-absent.gguf",
             std::process::id()
         ));
-        let sel = inkling_test_selection(&absent, Some("inkling"));
-        let cfg = inkling_test_config(sel.clone(), Some(plank::config::Backend::Cpu));
+        let cfg = inkling_test_config(
+            inkling_test_selection(&absent, Some("inkling")),
+            Some(plank::config::Backend::Cpu),
+        );
         // On macOS the arm is `make_inkling_engine`, which would download:
-        // drive its refusal step with a loader that must not run.
+        // take the arm with its refusal step over a loader that must not run.
         #[cfg(all(feature = "inkling", target_os = "macos"))]
-        let err = {
-            assert_eq!(
-                selection_family(&sel, &absent),
-                plank::gguf::ModelFamily::Inkling
-            );
-            match make_inkling_engine_with(&cfg, &sel, absent.clone(), |_, _, _| {
+        let routed = route_native_with(&cfg, |c, s, m| {
+            make_inkling_engine_with(c, s, m, |_, _, _| {
                 panic!("the download was reached before the --cpu refusal")
-            }) {
-                Ok(_) => panic!("an Inkling selection must be refused here"),
-                Err(e) => e,
-            }
-        };
+            })
+        });
         #[cfg(not(all(feature = "inkling", target_os = "macos")))]
-        let Some(Err(err)) = route_native(&cfg) else {
+        let routed = route_native(&cfg);
+        let Some(Err(err)) = routed else {
             panic!("an Inkling selection must be refused here");
         };
         #[cfg(feature = "inkling")]

@@ -937,6 +937,29 @@ mod tests {
             }
             assert_eq!(refused(name, 64), None, "{name} at 64 GiB");
         }
+        // The shipped catalog's entries give the same verdicts.
+        let shipped = parse(
+            crate::engines::COMPILED_IN,
+            Layer::Published,
+            &mut Vec::new(),
+        )
+        .expect("parses");
+        for name in ["inkling2-mini", "inkling2-mini-q8"] {
+            let sel = crate::engines::resolve_in(Path::new("/r"), &shipped, Choice::Spec(name))
+                .expect("resolves");
+            for gib in [24, 32, 36] {
+                assert!(
+                    inkling_refusal_before_download_in(&shipped, &sel, Some(gib * GIB), 0)
+                        .is_some(),
+                    "shipped {name} at {gib} GiB"
+                );
+            }
+            assert_eq!(
+                inkling_refusal_before_download_in(&shipped, &sel, Some(64 * GIB), 0),
+                None,
+                "shipped {name} at 64 GiB"
+            );
+        }
     }
 
     /// An explicit `-c` below the floor is the window the engine opens, so

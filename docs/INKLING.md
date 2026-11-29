@@ -15,7 +15,11 @@ Unsloth (`inkling2`). It runs on Metal only. There are no CPU or CUDA
 kernels, so off macOS, with `--cpu`, or on a Mac where no Metal device is
 found, opening an Inkling model answers "Inkling needs Metal on this build"
 (or says which flag to drop), and the engine picker shows both catalog
-entries dimmed with the reason.
+entries dimmed with the reason. Under `--cpu` or `--cuda` the picker dims them
+too, naming the flag to drop, and an explicit `--model` with either flag is
+refused before anything is downloaded. A Mac with no Metal device and no flag
+is the one case still found late: the CPU fallback is refused only when the
+model loads, after a managed engine's download.
 
 The cargo feature `inkling` is on by default in plank, so every build carries
 the adapter, including the ones that cannot run it. Like Gemma and Flint it
@@ -76,7 +80,10 @@ Resulting default windows:
 
 At the 8,192 floor the Unsloth file needs 37.2 GiB of RAM and the mainline
 file 43.8 GiB. A machine below that is refused at open ("needs ... RAM, this
-machine has ..."), on every path, `-c` included, and the engine menu dims the
+machine has ..."), on every path, `-c` included. A managed engine not yet on
+disk is refused with the same text before its download, from the catalog's
+byte count and `kvBytesPerToken` (`enginefit::inkling_refusal_before_download`),
+so a small Mac never fetches 23-28 GB only to be refused. The engine menu dims the
 same rows through the same predicate (`ram_shortfall`): a 37 GiB machine sees
 the Unsloth entry dimmed and a 38 GiB one sees it offered, and the same pair
 for mainline sits at 43 and 44. The dense upload (about 1.4 GB, made once per
