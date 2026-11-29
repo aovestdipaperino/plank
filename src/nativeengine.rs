@@ -173,6 +173,14 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
         Vec::new()
     }
 
+    /// The translator a pass under `opts` starts with, for a family whose
+    /// stream depends on how the pass was opened (a resumed reply,
+    /// `opts.continue_reply`, whose text so far ended inside a block its
+    /// recorded ids closed). The default, a fresh translator, ignores `opts`.
+    fn translator_for(&self, _opts: &GenerationOptions) -> Self::Translator {
+        Self::Translator::default()
+    }
+
     /// Told the reasoning level before the session is invalidated for it,
     /// for a family whose template renders more than on and off.
     fn think_changed(&mut self, _mode: ThinkMode) {}
@@ -715,7 +723,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         } else {
             0x2545_f491_4f6c_dd1d
         });
-        let mut tr = F::Translator::default();
+        let mut tr = self.family.translator_for(opts);
         let mut utf8 = Utf8Stream::default();
         // A closed reasoning block is the reply's opening: streamed, recorded.
         let (mut reply_text, mut reply) = closed.unwrap_or_default();
@@ -1358,6 +1366,97 @@ mod tests {
         // "!", "more" and the generation prefix.
         assert_eq!(e.session.prefills.last(), Some(&6));
         assert_eq!(e.session.tokens()[live.len()], u32::from(b'!'));
+    }
+
+    /// The translator of each pass comes from the family, which sees the
+    /// pass's options; a family that does not override the hook (Gemma,
+    /// Flint) gets a fresh one whatever they are.
+    #[test]
+    fn each_pass_starts_with_the_translator_the_family_gives_for_its_options() {
+        #[derive(Debug)]
+        struct Resumer;
+        impl NativeFamily for Resumer {
+            type Model = ();
+            type Session = Fake;
+            /// Whether the pass was a resumed one.
+            type Translator = bool;
+            const LABEL: &'static str = "resumer";
+            const SUPPORTS_CUDA: bool = false;
+            fn open(_: &Path, _: &Device, _: usize) -> Result<(Arc<()>, Self), EngineError> {
+                Ok((Arc::new(()), Self))
+            }
+            fn probe(_: &Path) -> Result<(usize, usize), EngineError> {
+                Ok((256, 1))
+            }
+            fn kv_bytes_per_token((): &()) -> usize {
+                1
+            }
+            fn context_length((): &()) -> usize {
+                256
+            }
+            fn session(_: &Arc<()>, _: usize) -> Result<Fake, EngineError> {
+                Ok(Fake::default())
+            }
+            fn translator_for(&self, opts: &GenerationOptions) -> bool {
+                opts.continue_reply
+            }
+            fn model_name(&self) -> String {
+                String::new()
+            }
+            fn bos(&self) -> Option<u32> {
+                None
+            }
+            fn render(&self, _: Kind, text: &str, _: Option<Kind>, _: bool, _: usize) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn generation_prefix(&self, _: Option<Kind>, _: bool) -> Vec<u32> {
+                Vec::new()
+            }
+            fn is_stop(&self, id: u32) -> bool {
+                id == 0
+            }
+            fn count_tokens(&self, text: &str) -> usize {
+                text.len()
+            }
+            /// Writes `^` before the first token of a resumed pass.
+            fn translate(&self, resumed: &mut bool, id: u32, _: &mut Utf8Stream) -> String {
+                let c = char::from_u32(id).map(String::from).unwrap_or_default();
+                if std::mem::take(resumed) {
+                    format!("^{c}")
+                } else {
+                    c
+                }
+            }
+        }
+        let mut e = NativeEngine::<Resumer>::open_on_cpu(Path::new("unused"), 256).unwrap();
+        let stream = |e: &mut NativeEngine<Resumer>, flat: &str, continue_reply: bool| {
+            e.session.script = b"ok".iter().copied().map(u32::from).collect();
+            let opts = GenerationOptions {
+                n_predict: 16,
+                temperature: 0.0,
+                continue_reply,
+                ..GenerationOptions::default()
+            };
+            let mut text = String::new();
+            e.generate(Prompt::Flat(flat), &opts, &|| false, &|| true, &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    text.push_str(&t);
+                }
+            })
+            .unwrap();
+            text
+        };
+        assert_eq!(stream(&mut e, T1, false), "ok");
+        let flat = format!("{T1}[assistant]\nok\n");
+        assert_eq!(stream(&mut e, &flat, true), "^ok");
+        let last = e.transcript.spans().last().unwrap();
+        assert_eq!(last.text, "ok^ok", "the resumed pass extends the span");
+        // the default ignores the options
+        let opts = GenerationOptions {
+            continue_reply: true,
+            ..GenerationOptions::default()
+        };
+        fake().family.translator_for(&opts); // `()`: nothing to carry
     }
 
     /// The family hears of a reasoning change once, before the session is
