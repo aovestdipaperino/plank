@@ -2070,3 +2070,96 @@ bit-identical, U 5.401e-7. Lib digests unchanged: f32 5f5e9e6a04634517, q8_0
 64afce22a4a0d325, prefill-then-decode 2c862b93ea2b90cf.
 `every_kernel_source_mutation_fails_its_test` passes with the nine `attn:`
 entries gone (the other needles still match exactly once).
+
+## B3: the plank adapter
+
+plank runs this crate behind its `Engine` trait (`src/inklingengine.rs`,
+`docs/INKLING.md`). B3 added what that needs and changed no kernel and no
+`Backend`; the Spec D gates did not move.
+
+### `OwnedSession`
+
+`InklingModel::owned_session(self: &Arc<Self>, ctx)` returns an
+`OwnedSession`: a `Session<MetalBackend>` plus the `Arc<InklingModel>` that
+backs the file reference inside it, so the pair can sit in one `'static` value
+(plank's engine) and cross threads. The contract:
+
+- The session field is declared before the model and the struct has no `Drop`
+  impl, so the session drops first. A test pins the field order; the SAFETY
+  comment on `owned_session` lists the five invariants behind the one `unsafe`
+  lifetime extension.
+- It is `Send`, derived by the compiler (no `unsafe impl`). One owner moves it
+  between threads. `Sync` is not a supported use: the `&self` methods (`pos`,
+  `tokens`, `snapshot`) must stay read-only, and they still submit work on the
+  session's one command stream. Each session opens its own candle Metal device
+  and command stream.
+- Methods: `pos`, `cap`, `tokens` (`&[i32]`), `broken`, `prefill`,
+  `decode_step`, `truncate`, `snapshot`, `restore`, `model`. K/V is allocated
+  when the session opens. A prefill or step either commits or leaves the
+  session as it was; `truncate` restores the checkpoint at or below the cut and
+  replays up to 64 tokens (within the Spec D truncation gates, not bit-exact);
+  a failure that cannot be undone breaks the session and everything after it
+  refuses.
+
+### The `PLIK` layout
+
+Integers little endian. `snapshot()` writes it and `restore()` reads it:
+
+| field | bytes |
+|---|---|
+| magic `PLIK` | 4 |
+| format `2u32` | 4 |
+| signature: `u32` length, then text | 4 + n |
+| `n_tokens: u32`, then the tokens as `i32` | 4 + 4n |
+| `has_logits: u8`, then `vocab` f32 when 1 | 1 + 4v |
+| `n_checkpoints: u32`, then per checkpoint `pos: u64` and its conv floats | |
+| the conv floats at `pos` | |
+| per slot: K rows `0..pos`, then V rows `0..pos`, f32 | |
+
+The signature is the config's `Debug` text, the K/V cache type and a SHA-256
+of the GGUF header (every metadata key and value, tokenizer included, and every
+tensor's name, dims and type; no weights and no offsets, so a `.ggd` delta of
+the same file keeps its blobs). Format 1, which had no digest, is refused as
+another format. K/V is f32 whatever the cache type; an f16 cache widens and
+narrows exactly. `restore` checks every field and length before it writes, so a
+refused blob leaves the session as it was; once it writes, a failure poisons
+the session. A restored session is the original bit for bit (the tiny-model
+Metal test asserts equal logits bits over further steps and after a truncation;
+`tests/snapshot_real.rs` does it on both real files).
+
+Size on both real files: 453,124 bytes a position (393,216 of K/V, 59,904 of
+checkpoints, 4 of token) plus a fixed part of about 8.5 MB (the position-0
+checkpoint, the conv history, the last logits and the signature; 8,468,766 as
+measured with the digest in the signature). The decode graph's router rows
+and `last_tn` are not restored, so nothing may read routes after a restore
+before the next forward call.
+
+### The `testgguf` feature
+
+`testgguf` (off by default; it enables `candle` and flint's `testgguf`)
+compiles `inkling_engine::testgguf`: `tiny_chat_header()` and
+`tiny_chat_model()`, a tiny tokenizer header carrying the twelve chat markers
+(`TINY_MARKERS`) and a tiny chat model, so a dependent (plank's
+`cargo test --lib`) tests the template and the stream translation with no
+model file.
+
+### New public items
+
+`api::OwnedSession` with `pos`, `tokens`, `cap`, `prefill`, `decode_step`,
+`truncate`, `broken`, `snapshot`, `restore`, `model`; `InklingModel::owned_session`;
+in `chat`: `CONTENT_XML`, `CONTENT_INVOKE_TOOL_JSON`, `ReplyReader::in_header`,
+and the pure piece builders `system_message`, `user_message`, `effort_message`,
+`tool_declare`, `tool_message`, `thinking_block`, `text_block`,
+`tool_call_json`, `tool_call_block`, `canonical_json`, `tool_call_json_value`,
+`tool_specs_json`, `tool_declare_value` and `assistant_message`; the
+`testgguf` module.
+
+### Gates after B3
+
+Checked after each engine-crate task with `spec_d_gates.sh <label> all`, whose
+figure lines `spec_c_figdiff.sh` compares with the reference run: 14 of 14
+figure lines equal at the B0 baseline and after the snapshot work (labels
+`B0-base`, `B3-T3`, `B3-T3b`), all NOT QUIET (load 3 to 10), so no speed is
+claimed from them. The gates after the whole of B3, with the three lib
+digests (`5f5e9e6a04634517`, `64afce22a4a0d325`, `2c862b93ea2b90cf`), are
+owed by Task 17 and not recorded here yet.

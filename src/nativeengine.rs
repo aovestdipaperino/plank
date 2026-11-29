@@ -1,14 +1,17 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! A native-Rust model behind [`Engine`], over gemma-engine's shared session.
+//! A native-Rust model behind [`Engine`], over a [`NativeSession`]: gemma-engine's
+//! shared session for Gemma and Flint, the Inkling engine's owned session for Inkling.
 //!
 //! The transcript discipline is the ds4 engine's: the rendered transcript is
 //! split into sections, the leading sections that match recorded spans keep
 //! their tokens verbatim, and only the rest is rendered (with the family's
 //! chat template) and tokenized. Unlike the ds4 KV, the native session's is
 //! prefix-truncatable, so a prompt that diverges anywhere keeps the KV up to
-//! that token and prefills only the remainder.
+//! that token and prefills only the remainder. Gemma and Flint drop K/V rows;
+//! Inkling restores a conv checkpoint and replays up to 64 tokens, which is
+//! within the engine's truncation gates but not bit-exact.
 //!
 //! What differs between model families (opening the file, the template, the
 //! stop ids, the stream translation) sits behind [`NativeFamily`]; the
@@ -142,6 +145,11 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 
     /// `(context_length, kv_bytes_per_token)` from the file header alone.
     ///
+    /// The first figure is the window a launch with no `-c` would open, which
+    /// the shared default then weighs against RAM. Gemma and Flint report the
+    /// trained context; Inkling allocates its K/V at open, so it reports a
+    /// RAM-sized window (`inklingengine::default_window`, at most 32,768).
+    ///
     /// # Errors
     /// When the header does not read as this family's.
     fn probe(path: &Path) -> Result<(usize, usize), EngineError>;
@@ -158,10 +166,13 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
     /// When the session's state cannot be allocated.
     fn session(model: &Arc<Self::Model>, ctx: usize) -> Result<Self::Session, EngineError>;
 
-    /// Whether a truncation to the common prefix costs nothing, so the agent
-    /// can skip fork snapshots and ladder rungs
-    /// ([`Engine::kv_truncates_exactly`]). True for a session that only
-    /// drops K/V.
+    /// Whether a divergence behind the live end does not rebuild from zero,
+    /// so the agent can skip fork snapshots and ladder rungs
+    /// ([`Engine::kv_truncates_exactly`]). It is read as that, not as
+    /// bit-exactness. True for a session that only drops K/V (Gemma, Flint).
+    /// Inkling answers true as well although its truncation is a replay of up
+    /// to 64 tokens that is not bit-exact, and `PLANK_INKLING_EXACT=0` makes
+    /// it false; see `docs/INKLING.md`.
     fn truncates_exactly(&self) -> bool {
         true
     }
@@ -831,9 +842,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     /// Reports the reusable prefix as the live end: `live == common`.
     ///
-    /// The native KV truncates exactly, so a prompt that diverges behind the
-    /// live end keeps every token up to the divergence and prefills only the
-    /// rest. That is never the rebuild-from-zero shape
+    /// The native KV truncates to any common prefix (Gemma and Flint by
+    /// dropping rows, Inkling by a checkpoint restore and a short replay), so
+    /// a prompt that diverges behind the live end keeps every token up to the
+    /// divergence and prefills only the rest. That is never the rebuild-from-zero shape
     /// `KvReuse::rebuilds_from_zero` describes (the ds4 sync's), which the
     /// agent answers by restoring a ladder rung or fork snapshot and by
     /// skipping prompt suggestions. Reporting the real session length would

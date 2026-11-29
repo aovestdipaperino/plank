@@ -4016,6 +4016,32 @@ adapter spec, which asked for "version 2 to 3": the rule above wins, and the
 release notes should say the catalog version did not move.
 
 
+## Inkling behind `NativeEngine`
+
+`Engine::kv_truncates_exactly` is consumed by the agent as "a divergence does
+not rebuild from zero", not as a claim of bit-exactness. That is why Inkling
+ships `true` although its truncation is a checkpoint restore and a replay of up
+to 64 tokens through the prefill kernels: the state it leaves is within the
+Spec D truncation gates and not bit-exact, and the agent only needs to know
+that no rebuild follows. With `false` (`PLANK_INKLING_EXACT=0`, only the exact
+value `0`) every suggestion pass, memory pass and sub-agent copies the whole
+snapshot out and back, which grows with the depth (5.7 GB at 12,622 tokens in
+the NOT QUIET real-file run), and each ladder rung is a full snapshot. The
+probe reports `live == common` either way, because the session can always
+truncate to the common prefix; reporting the real length would make the agent
+restore rungs and skip suggestions for nothing. A cut-short reply records
+`<|end_message|>` through `NativeFamily::reply_closing`, and
+`<|content_model_end_sampling|>` is not recorded with the reply: the next
+section renders it.
+
+Two more traps from the same work. With reasoning Off (effort 0) both GGUFs
+still write a `<think>` block on every reply, cause not established, so "off"
+means short. And the Inkling memory rule is 70% of RAM resident and 90% with a
+full snapshot (`inklingbudget.rs`), not the 80% the other native families use:
+the 80% rule offered Unsloth from about 33 GiB while the engine needs 37.2 GiB
+(43.8 GiB for mainline), so the menu and the engine now share one predicate
+and a test pins that the menu dims exactly where the open refuses.
+
 ## Write containment on Windows: canonical roots against a lexical target
 
 `Sandbox::write_roots` canonicalizes its roots, and on Windows

@@ -51,6 +51,7 @@ flowchart TD
     native[nativeengine<br/>NativeEngine adapter]
     gemma[gemmaengine<br/>Gemma 4, feature gemma]
     flint[flintengine<br/>Flint, feature flint]
+    inkling[inklingengine<br/>Inkling 2, feature inkling]
     echo[EchoEngine<br/>stub]
     profile[profile.rs<br/>active --profile spec]
 
@@ -64,11 +65,13 @@ flowchart TD
     engine --> native
     native --> gemma
     native --> flint
+    native --> inkling
     engine --> echo
     ds4 --> cengine[(refs/ds4 C engine<br/>Metal)]
     gemma --> gcrate[(crates/gemma-engine<br/>candle: Metal or CPU)]
     flint --> fcrate[(crates/flint-engine<br/>NVFP4 on Metal or CPU)]
     fcrate --> gcrate
+    inkling --> icrate[(crates/inkling-engine<br/>Metal only)]
     profile -.-> session
     profile -.-> tools
     profile -.-> agent
@@ -149,6 +152,16 @@ A fourth family, Flint (`ModelFamily::Flint`, `ToolSyntax::Flint`,
 `flint` catalog engine carries a `"family": "flint"` hint for the same reason
 as the Gemma ones, and the shape name the engine reports (`Flint …`, from
 `general.name`) selects the dialect. See `docs/FLINT.md`.
+
+A fifth family, Inkling (`ModelFamily::Inkling`, `ToolSyntax::Inkling`,
+`.inkling.kv` transcripts), runs on the same adapter over a different session.
+`gguf::family_of` recognises both of its layouts, `general.architecture` of
+`inkling2_loop` (mainline) and `inkling2` (Unsloth). The two catalog engines,
+`inkling2-mini` and `inkling2-mini-q8`, carry a `"family": "inkling"` hint for
+the same reason as the others, and the shape name the engine reports
+(`Inkling …`) selects the dialect. The engine is Metal only, so off macOS or
+with `--cpu` opening one answers "Inkling needs Metal on this build" and the
+picker dims both entries with the reason. See `docs/INKLING.md`.
 
 A `family` hint the build does not know is never taken for DeepSeek: the
 engine menu (`enginefit::fit_of`) shows such an entry disabled, as "needs a
@@ -300,7 +313,7 @@ loop — with piped stdin there is no live input to multiplex.
 
 - `goal.rs` — `/goal` autonomous loop: iteration state, adjudication prompt, and verdict parsing. Pure logic; `ui.rs` drives it from both front ends.
 
-### Engine abstraction (`engine.rs`, `ds4engine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `crates/local-inference-engine`, `snapshot.rs`)
+### Engine abstraction (`engine.rs`, `ds4engine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`, `crates/local-inference-engine`, `snapshot.rs`)
 - `engine.rs` — the `Engine` trait (`generate` over `Prompt::{Flat, Structured}`,
   `warm_reset`/`warm_append`/`warm_sync`, `get_kv`/`set_kv`, `count_tokens`,
   `ctx_size`, plus `generate_aside` /
@@ -337,14 +350,18 @@ loop — with piped stdin there is no live input to multiplex.
   token — the only entry point that consumes drafts, and the reason configuring
   the engine for speculation is not on its own enough to get any benefit from it.
 - `nativeengine.rs` — `NativeEngine<F: NativeFamily>`, the one `Engine`
-  implementation for models that run in native Rust. It owns the model, the
+  implementation for models that run in native Rust. The live session is a
+  `NativeSession` (a trait: gemma-engine's `Session` for Gemma and Flint, the
+  Inkling engine's `OwnedSession` behind `InklingSession` for Inkling). It owns the model, the
   live session and the token transcript, and does everything that does not
   depend on the chat format: span reconciliation, exact truncation,
   `kv_reuse_probe`, snapshots (`get_kv`/`set_kv`), the warm walk, sampling,
   and `default_ctx`, the RAM-sized default window. A `NativeFamily` supplies
   the rest: opening the model, rendering a section to tokens, the generation
   prefix, stop ids, stream translation, a logit filter, an optional default
-  context cap, and the prefill chunk size at a given depth.
+  context cap, the prefill chunk size at a given depth, whether a truncation
+  counts as exact (`truncates_exactly`) and what closes a cut-short reply
+  (`reply_closing`).
   `make_local_engine` routes a Gemma or Flint model here under either cfg.
 - `gemmaengine.rs` — `GemmaFamily` and `GemmaEngine`
   (`NativeEngine<GemmaFamily>`), Gemma 4 behind `Engine` (feature `gemma`,
@@ -378,6 +395,27 @@ loop — with piped stdin there is no live input to multiplex.
   stays within 2 GiB (`chunk_for`), and refuses a file larger than the Metal
   device's `maxBufferLength`. The format, the decisions behind it and the v1
   limits are in `docs/FLINT.md`.
+- `inklingengine.rs`: `InklingFamily` and `InklingSession` (feature
+  `inkling`, default on; the engine itself is macOS only). `InklingSession`
+  puts one `crates/inkling-engine` `OwnedSession` behind `NativeSession`:
+  its K/V is allocated at open, its truncation replays up to 64 tokens (within
+  the engine's truncation gates, not bit-exact), a failure that cannot be
+  undone poisons it and the adapter swaps in a fresh empty one, and its
+  snapshot is the engine's `PLIK` blob. `InklingFamily` renders the template's
+  messages, turns the tools fence into one `tool_declare` message, translates
+  the reply's blocks (thinking to `<think>`, a tool block to Flint's text
+  stanza) and sizes the window by RAM (`default_window`, at most 32,768; the
+  budget is `inklingbudget.rs`, shared with the engine menu). Both are
+  generic over an `InklingSeq` trait so a scripted fake runs the whole adapter
+  in `cargo test --lib`. `kv_truncates_exactly` is true by default and
+  `PLANK_INKLING_EXACT=0` makes it false. Details in `docs/INKLING.md`.
+- `crates/inkling-engine`: the native-Rust Inkling-2-Mini inference crate:
+  GGUF loading for both layouts, a scalar reference, the Metal forward pass
+  and decode graph, and `api::OwnedSession`, a session that keeps its model
+  alive through an `Arc`. `snapshot.rs` is the `PLIK` format, `chat.rs` the
+  template's pieces, and the `testgguf` feature a tiny tokenizer header and
+  chat model for dependents' tests. Layouts, tolerances and gate logs are in
+  its `LAYOUTS.md`.
 - `crates/flint-engine` — the native-Rust Flint inference crate. `nvfp4/`
   holds the NVFP4 (ggml type 40) block decoder and its Metal and CPU matmul
   kernels; `model.rs` is the MoE forward pass, which holds a `Mutex` on Metal
