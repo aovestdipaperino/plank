@@ -2130,7 +2130,10 @@ Metal test asserts equal logits bits over further steps and after a truncation;
 Size on both real files: 453,124 bytes a position (393,216 of K/V, 59,904 of
 checkpoints, 4 of token) plus a fixed part of about 8.5 MB (the position-0
 checkpoint, the conv history, the last logits and the signature; 8,468,766 as
-measured with the digest in the signature). The decode graph's router rows
+measured with the digest in the signature on the mainline file, one byte less
+on the Unsloth file, whose layout name in the signature is one byte shorter;
+`SNAPSHOT_BYTES_PER_POSITION` and `SNAPSHOT_FIXED_BYTES` in `lib.rs`, which
+`tests/snapshot_real.rs` asserts). The decode graph's router rows
 and `last_tn` are not restored, so nothing may read routes after a restore
 before the next forward call.
 

@@ -114,9 +114,10 @@ const SNAPSHOT_TOKEN_BYTES: u64 = 4;
 
 /// A snapshot's fixed bytes on the real shape (header, signature and the
 /// recurrent state that does not grow with the window): the engine's own
-/// measured figure (`inkling_engine::api::SNAPSHOT_FIXED_BYTES`, which the
-/// `inkling` build asserts this equals). A literal here because this module
-/// is compiled in builds without the engine.
+/// measured figure (`inkling_engine::SNAPSHOT_FIXED_BYTES`, which the
+/// `inkling` build asserts this equals), the mainline file's; the Unsloth
+/// file's is one byte less (its layout name in the signature). A literal
+/// here because this module is compiled in builds without the engine.
 pub(crate) const SNAPSHOT_FIXED_BYTES: u64 = 8_468_766;
 
 /// The bytes of a snapshot of `positions` positions of `per_position` bytes.

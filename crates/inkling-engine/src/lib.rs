@@ -88,8 +88,11 @@ pub const SNAPSHOT_BYTES_PER_POSITION: usize = 453_124;
 
 /// A snapshot's bytes beside its positions on Inkling-2-Mini (the header and
 /// signature, the position-0 checkpoint, the conv history at the position
-/// and the last logits). Measured on both real files by
-/// `tests/snapshot_real.rs`, which asserts it.
+/// and the last logits), on the mainline file. The signature carries the
+/// config's `Debug` text, whose layout name is one byte shorter on the
+/// Unsloth file (`Unsloth` against `Mainline`), so this is the larger of the
+/// two. Measured on both real files by `tests/snapshot_real.rs`, which
+/// asserts it as the upper bound, within that one byte.
 pub const SNAPSHOT_FIXED_BYTES: usize = 8_468_766;
 
 pub(crate) fn err(msg: impl Into<String>) -> Error {

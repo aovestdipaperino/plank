@@ -94,7 +94,8 @@ No Apple Silicon Mac ships with 40 or 52 GiB; those rows show where the rules
 bite. At the 13,312 floor the Unsloth file needs 43.9 GiB of RAM and the
 mainline file 49.0 GiB, and the snapshot share is the one that binds. So a
 48 GiB Mac runs the Unsloth file at 15,360 positions (31.23 GB resident, 60.6%
-of RAM, and 45.16 GB at a turn end, 87.6%) and is refused the mainline one. A
+of RAM, and 45.16 GB at a turn end with the window full, 87.6%) and is
+refused the mainline one. A
 machine below that is refused at open, on every path, with one sentence that
 names what is needed and why:
 

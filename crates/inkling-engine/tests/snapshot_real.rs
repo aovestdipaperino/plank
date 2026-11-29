@@ -46,10 +46,13 @@ fn round_trip(var: &str) {
     );
     // the figures plank's memory budget is sized from
     assert_eq!(per, inkling_engine::SNAPSHOT_BYTES_PER_POSITION, "{var}");
-    assert_eq!(
-        at64 - 64 * per,
-        inkling_engine::SNAPSHOT_FIXED_BYTES,
-        "{var}"
+    // the fixed part differs by the layout's name in the signature: one
+    // byte shorter on the Unsloth file
+    let fixed = at64 - 64 * per;
+    assert!(
+        fixed <= inkling_engine::SNAPSHOT_FIXED_BYTES
+            && inkling_engine::SNAPSHOT_FIXED_BYTES - fixed <= 1,
+        "{var}: fixed {fixed}"
     );
 
     a.prefill(&seq(60, 3)).unwrap();
