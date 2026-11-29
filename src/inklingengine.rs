@@ -3873,8 +3873,6 @@ mod engine_tests {
 /// `tools/inkling_lib_real.sh` runs them one per process and keeps the logs.
 #[cfg(all(test, target_os = "macos"))]
 mod real_tests {
-    use std::path::Path;
-
     use super::*;
     use crate::engine::{
         Engine, EngineEvent, GenerationOptions, GenerationStats, Prompt, ThinkMode,
@@ -3885,13 +3883,19 @@ mod real_tests {
     /// so a pass with `ThinkMode::Off` is a plain pass and not the
     /// closed-think recovery.
     fn real(var: &str, ctx: i32) -> Option<InklingEngine> {
+        let mut e = real_reasoning(var, ctx)?;
+        e.set_think_mode(ThinkMode::Off);
+        Some(e)
+    }
+
+    /// The engine as opened, with the default think level (`Medium`).
+    fn real_reasoning(var: &str, ctx: i32) -> Option<InklingEngine> {
         let Ok(path) = std::env::var(var) else {
             eprintln!("SKIPPED: set {var}");
             return None;
         };
         let t = std::time::Instant::now();
-        let mut e = InklingEngine::open(Path::new(&path), ctx, None).unwrap();
-        e.set_think_mode(ThinkMode::Off);
+        let e = InklingEngine::open(Path::new(&path), ctx, None).unwrap();
         println!(
             "{var}: opened in {:.1} s, context {}, kv_truncates_exactly {}",
             t.elapsed().as_secs_f64(),
@@ -3904,11 +3908,21 @@ mod real_tests {
     /// One greedy pass: the streamed text, its stats, and the seconds to the
     /// first text.
     fn say(e: &mut InklingEngine, transcript: &str, n: i32) -> (String, GenerationStats, f64) {
+        say_as(e, transcript, n, ThinkMode::Off)
+    }
+
+    /// [`say`] with the pass's think level.
+    fn say_as(
+        e: &mut InklingEngine,
+        transcript: &str,
+        n: i32,
+        think: ThinkMode,
+    ) -> (String, GenerationStats, f64) {
         let o = GenerationOptions {
             n_predict: n,
             ctx_size: e.ctx_size(),
             temperature: 0.0,
-            think_mode: ThinkMode::Off,
+            think_mode: think,
             ..GenerationOptions::default()
         };
         let mut text = String::new();
@@ -3929,6 +3943,16 @@ mod real_tests {
             )
             .unwrap();
         (text, stats, first.unwrap_or(0.0))
+    }
+
+    /// The answer: the text after the last `</think>`, empty when a block
+    /// opened and never closed, all of it when there is no block.
+    fn answer(text: &str) -> &str {
+        match text.rfind(THINK_CLOSE) {
+            Some(at) => &text[at + THINK_CLOSE.len()..],
+            None if text.contains(THINK_OPEN) => "",
+            None => text,
+        }
     }
 
     /// The ids of the last recorded reply, markers spelled.
@@ -3954,7 +3978,7 @@ mod real_tests {
             s1.generated, s1.tps
         );
         println!("turn 1 ids spelled: {:?}", last_reply_spelled(&e).0);
-        assert!(a1.to_lowercase().contains("paris"), "{a1}");
+        assert!(answer(&a1).to_lowercase().contains("paris"), "{a1}");
         let live = e.session.tokens().len();
         let t2 = format!("{t1}[assistant]\n{a1}\n[user]\nAnd of Italy? One word.\n");
         let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
@@ -3976,7 +4000,7 @@ mod real_tests {
             "turn 2: {a2:?}\n  {} tok, {:.2} tok/s, first text after {ttft2:.3} s",
             s2.generated, s2.tps
         );
-        assert!(a2.to_lowercase().contains("rome"), "{a2}");
+        assert!(answer(&a2).to_lowercase().contains("rome"), "{a2}");
     }
 
     #[test]
@@ -4000,11 +4024,12 @@ mod real_tests {
         let t1 = "[system]\nYou are a terse assistant.\n[user]\nCount from one to five in words.\n";
         let (a1, _, _) = say(&mut e, t1, 200);
         println!("turn 1: {a1:?}");
+        let depth = e.session.tokens().len();
+        assert!(depth > 0, "the first turn is live");
         let t = std::time::Instant::now();
         let snap = e.get_kv().expect("snapshot");
         println!(
-            "get_kv at {} tokens: {} bytes in {:.3} s",
-            e.session.tokens().len(),
+            "get_kv at {depth} tokens: {} bytes in {:.3} s",
             snap.kv().len(),
             t.elapsed().as_secs_f64()
         );
@@ -4017,6 +4042,10 @@ mod real_tests {
             probe.live, probe.common
         );
         assert!(probe.common > 0 && probe.live == probe.common, "{probe:?}");
+        assert!(
+            usize::try_from(probe.common).unwrap() < depth,
+            "the divergence truncates: {probe:?} of {depth}"
+        );
         let t = std::time::Instant::now();
         let (a2, _, _) = say(&mut e, other, 200);
         println!(
@@ -4024,26 +4053,60 @@ mod real_tests {
             probe.common,
             t.elapsed().as_secs_f64()
         );
-        assert!(
-            a2.to_lowercase().contains("three") && !a2.to_lowercase().contains("five"),
-            "{a2}"
-        );
+        let said = answer(&a2).to_lowercase();
+        assert!(said.contains("three") && !said.contains("five"), "{a2}");
         // the snapshot puts the first conversation back
         let t = std::time::Instant::now();
         e.set_kv(&snap).unwrap();
         println!("set_kv: {:.3} s", t.elapsed().as_secs_f64());
+        assert_eq!(e.session.tokens().len(), depth, "the restore is at depth");
         let t2 = format!("{t1}[assistant]\n{a1}\n[user]\nNow backwards.\n");
         let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
         println!(
-            "after restore probe: live {} common {}",
+            "after restore probe: live {} common {} of {depth}",
             probe.live, probe.common
         );
         assert_eq!(
-            probe.common, probe.live,
+            usize::try_from(probe.common).unwrap(),
+            depth,
             "the restored state is the first turn's"
         );
         let (a3, _, _) = say(&mut e, &t2, 200);
         println!("after restore: {a3:?}");
+        let said = answer(&a3).to_lowercase();
+        assert!(said.contains("five") && said.contains("one"), "{a3}");
+    }
+
+    /// The closed-think recovery on the real model: a session at the default
+    /// think level (`Medium`) given an `Off` pass opens its reply with the
+    /// empty block `closed_think_reply` writes, and the model then answers
+    /// without reasoning.
+    #[test]
+    #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device"]
+    fn unsloth_an_off_pass_in_a_reasoning_session_answers_after_a_closed_block() {
+        let Some(mut e) = real_reasoning("INKLING_UNSLOTH_GGUF", 8192) else {
+            return;
+        };
+        let t1 = "[system]\nYou are a terse assistant.\n[user]\nWhat is the capital of France? One word.\n";
+        let (a1, s1, ttft) = say_as(&mut e, t1, 200, ThinkMode::Off);
+        let (spelled, ids) = last_reply_spelled(&e);
+        println!(
+            "recovery reply: {a1:?}\n  {} tok, first text after {ttft:.3} s\nrecovery ids spelled: {spelled:?}\nrecovery ids: {:?}",
+            s1.generated,
+            &ids[..ids.len().min(16)]
+        );
+        let w = &e.family.ids;
+        assert_eq!(
+            ids.get(..3),
+            Some(&[w.message_model, w.content_thinking, w.end_message][..]),
+            "the reply opens with the closed empty block: {spelled}"
+        );
+        let opened = ids.iter().filter(|&&id| id == w.content_thinking).count();
+        assert_eq!(opened, 1, "no reasoning after the empty block: {spelled}");
+        let empty = format!("{THINK_OPEN}{THINK_CLOSE}");
+        assert!(a1.starts_with(&empty), "{a1}");
+        assert!(!a1[empty.len()..].contains(THINK_OPEN), "{a1}");
+        assert!(answer(&a1).to_lowercase().contains("paris"), "{a1}");
     }
 
     /// Runs `ids` through the family's translator as `generate` does, then
@@ -4059,12 +4122,18 @@ mod real_tests {
             text.push_str(&f.translate(&mut tr, id, &mut utf8));
         }
         text.push_str(&utf8.flush());
+        let (calls, err) = parse(&text);
+        (text, calls, err)
+    }
+
+    /// What `FlintParser` reads in `text`: fed from the first `<tool_call>`
+    /// as the renderer does, or the whole text when there is none, so a
+    /// no-call verdict is the parser's and not this helper's.
+    fn parse(text: &str) -> (Vec<trace_stream::dsml::ToolCall>, Option<String>) {
         let mut p = FlintParser::new();
-        if let Some(at) = text.find(CALL_OPEN) {
-            p.feed(&text.as_bytes()[at..]);
-            p.finish();
-        }
-        (text, p.calls().to_vec(), p.error().map(str::to_owned))
+        p.feed(&text.as_bytes()[text.find(CALL_OPEN).unwrap_or(0)..]);
+        p.finish();
+        (p.calls().to_vec(), p.error().map(str::to_owned))
     }
 
     /// The case the Task 8 review flagged: a model that writes its call as
@@ -4133,8 +4202,9 @@ mod real_tests {
 
     /// A measurement of the tool format: it asserts nothing about what the
     /// model writes, and prints how it wrote its call (the native block, the
-    /// stanza or something else as answer text, or no call), what the
-    /// agent's parser reads, and the reuse after the tool result.
+    /// stanza or something else as answer text, or no call) and what the
+    /// agent's parser reads. When the parser read a call, it asserts the
+    /// whole reply is reused under the tool result.
     #[test]
     #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; a measurement of the tool format, see its output"]
     fn unsloth_a_tool_call_round_trip() {
@@ -4169,25 +4239,28 @@ mod real_tests {
         };
         println!("TOOL CALL FORM: {form}");
         println!("TOOL CALL EMITTED: {stanza}");
-        let Some(start) = a1.find(CALL_OPEN) else {
-            println!("RESULT: no stanza reached the text; see reply 1");
+        let (calls, err) = parse(&a1);
+        println!("PARSED: calls {calls:?}, error {err:?}");
+        if calls.is_empty() {
+            println!("RESULT: the parser read no call; see reply 1");
             return;
-        };
-        let mut p = FlintParser::new();
-        p.feed(&a1.as_bytes()[start..]);
-        p.finish();
-        println!("PARSED: calls {:?}, error {:?}", p.calls(), p.error());
+        }
         let t2 = format!(
             "{t1}[assistant]\n{a1}\n[user]\n<tool_result>Tool result 1 (read):\n[workspace]\nmembers = [\"crates/*\"]\n</tool_result>\n"
         );
         let live = e.session.tokens().len();
         let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
         println!("after the call: live {live}, common {}", probe.common);
+        assert_eq!(
+            usize::try_from(probe.common).unwrap(),
+            live,
+            "the reply with its call is reused"
+        );
         let (a2, _, _) = say(&mut e, &t2, 300);
         println!("reply 2: {a2:?}");
         println!(
             "RESULT: mentions [workspace]: {}",
-            a2.contains("[workspace]")
+            answer(&a2).contains("[workspace]")
         );
     }
 
@@ -4195,8 +4268,8 @@ mod real_tests {
     /// (`kv_truncates_exactly() == true`, the shipped default) against a
     /// fork snapshot and its restore (`false`, `PLANK_INKLING_EXACT=0`).
     /// It also prints how far the replayed state is from the snapshot's, as
-    /// the greedy follow-up reply after each, since the default is not
-    /// bit-exact. A measurement: it asserts only that both ways end on the
+    /// the recorded ids of a 64-token greedy follow-up after each, since
+    /// the default is not bit-exact. A measurement: it asserts only that both ways end on the
     /// parent's tokens.
     #[test]
     #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; prints the U1 figures"]
@@ -4227,7 +4300,8 @@ mod real_tests {
             e.set_kv(&snap).unwrap();
             let set_s = t.elapsed().as_secs_f64();
             assert_eq!(e.session.tokens().len(), depth);
-            let (after_restore, _, _) = say(&mut e, &follow, 24);
+            let (after_restore, _, _) = say(&mut e, &follow, 64);
+            let restore_ids = last_reply_spelled(&e).1;
             // back to the snapshot's exact state before the other way
             e.set_kv(&snap).unwrap();
             assert_eq!(e.session.tokens().len(), depth);
@@ -4241,17 +4315,24 @@ mod real_tests {
             e.sync_to_prefix(&parent);
             let sync_s = t.elapsed().as_secs_f64();
             assert_eq!(e.session.tokens().len(), depth);
-            let (after_sync, _, _) = say(&mut e, &follow, 24);
+            let (after_sync, _, _) = say(&mut e, &follow, 64);
+            let sync_ids = last_reply_spelled(&e).1;
             e.sync_to_prefix(&parent);
             println!("U1 depth {depth}: greedy follow-up after set_kv:         {after_restore:?}");
             println!("U1 depth {depth}: greedy follow-up after sync_to_prefix: {after_sync:?}");
+            // a measurement: the replayed state is not bit-exact, so the
+            // recorded ids may part; the first index where they do is printed
+            let first_diff = restore_ids
+                .iter()
+                .zip(&sync_ids)
+                .position(|(a, b)| a != b)
+                .or((restore_ids.len() != sync_ids.len())
+                    .then(|| restore_ids.len().min(sync_ids.len())));
             println!(
-                "U1 depth {depth}: follow-ups {}",
-                if after_restore == after_sync {
-                    "EQUAL"
-                } else {
-                    "DIFFER"
-                }
+                "U1 depth {depth}: follow-up ids ({} / {}) {}",
+                restore_ids.len(),
+                sync_ids.len(),
+                first_diff.map_or_else(|| "EQUAL".to_owned(), |i| format!("DIFFER from id {i}"))
             );
             println!(
                 "U1 depth {depth}: snapshot {bytes} bytes, get_kv {get_s:.3} s + set_kv {set_s:.3} s = {:.3} s; sync_to_prefix {sync_s:.3} s; side pass {side_a:.2} s / {side_b:.2} s",
