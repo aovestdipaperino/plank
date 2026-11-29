@@ -1842,6 +1842,17 @@ fn make_inkling_engine(
     if let Some(refusal) = plank::inklingengine::backend_refusal(cfg.backend) {
         return Err(refusal);
     }
+    // Before `ensure_model`: the engine's own RAM refusal reads the file, so
+    // a managed engine would otherwise download 23-28 GB first. A file given
+    // by path is still checked by the engine when it opens.
+    let ctx = if cfg.ctx_size_explicit {
+        cfg.generation.ctx_size
+    } else {
+        0
+    };
+    if let Some(why) = plank::enginefit::inkling_refusal_before_download(sel, ctx) {
+        return Err(format!("{}: {why}", model.display()));
+    }
     make_native_engine::<plank::inklingengine::InklingFamily<plank::inklingengine::MetalSeq>>(
         cfg, sel, model,
     )

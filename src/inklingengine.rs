@@ -47,9 +47,7 @@ use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_de
 // The memory budget lives in `inklingbudget`, compiled in every build,
 // because the engine menu (`enginefit`) dims Inkling rows with the same
 // predicate.
-use crate::inklingbudget::{
-    DENSE_UPLOAD_BYTES, RESIDENT_RAM_PERCENT, positions_that_fit, ram_shortfall,
-};
+use crate::inklingbudget::positions_that_fit;
 use crate::nativeengine::{NativeFamily, NativeSession};
 use crate::sysprompt::{INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN};
 
@@ -427,7 +425,8 @@ fn floor_window(trained: usize) -> usize {
     crate::enginefit::NATIVE_MIN_CTX.min(trained).max(1)
 }
 
-/// The window `probe` reports: the positions that fit ([`RESIDENT_RAM_PERCENT`]
+/// The window `probe` reports: the positions that fit
+/// ([`RESIDENT_RAM_PERCENT`](crate::inklingbudget::RESIDENT_RAM_PERCENT)
 /// and [`SNAPSHOT_PEAK_RAM_PERCENT`](crate::inklingbudget::SNAPSHOT_PEAK_RAM_PERCENT))
 /// beside the file and the dense upload, in whole 1024-token steps, at least [`floor_window`] and at most
 /// [`DEFAULT_CTX_CAP`] and the trained context. `ram` of 0 or `usize::MAX`
@@ -454,12 +453,6 @@ pub(crate) fn default_window(
     fits.clamp(floor, DEFAULT_CTX_CAP.min(trained).max(floor))
 }
 
-/// Gigabytes (2^30 bytes) with one decimal, for the refusal message.
-#[allow(clippy::cast_precision_loss)]
-fn gb(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
-}
-
 /// Why a `window`-position session of a `file_len`-byte model does not fit
 /// in `ram`, or `None` when it does ([`positions_that_fit`]). `ram` of 0 or
 /// `usize::MAX` (unknown) never refuses.
@@ -468,27 +461,19 @@ fn gb(bytes: u64) -> String {
 /// whichever is smaller, so this is what keeps a small Mac from copying the
 /// whole file into memory (the engine binds a file larger than the GPU's
 /// buffer limit by copying it) only to page or fail. The RAM it names is
-/// the least that passes both shares.
+/// the least that passes both shares. The text is
+/// [`crate::inklingbudget::memory_refusal`]'s, which the launch also prints
+/// before downloading a managed engine.
 pub(crate) fn memory_refusal(
     ram: usize,
     file_len: u64,
     per_position: usize,
     window: usize,
 ) -> Option<String> {
-    if ram == 0 || ram == usize::MAX {
+    if ram == usize::MAX {
         return None;
     }
-    let (ram, per, w) = (ram as u64, per_position as u64, window as u64);
-    let need = ram_shortfall(ram, file_len, per, w)?;
-    Some(format!(
-        "Inkling needs {} GB of RAM for a {window}-token window ({} GB file, {} GB dense \
-         upload, {} GB of K/V, kept within {RESIDENT_RAM_PERCENT}% of RAM); this Mac has {} GB",
-        gb(need),
-        gb(file_len),
-        gb(DENSE_UPLOAD_BYTES),
-        gb(w.saturating_mul(per)),
-        gb(ram)
-    ))
+    crate::inklingbudget::memory_refusal(ram as u64, file_len, per_position as u64, window as u64)
 }
 
 /// The trained context, refusing 0: a window is never longer than it, and a
@@ -3434,7 +3419,9 @@ mod engine_tests {
     use super::fake::{self, FakeSeq, How};
     use super::*;
     use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
-    use crate::inklingbudget::{SNAPSHOT_PEAK_RAM_PERCENT, snapshot_bytes};
+    use crate::inklingbudget::{
+        DENSE_UPLOAD_BYTES, RESIDENT_RAM_PERCENT, SNAPSHOT_PEAK_RAM_PERCENT, snapshot_bytes,
+    };
     use crate::nativeengine::{NativeFamily, to_u32};
     use gemma_engine::template::Kind;
     use inkling_engine::chat::Piece;

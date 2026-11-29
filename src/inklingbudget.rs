@@ -97,6 +97,42 @@ pub(crate) fn ram_shortfall(
     )
 }
 
+/// Gigabytes (2^30 bytes) with one decimal, for [`memory_refusal`].
+#[allow(clippy::cast_precision_loss)]
+fn gb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / f64::from(1u32 << 30))
+}
+
+/// Why a `window`-position session of a `file_len`-byte model does not fit
+/// in `ram`, or `None` when it does ([`ram_shortfall`]). `ram` of 0 or
+/// `u64::MAX` (unknown) never refuses.
+///
+/// The one text both refusals print: the engine's at open
+/// (`inklingengine::memory_refusal`, from the file's real size) and the
+/// launch's before a managed engine is downloaded
+/// (`enginefit::inkling_refusal_before_download`, from the catalog's size),
+/// so a small Mac reads the same sentence whether or not the file is there.
+pub(crate) fn memory_refusal(
+    ram: u64,
+    file_len: u64,
+    per_position: u64,
+    window: u64,
+) -> Option<String> {
+    if ram == 0 || ram == u64::MAX {
+        return None;
+    }
+    let need = ram_shortfall(ram, file_len, per_position, window)?;
+    Some(format!(
+        "Inkling needs {} GB of RAM for a {window}-token window ({} GB file, {} GB dense \
+         upload, {} GB of K/V, kept within {RESIDENT_RAM_PERCENT}% of RAM); this Mac has {} GB",
+        gb(need),
+        gb(file_len),
+        gb(DENSE_UPLOAD_BYTES),
+        gb(window.saturating_mul(per_position)),
+        gb(ram)
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

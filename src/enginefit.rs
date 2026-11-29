@@ -274,8 +274,70 @@ fn native_kv_reserve(entry: &EngineEntry) -> u64 {
 /// [`NATIVE_MIN_CTX`] and a position costs the entry's `kvBytesPerToken`
 /// (the share of [`NATIVE_KV_RESERVE_BYTES`] when absent).
 fn inkling_ram_shortfall(entry: &EngineEntry, main_bytes: u64, ram: u64) -> Option<u64> {
-    let per_position = native_kv_reserve(entry) / NATIVE_MIN_CTX as u64;
-    crate::inklingbudget::ram_shortfall(ram, main_bytes, per_position, NATIVE_MIN_CTX as u64)
+    crate::inklingbudget::ram_shortfall(
+        ram,
+        main_bytes,
+        inkling_per_position(entry),
+        NATIVE_MIN_CTX as u64,
+    )
+}
+
+/// The bytes an Inkling position costs by the entry's `kvBytesPerToken`.
+fn inkling_per_position(entry: &EngineEntry) -> u64 {
+    native_kv_reserve(entry) / NATIVE_MIN_CTX as u64
+}
+
+/// Why the managed Inkling engine `sel` names must not be downloaded on this
+/// machine, or `None` when it may (or `sel` is not one, or its main file is
+/// already on disk).
+///
+/// The engine refuses an open the RAM cannot hold
+/// (`inklingengine::memory_refusal`), but only once the file exists, which
+/// for a managed engine means after a 23-28 GB download. This is the same
+/// refusal, the same text, read from the catalog's byte count instead of
+/// the file, so the launch can refuse before `download::ensure_model`.
+/// `ctx` is the explicit `-c` (0 or less for none): the engine opens at it
+/// or [`NATIVE_MIN_CTX`], whichever is smaller.
+#[must_use]
+pub fn inkling_refusal_before_download(
+    sel: &crate::engines::Selection,
+    ctx: i32,
+) -> Option<String> {
+    if !sel.managed_main || sel.id.is_none() || sel.main.exists() {
+        return None;
+    }
+    let mut warn = Vec::new();
+    inkling_refusal_before_download_in(
+        &crate::engines::load(&mut warn),
+        sel,
+        crate::download::total_ram_bytes(),
+        ctx,
+    )
+}
+
+/// [`inkling_refusal_before_download`] against an explicit catalog and RAM
+/// (`None` when unknown, which never refuses), without looking at the disk.
+#[must_use]
+pub fn inkling_refusal_before_download_in(
+    catalog: &Catalog,
+    sel: &crate::engines::Selection,
+    ram: Option<u64>,
+    ctx: i32,
+) -> Option<String> {
+    if !sel.managed_main {
+        return None;
+    }
+    let entry = catalog.get(sel.id?.as_str())?;
+    if raw_str(entry, "family").as_deref() != Some("inkling") {
+        return None;
+    }
+    let main = entry.files.get("main")?;
+    let floor = NATIVE_MIN_CTX as u64;
+    let window = u64::try_from(ctx)
+        .ok()
+        .filter(|&c| c > 0)
+        .map_or(floor, |c| c.min(floor));
+    crate::inklingbudget::memory_refusal(ram?, main.bytes, inkling_per_position(entry), window)
 }
 
 /// A top-level string field of the engine's verbatim JSON.
@@ -758,6 +820,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The selection `--model inkling2-mini` resolves to on the fixture.
+    fn inkling_selection(name: &str) -> (Catalog, crate::engines::Selection) {
+        let cat = parse(INKLING, Layer::Published, &mut Vec::new()).expect("parses");
+        let sel = crate::engines::resolve_in(Path::new("/r"), &cat, Choice::Spec(name))
+            .expect("resolves");
+        assert!(sel.managed_main, "{name}");
+        (cat, sel)
+    }
+
+    /// A small Mac is refused from the catalog's byte count, before any
+    /// download, with the engine's own sentence; 64 GiB is not.
+    #[test]
+    fn inkling_is_refused_before_the_download_from_the_catalog_size() {
+        let refused = |name: &str, gib: u64| {
+            let (cat, sel) = inkling_selection(name);
+            inkling_refusal_before_download_in(&cat, &sel, Some(gib * GIB), 0)
+        };
+        assert_eq!(
+            refused("inkling2-mini", 24).as_deref(),
+            Some(
+                "Inkling needs 37.2 GB of RAM for a 8192-token window (21.3 GB file, 1.3 GB \
+                 dense upload, 3.5 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
+            )
+        );
+        assert_eq!(
+            refused("inkling2-mini-q8", 24).as_deref(),
+            Some(
+                "Inkling needs 43.8 GB of RAM for a 8192-token window (25.9 GB file, 1.3 GB \
+                 dense upload, 3.5 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
+            )
+        );
+        for (name, file, need) in [
+            ("inkling2-mini", 22_867_451_616_u64, "37.2"),
+            ("inkling2-mini-q8", 27_820_099_264, "43.8"),
+        ] {
+            for gib in [24, 32, 36] {
+                let why = refused(name, gib).unwrap_or_else(|| panic!("{name} at {gib} GiB"));
+                assert!(
+                    why.starts_with(&format!("Inkling needs {need} GB of RAM"))
+                        && why.ends_with(&format!("this Mac has {gib}.0 GB")),
+                    "{name} at {gib} GiB: {why}"
+                );
+                // The engine's refusal at open, from the same size, is the
+                // same text.
+                #[cfg(feature = "inkling")]
+                assert_eq!(
+                    Some(why),
+                    crate::inklingengine::memory_refusal(
+                        usize::try_from(gib * GIB).unwrap(),
+                        file,
+                        453_120,
+                        8_192,
+                    ),
+                    "{name} at {gib} GiB"
+                );
+                #[cfg(not(feature = "inkling"))]
+                let _ = file;
+            }
+            assert_eq!(refused(name, 64), None, "{name} at 64 GiB");
+        }
+    }
+
+    /// An explicit `-c` below the floor is the window the engine opens, so
+    /// the refusal names it; unknown RAM, a bare path and another family
+    /// never refuse.
+    #[test]
+    fn the_pre_download_refusal_follows_ctx_and_stays_out_of_other_paths() {
+        let (cat, sel) = inkling_selection("inkling2-mini");
+        let why =
+            inkling_refusal_before_download_in(&cat, &sel, Some(24 * GIB), 4_096).expect("refused");
+        assert!(why.contains("for a 4096-token window"), "{why}");
+        let at_floor = inkling_refusal_before_download_in(&cat, &sel, Some(24 * GIB), 1 << 20)
+            .expect("refused");
+        assert!(at_floor.contains("for a 8192-token window"), "{at_floor}");
+        assert_eq!(
+            inkling_refusal_before_download_in(&cat, &sel, None, 0),
+            None
+        );
+        let mut by_path = sel.clone();
+        by_path.managed_main = false;
+        assert_eq!(
+            inkling_refusal_before_download_in(&cat, &by_path, Some(24 * GIB), 0),
+            None
+        );
+        let flint = parse(FLINT, Layer::Published, &mut Vec::new()).expect("parses");
+        let fsel = crate::engines::resolve_in(Path::new("/r"), &flint, Choice::Spec("flint"))
+            .expect("resolves");
+        assert_eq!(
+            inkling_refusal_before_download_in(&flint, &fsel, Some(GIB), 0),
+            None
+        );
     }
 
     /// The shipped catalog's Inkling byte counts give the thresholds the
