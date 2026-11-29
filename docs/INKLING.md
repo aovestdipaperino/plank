@@ -245,6 +245,47 @@ Vision (the `mmproj` files), MTP or any speculation, `Engine::decide`,
 `release_session` (the memory-pressure yield), CPU and CUDA, and an Inkling
 session in `local-inference-engine` for `pt`.
 
+## Running it
+
+```sh
+cargo build --release          # inkling is a default feature
+# from the catalog (downloads 22.9 GB on first use):
+target/release/plank --model inkling2-mini
+# or a file you already have, with an explicit window:
+target/release/plank -m <path>/Inkling-2-Mini-UD-Q8_K_XL.gguf -c 32768
+# one shot, headless:
+target/release/plank --ui console -m <path>/Inkling-2-Mini-UD-Q8_K_XL.gguf -p "hello"
+```
+
+At launch plank prints `plank: model ready: Inkling-2-Mini (metal)` (the
+mainline file names itself `Inkling 2 Mini`) within a second or two, since
+the weights are memory-mapped. With no `-c`, the window comes from
+`inklingengine::default_window` (see Memory). The first launch in a home then
+says `· System prompt (will rebuild)` and `Updating system prompt cache...`
+and prefills the whole system prompt with the tools block, about 6,400
+tokens. That is the long wait: 83 s on the Unsloth file and 117 s on the
+mainline one in the smoke runs at `d469b74` (NOT QUIET, 1-minute load 2.03
+and 1.54). It writes a `sysprompt-<fingerprint>.kv_raw` checkpoint of about
+2.9 GB to `~/.plank/kvcache`. Every later launch restores the checkpoint
+instead, skips that line, and goes straight to `Updating session context...`:
+a one-word answer took 6.5 s in total there, against 1 min 30 s for the cold
+launch (Unsloth, NOT QUIET). Each launch also leaves a session KV blob of
+about the same size, even under `--no-session`, so the cache directory grows
+by about 3 GB a launch until its GC runs.
+
+A development build run where the real home must not be touched needs a
+scratch `HOME` with `.plank` already inside (`H=$(mktemp -d); mkdir
+"$H/.plank"; HOME="$H" target/release/plank ...`). Without the `.plank`
+directory plank falls back to the shared home and migrates or writes real
+user state.
+
+`tools/inkling_smoke.sh <model.gguf> [label]` does this three times, headless,
+in such a scratch home: a plain answer (the cold launch), a second launch
+that must restore the checkpoint, and a prompt that makes the model read a
+file through a tool. It stamps each launch's stderr with seconds since start,
+prints the load as QUIET or NOT QUIET, and deletes each session blob after
+its run so the three launches fit on a nearly full disk.
+
 ## Running the tests
 
 Model-free, on every platform (the family's render and stream translation
