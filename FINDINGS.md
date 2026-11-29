@@ -4045,8 +4045,8 @@ pass writes the forced `<think></think>` and the model then opens a second
 reasoning block before answering (Unsloth, 2026-11-29, NOT QUIET,
 `unsloth_closed_think_recovery_characterisation`). Decision: ship as is;
 banning the think-open id after the closed block, or hiding the block, are
-possible later changes. And the Inkling memory rule is 70% of RAM resident and 90% with a
-full snapshot (`inklingbudget.rs`), not the 80% the other native families use:
+possible later changes. And the Inkling memory rule is 70% of RAM resident and 90% with
+two full-window snapshots (`inklingbudget.rs`), not the 80% the other native families use:
 the 80% rule offered Unsloth from about 33 GiB while the engine needed 37.2 GiB
 (43.8 GiB for mainline) at the old 8,192 floor, so the menu and the engine now
 share one predicate and a test pins that the menu dims exactly where the open
@@ -4054,11 +4054,29 @@ refuses. That 8,192 floor was itself wrong: plank's tools system prompt is
 6,421 Inkling tokens and a message is admitted only under seven eighths of the
 window minus 1,216 (5,952 at 8,192), so a session on the floor refused every
 prompt, `hi` included, after loading the model. The floor is now 13,312
-(`inklingbudget::MIN_WINDOW`, 40.3 / 46.9 GiB), the step above the 12,839
+(`inklingbudget::MIN_WINDOW`), the step above the 12,839
 where a worst-case compaction lands below its own trigger, a smaller `-c` is
 refused before the load or the download, and
 `the_floor_is_the_smallest_usable_window_step` recomputes the minimum from
 `compact.rs` so the two cannot drift apart again.
+
+The snapshot share first counted one copy, and a turn end makes two. Every
+turn that moved the transcript saves the session payload
+(`Agent::save_payload_if_dirty` calls `get_kv`), which on Inkling is a full
+`PLIK` snapshot of every live position (about 9.1 GB at 20K tokens), and
+`KVCache::persist` serializes it into a second buffer (`encode`) while the
+first is still held; reading one back copies twice too (`from_file` reads the
+file, `decode` copies the K/V out with `to_vec`). With one copy counted a
+48 GiB Mac on the Unsloth file opened 23,552 positions whose turn-end peak
+reached 109% of RAM at a full window. The budget now counts two copies
+(`inklingbudget::SNAPSHOT_COPIES`) instead of streaming the write, because
+`kvcache.rs` is the cache code every engine shares: the floor needs 43.9 GiB
+on the Unsloth file and 49.0 GiB on mainline, so a 48 GiB Mac runs the
+Unsloth file (15,360 positions) and is refused the mainline one. An explicit
+`-c` is now checked against the same rule at its own size, at open, before a
+managed download and in the menu, not only at the floor. Streaming
+`persist`/`decode` would give the second copy back to every engine and is
+the change to make if the budget is to grow again.
 
 ## Write containment on Windows: canonical roots against a lexical target
 

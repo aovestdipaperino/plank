@@ -61,37 +61,72 @@ more, and a `-c` below 13,312 is refused (see The floor below).
 
 The budget (`src/inklingbudget.rs`, shared by the engine and the menu) has two
 shares of physical RAM, because Metal caps the GPU working set below the whole
-of RAM and because `get_kv` copies the whole session into a host buffer:
+of RAM and because saving the session copies all of it into host memory:
 
 - the resident state (file, the 1.4 GB dense upload, K/V, checkpoints) stays
   within 70% of RAM;
-- the resident state plus a full-window snapshot (453,124 bytes a position
-  plus about 8.5 MB fixed) stays within 90%.
+- the resident state plus two full-window snapshots (453,124 bytes a position
+  plus 8,468,766 fixed, each) stays within 90%.
+
+Two snapshots, because that is what a turn end holds. Every turn that moved
+the transcript saves the session payload (`Agent::save_payload_if_dirty`,
+through `get_kv`), and on Inkling `get_kv` is a full `PLIK` snapshot of every
+live position: about 9.1 GB at 20K tokens and 14.9 GB at 32,768. Writing it
+(`KVCache::persist`) serializes it into a second buffer (`encode`) before the
+first is dropped, so the peak is the resident state plus two copies. Reading a
+payload back at resume makes two copies too (`from_file` reads the file and
+`decode` copies the K/V out of it). Both are the cache code every engine
+shares, so the budget counts the copies rather than changing how the cache is
+written; streaming `persist` and `decode` would give the second copy back.
 
 Resulting default windows:
 
 | RAM GiB | Unsloth file | mainline file |
 |---|---|---|
-| 128, 64 | 32,768 | 32,768 |
-| 52 | 27,648 | 21,504 |
-| 48 | 23,552 | 14,336 |
+| 128, 96 | 32,768 | 32,768 |
+| 64 | 26,624 | 23,552 |
+| 52 | 18,432 | 15,360 |
+| 48 | 15,360 | refused |
 | 40 | refused | refused |
 | 36 and below | refused | refused |
 
-No Apple Silicon Mac ships with 40 GiB; the row shows where the floor bites.
-At the 13,312 floor the Unsloth file needs 40.3 GiB of RAM and the mainline
-file 46.9 GiB. A machine below that is refused at open ("needs ... RAM, this
-machine has ..."), on every path, `-c` included. A managed engine not yet on
-disk is refused with the same text before its download, from the catalog's
-byte count and `kvBytesPerToken` (`enginefit::inkling_refusal_before_download`),
-so a small Mac never fetches 23-28 GB only to be refused. The engine menu dims the
-same rows through the same predicate (`ram_shortfall`): a 40 GiB machine sees
-the Unsloth entry dimmed and a 41 GiB one sees it offered, and the same pair
-for mainline sits at 46 and 47. The dense upload (about 1.4 GB, made once per
-session) is counted in this rule, not in the catalog's byte figure. An
-explicit `-c` above the floor is checked only by the shared half-of-RAM K/V
-rule, not by the 70% share, so `-c 32768` on a 48 GiB machine still opens past
-the resident share.
+No Apple Silicon Mac ships with 40 or 52 GiB; those rows show where the rules
+bite. At the 13,312 floor the Unsloth file needs 43.9 GiB of RAM and the
+mainline file 49.0 GiB, and the snapshot share is the one that binds. So a
+48 GiB Mac runs the Unsloth file at 15,360 positions (31.23 GB resident, 60.6%
+of RAM, and 45.16 GB at a turn end, 87.6%) and is refused the mainline one. A
+machine below that is refused at open, on every path, with one sentence that
+names what is needed and why:
+
+```text
+Inkling needs 43.9 GiB of RAM for a 13312-token window: the 21.3 GiB file, the
+1.4 GiB dense upload and 5.7 GiB of K/V and checkpoints within 70% of RAM, and
+with them 2 copies of a 5.7 GiB session snapshot (a turn end saves one) within
+90%; this Mac has 24.0 GiB
+```
+
+What is needed is rounded up and what the machine has rounded down, in GiB. A
+managed engine not yet on disk is refused with the same text before its
+download, from the catalog's byte count and `kvBytesPerToken`
+(`enginefit::inkling_refusal_before_download`), so a small Mac never fetches
+23-28 GB only to be refused. The engine menu dims the same rows through the
+same predicate (`ram_shortfall`): a 43 GiB machine sees the Unsloth entry
+dimmed and a 44 GiB one sees it offered, and the same pair for mainline sits
+at 48 and 49. The dense upload (about 1.4 GB, made once per session) is
+counted in this rule, not in the catalog's byte figure.
+
+An explicit `-c` is checked against the same rule at its own size (within the
+trained context), not at the floor: `-c 32768` on a 48 GiB Mac with the
+Unsloth file is refused, with the sentence above for a 32768-token window, at
+open, before a managed download, and in the engine menu, which also dims
+Inkling under a `-c` below the floor. With no `-c` the default window fits
+wherever the floor does, so only a machine below the floor is refused.
+
+The engine binds a file larger than one Metal buffer (`maxBufferLength`) by
+copying each tensor into a buffer of its own instead of refusing it, and the
+resident share already counts the whole file, mapped or copied. So, unlike
+Flint, the menu does not dim Inkling for the buffer limit: the RAM rule is the
+only one. A Mac with no Metal device at all is still dimmed.
 
 ### The floor
 
@@ -129,6 +164,27 @@ before downloading a managed engine, whatever the RAM. A `--profile` with a
 shorter prompt is refused the same way, since the engine does not see the
 prompt when it opens.
 
+The floor is sized for an empty folder, and a real folder's `AGENTS.md`, git
+status and memory come on top of the 6,421 tokens. The settling rule leaves
+little room for them near the floor: the largest system prompt a window
+settles is 6,655 tokens at 13,312 (234 tokens of folder context), 7,679 at
+15,360 (1,258), 8,191 at 16,384 and 16,383 at 32,768. Past that every
+compaction lands above its own trigger, so turns keep compacting; further out
+(10,416 tokens at 13,312) every prompt is refused as too large. The engine
+cannot see the prompt when it opens, so the agent checks it when the session
+starts (`Agent::inkling_window_warning`, through
+`inklingbudget::session_start_warning`, Inkling only): it counts the real
+system prompt and session-context messages and, when either rule fails,
+prints a warning on stderr (plain and headless runs) or in the TUI banner,
+naming the smallest window step that would work, for example:
+
+```text
+plank: warning: the system prompt and session context take 7680 tokens of
+Inkling's 15360-token window: a compaction cannot get back under its own
+trigger, so turns will keep compacting; use -c 16384 or more (if RAM allows
+it), or a shorter AGENTS.md or memory
+```
+
 ## Chat format
 
 The template comes from `tokenizer.chat_template` of both files. Each message
@@ -146,8 +202,11 @@ generation prompt and no BOS. How plank's sections map onto it (the family's
 | tool result | one `<\|message_tool\|>NAME` message per result |
 | assistant (re-rendered from text) | the blocks parsed back from plank's text form, see Tool calls |
 
-Stop ids are `<|content_model_end_sampling|>` and `<|endoftext|>`. User, tool
-and system text is encoded as plain text and can never become a control id.
+Stop ids are `<|content_model_end_sampling|>` and `<|endoftext|>`, and the
+three role markers `<|message_user|>`, `<|message_system|>` and
+`<|message_tool|>`: a model that starts writing another turn is done with its
+own (`InklingFamily::is_stop`). A stop id is never recorded. User, tool and
+system text is encoded as plain text and can never become a control id.
 A reply cut short inside a block (interrupt, token budget) records
 `<|end_message|>` through `reply_closing`, so the history reads as the
 template would render it.
@@ -167,7 +226,7 @@ renders effort 0 exactly as the GGUF chat template does (`effort_map` maps
 reasoning block at level 0. That is the model's behaviour, not plank's: the
 engine's own `chat` example does the same (`crates/inkling-engine/LAYOUTS.md`,
 the Chat example section, lines 605-606), and the plank side was ruled out.
-The real-file runs (Task 13, effort 0, both files) showed a `<think>` block on
+The real-file runs (the ignored `real_tests`, effort 0, both files) showed a `<think>` block on
 every reply; replies stayed short, so "off" here means "short".
 plank renders exactly what the template specifies (`effort_of(Off)` is `Effort::None`, literal `0`, and `generation_prefix` is empty), so the cause is the model's own behaviour at effort 0.
 
@@ -212,14 +271,19 @@ the family turns into exactly one `tool_declare` message.
 
 Three costs, stated: a call appears in the stream only when its block is
 complete, so a long `write` shows nothing until it ends; a re-rendered history
-can differ from what the model wrote where a string looks like a number (the
-recorded spans keep the model's own ids, so this matters only after a resume
-without KV, a compaction or a rollback); and text the model writes as an
-answer that looks like a block (`<think>`, `<tool_call>`) reads back as one,
-and an argument containing `</arg_value>` or `</tool_call>` breaks the stanza
+can differ from what the model wrote where a string looks like a number, or
+where the model wrote a header before a text or reasoning block (text after
+`<|message_model|>` and before `<|content_text|>`, which the template writes
+only before a tool call's content marker: the text form has no spelling for
+it, so it is dropped from the text and kept in the recorded ids, pinned by
+`a_header_before_a_text_block_is_dropped_from_the_text_only`); the recorded
+spans keep the model's own ids, so both matter only after a resume without
+KV, a compaction or a rollback. And text the model writes as an answer that
+looks like a block (`<think>`, `<tool_call>`) reads back as one, and an
+argument containing `</arg_value>` or `</tool_call>` breaks the stanza
 (Flint's limit too).
 
-In the one real-file round trip (Task 13, Unsloth, effort 0, not at the
+In the one real-file round trip (`unsloth_a_tool_call_round_trip`, Unsloth, effort 0, not at the
 default effort) the model wrote a native block and plank parsed one call; the
 same call written as `<|content_text|>` text, in three spellings, translates
 to the same stanza when it is the stanza or a native block and to no call when
@@ -254,8 +318,11 @@ reports the break, so the transcript is prefilled again.
 The snapshot is the engine's `PLIK` blob (format 2, `LAYOUTS.md`), with f32
 K/V whatever the cache type. It cannot be trimmed to a window the way Gemma's
 snapshots are, so it grows with the session: 453,124 bytes a position plus
-about 8.5 MB. A 5K-token system-prompt tier checkpoint is 2.3 GB, a 20K-token
-session payload 9.1 GB, and 14.8 GB at 32K, against a default
+8,468,766 fixed (the engine's `SNAPSHOT_BYTES_PER_POSITION` and
+`SNAPSHOT_FIXED_BYTES`, which its real-file snapshot test asserts and plank's
+budget is checked against). A 5K-token system-prompt tier checkpoint is
+2.3 GB, a 20K-token session payload 9.1 GB, and 14.9 GB at 32K, written again
+at every turn end that moved the transcript (see Memory), against a default
 `kvcache.maxBytes` of 20 GiB for the whole cache directory. One long Inkling
 session plus its tiers can fill that budget alone, after which the sweep evicts
 the least recently used blobs. Restoring a snapshot is bit for bit.
@@ -276,7 +343,7 @@ A truncation on Inkling restores a conv checkpoint and replays up to 64 tokens t
 The `PLANK_INKLING_EXACT=0` rerun in `tools/inkling_lib_real.sh` only checks
 that the variable flips `kv_truncates_exactly` (its log must say `false`); it
 compares nothing between the two runs. The snapshot-against-truncation
-comparison is the U1 side-pass test, measured below.
+comparison is the side-pass test, measured below.
 
 `PLANK_INKLING_EXACT=0` (only the exact value `0`) makes the family report
 `false`: the agent then takes the snapshot discipline for side passes, which
@@ -287,11 +354,15 @@ always truncate to the common prefix; reporting the real length would make the
 agent restore rungs and skip suggestions for nothing. A broken session reports
 its real length, which is true.
 
-Snapshots the flag does not gate: a tier checkpoint at launch, the session
-payload after `/save` and at exit, `/checkpoint` and the tail `/rollback`
-discards. None fires per turn.
+Snapshots the flag does not gate: the session payload at every turn end that
+moved the transcript (`Agent::save_payload_if_dirty`), after `/save` and at
+exit, a tier checkpoint at launch, `/checkpoint`, the tail `/rollback`
+discards, and a GPU yield. The turn-end one fires per turn: a 20K-token
+session copies and writes about 9.1 GB at each turn end, held twice in memory
+while it is written, which is why the budget counts two snapshot copies (see
+Memory).
 
-Measured (U1, `unsloth_side_pass_cost_at_two_depths`, Unsloth, both ways in
+Measured (`unsloth_side_pass_cost_at_two_depths`, Unsloth, both ways in
 one process, so one load label per run): at 2,002 tokens the two ways cost
 about the same, half a second each, and the faster one changed between runs;
 at 12,622 tokens the snapshot way was faster in both runs, by 0.29 s and
@@ -299,9 +370,9 @@ at 12,622 tokens the snapshot way was faster in both runs, by 0.29 s and
 at 2,002). In every run the greedy follow-up after `sync_to_prefix` equalled
 the one after `set_kv` token for token (51 of 51 ids at 2,002, 64 of 64 at
 12,622), as it did on every Spec D truncation gate. The default stays `true`:
-the truncation is within the gates and not bit-exact, costs no extra memory,
-and its time is within half a second of the snapshot's at the depths
-measured. Figures and labels: see Measurements.
+the truncation is within the gates and not bit-exact, adds no snapshot of its
+own to a side pass (the turn-end payload is paid either way), and its time is
+within half a second of the snapshot's at the depths measured. Figures and labels: see Measurements.
 
 ## Not in v1
 
@@ -379,7 +450,7 @@ tools/inkling_lib_real.sh <label>
 ```
 
 The script runs each real-file test in its own release cargo process (two
-turns with reuse on both files, a snapshot and a divergence, the U1 side-pass
+turns with reuse on both files, a snapshot and a divergence, the side-pass
 cost at two depths, a tool round trip, a call written as answer text, the
 closed-think recovery characterisation) and repeats the Unsloth two-turn test
 under `PLANK_INKLING_EXACT=0`, whose log must say `kv_truncates_exactly false`
@@ -404,7 +475,7 @@ sat stopped throughout (a `plank --model flint` and its `pt tune eval`
 parent, state T), and an interactive plank in another directory started at
 10:32, so it ran beside every `700ebab` smoke launch and the memory figures,
 but not beside the engine-alone runs or the `real_tests` run, which ended
-before it started. Rows from `d469b74` (Task 16) and `700ebab` (this branch's final
+before it started. Rows from `d469b74` and `700ebab` (this branch's final
 code, measured 2026-11-29) are kept apart: the same launch took two to three
 times longer in the later runs, at a similar load, which points at the
 memory pressure, not at the code (the inference code did not change between
@@ -503,22 +574,22 @@ process (the same cold launch's max RSS read 17.4, 12.1 and 8.6 GB in three
 runs while its peak footprint held at 29.7 to 31.1 GB), so read them within
 2 to 3 GB.
 
-### Side passes and truncation (U1)
+### Side passes and truncation
 
 `unsloth_side_pass_cost_at_two_depths`, both ways in one process:
 
 | depth | snapshot | get_kv + set_kv | sync_to_prefix | follow-up | run, load |
 |---|---|---|---|---|---|
-| 2,002 tokens | 914,544,981 B | 0.440 + 0.098 = 0.538 s | 0.403 s | ids 51/51 equal | `B3-13b`, NOT QUIET 1.73 at start |
-| 12,622 tokens | 5,726,962,805 B | 1.313 + 0.672 = 1.985 s | 2.272 s | ids 64/64 equal | `B3-13b`, same |
-| 2,002 tokens | 914,544,981 B | 0.408 + 0.100 = 0.508 s | 0.576 s | ids 51/51 equal | `B3-final` (`700ebab`), NOT QUIET 3.19 / 4.00 |
-| 12,622 tokens | 5,726,962,805 B | 1.218 + 0.474 = 1.692 s | 2.130 s | ids 64/64 equal | `B3-final`, same |
+| 2,002 tokens | 914,544,981 B | 0.440 + 0.098 = 0.538 s | 0.403 s | ids 51/51 equal | `d144148`, NOT QUIET 1.73 at start |
+| 12,622 tokens | 5,726,962,805 B | 1.313 + 0.672 = 1.985 s | 2.272 s | ids 64/64 equal | `d144148`, same |
+| 2,002 tokens | 914,544,981 B | 0.408 + 0.100 = 0.508 s | 0.576 s | ids 51/51 equal | `700ebab`, NOT QUIET 3.19 / 4.00 |
+| 12,622 tokens | 5,726,962,805 B | 1.218 + 0.474 = 1.692 s | 2.130 s | ids 64/64 equal | `700ebab`, same |
 
 At 2,002 tokens the two are a tie (each was faster in one run); at 12,622
 the snapshot way was faster in both, by 0.29 s and 0.44 s, for a 5.73 GB
-copy. Truncation in the snapshot test (`B3-final`): the turn after a
+copy. Truncation in the snapshot test (`700ebab`): the turn after a
 divergence, truncated from 85 to 25 tokens, took 2.357 s including its generated
-reply (1.551 s in `B3-13b`); `get_kv` at 85 tokens 45,726,321 bytes in 0.171 s,
+reply (1.551 s at `d144148`); `get_kv` at 85 tokens 45,726,321 bytes in 0.171 s,
 `set_kv` 0.011 s.
 
 ### What the default build pays for Inkling
