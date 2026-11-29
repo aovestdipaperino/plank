@@ -182,9 +182,16 @@ fn install_prefix(flag: Option<&std::path::Path>) -> Option<ExitCode> {
 fn resolve_and_activate_profile(
     requested: Option<&str>,
     explicit_empty: bool,
+    barebone: bool,
     plugins: &mut plank::plugins::PluginSet,
     home: Option<&std::path::Path>,
 ) -> Option<ExitCode> {
+    // `--barebone` is an in-memory profile, installed first so nothing below
+    // (which only runs for a named `--profile`, refused alongside it) can
+    // take its place.
+    if barebone {
+        plank::profile::install_barebone();
+    }
     // A path or `owner/repo:folder` becomes the name of the installed copy,
     // installing it first when it is not installed yet.
     let resolved = match requested.filter(|r| plank::profiles::is_source(r)) {
@@ -1177,6 +1184,7 @@ fn main() -> ExitCode {
     let code = resolve_and_activate_profile(
         provisional.profile.as_deref(),
         provisional.profile_explicit_empty,
+        provisional.barebone,
         &mut plugins,
         home_dir().as_deref(),
     );
@@ -2119,6 +2127,7 @@ fn run_serve(args: &[String]) -> ExitCode {
     let code = resolve_and_activate_profile(
         provisional.profile.as_deref(),
         provisional.profile_explicit_empty,
+        provisional.barebone,
         &mut plugins,
         home.as_deref(),
     );

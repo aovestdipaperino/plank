@@ -24972,6 +24972,10 @@ fn read_batched_from(
 /// launch argument, because it resolves from any folder.
 fn resume_command(profile: Option<&str>, short: &str) -> String {
     match profile {
+        // `--barebone` is not an installed profile, so it is resumed by its own flag.
+        Some("barebone") if crate::profile::barebone() => {
+            format!("plank --barebone /resume {short}")
+        }
         Some(name) => format!("plank --profile {name} /resume {short}"),
         None => format!("plank /resume {short}"),
     }

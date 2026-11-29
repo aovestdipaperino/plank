@@ -273,6 +273,14 @@ pub enum SystemPrompt {
 /// verbatim DSML JSON-schema dump. Non-empty `-sys` user text is appended.
 #[must_use]
 pub fn provider_system_prompt(user_system: &str) -> String {
+    if crate::profile::barebone() {
+        let mut out = String::from(crate::profile::BAREBONE_PROMPT);
+        if !user_system.is_empty() {
+            out.push_str("\n\n");
+            out.push_str(user_system);
+        }
+        return out;
+    }
     let mut out = String::from(
         "You are Plank, a coding agent running in a local workspace. Use the provided tools for local \
 file and system work. Avoid printing large file contents or large code blocks as answers; create \
@@ -352,6 +360,12 @@ pub fn tool_names(mcp: &[crate::tools::mcp::McpServer]) -> Vec<String> {
 pub fn provider_tool_registry(
     mcp_servers: &[crate::tools::mcp::McpServer],
 ) -> Vec<crate::engine::ToolSpec> {
+    if crate::profile::barebone() {
+        return parse_builtin_tool_schemas()
+            .into_iter()
+            .filter(|s| crate::profile::BAREBONE_TOOLS.contains(&s.name.as_str()))
+            .collect();
+    }
     let mut specs = parse_builtin_tool_schemas();
     // Native plank tools beyond the C table are appended to the text prompt by
     // `append_native_extra_schemas`; mirror them here so provider engines see

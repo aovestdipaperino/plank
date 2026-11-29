@@ -82,6 +82,10 @@ pub struct AgentConfig {
     /// throughput against a bare `llama-cli`-style prompt, where a full
     /// session's tool schemas and context dominate prefill.
     pub minimal_prompt: bool,
+    /// True when `--barebone` was given: `--minimal-prompt`'s emptiness with
+    /// the tools kept on but cut to `read` and `write`, and the system prompt
+    /// reduced to one line ([`crate::profile::install_barebone`]).
+    pub barebone: bool,
     /// Loopback port for `--ui-remote` TUI remote control; `Some(0)` asks for
     /// an ephemeral port. `None` (the default) leaves the feature off entirely.
     pub ui_remote: Option<u16>,
@@ -574,6 +578,7 @@ impl Default for AgentConfig {
             show_memory_stats: false,
             save_session: true,
             minimal_prompt: false,
+            barebone: false,
             ui_remote: None,
             show_help: false,
             show_version: false,
@@ -836,6 +841,10 @@ Options:
                            no MCP servers, skills, templates, plugin agents,
                            WASM components or session-start context. For
                            measuring throughput against a bare prompt.
+      --barebone           run as bare as possible: the system prompt is one
+                           line (You are a helpful coding agent.), with no
+                           skills, MCP servers, plugin agents or session-start
+                           context, and read and write the only tools
       --ui-remote[=PORT]   accept TUI remote control on 127.0.0.1:PORT
                            (omit PORT for an ephemeral one, printed to stderr)
   -sys, --system TEXT      override the system prompt
@@ -1794,6 +1803,14 @@ pub fn parse_options_with(
                 c.pick_engine_resume = Some(need_arg(&mut i)?.to_owned());
             }
             "--minimal-prompt" => c.minimal_prompt = true,
+            "--barebone" => {
+                // The smallest prompt, no MCP, skills, plugin agents, WASM
+                // components or session-start context, and only `read` and
+                // `write` as tools: the tools stay on, unlike
+                // `--minimal-prompt`'s.
+                c.barebone = true;
+                c.minimal_prompt = true;
+            }
             // Bare `--ui-remote` means an ephemeral port. A following bare
             // number is almost certainly someone meaning to pin one, so
             // reject it rather than silently binding an ephemeral port and
@@ -1944,8 +1961,11 @@ pub fn parse_options_with(
     if c.minimal_prompt && !hooks_set {
         c.hooks = false;
     }
-    if c.minimal_prompt && !tools_set {
+    if c.minimal_prompt && !tools_set && !c.barebone {
         c.tools = false;
+    }
+    if c.barebone && c.profile.is_some() {
+        return Err("--barebone cannot be combined with --profile".to_string());
     }
     finalize(&mut c, steering_scale_set, temp_set)?;
     Ok(c)
@@ -2794,6 +2814,22 @@ mod tests {
         );
         let err = parse_options(&args(&["--tools", "maybe"])).unwrap_err();
         assert!(err.contains("on|off"), "{err}");
+    }
+
+    #[test]
+    fn barebone_is_minimal_with_the_tools_left_on() {
+        let c = parse_options(&args(&["--barebone"])).unwrap();
+        assert!(c.barebone && c.minimal_prompt);
+        assert!(c.tools, "unlike --minimal-prompt, tools stay on");
+        assert!(!parse_options(&args(&[])).unwrap().barebone);
+        // `--minimal-prompt` alone still turns the tools off.
+        assert!(!parse_options(&args(&["--minimal-prompt"])).unwrap().tools);
+    }
+
+    #[test]
+    fn barebone_refuses_a_profile() {
+        let err = parse_options(&args(&["--barebone", "--profile", "hal"])).unwrap_err();
+        assert!(err.contains("--barebone"), "{err}");
     }
 
     #[test]

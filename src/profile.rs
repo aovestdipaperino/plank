@@ -651,6 +651,57 @@ pub fn active() -> Option<&'static ActiveProfile> {
     ACTIVE.get()
 }
 
+/// The entire system prompt of a `--barebone` run.
+pub const BAREBONE_PROMPT: &str = "You are a helpful coding agent.";
+
+/// The builtin tools a `--barebone` run offers: reading and writing files.
+pub const BAREBONE_TOOLS: [&str; 2] = ["read", "write"];
+
+/// Whether this run is `--barebone`; set once by [`install_barebone`].
+static BAREBONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether `--barebone` is in force. The profile machinery already withholds
+/// every other builtin and replaces the prose prompt; this is for the places
+/// that sit outside it, the hosted-provider prompt and tool registry.
+#[must_use]
+pub fn barebone() -> bool {
+    BAREBONE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Installs the `--barebone` run as an in-memory profile: the one-line prompt
+/// (plus the tool-protocol fragment a local model needs to call anything),
+/// `read` and `write` as the only builtins, and no folder context or
+/// `AGENTS.md`. Like any profile, the first install wins.
+pub fn install_barebone() {
+    BAREBONE.store(true, std::sync::atomic::Ordering::Relaxed);
+    install(ActiveProfile {
+        name: "barebone".to_string(),
+        spec: ProfileSpec {
+            display_name: None,
+            logo: None,
+            logo_scale: 1,
+            accent: None,
+            secondary: None,
+            system_prompt: PathBuf::new(),
+            builtin_tools: Some(BAREBONE_TOOLS.iter().map(|t| (*t).to_string()).collect()),
+            settings_json: None,
+            warnings: Vec::new(),
+            folder_context: false,
+            agents_md: false,
+            recommended_model: None,
+            steering: None,
+            grids: BTreeMap::new(),
+            verbs: None,
+            prefix: None,
+        },
+        prompt: format!(
+            "{BAREBONE_PROMPT}\n\n{}",
+            crate::sysprompt::TOOL_PROTOCOL_TOKEN
+        ),
+        version: String::new(),
+    });
+}
+
 /// The active profile's plugin name, or `None`.
 #[must_use]
 pub fn active_name() -> Option<&'static str> {
