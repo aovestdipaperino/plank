@@ -56,8 +56,8 @@ Because the K/V is allocated up front, the shared default window rule (the
 whole trained context when it fits in half of RAM) would allocate tens of
 gigabytes at launch. Inkling's `probe` reports its own window instead,
 `inklingengine::default_window`: the positions that fit, in steps of 1,024,
-at least 8,192 and at most 32,768 (13 GB of K/V at the cap). `-c N` asks for
-more.
+at least 13,312 and at most 32,768 (13 GB of K/V at the cap). `-c N` asks for
+more, and a `-c` below 13,312 is refused (see The floor below).
 
 The budget (`src/inklingbudget.rs`, shared by the engine and the menu) has two
 shares of physical RAM, because Metal caps the GPU working set below the whole
@@ -75,22 +75,59 @@ Resulting default windows:
 | 128, 64 | 32,768 | 32,768 |
 | 52 | 27,648 | 21,504 |
 | 48 | 23,552 | 14,336 |
-| 40 | 12,288 | refused |
+| 40 | refused | refused |
 | 36 and below | refused | refused |
 
-At the 8,192 floor the Unsloth file needs 37.2 GiB of RAM and the mainline
-file 43.8 GiB. A machine below that is refused at open ("needs ... RAM, this
+No Apple Silicon Mac ships with 40 GiB; the row shows where the floor bites.
+At the 13,312 floor the Unsloth file needs 40.3 GiB of RAM and the mainline
+file 46.9 GiB. A machine below that is refused at open ("needs ... RAM, this
 machine has ..."), on every path, `-c` included. A managed engine not yet on
 disk is refused with the same text before its download, from the catalog's
 byte count and `kvBytesPerToken` (`enginefit::inkling_refusal_before_download`),
 so a small Mac never fetches 23-28 GB only to be refused. The engine menu dims the
-same rows through the same predicate (`ram_shortfall`): a 37 GiB machine sees
-the Unsloth entry dimmed and a 38 GiB one sees it offered, and the same pair
-for mainline sits at 43 and 44. The dense upload (about 1.4 GB, made once per
+same rows through the same predicate (`ram_shortfall`): a 40 GiB machine sees
+the Unsloth entry dimmed and a 41 GiB one sees it offered, and the same pair
+for mainline sits at 46 and 47. The dense upload (about 1.4 GB, made once per
 session) is counted in this rule, not in the catalog's byte figure. An
 explicit `-c` above the floor is checked only by the shared half-of-RAM K/V
 rule, not by the 70% share, so `-c 32768` on a 48 GiB machine still opens past
 the resident share.
+
+### The floor
+
+13,312 tokens (`inklingbudget::MIN_WINDOW`) is the smallest window step in
+which plank's tools system prompt is usable. The prompt plank sends Inkling
+from an empty folder (the tools prompt, the cwd and date lines) is 6,421
+tokens on both files (`inklingbudget::TOOLS_PROMPT_TOKENS`, read from the
+smoke runs' generate lines); a folder's `AGENTS.md`, git status and memory
+come on top of it. Usable means two things, both from `compact.rs`:
+
+- a message is admitted only when it and the system prompt leave
+  `compact_reserve` (1,024 + 64 + an eighth of the window) plus 128 free, so
+  the system prompt must stay under seven eighths of the window minus 1,216;
+- a full compaction keeps the system prompt, a summary of up to an eighth of
+  the window and a verbatim tail of up to an eighth, and that must land
+  below the compaction trigger (three quarters of the window at these
+  sizes), or every turn compacts again.
+
+The second is the binding one: it needs about twice the system prompt,
+12,839 tokens, and 13,312 is the next step. There the first compaction fires
+after about 3,563 tokens of conversation and a worst-case compaction lands
+235 tokens under the trigger. The old floor, 8,192, admitted 5,952 tokens,
+less than the system prompt alone, so every prompt was refused.
+`the_floor_is_the_smallest_usable_window_step` recomputes the minimum from
+the compaction functions and fails if the floor drifts from it either way,
+and `the_tools_prompt_has_not_grown_since_it_was_counted` fails when the
+tools prompt grows past the bytes the count was taken at.
+
+A `-c` below the floor is refused before anything loads, with one text on
+every path: `a 8192-token window is too small for Inkling: its tools system
+prompt is about 6421 tokens and compaction needs room beside it; use -c
+13312 or more, or leave -c out` (`inklingbudget::window_refusal`). The
+engine prints it at open, before the file is mapped, and the launch prints it
+before downloading a managed engine, whatever the RAM. A `--profile` with a
+shorter prompt is refused the same way, since the engine does not see the
+prompt when it opens.
 
 ## Chat format
 
@@ -303,16 +340,10 @@ blob of about the same size (2.92 to 3.12 GB in the smoke runs), even under
 `--no-session`, so the cache directory grows by about 3 GB a launch until its
 GC runs.
 
-At `-c 8192` the tools system prompt leaves no room for any message: plank
-opens the model, then refuses even `hi` with `user message is too large for
---ctx 8192`, because a prompt must fit in the window minus the compaction
-reserve (`compact::compact_reserve`: 1,024 + 64 + an eighth of the window)
-minus 128, which is 5,952 tokens at 8,192, against about 6,425 for the system
-prompt and `hi`. By that arithmetic the smallest window that accepts a short
-message is about 8,750. The `default_window` floor is 8,192, so a machine
-whose default lands on the floor (none of the RAM sizes in the Memory table
-does; a RAM size just above the refusal line would) gets a session that
-refuses every prompt, and so does an explicit `-c 8192`.
+Up to `05788df` the floor was 8,192, and at `-c 8192` the tools system
+prompt left no room for any message: plank opened the model, then refused
+even `hi` with `user message is too large for --ctx 8192`. The floor is now
+13,312 and a smaller `-c` is refused before the model loads (see The floor).
 
 A development build run where the real home must not be touched needs a
 scratch `HOME` with `.plank` already inside (`H=$(mktemp -d); mkdir
@@ -460,8 +491,8 @@ Checkpoint-restored launches of the Unsloth file in one scratch home
 | 16,384 | 6.4 GB | 12.7 GB | 19.2 GB |
 | 32,768 | 12.9 GB | 13.0 GB | 24.0 GB |
 
-The 8,192 launches opened the model and were then refused (see Running it),
-so they count for memory only. All of these restored the same checkpoint of
+The 8,192 launches (at `05788df`, before the floor moved) opened the model
+and were then refused (see Running it), so they count for memory only. All of these restored the same checkpoint of
 about 6,400 positions, so K/V pages committed only when written would add
 nothing between them. From 8,192 to 32,768 the K/V allocation grows by 9.7
 GB and the peak footprint by 5.8 GB (or 8.6 GB against the earlier 8,192

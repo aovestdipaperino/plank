@@ -4047,9 +4047,18 @@ reasoning block before answering (Unsloth, 2026-11-29, NOT QUIET,
 banning the think-open id after the closed block, or hiding the block, are
 possible later changes. And the Inkling memory rule is 70% of RAM resident and 90% with a
 full snapshot (`inklingbudget.rs`), not the 80% the other native families use:
-the 80% rule offered Unsloth from about 33 GiB while the engine needs 37.2 GiB
-(43.8 GiB for mainline), so the menu and the engine now share one predicate
-and a test pins that the menu dims exactly where the open refuses.
+the 80% rule offered Unsloth from about 33 GiB while the engine needed 37.2 GiB
+(43.8 GiB for mainline) at the old 8,192 floor, so the menu and the engine now
+share one predicate and a test pins that the menu dims exactly where the open
+refuses. That 8,192 floor was itself wrong: plank's tools system prompt is
+6,421 Inkling tokens and a message is admitted only under seven eighths of the
+window minus 1,216 (5,952 at 8,192), so a session on the floor refused every
+prompt, `hi` included, after loading the model. The floor is now 13,312
+(`inklingbudget::MIN_WINDOW`, 40.3 / 46.9 GiB), the step above the 12,839
+where a worst-case compaction lands below its own trigger, a smaller `-c` is
+refused before the load or the download, and
+`the_floor_is_the_smallest_usable_window_step` recomputes the minimum from
+`compact.rs` so the two cannot drift apart again.
 
 ## Write containment on Windows: canonical roots against a lexical target
 

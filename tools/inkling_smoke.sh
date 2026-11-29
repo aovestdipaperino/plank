@@ -11,11 +11,12 @@
 # or the disk runs low. Every launch also lists the KV blobs it left (the
 # system-prompt checkpoint and the session payload, with their sizes) before
 # the session blob is deleted.
-# INKLING_SMOKE_EXTRA_CTX="8192 32768" adds one launch per window after the
+# INKLING_SMOKE_EXTRA_CTX="13312 32768" adds one launch per window after the
 # three runs, each `-p hi` at that `-c` in the same scratch home, so their
-# resident sizes can be compared with the 16,384-position runs. At 8,192 the
-# tools system prompt (about 6,400 tokens) leaves too little room and plank
-# refuses even `hi` after opening the model; the launch's sizes still count.
+# resident sizes can be compared with the 16,384-position runs. 13,312 is
+# the smallest window Inkling opens (inklingbudget::MIN_WINDOW); a smaller
+# one is refused before the model loads ("too small for Inkling"), which
+# reports as a failed launch.
 set -eu
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
     echo "usage: $0 <model.gguf> [label]" >&2

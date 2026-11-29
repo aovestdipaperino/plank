@@ -1900,10 +1900,11 @@ fn make_inkling_engine_with(
 
 /// Why an Inkling model must not be downloaded or opened under `cfg`, or
 /// `None`: a backend flag it has no kernels for, then (before
-/// `ensure_model`, since the engine's own RAM refusal reads the file and a
+/// `ensure_model`, since the engine's own refusals read the file and a
 /// managed engine would otherwise download 23-28 GB first) a managed engine
-/// this machine's RAM cannot hold, from the catalog's byte count. A file
-/// given by path is still checked by the engine when it opens.
+/// asked for a `-c` too small for the tools system prompt, or one this
+/// machine's RAM cannot hold, from the catalog's byte count. A file given by
+/// path is still checked by the engine when it opens, before it loads.
 ///
 /// Not covered: a Mac with no Metal device and no flag. The CPU fallback is
 /// only refused when `MetalSeq::load` sees it, after the download.

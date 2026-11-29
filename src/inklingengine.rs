@@ -419,10 +419,14 @@ pub(crate) fn bytes_per_position(c: &InklingConfig) -> usize {
 /// would allocate tens of gigabytes at launch; `-c` asks for more.
 pub(crate) const DEFAULT_CTX_CAP: usize = 32_768;
 
-/// The smallest window Inkling opens by default: `enginefit::NATIVE_MIN_CTX`,
+/// The smallest window Inkling opens: [`crate::inklingbudget::MIN_WINDOW`]
+/// (the smallest window step in which the tools system prompt is usable),
 /// or the trained context when shorter, and never 0.
 fn floor_window(trained: usize) -> usize {
-    crate::enginefit::NATIVE_MIN_CTX.min(trained).max(1)
+    usize::try_from(crate::inklingbudget::MIN_WINDOW)
+        .unwrap_or(usize::MAX)
+        .min(trained)
+        .max(1)
 }
 
 /// The window `probe` reports: the positions that fit
@@ -457,10 +461,11 @@ pub(crate) fn default_window(
 /// in `ram`, or `None` when it does ([`positions_that_fit`]). `ram` of 0 or
 /// `usize::MAX` (unknown) never refuses.
 ///
-/// The model opens at the window it is asked for or [`floor_window`],
-/// whichever is smaller, so this is what keeps a small Mac from copying the
-/// whole file into memory (the engine binds a file larger than the GPU's
-/// buffer limit by copying it) only to page or fail. The RAM it names is
+/// The model opens at the window it is asked for, never below
+/// [`floor_window`] ([`crate::inklingbudget::window_refusal`] refuses a
+/// smaller one first), so this, checked at the floor, is what keeps a small
+/// Mac from copying the whole file into memory (the engine binds a file
+/// larger than the GPU's buffer limit by copying it) only to page or fail. The RAM it names is
 /// the least that passes both shares. The text is
 /// [`crate::inklingbudget::memory_refusal`]'s, which the launch also prints
 /// before downloading a managed engine.
@@ -990,13 +995,17 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         ];
         need(chat::CONTENT_XML)?;
         let trained = trained_context(path, cfg.context_length)?;
-        // Before the load, which maps (or copies) the whole file. Off Metal
-        // the load refuses anyway.
+        // Before the load, which maps (or copies) the whole file: a window
+        // too small for the tools system prompt, then a floor the RAM cannot
+        // hold. Off Metal the load refuses anyway.
         if device.is_metal() {
             let file_len = std::fs::metadata(path)
                 .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
                 .len();
-            let window = cap.min(floor_window(trained));
+            if let Some(why) = crate::inklingbudget::window_refusal(cap as u64, trained as u64) {
+                return Err(EngineError::new(format!("{}: {why}", path.display())));
+            }
+            let window = floor_window(trained);
             if let Some(why) = memory_refusal(
                 crate::nativeengine::physical_memory(),
                 file_len,
@@ -3670,8 +3679,8 @@ mod engine_tests {
     const TRAINED: usize = 1_048_576;
 
     /// The default window and whether the floor is refused, per RAM and
-    /// file. The floor needs 37.2 GiB under the 70% share on the Unsloth
-    /// file, 43.8 GiB on mainline; the engine menu (`enginefit`) dims the
+    /// file. The floor needs 40.3 GiB under the 70% share on the Unsloth
+    /// file, 46.9 GiB on mainline; the engine menu (`enginefit`) dims the
     /// rows below that with the same predicate (`inklingbudget`).
     #[test]
     fn the_default_window_and_the_refusal_per_machine() {
@@ -3685,7 +3694,7 @@ mod engine_tests {
             (52, MAINLINE, 21_504, false),
             (48, UNSLOTH, 23_552, false),
             (48, MAINLINE, 14_336, false),
-            (40, UNSLOTH, 12_288, false),
+            (40, UNSLOTH, 0, true),
             (40, MAINLINE, 0, true),
             (36, UNSLOTH, 0, true),
             (36, MAINLINE, 0, true),
@@ -3703,7 +3712,7 @@ mod engine_tests {
             assert_eq!(why.is_some(), refused, "{gib} GiB, {file}: {why:?}");
             if refused {
                 // probe still reports the floor; the open refuses it
-                assert_eq!(window, 8_192, "{gib} GiB, {file}");
+                assert_eq!(window, 13_312, "{gib} GiB, {file}");
                 continue;
             }
             assert_eq!(window, want, "{gib} GiB, {file}");
@@ -3724,8 +3733,8 @@ mod engine_tests {
 
     #[test]
     fn the_default_window_edges() {
-        assert_eq!(default_window(0, UNSLOTH, TRAINED, PER), 8_192);
-        assert_eq!(default_window(usize::MAX, UNSLOTH, TRAINED, PER), 8_192);
+        assert_eq!(default_window(0, UNSLOTH, TRAINED, PER), 13_312);
+        assert_eq!(default_window(usize::MAX, UNSLOTH, TRAINED, PER), 13_312);
         assert_eq!(default_window(128 * GIB, UNSLOTH, 4_096, PER), 4_096);
         // a trained context of 0 never gives a 0-token window
         assert_eq!(floor_window(0), 1);
@@ -3737,11 +3746,11 @@ mod engine_tests {
 
     #[test]
     fn the_refusal_names_what_is_needed_and_what_there_is() {
-        let why = memory_refusal(24 * GIB, UNSLOTH, PER, 8_192).expect("refused");
+        let why = memory_refusal(24 * GIB, UNSLOTH, PER, 13_312).expect("refused");
         assert_eq!(
             why,
-            "Inkling needs 37.2 GB of RAM for a 8192-token window (21.3 GB file, 1.3 GB dense \
-             upload, 3.5 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
+            "Inkling needs 40.3 GB of RAM for a 13312-token window (21.3 GB file, 1.3 GB dense \
+             upload, 5.6 GB of K/V, kept within 70% of RAM); this Mac has 24.0 GB"
         );
     }
 
@@ -3768,9 +3777,29 @@ mod engine_tests {
             return None;
         }
         let p = temp_gguf("model", &inkling_engine::testgguf::tiny_chat_model());
-        let e = InklingEngine::open(&p, 256, None);
+        // The tiny model's whole trained context (512): a window below it is
+        // refused as too small for the tools prompt (`window_refusal`).
+        let e = InklingEngine::open(&p, 512, None);
         std::fs::remove_file(&p).ok(); // the open model keeps its mapping
         Some(e.unwrap())
+    }
+
+    /// A window below the floor is refused at open, on Metal, before the
+    /// model loads, with the text the pre-download refusal prints too.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_window_too_small_for_the_tools_prompt_is_refused_at_open() {
+        if gemma_engine::Device::new_metal(0).is_err() {
+            eprintln!("SKIPPED: no Metal device");
+            return;
+        }
+        let p = temp_gguf("small-window", &inkling_engine::testgguf::tiny_chat_model());
+        let Err(err) = InklingEngine::open(&p, 256, None) else {
+            panic!("256 of a 512-token model is refused");
+        };
+        std::fs::remove_file(&p).ok();
+        let want = crate::inklingbudget::window_refusal(256, 512).expect("too small");
+        assert!(err.to_string().contains(&want), "{err}");
     }
 
     #[cfg(target_os = "macos")]
@@ -3935,7 +3964,9 @@ mod real_tests {
     }
 
     fn two_turns(var: &str) {
-        let Some(mut e) = real(var, 8192) else { return };
+        let Some(mut e) = real(var, 13_312) else {
+            return;
+        };
         let t1 = "[system]\nYou are a terse assistant.\n[user]\nWhat is the capital of France? One word.\n";
         let (a1, s1, ttft1) = say(&mut e, t1, 200);
         println!(
@@ -3983,7 +4014,7 @@ mod real_tests {
     #[test]
     #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device"]
     fn unsloth_a_snapshot_resumes_and_a_divergence_truncates() {
-        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 8192) else {
+        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 13_312) else {
             return;
         };
         let t1 = "[system]\nYou are a terse assistant.\n[user]\nCount from one to five in words.\n";
@@ -4053,7 +4084,7 @@ mod real_tests {
     #[test]
     #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; a characterisation, see its output"]
     fn unsloth_closed_think_recovery_characterisation() {
-        let Some(mut e) = real_reasoning("INKLING_UNSLOTH_GGUF", 8192) else {
+        let Some(mut e) = real_reasoning("INKLING_UNSLOTH_GGUF", 13_312) else {
             return;
         };
         let t1 = "[system]\nYou are a terse assistant.\n[user]\nWhat is the capital of France? One word.\n";
@@ -4183,7 +4214,7 @@ mod real_tests {
     #[test]
     #[ignore = "needs INKLING_UNSLOTH_GGUF and a Metal device; a measurement of the tool format, see its output"]
     fn unsloth_a_tool_call_round_trip() {
-        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 8192) else {
+        let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 13_312) else {
             return;
         };
         let system = crate::sysprompt::build_system_prompt_parts_with_wasm(

@@ -8,6 +8,62 @@
 //! predicate, not a copy of its constants, is what keeps the menu from
 //! offering a machine the open then refuses.
 
+/// Tokens of the system prompt plank sends Inkling with its tools on and the
+/// session-start context of an empty folder: the tools prompt
+/// (`sysprompt::ToolSyntax::Inkling`), the cwd and date lines, no git status,
+/// no `AGENTS.md`, no memory. Measured on both files (one tokenizer) through
+/// the release binary: every launch's generate line read `live=6421`
+/// (`tools/inkling_smoke.sh`, `PLANK_KV_DEBUG`). A real folder adds its
+/// `AGENTS.md`, git status and memory on top.
+///
+/// The lib tests cannot tokenize without the model, so
+/// `the_tools_prompt_has_not_grown_since_it_was_counted` pins the prompt's
+/// byte length instead: when the prompt grows, re-count this.
+pub(crate) const TOOLS_PROMPT_TOKENS: u64 = 6_421;
+
+/// The smallest window Inkling opens, in tokens: the smallest multiple of
+/// the 1,024-token window step in which [`TOOLS_PROMPT_TOKENS`] is usable.
+///
+/// Usable means two things, both read from plank's compaction rules
+/// (`compact.rs`). A prompt is admitted only when it and the system prompt
+/// leave `compact_reserve(ctx) + 128` free (`Agent::refuse_oversized_prompt`),
+/// which 8,192 failed: 5,952 tokens admitted against 6,421 of system prompt,
+/// so every prompt was refused. And a full compaction must land back below
+/// its own trigger (`compaction_trigger_used`), or every turn compacts again:
+/// what survives one is the system prompt, a summary of at most
+/// `summary_budget(ctx)` and a verbatim tail of at most `tail_budget(ctx)`,
+/// each an eighth of the window here, against a trigger at three quarters of
+/// it. That needs a window of about twice the system prompt: 12,839 tokens
+/// at least (computed from those functions by
+/// `the_floor_is_the_smallest_usable_window_step`); 13,312 is the step above.
+/// At it the first compaction fires after about 3,563 tokens of conversation
+/// and a worst-case compaction lands 235 tokens under the trigger.
+///
+/// No Apple Silicon RAM size sits between the 36 GiB that is refused and
+/// the 48 GiB that holds 14,336 positions of the mainline file, so the raise
+/// from 8,192 changes no real machine's verdict.
+pub(crate) const MIN_WINDOW: u64 = 13_312;
+
+/// Why Inkling refuses to open a `window`-token session of a model trained
+/// on `trained` tokens, or `None` when the window is at least [`MIN_WINDOW`]
+/// (or the whole trained context, when that is shorter).
+///
+/// The one text both refusals print: the engine's at open and the launch's
+/// before a managed engine is downloaded
+/// (`enginefit::inkling_refusal_before_download`), so a `-c` that is too
+/// small never downloads a model, never maps one, and never opens a session
+/// that then refuses every prompt.
+pub(crate) fn window_refusal(window: u64, trained: u64) -> Option<String> {
+    let floor = MIN_WINDOW.min(trained).max(1);
+    (window < floor).then(|| {
+        format!(
+            "a {window}-token window is too small for Inkling: its tools system prompt is about \
+             {TOOLS_PROMPT_TOKENS} tokens and compaction needs room beside it; use -c {floor} or \
+             more, or leave -c out"
+        )
+    })
+}
+
 /// The dense weights the candle prefill uploads per session (1.3 GB on the
 /// Unsloth file, 0.7 GB on mainline), rounded up.
 pub(crate) const DENSE_UPLOAD_BYTES: u64 = 1_400_000_000;
@@ -151,12 +207,121 @@ mod tests {
     #[test]
     fn the_named_ram_is_the_boundary() {
         for file in [22_867_451_616_u64, 27_820_099_264] {
-            let need = ram_shortfall(16 * GIB, file, PER, 8_192).expect("short");
-            assert!(ram_shortfall(need, file, PER, 8_192).is_none(), "{file}");
+            let need = ram_shortfall(16 * GIB, file, PER, MIN_WINDOW).expect("short");
             assert!(
-                ram_shortfall(need - 1, file, PER, 8_192).is_some(),
+                ram_shortfall(need, file, PER, MIN_WINDOW).is_none(),
+                "{file}"
+            );
+            assert!(
+                ram_shortfall(need - 1, file, PER, MIN_WINDOW).is_some(),
                 "{file}"
             );
         }
+    }
+
+    /// Whether a `ctx`-token window can hold a system prompt of `prompt`
+    /// tokens by plank's own compaction rules: a short message beside it is
+    /// admitted (`Agent::refuse_oversized_prompt`), and a worst-case full
+    /// compaction (the system prompt, a full summary and a full verbatim
+    /// tail) lands below the compaction trigger.
+    fn usable(ctx: i32, prompt: i32) -> bool {
+        use crate::compact::{
+            compact_reserve, compaction_trigger_used, summary_budget, tail_budget,
+        };
+        /// `hi` and its user-turn markers, with room to spare.
+        const SHORT_MESSAGE: i32 = 16;
+        let admitted = prompt + SHORT_MESSAGE < ctx - compact_reserve(ctx) - 128;
+        let settles =
+            prompt + summary_budget(ctx) + tail_budget(ctx) < compaction_trigger_used(ctx);
+        admitted && settles
+    }
+
+    /// The smallest window in which a `prompt`-token system prompt is
+    /// [`usable`]. The eighths and quarters round down, so a window a few
+    /// tokens past it can fail again; every window step from the next one
+    /// up to the cap is usable.
+    fn usable_minimum(prompt: i32) -> i32 {
+        let cap = 32_768;
+        let min = (1..=cap)
+            .find(|&c| usable(c, prompt))
+            .expect("usable below the cap");
+        let next_step = (min + 1023) / 1024 * 1024;
+        assert!(
+            (next_step..=cap).step_by(1024).all(|c| usable(c, prompt)),
+            "every step from {next_step} is usable"
+        );
+        min
+    }
+
+    /// The floor is the smallest window step in which the tools system
+    /// prompt is usable: not below it (the 8,192 floor admitted no prompt at
+    /// all), and not a step above it, so it cannot drift either way while
+    /// the compaction rules or the counted prompt change.
+    #[test]
+    fn the_floor_is_the_smallest_usable_window_step() {
+        let prompt = i32::try_from(TOOLS_PROMPT_TOKENS).unwrap();
+        let floor = i32::try_from(MIN_WINDOW).unwrap();
+        let min = usable_minimum(prompt);
+        assert_eq!(min, 12_839, "the exact usable minimum");
+        assert_eq!(floor % 1024, 0, "a whole window step");
+        assert!(floor >= min, "floor {floor} below the usable minimum {min}");
+        assert!(floor - 1024 < min, "floor {floor} a step above {min}");
+        assert!(!usable(8_192, prompt), "the old floor");
+    }
+
+    /// The tools system prompt Inkling gets is no longer than when
+    /// [`TOOLS_PROMPT_TOKENS`] was counted. When this fails the prompt grew:
+    /// count it again on the real file (`tools/inkling_smoke.sh`, the
+    /// `live=` of the generate line in the `PLANK_KV_DEBUG` log), update
+    /// [`TOOLS_PROMPT_TOKENS`] and the bytes here, and let
+    /// `the_floor_is_the_smallest_usable_window_step` say whether
+    /// [`MIN_WINDOW`] must move.
+    #[test]
+    fn the_tools_prompt_has_not_grown_since_it_was_counted() {
+        // The prompt reads `settings::active()` (commit signing); the defaults
+        // are what the count was taken with.
+        let _settings = crate::settings::install_for_test(crate::settings::Settings::default());
+        for suspend in [true, false] {
+            let text = crate::sysprompt::build_system_prompt_parts_with_wasm(
+                "",
+                &[],
+                &[],
+                false,
+                crate::sysprompt::ToolSyntax::Inkling,
+                suspend,
+            )
+            .text;
+            assert!(
+                text.len() <= COUNTED_PROMPT_BYTES,
+                "the Inkling tools prompt is {} bytes (gpu suspend note {suspend}), {} more \
+                 than when it was counted as {TOOLS_PROMPT_TOKENS} tokens",
+                text.len(),
+                text.len() - COUNTED_PROMPT_BYTES
+            );
+        }
+    }
+
+    /// The bytes of the Inkling tools prompt, with the GPU suspend note,
+    /// when [`TOOLS_PROMPT_TOKENS`] was counted.
+    const COUNTED_PROMPT_BYTES: usize = 21_053;
+
+    /// A window below the floor is refused with the text both refusals
+    /// print; the floor itself, a larger window and a model trained on
+    /// less are not.
+    #[test]
+    fn a_window_below_the_floor_is_refused() {
+        assert_eq!(
+            window_refusal(8_192, 1 << 20).as_deref(),
+            Some(
+                "a 8192-token window is too small for Inkling: its tools system prompt is about \
+                 6421 tokens and compaction needs room beside it; use -c 13312 or more, or leave \
+                 -c out"
+            )
+        );
+        assert!(window_refusal(13_311, u64::MAX).is_some());
+        assert_eq!(window_refusal(13_312, u64::MAX), None);
+        assert_eq!(window_refusal(32_768, 1 << 20), None);
+        assert_eq!(window_refusal(4_096, 4_096), None, "trained on 4,096");
+        assert!(window_refusal(4_095, 4_096).is_some());
     }
 }
