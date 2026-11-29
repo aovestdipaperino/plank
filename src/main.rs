@@ -1423,14 +1423,6 @@ fn wants_local_subagent(plugins: &plank::plugins::PluginSet) -> bool {
         .any(|d| matches!(d.engine, Some(plank::agents::AgentEngine::Local)))
 }
 
-fn make_engine(cfg: &AgentConfig, plugins: &plank::plugins::PluginSet) -> Result<Engines, String> {
-    // Remote engine (flavor a, issue #26) is available on every platform and
-    // takes precedence over the local selectors when `--remote` is given.
-    if let Some(url) = &cfg.remote_url {
-        use plank::remote::ds4_client::RemoteDs4Engine;
-        eprintln!("plank: connecting to remote engine {url}...");
-        plank::status::set_engine_origin(&plank::status::url_host(url));
-        let engine = RemoteDs4Engine::connect(url, cfg.remote_token.clone())
 /// [`make_engine`] with a double Ctrl-C able to quit meanwhile: loading the
 /// model blocks for a while with no event loop to read the key.
 fn make_engine_guarded(
@@ -1442,6 +1434,14 @@ fn make_engine_guarded(
     make_engine(cfg, plugins)
 }
 
+fn make_engine(cfg: &AgentConfig, plugins: &plank::plugins::PluginSet) -> Result<Engines, String> {
+    // Remote engine (flavor a, issue #26) is available on every platform and
+    // takes precedence over the local selectors when `--remote` is given.
+    if let Some(url) = &cfg.remote_url {
+        use plank::remote::ds4_client::RemoteDs4Engine;
+        eprintln!("plank: connecting to remote engine {url}...");
+        plank::status::set_engine_origin(&plank::status::url_host(url));
+        let engine = RemoteDs4Engine::connect(url, cfg.remote_token.clone())
             .map_err(|e| format!("remote connect: {e}"))?;
         eprintln!("plank: remote engine ready: {}", engine.model_name());
         return Ok(Engines {
