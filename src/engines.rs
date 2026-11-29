@@ -783,6 +783,8 @@ mod tests {
             "gemma4-e4b",
             "gemma4-12b",
             "flint",
+            "inkling2-mini",
+            "inkling2-mini-q8",
         ] {
             assert!(c.get(n).is_some(), "{n} missing");
         }
@@ -800,6 +802,42 @@ mod tests {
         assert_eq!(sel.family.as_deref(), Some("gemma"));
         let ds = resolve_in(&root, &c, Choice::Named("ds4vision")).unwrap();
         assert_eq!(ds.family, None);
+    }
+
+    #[test]
+    fn the_inkling_engines_carry_their_family_hint_and_pinned_files() {
+        let cat = compiled();
+        for (name, file, bytes, sha, commit) in [
+            (
+                "inkling2-mini",
+                "Inkling-2-Mini-UD-Q8_K_XL.gguf",
+                22_867_451_616_u64,
+                "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41",
+                "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
+            ),
+            (
+                "inkling2-mini-q8",
+                "Inkling-2-Mini-Q8_0.gguf",
+                27_820_099_264_u64,
+                "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da",
+                "0bdc580634ceac4c4d921f452777bf44228de9af",
+            ),
+        ] {
+            let raw: serde_json::Value =
+                serde_json::from_str(&cat.get(name).expect(name).raw).unwrap();
+            assert_eq!(raw["family"], "inkling", "{name}");
+            assert_eq!(raw["kvBytesPerToken"], 453_120, "{name}");
+            assert_eq!(raw["main"]["name"], file);
+            assert_eq!(raw["main"]["bytes"], bytes);
+            assert_eq!(raw["main"]["sha256"], sha);
+            let url = raw["main"]["url"].as_str().unwrap();
+            assert!(
+                url.contains(&format!("/resolve/{commit}/")),
+                "pinned, not main: {url}"
+            );
+            assert!(raw.get("mtp").is_none() && raw.get("vision").is_none());
+        }
+        assert_eq!(cat.default_name(), "ds4vision");
     }
 
     #[test]
@@ -1033,7 +1071,7 @@ mod tests {
         let c = parse(COMPILED_IN, Layer::Published, &mut w).unwrap();
         assert_eq!(
             c.names(),
-            "ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, qwen"
+            "ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2-mini, inkling2-mini-q8, qwen"
         );
     }
 
@@ -1284,7 +1322,7 @@ mod tests {
         let e = resolve_in(&r, &c, Choice::Spec("nope")).unwrap_err();
         assert_eq!(
             e,
-            "no engine or file named `nope`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, qwen"
+            "no engine or file named `nope`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2-mini, inkling2-mini-q8, qwen"
         );
     }
 
@@ -1295,7 +1333,7 @@ mod tests {
         assert!(resolve_in(&r, &c, Choice::Named("ds41")).is_ok());
         assert_eq!(
             resolve_in(&r, &c, Choice::Named("x.gguf")).unwrap_err(),
-            "unknown engine `x.gguf`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, qwen"
+            "unknown engine `x.gguf`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2-mini, inkling2-mini-q8, qwen"
         );
     }
 

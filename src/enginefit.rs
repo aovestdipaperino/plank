@@ -18,17 +18,17 @@ pub const GIB: u64 = 1024 * 1024 * 1024;
 /// whole of "runs at all" for those families.
 pub const MIN_RAM_BYTES: u64 = 96 * GIB;
 
-/// RAM a native-engine family (Gemma, Flint) needs beyond its weights when
+/// RAM a native-engine family (Gemma, Flint, Inkling) needs beyond its weights when
 /// its catalog entry does not say: generous on purpose (4 GiB holds 8K tokens
 /// of KV at up to ~500 KB a token). An entry's `kvBytesPerToken` replaces it.
 pub const NATIVE_KV_RESERVE_BYTES: u64 = 4 * GIB;
 
-/// Share of physical RAM a native-engine family's (Gemma, Flint) default
+/// Share of physical RAM a native-engine family's (Gemma, Flint, Inkling) default
 /// context may spend on its KV cache, as a divisor: a third
 /// (`nativeengine::default_ctx`).
 pub const NATIVE_KV_RAM_DIVISOR: usize = 3;
 
-/// The smallest context a native-engine family (Gemma, Flint) opens by
+/// The smallest context a native-engine family (Gemma, Flint, Inkling) opens by
 /// default, however little RAM there is: below this an agent session cannot
 /// hold its own system prompt and a few tool results. Also what the fit rule
 /// reserves KV for, since a machine that can hold the weights and this much
@@ -41,6 +41,7 @@ pub const DISK_MARGIN_BYTES: u64 = GIB;
 
 /// The engines this binary was built with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // one flag per engine this build can run
 pub struct BuildCaps {
     /// The C engine (`cfg(ds4_engine)`): `DeepSeek` and Qwen.
     pub ds4: bool,
@@ -48,6 +49,9 @@ pub struct BuildCaps {
     pub gemma: bool,
     /// The native Flint engine (`feature = "flint"`).
     pub flint: bool,
+    /// The native Inkling engine (`feature = "inkling"`, macOS only: it has
+    /// Metal kernels alone).
+    pub inkling: bool,
 }
 
 impl BuildCaps {
@@ -58,6 +62,7 @@ impl BuildCaps {
             ds4: cfg!(ds4_engine),
             gemma: cfg!(feature = "gemma"),
             flint: cfg!(feature = "flint"),
+            inkling: cfg!(all(feature = "inkling", target_os = "macos")),
         }
     }
 }
@@ -71,8 +76,8 @@ pub struct Machine {
     pub free_disk: Option<u64>,
     /// The engines this build can run.
     pub caps: BuildCaps,
-    /// The largest buffer the Metal device makes, when known (Flint builds on
-    /// a Mac with a device only). A model file larger than this cannot run.
+    /// The largest buffer the Metal device makes, when known (Flint and
+    /// Inkling builds on a Mac with a device only). A model file larger than this cannot run.
     pub metal_max_buffer: Option<u64>,
     /// The total VRAM of the GPUs a CUDA or `ROCm` ds4 core can place layers on
     /// ([`gpu_memory_total`]), when there are any.
@@ -191,13 +196,13 @@ pub fn parse_rocm_smi_total(text: &str) -> Option<u64> {
 
 /// `MTLDevice::maxBufferLength`, probed at most once per process: opening a
 /// Metal device is not free, and the menu asks on every evaluation.
-#[cfg(feature = "flint")]
+#[cfg(any(feature = "flint", feature = "inkling"))]
 fn metal_max_buffer() -> Option<u64> {
     static CACHE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CACHE.get_or_init(flint_engine::metal_max_buffer_len)
 }
 
-#[cfg(not(feature = "flint"))]
+#[cfg(not(any(feature = "flint", feature = "inkling")))]
 fn metal_max_buffer() -> Option<u64> {
     None
 }
@@ -239,7 +244,7 @@ impl EngineRow {
     }
 }
 
-/// The KV a native-engine family (Gemma, Flint) needs at the smallest window
+/// The KV a native-engine family (Gemma, Flint, Inkling) needs at the smallest window
 /// it opens by default: the entry's `kvBytesPerToken` times
 /// [`NATIVE_MIN_CTX`], else [`NATIVE_KV_RESERVE_BYTES`]. A larger machine gets
 /// a larger window, so this is the floor that decides whether the engine runs
@@ -249,7 +254,8 @@ impl EngineRow {
 /// engines (about 115 KB a token on Gemma E4B, which shares KV across 18
 /// layers; 688 KB on Gemma 12B, which keeps 8 heads on 40 sliding layers;
 /// 100 KB on Flint) and cannot be read from a file that has not been
-/// downloaded yet.
+/// downloaded yet. Inkling's figure counts its conv checkpoints too (59,904 of
+/// the 453,120 bytes), since both grow with the window.
 fn native_kv_reserve(entry: &EngineEntry) -> u64 {
     serde_json::from_str::<serde_json::Value>(&entry.raw)
         .ok()
@@ -258,6 +264,10 @@ fn native_kv_reserve(entry: &EngineEntry) -> u64 {
             b.saturating_mul(NATIVE_MIN_CTX as u64)
         })
 }
+
+/// The dense weights Inkling's prefill uploads per session, which no catalog
+/// size counts (mirrors `inklingengine::DENSE_UPLOAD_BYTES`, pinned by a test).
+const INKLING_DENSE_UPLOAD_BYTES: u64 = 1_400_000_000;
 
 /// A top-level string field of the engine's verbatim JSON.
 fn raw_str(entry: &EngineEntry, key: &str) -> Option<String> {
@@ -354,6 +364,7 @@ fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
         None => (caps.ds4, None),
         Some("gemma") => (caps.gemma, Some("gemma")),
         Some("flint") => (caps.flint, Some("flint")),
+        Some("inkling") => (caps.inkling, Some("inkling")),
         Some(other) => {
             return Some(format!(
                 "needs a newer plank (unknown engine family \"{other}\")"
@@ -363,10 +374,36 @@ fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
     if supported {
         return None;
     }
+    // The feature is a default, so every Linux and Windows build lists these
+    // entries: say what is missing, not that a feature was left out.
+    if family == Some("inkling") && cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
+        return Some("needs macOS (Metal)".to_owned());
+    }
     Some(feature.map_or_else(
         || "not supported by this build".to_owned(),
         |f| format!("built without {f}"),
     ))
+}
+
+/// Why the Metal device cannot take an engine of `family`, or `None`: Inkling
+/// needs a device at all (on a Mac with none the entry is dimmed; for Flint
+/// the same case falls through to the open-time check), and both families
+/// need the main file, rounded up to whole pages, within `maxBufferLength`.
+fn metal_refusal(entry: &EngineEntry, family: Option<&str>, m: &Machine) -> Option<String> {
+    if family == Some("inkling") && cfg!(target_os = "macos") && m.metal_max_buffer.is_none() {
+        return Some("needs a Metal GPU".to_owned());
+    }
+    if matches!(family, Some("flint" | "inkling"))
+        && let (Some(lim), Some(main)) = (m.metal_max_buffer, entry.files.get("main"))
+        && main.bytes.div_ceil(METAL_PAGE_BYTES) * METAL_PAGE_BYTES > lim
+    {
+        return Some(format!(
+            "needs a {} GB GPU buffer (this Mac allows {} GB)",
+            need_gb(main.bytes),
+            have_gb(lim)
+        ));
+    }
+    None
 }
 
 fn fit_of(
@@ -407,14 +444,21 @@ fn fit_of(
         }
     }
     let family = raw_str(entry, "family");
-    let native = matches!(family.as_deref(), Some("gemma" | "flint"));
+    let native = matches!(family.as_deref(), Some("gemma" | "flint" | "inkling"));
     if let Some(reason) = unsupported_family(family.as_deref(), m.caps) {
         return Fit::Disabled { reason };
     }
     if let Some(ram) = m.ram {
         let need = if native {
             entry.files.get("main").map(|f| {
-                f.bytes.saturating_add(native_kv_reserve(entry))
+                let upload = if family.as_deref() == Some("inkling") {
+                    INKLING_DENSE_UPLOAD_BYTES
+                } else {
+                    0
+                };
+                f.bytes
+                    .saturating_add(native_kv_reserve(entry))
+                    .saturating_add(upload)
                     / crate::download::SSD_STREAMING_RAM_PERCENT
                     * 100
             })
@@ -434,17 +478,8 @@ fn fit_of(
             };
         }
     }
-    if family.as_deref() == Some("flint")
-        && let (Some(lim), Some(main)) = (m.metal_max_buffer, entry.files.get("main"))
-        && main.bytes.div_ceil(METAL_PAGE_BYTES) * METAL_PAGE_BYTES > lim
-    {
-        return Fit::Disabled {
-            reason: format!(
-                "needs a {} GB GPU buffer (this Mac allows {} GB)",
-                need_gb(main.bytes),
-                have_gb(lim)
-            ),
-        };
+    if let Some(reason) = metal_refusal(entry, family.as_deref(), m) {
+        return Fit::Disabled { reason };
     }
     if installed {
         return Fit::Installed;
@@ -511,6 +546,7 @@ mod tests {
                 ds4: true,
                 gemma: true,
                 flint: true,
+                inkling: true,
             },
             metal_max_buffer: None,
             gpu_memory: None,
@@ -586,6 +622,112 @@ mod tests {
         assert!(flint_row(&m).selectable());
     }
 
+    const INKLING: &str = r#"{"version": 3, "engines": {
+      "inkling2-mini": {"version": 1, "family": "inkling", "kvBytesPerToken": 453120,
+        "main": {"name": "u.gguf", "url": "https://h/u", "bytes": 22867451616,
+          "sha256": "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41"}},
+      "inkling2-mini-q8": {"version": 1, "family": "inkling", "kvBytesPerToken": 453120,
+        "main": {"name": "q.gguf", "url": "https://h/q", "bytes": 27820099264,
+          "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"}}}}"#;
+
+    fn fit_named(name: &str, m: &Machine) -> Fit {
+        let mut w = Vec::new();
+        let cat = parse(INKLING, Layer::Published, &mut w).expect("parses");
+        let rows = evaluate(Path::new("/r"), &cat, m, &none, None, &no_staged);
+        row(&rows, name).fit.clone()
+    }
+
+    fn inkling_machine(ram_gib: u64) -> Machine {
+        let mut m = machine(Some(ram_gib), Some(500));
+        m.metal_max_buffer = Some(48 << 30);
+        m
+    }
+
+    #[test]
+    fn inkling_needs_its_weights_the_8k_window_the_dense_upload_and_macos() {
+        let disabled = |f: Fit| matches!(f, Fit::Disabled { .. });
+        // (22.87e9 + 3.71e9 KV at 8K + 1.4e9 upload) / 0.8 = 34.97e9.
+        let m = inkling_machine(36);
+        assert!(
+            !disabled(fit_named("inkling2-mini", &m)),
+            "35.0e9 of 38.7e9"
+        );
+        assert!(
+            disabled(fit_named("inkling2-mini-q8", &m)),
+            "41.2e9 of 38.7e9"
+        );
+        let m = inkling_machine(33);
+        assert!(
+            !disabled(fit_named("inkling2-mini", &m)),
+            "35.0e9 of 35.4e9, narrowly"
+        );
+        // Without the upload this would pass at 32 GiB (33.2e9 of 34.4e9).
+        let m = inkling_machine(32);
+        let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
+            panic!("offered at 32 GiB");
+        };
+        assert!(reason.contains("GB RAM"), "{reason}");
+        let mut m = inkling_machine(128);
+        m.caps.inkling = false;
+        let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
+            panic!("offered without the cap");
+        };
+        assert!(
+            reason == "needs macOS (Metal)" || reason == "built without inkling",
+            "{reason}"
+        );
+        m.caps.inkling = true;
+        // A Mac on which no Metal device was found: dimmed, with the reason.
+        m.metal_max_buffer = None;
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                fit_named("inkling2-mini", &m),
+                Fit::Disabled {
+                    reason: "needs a Metal GPU".into()
+                }
+            );
+        }
+        m.metal_max_buffer = Some(16 << 30);
+        let Fit::Disabled { reason } = fit_named("inkling2-mini", &m) else {
+            panic!("offered with a 16 GiB buffer");
+        };
+        assert!(reason.contains("GPU buffer"), "{reason}");
+        // The Flint rule is untouched: no Metal device is no refusal there.
+        let mut m = machine(Some(64), Some(500));
+        m.metal_max_buffer = None;
+        assert!(flint_row(&m).selectable());
+    }
+
+    #[test]
+    fn inkling_without_the_cap_says_why_per_platform() {
+        let caps = BuildCaps {
+            ds4: true,
+            gemma: true,
+            flint: true,
+            inkling: false,
+        };
+        let reason = unsupported_family(Some("inkling"), caps).expect("refused");
+        if cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
+            assert_eq!(reason, "needs macOS (Metal)");
+        } else {
+            assert_eq!(reason, "built without inkling");
+        }
+        let on = BuildCaps {
+            inkling: true,
+            ..caps
+        };
+        assert_eq!(unsupported_family(Some("inkling"), on), None);
+    }
+
+    #[cfg(feature = "inkling")]
+    #[test]
+    fn the_dense_upload_figure_matches_the_engines() {
+        assert_eq!(
+            INKLING_DENSE_UPLOAD_BYTES,
+            crate::inklingengine::DENSE_UPLOAD_BYTES
+        );
+    }
+
     fn family_row(family: &str, caps: BuildCaps) -> EngineRow {
         let json = format!(
             r#"{{"version": 9, "engines": {{"future": {{"version": 1, "family": "{family}",
@@ -608,6 +750,7 @@ mod tests {
             ds4: true,
             gemma: true,
             flint: true,
+            inkling: true,
         };
         assert_eq!(
             family_row("nova", all).fit,
@@ -623,6 +766,7 @@ mod tests {
             ds4: true,
             gemma: false,
             flint: true,
+            inkling: true,
         };
         assert_eq!(
             family_row("gemma", no_gemma).fit,
@@ -634,6 +778,7 @@ mod tests {
             ds4: true,
             gemma: false,
             flint: false,
+            inkling: false,
         };
         assert_eq!(
             family_row("flint", only_ds4).fit,
@@ -919,6 +1064,7 @@ mod tests {
             ds4: false,
             gemma: true,
             flint: true,
+            inkling: true,
         };
         let rows = evaluate(Path::new("/r"), &catalog(), &m, &none, None, &no_staged);
         assert_eq!(

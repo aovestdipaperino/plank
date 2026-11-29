@@ -250,6 +250,62 @@ mod tests {
         assert_eq!(step(&r, 1, false), 1);
     }
 
+    /// Inkling rows the build cannot run read as dimmed, say why, and neither
+    /// the cursor nor the arrow keys can land on them, so Enter cannot pick one.
+    #[test]
+    fn dimmed_inkling_rows_cannot_be_chosen() {
+        use crate::enginefit::{BuildCaps, Machine, evaluate};
+        use crate::engines::{COMPILED_IN, Layer, parse};
+        let cat = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
+        let m = Machine {
+            ram: Some(512 << 30),
+            free_disk: Some(1 << 40),
+            caps: BuildCaps {
+                ds4: true,
+                gemma: true,
+                flint: true,
+                inkling: false,
+            },
+            metal_max_buffer: Some(48 << 30),
+            gpu_memory: None,
+        };
+        let rows = evaluate(
+            std::path::Path::new("/r"),
+            &cat,
+            &m,
+            &|_| false,
+            None,
+            &|_| false,
+        );
+        let at = |n: &str| rows.iter().position(|r| r.name == n).expect(n);
+        let (a, b) = (at("inkling2-mini"), at("inkling2-mini-q8"));
+        for i in [a, b] {
+            assert!(!rows[i].selectable(), "{}", rows[i].name);
+            let label = state_label(&rows[i].fit);
+            assert!(
+                label == "needs macOS (Metal)" || label == "built without inkling",
+                "{label}"
+            );
+        }
+        // Not the initial cursor, even when named as the current engine.
+        for current in [Some("inkling2-mini"), Some("inkling2-mini-q8"), None] {
+            let c = initial_cursor(&rows, current).expect("some row is selectable");
+            assert!(rows[c].selectable());
+        }
+        // Stepping from every selectable row, either way, never lands on one.
+        for i in (0..rows.len()).filter(|&i| rows[i].selectable()) {
+            for down in [true, false] {
+                assert!(rows[step(&rows, i, down)].selectable());
+            }
+        }
+        // With every other row gone, nothing is selectable at all.
+        let only: Vec<EngineRow> = rows
+            .into_iter()
+            .filter(|r| r.name.starts_with("inkling"))
+            .collect();
+        assert_eq!(initial_cursor(&only, Some("inkling2-mini")), None);
+    }
+
     #[test]
     fn empty_rows_are_safe() {
         assert_eq!(initial_cursor(&[], None), None);
