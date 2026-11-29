@@ -404,6 +404,53 @@ pub(crate) fn bytes_per_position(c: &InklingConfig) -> usize {
     kv + checkpoint / 64
 }
 
+/// The most positions Inkling opens by default. Its K/V is allocated when
+/// the session opens (393 KB a position), so the shared third-of-RAM rule
+/// would allocate tens of gigabytes at launch; `-c` asks for more.
+pub(crate) const DEFAULT_CTX_CAP: usize = 32_768;
+
+/// The dense weights the candle prefill uploads per session (1.3 GB on the
+/// Unsloth file, 0.7 GB on mainline), rounded up.
+pub(crate) const DENSE_UPLOAD_BYTES: u64 = 1_400_000_000;
+
+/// The window `probe` reports: what fits in 80% of `ram` beside the file
+/// and the dense upload, in whole 1024-token steps, at least
+/// `enginefit::NATIVE_MIN_CTX` and at most [`DEFAULT_CTX_CAP`] and the
+/// trained context. `ram` of 0 or `usize::MAX` (unknown) gives the floor.
+pub(crate) fn default_window(
+    ram: usize,
+    file_len: u64,
+    trained: usize,
+    per_position: usize,
+) -> usize {
+    let floor = crate::enginefit::NATIVE_MIN_CTX.min(trained);
+    if ram == 0 || ram == usize::MAX || per_position == 0 {
+        return floor;
+    }
+    let budget =
+        (ram as u64 / 100 * 80).saturating_sub(file_len.saturating_add(DENSE_UPLOAD_BYTES));
+    let fits = usize::try_from(budget / per_position as u64).unwrap_or(usize::MAX) / 1024 * 1024;
+    fits.clamp(floor, DEFAULT_CTX_CAP.min(trained).max(floor))
+}
+
+/// [`Engine::kv_truncates_exactly`](crate::engine::Engine::kv_truncates_exactly)
+/// for Inkling: `true` unless `PLANK_INKLING_EXACT=0`.
+///
+/// The flag is read as "a divergence behind the live end does not rebuild
+/// from zero", which holds: the session truncates to the common prefix on
+/// its own. It is **not** a claim of bit-exactness. A truncation restores a
+/// conv checkpoint and replays up to 64 tokens through the prefill kernels,
+/// so the state lands within the Spec D truncation gates of the original
+/// (equal tokens on every gate), not on it. `0` keeps the ds4 snapshot
+/// discipline instead (a full snapshot around every side pass), for
+/// measuring it (docs/INKLING.md, "The exactness flag").
+pub(crate) fn exact_from_env() -> bool {
+    std::env::var("PLANK_INKLING_EXACT").as_deref() != Ok("0")
+}
+
+/// What opening an Inkling model says where it cannot run.
+pub const NEEDS_METAL: &str = "Inkling needs Metal on this build";
+
 /// The tools fence in a system text: the prose before
 /// [`INKLING_TOOLS_OPEN`], the non-empty lines up to the first
 /// [`INKLING_TOOLS_CLOSE`] after it, and everything after that close. Both
@@ -903,18 +950,32 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             // The engine is never told the initial level (it starts at the
             // default), so the family does.
             effort: effort_of(ThinkMode::default()),
-            exact: true,
+            exact: exact_from_env(),
             _seq: std::marker::PhantomData,
         };
         Ok((shared, family))
     }
 
+    /// The window is [`default_window`], not the trained context: the K/V is
+    /// allocated when the session opens, so the shared default (the whole
+    /// context when it fits in half of RAM, else a third of RAM) would
+    /// allocate tens of gigabytes at launch.
     fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
         let file = GgufFile::open(path)
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?;
         let cfg = InklingConfig::from_header(&file.header)
             .map_err(|e| EngineError::new(e.to_string()))?;
-        Ok((cfg.context_length, bytes_per_position(&cfg)))
+        let file_len = std::fs::metadata(path)
+            .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
+            .len();
+        let per = bytes_per_position(&cfg);
+        let window = default_window(
+            crate::nativeengine::physical_memory(),
+            file_len,
+            cfg.context_length,
+            per,
+        );
+        Ok((window, per))
     }
 
     fn kv_bytes_per_token(model: &Self::Model) -> usize {
@@ -1128,6 +1189,113 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
     /// The engine's own chunk, one interrupt poll per chunk.
     fn prefill_chunk(&self, _keys: usize) -> usize {
         256
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The engine on Metal, and the one way in on every platform.
+// ---------------------------------------------------------------------------
+
+/// The engine's owned session.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+pub struct MetalSeq(inkling_engine::api::OwnedSession);
+
+#[cfg(target_os = "macos")]
+impl InklingSeq for MetalSeq {
+    type Handle = inkling_engine::InklingModel;
+
+    /// `NativeEngine::open` picks Metal first on macOS and hands that candle
+    /// device here; the engine builds its own Metal device per session, so
+    /// the candle one only proves that Metal exists. `--cpu` arrives with a
+    /// CPU device and is refused.
+    fn load(path: &Path, device: &Device) -> Result<Arc<Self::Handle>, EngineError> {
+        if !device.is_metal() {
+            return Err(EngineError::new(format!(
+                "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop --cpu)"
+            )));
+        }
+        inkling_engine::InklingModel::open(path)
+            .map(Arc::new)
+            .map_err(|e| EngineError::new(e.0))
+    }
+
+    fn open(handle: &Arc<Self::Handle>, ctx: usize) -> Result<Self, EngineError> {
+        handle
+            .owned_session(ctx)
+            .map(Self)
+            .map_err(|e| EngineError::new(e.0))
+    }
+
+    fn tokens(&self) -> &[i32] {
+        self.0.tokens()
+    }
+
+    fn feed(&mut self, toks: &[i32]) -> Result<Vec<f32>, String> {
+        match toks {
+            [one] => self.0.decode_step(*one),
+            many => self.0.prefill(many),
+        }
+        .map(<[f32]>::to_vec)
+        .map_err(|e| e.0)
+    }
+
+    fn truncate(&mut self, p: usize) -> Result<(), String> {
+        self.0.truncate(p).map_err(|e| e.0)
+    }
+
+    fn broken(&self) -> bool {
+        self.0.broken().is_some()
+    }
+
+    fn snapshot(&self) -> Result<Vec<u8>, String> {
+        self.0.snapshot().map_err(|e| e.0)
+    }
+
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.0.restore(bytes).map_err(|e| e.0)
+    }
+}
+
+/// Inkling 2 behind [`crate::engine::Engine`].
+#[cfg(target_os = "macos")]
+pub type InklingEngine = crate::nativeengine::NativeEngine<InklingFamily<MetalSeq>>;
+
+/// Opens an Inkling GGUF behind [`Engine`](crate::engine::Engine). On macOS
+/// this is [`InklingEngine::open`], with `--cuda` and a missing Metal device
+/// reported as [`NEEDS_METAL`]; anywhere else the engine's Metal half is not
+/// compiled, and this is the error instead of a link failure.
+///
+/// # Errors
+/// [`NEEDS_METAL`] off macOS; on macOS as
+/// [`NativeEngine::open`](crate::nativeengine::NativeEngine::open).
+pub fn open_engine(
+    path: &Path,
+    ctx: i32,
+    backend: Option<crate::config::Backend>,
+) -> Result<Box<dyn crate::engine::Engine>, EngineError> {
+    #[cfg(target_os = "macos")]
+    {
+        if backend == Some(crate::config::Backend::Cuda) {
+            return Err(EngineError::new(format!(
+                "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop --cuda)"
+            )));
+        }
+        InklingEngine::open(path, ctx, backend)
+            .map(|e| Box::new(e) as Box<dyn crate::engine::Engine>)
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.starts_with("no Metal device") {
+                    EngineError::new(format!("{NEEDS_METAL}: {text}"))
+                } else {
+                    e
+                }
+            })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, ctx, backend);
+        Err(EngineError::new(NEEDS_METAL))
     }
 }
 
@@ -3147,5 +3315,376 @@ mod family_tests {
         e.set_think_mode(ThinkMode::Off);
         run(&mut e, TURN, &[], &opts(8, false));
         assert!(spelled(&e).contains("Thinking effort level: 0<|end_message|>"));
+    }
+}
+
+/// The whole `Engine` behaviour over the fake sequence (model-free, any OS),
+/// the context default, the runtime error off macOS, and the tiny model on
+/// Metal.
+#[cfg(test)]
+mod engine_tests {
+    use super::fake::{self, FakeSeq, How};
+    use super::*;
+    use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
+    use crate::nativeengine::{NativeFamily, to_u32};
+    use gemma_engine::template::Kind;
+    use inkling_engine::chat::Piece;
+
+    type FakeEngine = crate::nativeengine::NativeEngine<InklingFamily<FakeSeq>>;
+
+    /// A file holding `bytes`, unique to this test's thread.
+    fn temp_gguf(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "plank-inkling-{tag}-{}-{:?}.gguf",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    fn tiny_path() -> std::path::PathBuf {
+        temp_gguf("engine", &inkling_engine::testgguf::tiny_chat_header())
+    }
+
+    fn engine(ctx: i32) -> FakeEngine {
+        fake::take_log();
+        fake::script(&[]);
+        let path = tiny_path();
+        let e = FakeEngine::open_on_cpu(&path, ctx);
+        std::fs::remove_file(&path).ok();
+        let mut e = e.unwrap();
+        // The session reasons as the passes do ([`opts`]), so no pass is the
+        // closed-think recovery (`closed_think_reply`), which would open
+        // every reply with `<think></think>`.
+        e.set_think_mode(ThinkMode::Off);
+        e
+    }
+
+    /// Greedy, reasoning off, and a budget a scripted tool call (one id a
+    /// byte on the tiny vocabulary) fits in.
+    fn opts() -> GenerationOptions {
+        GenerationOptions {
+            n_predict: 64,
+            ctx_size: 256,
+            temperature: 0.0,
+            think_mode: ThinkMode::Off,
+            ..GenerationOptions::default()
+        }
+    }
+
+    fn run(e: &mut FakeEngine, transcript: &str) -> (String, crate::engine::GenerationStats) {
+        let mut text = String::new();
+        let stats = e
+            .generate(
+                Prompt::Flat(transcript),
+                &opts(),
+                &|| false,
+                &|| true,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        text.push_str(&t);
+                    }
+                },
+            )
+            .unwrap();
+        (text, stats)
+    }
+
+    /// The ids of a scripted reply, for `fake::script`.
+    fn reply_ids(e: &FakeEngine, pieces: &[Piece]) -> Vec<u32> {
+        e.family.encode(pieces)
+    }
+
+    fn spelled(e: &FakeEngine) -> String {
+        String::from_utf8_lossy(&e.family.tok.decode(e.session.tokens())).into_owned()
+    }
+
+    fn fed(log: &[(&'static str, usize)]) -> usize {
+        log.iter()
+            .filter(|(w, _)| *w == "feed")
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    #[test]
+    fn a_second_turn_prefills_only_what_is_new() {
+        let mut e = engine(256);
+        let hello = reply_ids(&e, &inkling_engine::chat::text_block("hello"));
+        fake::script(&hello);
+        let t1 = "[system]\nsys\n[user]\nhi\n";
+        let (text, _) = run(&mut e, t1);
+        assert_eq!(text, "hello");
+        let live = e.session.tokens().len();
+        assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
+        fake::take_log();
+        let t2 = format!("{t1}[assistant]\nhello\n[user]\nmore\n");
+        let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
+        let live_i = i32::try_from(live).unwrap();
+        assert_eq!((probe.live, probe.common), (live_i, live_i));
+        assert!(!probe.rebuilds_from_zero());
+        run(&mut e, &t2);
+        let log = fake::take_log();
+        assert!(
+            log.iter().all(|(what, _)| *what != "truncate"),
+            "nothing to drop: {log:?}"
+        );
+        let fed = fed(&log);
+        assert!(
+            fed < live,
+            "the old prefix was not fed again ({fed} of {live})"
+        );
+    }
+
+    #[test]
+    fn a_divergence_truncates_to_the_common_prefix_and_never_reads_as_a_rebuild() {
+        let mut e = engine(256);
+        run(&mut e, "[system]\nsys\n[user]\none two three\n");
+        let other = "[system]\nsys\n[user]\none two four\n";
+        let probe = e.kv_reuse_probe(other, ThinkMode::Off).unwrap();
+        assert!(probe.common > 0 && probe.live == probe.common, "{probe:?}");
+        fake::take_log();
+        run(&mut e, other);
+        let log = fake::take_log();
+        let common = usize::try_from(probe.common).unwrap();
+        assert!(
+            log.iter().any(|(w, p)| *w == "truncate" && *p == common),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_resumes_another_engine_without_feeding_the_prefix() {
+        let mut a = engine(256);
+        let t1 = "[system]\nsys\n[user]\nhi\n";
+        run(&mut a, t1);
+        let snap = a.get_kv().expect("a snapshot");
+        let mut b = engine(256);
+        b.set_kv(&snap).unwrap();
+        assert_eq!(b.session.tokens(), a.session.tokens());
+        fake::take_log();
+        let t2 = format!("{t1}[user]\nmore\n");
+        run(&mut b, &t2);
+        let fed = fed(&fake::take_log());
+        assert!(fed < a.session.tokens().len());
+    }
+
+    #[test]
+    fn the_warm_walk_keeps_a_restored_tier() {
+        let mut first = engine(256);
+        first.warm_reset("sys").unwrap();
+        first.warm_append(None).unwrap();
+        assert!(first.warm_sync(&mut |_| {}).unwrap());
+        let checkpoint = first.get_kv().unwrap();
+        let mut e = engine(256);
+        e.warm_reset("sys").unwrap();
+        e.set_kv(&checkpoint).unwrap();
+        e.warm_append(None).unwrap();
+        e.warm_append(Some("context tier")).unwrap();
+        fake::take_log();
+        assert!(e.warm_sync(&mut |_| {}).unwrap());
+        let log = fake::take_log();
+        assert!(log.iter().all(|(w, _)| *w != "truncate"), "{log:?}");
+        assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
+    }
+
+    #[test]
+    fn a_tool_call_round_trips_through_the_transcript() {
+        let mut e = engine(256);
+        let call = reply_ids(
+            &e,
+            &inkling_engine::chat::tool_call_block("read", &[("path".into(), r#""a.rs""#.into())]),
+        );
+        fake::script(&call);
+        let t1 = "[system]\nsys\n[user]\nread a.rs\n";
+        let (text, _) = run(&mut e, t1);
+        assert_eq!(
+            text,
+            "<tool_call>read<arg_key>path</arg_key><arg_value>a.rs</arg_value></tool_call>"
+        );
+        let live = e.session.tokens().len();
+        let t2 = format!(
+            "{t1}[assistant]\n{text}\n[user]\n<tool_result>Tool result 1 (read):\nfn main() {{}}\n</tool_result>\n"
+        );
+        let probe = e.kv_reuse_probe(&t2, ThinkMode::Off).unwrap();
+        assert_eq!(
+            usize::try_from(probe.common).unwrap(),
+            live,
+            "the reply's own ids are kept, not re-rendered"
+        );
+        fake::script(&reply_ids(&e, &inkling_engine::chat::text_block("done")));
+        let (text, _) = run(&mut e, &t2);
+        assert_eq!(text, "done");
+        let spelled = spelled(&e);
+        assert!(
+            spelled.contains("<|content_model_end_sampling|><|message_tool|>read<|content_text|>"),
+            "{spelled}"
+        );
+    }
+
+    #[test]
+    fn a_reply_cut_by_the_budget_is_closed_before_the_next_section() {
+        let mut e = engine(256);
+        let open = reply_ids(&e, &inkling_engine::chat::text_block("one two three four"));
+        fake::script(&open[..open.len() - 1]); // the script never closes the block
+        let mut o = opts();
+        o.n_predict = i32::try_from(open.len() - 1).unwrap();
+        let t1 = "[system]\nsys\n[user]\ngo\n";
+        e.generate(Prompt::Flat(t1), &o, &|| false, &|| true, &mut |_| {})
+            .unwrap();
+        let end = e.family.ids.end_message;
+        assert_eq!(to_u32(e.transcript.tokens()).last(), Some(&end), "recorded");
+        assert_ne!(e.session.tokens().last(), Some(&end), "not evaluated yet");
+        let t2 = format!("{t1}[assistant]\none two three four\n[user]\nnext\n");
+        fake::script(&[]);
+        run(&mut e, &t2);
+        let spelled = spelled(&e);
+        assert!(
+            spelled.contains("four<|end_message|><|content_model_end_sampling|><|message_user|>"),
+            "{spelled}"
+        );
+    }
+
+    #[test]
+    fn a_changed_think_level_keeps_the_system_prompt() {
+        let mut e = engine(256);
+        run(&mut e, "[system]\nsys\n[user]\nhi\n");
+        let sys_len = e.family.render(Kind::System, "sys", None, true, 0).len();
+        e.set_think_mode(ThinkMode::Max);
+        assert!(
+            e.session.tokens().is_empty(),
+            "the shared code invalidates on a level change"
+        );
+        run(&mut e, "[system]\nsys\n[user]\nhi\n");
+        let spelled = spelled(&e);
+        assert!(spelled.contains("Thinking effort level: 0.99"), "{spelled}");
+        assert!(sys_len > 0);
+    }
+
+    #[test]
+    fn the_exactness_flag_is_the_family_s() {
+        let mut e = engine(256);
+        assert!(
+            e.kv_truncates_exactly(),
+            "the shipped default: a divergence does not rebuild (not a claim of bit-exactness)"
+        );
+        e.family.exact = false; // what PLANK_INKLING_EXACT=0 selects
+        assert!(!e.kv_truncates_exactly());
+        e.family.exact = true;
+        // sync_to_prefix trims a side pass's tail whatever the flag says
+        let t1 = "[system]\nsys\n[user]\nhi\n";
+        run(&mut e, t1);
+        let parent = e.session.tokens().len();
+        run(&mut e, &format!("{t1}[user]\na long side question\n"));
+        assert!(e.session.tokens().len() > parent);
+        e.sync_to_prefix(t1);
+        assert!(e.session.tokens().len() <= parent);
+    }
+
+    #[test]
+    fn a_broken_session_reads_as_a_rebuild_and_then_recovers() {
+        let mut e = engine(256);
+        let t1 = "[system]\nsys\n[user]\nhi\n";
+        run(&mut e, t1);
+        fake::fail_feed(How::Broken);
+        let t2 = format!("{t1}[user]\nmore\n");
+        assert!(
+            e.generate(Prompt::Flat(&t2), &opts(), &|| false, &|| true, &mut |_| {})
+                .is_err()
+        );
+        assert!(e.session.tokens().is_empty());
+        let (_, stats) = run(&mut e, &t2);
+        assert!(!stats.interrupted);
+        assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
+    }
+
+    #[test]
+    fn the_default_window_leaves_room_for_the_weights() {
+        const GIB: usize = 1 << 30;
+        let (file, per, trained) = (22_867_451_616_u64, 453_120, 1_048_576);
+        assert_eq!(default_window(128 * GIB, file, trained, per), 32_768);
+        assert_eq!(default_window(48 * GIB, file, trained, per), 32_768);
+        assert_eq!(default_window(36 * GIB, file, trained, per), 14_336);
+        assert_eq!(
+            default_window(32 * GIB, file, trained, per),
+            8_192,
+            "the floor, though only 6,144 fit beside the upload"
+        );
+        assert_eq!(default_window(0, file, trained, per), 8_192);
+        assert_eq!(default_window(usize::MAX, file, trained, per), 8_192);
+        assert_eq!(default_window(128 * GIB, file, 4_096, per), 4_096);
+    }
+
+    /// The error of an open that must fail (a boxed engine is not `Debug`).
+    fn refused(opened: Result<Box<dyn Engine>, EngineError>) -> EngineError {
+        match opened {
+            Ok(_) => panic!("the model opened"),
+            Err(e) => e,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn off_macos_an_inkling_model_is_a_runtime_error_not_a_link_failure() {
+        let path = tiny_path();
+        let e = refused(open_engine(&path, 64, None));
+        std::fs::remove_file(&path).ok();
+        assert_eq!(e.to_string(), NEEDS_METAL);
+        // everything model-free still works here: the family opens on the fake
+        let _ = engine(64);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn tiny_metal() -> Option<InklingEngine> {
+        if gemma_engine::Device::new_metal(0).is_err() {
+            eprintln!("SKIPPED: no Metal device");
+            return None;
+        }
+        let p = temp_gguf("model", &inkling_engine::testgguf::tiny_chat_model());
+        let e = InklingEngine::open(&p, 256, None);
+        std::fs::remove_file(&p).ok(); // the open model keeps its mapping
+        Some(e.unwrap())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_real_path_generates_reuses_and_snapshots_on_the_tiny_model() {
+        let Some(mut e) = tiny_metal() else { return };
+        assert_eq!(e.device_name(), "metal");
+        let mut o = opts();
+        o.n_predict = 6;
+        let t1 = "[system]\nsys\n[user]\nhello world\n";
+        let s1 = e
+            .generate(Prompt::Flat(t1), &o, &|| false, &|| true, &mut |_| {})
+            .unwrap();
+        assert!(s1.generated <= 6);
+        assert_eq!(
+            to_u32(e.transcript.tokens())[..e.session.tokens().len()],
+            *e.session.tokens()
+        );
+        let live = e.session.tokens().len();
+        let snap = e.get_kv().expect("a PLIK snapshot");
+        // a divergence keeps the prefix
+        let other = "[system]\nsys\n[user]\nhello there\n";
+        let probe = e.kv_reuse_probe(other, ThinkMode::Off).unwrap();
+        assert!(probe.common > 0 && probe.live == probe.common, "{probe:?}");
+        e.generate(Prompt::Flat(other), &o, &|| false, &|| true, &mut |_| {})
+            .unwrap();
+        // the snapshot puts the first state back, and the same prompt then feeds nothing new
+        e.set_kv(&snap).unwrap();
+        assert_eq!(e.session.tokens().len(), live);
+        let probe = e.kv_reuse_probe(t1, ThinkMode::Off).unwrap();
+        assert_eq!(probe.common, probe.live);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_cpu_and_cuda_are_refused_by_name() {
+        let p = temp_gguf("model", &inkling_engine::testgguf::tiny_chat_model());
+        let cpu = InklingEngine::open(&p, 64, Some(crate::config::Backend::Cpu)).unwrap_err();
+        let cuda = refused(open_engine(&p, 64, Some(crate::config::Backend::Cuda)));
+        std::fs::remove_file(&p).ok();
+        assert!(cpu.to_string().contains(NEEDS_METAL), "{cpu}");
+        assert!(cuda.to_string().contains(NEEDS_METAL), "{cuda}");
     }
 }
