@@ -71,6 +71,15 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
     /// # Errors
     /// As [`Self::prefill`].
     fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError>;
+
+    /// Optional zero-copy greedy AR step: feeds `tok` and returns the GPU-computed argmax token.
+    /// Returns `Ok(None)` if the session does not support GPU-side greedy argmax.
+    ///
+    /// # Errors
+    /// When the backend step fails.
+    fn step_greedy(&mut self, _tok: u32) -> Result<Option<u32>, EngineError> {
+        Ok(None)
+    }
     /// The session as bytes for [`Self::restore`].
     ///
     /// # Errors
@@ -82,6 +91,48 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
     /// # Errors
     /// A blob of another model, format or context.
     fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError>;
+
+    /// Whether this session has an active speculative drafter (e.g. `DSpark`).
+    fn supports_spec(&self) -> bool {
+        false
+    }
+
+    /// Runs one speculative draft + verify pass starting from `token` (not yet fed).
+    /// Returns `Some((drafted_ids, verify_logits_per_slot))` with `verify_logits.len() == drafted.len() + 1`.
+    ///
+    /// # Errors
+    /// When drafting or verification fails.
+    #[allow(clippy::type_complexity)]
+    fn spec_verify(
+        &mut self,
+        _token: u32,
+        _max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        Ok(None)
+    }
+
+    /// Optional zero-copy greedy speculative verify: returns `Some((drafted_ids, target_argmax_ids))`
+    /// with `target_argmax_ids.len() == drafted_ids.len() + 1`, avoiding full-vocab logits copies.
+    ///
+    /// # Errors
+    /// When drafting or verification fails.
+    #[allow(clippy::type_complexity)]
+    fn spec_verify_greedy(
+        &mut self,
+        _token: u32,
+        _max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        Ok(None)
+    }
+
+    /// Commits `accepted` tokens (`1..=drafted.len()+1`) from the last [`Self::spec_verify`] call
+    /// and rolls back any rejected suffix.
+    ///
+    /// # Errors
+    /// When committing or rolling back fails.
+    fn spec_commit(&mut self, _accepted: usize) -> Result<(), EngineError> {
+        Ok(())
+    }
 }
 
 impl<M> NativeSession for Session<M>
@@ -686,6 +737,7 @@ impl<F: NativeFamily> NativeEngine<F> {
 }
 
 impl<F: NativeFamily> Engine for NativeEngine<F> {
+    #[allow(clippy::too_many_lines)]
     fn generate(
         &mut self,
         prompt: Prompt<'_>,
@@ -750,6 +802,8 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             count(self.session.ctx()) - count(self.session.tokens().len()),
             opts.ctx_reserve,
         );
+        let mut spec = crate::engine::SpecStats::default();
+        let mut forced_tok: Option<u32> = None;
         while generated < max_tokens {
             if steady_mark.is_none()
                 && start.elapsed().as_secs_f64() >= crate::engine::STEADY_WARMUP_SECS
@@ -760,9 +814,13 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                 interrupted = true;
                 break;
             }
-            let is_greedy = greedy();
-            self.family.filter_logits(&mut logits, is_greedy);
-            let t = sampler.sample(&logits, opts.temperature, opts.top_p, opts.min_p, is_greedy);
+            let is_greedy = greedy() || opts.temperature == 0.0;
+            let t = if let Some(ft) = forced_tok.take() {
+                ft
+            } else {
+                self.family.filter_logits(&mut logits, is_greedy);
+                sampler.sample(&logits, opts.temperature, opts.top_p, opts.min_p, is_greedy)
+            };
             if self.family.is_stop(t) {
                 break;
             }
@@ -773,6 +831,114 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             }
             reply.push(t);
             generated += 1;
+
+            let rem = usize::try_from((max_tokens - generated).max(0)).unwrap_or(0);
+            if opts.mtp && rem > 0 && self.session.supports_spec() {
+                if is_greedy
+                    && let Some((drafted, target_toks)) = self.session.spec_verify_greedy(t, rem)?
+                {
+                    let cur_k = drafted.len();
+                    let mut n_match = 0usize;
+                    let mut hit_stop = false;
+                    for (j, &d_tok) in drafted.iter().enumerate() {
+                        if generated >= max_tokens {
+                            hit_stop = true;
+                            break;
+                        }
+                        if interrupt() {
+                            interrupted = true;
+                            hit_stop = true;
+                            break;
+                        }
+                        let target_t = target_toks[j];
+                        if target_t == d_tok {
+                            if self.family.is_stop(target_t) {
+                                hit_stop = true;
+                                break;
+                            }
+                            n_match += 1;
+                            let text = self.family.translate(&mut tr, target_t, &mut utf8);
+                            if !text.is_empty() {
+                                reply_text.push_str(&text);
+                                on_event(EngineEvent::Text(text));
+                            }
+                            reply.push(target_t);
+                            generated += 1;
+                        } else {
+                            forced_tok = Some(target_t);
+                            break;
+                        }
+                    }
+                    self.session.spec_commit(n_match + 1)?;
+                    spec.steps += 1;
+                    spec.drafted += count(cur_k);
+                    spec.committed += count(n_match + 1);
+                    if hit_stop {
+                        break;
+                    }
+                    if forced_tok.is_none() {
+                        forced_tok = Some(target_toks[cur_k]);
+                    }
+                    continue;
+                }
+                if let Some((drafted, mut verify_logits)) = self.session.spec_verify(t, rem)? {
+                    let cur_k = drafted.len();
+                    let mut n_match = 0usize;
+                    let mut hit_stop = false;
+                    for (j, &d_tok) in drafted.iter().enumerate() {
+                        if generated >= max_tokens {
+                            hit_stop = true;
+                            break;
+                        }
+                        if interrupt() {
+                            interrupted = true;
+                            hit_stop = true;
+                            break;
+                        }
+                        let is_g = greedy() || opts.temperature == 0.0;
+                        self.family.filter_logits(&mut verify_logits[j], is_g);
+                        let target_t = sampler.sample(
+                            &verify_logits[j],
+                            opts.temperature,
+                            opts.top_p,
+                            opts.min_p,
+                            is_g,
+                        );
+                        if target_t == d_tok {
+                            if self.family.is_stop(target_t) {
+                                hit_stop = true;
+                                break;
+                            }
+                            n_match += 1;
+                            let text = self.family.translate(&mut tr, target_t, &mut utf8);
+                            if !text.is_empty() {
+                                reply_text.push_str(&text);
+                                on_event(EngineEvent::Text(text));
+                            }
+                            reply.push(target_t);
+                            generated += 1;
+                        } else {
+                            forced_tok = Some(target_t);
+                            break;
+                        }
+                    }
+                    self.session.spec_commit(n_match + 1)?;
+                    spec.steps += 1;
+                    spec.drafted += count(cur_k);
+                    spec.committed += count(n_match + 1);
+                    if hit_stop {
+                        break;
+                    }
+                    if forced_tok.is_none() {
+                        logits = verify_logits.swap_remove(cur_k);
+                    }
+                    continue;
+                }
+            }
+            if is_greedy && let Some(next_t) = self.session.step_greedy(t)? {
+                forced_tok = Some(next_t);
+                continue;
+            }
             logits = self.session.step(t)?;
         }
         let tail = utf8.flush();
@@ -798,7 +964,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             interrupted,
             limit: crate::engine::pass_limit(generated, max_tokens, bound, interrupted),
             usage: None,
-            spec: crate::engine::SpecStats::default(),
+            spec,
             prefill_tokens: 0,
             prefill_secs: 0.0,
         })
@@ -806,6 +972,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     fn emits_think_tags(&self) -> bool {
         true
+    }
+
+    fn spec_capable(&self) -> bool {
+        self.session.supports_spec()
     }
 
     /// The candle KV truncates to the common prefix in `generate`, so fork

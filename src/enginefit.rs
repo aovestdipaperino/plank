@@ -1049,10 +1049,10 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("parses");
-        for name in ["inkling2-mini", "inkling2-mini-q8"] {
+        for name in ["inkling2", "inkling2-fast"] {
             let sel = crate::engines::resolve_in(Path::new("/r"), &shipped, Choice::Spec(name))
                 .expect("resolves");
-            for gib in [24, 32, 36] {
+            for gib in [16, 24] {
                 assert!(
                     inkling_refusal_before_download_in(&shipped, &sel, Some(gib * GIB), 0)
                         .is_some(),
@@ -1153,7 +1153,7 @@ mod tests {
             );
             row(&rows, name).fit.clone()
         };
-        for (name, short, enough) in [("inkling2-mini", 43, 44), ("inkling2-mini-q8", 48, 49)] {
+        for (name, short, enough) in [("inkling2-fast", 26, 27), ("inkling2", 39, 40)] {
             assert!(offered(&fit(name, enough)), "{name} at {enough} GiB");
             assert_eq!(
                 fit(name, short),

@@ -98,30 +98,42 @@
         "sha256": "97cc8009ff9b132d5cf3c488e6767962bb5a5dc158a90ed661bbbddf876b8bde"
       }
     },
-    "inkling2-mini": {
+    "inkling2": {
       "version": 1,
-      "released": "2026-11-28",
-      "notes": "Inkling-2-Mini UD-Q8_K_XL (Unsloth layout, NVFP4 experts); native Rust engine, Metal only",
+      "released": "2026-11-30",
+      "notes": "Inkling-2-Mini Q8_0 (full precision) + DSpark MTP; native Metal engine",
       "family": "inkling",
-      "kvBytesPerToken": 453120,
-      "main": {
-        "name": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
-        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/45fd08764f2b0bf16b03a5483a80e5c7aaec8772/Inkling-2-Mini-UD-Q8_K_XL.gguf",
-        "bytes": 22867451616,
-        "sha256": "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41"
-      }
-    },
-    "inkling2-mini-q8": {
-      "version": 1,
-      "released": "2026-11-28",
-      "notes": "Inkling-2-Mini Q8_0 (mainline layout, the file llama.cpp reads); native Rust engine, Metal only",
-      "family": "inkling",
-      "kvBytesPerToken": 453120,
+      "kvBytesPerToken": 55296,
       "main": {
         "name": "Inkling-2-Mini-Q8_0.gguf",
         "url": "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-Q8_0.gguf",
         "bytes": 27820099264,
         "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
+      },
+      "mtp": {
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/45fd08764f2b0bf16b03a5483a80e5c7aaec8772/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "bytes": 402278560,
+        "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+      }
+    },
+    "inkling2-fast": {
+      "version": 1,
+      "released": "2026-11-30",
+      "notes": "Inkling-2-Mini IQ4_NL (4-bit MoE experts, Q8_0 attention/head) + DSpark MTP; native Metal engine",
+      "family": "inkling",
+      "kvBytesPerToken": 55296,
+      "main": {
+        "name": "Inkling-2-Mini-IQ4_NL.gguf",
+        "url": "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf",
+        "bytes": 17627940768,
+        "sha256": "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4"
+      },
+      "mtp": {
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/45fd08764f2b0bf16b03a5483a80e5c7aaec8772/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "bytes": 402278560,
+        "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
       }
     }
   }

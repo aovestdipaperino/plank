@@ -89,7 +89,7 @@ flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-e
 # "Inkling needs Metal on this build". It runs on `nativeengine`, whose
 # sampler and template kinds are gemma-engine's, and reads GGUF headers
 # through flint-engine.
-inkling = ["dep:inkling-engine", "inkling-engine/candle", "dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
+inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/candle", "dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
@@ -259,6 +259,7 @@ inkling-engine = { path = "crates/inkling-engine", features = ["testgguf"] }
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+inkling-fast-engine = { path = "crates/inkling-fast-engine", optional = true }
 # Native macOS notifications (NSUserNotification via an embedded ObjC helper,
 # no external binary). `default-features = false` drops the crate's Linux-only
 # zbus/dbus tree; the macOS `image_path` (content image) needs no feature.

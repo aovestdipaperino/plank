@@ -1981,6 +1981,12 @@ fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     plank::download::check_manifest_at_startup(sel);
     plank::downloader::spawn_watcher();
     plank::download::ensure_model(sel)?;
+    if cfg.generation.mtp
+        && let Some(ref mtp_path) = sel.mtp
+        && let Err(e) = plank::download::ensure_role(sel, "mtp", mtp_path)
+    {
+        eprintln!("plank: mtp companion unavailable ({e}); continuing without MTP");
+    }
     eprintln!("plank: loading model {}...", model.display());
     // With no explicit `-c`, the configured window is the DeepSeek default
     // (1,048,576 tokens) and says nothing about this model: `0` lets the

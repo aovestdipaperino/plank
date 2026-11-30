@@ -303,7 +303,7 @@ mod tests {
             &|_| false,
         );
         let at = |n: &str| rows.iter().position(|r| r.name == n).expect(n);
-        let (a, b) = (at("inkling2-mini"), at("inkling2-mini-q8"));
+        let (a, b) = (at("inkling2"), at("inkling2-fast"));
         // A build with the feature lacks the cap only off macOS.
         let want = if cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
             "needs macOS (Metal)"
@@ -315,7 +315,7 @@ mod tests {
             assert_eq!(state_label(&rows[i].fit), want, "{}", rows[i].name);
         }
         // Not the initial cursor, even when named as the current engine.
-        for current in [Some("inkling2-mini"), Some("inkling2-mini-q8"), None] {
+        for current in [Some("inkling2"), Some("inkling2-fast"), None] {
             let c = initial_cursor(&rows, current).expect("some row is selectable");
             assert!(rows[c].selectable());
         }
@@ -330,7 +330,7 @@ mod tests {
             .into_iter()
             .filter(|r| r.name.starts_with("inkling"))
             .collect();
-        assert_eq!(initial_cursor(&only, Some("inkling2-mini")), None);
+        assert_eq!(initial_cursor(&only, Some("inkling2")), None);
     }
 
     /// Enter on a dimmed row, or with no row under the cursor, picks nothing.
@@ -361,7 +361,7 @@ mod tests {
             })
             .collect();
         let width = name_width(&named);
-        assert!(named.iter().any(|r| r.name == "inkling2-mini-q8"));
+        assert!(named.iter().any(|r| r.name == "inkling2-fast"));
         for r in &named {
             assert!(r.name.chars().count() + 2 <= width, "{}", r.name);
         }

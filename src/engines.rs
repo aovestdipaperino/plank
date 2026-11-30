@@ -783,8 +783,8 @@ mod tests {
             "gemma4-e4b",
             "gemma4-12b",
             "flint",
-            "inkling2-mini",
-            "inkling2-mini-q8",
+            "inkling2",
+            "inkling2-fast",
         ] {
             assert!(c.get(n).is_some(), "{n} missing");
         }
@@ -809,24 +809,24 @@ mod tests {
         let cat = compiled();
         for (name, file, bytes, sha, commit) in [
             (
-                "inkling2-mini",
-                "Inkling-2-Mini-UD-Q8_K_XL.gguf",
-                22_867_451_616_u64,
-                "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41",
-                "45fd08764f2b0bf16b03a5483a80e5c7aaec8772",
-            ),
-            (
-                "inkling2-mini-q8",
+                "inkling2",
                 "Inkling-2-Mini-Q8_0.gguf",
                 27_820_099_264_u64,
                 "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da",
+                "0bdc580634ceac4c4d921f452777bf44228de9af",
+            ),
+            (
+                "inkling2-fast",
+                "Inkling-2-Mini-IQ4_NL.gguf",
+                17_627_940_768_u64,
+                "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
                 "0bdc580634ceac4c4d921f452777bf44228de9af",
             ),
         ] {
             let raw: serde_json::Value =
                 serde_json::from_str(&cat.get(name).expect(name).raw).unwrap();
             assert_eq!(raw["family"], "inkling", "{name}");
-            assert_eq!(raw["kvBytesPerToken"], 453_120, "{name}");
+            assert_eq!(raw["kvBytesPerToken"], 55_296, "{name}");
             assert_eq!(raw["main"]["name"], file);
             assert_eq!(raw["main"]["bytes"], bytes);
             assert_eq!(raw["main"]["sha256"], sha);
@@ -835,7 +835,9 @@ mod tests {
                 url.contains(&format!("/resolve/{commit}/")),
                 "pinned, not main: {url}"
             );
-            assert!(raw.get("mtp").is_none() && raw.get("vision").is_none());
+            assert_eq!(raw["mtp"]["name"], "dspark-Inkling-2-Mini-Q8_0.gguf");
+            assert_eq!(raw["mtp"]["bytes"], 402_278_560_u64);
+            assert!(raw.get("vision").is_none());
         }
         assert_eq!(cat.default_name(), "ds4vision");
     }
@@ -1071,7 +1073,7 @@ mod tests {
         let c = parse(COMPILED_IN, Layer::Published, &mut w).unwrap();
         assert_eq!(
             c.names(),
-            "ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2-mini, inkling2-mini-q8, qwen"
+            "ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen"
         );
     }
 
@@ -1322,7 +1324,7 @@ mod tests {
         let e = resolve_in(&r, &c, Choice::Spec("nope")).unwrap_err();
         assert_eq!(
             e,
-            "no engine or file named `nope`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2-mini, inkling2-mini-q8, qwen"
+            "no engine or file named `nope`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen"
         );
     }
 
@@ -1333,7 +1335,7 @@ mod tests {
         assert!(resolve_in(&r, &c, Choice::Named("ds41")).is_ok());
         assert_eq!(
             resolve_in(&r, &c, Choice::Named("x.gguf")).unwrap_err(),
-            "unknown engine `x.gguf`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2-mini, inkling2-mini-q8, qwen"
+            "unknown engine `x.gguf`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen"
         );
     }
 

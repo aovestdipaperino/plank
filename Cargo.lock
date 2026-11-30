@@ -3408,6 +3408,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "inkling-fast-engine"
+version = "0.1.0"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4930,6 +4938,7 @@ dependencies = [
  "git2",
  "image",
  "inkling-engine",
+ "inkling-fast-engine",
  "libc",
  "liteparse",
  "local-inference-engine",

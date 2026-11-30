@@ -66,6 +66,10 @@ pub enum TierKind {
     SystemTail,
     /// Tier 2: project-stable context, shared by every session of a project.
     ProjectStable,
+    /// Tier 2b: `SessionStart` hook context (`<hook_context>…</hook_context>`),
+    /// cached per-project by content hash so reusable plugin hook instructions
+    /// restore from disk across sessions instead of prefilling on turn 1.
+    SessionHooks,
     /// Tier 3: session-volatile context. Prefill-only, never checkpointed.
     SessionVolatile,
 }
@@ -81,6 +85,7 @@ impl TierKind {
             Self::System => "Updating system prompt cache",
             Self::SystemTail => "Updating tool definitions cache",
             Self::ProjectStable => "Updating project context cache",
+            Self::SessionHooks => "Updating session hooks cache",
             Self::SessionVolatile => "Updating session context",
         }
     }
@@ -93,6 +98,7 @@ impl TierKind {
             Self::System => "System prompt",
             Self::SystemTail => "Tool definitions",
             Self::ProjectStable => "Project context",
+            Self::SessionHooks => "Session hooks",
             Self::SessionVolatile => "Session context",
         }
     }
@@ -362,7 +368,7 @@ fn tier_label(kind: TierKind, labels: &TierLabels, split: bool) -> crate::kvmeta
             trusted_len: labels.trusted_len,
             global_mcp: labels.global_mcp.clone(),
         },
-        TierKind::ProjectStable => crate::kvmeta::KvLabel::Project {
+        TierKind::ProjectStable | TierKind::SessionHooks => crate::kvmeta::KvLabel::Project {
             project_path: labels.project_path.clone(),
             agents_files: labels.agents_files.clone(),
             local_mcp: labels.local_mcp.clone(),
@@ -387,6 +393,33 @@ pub fn plan(
     system: &str,
     split: Option<SystemSplit<'_>>,
     stable: &str,
+    volatile: &str,
+    local_tool_defs: &str,
+    project_dir: Option<&Path>,
+) -> Vec<TierSpec> {
+    plan_with_hooks(
+        fp1,
+        system,
+        split,
+        stable,
+        "",
+        volatile,
+        local_tool_defs,
+        project_dir,
+    )
+}
+
+/// Like [`plan`], with an optional `SessionStart` hook context (`hooks`)
+/// placed between [`TierKind::ProjectStable`] and [`TierKind::SessionVolatile`]
+/// so identical plugin hook output is checkpointed and reused across sessions.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn plan_with_hooks(
+    fp1: &str,
+    system: &str,
+    split: Option<SystemSplit<'_>>,
+    stable: &str,
+    hooks: &str,
     volatile: &str,
     local_tool_defs: &str,
     project_dir: Option<&Path>,
@@ -441,6 +474,7 @@ pub fn plan(
     // everything below it — `stable_context()` ends with a newline, so that is
     // the default case, not an edge case (#64).
     let stable = stable.trim_end();
+    let hooks = hooks.trim_end();
     let volatile = volatile.trim_end();
     // Tier 2 exists only when there is stable text to cache. Local MCP tool
     // definitions key it but are *not* prefix text — they already reached the
@@ -463,16 +497,35 @@ pub fn plan(
         });
         fp
     };
+    // Tier 2b: SessionStart hook context, content-hashed off `fp2` so reusable
+    // plugin instructions restore from disk across sessions instead of
+    // prefilling on turn 1.
+    let fp_hooks = if hooks.is_empty() {
+        fp2
+    } else {
+        let hooks_hash = crate::session::sha1_hex(hooks.as_bytes());
+        let fp = tier_fingerprint(&fp2, format!("hooks:{hooks_hash}").as_bytes());
+        tiers.push(TierSpec {
+            kind: TierKind::SessionHooks,
+            key: project_dir.map(|d| KvKey::Project {
+                dir: d.to_path_buf(),
+                fp: fp.clone(),
+            }),
+            fingerprint: fp.clone(),
+            parent: Some(fp2),
+            text: hooks.to_owned(),
+        });
+        fp
+    };
     // Tier 3 is prefill-only: it always differs, so caching it would only ever
     // write a checkpoint no launch could reuse.
     if !volatile.is_empty() {
         tiers.push(TierSpec {
             kind: TierKind::SessionVolatile,
-            fingerprint: tier_fingerprint(&fp2, volatile.as_bytes()),
-            // `fp2` has already collapsed to `fp1` when there is no Tier 2, so
-            // this names Tier 2 when one exists and Tier 1 when it does not —
-            // never a tier absent from the list.
-            parent: Some(fp2.clone()),
+            fingerprint: tier_fingerprint(&fp_hooks, volatile.as_bytes()),
+            // `fp_hooks` has already collapsed to `fp2` (or `fp1`) when
+            // omitted, so this always names the preceding tier in the list.
+            parent: Some(fp_hooks),
             text: volatile.to_owned(),
             key: None,
         });

@@ -122,6 +122,49 @@ pub trait InklingSeq: Send + std::fmt::Debug + Sized + 'static {
     /// A blob of another model, format or context (nothing changed), or a
     /// failure while writing it (the sequence is broken).
     fn restore(&mut self, bytes: &[u8]) -> Result<(), String>;
+
+    /// Whether this sequence has an active speculative drafter.
+    fn supports_spec(&self) -> bool {
+        false
+    }
+
+    /// Optional zero-copy greedy AR step returning the GPU-computed argmax token.
+    fn step_greedy(&mut self, _tok: u32) -> Result<Option<u32>, String> {
+        Ok(None)
+    }
+
+    /// Run one speculative draft + verify round from `token` (not yet fed).
+    #[allow(clippy::type_complexity)]
+    fn spec_verify(
+        &mut self,
+        _token: u32,
+        _max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, String> {
+        Ok(None)
+    }
+
+    /// Optional zero-copy greedy speculative verify returning `(drafted, target_argmax)`.
+    #[allow(clippy::type_complexity)]
+    fn spec_verify_greedy(
+        &mut self,
+        _token: u32,
+        _max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, String> {
+        Ok(None)
+    }
+
+    /// Commit `accepted` tokens from the last [`Self::spec_verify`] call.
+    fn spec_commit(&mut self, _accepted: usize) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Per-position KV/taps byte cost for a sliding-window ring-buffer backend
+    /// that does not hold two full-window host snapshots, or `None` to use the
+    /// standard 48-visit + 2-snapshot budget.
+    #[must_use]
+    fn fast_kv_bytes_per_position() -> Option<usize> {
+        None
+    }
 }
 
 /// What the family and its sessions share.
@@ -353,6 +396,21 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
         self.feed(&[tok])
     }
 
+    fn step_greedy(&mut self, tok: u32) -> Result<Option<u32>, EngineError> {
+        let seq = self.live()?;
+        match seq.step_greedy(tok) {
+            Ok(Some(next_tok)) => {
+                self.mirror.push(tok);
+                Ok(Some(next_tok))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => {
+                let reset = self.settle(self.ctx);
+                Err(failure(&e, reset))
+            }
+        }
+    }
+
     /// What `Engine::get_kv` captures: one `Vec<u8>` of every live position
     /// (453,124 bytes each on the real shape, 14.86 GB at 32,768, plus 8.5 MB
     /// fixed), held beside the resident state until the caller drops it.
@@ -395,6 +453,38 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
                 Err(failure(&e, reset))
             }
         }
+    }
+
+    fn supports_spec(&self) -> bool {
+        self.seq.as_ref().is_some_and(InklingSeq::supports_spec)
+    }
+
+    fn spec_verify(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
+        let seq = self.live()?;
+        seq.spec_verify(token, max_k).map_err(|e| failure(&e, false))
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        let seq = self.live()?;
+        seq.spec_verify_greedy(token, max_k)
+            .map_err(|e| failure(&e, false))
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<(), EngineError> {
+        let seq = self.live()?;
+        seq.spec_commit(accepted).map_err(|e| failure(&e, false))?;
+        if let Some(m) = self.seq.as_ref().and_then(mirror_of) {
+            self.mirror = m;
+        }
+        Ok(())
     }
 }
 
@@ -464,11 +554,22 @@ fn floor_window(trained: usize) -> usize {
 /// conversation costs less. At 48 GiB on the Unsloth file the window is
 /// 15,360: 31.23 GB resident (60.6%) and 45.16 GB with two snapshots
 /// (87.6%), where the peak share binds.
+#[cfg(test)]
 pub(crate) fn default_window(
     ram: usize,
     file_len: u64,
     trained: usize,
     per_position: usize,
+) -> usize {
+    default_window_with_cap(ram, file_len, trained, per_position, DEFAULT_CTX_CAP)
+}
+
+pub(crate) fn default_window_with_cap(
+    ram: usize,
+    file_len: u64,
+    trained: usize,
+    per_position: usize,
+    cap: usize,
 ) -> usize {
     let floor = floor_window(trained);
     if ram == 0 || ram == usize::MAX || per_position == 0 {
@@ -476,7 +577,7 @@ pub(crate) fn default_window(
     }
     let fits = positions_that_fit(ram as u64, file_len, per_position as u64);
     let fits = usize::try_from(fits).unwrap_or(usize::MAX) / 1024 * 1024;
-    fits.clamp(floor, DEFAULT_CTX_CAP.min(trained).max(floor))
+    fits.clamp(floor, cap.min(trained).max(floor))
 }
 
 /// Why a `window`-position session of a `file_len`-byte model does not fit
@@ -1024,6 +1125,7 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         let cfg = InklingConfig::from_header(&file.header)
             .map_err(|e| EngineError::new(e.to_string()))?;
         let trained = trained_context(path, cfg.context_length)?;
+        let per_pos = S::fast_kv_bytes_per_position().unwrap_or_else(|| bytes_per_position(&cfg));
         // Before the load, which maps (or copies) the whole file: a window
         // too small for the tools system prompt, then a window the RAM
         // cannot hold. Off Metal the load refuses anyway.
@@ -1031,10 +1133,29 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             let file_len = std::fs::metadata(path)
                 .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
                 .len();
-            if let Some(why) = refusal_before_load(
+            if let Some(fast_per) = S::fast_kv_bytes_per_position() {
+                let ram = physical_memory() as u64;
+                if ram > 0 && ram < u64::MAX {
+                    let window = cap.min(trained).max(1) as u64;
+                    let kv_bytes = window.saturating_mul(fast_per as u64);
+                    let total = file_len.saturating_add(kv_bytes).saturating_add(512 * 1024 * 1024);
+                    let limit = ram.saturating_mul(85) / 100;
+                    if total > limit {
+                        #[allow(clippy::cast_precision_loss)]
+                        return Err(EngineError::new(format!(
+                            "{}: inkling-fast needs {:.1} GiB of RAM for a {window}-token window ({:.1} GiB file + {:.1} GiB sliding-ring KV/taps); this Mac has {:.1} GiB",
+                            path.display(),
+                            total as f64 / (1024.0 * 1024.0 * 1024.0),
+                            file_len as f64 / (1024.0 * 1024.0 * 1024.0),
+                            kv_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            ram as f64 / (1024.0 * 1024.0 * 1024.0),
+                        )));
+                    }
+                }
+            } else if let Some(why) = refusal_before_load(
                 physical_memory(),
                 file_len,
-                bytes_per_position(&cfg),
+                per_pos,
                 cap,
                 trained,
             ) {
@@ -1064,7 +1185,7 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         let shared = Arc::new(InklingShared {
             handle,
             ctx: cap.min(trained).max(1),
-            bytes_per_position: bytes_per_position(&cfg),
+            bytes_per_position: per_pos,
         });
         let family = Self {
             invoke_json: tok.control_id(chat::CONTENT_INVOKE_TOOL_JSON),
@@ -1098,8 +1219,10 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         let file_len = std::fs::metadata(path)
             .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
             .len();
-        let per = bytes_per_position(&cfg);
-        let window = default_window(physical_memory(), file_len, trained, per);
+        let fast_per = S::fast_kv_bytes_per_position();
+        let per = fast_per.unwrap_or_else(|| bytes_per_position(&cfg));
+        let cap = if fast_per.is_some() { trained } else { DEFAULT_CTX_CAP };
+        let window = default_window_with_cap(physical_memory(), file_len, trained, per, cap);
         Ok((window, per))
     }
 
@@ -1323,7 +1446,7 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
 
     /// The engine's own chunk, one interrupt poll per chunk.
     fn prefill_chunk(&self, _keys: usize) -> usize {
-        256
+        512
     }
 }
 
@@ -1331,22 +1454,15 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
 // The engine on Metal, and the one way in on every platform.
 // ---------------------------------------------------------------------------
 
-/// The engine's owned session.
+/// Inkling 2 Metal sequence (custom Metal + MMA/NAX prefill + `Q4_0`/`Q8_0`/`IQ4_NL` + `DSpark` speculative).
 #[cfg(target_os = "macos")]
 #[derive(Debug)]
-pub struct MetalSeq(inkling_engine::api::OwnedSession);
+pub struct MetalSeq(inkling_fast_engine::FastInklingSession);
 
 #[cfg(target_os = "macos")]
 impl InklingSeq for MetalSeq {
-    type Handle = inkling_engine::InklingModel;
+    type Handle = inkling_fast_engine::FastInklingModel;
 
-    /// `NativeEngine::open` picks Metal first on macOS and hands that candle
-    /// device here; the engine builds its own Metal device per session, so
-    /// the candle one only proves that Metal exists. A CPU device is refused.
-    /// Through the launch it means no Metal device was found, since
-    /// [`backend_refusal`] refuses `--cpu` by name before it gets here; a
-    /// direct caller asking for the CPU (`InklingEngine::open` with
-    /// `Backend::Cpu`) gets the same refusal, so the text names both.
     fn load(path: &Path, device: &Device) -> Result<Arc<Self::Handle>, EngineError> {
         if !device.is_metal() {
             return Err(EngineError::new(format!(
@@ -1354,16 +1470,16 @@ impl InklingSeq for MetalSeq {
                  asked for), and it has no CPU or CUDA kernels yet"
             )));
         }
-        inkling_engine::InklingModel::open(path)
+        inkling_fast_engine::FastInklingModel::open(path)
             .map(Arc::new)
-            .map_err(|e| EngineError::new(e.0))
+            .map_err(EngineError::new)
     }
 
     fn open(handle: &Arc<Self::Handle>, ctx: usize) -> Result<Self, EngineError> {
         handle
-            .owned_session(ctx)
+            .open_session(ctx)
             .map(Self)
-            .map_err(|e| EngineError::new(e.0))
+            .map_err(EngineError::new)
     }
 
     fn tokens(&self) -> &[i32] {
@@ -1371,28 +1487,57 @@ impl InklingSeq for MetalSeq {
     }
 
     fn feed(&mut self, toks: &[i32]) -> Result<Vec<f32>, String> {
-        match toks {
-            [one] => self.0.decode_step(*one),
-            many => self.0.prefill(many),
-        }
-        .map(<[f32]>::to_vec)
-        .map_err(|e| e.0)
+        self.0.feed(toks)
     }
 
     fn truncate(&mut self, p: usize) -> Result<(), String> {
-        self.0.truncate(p).map_err(|e| e.0)
+        self.0.truncate_with_interrupt(p, &crate::interrupt::pending)
     }
 
     fn broken(&self) -> bool {
-        self.0.broken().is_some()
+        self.0.broken()
     }
 
     fn snapshot(&self) -> Result<Vec<u8>, String> {
-        self.0.snapshot().map_err(|e| e.0)
+        self.0.snapshot()
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
-        self.0.restore(bytes).map_err(|e| e.0)
+        self.0.restore(bytes)
+    }
+
+    fn supports_spec(&self) -> bool {
+        self.0.has_drafter()
+    }
+
+    fn step_greedy(&mut self, tok: u32) -> Result<Option<u32>, String> {
+        self.0.step_greedy(tok).map(Some)
+    }
+
+    fn spec_verify(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, String> {
+        self.0.spec_verify(token, max_k)
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, String> {
+        self.0.spec_verify_greedy(token, max_k)
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<(), String> {
+        self.0.spec_commit(accepted)
+    }
+
+    fn fast_kv_bytes_per_position() -> Option<usize> {
+        // 8 global visits (32 KiB) + DSpark taps (18 KiB) + DSpark global KV (4 KiB) = 55,296 B/tok.
+        // The 40 sliding visits are fixed 1280-slot ring buffers (~200 MiB total).
+        Some(55_296)
     }
 }
 

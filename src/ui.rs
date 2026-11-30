@@ -6690,8 +6690,18 @@ impl Agent<'_> {
             warn(w);
         }
         if let Some(ctx) = out.context {
-            self.session
-                .push(Message::user(format!("<hook_context>{ctx}</hook_context>")));
+            let msg = Message::user(format!("<hook_context>{ctx}</hook_context>"));
+            if source == "resume" {
+                self.session.push(msg);
+            } else {
+                // Place right after ProjectStable and before SessionVolatile so
+                // the hook layer matches `TierKind::SessionHooks` and caches
+                // across sessions instead of sitting after volatile context.
+                let pos = usize::from(!self.context_content.stable_context().is_empty())
+                    .min(self.session.transcript.len());
+                self.session.transcript.insert(pos, msg);
+                self.session.dirty = true;
+            }
         }
     }
 
@@ -8104,6 +8114,7 @@ impl Agent<'_> {
     /// clearing the screen" — used by both `/clear` and the tail of `/init`.
     fn clear_session_plain(&mut self) {
         self.reset_session_state();
+        self.fire_session_start("clear", &mut |w| println!("{w}"));
         // Reinstate the warm prefix; without it the next turn silently
         // rebuilds the whole system-prompt KV (see `rewarm_after_reset`).
         // The plain REPL has no persistent prompt to replace, so the
@@ -8126,7 +8137,6 @@ impl Agent<'_> {
             eprint!("\r\x1b[2K");
             let _ = std::io::Write::flush(&mut std::io::stderr());
         }
-        self.fire_session_start("clear", &mut |w| println!("{w}"));
         println!("started a new session");
     }
 
@@ -8254,6 +8264,7 @@ impl Agent<'_> {
         clear_screen: bool,
     ) {
         self.reset_session_state();
+        self.fire_session_start("clear", &mut |w| log.push_plain(w));
         if clear_screen {
             // Issue #72: the screen must reflect the fresh session, so drop
             // the old conversation and re-render what a launch shows.
@@ -8297,7 +8308,6 @@ impl Agent<'_> {
             crate::cursor::place();
         });
         log.set_progress(None);
-        self.fire_session_start("clear", &mut |w| log.push_plain(w));
         log.push_plain("started a new session");
     }
 
@@ -15781,6 +15791,22 @@ impl Agent<'_> {
         )
     }
 
+    /// Returns the `<hook_context>…</hook_context>` message sitting at the
+    /// `TierKind::SessionHooks` slot (immediately after `ProjectStable`, before
+    /// `SessionVolatile`), or `""` when no `SessionStart` hook injected context.
+    fn session_hooks_text(&self) -> &str {
+        let idx = usize::from(!self.context_content.stable_context().is_empty());
+        self.session
+            .transcript
+            .get(idx)
+            .filter(|m| {
+                m.role == crate::session::Role::User
+                    && m.text.starts_with("<hook_context>")
+                    && m.text.ends_with("</hook_context>")
+            })
+            .map_or("", |m| m.text.as_str())
+    }
+
     fn kv_tiers_for(&self, model: &str) -> Vec<crate::kvtier::TierSpec> {
         // Asked of the engine per plan, not cached: `/steer` changes it
         // mid-session, and the next walk must key on the edit in force now.
@@ -15814,7 +15840,7 @@ impl Agent<'_> {
                 &variant,
             )
         });
-        crate::kvtier::plan(
+        crate::kvtier::plan_with_hooks(
             &fp1,
             system,
             base_fp
@@ -15824,6 +15850,7 @@ impl Agent<'_> {
                     trusted_len: self.trusted_system_len,
                 }),
             &self.context_content.stable_context(),
+            self.session_hooks_text(),
             &self.context_content.volatile_context(),
             &local_material,
             Some(&self.tool_ctx.cwd),
@@ -24327,11 +24354,11 @@ pub fn run_headless(
     let mut agent = new_agent(engine, cfg, false, local_engine, reopen, plugins)?;
     // The notification mode is seeded (and kept live) by
     // `settings::install`/`reinstall`, not here — see their doc comments.
+    agent.fire_session_start("startup", &mut |w| eprintln!("{w}"));
     agent.warm_plain()?;
     if let Some(warning) = agent.inkling_window_warning() {
         eprintln!("plank: {warning}");
     }
-    agent.fire_session_start("startup", &mut |w| eprintln!("{w}"));
     if let Some(prompt) = cfg.prompt.as_deref() {
         // `/init` is the one command this path understands. It is not text
         // for the model: it runs the canned phases with the loop guards
