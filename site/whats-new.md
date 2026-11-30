@@ -7,6 +7,17 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+**v7.0.11 beta: Inkling 2 Metal engine and M5 Neural Accelerator prefill.**
+`plank --model inkling2` and `inkling2-fast` run Inkling-2-Mini on a native
+Metal engine with DSpark speculative decoding for both greedy and sampled
+turns, and runtime-detected Metal 4 TensorOps (NAX) `64×64×32` prefill GEMMs
+with 512-token batches on M5+ Apple Silicon (+43.5% prefill; pre-M5 chips keep
+the tuned SIMD-group path). Qwen3.8-Flash-Next also detects M5+ at runtime to
+accelerate prefill attention, block-sparse indexer scoring, and the FP32 router
+on NAX (−24.6% attention stage, −19.1% router stage) and prunes its MTP
+draft-only LM head to 64K rows (3.8× smaller draft reads, bit-exact greedy
+equivalence).
+
 **v7.0.10 beta: go back to before a prompt.** Press Esc twice on an empty
 prompt and plank lists your recent prompts, then asks what to put back: the
 conversation, the files the agent changed, or both. The prompt returns to the
