@@ -31,16 +31,39 @@ use crate::session::{Message, Role};
 /// meanwhile (`/clear`, a follow-up turn, compaction).
 #[derive(Debug, Clone)]
 pub struct MemoryJob {
-    /// The complete extraction prompt (`build_prompt`), self-contained.
+    /// The complete extraction prompt (`build_prompt`), self-contained fallback
+    /// when the live transcript has moved on or been cleared before the job runs.
     pub task: String,
-    /// Transcript depth the span ran to, for the sidechain dump's label.
+    /// Compact extraction prompt (`build_live_prompt`) without the duplicate
+    /// conversation excerpt, used when the job runs directly after the unchanged
+    /// live transcript already sitting in the KV cache.
+    pub live_task: Option<String>,
+    /// Transcript depth the span ran to, for the sidechain dump's label and
+    /// unchanged-transcript check.
     pub depth: usize,
+    /// Fingerprint of the transcript tail at enqueue time (`transcript_tail_hash`)
+    /// so `live_task` is only used when the live transcript is genuinely unchanged.
+    pub tail_hash: u64,
     /// Run-time faults (engine errors) seen so far; the job is dropped at
     /// [`MAX_JOB_ATTEMPTS`] so a broken engine cannot pin the idle loop.
     pub attempts: u8,
     /// The prefilled prompt of an earlier attempt, kept when that attempt
     /// was interrupted so the retry does not start from zero.
     pub resume: Option<MemoryResume>,
+}
+
+/// Fast fingerprint of a transcript's length and final message, used to verify
+/// that the live transcript has not changed since a [`MemoryJob`] was enqueued.
+#[must_use]
+pub fn transcript_tail_hash(transcript: &[Message]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    transcript.len().hash(&mut h);
+    if let Some(last) = transcript.last() {
+        std::mem::discriminant(&last.role).hash(&mut h);
+        last.text.hash(&mut h);
+    }
+    h.finish()
 }
 
 /// A local engine's KV after the pass prompt was prefilled and before a
@@ -474,26 +497,15 @@ pub fn render_excerpt(slice: &[Message]) -> String {
     out
 }
 
-/// Builds the pass's prompt: the bounded transcript excerpt
-/// ([`render_excerpt`]), the current entries with their ids, and the
-/// verdict contract.
-///
-/// `project_scope` is whether the session loads the project file at all (a
-/// profile without `folderContext` does not): when it does not, the scope
-/// choice is not offered, since [`crate::memory::parse_verdicts`] sends every
-/// `ADD` to the user file anyway. `active` names the running profile, which
-/// new entries are written for unless shared with `"profile": "all"`.
-#[must_use]
-pub fn build_prompt(
-    slice: &[Message],
+fn build_prompt_body(
+    lead: &str,
     entries: &[(Scope, Entry)],
     project_scope: bool,
     active: Option<&str>,
 ) -> String {
     use std::fmt::Write as _;
-    let mut out = String::from(
-        "You are the memory extraction pass. Read the conversation excerpt below and \
-         update persistent memory.\n\n\
+    let mut out = format!(
+        "{lead}\n\n\
          Be quick: do not overthink. Think briefly, if at all, then reply; this is a \
          short background task, not a problem to work through.\n\n\
          Save only facts that cannot be re-derived by reading the repository: who the \
@@ -551,9 +563,53 @@ pub fn build_prompt(
             e.text
         );
     }
+    out
+}
+
+/// Builds the pass's prompt: the bounded transcript excerpt
+/// ([`render_excerpt`]), the current entries with their ids, and the
+/// verdict contract.
+///
+/// `project_scope` is whether the session loads the project file at all (a
+/// profile without `folderContext` does not): when it does not, the scope
+/// choice is not offered, since [`crate::memory::parse_verdicts`] sends every
+/// `ADD` to the user file anyway. `active` names the running profile, which
+/// new entries are written for unless shared with `"profile": "all"`.
+#[must_use]
+pub fn build_prompt(
+    slice: &[Message],
+    entries: &[(Scope, Entry)],
+    project_scope: bool,
+    active: Option<&str>,
+) -> String {
+    let mut out = build_prompt_body(
+        "You are the memory extraction pass. Read the conversation excerpt below and \
+         update persistent memory.",
+        entries,
+        project_scope,
+        active,
+    );
     out.push_str("\nConversation excerpt:\n");
     out.push_str(&render_excerpt(slice));
     out
+}
+
+/// Builds the compact extraction prompt used when the pass runs directly after
+/// the unchanged live transcript already in the KV cache, avoiding re-prefilling
+/// a duplicate copy of the turn's messages and tool outputs.
+#[must_use]
+pub fn build_live_prompt(
+    entries: &[(Scope, Entry)],
+    project_scope: bool,
+    active: Option<&str>,
+) -> String {
+    build_prompt_body(
+        "You are the memory extraction pass. Review the conversation above (focusing on \
+         the most recent turn) and update persistent memory.",
+        entries,
+        project_scope,
+        active,
+    )
 }
 
 /// Reads, for the prompt, every entry the session itself loads: both scopes

@@ -153,6 +153,11 @@ pub trait InklingSeq: Send + std::fmt::Debug + Sized + 'static {
         Ok(None)
     }
 
+    /// Optional single-slot logit readback from the last [`Self::spec_verify_greedy`] call.
+    fn spec_verify_slot_logits(&self, _slot: usize) -> Option<Vec<f32>> {
+        None
+    }
+
     /// Commit `accepted` tokens from the last [`Self::spec_verify`] call.
     fn spec_commit(&mut self, _accepted: usize) -> Result<(), String> {
         Ok(())
@@ -465,7 +470,8 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
         let seq = self.live()?;
-        seq.spec_verify(token, max_k).map_err(|e| failure(&e, false))
+        seq.spec_verify(token, max_k)
+            .map_err(|e| failure(&e, false))
     }
 
     fn spec_verify_greedy(
@@ -476,6 +482,12 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
         let seq = self.live()?;
         seq.spec_verify_greedy(token, max_k)
             .map_err(|e| failure(&e, false))
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.seq
+            .as_ref()
+            .and_then(|s| s.spec_verify_slot_logits(slot))
     }
 
     fn spec_commit(&mut self, accepted: usize) -> Result<(), EngineError> {
@@ -1138,7 +1150,9 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
                 if ram > 0 && ram < u64::MAX {
                     let window = cap.min(trained).max(1) as u64;
                     let kv_bytes = window.saturating_mul(fast_per as u64);
-                    let total = file_len.saturating_add(kv_bytes).saturating_add(512 * 1024 * 1024);
+                    let total = file_len
+                        .saturating_add(kv_bytes)
+                        .saturating_add(512 * 1024 * 1024);
                     let limit = ram.saturating_mul(85) / 100;
                     if total > limit {
                         #[allow(clippy::cast_precision_loss)]
@@ -1152,13 +1166,9 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
                         )));
                     }
                 }
-            } else if let Some(why) = refusal_before_load(
-                physical_memory(),
-                file_len,
-                per_pos,
-                cap,
-                trained,
-            ) {
+            } else if let Some(why) =
+                refusal_before_load(physical_memory(), file_len, per_pos, cap, trained)
+            {
                 return Err(EngineError::new(format!("{}: {why}", path.display())));
             }
         }
@@ -1221,7 +1231,11 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             .len();
         let fast_per = S::fast_kv_bytes_per_position();
         let per = fast_per.unwrap_or_else(|| bytes_per_position(&cfg));
-        let cap = if fast_per.is_some() { trained } else { DEFAULT_CTX_CAP };
+        let cap = if fast_per.is_some() {
+            trained
+        } else {
+            DEFAULT_CTX_CAP
+        };
         let window = default_window_with_cap(physical_memory(), file_len, trained, per, cap);
         Ok((window, per))
     }
@@ -1476,10 +1490,7 @@ impl InklingSeq for MetalSeq {
     }
 
     fn open(handle: &Arc<Self::Handle>, ctx: usize) -> Result<Self, EngineError> {
-        handle
-            .open_session(ctx)
-            .map(Self)
-            .map_err(EngineError::new)
+        handle.open_session(ctx).map(Self).map_err(EngineError::new)
     }
 
     fn tokens(&self) -> &[i32] {
@@ -1491,7 +1502,8 @@ impl InklingSeq for MetalSeq {
     }
 
     fn truncate(&mut self, p: usize) -> Result<(), String> {
-        self.0.truncate_with_interrupt(p, &crate::interrupt::pending)
+        self.0
+            .truncate_with_interrupt(p, &crate::interrupt::pending)
     }
 
     fn broken(&self) -> bool {
@@ -1528,6 +1540,10 @@ impl InklingSeq for MetalSeq {
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>, String> {
         self.0.spec_verify_greedy(token, max_k)
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.0.spec_verify_slot_logits(slot)
     }
 
     fn spec_commit(&mut self, accepted: usize) -> Result<(), String> {

@@ -1262,7 +1262,7 @@ kernel void inkling2_attn_decode(
     uint sg = tid >> 5;
 
     for (uint p = start_p; p < end_p; ++p) {
-        uint slot = is_sliding ? (p % 1536u) : p;
+        uint slot = is_sliding ? (p & 2047u) : p;
         ulong kv_off = ((ulong)slot * 8 + kv_h) * 128;
 
         float prod = q_val * float(K_cache[kv_off + tid]);
@@ -1330,7 +1330,7 @@ kernel void inkling2_attn_decode_v2(
     float4 acc_v = float4(0.0f);
 
     for (uint p = start_p; p < end_p; ++p) {
-        uint slot = is_sliding ? (p % 1536u) : p;
+        uint slot = is_sliding ? (p & 2047u) : p;
         ulong kv_off = ((ulong)slot * 8 + kv_h) * 128 + d4;
 
         float4 k_val = float4(*(device const half4*)(K_cache + kv_off));
@@ -1400,7 +1400,7 @@ kernel void inkling2_attn_splitk_stage1(
         float r_val = (lane < 16) ? R[h * 16 + lane] : 0.0f;
 
         for (uint p = p0; p < p1; ++p) {
-            uint slot = is_sliding ? (p % 1536u) : p;
+            uint slot = is_sliding ? (p & 2047u) : p;
             ulong kv_off = ((ulong)slot * 8 + kv_h) * 128 + d4;
 
             float4 k_val = float4(*(device const half4*)(K_cache + kv_off));
@@ -2067,6 +2067,82 @@ kernel void short_conv_dynamic_batch(
     state[2 * C + gid] = s2;
 }
 
+// Parallel causal short conv (static): 2D parallel across (channel, token), read-only on state!
+// Call short_conv_state_update right after to advance state[0..3] for the next chunk.
+// Dispatch: grid = ((C + 255) / 256, B, 1), tg = (256, 1, 1)
+kernel void short_conv_static_par(
+    device const float* x      [[buffer(0)]], // [B, C]
+    device const float* weight [[buffer(1)]], // [C, 4]
+    device const float* state  [[buffer(2)]], // [3, C] (read-only)
+    device float* out          [[buffer(3)]], // [B, C]
+    constant uint& B           [[buffer(4)]],
+    constant uint& C           [[buffer(5)]],
+    uint2 gid                  [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint t = gid.y;
+    if (c >= C || t >= B) return;
+    float s0 = (t >= 3u) ? x[(ulong)(t - 3u) * C + c] : state[t * C + c];
+    float s1 = (t >= 2u) ? x[(ulong)(t - 2u) * C + c] : state[(t + 1u) * C + c];
+    float s2 = (t >= 1u) ? x[(ulong)(t - 1u) * C + c] : state[2u * C + c];
+    float xv = x[(ulong)t * C + c];
+    device const float* w = weight + c * 4u;
+    float conv = s0 * w[0] + s1 * w[1] + s2 * w[2] + xv * w[3];
+    out[(ulong)t * C + c] = (conv + xv) * 0.4472135955f;
+}
+
+// Parallel causal short conv (dynamic): 2D parallel across (channel, token), read-only on state!
+// Dispatch: grid = ((C + 255) / 256, B, 1), tg = (256, 1, 1)
+kernel void short_conv_dynamic_par(
+    device const float* x        [[buffer(0)]], // [B, C]
+    device const float* static_w [[buffer(1)]], // [C, 4]
+    device const float* dyn_proj [[buffer(2)]], // [B, 32]
+    device const float* state    [[buffer(3)]], // [3, C] (read-only)
+    device float* out            [[buffer(4)]], // [B, C]
+    constant uint& B             [[buffer(5)]],
+    constant uint& C             [[buffer(6)]],
+    constant uint& head_dim      [[buffer(7)]],
+    uint2 gid                    [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint t = gid.y;
+    if (c >= C || t >= B) return;
+    uint h = c / head_dim;
+    float s0 = (t >= 3u) ? x[(ulong)(t - 3u) * C + c] : state[t * C + c];
+    float s1 = (t >= 2u) ? x[(ulong)(t - 2u) * C + c] : state[(t + 1u) * C + c];
+    float s2 = (t >= 1u) ? x[(ulong)(t - 1u) * C + c] : state[2u * C + c];
+    float xv = x[(ulong)t * C + c];
+    device const float* sw = static_w + c * 4u;
+    device const float* dw = dyn_proj + (ulong)t * 32u + h * 4u;
+    float conv = s0 * (sw[0] + dw[3]) + s1 * (sw[1] + dw[2]) + s2 * (sw[2] + dw[1]) + xv * (sw[3] + dw[0]);
+    out[(ulong)t * C + c] = (conv + xv) * (1.0f / 3.0f);
+}
+
+// Advance 3-slot causal short conv state after short_conv_*_par.
+// Dispatch: threads = (C, 1, 1), tg = (256, 1, 1)
+kernel void short_conv_state_update(
+    device const float* x [[buffer(0)]], // [B, C]
+    device float* state   [[buffer(1)]], // [3, C]
+    constant uint& B      [[buffer(2)]],
+    constant uint& C      [[buffer(3)]],
+    uint gid              [[thread_position_in_grid]]
+) {
+    if (gid >= C || B == 0u) return;
+    if (B >= 3u) {
+        state[0u * C + gid] = x[(ulong)(B - 3u) * C + gid];
+        state[1u * C + gid] = x[(ulong)(B - 2u) * C + gid];
+        state[2u * C + gid] = x[(ulong)(B - 1u) * C + gid];
+    } else if (B == 2u) {
+        state[0u * C + gid] = state[2u * C + gid];
+        state[1u * C + gid] = x[0u * C + gid];
+        state[2u * C + gid] = x[1u * C + gid];
+    } else {
+        state[0u * C + gid] = state[1u * C + gid];
+        state[1u * C + gid] = state[2u * C + gid];
+        state[2u * C + gid] = x[0u * C + gid];
+    }
+}
+
 // Batched clip Q/K/R + VNorm + KV Append: grid = (56, B, 1), tg = (128, 1, 1)
 kernel void clip_qkr_vnorm_kv_batch(
     device float* Q              [[buffer(0)]], // [B, 3072]
@@ -2087,7 +2163,7 @@ kernel void clip_qkr_vnorm_kv_batch(
     uint t = tgid.y;
     uint pos = base_pos + t;
     float tau = (!is_sliding) ? (1.0f + 0.1f * log(max(float(pos + 1) / 8192.0f, 1.0f))) : 1.0f;
-    uint slot = is_sliding ? (pos % 1536u) : pos;
+    uint slot = is_sliding ? (pos & 2047u) : pos;
 
     threadgroup float shared[4];
     uint lane = tid & 31;
@@ -2170,7 +2246,7 @@ kernel void inkling2_attn_prefill_batch(
     float4 acc_v = float4(0.0f);
 
     for (uint p = start_p; p < end_p; ++p) {
-        uint slot = is_sliding ? (p % 1536u) : p;
+        uint slot = is_sliding ? (p & 2047u) : p;
         ulong kv_off = ((ulong)slot * 8 + kv_h) * 128 + d4;
 
         float4 k_val = float4(*(device const half4*)(K_cache + kv_off));
@@ -2194,6 +2270,155 @@ kernel void inkling2_attn_prefill_batch(
     float4 g_val = *(device const float4*)(gate + q_off);
     float4 sig_g = 1.0f / (1.0f + exp(-g_val));
     *(device float4*)(out + q_off) = (acc_v / sum_exp) * sig_g;
+}
+
+// GQA + KV-Tiled FlashAttention Prefill:
+// Each TG (4 simdgroups = 128 threads) handles 1 KV head (all 3 GQA Q heads) x 4 query tokens,
+// cooperatively staging BK = 16 K/V positions in 8 KB threadgroup SRAM -> 12x fewer KV DRAM reads
+// and 3x fewer rel_bias reads! Exact FP32 online softmax.
+// Dispatch: grid = (8, (B + 3) / 4, 1), tg = (128, 1, 1)
+kernel void inkling2_attn_prefill_gqa(
+    device const float* Q        [[buffer(0)]], // [B, 24, 128]
+    device const half* K_cache   [[buffer(1)]],
+    device const half* V_cache   [[buffer(2)]],
+    device const float* R        [[buffer(3)]], // [B, 24, 16]
+    device const float* rel_bias [[buffer(4)]], // [1024, 16]
+    device const float* sinks    [[buffer(5)]], // [B, 24]
+    device const float* gate     [[buffer(6)]], // [B, 24, 128]
+    device float* out            [[buffer(7)]], // [B, 24, 128]
+    constant uint& B             [[buffer(8)]],
+    constant uint& base_pos      [[buffer(9)]],
+    constant uint& is_sliding    [[buffer(10)]],
+    constant uint& window_size   [[buffer(11)]],
+    constant uint& rel_extent    [[buffer(12)]],
+    uint2 tgid                   [[threadgroup_position_in_grid]],
+    uint tid                     [[thread_index_in_threadgroup]],
+    uint sg                      [[simdgroup_index_in_threadgroup]],
+    uint lane                    [[thread_index_in_simdgroup]]
+) {
+    uint kv_h = tgid.x;
+    uint t0 = tgid.y * 4u;
+    if (t0 >= B) return;
+
+    uint t = t0 + sg;
+    bool valid_t = t < B;
+    uint pos = base_pos + t;
+    uint h0 = kv_h * 3u;
+    uint d4 = lane * 4u;
+
+    float4 q0 = float4(0.0f), q1 = float4(0.0f), q2 = float4(0.0f);
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f;
+    float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f;
+    float l0 = 1.0f, l1 = 1.0f, l2 = 1.0f;
+    float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f);
+
+    if (valid_t) {
+        ulong q_base = (ulong)t * 3072u + h0 * 128u + d4;
+        const float sc = 0.08838834764831845f;
+        q0 = (*(device const float4*)(Q + q_base)) * sc;
+        q1 = (*(device const float4*)(Q + q_base + 128u)) * sc;
+        q2 = (*(device const float4*)(Q + q_base + 256u)) * sc;
+        if (lane < 16u) {
+            ulong r_base = (ulong)t * 384u + h0 * 16u + lane;
+            r0 = R[r_base];
+            r1 = R[r_base + 16u];
+            r2 = R[r_base + 32u];
+        }
+        m0 = sinks[t * 24u + h0];
+        m1 = sinks[t * 24u + h0 + 1u];
+        m2 = sinks[t * 24u + h0 + 2u];
+    }
+
+    uint my_start = (is_sliding && pos >= window_size) ? (pos - window_size + 1u) : 0u;
+    uint my_end = pos + 1u;
+
+    // Tile range covering all valid tokens in [t0 .. min(t0+3, B-1)]
+    uint t_last = min(t0 + 3u, B - 1u);
+    uint pos0 = base_pos + t0;
+    uint pos_last = base_pos + t_last;
+    uint tile_start = (is_sliding && pos0 >= window_size) ? (pos0 - window_size + 1u) : 0u;
+    uint tile_end = pos_last + 1u;
+
+    threadgroup half sk[16 * 128]; // 4 KB
+    threadgroup half sv[16 * 128]; // 4 KB
+
+    // Cooperative staging: 128 threads load 16 KV rows x 128 halfs = 2048 halfs (16 halfs = 4 half4/thread)
+    // tid -> row_in_tile = tid >> 3 (0..15), col_off = (tid & 7) << 4 (0, 16, ..., 112)
+    uint ld_row = tid >> 3;
+    uint ld_col = (tid & 7u) << 4;
+
+    for (uint p0 = tile_start; p0 < tile_end; p0 += 16u) {
+        uint p_ld = p0 + ld_row;
+        threadgroup half* dst_k = sk + ld_row * 128u + ld_col;
+        threadgroup half* dst_v = sv + ld_row * 128u + ld_col;
+        if (p_ld < tile_end) {
+            uint slot = is_sliding ? (p_ld & 2047u) : p_ld;
+            ulong kv_off = ((ulong)slot * 8u + kv_h) * 128u + ld_col;
+            *(threadgroup half4*)(dst_k)      = *(device const half4*)(K_cache + kv_off);
+            *(threadgroup half4*)(dst_k + 4)  = *(device const half4*)(K_cache + kv_off + 4);
+            *(threadgroup half4*)(dst_k + 8)  = *(device const half4*)(K_cache + kv_off + 8);
+            *(threadgroup half4*)(dst_k + 12) = *(device const half4*)(K_cache + kv_off + 12);
+            *(threadgroup half4*)(dst_v)      = *(device const half4*)(V_cache + kv_off);
+            *(threadgroup half4*)(dst_v + 4)  = *(device const half4*)(V_cache + kv_off + 4);
+            *(threadgroup half4*)(dst_v + 8)  = *(device const half4*)(V_cache + kv_off + 8);
+            *(threadgroup half4*)(dst_v + 12) = *(device const half4*)(V_cache + kv_off + 12);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_t) {
+            uint j_lo = (my_start > p0) ? (my_start - p0) : 0u;
+            uint j_hi = min(16u, (my_end > p0) ? (my_end - p0) : 0u);
+            for (uint j = j_lo; j < j_hi; ++j) {
+                uint p = p0 + j;
+                float4 kv = float4(*(threadgroup const half4*)(sk + j * 128u + d4));
+                float s0 = simd_sum(dot(q0, kv));
+                float s1 = simd_sum(dot(q1, kv));
+                float s2 = simd_sum(dot(q2, kv));
+
+                uint dist = pos - p;
+                if (dist < rel_extent) {
+                    float rb = (lane < 16u) ? rel_bias[dist * 16u + lane] : 0.0f;
+                    s0 += simd_sum(r0 * rb);
+                    s1 += simd_sum(r1 * rb);
+                    s2 += simd_sum(r2 * rb);
+                }
+
+                float4 vv = float4(*(threadgroup const half4*)(sv + j * 128u + d4));
+
+                float nm0 = max(m0, s0);
+                float al0 = exp(m0 - nm0);
+                float w0  = exp(s0 - nm0);
+                a0 = a0 * al0 + w0 * vv;
+                l0 = l0 * al0 + w0;
+                m0 = nm0;
+
+                float nm1 = max(m1, s1);
+                float al1 = exp(m1 - nm1);
+                float w1  = exp(s1 - nm1);
+                a1 = a1 * al1 + w1 * vv;
+                l1 = l1 * al1 + w1;
+                m1 = nm1;
+
+                float nm2 = max(m2, s2);
+                float al2 = exp(m2 - nm2);
+                float w2  = exp(s2 - nm2);
+                a2 = a2 * al2 + w2 * vv;
+                l2 = l2 * al2 + w2;
+                m2 = nm2;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_t) {
+        ulong q_base = (ulong)t * 3072u + h0 * 128u + d4;
+        float4 g0 = *(device const float4*)(gate + q_base);
+        float4 g1 = *(device const float4*)(gate + q_base + 128u);
+        float4 g2 = *(device const float4*)(gate + q_base + 256u);
+        *(device float4*)(out + q_base)        = (a0 / l0) * (1.0f / (1.0f + exp(-g0)));
+        *(device float4*)(out + q_base + 128u) = (a1 / l1) * (1.0f / (1.0f + exp(-g1)));
+        *(device float4*)(out + q_base + 256u) = (a2 / l2) * (1.0f / (1.0f + exp(-g2)));
+    }
 }
 
 // Batched loop gate prepare: grid = (2, B, 1), tg = (256, 1, 1)
@@ -3638,6 +3863,303 @@ kernel void q8_0_matmul_mma(
     }
 }
 
+// Tiled F32 MMA GEMM (pre-M5 fallback): Y[B, N] = X[B, K] @ W[N, K]^T
+// Full FP32 simdgroup_float8x8 operands (lossless router precision).
+// Tile: 32x32x32, 4 simdgroups (128 threads). Dispatch: grid = ((N+31)/32, (B+31)/32, 1), tg = (128, 1, 1)
+kernel void f32_matmul_mma(
+    device const float* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y       [[buffer(2)]],
+    constant uint& B      [[buffer(3)]],
+    constant uint& N      [[buffer(4)]],
+    constant uint& K      [[buffer(5)]],
+    uint2 tgid            [[threadgroup_position_in_grid]],
+    uint tid              [[thread_index_in_threadgroup]],
+    uint sg               [[simdgroup_index_in_threadgroup]]
+) {
+    uint n0 = tgid.x * 32u;
+    uint b0 = tgid.y * 32u;
+    if (n0 >= N || b0 >= B) return;
+
+    threadgroup float sa[32 * 32];
+    threadgroup float sb[32 * 32];
+    threadgroup float sc[32 * 32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint nb = K >> 5;
+    uint r_load = tid >> 2;
+    uint c_load = (tid & 3u) << 3;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+
+    uint row_x = b0 + r_load;
+    uint row_w = n0 + r_load;
+    bool valid_x = row_x < B;
+    bool valid_w = row_w < N;
+    device const float* xp = valid_x ? (X + (ulong)row_x * K) : X;
+    device const float* wp = valid_w ? (W + (ulong)row_w * K) : W;
+
+    for (uint kb = 0; kb < nb; ++kb) {
+        uint koff = (kb << 5) + c_load;
+        threadgroup float* dsta = sa + r_load * 32u + c_load;
+        threadgroup float* dstb = sb + r_load * 32u + c_load;
+        if (valid_x) {
+            *(threadgroup float4*)(dsta)     = *(device const float4*)(xp + koff);
+            *(threadgroup float4*)(dsta + 4) = *(device const float4*)(xp + koff + 4);
+        } else {
+            *(threadgroup float4*)(dsta)     = float4(0.0f);
+            *(threadgroup float4*)(dsta + 4) = float4(0.0f);
+        }
+        if (valid_w) {
+            *(threadgroup float4*)(dstb)     = *(device const float4*)(wp + koff);
+            *(threadgroup float4*)(dstb + 4) = *(device const float4*)(wp + koff + 4);
+        } else {
+            *(threadgroup float4*)(dstb)     = float4(0.0f);
+            *(threadgroup float4*)(dstb + 4) = float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_float8x8 ma0, ma1, mb0, mb1;
+            simdgroup_load(ma0, sa + (sg_m * 16) * 32 + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(ma1, sa + (sg_m * 16 + 8) * 32 + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(mb0, sb + (sg_n * 16) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mb1, sb + (sg_n * 16 + 8) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+            simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
+            simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+            simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, sc + (sg_m * 16) * 32 + (sg_n * 16), 32);
+    simdgroup_store(acc01, sc + (sg_m * 16) * 32 + (sg_n * 16 + 8), 32);
+    simdgroup_store(acc10, sc + (sg_m * 16 + 8) * 32 + (sg_n * 16), 32);
+    simdgroup_store(acc11, sc + (sg_m * 16 + 8) * 32 + (sg_n * 16 + 8), 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_x) {
+        device float* yp = Y + (ulong)row_x * N + n0 + c_load;
+        threadgroup const float* src = sc + r_load * 32u + c_load;
+        for (uint i = 0; i < 8; ++i) {
+            if (n0 + c_load + i < N) yp[i] = src[i];
+        }
+    }
+}
+
+// Tiled F16 MMA GEMM (pre-M5 fallback): Y[B, N] = X[B, K] @ W_f16[N, K]^T
+// Tile: 32x32x32, 4 simdgroups (128 threads). Dispatch: grid = ((N+31)/32, (B+31)/32, 1), tg = (128, 1, 1)
+kernel void f16_matmul_mma(
+    device const half* W  [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y       [[buffer(2)]],
+    constant uint& B      [[buffer(3)]],
+    constant uint& N      [[buffer(4)]],
+    constant uint& K      [[buffer(5)]],
+    uint2 tgid            [[threadgroup_position_in_grid]],
+    uint tid              [[thread_index_in_threadgroup]],
+    uint sg               [[simdgroup_index_in_threadgroup]]
+) {
+    uint n0 = tgid.x * 32u;
+    uint b0 = tgid.y * 32u;
+    if (n0 >= N || b0 >= B) return;
+
+    threadgroup half sa[32 * 32];
+    threadgroup half sb[32 * 32];
+    threadgroup float sc[32 * 32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint nb = K >> 5;
+    uint r_load = tid >> 2;
+    uint c_load = (tid & 3u) << 3;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+
+    uint row_x = b0 + r_load;
+    uint row_w = n0 + r_load;
+    bool valid_x = row_x < B;
+    bool valid_w = row_w < N;
+    device const float* xp = valid_x ? (X + (ulong)row_x * K) : X;
+    device const half* wp = valid_w ? (W + (ulong)row_w * K) : W;
+
+    for (uint kb = 0; kb < nb; ++kb) {
+        uint koff = (kb << 5) + c_load;
+        threadgroup half* dsta = sa + r_load * 32u + c_load;
+        threadgroup half* dstb = sb + r_load * 32u + c_load;
+        if (valid_x) {
+            float4 v0 = *(device const float4*)(xp + koff);
+            float4 v1 = *(device const float4*)(xp + koff + 4);
+            *(threadgroup half4*)(dsta)     = half4(v0);
+            *(threadgroup half4*)(dsta + 4) = half4(v1);
+        } else {
+            *(threadgroup half4*)(dsta)     = half4(0.0h);
+            *(threadgroup half4*)(dsta + 4) = half4(0.0h);
+        }
+        if (valid_w) {
+            *(threadgroup half4*)(dstb)     = *(device const half4*)(wp + koff);
+            *(threadgroup half4*)(dstb + 4) = *(device const half4*)(wp + koff + 4);
+        } else {
+            *(threadgroup half4*)(dstb)     = half4(0.0h);
+            *(threadgroup half4*)(dstb + 4) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 ma0, ma1, mb0, mb1;
+            simdgroup_load(ma0, sa + (sg_m * 16) * 32 + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(ma1, sa + (sg_m * 16 + 8) * 32 + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(mb0, sb + (sg_n * 16) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mb1, sb + (sg_n * 16 + 8) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc00, ma0, mb0, acc00);
+            simdgroup_multiply_accumulate(acc01, ma0, mb1, acc01);
+            simdgroup_multiply_accumulate(acc10, ma1, mb0, acc10);
+            simdgroup_multiply_accumulate(acc11, ma1, mb1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(acc00, sc + (sg_m * 16) * 32 + (sg_n * 16), 32);
+    simdgroup_store(acc01, sc + (sg_m * 16) * 32 + (sg_n * 16 + 8), 32);
+    simdgroup_store(acc10, sc + (sg_m * 16 + 8) * 32 + (sg_n * 16), 32);
+    simdgroup_store(acc11, sc + (sg_m * 16 + 8) * 32 + (sg_n * 16 + 8), 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_x) {
+        device float* yp = Y + (ulong)row_x * N + n0 + c_load;
+        threadgroup const float* src = sc + r_load * 32u + c_load;
+        for (uint i = 0; i < 8; ++i) {
+            if (n0 + c_load + i < N) yp[i] = src[i];
+        }
+    }
+}
+
+// Tiled Fused Loop Gate Apply (pre-M5 fallback): K = 64 (2 tiles of 32)
+// f = st @ w_forget^T, ga = st @ w_gain^T, out = (1 - tanh(f)) * h + tanh(ga) * msg
+// Dispatch: grid = ((dim+31)/32, (B+31)/32, 1), tg = (128, 1, 1)
+kernel void loop_gate_apply_mma_f16(
+    device const float* h       [[buffer(0)]], // [B, D]
+    device const float* msg     [[buffer(1)]], // [B, D]
+    device const float* st      [[buffer(2)]], // [B, 64]
+    device const half* w_forget [[buffer(3)]], // [D, 64]
+    device const half* w_gain   [[buffer(4)]], // [D, 64]
+    device float* out           [[buffer(5)]], // [B, D]
+    constant uint& B            [[buffer(6)]],
+    constant uint& dim          [[buffer(7)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]],
+    uint sg                     [[simdgroup_index_in_threadgroup]]
+) {
+    uint n0 = tgid.x * 32u;
+    uint b0 = tgid.y * 32u;
+    if (n0 >= dim || b0 >= B) return;
+
+    threadgroup half sa[32 * 32];
+    threadgroup half sbf[32 * 32];
+    threadgroup half sbg[32 * 32];
+    threadgroup float scf[32 * 32];
+    threadgroup float scg[32 * 32];
+
+    simdgroup_float8x8 f00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 f01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 f10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 f11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 g11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    uint r_load = tid >> 2;
+    uint c_load = (tid & 3u) << 3;
+    uint sg_m = sg >> 1;
+    uint sg_n = sg & 1u;
+
+    uint row_x = b0 + r_load;
+    uint row_w = n0 + r_load;
+    bool valid_x = row_x < B;
+    bool valid_w = row_w < dim;
+    device const float* xp = valid_x ? (st + (ulong)row_x * 64u) : st;
+    device const half* wfp = valid_w ? (w_forget + (ulong)row_w * 64u) : w_forget;
+    device const half* wgp = valid_w ? (w_gain + (ulong)row_w * 64u) : w_gain;
+
+    for (uint kb = 0; kb < 2u; ++kb) {
+        uint koff = (kb << 5) + c_load;
+        threadgroup half* dsta  = sa  + r_load * 32u + c_load;
+        threadgroup half* dstbf = sbf + r_load * 32u + c_load;
+        threadgroup half* dstbg = sbg + r_load * 32u + c_load;
+        if (valid_x) {
+            float4 v0 = *(device const float4*)(xp + koff);
+            float4 v1 = *(device const float4*)(xp + koff + 4);
+            *(threadgroup half4*)(dsta)     = half4(v0);
+            *(threadgroup half4*)(dsta + 4) = half4(v1);
+        } else {
+            *(threadgroup half4*)(dsta)     = half4(0.0h);
+            *(threadgroup half4*)(dsta + 4) = half4(0.0h);
+        }
+        if (valid_w) {
+            *(threadgroup half4*)(dstbf)     = *(device const half4*)(wfp + koff);
+            *(threadgroup half4*)(dstbf + 4) = *(device const half4*)(wfp + koff + 4);
+            *(threadgroup half4*)(dstbg)     = *(device const half4*)(wgp + koff);
+            *(threadgroup half4*)(dstbg + 4) = *(device const half4*)(wgp + koff + 4);
+        } else {
+            *(threadgroup half4*)(dstbf)     = half4(0.0h);
+            *(threadgroup half4*)(dstbf + 4) = half4(0.0h);
+            *(threadgroup half4*)(dstbg)     = half4(0.0h);
+            *(threadgroup half4*)(dstbg + 4) = half4(0.0h);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < 32; kk += 8) {
+            simdgroup_half8x8 ma0, ma1, mbf0, mbf1, mbg0, mbg1;
+            simdgroup_load(ma0,  sa  + (sg_m * 16) * 32 + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(ma1,  sa  + (sg_m * 16 + 8) * 32 + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(mbf0, sbf + (sg_n * 16) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mbf1, sbf + (sg_n * 16 + 8) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mbg0, sbg + (sg_n * 16) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(mbg1, sbg + (sg_n * 16 + 8) * 32 + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(f00, ma0, mbf0, f00);
+            simdgroup_multiply_accumulate(f01, ma0, mbf1, f01);
+            simdgroup_multiply_accumulate(f10, ma1, mbf0, f10);
+            simdgroup_multiply_accumulate(f11, ma1, mbf1, f11);
+            simdgroup_multiply_accumulate(g00, ma0, mbg0, g00);
+            simdgroup_multiply_accumulate(g01, ma0, mbg1, g01);
+            simdgroup_multiply_accumulate(g10, ma1, mbg0, g10);
+            simdgroup_multiply_accumulate(g11, ma1, mbg1, g11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    simdgroup_store(f00, scf + (sg_m * 16) * 32 + (sg_n * 16), 32);
+    simdgroup_store(f01, scf + (sg_m * 16) * 32 + (sg_n * 16 + 8), 32);
+    simdgroup_store(f10, scf + (sg_m * 16 + 8) * 32 + (sg_n * 16), 32);
+    simdgroup_store(f11, scf + (sg_m * 16 + 8) * 32 + (sg_n * 16 + 8), 32);
+    simdgroup_store(g00, scg + (sg_m * 16) * 32 + (sg_n * 16), 32);
+    simdgroup_store(g01, scg + (sg_m * 16) * 32 + (sg_n * 16 + 8), 32);
+    simdgroup_store(g10, scg + (sg_m * 16 + 8) * 32 + (sg_n * 16), 32);
+    simdgroup_store(g11, scg + (sg_m * 16 + 8) * 32 + (sg_n * 16 + 8), 32);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (valid_x) {
+        ulong row_off = (ulong)row_x * dim + n0 + c_load;
+        threadgroup const float* sf = scf + r_load * 32u + c_load;
+        threadgroup const float* sg_p = scg + r_load * 32u + c_load;
+        for (uint i = 0; i < 8; ++i) {
+            if (n0 + c_load + i < dim) {
+                ulong off = row_off + i;
+                out[off] = (1.0f - tanh(sf[i])) * h[off] + tanh(sg_p[i]) * msg[off];
+            }
+        }
+    }
+}
+
 // Grouped MoE Gate+Up+SiTU with simdgroup_half8x8 MMA!
 // Reads each active expert's W_gu ONCE per 32 routed tokens (8x less weight traffic than BT=4!)
 // Dispatch: grid = ((inter + 31) / 32, 128, 1), tg = (128, 1, 1)
@@ -3943,7 +4465,7 @@ kernel void inkling2_attn_verify_splitk_s1(
     float4 acc_v = float4(0.0f);
 
     for (uint p = sp_start; p < sp_end; ++p) {
-        uint slot = is_sliding ? (p % 1536u) : p;
+        uint slot = is_sliding ? (p & 2047u) : p;
         ulong kv_off = ((ulong)slot * 8 + kv_h) * 128 + d4;
 
         float4 k_val = float4(*(device const half4*)(K_cache + kv_off));
@@ -6053,4 +6575,278 @@ template [[host_name("moe_down_nax_iq4_nl")]]         kernel void moe_down_nax_t
 
 #undef INKLING_NAX_GU_SIG
 #undef INKLING_NAX_DN_SIG
+
+// Dense F32 NAX GEMM (MoE router): Y[B, N] = X[B, K] @ W[N, K]^T
+// Full FP32 threadgroup operands (lossless router precision), 64x64x32 tile, 16 KB TG memory.
+// Dispatch: grid = ((N + 63) / 64, (B + 63) / 64, 1), tg = (128, 1, 1)
+kernel void f32_matmul_nax(
+    device const float* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y       [[buffer(2)]],
+    constant uint& B      [[buffer(3)]],
+    constant uint& N      [[buffer(4)]],
+    constant uint& K      [[buffer(5)]],
+    uint2 tgid            [[threadgroup_position_in_grid]],
+    uint tid              [[thread_index_in_threadgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    uint n0 = tgid.x * 64u;
+    uint b0 = tgid.y * 64u;
+    if (n0 >= N || b0 >= B) return;
+
+    threadgroup uint4 buf[1024]; // 16 KB
+    threadgroup float* sa = (threadgroup float*)buf;          // [64 B][32 K] = 8 KB
+    threadgroup float* sb = sa + 64 * 32;                     // [64 N][32 K] = 8 KB
+    threadgroup float* sc = (threadgroup float*)buf;          // [64 B][64 N] = 16 KB
+
+    auto tA = tensor(sa, dextents<int32_t, 2>(32, 64));
+    auto tB = tensor(sb, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, false,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) cT[i] = 0.0f; }
+
+    uint nb = K >> 5;
+    uint r = tid >> 1;      // 0..63
+    uint h = tid & 1u;      // 0..1
+    bool valid_x = (b0 + r) < B;
+    bool valid_w = (n0 + r) < N;
+    device const float* xp = valid_x ? (X + (ulong)(b0 + r) * K) : X;
+    device const float* wp = valid_w ? (W + (ulong)(n0 + r) * K) : W;
+
+    for (uint kb = 0; kb < nb; ++kb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint koff = (kb << 5) + (h << 4);
+        threadgroup float* dsta = sa + r * 32u + (h << 4);
+        threadgroup float* dstb = sb + r * 32u + (h << 4);
+        if (valid_x) {
+            *(threadgroup float4*)(dsta)      = *(device const float4*)(xp + koff);
+            *(threadgroup float4*)(dsta + 4)  = *(device const float4*)(xp + koff + 4);
+            *(threadgroup float4*)(dsta + 8)  = *(device const float4*)(xp + koff + 8);
+            *(threadgroup float4*)(dsta + 12) = *(device const float4*)(xp + koff + 12);
+        } else {
+            *(threadgroup float4*)(dsta)      = float4(0.0f);
+            *(threadgroup float4*)(dsta + 4)  = float4(0.0f);
+            *(threadgroup float4*)(dsta + 8)  = float4(0.0f);
+            *(threadgroup float4*)(dsta + 12) = float4(0.0f);
+        }
+        if (valid_w) {
+            *(threadgroup float4*)(dstb)      = *(device const float4*)(wp + koff);
+            *(threadgroup float4*)(dstb + 4)  = *(device const float4*)(wp + koff + 4);
+            *(threadgroup float4*)(dstb + 8)  = *(device const float4*)(wp + koff + 8);
+            *(threadgroup float4*)(dstb + 12) = *(device const float4*)(wp + koff + 12);
+        } else {
+            *(threadgroup float4*)(dstb)      = float4(0.0f);
+            *(threadgroup float4*)(dstb + 4)  = float4(0.0f);
+            *(threadgroup float4*)(dstb + 8)  = float4(0.0f);
+            *(threadgroup float4*)(dstb + 12) = float4(0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(0, 0);
+        auto sB = tB.slice(0, 0);
+        mm.run(sA, sB, cT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto tC = tensor(sc, dextents<int32_t, 2>(64, 64));
+        auto sC = tC.slice(0, 0);
+        cT.store(sC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64u * 64u; i += 128u) {
+        uint lb = i >> 6, ln = i & 63u;
+        uint gb = b0 + lb, gn = n0 + ln;
+        if (gb < B && gn < N) Y[(ulong)gb * N + gn] = sc[lb * 64u + ln];
+    }
+}
+
+// Dense F16 NAX GEMM (Loop message gate ctrl_down): Y[B, N] = X[B, K] @ W_f16[N, K]^T
+// Tile: 64x64x32, 4 simdgroups (128 threads), 16 KB threadgroup memory.
+// Dispatch: grid = ((N + 63) / 64, (B + 63) / 64, 1), tg = (128, 1, 1)
+kernel void f16_matmul_nax(
+    device const half* W  [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y       [[buffer(2)]],
+    constant uint& B      [[buffer(3)]],
+    constant uint& N      [[buffer(4)]],
+    constant uint& K      [[buffer(5)]],
+    uint2 tgid            [[threadgroup_position_in_grid]],
+    uint tid              [[thread_index_in_threadgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    uint n0 = tgid.x * 64u;
+    uint b0 = tgid.y * 64u;
+    if (n0 >= N || b0 >= B) return;
+
+    threadgroup uint4 buf[1024]; // 16 KB
+    threadgroup half* sa = (threadgroup half*)buf;            // [64 B][32 K] = 4 KB
+    threadgroup half* sb = sa + 64 * 32;                      // [64 N][32 K] = 4 KB
+    threadgroup float* sc = (threadgroup float*)buf;          // [64 B][64 N] = 16 KB
+
+    auto tA = tensor(sa, dextents<int32_t, 2>(32, 64));
+    auto tB = tensor(sb, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, false,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto cT = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) cT[i] = 0.0f; }
+
+    uint nb = K >> 5;
+    uint r = tid >> 1;      // 0..63
+    uint h = tid & 1u;      // 0..1
+    bool valid_x = (b0 + r) < B;
+    bool valid_w = (n0 + r) < N;
+    device const float* xp = valid_x ? (X + (ulong)(b0 + r) * K) : X;
+    device const half* wp = valid_w ? (W + (ulong)(n0 + r) * K) : W;
+
+    for (uint kb = 0; kb < nb; ++kb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid_x) nax_stage_x_16(xp, kb << 5, h, sa + r * 32u);
+        else nax_zero_16(h, sa + r * 32u);
+        uint koff = (kb << 5) + (h << 4);
+        threadgroup half* dstb = sb + r * 32u + (h << 4);
+        if (valid_w) {
+            *(threadgroup half4*)(dstb)      = *(device const half4*)(wp + koff);
+            *(threadgroup half4*)(dstb + 4)  = *(device const half4*)(wp + koff + 4);
+            *(threadgroup half4*)(dstb + 8)  = *(device const half4*)(wp + koff + 8);
+            *(threadgroup half4*)(dstb + 12) = *(device const half4*)(wp + koff + 12);
+        } else {
+            nax_zero_16(h, sb + r * 32u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(0, 0);
+        auto sB = tB.slice(0, 0);
+        mm.run(sA, sB, cT);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto tC = tensor(sc, dextents<int32_t, 2>(64, 64));
+        auto sC = tC.slice(0, 0);
+        cT.store(sC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < 64u * 64u; i += 128u) {
+        uint lb = i >> 6, ln = i & 63u;
+        uint gb = b0 + lb, gn = n0 + ln;
+        if (gb < B && gn < N) Y[(ulong)gb * N + gn] = sc[lb * 64u + ln];
+    }
+}
+
+// Fused Loop Gate Apply NAX (K = 64 -> 2 tiles of 32):
+// f = st @ w_forget^T, ga = st @ w_gain^T, out = (1 - tanh(f)) * h + tanh(ga) * msg
+// Tile: 64x64x32, 4 simdgroups (128 threads), 16 KB threadgroup memory.
+// Dispatch: grid = ((dim + 63) / 64, (B + 63) / 64, 1), tg = (128, 1, 1)
+kernel void loop_gate_apply_nax_f16(
+    device const float* h       [[buffer(0)]], // [B, D]
+    device const float* msg     [[buffer(1)]], // [B, D]
+    device const float* st      [[buffer(2)]], // [B, 64]
+    device const half* w_forget [[buffer(3)]], // [D, 64]
+    device const half* w_gain   [[buffer(4)]], // [D, 64]
+    device float* out           [[buffer(5)]], // [B, D]
+    constant uint& B            [[buffer(6)]],
+    constant uint& dim          [[buffer(7)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint tid                    [[thread_index_in_threadgroup]]
+) {
+    using namespace mpp::tensor_ops;
+    uint n0 = tgid.x * 64u;
+    uint b0 = tgid.y * 64u;
+    if (n0 >= dim || b0 >= B) return;
+
+    threadgroup uint4 buf[1024]; // 16 KB
+    threadgroup half* sa  = (threadgroup half*)buf;           // [64 B][32 K] = 4 KB
+    threadgroup half* sbf = sa + 64 * 32;                     // [64 N][32 K] = 4 KB
+    threadgroup half* sbg = sbf + 64 * 32;                    // [64 N][32 K] = 4 KB
+    threadgroup float* sc = (threadgroup float*)buf;          // [64 B][64 N] = 16 KB
+
+    auto tA  = tensor(sa,  dextents<int32_t, 2>(32, 64));
+    auto tBf = tensor(sbf, dextents<int32_t, 2>(32, 64));
+    auto tBg = tensor(sbg, dextents<int32_t, 2>(32, 64));
+    matmul2d<matmul2d_descriptor(64, 64, 32, false, true, false,
+                                 matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    auto cF = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tBf), float>();
+    auto cG = mm.get_destination_cooperative_tensor<decltype(tA), decltype(tBg), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cF.get_capacity(); ++i) { if (cF.is_valid_element(i)) cF[i] = 0.0f; }
+    #pragma unroll
+    for (uint16_t i = 0; i < cG.get_capacity(); ++i) { if (cG.is_valid_element(i)) cG[i] = 0.0f; }
+
+    uint r = tid >> 1;      // 0..63
+    uint hl = tid & 1u;     // 0..1
+    bool valid_x = (b0 + r) < B;
+    bool valid_w = (n0 + r) < dim;
+    device const float* xp = valid_x ? (st + (ulong)(b0 + r) * 64u) : st;
+    device const half* wfp = valid_w ? (w_forget + (ulong)(n0 + r) * 64u) : w_forget;
+    device const half* wgp = valid_w ? (w_gain + (ulong)(n0 + r) * 64u) : w_gain;
+
+    for (uint kb = 0; kb < 2u; ++kb) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (valid_x) nax_stage_x_16(xp, kb << 5, hl, sa + r * 32u);
+        else nax_zero_16(hl, sa + r * 32u);
+        uint koff = (kb << 5) + (hl << 4);
+        threadgroup half* dstf = sbf + r * 32u + (hl << 4);
+        threadgroup half* dstg = sbg + r * 32u + (hl << 4);
+        if (valid_w) {
+            *(threadgroup half4*)(dstf)      = *(device const half4*)(wfp + koff);
+            *(threadgroup half4*)(dstf + 4)  = *(device const half4*)(wfp + koff + 4);
+            *(threadgroup half4*)(dstf + 8)  = *(device const half4*)(wfp + koff + 8);
+            *(threadgroup half4*)(dstf + 12) = *(device const half4*)(wfp + koff + 12);
+            *(threadgroup half4*)(dstg)      = *(device const half4*)(wgp + koff);
+            *(threadgroup half4*)(dstg + 4)  = *(device const half4*)(wgp + koff + 4);
+            *(threadgroup half4*)(dstg + 8)  = *(device const half4*)(wgp + koff + 8);
+            *(threadgroup half4*)(dstg + 12) = *(device const half4*)(wgp + koff + 12);
+        } else {
+            nax_zero_16(hl, sbf + r * 32u);
+            nax_zero_16(hl, sbg + r * 32u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA  = tA.slice(0, 0);
+        auto sBf = tBf.slice(0, 0);
+        auto sBg = tBg.slice(0, 0);
+        mm.run(sA, sBf, cF);
+        mm.run(sA, sBg, cG);
+    }
+
+    #pragma unroll
+    for (uint16_t i = 0; i < cF.get_capacity(); ++i) {
+        if (cF.is_valid_element(i)) {
+            cF[i] = 1.0f - tanh(cF[i]);
+            cG[i] = tanh(cG[i]);
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto tC = tensor(sc, dextents<int32_t, 2>(64, 64));
+        auto sC = tC.slice(0, 0);
+        cF.store(sC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float f_vals[32];
+    #pragma unroll
+    for (uint j = 0; j < 32u; ++j) {
+        f_vals[j] = sc[tid + j * 128u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        auto tC = tensor(sc, dextents<int32_t, 2>(64, 64));
+        auto sC = tC.slice(0, 0);
+        cG.store(sC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    #pragma unroll
+    for (uint j = 0; j < 32u; ++j) {
+        uint i = tid + j * 128u;
+        uint lb = i >> 6, ln = i & 63u;
+        uint gb = b0 + lb, gn = n0 + ln;
+        if (gb < B && gn < dim) {
+            ulong off = (ulong)gb * dim + gn;
+            out[off] = f_vals[j] * h[off] + sc[i] * msg[off];
+        }
+    }
+}
 #endif /* INKLING_HAS_NAX */

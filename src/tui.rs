@@ -1007,6 +1007,93 @@ pub fn subagents_signpost(labels: &[&str]) -> String {
     format!("[sub-agents: {} — ← for agents]", labels.join(", "))
 }
 
+/// Metadata for one attached image shown in a collapsible [`OutputLog`] media
+/// banner (`▸ 📎 1 media attached (clipboard, 43 KB, image/png)  (ctrl+o to expand)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaAttachmentInfo {
+    /// Short origin (`"clipboard"` or file basename).
+    pub source: String,
+    /// Raw byte length of the image.
+    pub size_bytes: u64,
+    /// Detected MIME type (e.g. `"image/png"`).
+    pub media_type: String,
+    /// Pixel dimensions when known.
+    pub dimensions: Option<(u32, u32)>,
+    /// Cached file path displayed when expanded.
+    pub path: String,
+}
+
+impl From<&crate::imagepaste::PastedImage> for MediaAttachmentInfo {
+    fn from(img: &crate::imagepaste::PastedImage) -> Self {
+        Self {
+            source: img.source_label(),
+            size_bytes: img.size_bytes,
+            media_type: img.media_type.to_owned(),
+            dimensions: img.dimensions,
+            path: img.path.display().to_string(),
+        }
+    }
+}
+
+/// One collapsible media-attachment summary block embedded in [`OutputLog::lines`].
+#[derive(Debug, Clone)]
+struct AttachmentBlock {
+    /// Range `start..end` in `OutputLog::lines` currently occupied by this block.
+    start: usize,
+    end: usize,
+    items: Vec<MediaAttachmentInfo>,
+    expanded: bool,
+    /// True until the prompt is submitted or cleared, so subsequent pastes
+    /// coalesce into this single banner (`1 media attached` -> `2 media attached`).
+    open: bool,
+}
+
+impl AttachmentBlock {
+    fn render(&self) -> Vec<Line<'static>> {
+        let count = self.items.len();
+        let arrow = if self.expanded {
+            "\u{25be}"
+        } else {
+            "\u{25b8}"
+        };
+        let hint = if self.expanded {
+            "(ctrl+o to collapse)"
+        } else {
+            "(ctrl+o to expand)"
+        };
+        let header = if count == 1 {
+            let item = &self.items[0];
+            format!(
+                "{arrow} \u{1f4ce} 1 media attached ({}, {}, {})  {hint}",
+                item.source,
+                crate::imagepaste::format_size(item.size_bytes),
+                item.media_type,
+            )
+        } else {
+            format!("{arrow} \u{1f4ce} {count} media attached  {hint}")
+        };
+        let mut out = Vec::with_capacity(if self.expanded { 1 + count } else { 1 });
+        out.push(Line::from(Span::raw(header)));
+        if self.expanded {
+            for (i, item) in self.items.iter().enumerate() {
+                let dims = item
+                    .dimensions
+                    .map_or(String::new(), |(w, h)| format!(", {w}x{h}"));
+                let detail = format!(
+                    "  #{} {} ({}, {}{dims}) \u{2014} {}",
+                    i + 1,
+                    item.source,
+                    crate::imagepaste::format_size(item.size_bytes),
+                    item.media_type,
+                    item.path,
+                );
+                out.push(Line::from(Span::styled(detail, think_style())));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct OutputLog {
     lines: Vec<Line<'static>>,
@@ -1021,6 +1108,8 @@ pub struct OutputLog {
     /// columns of its header's `⧉ copy` control, so a click on that control
     /// copies the block verbatim. Rebuilt alongside `lines` in `md_render`.
     code_blocks: Vec<CodeBlockRegion>,
+    /// Collapsible media-attachment summary blocks embedded in `lines`.
+    attachment_blocks: Vec<AttachmentBlock>,
     current: Vec<Span<'static>>,
     /// Raw markdown of the visible segment currently streaming, plus the
     /// index in `lines` where its rendered form starts. Re-rendered whole on
@@ -1169,6 +1258,7 @@ impl OutputLog {
         let width = markdown_width();
         let regions = render_markdown_at(&mut self.lines, start, &md_buf, width);
         self.md_segments.retain(|s| s.end <= start);
+        self.attachment_blocks.retain(|b| b.end <= start);
         self.md_segments
             .push(MdSegment::new(start, self.lines.len(), &md_buf, width));
         self.md_buf = md_buf;
@@ -1292,6 +1382,7 @@ impl OutputLog {
         self.lines.pop();
         let len = self.lines.len();
         self.md_segments.retain(|s| s.end <= len);
+        self.attachment_blocks.retain(|b| b.end <= len);
     }
 
     /// Drops the transient live preview line if one is the last committed line.
@@ -1345,9 +1436,117 @@ impl OutputLog {
         self.lines.truncate(len);
         self.code_blocks.retain(|r| r.header < len);
         self.md_segments.retain(|s| s.end <= len);
+        self.attachment_blocks.retain(|b| b.end <= len);
         // A rollback may have discarded the transient preview line; forget it
         // so a later update does not pop an unrelated line.
         self.preview_open = false;
+    }
+
+    /// Appends `info` to the currently open media-attachment banner (updating
+    /// it in place so `1 media attached (...)` becomes `2 media attached`), or
+    /// pushes a new collapsed banner if none is open.
+    pub fn push_media_attachment(&mut self, info: MediaAttachmentInfo) {
+        self.retire_preview();
+        self.md_close();
+        self.end_line();
+        if let Some(idx) = self.attachment_blocks.iter().rposition(|b| b.open) {
+            self.attachment_blocks[idx].items.push(info);
+            self.splice_attachment_block(idx);
+        } else {
+            let start = self.lines.len();
+            let block = AttachmentBlock {
+                start,
+                end: start,
+                items: vec![info],
+                expanded: false,
+                open: true,
+            };
+            self.attachment_blocks.push(block);
+            let idx = self.attachment_blocks.len() - 1;
+            self.splice_attachment_block(idx);
+        }
+    }
+
+    /// Marks any open media-attachment banner as closed (submitted), keeping
+    /// it in the scrollback so `ctrl+o` can still expand or collapse it while
+    /// future pastes start a fresh banner.
+    pub fn close_media_attachments(&mut self) {
+        for block in &mut self.attachment_blocks {
+            block.open = false;
+        }
+    }
+
+    /// Removes the currently open media-attachment banner (when pending
+    /// attachments are cleared before submitting).
+    pub fn remove_open_media_attachments(&mut self) {
+        let Some(idx) = self.attachment_blocks.iter().rposition(|b| b.open) else {
+            return;
+        };
+        let block = self.attachment_blocks.remove(idx);
+        self.replace_line_range(block.start, block.end, Vec::new(), idx);
+    }
+
+    /// Toggles the expanded/collapsed state of the most recent media-attachment
+    /// banner in the log (`ctrl+o`). Returns `true` if a banner was toggled.
+    pub fn toggle_media_attachments(&mut self) -> bool {
+        let Some(idx) = self.attachment_blocks.len().checked_sub(1) else {
+            return false;
+        };
+        self.attachment_blocks[idx].expanded = !self.attachment_blocks[idx].expanded;
+        self.splice_attachment_block(idx);
+        true
+    }
+
+    fn splice_attachment_block(&mut self, idx: usize) {
+        let rendered = self.attachment_blocks[idx].render();
+        let start = self.attachment_blocks[idx].start;
+        let end = self.attachment_blocks[idx].end;
+        let new_end = start + rendered.len();
+        self.attachment_blocks[idx].end = new_end;
+        self.replace_line_range(start, end, rendered, idx + 1);
+    }
+
+    fn replace_line_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: Vec<Line<'static>>,
+        shift_blocks_from: usize,
+    ) {
+        let old_len = end - start;
+        let new_len = replacement.len();
+        self.invalidate_rows_from(start);
+        self.lines.splice(start..end, replacement);
+        if new_len == old_len {
+            return;
+        }
+        let shift = |pos: usize| -> usize {
+            if new_len >= old_len {
+                pos + (new_len - old_len)
+            } else {
+                pos - (old_len - new_len)
+            }
+        };
+        for block in &mut self.attachment_blocks[shift_blocks_from..] {
+            block.start = shift(block.start);
+            block.end = shift(block.end);
+        }
+        for cb in &mut self.code_blocks {
+            if cb.header >= end {
+                cb.header = shift(cb.header);
+            }
+        }
+        for seg in &mut self.md_segments {
+            if seg.start >= end {
+                seg.start = shift(seg.start);
+                seg.end = shift(seg.end);
+            }
+        }
+        if let Some(md_start) = &mut self.md_start
+            && *md_start >= end
+        {
+            *md_start = shift(*md_start);
+        }
     }
 
     /// Drops every line, code block, and in-flight streaming state, returning
@@ -11785,5 +11984,91 @@ mod diff_highlight_tests {
         a.remove(0);
         b.remove(0);
         assert_eq!(a, b);
+    }
+
+    fn sample_media(source: &str, size_bytes: u64, path: &str) -> crate::tui::MediaAttachmentInfo {
+        crate::tui::MediaAttachmentInfo {
+            source: source.to_owned(),
+            size_bytes,
+            media_type: "image/png".to_owned(),
+            dimensions: Some((472, 458)),
+            path: path.to_owned(),
+        }
+    }
+
+    #[test]
+    fn media_attachment_banner_formats_single_and_multiple_and_toggles() {
+        use crate::tui::{OutputLog, line_text};
+        let mut log = OutputLog::new();
+        log.push_media_attachment(sample_media("clipboard", 43 * 1024, "/tmp/cache/aaa.png"));
+        assert_eq!(log.lines.len(), 1);
+        assert_eq!(
+            line_text(&log.lines[0]),
+            "▸ 📎 1 media attached (clipboard, 43 KB, image/png)  (ctrl+o to expand)"
+        );
+
+        // Expanding shows the header with ▾ + collapse hint and one detail row.
+        assert!(log.toggle_media_attachments());
+        assert_eq!(log.lines.len(), 2);
+        assert_eq!(
+            line_text(&log.lines[0]),
+            "▾ 📎 1 media attached (clipboard, 43 KB, image/png)  (ctrl+o to collapse)"
+        );
+        assert!(line_text(&log.lines[1]).contains("/tmp/cache/aaa.png"));
+        assert!(line_text(&log.lines[1]).contains("472x458"));
+
+        // Collapsing restores the single line.
+        assert!(log.toggle_media_attachments());
+        assert_eq!(log.lines.len(), 1);
+        assert_eq!(
+            line_text(&log.lines[0]),
+            "▸ 📎 1 media attached (clipboard, 43 KB, image/png)  (ctrl+o to expand)"
+        );
+
+        // A second paste coalesces into the same open banner.
+        log.push_media_attachment(sample_media("shot.png", 128 * 1024, "/tmp/cache/bbb.png"));
+        assert_eq!(log.lines.len(), 1);
+        assert_eq!(
+            line_text(&log.lines[0]),
+            "▸ 📎 2 media attached  (ctrl+o to expand)"
+        );
+
+        // Expanding 2 attachments shows both detail lines.
+        assert!(log.toggle_media_attachments());
+        assert_eq!(log.lines.len(), 3);
+        assert_eq!(
+            line_text(&log.lines[0]),
+            "▾ 📎 2 media attached  (ctrl+o to collapse)"
+        );
+        assert!(line_text(&log.lines[1]).contains("#1 clipboard"));
+        assert!(line_text(&log.lines[2]).contains("#2 shot.png"));
+    }
+
+    #[test]
+    fn media_attachment_close_and_remove_and_shift_subsequent_lines() {
+        use crate::tui::{OutputLog, line_text};
+        let mut log = OutputLog::new();
+        log.push_media_attachment(sample_media("clipboard", 43 * 1024, "/tmp/a.png"));
+        log.close_media_attachments();
+        log.push_plain("after");
+        assert_eq!(log.lines.len(), 2);
+
+        // Toggling a closed banner still works and preserves lines after it.
+        assert!(log.toggle_media_attachments());
+        assert_eq!(log.lines.len(), 3);
+        assert_eq!(line_text(&log.lines[2]), "after");
+
+        // A new paste starts a fresh banner rather than merging into the closed one.
+        log.push_media_attachment(sample_media("photo.png", 10 * 1024, "/tmp/b.png"));
+        assert_eq!(log.lines.len(), 4);
+        assert_eq!(
+            line_text(&log.lines[3]),
+            "▸ 📎 1 media attached (photo.png, 10 KB, image/png)  (ctrl+o to expand)"
+        );
+
+        // Removing the open banner drops only the newly opened one.
+        log.remove_open_media_attachments();
+        assert_eq!(log.lines.len(), 3);
+        assert_eq!(line_text(&log.lines[2]), "after");
     }
 }

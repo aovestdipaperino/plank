@@ -26,18 +26,50 @@ pub struct PastedImage {
     pub dimensions: Option<(u32, u32)>,
     /// MIME type detected from magic bytes.
     pub media_type: &'static str,
+    /// Size of the raw image bytes.
+    pub size_bytes: u64,
     /// Original file path for path/drag pastes; `None` for clipboard images.
     pub source_path: Option<PathBuf>,
 }
 
 impl PastedImage {
-    /// One-line description used for the attachment echo and the message text.
+    /// One-line description used for the message text.
     #[must_use]
     pub fn describe(&self) -> String {
         let dims = self
             .dimensions
             .map_or(String::new(), |(w, h)| format!(", {w}x{h}"));
         format!("{} ({}{dims})", self.path.display(), self.media_type)
+    }
+
+    /// Short origin label for the TUI attachment banner: `"clipboard"` for
+    /// clipboard pastes, or the file's basename for dragged/pasted paths.
+    #[must_use]
+    pub fn source_label(&self) -> String {
+        match &self.source_path {
+            None => "clipboard".to_owned(),
+            Some(p) => p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+        }
+    }
+}
+
+/// Compact human-readable byte size for the media attachment banner
+/// (`43 KB`, `1.2 MB`, `512 B`).
+#[must_use]
+pub fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = 1024 * KB;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < MB {
+        format!("{} KB", (bytes + KB / 2) / KB)
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let mb = bytes as f64 / MB as f64;
+        format!("{mb:.1} MB")
     }
 }
 
@@ -186,6 +218,7 @@ fn process_and_store(bytes: &[u8], source_path: Option<PathBuf>) -> Option<Paste
         path,
         dimensions,
         media_type,
+        size_bytes: bytes.len() as u64,
         source_path,
     })
 }

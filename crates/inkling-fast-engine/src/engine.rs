@@ -14,7 +14,7 @@ pub const D_REL: usize = 16;
 pub const REL_DIM: usize = N_HEADS * D_REL; // 384
 pub const REL_EXTENT: usize = 1024;
 pub const SLIDING_WINDOW: usize = 1024;
-pub const SLIDING_KV_CAP: usize = 1536; // > 1024 + 512 so batched prefill & verify never clobber in-window KV!
+pub const SLIDING_KV_CAP: usize = 2048; // >= 1024 + 1024 (power-of-two) so batched prefill & verify never clobber in-window KV!
 pub const INTER: usize = 1152;
 pub const N_EXPERTS: usize = 128;
 pub const TOP_K: usize = 8;
@@ -164,8 +164,15 @@ struct Pipelines {
     f16_matmul_batch: Pipeline,
     short_conv_static_batch: Pipeline,
     short_conv_dynamic_batch: Pipeline,
+    short_conv_static_par: Pipeline,
+    short_conv_dynamic_par: Pipeline,
+    short_conv_state_update: Pipeline,
+    f32_matmul_mma: Pipeline,
+    f16_matmul_mma: Pipeline,
+    loop_gate_apply_mma_f16: Pipeline,
     clip_qkr_vnorm_kv_batch: Pipeline,
     inkling2_attn_prefill_batch: Pipeline,
+    inkling2_attn_prefill_gqa: Pipeline,
     loop_gate_prepare_batch: Pipeline,
     loop_gate_apply_batch_f16: Pipeline,
     moe_route_top8_batch: Pipeline,
@@ -215,56 +222,59 @@ struct Pipelines {
     moe_down_nax_q4_0: Option<Pipeline>,
     moe_gate_up_situ_nax_iq4_nl: Option<Pipeline>,
     moe_down_nax_iq4_nl: Option<Pipeline>,
+    f32_matmul_nax: Option<Pipeline>,
+    f16_matmul_nax: Option<Pipeline>,
+    loop_gate_apply_nax_f16: Option<Pipeline>,
 }
 
 struct PrefillScratch {
-    token_ids: Buffer,    // [B] u32 (shared)
-    h: Buffer,            // [B, D]
-    normed: Buffer,       // [B, D]
-    blocks: Buffer,       // [6, B, D]
-    loop_in: Buffer,      // [B, D]
-    bank: Buffer,         // [3, B, D]
-    bank_partial: Buffer, // [B, D]
-    messages: Buffer,     // [4, B, D]
-    attn_in: Buffer,      // [3, B, D]
-    qkv_normed: Buffer,   // [3, B, D]
-    gate_both: Buffer,    // [B, 2*D]
-    gate_st: Buffer,      // [B, 64]
-    gate_tmp: Buffer,     // [B, D]
-    q: Buffer,            // [B, Q_DIM]
-    k: Buffer,            // [B, KV_DIM]
-    v: Buffer,            // [B, KV_DIM]
-    k_conved: Buffer,     // [B, KV_DIM]
-    v_conved: Buffer,     // [B, KV_DIM]
-    k_dyn: Buffer,        // [B, 32]
-    v_dyn: Buffer,        // [B, 32]
-    r: Buffer,            // [B, REL_DIM]
-    gate: Buffer,         // [B, Q_DIM]
-    sinks: Buffer,        // [B, N_HEADS]
-    attn_out: Buffer,     // [B, Q_DIM]
-    o_proj: Buffer,       // [B, D]
-    o_conved: Buffer,     // [B, D]
-    residual: Buffer,     // [B, D]
-    res_normed: Buffer,   // [B, D]
-    mlp_in: Buffer,       // [B, D]
-    mlp_normed: Buffer,   // [B, D]
-    router_logits: Buffer,// [B, 128]
-    top_idx: Buffer,      // [B, 8]
-    top_weights: Buffer,  // [B, 8]
-    moe_act: Buffer,      // [B, 8, INTER]
-    moe_out: Buffer,      // [B, D]
-    mlp_conved: Buffer,   // [B, D]
-    exp_counts: Buffer,   // [128] u32
-    exp_offsets: Buffer,  // [128] u32
-    sorted_tokens: Buffer,// [B * 8] u32
-    sorted_kslots: Buffer,// [B * 8] u32
-    sorted_weights: Buffer,// [B * 8] f32
-    moe_partials: Buffer, // [B, 8, D] f32
-    verify_logits: Buffer,// [8, VOCAB_UNPADDED] f32
-    verify_tokens: Buffer,// [8] u32 (shared!)
-    verify_part_o: Buffer,// [8, 24, 16, 128] f32
-    verify_part_m: Buffer,// [8, 24, 16] f32
-    verify_part_l: Buffer,// [8, 24, 16] f32
+    token_ids: Buffer,      // [B] u32 (shared)
+    h: Buffer,              // [B, D]
+    normed: Buffer,         // [B, D]
+    blocks: Buffer,         // [6, B, D]
+    loop_in: Buffer,        // [B, D]
+    bank: Buffer,           // [3, B, D]
+    bank_partial: Buffer,   // [B, D]
+    messages: Buffer,       // [4, B, D]
+    attn_in: Buffer,        // [3, B, D]
+    qkv_normed: Buffer,     // [3, B, D]
+    gate_both: Buffer,      // [B, 2*D]
+    gate_st: Buffer,        // [B, 64]
+    gate_tmp: Buffer,       // [B, D]
+    q: Buffer,              // [B, Q_DIM]
+    k: Buffer,              // [B, KV_DIM]
+    v: Buffer,              // [B, KV_DIM]
+    k_conved: Buffer,       // [B, KV_DIM]
+    v_conved: Buffer,       // [B, KV_DIM]
+    k_dyn: Buffer,          // [B, 32]
+    v_dyn: Buffer,          // [B, 32]
+    r: Buffer,              // [B, REL_DIM]
+    gate: Buffer,           // [B, Q_DIM]
+    sinks: Buffer,          // [B, N_HEADS]
+    attn_out: Buffer,       // [B, Q_DIM]
+    o_proj: Buffer,         // [B, D]
+    o_conved: Buffer,       // [B, D]
+    residual: Buffer,       // [B, D]
+    res_normed: Buffer,     // [B, D]
+    mlp_in: Buffer,         // [B, D]
+    mlp_normed: Buffer,     // [B, D]
+    router_logits: Buffer,  // [B, 128]
+    top_idx: Buffer,        // [B, 8]
+    top_weights: Buffer,    // [B, 8]
+    moe_act: Buffer,        // [B, 8, INTER]
+    moe_out: Buffer,        // [B, D]
+    mlp_conved: Buffer,     // [B, D]
+    exp_counts: Buffer,     // [128] u32
+    exp_offsets: Buffer,    // [128] u32
+    sorted_tokens: Buffer,  // [B * 8] u32
+    sorted_kslots: Buffer,  // [B * 8] u32
+    sorted_weights: Buffer, // [B * 8] f32
+    moe_partials: Buffer,   // [B, 8, D] f32
+    verify_logits: Buffer,  // [8, VOCAB_UNPADDED] f32
+    verify_tokens: Buffer,  // [8] u32 (shared!)
+    verify_part_o: Buffer,  // [8, 24, 16, 128] f32
+    verify_part_m: Buffer,  // [8, 24, 16] f32
+    verify_part_l: Buffer,  // [8, 24, 16] f32
 }
 
 struct VisitCache {
@@ -283,47 +293,47 @@ struct VisitCache {
 }
 
 struct Scratch {
-    h: Buffer,            // [D] f32
-    normed: Buffer,       // [D] f32
-    blocks: Buffer,       // [8, D] f32
-    loop_in: Buffer,      // [D] f32
-    bank: Buffer,         // [4, D] f32
-    bank_partial: Buffer, // [D] f32
-    messages: Buffer,     // [4, D] f32
-    attn_in: Buffer,      // [3, D] f32
-    qkv_normed: Buffer,   // [3, D] f32
-    gate_both: Buffer,    // [3, 2*D] f32
-    gate_st: Buffer,      // [3, 64] f32
-    gate_tmp: Buffer,     // [3, D] f32
-    q: Buffer,            // [Q_DIM] f32
-    k: Buffer,            // [KV_DIM] f32
-    v: Buffer,            // [KV_DIM] f32
-    k_conved: Buffer,     // [KV_DIM] f32
-    v_conved: Buffer,     // [KV_DIM] f32
-    k_dyn: Buffer,        // [32] f32
-    v_dyn: Buffer,        // [32] f32
-    r: Buffer,            // [REL_DIM] f32
-    gate: Buffer,         // [Q_DIM] f32
-    sinks: Buffer,        // [N_HEADS] f32
-    attn_out: Buffer,     // [Q_DIM] f32
+    h: Buffer,                // [D] f32
+    normed: Buffer,           // [D] f32
+    blocks: Buffer,           // [8, D] f32
+    loop_in: Buffer,          // [D] f32
+    bank: Buffer,             // [4, D] f32
+    bank_partial: Buffer,     // [D] f32
+    messages: Buffer,         // [4, D] f32
+    attn_in: Buffer,          // [3, D] f32
+    qkv_normed: Buffer,       // [3, D] f32
+    gate_both: Buffer,        // [3, 2*D] f32
+    gate_st: Buffer,          // [3, 64] f32
+    gate_tmp: Buffer,         // [3, D] f32
+    q: Buffer,                // [Q_DIM] f32
+    k: Buffer,                // [KV_DIM] f32
+    v: Buffer,                // [KV_DIM] f32
+    k_conved: Buffer,         // [KV_DIM] f32
+    v_conved: Buffer,         // [KV_DIM] f32
+    k_dyn: Buffer,            // [32] f32
+    v_dyn: Buffer,            // [32] f32
+    r: Buffer,                // [REL_DIM] f32
+    gate: Buffer,             // [Q_DIM] f32
+    sinks: Buffer,            // [N_HEADS] f32
+    attn_out: Buffer,         // [Q_DIM] f32
     attn_partial_out: Buffer, // [24, 16, 128] f32
     attn_partial_ml: Buffer,  // [24, 16, 2] f32
-    o_proj: Buffer,       // [D] f32
-    o_conved: Buffer,     // [D] f32
-    residual: Buffer,     // [D] f32
-    res_normed: Buffer,   // [D] f32
-    mlp_in: Buffer,       // [D] f32
-    mlp_normed: Buffer,   // [D] f32
-    router_logits: Buffer,// [128] f32
-    top_idx: Buffer,      // [8] u32
-    top_weights: Buffer,  // [8] f32
-    moe_act: Buffer,      // [8, INTER] f32
-    moe_out: Buffer,      // [D] f32
-    mlp_conved: Buffer,   // [D] f32
-    logits: Buffer,       // [VOCAB_PADDED] f32
-    argmax_val: Buffer,   // [256] f32
-    argmax_idx: Buffer,   // [256] u32
-    out_token: Buffer,    // [1] u32 (shared!)
+    o_proj: Buffer,           // [D] f32
+    o_conved: Buffer,         // [D] f32
+    residual: Buffer,         // [D] f32
+    res_normed: Buffer,       // [D] f32
+    mlp_in: Buffer,           // [D] f32
+    mlp_normed: Buffer,       // [D] f32
+    router_logits: Buffer,    // [128] f32
+    top_idx: Buffer,          // [8] u32
+    top_weights: Buffer,      // [8] f32
+    moe_act: Buffer,          // [8, INTER] f32
+    moe_out: Buffer,          // [D] f32
+    mlp_conved: Buffer,       // [D] f32
+    logits: Buffer,           // [VOCAB_PADDED] f32
+    argmax_val: Buffer,       // [256] f32
+    argmax_idx: Buffer,       // [256] u32
+    out_token: Buffer,        // [1] u32 (shared!)
 }
 
 pub struct Inkling2Engine {
@@ -372,7 +382,9 @@ fn f32_to_f16_bits(v: f32) -> u16 {
     let rounded = frac + 0x1000;
     if (rounded & 0x800000) != 0 {
         let e = new_exp + 1;
-        if e >= 31 { return sign | 0x7c00; }
+        if e >= 31 {
+            return sign | 0x7c00;
+        }
         return sign | ((e as u16) << 10);
     }
     sign | ((new_exp as u16) << 10) | ((rounded >> 13) as u16)
@@ -464,8 +476,15 @@ impl Inkling2Engine {
             f16_matmul_batch: device.pipeline("f16_matmul_batch")?,
             short_conv_static_batch: device.pipeline("short_conv_static_batch")?,
             short_conv_dynamic_batch: device.pipeline("short_conv_dynamic_batch")?,
+            short_conv_static_par: device.pipeline("short_conv_static_par")?,
+            short_conv_dynamic_par: device.pipeline("short_conv_dynamic_par")?,
+            short_conv_state_update: device.pipeline("short_conv_state_update")?,
+            f32_matmul_mma: device.pipeline("f32_matmul_mma")?,
+            f16_matmul_mma: device.pipeline("f16_matmul_mma")?,
+            loop_gate_apply_mma_f16: device.pipeline("loop_gate_apply_mma_f16")?,
             clip_qkr_vnorm_kv_batch: device.pipeline("clip_qkr_vnorm_kv_batch")?,
             inkling2_attn_prefill_batch: device.pipeline("inkling2_attn_prefill_batch")?,
+            inkling2_attn_prefill_gqa: device.pipeline("inkling2_attn_prefill_gqa")?,
             loop_gate_prepare_batch: device.pipeline("loop_gate_prepare_batch")?,
             loop_gate_apply_batch_f16: device.pipeline("loop_gate_apply_batch_f16")?,
             moe_route_top8_batch: device.pipeline("moe_route_top8_batch")?,
@@ -506,14 +525,61 @@ impl Inkling2Engine {
             moe_down_grouped_iq4_nl: device.pipeline("moe_down_grouped_iq4_nl")?,
             moe_gate_up_situ_mma_iq4_nl: device.pipeline("moe_gate_up_situ_mma_iq4_nl")?,
             moe_down_mma_iq4_nl: device.pipeline("moe_down_mma_iq4_nl")?,
-            q8_0_matmul_nax: if device.has_nax() { device.pipeline("q8_0_matmul_nax").ok() } else { None },
-            q4_0_matmul_nax: if device.has_nax() { device.pipeline("q4_0_matmul_nax").ok() } else { None },
-            moe_gate_up_situ_nax: if device.has_nax() { device.pipeline("moe_gate_up_situ_nax").ok() } else { None },
-            moe_down_nax: if device.has_nax() { device.pipeline("moe_down_nax").ok() } else { None },
-            moe_gate_up_situ_nax_q4_0: if device.has_nax() { device.pipeline("moe_gate_up_situ_nax_q4_0").ok() } else { None },
-            moe_down_nax_q4_0: if device.has_nax() { device.pipeline("moe_down_nax_q4_0").ok() } else { None },
-            moe_gate_up_situ_nax_iq4_nl: if device.has_nax() { device.pipeline("moe_gate_up_situ_nax_iq4_nl").ok() } else { None },
-            moe_down_nax_iq4_nl: if device.has_nax() { device.pipeline("moe_down_nax_iq4_nl").ok() } else { None },
+            q8_0_matmul_nax: if device.has_nax() {
+                device.pipeline("q8_0_matmul_nax").ok()
+            } else {
+                None
+            },
+            q4_0_matmul_nax: if device.has_nax() {
+                device.pipeline("q4_0_matmul_nax").ok()
+            } else {
+                None
+            },
+            moe_gate_up_situ_nax: if device.has_nax() {
+                device.pipeline("moe_gate_up_situ_nax").ok()
+            } else {
+                None
+            },
+            moe_down_nax: if device.has_nax() {
+                device.pipeline("moe_down_nax").ok()
+            } else {
+                None
+            },
+            moe_gate_up_situ_nax_q4_0: if device.has_nax() {
+                device.pipeline("moe_gate_up_situ_nax_q4_0").ok()
+            } else {
+                None
+            },
+            moe_down_nax_q4_0: if device.has_nax() {
+                device.pipeline("moe_down_nax_q4_0").ok()
+            } else {
+                None
+            },
+            moe_gate_up_situ_nax_iq4_nl: if device.has_nax() {
+                device.pipeline("moe_gate_up_situ_nax_iq4_nl").ok()
+            } else {
+                None
+            },
+            moe_down_nax_iq4_nl: if device.has_nax() {
+                device.pipeline("moe_down_nax_iq4_nl").ok()
+            } else {
+                None
+            },
+            f32_matmul_nax: if device.has_nax() {
+                device.pipeline("f32_matmul_nax").ok()
+            } else {
+                None
+            },
+            f16_matmul_nax: if device.has_nax() {
+                device.pipeline("f16_matmul_nax").ok()
+            } else {
+                None
+            },
+            loop_gate_apply_nax_f16: if device.has_nax() {
+                device.pipeline("loop_gate_apply_nax_f16").ok()
+            } else {
+                None
+            },
         };
 
         let token_embd = tref(&gguf, "token_embd.weight")?;
@@ -525,7 +591,11 @@ impl Inkling2Engine {
         // Allocate F16 buffer for 12 looped layers' controller weights:
         // per layer: 4 * (4608*64 + 64*2304 + 64*2304) = 4 * 589,824 = 2,359,296 elems -> 4,718,592 bytes
         // 12 layers -> 56,623,104 bytes (~54 MiB)
-        let loop_f16_bytes = if config.loop_f16 { 12 * 4 * (2 * D * GATE_RANK + 2 * GATE_RANK * D) * 2 } else { 64 };
+        let loop_f16_bytes = if config.loop_f16 {
+            12 * 4 * (2 * D * GATE_RANK + 2 * GATE_RANK * D) * 2
+        } else {
+            64
+        };
         let loop_f16_buf = device.new_shared_buffer(loop_f16_bytes);
         let mut loop_f16_cursor: usize = 0;
 
@@ -651,7 +721,11 @@ impl Inkling2Engine {
         for v in 0..N_VISITS {
             let (l, _) = visit_map(v);
             let is_sliding = !layers[l].is_global;
-            let cap = if is_sliding { SLIDING_KV_CAP } else { config.max_ctx };
+            let cap = if is_sliding {
+                SLIDING_KV_CAP
+            } else {
+                config.max_ctx
+            };
             let kv_bytes = cap * KV_DIM * 2; // half
             caches.push(VisitCache {
                 is_sliding,
@@ -1001,14 +1075,7 @@ impl Inkling2Engine {
     }
 
     #[inline]
-    fn enc_vec_add(
-        &self,
-        enc: &ComputeEncoder,
-        a: &Buffer,
-        b: &Buffer,
-        out: &Buffer,
-        n: u32,
-    ) {
+    fn enc_vec_add(&self, enc: &ComputeEncoder, a: &Buffer, b: &Buffer, out: &Buffer, n: u32) {
         enc.set_pipeline(&self.pipelines.vec_add);
         enc.set_buffer(0, a, 0);
         enc.set_buffer(1, b, 0);
@@ -1069,26 +1136,70 @@ impl Inkling2Engine {
             timed!(t_attn_res, |enc: &ComputeEncoder| {
                 if l == LOOP_START {
                     if pass == 0 {
-                        self.enc_vec_copy(enc, &self.scratch.h, 0, &self.scratch.loop_in, 0, D as u32);
+                        self.enc_vec_copy(
+                            enc,
+                            &self.scratch.h,
+                            0,
+                            &self.scratch.loop_in,
+                            0,
+                            D as u32,
+                        );
                         loop_n_blocks = n_blocks;
                     } else {
                         n_bank = n_blocks - (loop_n_blocks + 1);
                         for bi in 0..n_bank {
-                            self.enc_vec_copy(enc, &self.scratch.blocks, (loop_n_blocks + 1 + bi) * D * 4, &self.scratch.bank, bi * D * 4, D as u32);
+                            self.enc_vec_copy(
+                                enc,
+                                &self.scratch.blocks,
+                                (loop_n_blocks + 1 + bi) * D * 4,
+                                &self.scratch.bank,
+                                bi * D * 4,
+                                D as u32,
+                            );
                         }
-                        self.enc_rms_norm(enc, &self.scratch.h, 0, None, &self.scratch.bank_partial, 0);
-                        self.enc_vec_copy(enc, &self.scratch.loop_in, 0, &self.scratch.h, 0, D as u32);
+                        self.enc_rms_norm(
+                            enc,
+                            &self.scratch.h,
+                            0,
+                            None,
+                            &self.scratch.bank_partial,
+                            0,
+                        );
+                        self.enc_vec_copy(
+                            enc,
+                            &self.scratch.loop_in,
+                            0,
+                            &self.scratch.h,
+                            0,
+                            D as u32,
+                        );
                         n_blocks = loop_n_blocks;
                     }
                 }
                 self.enc_rms_norm(enc, &self.scratch.h, 0, None, &self.scratch.normed, 0);
                 if messaged {
                     let lw = layer.loop_w.as_ref().unwrap();
-                    self.enc_depth_attn(enc, &self.scratch.bank, &self.scratch.bank_partial, lw.msg_query, &self.scratch.messages, n_bank as u32, 4);
+                    self.enc_depth_attn(
+                        enc,
+                        &self.scratch.bank,
+                        &self.scratch.bank_partial,
+                        lw.msg_query,
+                        &self.scratch.messages,
+                        n_bank as u32,
+                        4,
+                    );
                 }
                 if let Some(aq) = layer.attn_res_query {
                     let nq = if layer.is_global { 3 } else { 1 };
-                    self.enc_depth_attn(enc, &self.scratch.blocks, &self.scratch.normed, aq, &self.scratch.attn_in, n_blocks as u32, nq);
+                    self.enc_depth_attn(
+                        enc,
+                        &self.scratch.blocks,
+                        &self.scratch.normed,
+                        aq,
+                        &self.scratch.attn_in,
+                        n_blocks as u32,
+                        nq,
+                    );
                 } else {
                     self.enc_vec_copy(enc, &self.scratch.h, 0, &self.scratch.attn_in, 0, D as u32);
                 }
@@ -1096,16 +1207,46 @@ impl Inkling2Engine {
 
             timed!(t_loop_gate, |enc: &ComputeEncoder| {
                 if !qkv_distinct {
-                    self.enc_rms_norm(enc, &self.scratch.attn_in, 0, Some(layer.in_norm[0]), &self.scratch.qkv_normed, 0);
+                    self.enc_rms_norm(
+                        enc,
+                        &self.scratch.attn_in,
+                        0,
+                        Some(layer.in_norm[0]),
+                        &self.scratch.qkv_normed,
+                        0,
+                    );
                 } else {
                     for i in 0..3 {
                         let src_off = if layer.is_global { i * D * 4 } else { 0 };
                         if messaged {
                             let lw = layer.loop_w.as_ref().unwrap();
-                            self.enc_message_gate(enc, lw, i, &self.scratch.attn_in, src_off, i * D * 4, &self.scratch.gate_tmp, 0);
-                            self.enc_rms_norm(enc, &self.scratch.gate_tmp, 0, Some(layer.in_norm[i]), &self.scratch.qkv_normed, i * D * 4);
+                            self.enc_message_gate(
+                                enc,
+                                lw,
+                                i,
+                                &self.scratch.attn_in,
+                                src_off,
+                                i * D * 4,
+                                &self.scratch.gate_tmp,
+                                0,
+                            );
+                            self.enc_rms_norm(
+                                enc,
+                                &self.scratch.gate_tmp,
+                                0,
+                                Some(layer.in_norm[i]),
+                                &self.scratch.qkv_normed,
+                                i * D * 4,
+                            );
                         } else {
-                            self.enc_rms_norm(enc, &self.scratch.attn_in, src_off, Some(layer.in_norm[i]), &self.scratch.qkv_normed, i * D * 4);
+                            self.enc_rms_norm(
+                                enc,
+                                &self.scratch.attn_in,
+                                src_off,
+                                Some(layer.in_norm[i]),
+                                &self.scratch.qkv_normed,
+                                i * D * 4,
+                            );
                         }
                     }
                 }
@@ -1116,90 +1257,320 @@ impl Inkling2Engine {
             let v_in_off = if qkv_distinct { 2 * D * 4 } else { 0 };
 
             timed!(t_qkv_proj, |enc: &ComputeEncoder| {
-                self.enc_q8_matvec(enc, layer.attn_q, &self.scratch.qkv_normed, q_in_off, &self.scratch.q, 0, Q_DIM as u32, D as u32);
-                self.enc_q8_matvec(enc, layer.attn_k, &self.scratch.qkv_normed, k_in_off, &self.scratch.k, 0, KV_DIM as u32, D as u32);
-                self.enc_q8_matvec(enc, layer.attn_v, &self.scratch.qkv_normed, v_in_off, &self.scratch.v, 0, KV_DIM as u32, D as u32);
-                self.enc_q8_matvec(enc, layer.attn_r, &self.scratch.qkv_normed, q_in_off, &self.scratch.r, 0, REL_DIM as u32, D as u32);
-                self.enc_q8_matvec(enc, layer.attn_gate, &self.scratch.qkv_normed, q_in_off, &self.scratch.gate, 0, Q_DIM as u32, D as u32);
-                self.enc_q8_matvec(enc, layer.attn_sink, &self.scratch.qkv_normed, q_in_off, &self.scratch.sinks, 0, N_HEADS as u32, D as u32);
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_q,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.q,
+                    0,
+                    Q_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_k,
+                    &self.scratch.qkv_normed,
+                    k_in_off,
+                    &self.scratch.k,
+                    0,
+                    KV_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_v,
+                    &self.scratch.qkv_normed,
+                    v_in_off,
+                    &self.scratch.v,
+                    0,
+                    KV_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_r,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.r,
+                    0,
+                    REL_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_gate,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.gate,
+                    0,
+                    Q_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_sink,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.sinks,
+                    0,
+                    N_HEADS as u32,
+                    D as u32,
+                );
             });
 
             timed!(t_conv_clip, |enc: &ComputeEncoder| {
                 if !layer.is_global {
                     let c = KV_DIM as u32;
                     enc.set_pipeline(&self.pipelines.short_conv_static);
-                    enc.set_buffer(0, &self.scratch.k, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset); enc.set_buffer(2, &cache.k_conv, 0); enc.set_buffer(3, &self.scratch.k_conved, 0); enc.set_bytes(4, &c);
+                    enc.set_buffer(0, &self.scratch.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &cache.k_conv, 0);
+                    enc.set_buffer(3, &self.scratch.k_conved, 0);
+                    enc.set_bytes(4, &c);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                    enc.set_buffer(0, &self.scratch.v, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset); enc.set_buffer(2, &cache.v_conv, 0); enc.set_buffer(3, &self.scratch.v_conved, 0); enc.set_bytes(4, &c);
+                    enc.set_buffer(0, &self.scratch.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &cache.v_conv, 0);
+                    enc.set_buffer(3, &self.scratch.v_conved, 0);
+                    enc.set_bytes(4, &c);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 } else {
-                    self.enc_q8_matvec(enc, layer.attn_k_conv_proj.unwrap(), &self.scratch.qkv_normed, k_in_off, &self.scratch.k_dyn, 0, 32, D as u32);
-                    self.enc_q8_matvec(enc, layer.attn_v_conv_proj.unwrap(), &self.scratch.qkv_normed, v_in_off, &self.scratch.v_dyn, 0, 32, D as u32);
-                    let c = KV_DIM as u32; let hd = HEAD_DIM as u32;
+                    self.enc_q8_matvec(
+                        enc,
+                        layer.attn_k_conv_proj.unwrap(),
+                        &self.scratch.qkv_normed,
+                        k_in_off,
+                        &self.scratch.k_dyn,
+                        0,
+                        32,
+                        D as u32,
+                    );
+                    self.enc_q8_matvec(
+                        enc,
+                        layer.attn_v_conv_proj.unwrap(),
+                        &self.scratch.qkv_normed,
+                        v_in_off,
+                        &self.scratch.v_dyn,
+                        0,
+                        32,
+                        D as u32,
+                    );
+                    let c = KV_DIM as u32;
+                    let hd = HEAD_DIM as u32;
                     enc.set_pipeline(&self.pipelines.short_conv_dynamic);
-                    enc.set_buffer(0, &self.scratch.k, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset); enc.set_buffer(2, &self.scratch.k_dyn, 0); enc.set_buffer(3, &cache.k_conv, 0); enc.set_buffer(4, &self.scratch.k_conved, 0); enc.set_bytes(5, &c); enc.set_bytes(6, &hd);
+                    enc.set_buffer(0, &self.scratch.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &self.scratch.k_dyn, 0);
+                    enc.set_buffer(3, &cache.k_conv, 0);
+                    enc.set_buffer(4, &self.scratch.k_conved, 0);
+                    enc.set_bytes(5, &c);
+                    enc.set_bytes(6, &hd);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                    enc.set_buffer(0, &self.scratch.v, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset); enc.set_buffer(2, &self.scratch.v_dyn, 0); enc.set_buffer(3, &cache.v_conv, 0); enc.set_buffer(4, &self.scratch.v_conved, 0); enc.set_bytes(5, &c); enc.set_bytes(6, &hd);
+                    enc.set_buffer(0, &self.scratch.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &self.scratch.v_dyn, 0);
+                    enc.set_buffer(3, &cache.v_conv, 0);
+                    enc.set_buffer(4, &self.scratch.v_conved, 0);
+                    enc.set_bytes(5, &c);
+                    enc.set_bytes(6, &hd);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 }
-                let tau: f32 = if layer.is_global { 1.0 + LOG_ALPHA * (((pos + 1) as f32 / LOG_FLOOR).max(1.0)).ln() } else { 1.0 };
-                let hd = HEAD_DIM as u32; let th = QK_CLIP; let hs: u32 = 1; let no_s: u32 = 0; let one: f32 = 1.0; let dr = D_REL as u32; let rth = REL_CLIP;
+                let tau: f32 = if layer.is_global {
+                    1.0 + LOG_ALPHA * (((pos + 1) as f32 / LOG_FLOOR).max(1.0)).ln()
+                } else {
+                    1.0
+                };
+                let hd = HEAD_DIM as u32;
+                let th = QK_CLIP;
+                let hs: u32 = 1;
+                let no_s: u32 = 0;
+                let one: f32 = 1.0;
+                let dr = D_REL as u32;
+                let rth = REL_CLIP;
                 enc.set_pipeline(&self.pipelines.l2_clip_heads);
-                enc.set_buffer(0, &self.scratch.q, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_q_clip.offset); enc.set_bytes(2, &hd); enc.set_bytes(3, &th); enc.set_bytes(4, &tau); enc.set_bytes(5, &hs);
+                enc.set_buffer(0, &self.scratch.q, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.attn_q_clip.offset);
+                enc.set_bytes(2, &hd);
+                enc.set_bytes(3, &th);
+                enc.set_bytes(4, &tau);
+                enc.set_bytes(5, &hs);
                 enc.dispatch_threadgroups((N_HEADS as u32, 1, 1), (128, 1, 1));
-                enc.set_buffer(0, &self.scratch.k_conved, 0); enc.set_buffer(1, &self.weights_buf, 0); enc.set_bytes(2, &hd); enc.set_bytes(3, &th); enc.set_bytes(4, &one); enc.set_bytes(5, &no_s);
+                enc.set_buffer(0, &self.scratch.k_conved, 0);
+                enc.set_buffer(1, &self.weights_buf, 0);
+                enc.set_bytes(2, &hd);
+                enc.set_bytes(3, &th);
+                enc.set_bytes(4, &one);
+                enc.set_bytes(5, &no_s);
                 enc.dispatch_threadgroups((N_KV_HEADS as u32, 1, 1), (128, 1, 1));
-                enc.set_buffer(0, &self.scratch.r, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_rel_clip.offset); enc.set_bytes(2, &dr); enc.set_bytes(3, &rth); enc.set_bytes(4, &tau); enc.set_bytes(5, &hs);
+                enc.set_buffer(0, &self.scratch.r, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.attn_rel_clip.offset);
+                enc.set_bytes(2, &dr);
+                enc.set_bytes(3, &rth);
+                enc.set_bytes(4, &tau);
+                enc.set_bytes(5, &hs);
                 enc.dispatch_threadgroups((N_HEADS as u32, 1, 1), (32, 1, 1));
-                let slot: u32 = if cache.is_sliding { pos % (SLIDING_KV_CAP as u32) } else { pos };
-                let nkv = N_KV_HEADS as u32; let eps = EPS;
+                let slot: u32 = if cache.is_sliding {
+                    pos % (SLIDING_KV_CAP as u32)
+                } else {
+                    pos
+                };
+                let nkv = N_KV_HEADS as u32;
+                let eps = EPS;
                 enc.set_pipeline(&self.pipelines.vnorm_and_kv_append);
-                enc.set_buffer(0, &self.scratch.k_conved, 0); enc.set_buffer(1, &self.scratch.v_conved, 0); enc.set_buffer(2, &cache.k_cache, 0); enc.set_buffer(3, &cache.v_cache, 0); enc.set_bytes(4, &slot); enc.set_bytes(5, &nkv); enc.set_bytes(6, &hd); enc.set_bytes(7, &eps);
+                enc.set_buffer(0, &self.scratch.k_conved, 0);
+                enc.set_buffer(1, &self.scratch.v_conved, 0);
+                enc.set_buffer(2, &cache.k_cache, 0);
+                enc.set_buffer(3, &cache.v_cache, 0);
+                enc.set_bytes(4, &slot);
+                enc.set_bytes(5, &nkv);
+                enc.set_bytes(6, &hd);
+                enc.set_bytes(7, &eps);
                 enc.dispatch_threadgroups((nkv, 1, 1), (128, 1, 1));
             });
 
             timed!(t_attn, |enc: &ComputeEncoder| {
-                let is_sl: u32 = if cache.is_sliding { 1 } else { 0 }; let win = SLIDING_WINDOW as u32; let rext = REL_EXTENT as u32;
+                let is_sl: u32 = if cache.is_sliding { 1 } else { 0 };
+                let win = SLIDING_WINDOW as u32;
+                let rext = REL_EXTENT as u32;
                 enc.set_pipeline(&self.pipelines.inkling2_attn_decode);
-                enc.set_buffer(0, &self.scratch.q, 0); enc.set_buffer(1, &cache.k_cache, 0); enc.set_buffer(2, &cache.v_cache, 0); enc.set_buffer(3, &self.scratch.r, 0); enc.set_buffer(4, &self.weights_buf, layer.attn_rel_bias.offset); enc.set_buffer(5, &self.scratch.sinks, 0); enc.set_buffer(6, &self.scratch.gate, 0); enc.set_buffer(7, &self.scratch.attn_out, 0); enc.set_bytes(8, &pos); enc.set_bytes(9, &is_sl); enc.set_bytes(10, &win); enc.set_bytes(11, &rext);
+                enc.set_buffer(0, &self.scratch.q, 0);
+                enc.set_buffer(1, &cache.k_cache, 0);
+                enc.set_buffer(2, &cache.v_cache, 0);
+                enc.set_buffer(3, &self.scratch.r, 0);
+                enc.set_buffer(4, &self.weights_buf, layer.attn_rel_bias.offset);
+                enc.set_buffer(5, &self.scratch.sinks, 0);
+                enc.set_buffer(6, &self.scratch.gate, 0);
+                enc.set_buffer(7, &self.scratch.attn_out, 0);
+                enc.set_bytes(8, &pos);
+                enc.set_bytes(9, &is_sl);
+                enc.set_bytes(10, &win);
+                enc.set_bytes(11, &rext);
                 let tg = if self.config.attn_v2 { 32 } else { 128 };
                 enc.dispatch_threadgroups((N_HEADS as u32, 1, 1), (tg, 1, 1));
             });
 
             timed!(t_o_proj, |enc: &ComputeEncoder| {
-                self.enc_q8_matvec(enc, layer.attn_o, &self.scratch.attn_out, 0, &self.scratch.o_proj, 0, D as u32, Q_DIM as u32);
+                self.enc_q8_matvec(
+                    enc,
+                    layer.attn_o,
+                    &self.scratch.attn_out,
+                    0,
+                    &self.scratch.o_proj,
+                    0,
+                    D as u32,
+                    Q_DIM as u32,
+                );
                 let c = D as u32;
                 enc.set_pipeline(&self.pipelines.short_conv_static);
-                enc.set_buffer(0, &self.scratch.o_proj, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset); enc.set_buffer(2, &cache.a_conv, 0); enc.set_buffer(3, &self.scratch.o_conved, 0); enc.set_bytes(4, &c);
+                enc.set_buffer(0, &self.scratch.o_proj, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset);
+                enc.set_buffer(2, &cache.a_conv, 0);
+                enc.set_buffer(3, &self.scratch.o_conved, 0);
+                enc.set_bytes(4, &c);
                 enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 if layer.is_boundary {
-                    self.enc_vec_copy(enc, &self.scratch.normed, 0, &self.scratch.blocks, n_blocks * D * 4, D as u32);
+                    self.enc_vec_copy(
+                        enc,
+                        &self.scratch.normed,
+                        0,
+                        &self.scratch.blocks,
+                        n_blocks * D * 4,
+                        D as u32,
+                    );
                     n_blocks += 1;
-                    self.enc_vec_copy(enc, &self.scratch.o_conved, 0, &self.scratch.residual, 0, D as u32);
+                    self.enc_vec_copy(
+                        enc,
+                        &self.scratch.o_conved,
+                        0,
+                        &self.scratch.residual,
+                        0,
+                        D as u32,
+                    );
                 } else {
-                    self.enc_vec_add(enc, &self.scratch.h, &self.scratch.o_conved, &self.scratch.residual, D as u32);
+                    self.enc_vec_add(
+                        enc,
+                        &self.scratch.h,
+                        &self.scratch.o_conved,
+                        &self.scratch.residual,
+                        D as u32,
+                    );
                 }
             });
 
             timed!(t_mlp_prep, |enc: &ComputeEncoder| {
-                self.enc_rms_norm(enc, &self.scratch.residual, 0, None, &self.scratch.res_normed, 0);
-                self.enc_depth_attn(enc, &self.scratch.blocks, &self.scratch.res_normed, layer.ffn_res_query, &self.scratch.mlp_in, n_blocks as u32, 1);
+                self.enc_rms_norm(
+                    enc,
+                    &self.scratch.residual,
+                    0,
+                    None,
+                    &self.scratch.res_normed,
+                    0,
+                );
+                self.enc_depth_attn(
+                    enc,
+                    &self.scratch.blocks,
+                    &self.scratch.res_normed,
+                    layer.ffn_res_query,
+                    &self.scratch.mlp_in,
+                    n_blocks as u32,
+                    1,
+                );
                 if messaged {
                     let lw = layer.loop_w.as_ref().unwrap();
-                    self.enc_message_gate(enc, lw, 3, &self.scratch.mlp_in, 0, 3 * D * 4, &self.scratch.gate_tmp, 0);
-                    self.enc_rms_norm(enc, &self.scratch.gate_tmp, 0, Some(layer.ffn_norm), &self.scratch.mlp_normed, 0);
+                    self.enc_message_gate(
+                        enc,
+                        lw,
+                        3,
+                        &self.scratch.mlp_in,
+                        0,
+                        3 * D * 4,
+                        &self.scratch.gate_tmp,
+                        0,
+                    );
+                    self.enc_rms_norm(
+                        enc,
+                        &self.scratch.gate_tmp,
+                        0,
+                        Some(layer.ffn_norm),
+                        &self.scratch.mlp_normed,
+                        0,
+                    );
                 } else {
-                    self.enc_rms_norm(enc, &self.scratch.mlp_in, 0, Some(layer.ffn_norm), &self.scratch.mlp_normed, 0);
+                    self.enc_rms_norm(
+                        enc,
+                        &self.scratch.mlp_in,
+                        0,
+                        Some(layer.ffn_norm),
+                        &self.scratch.mlp_normed,
+                        0,
+                    );
                 }
-                self.enc_f32_matvec(enc, layer.ffn_gate_inp, &self.scratch.mlp_normed, 0, &self.scratch.router_logits, 0, N_EXPERTS as u32, D as u32);
+                self.enc_f32_matvec(
+                    enc,
+                    layer.ffn_gate_inp,
+                    &self.scratch.mlp_normed,
+                    0,
+                    &self.scratch.router_logits,
+                    0,
+                    N_EXPERTS as u32,
+                    D as u32,
+                );
                 let rs = ROUTE_SCALE;
                 enc.set_pipeline(&self.pipelines.moe_route_top8);
-                enc.set_buffer(0, &self.scratch.router_logits, 0); enc.set_buffer(1, &self.weights_buf, layer.exp_probs_b.offset); enc.set_buffer(2, &self.scratch.top_idx, 0); enc.set_buffer(3, &self.scratch.top_weights, 0); enc.set_bytes(4, &rs);
+                enc.set_buffer(0, &self.scratch.router_logits, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.exp_probs_b.offset);
+                enc.set_buffer(2, &self.scratch.top_idx, 0);
+                enc.set_buffer(3, &self.scratch.top_weights, 0);
+                enc.set_bytes(4, &rs);
                 enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1));
             });
 
             timed!(t_moe_gu, |enc: &ComputeEncoder| {
-                let inter = INTER as u32; let k = D as u32; let gc = GATE_CAP; let uc = UP_CAP;
+                let inter = INTER as u32;
+                let k = D as u32;
+                let gc = GATE_CAP;
+                let uc = UP_CAP;
                 if layer.ffn_gate_up_exps.is_iq4nl {
                     enc.set_pipeline(&self.pipelines.moe_gate_up_situ_iq4_nl);
                 } else if layer.ffn_gate_up_exps.is_q4 {
@@ -1207,19 +1578,29 @@ impl Inkling2Engine {
                 } else {
                     enc.set_pipeline(&self.pipelines.moe_gate_up_situ);
                 }
-                enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_up_exps.offset); enc.set_buffer(1, &self.scratch.mlp_normed, 0); enc.set_buffer(2, &self.scratch.top_idx, 0); enc.set_buffer(3, &self.scratch.moe_act, 0); enc.set_bytes(4, &inter); enc.set_bytes(5, &k); enc.set_bytes(6, &gc); enc.set_bytes(7, &uc);
+                enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_up_exps.offset);
+                enc.set_buffer(1, &self.scratch.mlp_normed, 0);
+                enc.set_buffer(2, &self.scratch.top_idx, 0);
+                enc.set_buffer(3, &self.scratch.moe_act, 0);
+                enc.set_bytes(4, &inter);
+                enc.set_bytes(5, &k);
+                enc.set_bytes(6, &gc);
+                enc.set_bytes(7, &uc);
                 if layer.ffn_gate_up_exps.is_q4 || layer.ffn_gate_up_exps.is_iq4nl {
                     enc.dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (64, 1, 1));
                 } else {
                     match self.config.q8_kernel {
-                        Q8Kernel::Baseline => enc.dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (128, 1, 1)),
-                        Q8Kernel::V1 => enc.dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (64, 1, 1)),
+                        Q8Kernel::Baseline => enc
+                            .dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (128, 1, 1)),
+                        Q8Kernel::V1 => enc
+                            .dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (64, 1, 1)),
                     }
                 }
             });
 
             timed!(t_moe_down, |enc: &ComputeEncoder| {
-                let d = D as u32; let inter = INTER as u32;
+                let d = D as u32;
+                let inter = INTER as u32;
                 if layer.ffn_down_exps.is_iq4nl {
                     enc.set_pipeline(&self.pipelines.moe_down_combine_iq4_nl);
                 } else if layer.ffn_down_exps.is_q4 {
@@ -1227,28 +1608,70 @@ impl Inkling2Engine {
                 } else {
                     enc.set_pipeline(&self.pipelines.moe_down_combine);
                 }
-                enc.set_buffer(0, &self.weights_buf, layer.ffn_down_exps.offset); enc.set_buffer(1, &self.scratch.moe_act, 0); enc.set_buffer(2, &self.scratch.top_idx, 0); enc.set_buffer(3, &self.scratch.top_weights, 0); enc.set_buffer(4, &self.scratch.moe_out, 0); enc.set_bytes(5, &d); enc.set_bytes(6, &inter);
+                enc.set_buffer(0, &self.weights_buf, layer.ffn_down_exps.offset);
+                enc.set_buffer(1, &self.scratch.moe_act, 0);
+                enc.set_buffer(2, &self.scratch.top_idx, 0);
+                enc.set_buffer(3, &self.scratch.top_weights, 0);
+                enc.set_buffer(4, &self.scratch.moe_out, 0);
+                enc.set_bytes(5, &d);
+                enc.set_bytes(6, &inter);
                 if layer.ffn_down_exps.is_q4 || layer.ffn_down_exps.is_iq4nl {
                     enc.dispatch_threadgroups(((d + 7) / 8, 1, 1), (64, 1, 1));
                 } else {
                     match self.config.q8_kernel {
-                        Q8Kernel::Baseline => enc.dispatch_threadgroups(((d + 3) / 4, 1, 1), (128, 1, 1)),
+                        Q8Kernel::Baseline => {
+                            enc.dispatch_threadgroups(((d + 3) / 4, 1, 1), (128, 1, 1))
+                        }
                         Q8Kernel::V1 => enc.dispatch_threadgroups(((d + 7) / 8, 1, 1), (64, 1, 1)),
                     }
                 }
                 let c = D as u32;
                 enc.set_pipeline(&self.pipelines.short_conv_static);
-                enc.set_buffer(0, &self.scratch.moe_out, 0); enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset); enc.set_buffer(2, &cache.m_conv, 0); enc.set_buffer(3, &self.scratch.mlp_conved, 0); enc.set_bytes(4, &c);
+                enc.set_buffer(0, &self.scratch.moe_out, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset);
+                enc.set_buffer(2, &cache.m_conv, 0);
+                enc.set_buffer(3, &self.scratch.mlp_conved, 0);
+                enc.set_bytes(4, &c);
                 enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                self.enc_vec_add(enc, &self.scratch.residual, &self.scratch.mlp_conved, &self.scratch.h, D as u32);
+                self.enc_vec_add(
+                    enc,
+                    &self.scratch.residual,
+                    &self.scratch.mlp_conved,
+                    &self.scratch.h,
+                    D as u32,
+                );
             });
         }
 
         timed!(t_lm_head, |enc: &ComputeEncoder| {
             self.enc_rms_norm(enc, &self.scratch.h, 0, None, &self.scratch.normed, 0);
-            self.enc_depth_attn(enc, &self.scratch.blocks, &self.scratch.normed, self.output_res_query, &self.scratch.mlp_in, n_blocks as u32, 1);
-            self.enc_rms_norm(enc, &self.scratch.mlp_in, 0, Some(self.output_norm), &self.scratch.mlp_normed, 0);
-            self.enc_q8_matvec(enc, self.output_weight, &self.scratch.mlp_normed, 0, &self.scratch.logits, 0, VOCAB_UNPADDED as u32, D as u32);
+            self.enc_depth_attn(
+                enc,
+                &self.scratch.blocks,
+                &self.scratch.normed,
+                self.output_res_query,
+                &self.scratch.mlp_in,
+                n_blocks as u32,
+                1,
+            );
+            self.enc_rms_norm(
+                enc,
+                &self.scratch.mlp_in,
+                0,
+                Some(self.output_norm),
+                &self.scratch.mlp_normed,
+                0,
+            );
+            self.enc_q8_matvec(
+                enc,
+                self.output_weight,
+                &self.scratch.mlp_normed,
+                0,
+                &self.scratch.logits,
+                0,
+                VOCAB_UNPADDED as u32,
+                D as u32,
+            );
             let n_vocab = VOCAB_UNPADDED as u32;
             let cap: f32 = 30.0;
             enc.set_pipeline(&self.pipelines.logit_softcap);
@@ -1258,35 +1681,100 @@ impl Inkling2Engine {
             enc.dispatch_threads(((n_vocab + 3) / 4, 1, 1), (256, 1, 1));
 
             enc.set_pipeline(&self.pipelines.argmax_stage1);
-            enc.set_buffer(0, &self.scratch.logits, 0); enc.set_buffer(1, &self.scratch.argmax_val, 0); enc.set_buffer(2, &self.scratch.argmax_idx, 0); enc.set_bytes(3, &n_vocab);
+            enc.set_buffer(0, &self.scratch.logits, 0);
+            enc.set_buffer(1, &self.scratch.argmax_val, 0);
+            enc.set_buffer(2, &self.scratch.argmax_idx, 0);
+            enc.set_bytes(3, &n_vocab);
             enc.dispatch_threadgroups((256, 1, 1), (256, 1, 1));
             let cnt = 256u32;
             enc.set_pipeline(&self.pipelines.argmax_stage2);
-            enc.set_buffer(0, &self.scratch.argmax_val, 0); enc.set_buffer(1, &self.scratch.argmax_idx, 0); enc.set_buffer(2, &self.scratch.out_token, 0); enc.set_bytes(3, &cnt);
+            enc.set_buffer(0, &self.scratch.argmax_val, 0);
+            enc.set_buffer(1, &self.scratch.argmax_idx, 0);
+            enc.set_buffer(2, &self.scratch.out_token, 0);
+            enc.set_bytes(3, &cnt);
             enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
         });
 
         self.pos += 1;
-        let tot = t_embed + t_attn_res + t_loop_gate + t_qkv_proj + t_conv_clip + t_attn + t_o_proj + t_mlp_prep + t_moe_gu + t_moe_down + t_lm_head;
+        let tot = t_embed
+            + t_attn_res
+            + t_loop_gate
+            + t_qkv_proj
+            + t_conv_clip
+            + t_attn
+            + t_o_proj
+            + t_mlp_prep
+            + t_moe_gu
+            + t_moe_down
+            + t_lm_head;
         eprintln!("=== Stage Profile (pos={}, 48 visits) ===", pos);
-        eprintln!("  embed:       {:6.2} ms ({:4.1}%)", t_embed, 100.0 * t_embed / tot);
-        eprintln!("  attn_res:    {:6.2} ms ({:4.1}%)", t_attn_res, 100.0 * t_attn_res / tot);
-        eprintln!("  loop_gate:   {:6.2} ms ({:4.1}%)", t_loop_gate, 100.0 * t_loop_gate / tot);
-        eprintln!("  qkv_proj:    {:6.2} ms ({:4.1}%)", t_qkv_proj, 100.0 * t_qkv_proj / tot);
-        eprintln!("  conv+clip:   {:6.2} ms ({:4.1}%)", t_conv_clip, 100.0 * t_conv_clip / tot);
-        eprintln!("  attention:   {:6.2} ms ({:4.1}%)", t_attn, 100.0 * t_attn / tot);
-        eprintln!("  o_proj+conv: {:6.2} ms ({:4.1}%)", t_o_proj, 100.0 * t_o_proj / tot);
-        eprintln!("  mlp_prep:    {:6.2} ms ({:4.1}%)", t_mlp_prep, 100.0 * t_mlp_prep / tot);
-        eprintln!("  moe_gu:      {:6.2} ms ({:4.1}%)", t_moe_gu, 100.0 * t_moe_gu / tot);
-        eprintln!("  moe_down:    {:6.2} ms ({:4.1}%)", t_moe_down, 100.0 * t_moe_down / tot);
-        eprintln!("  lm_head:     {:6.2} ms ({:4.1}%)", t_lm_head, 100.0 * t_lm_head / tot);
+        eprintln!(
+            "  embed:       {:6.2} ms ({:4.1}%)",
+            t_embed,
+            100.0 * t_embed / tot
+        );
+        eprintln!(
+            "  attn_res:    {:6.2} ms ({:4.1}%)",
+            t_attn_res,
+            100.0 * t_attn_res / tot
+        );
+        eprintln!(
+            "  loop_gate:   {:6.2} ms ({:4.1}%)",
+            t_loop_gate,
+            100.0 * t_loop_gate / tot
+        );
+        eprintln!(
+            "  qkv_proj:    {:6.2} ms ({:4.1}%)",
+            t_qkv_proj,
+            100.0 * t_qkv_proj / tot
+        );
+        eprintln!(
+            "  conv+clip:   {:6.2} ms ({:4.1}%)",
+            t_conv_clip,
+            100.0 * t_conv_clip / tot
+        );
+        eprintln!(
+            "  attention:   {:6.2} ms ({:4.1}%)",
+            t_attn,
+            100.0 * t_attn / tot
+        );
+        eprintln!(
+            "  o_proj+conv: {:6.2} ms ({:4.1}%)",
+            t_o_proj,
+            100.0 * t_o_proj / tot
+        );
+        eprintln!(
+            "  mlp_prep:    {:6.2} ms ({:4.1}%)",
+            t_mlp_prep,
+            100.0 * t_mlp_prep / tot
+        );
+        eprintln!(
+            "  moe_gu:      {:6.2} ms ({:4.1}%)",
+            t_moe_gu,
+            100.0 * t_moe_gu / tot
+        );
+        eprintln!(
+            "  moe_down:    {:6.2} ms ({:4.1}%)",
+            t_moe_down,
+            100.0 * t_moe_down / tot
+        );
+        eprintln!(
+            "  lm_head:     {:6.2} ms ({:4.1}%)",
+            t_lm_head,
+            100.0 * t_lm_head / tot
+        );
         eprintln!("  SUM:         {:6.2} ms", tot);
     }
 
     /// Encode one token forward pass into a single Metal command buffer.
     /// If `compute_logits` is true, runs LM head + GPU argmax and returns Some(next_token).
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> (Option<u32>, f64) {
-        assert!(self.pos < self.config.max_ctx, "Context length {} exceeded max_ctx {}", self.pos, self.config.max_ctx);
+        assert!(
+            self.pos < self.config.max_ctx,
+            "Context length {} exceeded max_ctx {}",
+            self.pos,
+            self.config.max_ctx
+        );
         let pos = self.pos as u32;
         let cb = self.device.command_buffer();
         let enc = cb.compute_encoder();
@@ -1334,7 +1822,14 @@ impl Inkling2Engine {
                         );
                     }
                     // bank_partial = plainNorm(h)
-                    self.enc_rms_norm(&enc, &self.scratch.h, 0, None, &self.scratch.bank_partial, 0);
+                    self.enc_rms_norm(
+                        &enc,
+                        &self.scratch.h,
+                        0,
+                        None,
+                        &self.scratch.bank_partial,
+                        0,
+                    );
                     // Restore h = loop_in, n_blocks = loop_n_blocks
                     self.enc_vec_copy(&enc, &self.scratch.loop_in, 0, &self.scratch.h, 0, D as u32);
                     n_blocks = loop_n_blocks;
@@ -1552,12 +2047,66 @@ impl Inkling2Engine {
                 enc.set_bytes(15, &k_dim);
                 enc.dispatch_threadgroups((1075, 1, 1), (64, 1, 1));
             } else {
-                self.enc_q8_matvec(&enc, layer.attn_q, &self.scratch.qkv_normed, q_in_off, &self.scratch.q, 0, Q_DIM as u32, D as u32);
-                self.enc_q8_matvec(&enc, layer.attn_k, &self.scratch.qkv_normed, k_in_off, &self.scratch.k, 0, KV_DIM as u32, D as u32);
-                self.enc_q8_matvec(&enc, layer.attn_v, &self.scratch.qkv_normed, v_in_off, &self.scratch.v, 0, KV_DIM as u32, D as u32);
-                self.enc_q8_matvec(&enc, layer.attn_r, &self.scratch.qkv_normed, q_in_off, &self.scratch.r, 0, REL_DIM as u32, D as u32);
-                self.enc_q8_matvec(&enc, layer.attn_gate, &self.scratch.qkv_normed, q_in_off, &self.scratch.gate, 0, Q_DIM as u32, D as u32);
-                self.enc_q8_matvec(&enc, layer.attn_sink, &self.scratch.qkv_normed, q_in_off, &self.scratch.sinks, 0, N_HEADS as u32, D as u32);
+                self.enc_q8_matvec(
+                    &enc,
+                    layer.attn_q,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.q,
+                    0,
+                    Q_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    &enc,
+                    layer.attn_k,
+                    &self.scratch.qkv_normed,
+                    k_in_off,
+                    &self.scratch.k,
+                    0,
+                    KV_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    &enc,
+                    layer.attn_v,
+                    &self.scratch.qkv_normed,
+                    v_in_off,
+                    &self.scratch.v,
+                    0,
+                    KV_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    &enc,
+                    layer.attn_r,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.r,
+                    0,
+                    REL_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    &enc,
+                    layer.attn_gate,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.gate,
+                    0,
+                    Q_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matvec(
+                    &enc,
+                    layer.attn_sink,
+                    &self.scratch.qkv_normed,
+                    q_in_off,
+                    &self.scratch.sinks,
+                    0,
+                    N_HEADS as u32,
+                    D as u32,
+                );
             }
 
             // Short conv on K and V
@@ -1713,7 +2262,11 @@ impl Inkling2Engine {
                 let is_sl: u32 = if cache.is_sliding { 1 } else { 0 };
                 let win = SLIDING_WINDOW as u32;
                 let rext = REL_EXTENT as u32;
-                let kv_len = if cache.is_sliding { (pos + 1).min(win) } else { pos + 1 };
+                let kv_len = if cache.is_sliding {
+                    (pos + 1).min(win)
+                } else {
+                    pos + 1
+                };
                 if self.config.attn_v2 && kv_len >= 128 {
                     let n_splits: u32 = 16;
                     enc.set_pipeline(&self.pipelines.inkling2_attn_splitk_stage1);
@@ -1759,7 +2312,16 @@ impl Inkling2Engine {
             }
 
             // O projection + attn_post_conv + residual/boundary
-            self.enc_q8_matvec(&enc, layer.attn_o, &self.scratch.attn_out, 0, &self.scratch.o_proj, 0, D as u32, Q_DIM as u32);
+            self.enc_q8_matvec(
+                &enc,
+                layer.attn_o,
+                &self.scratch.attn_out,
+                0,
+                &self.scratch.o_proj,
+                0,
+                D as u32,
+                Q_DIM as u32,
+            );
             if self.config.fused_small {
                 let c = D as u32;
                 let is_b: u32 = if layer.is_boundary { 1 } else { 0 };
@@ -1800,14 +2362,34 @@ impl Inkling2Engine {
                         D as u32,
                     );
                     n_blocks += 1;
-                    self.enc_vec_copy(&enc, &self.scratch.o_conved, 0, &self.scratch.residual, 0, D as u32);
+                    self.enc_vec_copy(
+                        &enc,
+                        &self.scratch.o_conved,
+                        0,
+                        &self.scratch.residual,
+                        0,
+                        D as u32,
+                    );
                 } else {
-                    self.enc_vec_add(&enc, &self.scratch.h, &self.scratch.o_conved, &self.scratch.residual, D as u32);
+                    self.enc_vec_add(
+                        &enc,
+                        &self.scratch.h,
+                        &self.scratch.o_conved,
+                        &self.scratch.residual,
+                        D as u32,
+                    );
                 }
             }
 
             // MLP input: depth attention + optional message gate + ffn_norm
-            self.enc_rms_norm(&enc, &self.scratch.residual, 0, None, &self.scratch.res_normed, 0);
+            self.enc_rms_norm(
+                &enc,
+                &self.scratch.residual,
+                0,
+                None,
+                &self.scratch.res_normed,
+                0,
+            );
             self.enc_depth_attn(
                 &enc,
                 &self.scratch.blocks,
@@ -1895,8 +2477,10 @@ impl Inkling2Engine {
                     enc.dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (64, 1, 1));
                 } else {
                     match self.config.q8_kernel {
-                        Q8Kernel::Baseline => enc.dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (128, 1, 1)),
-                        Q8Kernel::V1 => enc.dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (64, 1, 1)),
+                        Q8Kernel::Baseline => enc
+                            .dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (128, 1, 1)),
+                        Q8Kernel::V1 => enc
+                            .dispatch_threadgroups(((inter + 3) / 4, TOP_K as u32, 1), (64, 1, 1)),
                     }
                 }
             }
@@ -1923,7 +2507,9 @@ impl Inkling2Engine {
                     enc.dispatch_threadgroups(((d + 7) / 8, 1, 1), (64, 1, 1));
                 } else {
                     match self.config.q8_kernel {
-                        Q8Kernel::Baseline => enc.dispatch_threadgroups(((d + 3) / 4, 1, 1), (128, 1, 1)),
+                        Q8Kernel::Baseline => {
+                            enc.dispatch_threadgroups(((d + 3) / 4, 1, 1), (128, 1, 1))
+                        }
                         Q8Kernel::V1 => enc.dispatch_threadgroups(((d + 7) / 8, 1, 1), (64, 1, 1)),
                     }
                 }
@@ -1953,7 +2539,13 @@ impl Inkling2Engine {
                 enc.set_buffer(3, &self.scratch.mlp_conved, 0);
                 enc.set_bytes(4, &c);
                 enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                self.enc_vec_add(&enc, &self.scratch.residual, &self.scratch.mlp_conved, &self.scratch.h, D as u32);
+                self.enc_vec_add(
+                    &enc,
+                    &self.scratch.residual,
+                    &self.scratch.mlp_conved,
+                    &self.scratch.h,
+                    D as u32,
+                );
             }
         }
 
@@ -2036,6 +2628,11 @@ impl Inkling2Engine {
             .collect()
     }
 
+    pub fn verify_logits_slot(&self, slot: usize) -> Vec<f32> {
+        let all = self.prefill.verify_logits.as_slice::<f32>();
+        all[slot * VOCAB_UNPADDED..(slot + 1) * VOCAB_UNPADDED].to_vec()
+    }
+
     pub fn save_conv_states(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::with_capacity(self.caches.len() * 4);
         for c in &self.caches {
@@ -2071,7 +2668,11 @@ impl Inkling2Engine {
         let taps_bytes = pos * 4 * D * 2;
         let mut total = 8 + pos * 4 + taps_bytes;
         for c in &self.caches {
-            let rows = if c.is_sliding { pos.min(SLIDING_KV_CAP) } else { pos };
+            let rows = if c.is_sliding {
+                pos.min(SLIDING_KV_CAP)
+            } else {
+                pos
+            };
             total += 2 * conv_kv_bytes + 2 * conv_d_bytes + 2 * (rows * KV_DIM * 2);
         }
 
@@ -2086,7 +2687,11 @@ impl Inkling2Engine {
             out.extend_from_slice(&c.v_conv.as_slice::<u8>()[..conv_kv_bytes]);
             out.extend_from_slice(&c.a_conv.as_slice::<u8>()[..conv_d_bytes]);
             out.extend_from_slice(&c.m_conv.as_slice::<u8>()[..conv_d_bytes]);
-            let rows = if c.is_sliding { pos.min(SLIDING_KV_CAP) } else { pos };
+            let rows = if c.is_sliding {
+                pos.min(SLIDING_KV_CAP)
+            } else {
+                pos
+            };
             let kv_bytes = rows * KV_DIM * 2;
             out.extend_from_slice(&c.k_cache.as_slice::<u8>()[..kv_bytes]);
             out.extend_from_slice(&c.v_cache.as_slice::<u8>()[..kv_bytes]);
@@ -2112,7 +2717,11 @@ impl Inkling2Engine {
         let taps_bytes = pos * 4 * D * 2;
         let mut expected = 8 + pos * 4 + taps_bytes;
         for c in &self.caches {
-            let rows = if c.is_sliding { pos.min(SLIDING_KV_CAP) } else { pos };
+            let rows = if c.is_sliding {
+                pos.min(SLIDING_KV_CAP)
+            } else {
+                pos
+            };
             expected += 2 * conv_kv_bytes + 2 * conv_d_bytes + 2 * (rows * KV_DIM * 2);
         }
         if bytes.len() != expected {
@@ -2125,28 +2734,38 @@ impl Inkling2Engine {
         let mut cur = 8usize;
         let mut tokens = Vec::with_capacity(pos);
         for _ in 0..pos {
-            let t = i32::from_le_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]);
+            let t =
+                i32::from_le_bytes([bytes[cur], bytes[cur + 1], bytes[cur + 2], bytes[cur + 3]]);
             tokens.push(t);
             cur += 4;
         }
         for c in &self.caches {
-            c.k_conv.as_mut_slice::<u8>()[..conv_kv_bytes].copy_from_slice(&bytes[cur..cur + conv_kv_bytes]);
+            c.k_conv.as_mut_slice::<u8>()[..conv_kv_bytes]
+                .copy_from_slice(&bytes[cur..cur + conv_kv_bytes]);
             cur += conv_kv_bytes;
-            c.v_conv.as_mut_slice::<u8>()[..conv_kv_bytes].copy_from_slice(&bytes[cur..cur + conv_kv_bytes]);
+            c.v_conv.as_mut_slice::<u8>()[..conv_kv_bytes]
+                .copy_from_slice(&bytes[cur..cur + conv_kv_bytes]);
             cur += conv_kv_bytes;
-            c.a_conv.as_mut_slice::<u8>()[..conv_d_bytes].copy_from_slice(&bytes[cur..cur + conv_d_bytes]);
+            c.a_conv.as_mut_slice::<u8>()[..conv_d_bytes]
+                .copy_from_slice(&bytes[cur..cur + conv_d_bytes]);
             cur += conv_d_bytes;
-            c.m_conv.as_mut_slice::<u8>()[..conv_d_bytes].copy_from_slice(&bytes[cur..cur + conv_d_bytes]);
+            c.m_conv.as_mut_slice::<u8>()[..conv_d_bytes]
+                .copy_from_slice(&bytes[cur..cur + conv_d_bytes]);
             cur += conv_d_bytes;
 
-            let rows = if c.is_sliding { pos.min(SLIDING_KV_CAP) } else { pos };
+            let rows = if c.is_sliding {
+                pos.min(SLIDING_KV_CAP)
+            } else {
+                pos
+            };
             let kv_bytes = rows * KV_DIM * 2;
             c.k_cache.as_mut_slice::<u8>()[..kv_bytes].copy_from_slice(&bytes[cur..cur + kv_bytes]);
             cur += kv_bytes;
             c.v_cache.as_mut_slice::<u8>()[..kv_bytes].copy_from_slice(&bytes[cur..cur + kv_bytes]);
             cur += kv_bytes;
         }
-        self.taps_buf.as_mut_slice::<u8>()[..taps_bytes].copy_from_slice(&bytes[cur..cur + taps_bytes]);
+        self.taps_buf.as_mut_slice::<u8>()[..taps_bytes]
+            .copy_from_slice(&bytes[cur..cur + taps_bytes]);
         self.pos = pos;
         Ok(tokens)
     }
@@ -2294,24 +2913,177 @@ impl Inkling2Engine {
 
         let n_rank = GATE_RANK as u32;
         let k2 = (2 * D) as u32;
-        enc.set_pipeline(&self.pipelines.f16_matmul_batch);
-        enc.set_buffer(0, &self.loop_f16_buf, lw.ctrl_down_f16[idx]);
-        enc.set_buffer(1, &self.prefill.gate_both, 0);
-        enc.set_buffer(2, &self.prefill.gate_st, 0);
-        enc.set_bytes(3, &b);
-        enc.set_bytes(4, &n_rank);
-        enc.set_bytes(5, &k2);
-        enc.dispatch_threadgroups(((n_rank + 3) / 4, b, 1), (128, 1, 1));
+        if self.config.mma_prefill && b >= 32 {
+            if let Some(pso) = self.pipelines.f16_matmul_nax.as_ref() {
+                enc.set_pipeline(pso);
+                enc.set_buffer(0, &self.loop_f16_buf, lw.ctrl_down_f16[idx]);
+                enc.set_buffer(1, &self.prefill.gate_both, 0);
+                enc.set_buffer(2, &self.prefill.gate_st, 0);
+                enc.set_bytes(3, &b);
+                enc.set_bytes(4, &n_rank);
+                enc.set_bytes(5, &k2);
+                enc.dispatch_threadgroups(((n_rank + 63) / 64, (b + 63) / 64, 1), (128, 1, 1));
+            } else {
+                enc.set_pipeline(&self.pipelines.f16_matmul_mma);
+                enc.set_buffer(0, &self.loop_f16_buf, lw.ctrl_down_f16[idx]);
+                enc.set_buffer(1, &self.prefill.gate_both, 0);
+                enc.set_buffer(2, &self.prefill.gate_st, 0);
+                enc.set_bytes(3, &b);
+                enc.set_bytes(4, &n_rank);
+                enc.set_bytes(5, &k2);
+                enc.dispatch_threadgroups(((n_rank + 31) / 32, (b + 31) / 32, 1), (128, 1, 1));
+            }
+        } else if self.config.mma_prefill && b >= 16 {
+            enc.set_pipeline(&self.pipelines.f16_matmul_mma);
+            enc.set_buffer(0, &self.loop_f16_buf, lw.ctrl_down_f16[idx]);
+            enc.set_buffer(1, &self.prefill.gate_both, 0);
+            enc.set_buffer(2, &self.prefill.gate_st, 0);
+            enc.set_bytes(3, &b);
+            enc.set_bytes(4, &n_rank);
+            enc.set_bytes(5, &k2);
+            enc.dispatch_threadgroups(((n_rank + 31) / 32, (b + 31) / 32, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipelines.f16_matmul_batch);
+            enc.set_buffer(0, &self.loop_f16_buf, lw.ctrl_down_f16[idx]);
+            enc.set_buffer(1, &self.prefill.gate_both, 0);
+            enc.set_buffer(2, &self.prefill.gate_st, 0);
+            enc.set_bytes(3, &b);
+            enc.set_bytes(4, &n_rank);
+            enc.set_bytes(5, &k2);
+            enc.dispatch_threadgroups(((n_rank + 3) / 4, b, 1), (128, 1, 1));
+        }
 
-        enc.set_pipeline(&self.pipelines.loop_gate_apply_batch_f16);
-        enc.set_buffer(0, h_buf, h_off);
-        enc.set_buffer(1, &self.prefill.messages, msg_off);
-        enc.set_buffer(2, &self.prefill.gate_st, 0);
-        enc.set_buffer(3, &self.loop_f16_buf, lw.ctrl_forget_f16[idx]);
-        enc.set_buffer(4, &self.loop_f16_buf, lw.ctrl_gain_f16[idx]);
-        enc.set_buffer(5, out_buf, out_off);
-        enc.set_bytes(6, &dim);
-        enc.dispatch_threadgroups(((dim + 255) / 256, b, 1), (256, 1, 1));
+        if self.config.mma_prefill && b >= 32 {
+            if let Some(pso) = self.pipelines.loop_gate_apply_nax_f16.as_ref() {
+                enc.set_pipeline(pso);
+                enc.set_buffer(0, h_buf, h_off);
+                enc.set_buffer(1, &self.prefill.messages, msg_off);
+                enc.set_buffer(2, &self.prefill.gate_st, 0);
+                enc.set_buffer(3, &self.loop_f16_buf, lw.ctrl_forget_f16[idx]);
+                enc.set_buffer(4, &self.loop_f16_buf, lw.ctrl_gain_f16[idx]);
+                enc.set_buffer(5, out_buf, out_off);
+                enc.set_bytes(6, &b);
+                enc.set_bytes(7, &dim);
+                enc.dispatch_threadgroups(((dim + 63) / 64, (b + 63) / 64, 1), (128, 1, 1));
+            } else {
+                enc.set_pipeline(&self.pipelines.loop_gate_apply_mma_f16);
+                enc.set_buffer(0, h_buf, h_off);
+                enc.set_buffer(1, &self.prefill.messages, msg_off);
+                enc.set_buffer(2, &self.prefill.gate_st, 0);
+                enc.set_buffer(3, &self.loop_f16_buf, lw.ctrl_forget_f16[idx]);
+                enc.set_buffer(4, &self.loop_f16_buf, lw.ctrl_gain_f16[idx]);
+                enc.set_buffer(5, out_buf, out_off);
+                enc.set_bytes(6, &b);
+                enc.set_bytes(7, &dim);
+                enc.dispatch_threadgroups(((dim + 31) / 32, (b + 31) / 32, 1), (128, 1, 1));
+            }
+        } else if self.config.mma_prefill && b >= 16 {
+            enc.set_pipeline(&self.pipelines.loop_gate_apply_mma_f16);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, &self.prefill.messages, msg_off);
+            enc.set_buffer(2, &self.prefill.gate_st, 0);
+            enc.set_buffer(3, &self.loop_f16_buf, lw.ctrl_forget_f16[idx]);
+            enc.set_buffer(4, &self.loop_f16_buf, lw.ctrl_gain_f16[idx]);
+            enc.set_buffer(5, out_buf, out_off);
+            enc.set_bytes(6, &b);
+            enc.set_bytes(7, &dim);
+            enc.dispatch_threadgroups(((dim + 31) / 32, (b + 31) / 32, 1), (128, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipelines.loop_gate_apply_batch_f16);
+            enc.set_buffer(0, h_buf, h_off);
+            enc.set_buffer(1, &self.prefill.messages, msg_off);
+            enc.set_buffer(2, &self.prefill.gate_st, 0);
+            enc.set_buffer(3, &self.loop_f16_buf, lw.ctrl_forget_f16[idx]);
+            enc.set_buffer(4, &self.loop_f16_buf, lw.ctrl_gain_f16[idx]);
+            enc.set_buffer(5, out_buf, out_off);
+            enc.set_bytes(6, &dim);
+            enc.dispatch_threadgroups(((dim + 255) / 256, b, 1), (256, 1, 1));
+        }
+    }
+
+    #[inline]
+    fn enc_short_conv_static_batch(
+        &self,
+        enc: &ComputeEncoder,
+        x_buf: &Buffer,
+        w_off: usize,
+        state_buf: &Buffer,
+        out_buf: &Buffer,
+        b: u32,
+        c: u32,
+    ) {
+        if b >= 8 {
+            enc.set_pipeline(&self.pipelines.short_conv_static_par);
+            enc.set_buffer(0, x_buf, 0);
+            enc.set_buffer(1, &self.weights_buf, w_off);
+            enc.set_buffer(2, state_buf, 0);
+            enc.set_buffer(3, out_buf, 0);
+            enc.set_bytes(4, &b);
+            enc.set_bytes(5, &c);
+            enc.dispatch_threadgroups(((c + 255) / 256, b, 1), (256, 1, 1));
+
+            enc.set_pipeline(&self.pipelines.short_conv_state_update);
+            enc.set_buffer(0, x_buf, 0);
+            enc.set_buffer(1, state_buf, 0);
+            enc.set_bytes(2, &b);
+            enc.set_bytes(3, &c);
+            enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipelines.short_conv_static_batch);
+            enc.set_buffer(0, x_buf, 0);
+            enc.set_buffer(1, &self.weights_buf, w_off);
+            enc.set_buffer(2, state_buf, 0);
+            enc.set_buffer(3, out_buf, 0);
+            enc.set_bytes(4, &b);
+            enc.set_bytes(5, &c);
+            enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn enc_short_conv_dynamic_batch(
+        &self,
+        enc: &ComputeEncoder,
+        x_buf: &Buffer,
+        w_off: usize,
+        dyn_buf: &Buffer,
+        state_buf: &Buffer,
+        out_buf: &Buffer,
+        b: u32,
+        c: u32,
+        hd: u32,
+    ) {
+        if b >= 8 {
+            enc.set_pipeline(&self.pipelines.short_conv_dynamic_par);
+            enc.set_buffer(0, x_buf, 0);
+            enc.set_buffer(1, &self.weights_buf, w_off);
+            enc.set_buffer(2, dyn_buf, 0);
+            enc.set_buffer(3, state_buf, 0);
+            enc.set_buffer(4, out_buf, 0);
+            enc.set_bytes(5, &b);
+            enc.set_bytes(6, &c);
+            enc.set_bytes(7, &hd);
+            enc.dispatch_threadgroups(((c + 255) / 256, b, 1), (256, 1, 1));
+
+            enc.set_pipeline(&self.pipelines.short_conv_state_update);
+            enc.set_buffer(0, x_buf, 0);
+            enc.set_buffer(1, state_buf, 0);
+            enc.set_bytes(2, &b);
+            enc.set_bytes(3, &c);
+            enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+        } else {
+            enc.set_pipeline(&self.pipelines.short_conv_dynamic_batch);
+            enc.set_buffer(0, x_buf, 0);
+            enc.set_buffer(1, &self.weights_buf, w_off);
+            enc.set_buffer(2, dyn_buf, 0);
+            enc.set_buffer(3, state_buf, 0);
+            enc.set_buffer(4, out_buf, 0);
+            enc.set_bytes(5, &b);
+            enc.set_bytes(6, &c);
+            enc.set_bytes(7, &hd);
+            enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+        }
     }
 
     #[inline]
@@ -2356,7 +3128,9 @@ impl Inkling2Engine {
             for (i, &t) in tokens.iter().enumerate() {
                 let (o, ms) = self.forward_token(t, compute_last_logits && i + 1 == b_usize);
                 total_ms += ms;
-                if let Some(tok) = o { out_vec.push(tok); }
+                if let Some(tok) = o {
+                    out_vec.push(tok);
+                }
             }
             return (out_vec, total_ms);
         }
@@ -2409,7 +3183,15 @@ impl Inkling2Engine {
                             bd,
                         );
                     }
-                    self.enc_rms_norm_batch(&enc, &self.prefill.h, 0, None, &self.prefill.bank_partial, 0, b);
+                    self.enc_rms_norm_batch(
+                        &enc,
+                        &self.prefill.h,
+                        0,
+                        None,
+                        &self.prefill.bank_partial,
+                        0,
+                        b,
+                    );
                     self.enc_vec_copy(&enc, &self.prefill.loop_in, 0, &self.prefill.h, 0, bd);
                     n_blocks = loop_n_blocks;
                 }
@@ -2430,28 +3212,80 @@ impl Inkling2Engine {
             let messaged = pass > 0;
             if messaged {
                 let lw = layer.loop_w.as_ref().unwrap();
-                self.enc_depth_attn_batch(&enc, &self.prefill.bank, &self.prefill.bank_partial, lw.msg_query, &self.prefill.messages, n_bank as u32, 4, b);
+                self.enc_depth_attn_batch(
+                    &enc,
+                    &self.prefill.bank,
+                    &self.prefill.bank_partial,
+                    lw.msg_query,
+                    &self.prefill.messages,
+                    n_bank as u32,
+                    4,
+                    b,
+                );
             }
 
             let qkv_distinct = layer.is_global || messaged;
             if let Some(aq) = layer.attn_res_query {
                 let nq = if layer.is_global { 3 } else { 1 };
-                self.enc_depth_attn_batch(&enc, &self.prefill.blocks, &self.prefill.normed, aq, &self.prefill.attn_in, n_blocks as u32, nq, b);
+                self.enc_depth_attn_batch(
+                    &enc,
+                    &self.prefill.blocks,
+                    &self.prefill.normed,
+                    aq,
+                    &self.prefill.attn_in,
+                    n_blocks as u32,
+                    nq,
+                    b,
+                );
             } else {
                 self.enc_vec_copy(&enc, &self.prefill.h, 0, &self.prefill.attn_in, 0, bd);
             }
 
             if !qkv_distinct {
-                self.enc_rms_norm_batch(&enc, &self.prefill.attn_in, 0, Some(layer.in_norm[0]), &self.prefill.qkv_normed, 0, b);
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.attn_in,
+                    0,
+                    Some(layer.in_norm[0]),
+                    &self.prefill.qkv_normed,
+                    0,
+                    b,
+                );
             } else {
                 for i in 0..3 {
                     let src_off = if layer.is_global { i * bd_bytes } else { 0 };
                     if messaged {
                         let lw = layer.loop_w.as_ref().unwrap();
-                        self.enc_message_gate_batch(&enc, lw, i, &self.prefill.attn_in, src_off, i * bd_bytes, &self.prefill.gate_tmp, 0, b);
-                        self.enc_rms_norm_batch(&enc, &self.prefill.gate_tmp, 0, Some(layer.in_norm[i]), &self.prefill.qkv_normed, i * bd_bytes, b);
+                        self.enc_message_gate_batch(
+                            &enc,
+                            lw,
+                            i,
+                            &self.prefill.attn_in,
+                            src_off,
+                            i * bd_bytes,
+                            &self.prefill.gate_tmp,
+                            0,
+                            b,
+                        );
+                        self.enc_rms_norm_batch(
+                            &enc,
+                            &self.prefill.gate_tmp,
+                            0,
+                            Some(layer.in_norm[i]),
+                            &self.prefill.qkv_normed,
+                            i * bd_bytes,
+                            b,
+                        );
                     } else {
-                        self.enc_rms_norm_batch(&enc, &self.prefill.attn_in, src_off, Some(layer.in_norm[i]), &self.prefill.qkv_normed, i * bd_bytes, b);
+                        self.enc_rms_norm_batch(
+                            &enc,
+                            &self.prefill.attn_in,
+                            src_off,
+                            Some(layer.in_norm[i]),
+                            &self.prefill.qkv_normed,
+                            i * bd_bytes,
+                            b,
+                        );
                     }
                 }
             }
@@ -2482,45 +3316,184 @@ impl Inkling2Engine {
                 enc.set_bytes(16, &k_dim);
                 enc.dispatch_threadgroups((2150, 1, 1), (64, 1, 1));
             } else {
-                self.enc_q8_matmul_batch(&enc, layer.attn_q, &self.prefill.qkv_normed, q_in_off, &self.prefill.q, 0, b, Q_DIM as u32, D as u32);
-                self.enc_q8_matmul_batch(&enc, layer.attn_k, &self.prefill.qkv_normed, k_in_off, &self.prefill.k, 0, b, KV_DIM as u32, D as u32);
-                self.enc_q8_matmul_batch(&enc, layer.attn_v, &self.prefill.qkv_normed, v_in_off, &self.prefill.v, 0, b, KV_DIM as u32, D as u32);
-                self.enc_q8_matmul_batch(&enc, layer.attn_r, &self.prefill.qkv_normed, q_in_off, &self.prefill.r, 0, b, REL_DIM as u32, D as u32);
-                self.enc_q8_matmul_batch(&enc, layer.attn_gate, &self.prefill.qkv_normed, q_in_off, &self.prefill.gate, 0, b, Q_DIM as u32, D as u32);
-                self.enc_q8_matmul_batch(&enc, layer.attn_sink, &self.prefill.qkv_normed, q_in_off, &self.prefill.sinks, 0, b, N_HEADS as u32, D as u32);
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_q,
+                    &self.prefill.qkv_normed,
+                    q_in_off,
+                    &self.prefill.q,
+                    0,
+                    b,
+                    Q_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_k,
+                    &self.prefill.qkv_normed,
+                    k_in_off,
+                    &self.prefill.k,
+                    0,
+                    b,
+                    KV_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_v,
+                    &self.prefill.qkv_normed,
+                    v_in_off,
+                    &self.prefill.v,
+                    0,
+                    b,
+                    KV_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_r,
+                    &self.prefill.qkv_normed,
+                    q_in_off,
+                    &self.prefill.r,
+                    0,
+                    b,
+                    REL_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_gate,
+                    &self.prefill.qkv_normed,
+                    q_in_off,
+                    &self.prefill.gate,
+                    0,
+                    b,
+                    Q_DIM as u32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_sink,
+                    &self.prefill.qkv_normed,
+                    q_in_off,
+                    &self.prefill.sinks,
+                    0,
+                    b,
+                    N_HEADS as u32,
+                    D as u32,
+                );
             }
 
             if !layer.is_global {
                 let c = KV_DIM as u32;
                 if is_verify {
                     enc.set_pipeline(&self.pipelines.short_conv_static_verify);
-                    enc.set_buffer(0, &self.prefill.k, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset); enc.set_buffer(2, &cache.k_conv, 0); enc.set_buffer(3, &cache.k_conv_hist, 0); enc.set_buffer(4, &self.prefill.k_conved, 0); enc.set_bytes(5, &b); enc.set_bytes(6, &c);
+                    enc.set_buffer(0, &self.prefill.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &cache.k_conv, 0);
+                    enc.set_buffer(3, &cache.k_conv_hist, 0);
+                    enc.set_buffer(4, &self.prefill.k_conved, 0);
+                    enc.set_bytes(5, &b);
+                    enc.set_bytes(6, &c);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                    enc.set_buffer(0, &self.prefill.v, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset); enc.set_buffer(2, &cache.v_conv, 0); enc.set_buffer(3, &cache.v_conv_hist, 0); enc.set_buffer(4, &self.prefill.v_conved, 0); enc.set_bytes(5, &b); enc.set_bytes(6, &c);
+                    enc.set_buffer(0, &self.prefill.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &cache.v_conv, 0);
+                    enc.set_buffer(3, &cache.v_conv_hist, 0);
+                    enc.set_buffer(4, &self.prefill.v_conved, 0);
+                    enc.set_bytes(5, &b);
+                    enc.set_bytes(6, &c);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 } else {
-                    enc.set_pipeline(&self.pipelines.short_conv_static_batch);
-                    enc.set_buffer(0, &self.prefill.k, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset); enc.set_buffer(2, &cache.k_conv, 0); enc.set_buffer(3, &self.prefill.k_conved, 0); enc.set_bytes(4, &b); enc.set_bytes(5, &c);
-                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                    enc.set_buffer(0, &self.prefill.v, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset); enc.set_buffer(2, &cache.v_conv, 0); enc.set_buffer(3, &self.prefill.v_conved, 0); enc.set_bytes(4, &b); enc.set_bytes(5, &c);
-                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                    self.enc_short_conv_static_batch(
+                        &enc,
+                        &self.prefill.k,
+                        layer.attn_k_conv.offset,
+                        &cache.k_conv,
+                        &self.prefill.k_conved,
+                        b,
+                        c,
+                    );
+                    self.enc_short_conv_static_batch(
+                        &enc,
+                        &self.prefill.v,
+                        layer.attn_v_conv.offset,
+                        &cache.v_conv,
+                        &self.prefill.v_conved,
+                        b,
+                        c,
+                    );
                 }
             } else {
-                self.enc_q8_matmul_batch(&enc, layer.attn_k_conv_proj.unwrap(), &self.prefill.qkv_normed, k_in_off, &self.prefill.k_dyn, 0, b, 32, D as u32);
-                self.enc_q8_matmul_batch(&enc, layer.attn_v_conv_proj.unwrap(), &self.prefill.qkv_normed, v_in_off, &self.prefill.v_dyn, 0, b, 32, D as u32);
-                let c = KV_DIM as u32; let hd = HEAD_DIM as u32;
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_k_conv_proj.unwrap(),
+                    &self.prefill.qkv_normed,
+                    k_in_off,
+                    &self.prefill.k_dyn,
+                    0,
+                    b,
+                    32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_v_conv_proj.unwrap(),
+                    &self.prefill.qkv_normed,
+                    v_in_off,
+                    &self.prefill.v_dyn,
+                    0,
+                    b,
+                    32,
+                    D as u32,
+                );
+                let c = KV_DIM as u32;
+                let hd = HEAD_DIM as u32;
                 if is_verify {
                     enc.set_pipeline(&self.pipelines.short_conv_dynamic_verify);
-                    enc.set_buffer(0, &self.prefill.k, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset); enc.set_buffer(2, &self.prefill.k_dyn, 0); enc.set_buffer(3, &cache.k_conv, 0); enc.set_buffer(4, &cache.k_conv_hist, 0); enc.set_buffer(5, &self.prefill.k_conved, 0); enc.set_bytes(6, &b); enc.set_bytes(7, &c); enc.set_bytes(8, &hd);
+                    enc.set_buffer(0, &self.prefill.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &self.prefill.k_dyn, 0);
+                    enc.set_buffer(3, &cache.k_conv, 0);
+                    enc.set_buffer(4, &cache.k_conv_hist, 0);
+                    enc.set_buffer(5, &self.prefill.k_conved, 0);
+                    enc.set_bytes(6, &b);
+                    enc.set_bytes(7, &c);
+                    enc.set_bytes(8, &hd);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                    enc.set_buffer(0, &self.prefill.v, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset); enc.set_buffer(2, &self.prefill.v_dyn, 0); enc.set_buffer(3, &cache.v_conv, 0); enc.set_buffer(4, &cache.v_conv_hist, 0); enc.set_buffer(5, &self.prefill.v_conved, 0); enc.set_bytes(6, &b); enc.set_bytes(7, &c); enc.set_bytes(8, &hd);
+                    enc.set_buffer(0, &self.prefill.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &self.prefill.v_dyn, 0);
+                    enc.set_buffer(3, &cache.v_conv, 0);
+                    enc.set_buffer(4, &cache.v_conv_hist, 0);
+                    enc.set_buffer(5, &self.prefill.v_conved, 0);
+                    enc.set_bytes(6, &b);
+                    enc.set_bytes(7, &c);
+                    enc.set_bytes(8, &hd);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 } else {
-                    enc.set_pipeline(&self.pipelines.short_conv_dynamic_batch);
-                    enc.set_buffer(0, &self.prefill.k, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset); enc.set_buffer(2, &self.prefill.k_dyn, 0); enc.set_buffer(3, &cache.k_conv, 0); enc.set_buffer(4, &self.prefill.k_conved, 0); enc.set_bytes(5, &b); enc.set_bytes(6, &c); enc.set_bytes(7, &hd);
-                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
-                    enc.set_buffer(0, &self.prefill.v, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset); enc.set_buffer(2, &self.prefill.v_dyn, 0); enc.set_buffer(3, &cache.v_conv, 0); enc.set_buffer(4, &self.prefill.v_conved, 0); enc.set_bytes(5, &b); enc.set_bytes(6, &c); enc.set_bytes(7, &hd);
-                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                    self.enc_short_conv_dynamic_batch(
+                        &enc,
+                        &self.prefill.k,
+                        layer.attn_k_conv.offset,
+                        &self.prefill.k_dyn,
+                        &cache.k_conv,
+                        &self.prefill.k_conved,
+                        b,
+                        c,
+                        hd,
+                    );
+                    self.enc_short_conv_dynamic_batch(
+                        &enc,
+                        &self.prefill.v,
+                        layer.attn_v_conv.offset,
+                        &self.prefill.v_dyn,
+                        &cache.v_conv,
+                        &self.prefill.v_conved,
+                        b,
+                        c,
+                        hd,
+                    );
                 }
             }
 
@@ -2571,6 +3544,22 @@ impl Inkling2Engine {
                     enc.set_buffer(5, &self.prefill.attn_out, 0);
                     enc.set_bytes(6, &n_splits);
                     enc.dispatch_threadgroups((N_HEADS as u32, b, 1), (32, 1, 1));
+                } else if b >= 4 {
+                    enc.set_pipeline(&self.pipelines.inkling2_attn_prefill_gqa);
+                    enc.set_buffer(0, &self.prefill.q, 0);
+                    enc.set_buffer(1, &cache.k_cache, 0);
+                    enc.set_buffer(2, &cache.v_cache, 0);
+                    enc.set_buffer(3, &self.prefill.r, 0);
+                    enc.set_buffer(4, &self.weights_buf, layer.attn_rel_bias.offset);
+                    enc.set_buffer(5, &self.prefill.sinks, 0);
+                    enc.set_buffer(6, &self.prefill.gate, 0);
+                    enc.set_buffer(7, &self.prefill.attn_out, 0);
+                    enc.set_bytes(8, &b);
+                    enc.set_bytes(9, &base_pos);
+                    enc.set_bytes(10, &is_sl);
+                    enc.set_bytes(11, &win);
+                    enc.set_bytes(12, &rext);
+                    enc.dispatch_threadgroups((N_KV_HEADS as u32, (b + 3) / 4, 1), (128, 1, 1));
                 } else {
                     enc.set_pipeline(&self.pipelines.inkling2_attn_prefill_batch);
                     enc.set_buffer(0, &self.prefill.q, 0);
@@ -2589,49 +3578,171 @@ impl Inkling2Engine {
                 }
             }
 
-            self.enc_q8_matmul_batch(&enc, layer.attn_o, &self.prefill.attn_out, 0, &self.prefill.o_proj, 0, b, D as u32, Q_DIM as u32);
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_o,
+                &self.prefill.attn_out,
+                0,
+                &self.prefill.o_proj,
+                0,
+                b,
+                D as u32,
+                Q_DIM as u32,
+            );
             {
                 let c = D as u32;
                 if is_verify {
                     enc.set_pipeline(&self.pipelines.short_conv_static_verify);
-                    enc.set_buffer(0, &self.prefill.o_proj, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset); enc.set_buffer(2, &cache.a_conv, 0); enc.set_buffer(3, &cache.a_conv_hist, 0); enc.set_buffer(4, &self.prefill.o_conved, 0); enc.set_bytes(5, &b); enc.set_bytes(6, &c);
+                    enc.set_buffer(0, &self.prefill.o_proj, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset);
+                    enc.set_buffer(2, &cache.a_conv, 0);
+                    enc.set_buffer(3, &cache.a_conv_hist, 0);
+                    enc.set_buffer(4, &self.prefill.o_conved, 0);
+                    enc.set_bytes(5, &b);
+                    enc.set_bytes(6, &c);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 } else {
-                    enc.set_pipeline(&self.pipelines.short_conv_static_batch);
-                    enc.set_buffer(0, &self.prefill.o_proj, 0); enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset); enc.set_buffer(2, &cache.a_conv, 0); enc.set_buffer(3, &self.prefill.o_conved, 0); enc.set_bytes(4, &b); enc.set_bytes(5, &c);
-                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                    self.enc_short_conv_static_batch(
+                        &enc,
+                        &self.prefill.o_proj,
+                        layer.attn_post_conv.offset,
+                        &cache.a_conv,
+                        &self.prefill.o_conved,
+                        b,
+                        c,
+                    );
                 }
             }
             if layer.is_boundary {
-                self.enc_vec_copy(&enc, &self.prefill.normed, 0, &self.prefill.blocks, n_blocks * bd_bytes, bd);
+                self.enc_vec_copy(
+                    &enc,
+                    &self.prefill.normed,
+                    0,
+                    &self.prefill.blocks,
+                    n_blocks * bd_bytes,
+                    bd,
+                );
                 n_blocks += 1;
-                self.enc_vec_copy(&enc, &self.prefill.o_conved, 0, &self.prefill.residual, 0, bd);
+                self.enc_vec_copy(
+                    &enc,
+                    &self.prefill.o_conved,
+                    0,
+                    &self.prefill.residual,
+                    0,
+                    bd,
+                );
             } else {
-                self.enc_vec_add(&enc, &self.prefill.h, &self.prefill.o_conved, &self.prefill.residual, bd);
+                self.enc_vec_add(
+                    &enc,
+                    &self.prefill.h,
+                    &self.prefill.o_conved,
+                    &self.prefill.residual,
+                    bd,
+                );
             }
 
-            self.enc_rms_norm_batch(&enc, &self.prefill.residual, 0, None, &self.prefill.res_normed, 0, b);
-            self.enc_depth_attn_batch(&enc, &self.prefill.blocks, &self.prefill.res_normed, layer.ffn_res_query, &self.prefill.mlp_in, n_blocks as u32, 1, b);
+            self.enc_rms_norm_batch(
+                &enc,
+                &self.prefill.residual,
+                0,
+                None,
+                &self.prefill.res_normed,
+                0,
+                b,
+            );
+            self.enc_depth_attn_batch(
+                &enc,
+                &self.prefill.blocks,
+                &self.prefill.res_normed,
+                layer.ffn_res_query,
+                &self.prefill.mlp_in,
+                n_blocks as u32,
+                1,
+                b,
+            );
             if messaged {
                 let lw = layer.loop_w.as_ref().unwrap();
-                self.enc_message_gate_batch(&enc, lw, 3, &self.prefill.mlp_in, 0, 3 * bd_bytes, &self.prefill.gate_tmp, 0, b);
-                self.enc_rms_norm_batch(&enc, &self.prefill.gate_tmp, 0, Some(layer.ffn_norm), &self.prefill.mlp_normed, 0, b);
+                self.enc_message_gate_batch(
+                    &enc,
+                    lw,
+                    3,
+                    &self.prefill.mlp_in,
+                    0,
+                    3 * bd_bytes,
+                    &self.prefill.gate_tmp,
+                    0,
+                    b,
+                );
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.gate_tmp,
+                    0,
+                    Some(layer.ffn_norm),
+                    &self.prefill.mlp_normed,
+                    0,
+                    b,
+                );
             } else {
-                self.enc_rms_norm_batch(&enc, &self.prefill.mlp_in, 0, Some(layer.ffn_norm), &self.prefill.mlp_normed, 0, b);
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.mlp_in,
+                    0,
+                    Some(layer.ffn_norm),
+                    &self.prefill.mlp_normed,
+                    0,
+                    b,
+                );
             }
 
             // Router + Top-8
             {
                 let n_exp = N_EXPERTS as u32;
                 let k = D as u32;
-                enc.set_pipeline(&self.pipelines.f32_matmul_batch);
-                enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
-                enc.set_buffer(1, &self.prefill.mlp_normed, 0);
-                enc.set_buffer(2, &self.prefill.router_logits, 0);
-                enc.set_bytes(3, &b);
-                enc.set_bytes(4, &n_exp);
-                enc.set_bytes(5, &k);
-                enc.dispatch_threadgroups(((n_exp + 3) / 4, b, 1), (128, 1, 1));
+                if self.config.mma_prefill && b >= 32 {
+                    if let Some(pso) = self.pipelines.f32_matmul_nax.as_ref() {
+                        enc.set_pipeline(pso);
+                        enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
+                        enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                        enc.set_buffer(2, &self.prefill.router_logits, 0);
+                        enc.set_bytes(3, &b);
+                        enc.set_bytes(4, &n_exp);
+                        enc.set_bytes(5, &k);
+                        enc.dispatch_threadgroups(
+                            ((n_exp + 63) / 64, (b + 63) / 64, 1),
+                            (128, 1, 1),
+                        );
+                    } else {
+                        enc.set_pipeline(&self.pipelines.f32_matmul_mma);
+                        enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
+                        enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                        enc.set_buffer(2, &self.prefill.router_logits, 0);
+                        enc.set_bytes(3, &b);
+                        enc.set_bytes(4, &n_exp);
+                        enc.set_bytes(5, &k);
+                        enc.dispatch_threadgroups(
+                            ((n_exp + 31) / 32, (b + 31) / 32, 1),
+                            (128, 1, 1),
+                        );
+                    }
+                } else if self.config.mma_prefill && b >= 16 {
+                    enc.set_pipeline(&self.pipelines.f32_matmul_mma);
+                    enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
+                    enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                    enc.set_buffer(2, &self.prefill.router_logits, 0);
+                    enc.set_bytes(3, &b);
+                    enc.set_bytes(4, &n_exp);
+                    enc.set_bytes(5, &k);
+                    enc.dispatch_threadgroups(((n_exp + 31) / 32, (b + 31) / 32, 1), (128, 1, 1));
+                } else {
+                    enc.set_pipeline(&self.pipelines.f32_matmul_batch);
+                    enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
+                    enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                    enc.set_buffer(2, &self.prefill.router_logits, 0);
+                    enc.set_bytes(3, &b);
+                    enc.set_bytes(4, &n_exp);
+                    enc.set_bytes(5, &k);
+                    enc.dispatch_threadgroups(((n_exp + 3) / 4, b, 1), (128, 1, 1));
+                }
 
                 let rs = ROUTE_SCALE;
                 enc.set_pipeline(&self.pipelines.moe_route_top8_batch);
@@ -2656,7 +3767,10 @@ impl Inkling2Engine {
                 enc.set_bytes(7, &b);
                 enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1));
 
-                let inter = INTER as u32; let k = D as u32; let gc = GATE_CAP; let uc = UP_CAP;
+                let inter = INTER as u32;
+                let k = D as u32;
+                let gc = GATE_CAP;
+                let uc = UP_CAP;
                 let d = D as u32;
                 if self.config.mma_prefill && b >= 64 {
                     let gu_nax = if layer.ffn_gate_up_exps.is_iq4nl {
@@ -2675,8 +3789,14 @@ impl Inkling2Engine {
                         enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
                         enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
                         enc.set_buffer(6, &self.prefill.moe_act, 0);
-                        enc.set_bytes(7, &inter); enc.set_bytes(8, &k); enc.set_bytes(9, &gc); enc.set_bytes(10, &uc);
-                        enc.dispatch_threadgroups(((inter + 63) / 64, N_EXPERTS as u32, 1), (128, 1, 1));
+                        enc.set_bytes(7, &inter);
+                        enc.set_bytes(8, &k);
+                        enc.set_bytes(9, &gc);
+                        enc.set_bytes(10, &uc);
+                        enc.dispatch_threadgroups(
+                            ((inter + 63) / 64, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
                     } else {
                         if layer.ffn_gate_up_exps.is_iq4nl {
                             enc.set_pipeline(&self.pipelines.moe_gate_up_situ_mma_iq4_nl);
@@ -2692,8 +3812,14 @@ impl Inkling2Engine {
                         enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
                         enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
                         enc.set_buffer(6, &self.prefill.moe_act, 0);
-                        enc.set_bytes(7, &inter); enc.set_bytes(8, &k); enc.set_bytes(9, &gc); enc.set_bytes(10, &uc);
-                        enc.dispatch_threadgroups(((inter + 31) / 32, N_EXPERTS as u32, 1), (128, 1, 1));
+                        enc.set_bytes(7, &inter);
+                        enc.set_bytes(8, &k);
+                        enc.set_bytes(9, &gc);
+                        enc.set_bytes(10, &uc);
+                        enc.dispatch_threadgroups(
+                            ((inter + 31) / 32, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
                     }
 
                     let dn_nax = if layer.ffn_down_exps.is_iq4nl {
@@ -2713,8 +3839,12 @@ impl Inkling2Engine {
                         enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
                         enc.set_buffer(6, &self.prefill.sorted_weights, 0);
                         enc.set_buffer(7, &self.prefill.moe_partials, 0);
-                        enc.set_bytes(8, &d); enc.set_bytes(9, &inter);
-                        enc.dispatch_threadgroups(((d + 63) / 64, N_EXPERTS as u32, 1), (128, 1, 1));
+                        enc.set_bytes(8, &d);
+                        enc.set_bytes(9, &inter);
+                        enc.dispatch_threadgroups(
+                            ((d + 63) / 64, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
                     } else {
                         if layer.ffn_down_exps.is_iq4nl {
                             enc.set_pipeline(&self.pipelines.moe_down_mma_iq4_nl);
@@ -2731,8 +3861,12 @@ impl Inkling2Engine {
                         enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
                         enc.set_buffer(6, &self.prefill.sorted_weights, 0);
                         enc.set_buffer(7, &self.prefill.moe_partials, 0);
-                        enc.set_bytes(8, &d); enc.set_bytes(9, &inter);
-                        enc.dispatch_threadgroups(((d + 31) / 32, N_EXPERTS as u32, 1), (128, 1, 1));
+                        enc.set_bytes(8, &d);
+                        enc.set_bytes(9, &inter);
+                        enc.dispatch_threadgroups(
+                            ((d + 31) / 32, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
                     }
                 } else {
                     if layer.ffn_gate_up_exps.is_iq4nl {
@@ -2749,7 +3883,10 @@ impl Inkling2Engine {
                     enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
                     enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
                     enc.set_buffer(6, &self.prefill.moe_act, 0);
-                    enc.set_bytes(7, &inter); enc.set_bytes(8, &k); enc.set_bytes(9, &gc); enc.set_bytes(10, &uc);
+                    enc.set_bytes(7, &inter);
+                    enc.set_bytes(8, &k);
+                    enc.set_bytes(9, &gc);
+                    enc.set_bytes(10, &uc);
                     enc.dispatch_threadgroups(((inter + 3) / 4, N_EXPERTS as u32, 1), (64, 1, 1));
 
                     if layer.ffn_down_exps.is_iq4nl {
@@ -2767,14 +3904,16 @@ impl Inkling2Engine {
                     enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
                     enc.set_buffer(6, &self.prefill.sorted_weights, 0);
                     enc.set_buffer(7, &self.prefill.moe_partials, 0);
-                    enc.set_bytes(8, &d); enc.set_bytes(9, &inter);
+                    enc.set_bytes(8, &d);
+                    enc.set_bytes(9, &inter);
                     enc.dispatch_threadgroups(((d + 7) / 8, N_EXPERTS as u32, 1), (64, 1, 1));
                 }
 
                 enc.set_pipeline(&self.pipelines.moe_reduce_8);
                 enc.set_buffer(0, &self.prefill.moe_partials, 0);
                 enc.set_buffer(1, &self.prefill.moe_out, 0);
-                enc.set_bytes(2, &b); enc.set_bytes(3, &d);
+                enc.set_bytes(2, &b);
+                enc.set_bytes(3, &d);
                 enc.dispatch_threads((b * d, 1, 1), (256, 1, 1));
             }
 
@@ -2783,28 +3922,73 @@ impl Inkling2Engine {
                 let c = D as u32;
                 if is_verify {
                     enc.set_pipeline(&self.pipelines.short_conv_static_verify);
-                    enc.set_buffer(0, &self.prefill.moe_out, 0); enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset); enc.set_buffer(2, &cache.m_conv, 0); enc.set_buffer(3, &cache.m_conv_hist, 0); enc.set_buffer(4, &self.prefill.mlp_conved, 0); enc.set_bytes(5, &b); enc.set_bytes(6, &c);
+                    enc.set_buffer(0, &self.prefill.moe_out, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset);
+                    enc.set_buffer(2, &cache.m_conv, 0);
+                    enc.set_buffer(3, &cache.m_conv_hist, 0);
+                    enc.set_buffer(4, &self.prefill.mlp_conved, 0);
+                    enc.set_bytes(5, &b);
+                    enc.set_bytes(6, &c);
                     enc.dispatch_threads((c, 1, 1), (256, 1, 1));
                 } else {
-                    enc.set_pipeline(&self.pipelines.short_conv_static_batch);
-                    enc.set_buffer(0, &self.prefill.moe_out, 0); enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset); enc.set_buffer(2, &cache.m_conv, 0); enc.set_buffer(3, &self.prefill.mlp_conved, 0); enc.set_bytes(4, &b); enc.set_bytes(5, &c);
-                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                    self.enc_short_conv_static_batch(
+                        &enc,
+                        &self.prefill.moe_out,
+                        layer.ffn_post_conv.offset,
+                        &cache.m_conv,
+                        &self.prefill.mlp_conved,
+                        b,
+                        c,
+                    );
                 }
             }
-            self.enc_vec_add(&enc, &self.prefill.residual, &self.prefill.mlp_conved, &self.prefill.h, bd);
+            self.enc_vec_add(
+                &enc,
+                &self.prefill.residual,
+                &self.prefill.mlp_conved,
+                &self.prefill.h,
+                bd,
+            );
         }
 
         if record_taps || is_verify {
             // Compute final depth_attn + output_norm for ALL B tokens (needed for tap 3 & verify!)
             self.enc_rms_norm_batch(&enc, &self.prefill.h, 0, None, &self.prefill.normed, 0, b);
-            self.enc_depth_attn_batch(&enc, &self.prefill.blocks, &self.prefill.normed, self.output_res_query, &self.prefill.mlp_in, n_blocks as u32, 1, b);
-            self.enc_rms_norm_batch(&enc, &self.prefill.mlp_in, 0, Some(self.output_norm), &self.prefill.mlp_normed, 0, b);
+            self.enc_depth_attn_batch(
+                &enc,
+                &self.prefill.blocks,
+                &self.prefill.normed,
+                self.output_res_query,
+                &self.prefill.mlp_in,
+                n_blocks as u32,
+                1,
+                b,
+            );
+            self.enc_rms_norm_batch(
+                &enc,
+                &self.prefill.mlp_in,
+                0,
+                Some(self.output_norm),
+                &self.prefill.mlp_normed,
+                0,
+                b,
+            );
             if record_taps {
                 self.enc_save_tap(&enc, &self.prefill.mlp_normed, base_pos, 3, b);
             }
             if is_verify {
                 let n_vocab = VOCAB_UNPADDED as u32;
-                self.enc_q8_matmul_batch(&enc, self.output_weight, &self.prefill.mlp_normed, 0, &self.prefill.verify_logits, 0, b, n_vocab, D as u32);
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    self.output_weight,
+                    &self.prefill.mlp_normed,
+                    0,
+                    &self.prefill.verify_logits,
+                    0,
+                    b,
+                    n_vocab,
+                    D as u32,
+                );
                 let total_v = b * n_vocab;
                 let cap: f32 = 30.0;
                 enc.set_pipeline(&self.pipelines.logit_softcap);
@@ -2820,7 +4004,16 @@ impl Inkling2Engine {
                 enc.dispatch_threadgroups((b, 1, 1), (256, 1, 1));
             } else if compute_last_logits {
                 let last_t = b_usize - 1;
-                self.enc_q8_matvec(&enc, self.output_weight, &self.prefill.mlp_normed, last_t * D * 4, &self.scratch.logits, 0, VOCAB_UNPADDED as u32, D as u32);
+                self.enc_q8_matvec(
+                    &enc,
+                    self.output_weight,
+                    &self.prefill.mlp_normed,
+                    last_t * D * 4,
+                    &self.scratch.logits,
+                    0,
+                    VOCAB_UNPADDED as u32,
+                    D as u32,
+                );
                 let n_vocab = VOCAB_UNPADDED as u32;
                 let cap: f32 = 30.0;
                 enc.set_pipeline(&self.pipelines.logit_softcap);
@@ -2844,14 +4037,52 @@ impl Inkling2Engine {
             }
         } else if compute_last_logits {
             let last_t = b_usize - 1;
-            self.enc_vec_copy(&enc, &self.prefill.h, last_t * D * 4, &self.scratch.h, 0, D as u32);
+            self.enc_vec_copy(
+                &enc,
+                &self.prefill.h,
+                last_t * D * 4,
+                &self.scratch.h,
+                0,
+                D as u32,
+            );
             for bi in 0..n_blocks {
-                self.enc_vec_copy(&enc, &self.prefill.blocks, (bi * b_usize + last_t) * D * 4, &self.scratch.blocks, bi * D * 4, D as u32);
+                self.enc_vec_copy(
+                    &enc,
+                    &self.prefill.blocks,
+                    (bi * b_usize + last_t) * D * 4,
+                    &self.scratch.blocks,
+                    bi * D * 4,
+                    D as u32,
+                );
             }
             self.enc_rms_norm(&enc, &self.scratch.h, 0, None, &self.scratch.normed, 0);
-            self.enc_depth_attn(&enc, &self.scratch.blocks, &self.scratch.normed, self.output_res_query, &self.scratch.mlp_in, n_blocks as u32, 1);
-            self.enc_rms_norm(&enc, &self.scratch.mlp_in, 0, Some(self.output_norm), &self.scratch.mlp_normed, 0);
-            self.enc_q8_matvec(&enc, self.output_weight, &self.scratch.mlp_normed, 0, &self.scratch.logits, 0, VOCAB_UNPADDED as u32, D as u32);
+            self.enc_depth_attn(
+                &enc,
+                &self.scratch.blocks,
+                &self.scratch.normed,
+                self.output_res_query,
+                &self.scratch.mlp_in,
+                n_blocks as u32,
+                1,
+            );
+            self.enc_rms_norm(
+                &enc,
+                &self.scratch.mlp_in,
+                0,
+                Some(self.output_norm),
+                &self.scratch.mlp_normed,
+                0,
+            );
+            self.enc_q8_matvec(
+                &enc,
+                self.output_weight,
+                &self.scratch.mlp_normed,
+                0,
+                &self.scratch.logits,
+                0,
+                VOCAB_UNPADDED as u32,
+                D as u32,
+            );
 
             let n_vocab = VOCAB_UNPADDED as u32;
             let cap: f32 = 30.0;
@@ -2912,7 +4143,8 @@ impl Inkling2Engine {
         let n_sliding = self.caches.iter().filter(|c| c.is_sliding).count();
 
         let mut sliding_kv = Vec::with_capacity(n_sliding * 2 * row_bytes);
-        let mut conv_states = Vec::with_capacity(self.caches.len() * (2 * conv_kv_bytes + 2 * conv_d_bytes));
+        let mut conv_states =
+            Vec::with_capacity(self.caches.len() * (2 * conv_kv_bytes + 2 * conv_d_bytes));
 
         for c in &self.caches {
             conv_states.extend_from_slice(&c.k_conv.as_slice::<u8>()[..conv_kv_bytes]);
@@ -2977,10 +4209,38 @@ impl Inkling2Engine {
         let cb = self.device.command_buffer();
         let enc = cb.compute_encoder();
         for c in &self.caches {
-            self.enc_vec_copy(&enc, &c.k_conv_hist, keep_idx * 3 * KV_DIM * 4, &c.k_conv, 0, (3 * KV_DIM) as u32);
-            self.enc_vec_copy(&enc, &c.v_conv_hist, keep_idx * 3 * KV_DIM * 4, &c.v_conv, 0, (3 * KV_DIM) as u32);
-            self.enc_vec_copy(&enc, &c.a_conv_hist, keep_idx * 3 * D * 4, &c.a_conv, 0, (3 * D) as u32);
-            self.enc_vec_copy(&enc, &c.m_conv_hist, keep_idx * 3 * D * 4, &c.m_conv, 0, (3 * D) as u32);
+            self.enc_vec_copy(
+                &enc,
+                &c.k_conv_hist,
+                keep_idx * 3 * KV_DIM * 4,
+                &c.k_conv,
+                0,
+                (3 * KV_DIM) as u32,
+            );
+            self.enc_vec_copy(
+                &enc,
+                &c.v_conv_hist,
+                keep_idx * 3 * KV_DIM * 4,
+                &c.v_conv,
+                0,
+                (3 * KV_DIM) as u32,
+            );
+            self.enc_vec_copy(
+                &enc,
+                &c.a_conv_hist,
+                keep_idx * 3 * D * 4,
+                &c.a_conv,
+                0,
+                (3 * D) as u32,
+            );
+            self.enc_vec_copy(
+                &enc,
+                &c.m_conv_hist,
+                keep_idx * 3 * D * 4,
+                &c.m_conv,
+                0,
+                (3 * D) as u32,
+            );
         }
         enc.end();
         cb.commit_and_wait();

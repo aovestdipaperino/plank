@@ -125,6 +125,13 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
         Ok(None)
     }
 
+    /// Optional single-slot logit readback (`0..=drafted.len()`) from the last
+    /// [`Self::spec_verify_greedy`] call, used to sample the mismatch or bonus token
+    /// on non-greedy turns without copying all verify rows.
+    fn spec_verify_slot_logits(&self, _slot: usize) -> Option<Vec<f32>> {
+        None
+    }
+
     /// Commits `accepted` tokens (`1..=drafted.len()+1`) from the last [`Self::spec_verify`] call
     /// and rolls back any rejected suffix.
     ///
@@ -344,6 +351,11 @@ pub struct NativeEngine<F: NativeFamily> {
     /// restored ones included — and taking the checkpoint's own transcript
     /// would hold those tiers twice.
     pub(crate) warm_pending: bool,
+    /// Logits from the last prefill-only (`n_predict == 0`) pass, keyed by the
+    /// exact session token length. Lets the immediately-following generation
+    /// pass (e.g. memory pass `prefill_memory_prompt` -> `run_memory_round_with`)
+    /// reuse the logits without truncating 1 token and replaying KV!
+    pub(crate) prefill_logits: Option<(usize, Vec<f32>)>,
 }
 
 /// The span role a template kind is recorded under.
@@ -622,6 +634,7 @@ impl<F: NativeFamily> NativeEngine<F> {
             trusted_len: 0,
             device_name,
             warm_pending: false,
+            prefill_logits: None,
         })
     }
 
@@ -657,6 +670,7 @@ impl<F: NativeFamily> NativeEngine<F> {
         self.transcript = TokenTranscript::new();
         self.kinds.clear();
         self.warm_pending = false;
+        self.prefill_logits = None;
     }
 
     /// Prefills `toks` after the session's first `base` tokens (the session
@@ -747,6 +761,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<GenerationStats, EngineError> {
         self.warm_pending = false;
+        let cached_logits = self.prefill_logits.take();
         self.reconcile(prompt.flat());
         let prefix = self.render().generation_prefix(&self.kinds);
         let closed = self.closed_think_for(opts);
@@ -757,29 +772,56 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         }
         self.check_fits(full.len())?;
 
-        // The last prompt token is always evaluated: its logits pick the
-        // first reply token.
+        // Fast-path when a prefill-only pass (`n_predict == 0`, e.g.
+        // `prefill_memory_prompt`) just evaluated this exact prompt: reuse its
+        // cached logits directly without truncating 1 token and replaying KV.
         let mut common = common_prefix(self.session.tokens(), &full);
-        if common == full.len() {
-            common = common.saturating_sub(1);
-        }
         let live = self.session.tokens().len();
-        // Below a restored snapshot's sliding window the session empties.
-        let common = self.session.truncate(common);
-        crate::engine::kv_debug(|| {
-            format!(
-                "{} generate: prompt={} live={live} reused={common}",
-                F::LABEL,
-                full.len()
-            )
-        });
-        let Some(mut logits) = self.prefill(common, &full[common..], interrupt, on_event)? else {
+        let mut logits = if common == full.len()
+            && live == full.len()
+            && let Some((pos, cached)) = cached_logits
+            && pos == full.len()
+        {
+            crate::engine::kv_debug(|| {
+                format!(
+                    "{} generate: prompt={} live={live} reused={common} (cached logits)",
+                    F::LABEL,
+                    full.len()
+                )
+            });
+            cached
+        } else {
+            // The last prompt token is always evaluated: its logits pick the
+            // first reply token.
+            if common == full.len() {
+                common = common.saturating_sub(1);
+            }
+            // Below a restored snapshot's sliding window the session empties.
+            let common = self.session.truncate(common);
+            crate::engine::kv_debug(|| {
+                format!(
+                    "{} generate: prompt={} live={live} reused={common}",
+                    F::LABEL,
+                    full.len()
+                )
+            });
+            let Some(l) = self.prefill(common, &full[common..], interrupt, on_event)? else {
+                return Ok(GenerationStats {
+                    interrupted: true,
+                    ctx_used: count(self.session.tokens().len()),
+                    ..GenerationStats::default()
+                });
+            };
+            l
+        };
+
+        if opts.n_predict == 0 {
+            self.prefill_logits = Some((full.len(), logits));
             return Ok(GenerationStats {
-                interrupted: true,
                 ctx_used: count(self.session.tokens().len()),
                 ..GenerationStats::default()
             });
-        };
+        }
 
         let mut sampler = Sampler::new(if opts.seed != 0 {
             opts.seed
@@ -833,13 +875,14 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             generated += 1;
 
             let rem = usize::try_from((max_tokens - generated).max(0)).unwrap_or(0);
-            if opts.mtp && rem > 0 && self.session.supports_spec() {
-                if is_greedy
-                    && let Some((drafted, target_toks)) = self.session.spec_verify_greedy(t, rem)?
-                {
+            let exact_sampling =
+                !is_greedy && std::env::var_os("PLANK_INKLING_EXACT_SAMPLING").is_some();
+            if opts.mtp && !exact_sampling && rem > 0 && self.session.supports_spec() {
+                if let Some((drafted, target_toks)) = self.session.spec_verify_greedy(t, rem)? {
                     let cur_k = drafted.len();
                     let mut n_match = 0usize;
                     let mut hit_stop = false;
+                    let mut next_slot = cur_k;
                     for (j, &d_tok) in drafted.iter().enumerate() {
                         if generated >= max_tokens {
                             hit_stop = true;
@@ -865,10 +908,18 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             reply.push(target_t);
                             generated += 1;
                         } else {
-                            forced_tok = Some(target_t);
+                            next_slot = j;
                             break;
                         }
                     }
+                    // On non-greedy turns, read back only the single mismatch/bonus
+                    // slot's logits before committing so branch points stay sampled
+                    // while accepted drafts remain zero-copy on GPU (matching ds4 --mtp).
+                    let sampled_next = if !hit_stop && !is_greedy {
+                        self.session.spec_verify_slot_logits(next_slot)
+                    } else {
+                        None
+                    };
                     self.session.spec_commit(n_match + 1)?;
                     spec.steps += 1;
                     spec.drafted += count(cur_k);
@@ -876,12 +927,16 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                     if hit_stop {
                         break;
                     }
-                    if forced_tok.is_none() {
-                        forced_tok = Some(target_toks[cur_k]);
+                    if let Some(slot_logits) = sampled_next {
+                        logits = slot_logits;
+                    } else {
+                        forced_tok = Some(target_toks[next_slot]);
                     }
                     continue;
                 }
-                if let Some((drafted, mut verify_logits)) = self.session.spec_verify(t, rem)? {
+                if is_greedy
+                    && let Some((drafted, mut verify_logits)) = self.session.spec_verify(t, rem)?
+                {
                     let cur_k = drafted.len();
                     let mut n_match = 0usize;
                     let mut hit_stop = false;
@@ -997,6 +1052,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         if self.warm_pending {
             return;
         }
+        self.prefill_logits = None;
         self.reconcile(transcript);
         let want = to_u32(self.transcript.tokens());
         let common = common_prefix(self.session.tokens(), &want);
@@ -1076,6 +1132,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
     /// warm buffer stays: the walk re-appends every tier, and `warm_sync`
     /// matches it against the restored session's own tokens.
     fn set_kv(&mut self, cache: &KVCache) -> Result<(), EngineError> {
+        self.prefill_logits = None;
         self.session.restore(cache.kv())?;
         if self.warm_pending {
             return Ok(());
@@ -1122,6 +1179,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     fn warm_sync(&mut self, on_event: &mut dyn FnMut(EngineEvent)) -> Result<bool, EngineError> {
         self.warm_pending = false;
+        self.prefill_logits = None;
         let want = to_u32(self.transcript.tokens());
         self.check_fits(want.len())?;
         let common = common_prefix(self.session.tokens(), &want);

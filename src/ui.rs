@@ -2436,7 +2436,7 @@ fn attach_image(
         .buf
         .insert(format!("{lead}{} ", crate::imagepaste::placeholder(n)));
     input.sync_popup();
-    log.push_dim(format!("[image #{n} attached: {}]", img.describe()));
+    log.push_media_attachment(tui::MediaAttachmentInfo::from(&img));
     attachments.push(img);
 }
 
@@ -15328,12 +15328,14 @@ impl Agent<'_> {
                         // they referred to go too.
                         if !attachments.is_empty() {
                             attachments.clear();
+                            log.remove_open_media_attachments();
                             log.push_dim("[image attachments removed]");
                         }
                     } else if attachments.is_empty() {
                         log.push_spans(quit_hint_spans());
                     } else {
                         attachments.clear();
+                        log.remove_open_media_attachments();
                         log.push_dim("[image attachments removed]");
                     }
                 }
@@ -15368,6 +15370,11 @@ impl Agent<'_> {
                 KeyCode::Char('w') if ctrl => input.buf.delete_prev_word(),
                 KeyCode::Char('a') if ctrl => input.buf.move_home(),
                 KeyCode::Char('e') if ctrl => input.buf.move_end(),
+                // Ctrl-O toggles the most recent attached-media banner between
+                // its collapsed summary and its per-image details.
+                KeyCode::Char('o') if ctrl => {
+                    log.toggle_media_attachments();
+                }
                 // Ctrl-R rates the last assistant turn into the feedback
                 // sidecar (never the transcript, model context, or KV).
                 KeyCode::Char('r') if ctrl => match self.rate_last_turn("+") {
@@ -15626,6 +15633,7 @@ impl Agent<'_> {
                         // The engine is text-only: attach pasted images as
                         // cached-file references the model can open with its
                         // read/bash tools instead of inline content blocks.
+                        log.close_media_attachments();
                         let message = attach_message(&line, attachments.drain(..), &mut log);
                         let echo = if line.is_empty() { &message } else { &line };
                         log.push_user_echo(echo);
@@ -17842,10 +17850,18 @@ impl Agent<'_> {
         }
 
         let task = crate::memextract::build_prompt(&slice, &entries, project_scope, active);
+        let live_task = Some(crate::memextract::build_live_prompt(
+            &entries,
+            project_scope,
+            active,
+        ));
+        let tail_hash = crate::memextract::transcript_tail_hash(&self.session.transcript);
         self.extract_state.finish(depth);
         self.memory_jobs.push_back(crate::memextract::MemoryJob {
             task,
+            live_task,
             depth,
+            tail_hash,
             attempts: 0,
             resume: None,
         });
@@ -17942,9 +17958,20 @@ impl Agent<'_> {
         // `/think` room guard uses) with space for the reply. A span that
         // does not fit is a property of *this job* — the excerpt is already
         // capped by `build_prompt`, so nothing about it shrinks on a retry.
+        // When the job runs directly after the unchanged live transcript already
+        // in the KV cache, use `live_task` (no duplicate conversation excerpt);
+        // fall back to the self-contained `job.task` only if the transcript
+        // moved on (`/clear`, compaction, or another turn).
+        let live_unchanged = self.session.transcript.len() == job.depth
+            && crate::memextract::transcript_tail_hash(&self.session.transcript) == job.tail_hash;
+        let task_text: String = if live_unchanged {
+            job.live_task.as_deref().unwrap_or(&job.task).to_owned()
+        } else {
+            job.task.clone()
+        };
         let need = self
             .engine
-            .count_tokens(&job.task)
+            .count_tokens(&task_text)
             .saturating_add(crate::memextract::REPLY_RESERVE_TOKENS);
         let ctx = self.engine.ctx_size();
         if self.last_ctx_used.saturating_add(need) > ctx {
@@ -17966,7 +17993,7 @@ impl Agent<'_> {
         // (`Status::memory_pass`): no title change and no scrollback line,
         // because this is housekeeping, not something the user asked for.
         self.extract_state.begin_pass();
-        let fork_at = self.begin_sidechain(job.task.clone(), true);
+        let fork_at = self.begin_sidechain(task_text.clone(), true);
         // The prefill and the generation share one quiet window, so the job
         // has one console window from start to finish. Two windows left the
         // first one disconnected once its prefill ended, while the pass went
@@ -17981,7 +18008,7 @@ impl Agent<'_> {
                 Err(false) => Err("memory pass: prefill failed".to_owned()),
             }
         });
-        let report = self.end_subagent_fork(fork_at, "memory", &job.task, done);
+        let report = self.end_subagent_fork(fork_at, "memory", &task_text, done);
         self.extract_state.end_pass();
 
         let (usable, interrupted) = match result {
@@ -22212,6 +22239,9 @@ fn busy_ui_loop(
                     {
                         input.hist_idx = None;
                         input.buf.insert("\n");
+                    }
+                    KeyCode::Char('o') if ctrl => {
+                        log.toggle_media_attachments();
                     }
                     KeyCode::Char('j') if ctrl => {
                         input.hist_idx = None;
@@ -27829,7 +27859,9 @@ mod tests {
         agent.suggestion_pending = true;
         agent.memory_jobs.push_back(crate::memextract::MemoryJob {
             task: "x".to_string(),
+            live_task: None,
             depth: 1,
+            tail_hash: 0,
             attempts: 0,
             resume: None,
         });
@@ -42889,7 +42921,9 @@ or the user's next message aborts before its first token"
         agent.session.push(Message::assistant("hi"));
         agent.memory_jobs.push_back(crate::memextract::MemoryJob {
             task: "extract".to_owned(),
+            live_task: None,
             depth: 2,
+            tail_hash: 0,
             attempts: 0,
             resume: None,
         });

@@ -1150,10 +1150,15 @@ pub const PREFILL_VERBS: [&str; 45] = [
 
 /// The rare ones: whatever the agent is doing, roughly one turn in
 /// [`FUN_ODDS`] claims to be doing this instead.
+///
+/// Text-default emoji (`🏎`, `✈`, `🏕`) carry an explicit U+FE0F (VS16) for
+/// the same reason as [`TEMP_MARK`]: without it `unicode_width` measures them
+/// as 1 column while terminals draw them 2 columns wide, so the trailing `…`
+/// lands on top of the glyph.
 pub const FUN_VERBS: [&str; 20] = [
-    "Racing 🏎",
+    "Racing 🏎\u{fe0f}",
     "Fishing 🐟",
-    "Traveling ✈",
+    "Traveling ✈\u{fe0f}",
     "Eating 🍜",
     "Watching 📺",
     "Napping 😴",
@@ -1165,7 +1170,7 @@ pub const FUN_VERBS: [&str; 20] = [
     "Skateboarding 🛹",
     "Rocketing 🚀",
     "Sailing ⛵",
-    "Camping 🏕",
+    "Camping 🏕\u{fe0f}",
     "Grilling 🍖",
     "Skiing 🎿",
     "Yodeling 🎤",
@@ -3544,6 +3549,25 @@ mod tests {
             drawn.len(),
             FUN_VERBS.len()
         );
+    }
+
+    #[test]
+    fn fun_verb_emoji_all_measure_two_columns() {
+        for verb in FUN_VERBS {
+            let (word, emoji) = verb
+                .rsplit_once(' ')
+                .unwrap_or_else(|| panic!("fun verb {verb:?} missing trailing emoji"));
+            assert_eq!(
+                visible_width(emoji),
+                2,
+                "fun verb {verb:?} emoji {emoji:?} must measure 2 columns so trailing `…` does not overlap it"
+            );
+            assert_eq!(
+                visible_width(verb),
+                visible_width(word) + 1 + 2,
+                "fun verb {verb:?} total width"
+            );
+        }
     }
 
     #[test]

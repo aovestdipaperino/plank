@@ -24,7 +24,10 @@ pub struct FastInklingModel {
 impl FastInklingModel {
     pub fn open(path: &Path) -> Result<Self, String> {
         if !path.exists() {
-            return Err(format!("inkling-fast: model file not found: {}", path.display()));
+            return Err(format!(
+                "inkling-fast: model file not found: {}",
+                path.display()
+            ));
         }
         // Auto-discover DSpark drafter unless disabled via PLANK_INKLING_DRAFT=0/none
         let draft_path = discover_draft_path(path);
@@ -66,7 +69,11 @@ impl FastInklingModel {
             ) {
                 Ok(d) => Some(d),
                 Err(e) => {
-                    eprintln!("[inkling-fast] DSpark drafter disabled ({}): {}", dp.display(), e);
+                    eprintln!(
+                        "[inkling-fast] DSpark drafter disabled ({}): {}",
+                        dp.display(),
+                        e
+                    );
                     None
                 }
             }
@@ -129,7 +136,11 @@ fn build_banded_vocab_ids(max_vocab: usize, unpadded_vocab: usize) -> Vec<u32> {
 fn discover_draft_path(model_path: &Path) -> Option<PathBuf> {
     if let Ok(v) = std::env::var("PLANK_INKLING_DRAFT") {
         let trimmed = v.trim();
-        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") {
+        if trimmed.is_empty()
+            || trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+        {
             return None;
         }
         let p = PathBuf::from(trimmed);
@@ -297,12 +308,46 @@ impl FastInklingSession {
         }
         // Instant (<1 ms) rollback when `p` matches our pre-prefill sliding+conv
         // checkpoint (e.g. rewinding after a background memory pass). All 8 global
-        // attention KV caches and DSpark taps [0..p) are append-only and intact.
+        // attention KV caches and DSpark taps [0..cp.pos) are append-only and intact.
+        // If `cp.pos < p`, restore `cp` in <1 ms and replay ONLY `[cp.pos..p]` while
+        // keeping `self.checkpoint` intact so a subsequent rewind to `cp.pos` (e.g.
+        // `end_subagent_fork`) is still an instant <1 ms restore instead of a full
+        // from-zero replay!
         if let Some(ref cp) = self.checkpoint {
-            if cp.pos == p {
+            if cp.pos <= p {
+                let cp_pos = cp.pos;
+                if cp_pos == p {
+                    self.eng.restore_sliding_checkpoint(cp);
+                    if let Some(ref mut dr) = self.drafter {
+                        dr.rollback_to(p);
+                    }
+                    self.tokens.truncate(p);
+                    return Ok(());
+                }
+                if interrupt() {
+                    return Err("inkling-fast: truncate interrupted".into());
+                }
+                let suffix: Vec<u32> = self.tokens[cp_pos..p].iter().map(|&t| t as u32).collect();
                 self.eng.restore_sliding_checkpoint(cp);
                 if let Some(ref mut dr) = self.drafter {
-                    dr.rollback_to(p);
+                    dr.rollback_to(cp_pos);
+                }
+                let chunk = self
+                    .eng
+                    .config
+                    .prefill_batch
+                    .clamp(1, engine::MAX_PREFILL_BATCH);
+                let mut idx = 0;
+                while idx < suffix.len() {
+                    if interrupt() {
+                        self.tokens.truncate(cp_pos + idx);
+                        return Err("inkling-fast: truncate interrupted".into());
+                    }
+                    let end = (idx + chunk).min(suffix.len());
+                    let _ = self
+                        .eng
+                        .forward_batch_ex(&suffix[idx..end], false, true, false);
+                    idx = end;
                 }
                 self.tokens.truncate(p);
                 return Ok(());
@@ -319,7 +364,11 @@ impl FastInklingSession {
         if let Some(ref mut dr) = self.drafter {
             dr.reset();
         }
-        let chunk = self.eng.config.prefill_batch.clamp(1, engine::MAX_PREFILL_BATCH);
+        let chunk = self
+            .eng
+            .config
+            .prefill_batch
+            .clamp(1, engine::MAX_PREFILL_BATCH);
         let mut idx = 0;
         while idx < prefix.len() {
             if interrupt() {
@@ -327,7 +376,9 @@ impl FastInklingSession {
                 return Err("inkling-fast: truncate interrupted".into());
             }
             let end = (idx + chunk).min(prefix.len());
-            let _ = self.eng.forward_batch_ex(&prefix[idx..end], false, true, false);
+            let _ = self
+                .eng
+                .forward_batch_ex(&prefix[idx..end], false, true, false);
             idx = end;
         }
         self.tokens.truncate(p);
@@ -431,7 +482,11 @@ impl FastInklingSession {
         if std::env::var_os("PLANK_INKLING_PROFILE").is_some() {
             let mut n_m = 0usize;
             for i in 0..cur_k {
-                if target_toks[i] == drafted[i] { n_m += 1; } else { break; }
+                if target_toks[i] == drafted[i] {
+                    n_m += 1;
+                } else {
+                    break;
+                }
             }
             eprintln!("[spec-prof] pos={old_pos} k={cur_k} acc={}/{} draft={d_ms:.2}ms verify={v_ms:.2}ms total={:.2}ms ({:.1} tok/s)",
                 n_m + 1, cur_k + 1, d_ms + v_ms, (n_m + 1) as f64 / ((d_ms + v_ms) / 1000.0));
@@ -443,6 +498,14 @@ impl FastInklingSession {
             drafted: drafted.clone(),
         });
         Ok(Some((drafted, target_toks)))
+    }
+
+    /// Read back a single slot's logits (`0..=drafted.len()`) from the last `spec_verify_greedy`
+    /// call (before `spec_commit`) so non-greedy turns can sample the mismatch or bonus token
+    /// without copying all `(k + 1)` logit rows to the CPU.
+    pub fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        let ps = self.pending_spec.as_ref()?;
+        (slot <= ps.drafted.len()).then(|| self.eng.verify_logits_slot(slot))
     }
 
     /// Commit `accepted` tokens (1..=cur_k+1: anchor + `accepted - 1` matched drafts) from the last `spec_verify`.
