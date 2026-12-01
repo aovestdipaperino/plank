@@ -7,6 +7,14 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+**v7.1.0: Inkling 2 Metal engine, M5 NAX prefill, live-KV memory pass, and collapsible media attachments.**
+Promotes the 7.0.x beta series to stable: native Metal Inkling-2-Mini engine
+with DSpark speculative decoding (including single-slot logit readback for
+sampled turns and incremental checkpoint rollback), M5+ Neural Accelerator
+(NAX) prefill for Inkling 2 and Qwen3.8-Flash-Next, live-KV memory extraction
+without re-prefilling the transcript excerpt, collapsible `ctrl+o` media
+attachment banners in the TUI, and VS16 emoji width fixes for spinner verbs.
+
 **v7.0.11 beta: Inkling 2 Metal engine and M5 Neural Accelerator prefill.**
 `plank --model inkling2` and `inkling2-fast` run Inkling-2-Mini on a native
 Metal engine with DSpark speculative decoding for both greedy and sampled
