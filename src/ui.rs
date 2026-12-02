@@ -760,6 +760,12 @@ const REPEAT_THINK_BUDGET_CTX_SHARE: usize = 10;
 /// from zero after every stop, so the task could never finish through
 /// reasoning. The rung is a backstop against drift, not a ration.
 fn repeat_think_budget(ctx_size: i32) -> usize {
+    if let Some(raw) = std::env::var_os("PLANK_THINK_BUDGET_BYTES")
+        && let Ok(n) = raw.to_string_lossy().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
     (usize::try_from(ctx_size).unwrap_or(0) / REPEAT_THINK_BUDGET_CTX_SHARE)
         .max(REPEAT_THINK_BUDGET_FLOOR)
 }

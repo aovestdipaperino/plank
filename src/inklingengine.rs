@@ -1458,6 +1458,13 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         }
     }
 
+    /// Ban `<|content_thinking|>` whenever a pass runs with [`ThinkMode::Off`]
+    /// so `--nothink` (including tool-return turns) and closed-think recovery
+    /// cannot open a reasoning block and trip `guard: budget`.
+    fn banned_when_nothink(&self) -> Option<u32> {
+        Some(self.ids.content_thinking)
+    }
+
     /// The engine's own chunk, one interrupt poll per chunk.
     fn prefill_chunk(&self, _keys: usize) -> usize {
         512
