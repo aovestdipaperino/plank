@@ -142,6 +142,7 @@ pub mod notify;
 pub mod obscura_web;
 pub mod openfile;
 pub mod platform;
+pub mod pluginengine;
 pub mod plugins;
 pub mod prefix;
 pub mod profile;

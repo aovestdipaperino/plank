@@ -1,0 +1,1014 @@
+//! [`PluginEngine`]: an [`Engine`] whose inference runs in another process,
+//! reached over the engine plugin protocol (`crates/engine-protocol`) on a
+//! pair of byte streams, normally a child's stdin and stdout.
+//!
+//! One request is in flight at a time: the connection sits behind a `Mutex`
+//! because `count_tokens(&self, ..)` must write a request and read its reply,
+//! and every other call locks it too. That also serializes generations, which
+//! the host relies on (it remembers only the latest cancelled id). Generation
+//! ids start at 1; the host reserves 0 for `WarmSync` events.
+//!
+//! The `greedy` argument of `generate` is ignored: the host derives greedy
+//! sampling itself from the stream, so nothing about it crosses the pipe.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use engine_api::engine::{
+    Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, Prompt,
+    ThinkMode,
+};
+use engine_api::kvcache::KVCache;
+use engine_protocol::PROTOCOL_VERSION;
+use engine_protocol::frame::{Kind, MAX_FRAME, read_frame, read_json, write_frame, write_json};
+use engine_protocol::msg::{Caps, Hello, KV_SIGNATURE, Request, Response};
+
+/// How often `generate` polls `interrupt()` while no message arrives.
+const POLL: Duration = Duration::from_millis(25);
+
+/// What the reader thread hands the caller.
+enum Msg {
+    Resp(Response),
+    /// The raw frame that follows a `Response::KvFollows`.
+    Kv(Vec<u8>),
+    /// The response stream ended or broke; the reader has stopped.
+    Closed(String),
+}
+
+/// The request side of the connection plus the reader thread's channel.
+struct Conn {
+    writer: Box<dyn Write + Send>,
+    rx: Receiver<Msg>,
+    next_id: u64,
+    /// Why the connection is gone, once it is; every later call reports it.
+    dead: Option<String>,
+}
+
+fn exited(why: &str) -> EngineError {
+    EngineError::new(format!("engine plugin exited: {why}"))
+}
+
+fn unexpected(what: &str, resp: &Response) -> EngineError {
+    EngineError::new(format!(
+        "engine plugin sent an unexpected reply to {what}: {resp:?}"
+    ))
+}
+
+impl Conn {
+    fn fail(&mut self, why: String) -> EngineError {
+        let err = exited(&why);
+        self.dead.get_or_insert(why);
+        err
+    }
+
+    fn check_alive(&self) -> Result<(), EngineError> {
+        self.dead.as_deref().map_or(Ok(()), |why| Err(exited(why)))
+    }
+
+    fn send(&mut self, req: &Request) -> Result<(), EngineError> {
+        self.check_alive()?;
+        write_json(&mut self.writer, req).map_err(|e| self.fail(format!("write failed: {e}")))
+    }
+
+    /// The next message; `Closed` and a gone reader become the exit error.
+    fn recv(&mut self) -> Result<Msg, EngineError> {
+        self.check_alive()?;
+        match self.rx.recv() {
+            Ok(Msg::Closed(why)) => Err(self.fail(why)),
+            Ok(m) => Ok(m),
+            Err(_) => Err(self.fail("connection closed".into())),
+        }
+    }
+
+    /// The next response that is not leftover generation traffic.
+    fn reply(&mut self) -> Result<Response, EngineError> {
+        loop {
+            match self.recv()? {
+                Msg::Resp(Response::Event { .. } | Response::Done { .. }) => {}
+                Msg::Resp(Response::Failed { error, .. }) => return Err(error),
+                Msg::Resp(r) => return Ok(r),
+                Msg::Kv(_) => {
+                    return Err(self.fail("a raw frame arrived without KvFollows".into()));
+                }
+                Msg::Closed(_) => unreachable!("recv maps Closed to an error"),
+            }
+        }
+    }
+
+    fn call(&mut self, req: &Request) -> Result<Response, EngineError> {
+        self.send(req)?;
+        self.reply()
+    }
+}
+
+fn reader_loop(mut r: impl Read, tx: &mpsc::Sender<Msg>) {
+    loop {
+        let msg = match read_json::<Response>(&mut r) {
+            Ok(Some(Response::KvFollows)) => {
+                if tx.send(Msg::Resp(Response::KvFollows)).is_err() {
+                    return;
+                }
+                match read_frame(&mut r) {
+                    Ok(Some((Kind::Raw, bytes))) => Msg::Kv(bytes),
+                    Ok(Some((kind, _))) => Msg::Closed(format!(
+                        "expected a raw frame after KvFollows, got {kind:?}"
+                    )),
+                    Ok(None) => Msg::Closed("end of stream before the KV frame".into()),
+                    Err(e) => Msg::Closed(format!("read failed: {e}")),
+                }
+            }
+            Ok(Some(r)) => Msg::Resp(r),
+            Ok(None) => Msg::Closed("end of stream".into()),
+            Err(e) => Msg::Closed(format!("read failed: {e}")),
+        };
+        let stop = matches!(msg, Msg::Closed(_));
+        if tx.send(msg).is_err() || stop {
+            return;
+        }
+    }
+}
+
+/// Reads one handshake message; EOF and errors are the exit error.
+fn handshake_msg(r: &mut impl Read) -> Result<Response, EngineError> {
+    match read_json::<Response>(r) {
+        Ok(Some(Response::Failed { error, .. })) => Err(error),
+        Ok(Some(resp)) => Ok(resp),
+        Ok(None) => Err(exited("end of stream during the handshake")),
+        Err(e) => Err(exited(&format!("handshake read failed: {e}"))),
+    }
+}
+
+fn check_hello(hello: &Hello, expect_syntax: &str) -> Result<(), EngineError> {
+    if hello.protocol != PROTOCOL_VERSION {
+        return Err(EngineError::new(format!(
+            "engine plugin {} speaks protocol {}, plank speaks {PROTOCOL_VERSION}",
+            hello.plugin, hello.protocol
+        )));
+    }
+    if hello.syntax_id != expect_syntax {
+        return Err(EngineError::new(format!(
+            "engine plugin {} speaks tool syntax {:?}, expected {expect_syntax:?}",
+            hello.plugin, hello.syntax_id
+        )));
+    }
+    if hello.trace_stream_version != trace_stream::VERSION {
+        return Err(EngineError::new(format!(
+            "engine plugin {} was built against trace-stream {}, plank has {}",
+            hello.plugin,
+            hello.trace_stream_version,
+            trace_stream::VERSION
+        )));
+    }
+    Ok(())
+}
+
+/// An [`Engine`] served by another process over the engine plugin protocol.
+pub struct PluginEngine {
+    conn: Mutex<Conn>,
+    caps: Caps,
+    plugin: String,
+    child: Option<Child>,
+}
+
+impl std::fmt::Debug for PluginEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PluginEngine")
+            .field("plugin", &self.plugin)
+            .field("ctx_size", &self.caps.ctx_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PluginEngine {
+    /// Connects over `r` (the plugin's responses) and `w` (its requests):
+    /// reads `Hello` and `Ready`, then hands `r` to a reader thread.
+    ///
+    /// # Errors
+    /// A protocol version other than [`PROTOCOL_VERSION`], a `syntax_id`
+    /// other than `expect_syntax`, a `trace_stream_version` other than
+    /// [`trace_stream::VERSION`], a plugin that fails or exits during the
+    /// handshake, or one that sends anything but `Hello` then `Ready`.
+    pub fn from_streams<R, W>(mut r: R, w: W, expect_syntax: &str) -> Result<Self, EngineError>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        let hello = match handshake_msg(&mut r)? {
+            Response::Hello(h) => h,
+            other => return Err(unexpected("the handshake", &other)),
+        };
+        check_hello(&hello, expect_syntax)?;
+        let caps = match handshake_msg(&mut r)? {
+            Response::Ready(c) => c,
+            other => return Err(unexpected("the handshake", &other)),
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || reader_loop(r, &tx));
+        Ok(Self {
+            conn: Mutex::new(Conn {
+                writer: Box::new(w),
+                rx,
+                next_id: 1,
+                dead: None,
+            }),
+            caps,
+            plugin: hello.plugin,
+            child: None,
+        })
+    }
+
+    /// Starts `program` with piped stdin and stdout and connects to it. The
+    /// child is killed and reaped when the engine drops, or here when the
+    /// handshake fails.
+    ///
+    /// # Errors
+    /// The program cannot be started, or [`Self::from_streams`] fails.
+    pub fn spawn(
+        program: &Path,
+        args: &[String],
+        expect_syntax: &str,
+    ) -> Result<Self, EngineError> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                EngineError::new(format!(
+                    "cannot start engine plugin {}: {e}",
+                    program.display()
+                ))
+            })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EngineError::new("engine plugin pipes were not created"));
+        };
+        match Self::from_streams(stdout, stdin, expect_syntax) {
+            Ok(mut engine) => {
+                engine.child = Some(child);
+                Ok(engine)
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(e)
+            }
+        }
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, Conn>, EngineError> {
+        self.conn
+            .lock()
+            .map_err(|_| EngineError::new("engine plugin connection poisoned"))
+    }
+
+    /// One request and its reply.
+    fn call(&self, req: &Request) -> Result<Response, EngineError> {
+        self.lock()?.call(req)
+    }
+
+    /// A request answered with `Ack`.
+    fn call_ack(&self, what: &str, req: &Request) -> Result<(), EngineError> {
+        match self.call(req)? {
+            Response::Ack => Ok(()),
+            other => Err(unexpected(what, &other)),
+        }
+    }
+}
+
+impl Drop for PluginEngine {
+    fn drop(&mut self) {
+        let conn = match self.conn.get_mut() {
+            Ok(c) => c,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = conn.send(&Request::Shutdown);
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Engine for PluginEngine {
+    fn generate(
+        &mut self,
+        prompt: Prompt<'_>,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        _greedy: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        let Prompt::Flat(text) = prompt else {
+            return Err(EngineError::new(
+                "structured prompts are not supported by plugin engines",
+            ));
+        };
+        let mut conn = self.lock()?;
+        let id = conn.next_id;
+        conn.next_id += 1;
+        conn.send(&Request::Generate {
+            id,
+            prompt: text.to_string(),
+            opts: opts.clone(),
+        })?;
+        let mut cancelled = false;
+        loop {
+            conn.check_alive()?;
+            match conn.rx.recv_timeout(POLL) {
+                Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
+                Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => return Ok(stats),
+                Ok(Msg::Resp(Response::Failed { id: x, error })) if x.is_none_or(|x| x == id) => {
+                    return Err(error);
+                }
+                Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
+                Ok(Msg::Kv(_)) => {
+                    return Err(conn.fail("a raw frame arrived without KvFollows".into()));
+                }
+                Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(conn.fail("connection closed".into()));
+                }
+            }
+            if !cancelled && interrupt() {
+                cancelled = true;
+                conn.send(&Request::Cancel { id })?;
+            }
+        }
+    }
+
+    fn count_tokens(&self, text: &str) -> i32 {
+        let req = Request::CountTokens {
+            text: text.to_string(),
+        };
+        match self.call(&req) {
+            Ok(Response::Count(n)) => n,
+            // No error channel here: estimate, and let the next `&mut` call
+            // surface a broken connection.
+            _ => i32::try_from(text.len() / 4).unwrap_or(i32::MAX),
+        }
+    }
+
+    fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+        self.call_ack(
+            "WarmReset",
+            &Request::WarmReset {
+                system: system.to_string(),
+            },
+        )
+    }
+
+    fn warm_append(&mut self, text: Option<&str>) -> Result<(), EngineError> {
+        self.call_ack(
+            "WarmAppend",
+            &Request::WarmAppend {
+                text: text.map(str::to_string),
+            },
+        )
+    }
+
+    fn warm_append_system(&mut self, text: &str) -> Result<(), EngineError> {
+        self.call_ack(
+            "WarmAppendSystem",
+            &Request::WarmAppendSystem {
+                text: text.to_string(),
+            },
+        )
+    }
+
+    /// The host streams the sync's events as `Event { id: 0 }` before the
+    /// final `Bool`, so this cannot use the plain request/reply path.
+    fn warm_sync(&mut self, on_event: &mut dyn FnMut(EngineEvent)) -> Result<bool, EngineError> {
+        let mut conn = self.lock()?;
+        conn.send(&Request::WarmSync)?;
+        loop {
+            match conn.recv()? {
+                Msg::Resp(Response::Event { id: 0, event }) => on_event(event),
+                Msg::Resp(Response::Bool(b)) => return Ok(b),
+                Msg::Resp(Response::Failed { error, .. }) => return Err(error),
+                Msg::Resp(Response::Event { .. } | Response::Done { .. }) => {}
+                Msg::Resp(other) => return Err(unexpected("WarmSync", &other)),
+                Msg::Kv(_) => {
+                    return Err(conn.fail("a raw frame arrived without KvFollows".into()));
+                }
+                Msg::Closed(_) => unreachable!("recv maps Closed to an error"),
+            }
+        }
+    }
+
+    // The next four have no error channel: a failure is dropped here and the
+    // next fallible call reports a broken connection.
+    fn sync_to_prefix(&mut self, transcript: &str) {
+        let _ = self.call_ack(
+            "SyncToPrefix",
+            &Request::SyncToPrefix {
+                transcript: transcript.to_string(),
+            },
+        );
+    }
+
+    fn kv_reuse_probe(&mut self, transcript: &str, think: ThinkMode) -> Option<KvReuse> {
+        let req = Request::KvReuseProbe {
+            transcript: transcript.to_string(),
+            think,
+        };
+        match self.call(&req) {
+            Ok(Response::Probe(p)) => p,
+            _ => None,
+        }
+    }
+
+    fn set_think_mode(&mut self, mode: ThinkMode) {
+        let _ = self.call_ack("SetThinkMode", &Request::SetThinkMode { mode });
+    }
+
+    fn set_trusted_system_prefix(&mut self, len: usize) {
+        let _ = self.call_ack(
+            "SetTrustedSystemPrefix",
+            &Request::SetTrustedSystemPrefix { len },
+        );
+    }
+
+    fn get_kv(&mut self) -> Option<KVCache> {
+        let mut conn = self.lock().ok()?;
+        match conn.call(&Request::GetKv).ok()? {
+            Response::KvFollows => match conn.recv().ok()? {
+                Msg::Kv(bytes) => KVCache::decode(&bytes, KV_SIGNATURE),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn set_kv(&mut self, cache: &KVCache) -> Result<(), EngineError> {
+        let blob = cache.encode(KV_SIGNATURE);
+        // A `SetKv` without its raw frame ends the host's connection, so a
+        // blob the frame cannot carry is refused before anything is written.
+        if u32::try_from(blob.len()).map_or(true, |n| n > MAX_FRAME) {
+            return Err(EngineError::new(
+                "KV snapshot too large for the engine pipe",
+            ));
+        }
+        let mut conn = self.lock()?;
+        conn.send(&Request::SetKv)?;
+        if let Err(e) = write_frame(&mut conn.writer, Kind::Raw, &blob) {
+            return Err(conn.fail(format!("write failed: {e}")));
+        }
+        match conn.reply()? {
+            Response::Ack => Ok(()),
+            other => Err(unexpected("SetKv", &other)),
+        }
+    }
+
+    fn release_session(&mut self) -> bool {
+        matches!(
+            self.call(&Request::ReleaseSession),
+            Ok(Response::Bool(true))
+        )
+    }
+
+    fn wants_structured(&self) -> bool {
+        self.caps.wants_structured
+    }
+
+    fn emits_think_tags(&self) -> bool {
+        self.caps.emits_think_tags
+    }
+
+    fn kv_truncates_exactly(&self) -> bool {
+        self.caps.kv_truncates_exactly
+    }
+
+    fn splits_system_tail(&self) -> bool {
+        self.caps.splits_system_tail
+    }
+
+    fn ctx_size(&self) -> i32 {
+        self.caps.ctx_size
+    }
+
+    fn model_name(&self) -> String {
+        self.caps.model_name.clone()
+    }
+
+    fn is_local(&self) -> bool {
+        self.caps.is_local
+    }
+
+    fn has_vision(&self) -> bool {
+        self.caps.has_vision
+    }
+
+    fn spec_capable(&self) -> bool {
+        self.caps.spec_capable
+    }
+
+    fn supports_aside(&self) -> bool {
+        self.caps.supports_aside
+    }
+
+    fn supports_decide(&self) -> bool {
+        self.caps.supports_decide
+    }
+
+    fn kv_variant(&self) -> String {
+        self.caps.kv_variant.clone()
+    }
+
+    fn max_parallel(&self) -> usize {
+        self.caps.max_parallel
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_api::engine::{EchoEngine, GenerationOptions, Prompt};
+    use engine_host::{HostInfo, serve};
+    use std::io::pipe;
+
+    fn connect(syntax: &str, expect: &str) -> Result<PluginEngine, EngineError> {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "echo".into(),
+            version: "0".into(),
+            syntax_id: syntax.into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = EchoEngine::new(4096);
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        PluginEngine::from_streams(resp_r, req_w, expect)
+    }
+
+    #[test]
+    fn a_matching_handshake_connects_and_reports_capabilities() {
+        let e = connect("dsml41", "dsml41").unwrap();
+        assert_eq!(e.ctx_size(), 4096);
+    }
+
+    #[test]
+    fn a_syntax_mismatch_is_refused_by_name() {
+        let err = connect("gemma", "dsml41").unwrap_err();
+        assert!(err.to_string().contains("gemma"), "{err}");
+    }
+
+    #[test]
+    fn generate_streams_events_and_returns_stats_like_the_direct_engine() {
+        let opts = GenerationOptions::default();
+        let mut direct = EchoEngine::new(4096);
+        let mut want = String::new();
+        let want_stats = direct
+            .generate(
+                Prompt::Flat("hello"),
+                &opts,
+                &|| false,
+                &|| false,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        want.push_str(&t);
+                    }
+                },
+            )
+            .unwrap();
+        let mut piped = connect("dsml41", "dsml41").unwrap();
+        let mut got = String::new();
+        let got_stats = piped
+            .generate(
+                Prompt::Flat("hello"),
+                &opts,
+                &|| false,
+                &|| false,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        got.push_str(&t);
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(got, want);
+        assert_eq!(got_stats.generated, want_stats.generated);
+    }
+
+    /// Emits text until `interrupt()` says stop.
+    #[derive(Debug)]
+    struct SpinEngine;
+    impl Engine for SpinEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            while !interrupt() {
+                on_event(EngineEvent::Text("x".into()));
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(GenerationStats {
+                interrupted: true,
+                ..GenerationStats::default()
+            })
+        }
+        fn ctx_size(&self) -> i32 {
+            4096
+        }
+    }
+
+    #[test]
+    fn an_interrupt_during_generation_sends_a_cancel() {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "spin".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = SpinEngine;
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        let mut piped = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = 0usize;
+        let stats = piped
+            .generate(
+                Prompt::Flat("p"),
+                &GenerationOptions::default(),
+                &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+                &|| false,
+                &mut |_| {
+                    seen += 1;
+                    if seen == 3 {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(stats.interrupted);
+        assert!(seen >= 3);
+    }
+
+    #[test]
+    fn a_structured_prompt_is_rejected_without_touching_the_pipe() {
+        use engine_api::engine::{ChatMessage, ChatRole, StructuredTurn};
+        let mut piped = connect("dsml41", "dsml41").unwrap();
+        let messages = [ChatMessage {
+            role: ChatRole::User,
+            content: "hi".into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+        let turn = StructuredTurn {
+            system: "",
+            messages: &messages,
+            tools: &[],
+            rendered: "",
+        };
+        let err = piped
+            .generate(
+                Prompt::Structured(&turn),
+                &GenerationOptions::default(),
+                &|| false,
+                &|| false,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("structured prompts are not supported"),
+            "{err}"
+        );
+        // The connection is still usable afterwards.
+        assert!(piped.count_tokens("still alive") > 0);
+    }
+
+    /// Records every non-generate call, answers with fixed values, and keeps
+    /// whatever KV it is given.
+    #[derive(Debug)]
+    struct ScriptEngine {
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        kv: Option<engine_api::kvcache::KVCache>,
+    }
+    impl ScriptEngine {
+        fn note(&self, s: String) {
+            self.log.lock().unwrap().push(s);
+        }
+    }
+    impl Engine for ScriptEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            8192
+        }
+        fn model_name(&self) -> String {
+            "Script 1".into()
+        }
+        fn kv_variant(&self) -> String {
+            "script-kv".into()
+        }
+        fn max_parallel(&self) -> usize {
+            3
+        }
+        fn emits_think_tags(&self) -> bool {
+            true
+        }
+        fn kv_truncates_exactly(&self) -> bool {
+            true
+        }
+        fn splits_system_tail(&self) -> bool {
+            true
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn has_vision(&self) -> bool {
+            true
+        }
+        fn spec_capable(&self) -> bool {
+            true
+        }
+        fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+            self.note(format!("warm_reset {system}"));
+            Ok(())
+        }
+        fn warm_append(&mut self, text: Option<&str>) -> Result<(), EngineError> {
+            self.note(format!("warm_append {text:?}"));
+            if text == Some("fail") {
+                return Err(EngineError::new("append refused"));
+            }
+            Ok(())
+        }
+        fn warm_append_system(&mut self, text: &str) -> Result<(), EngineError> {
+            self.note(format!("warm_append_system {text}"));
+            Ok(())
+        }
+        fn warm_sync(
+            &mut self,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<bool, EngineError> {
+            on_event(EngineEvent::Notice("syncing".into()));
+            on_event(EngineEvent::Notice("synced".into()));
+            Ok(true)
+        }
+        fn sync_to_prefix(&mut self, transcript: &str) {
+            self.note(format!("sync_to_prefix {transcript}"));
+        }
+        fn kv_reuse_probe(&mut self, transcript: &str, think: ThinkMode) -> Option<KvReuse> {
+            self.note(format!("probe {transcript} {}", think.name()));
+            Some(KvReuse { live: 9, common: 4 })
+        }
+        fn set_think_mode(&mut self, mode: ThinkMode) {
+            self.note(format!("think {}", mode.name()));
+        }
+        fn set_trusted_system_prefix(&mut self, len: usize) {
+            self.note(format!("trusted {len}"));
+        }
+        fn release_session(&mut self) -> bool {
+            self.note("release".into());
+            true
+        }
+        fn get_kv(&mut self) -> Option<engine_api::kvcache::KVCache> {
+            self.kv.clone()
+        }
+        fn set_kv(&mut self, cache: &engine_api::kvcache::KVCache) -> Result<(), EngineError> {
+            if cache.kv() == b"refuse" {
+                return Err(EngineError::new("engine refused kv"));
+            }
+            self.kv = Some(cache.clone());
+            Ok(())
+        }
+    }
+
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn connect_script() -> (PluginEngine, Log) {
+        let log = Log::default();
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "script".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        let mut e = ScriptEngine {
+            log: log.clone(),
+            kv: None,
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        (
+            PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap(),
+            log,
+        )
+    }
+
+    #[test]
+    fn every_capability_getter_reports_the_hosts_caps() {
+        let (e, _) = connect_script();
+        assert_eq!(e.ctx_size(), 8192);
+        assert_eq!(e.model_name(), "Script 1");
+        assert_eq!(e.kv_variant(), "script-kv");
+        assert_eq!(e.max_parallel(), 3);
+        assert!(e.emits_think_tags());
+        assert!(e.kv_truncates_exactly());
+        assert!(e.splits_system_tail());
+        assert!(e.is_local());
+        assert!(e.has_vision());
+        assert!(e.spec_capable());
+        assert!(!e.wants_structured());
+        assert!(!e.supports_aside());
+        assert!(!e.supports_decide());
+        assert!(!e.can_release_gpu());
+    }
+
+    #[test]
+    fn warm_and_setting_calls_reach_the_engine_in_order() {
+        let (mut e, log) = connect_script();
+        e.warm_reset("sys").unwrap();
+        e.warm_append(Some("more")).unwrap();
+        e.warm_append(None).unwrap();
+        e.warm_append_system("tail").unwrap();
+        e.sync_to_prefix("tr");
+        e.set_think_mode(ThinkMode::Max);
+        e.set_trusted_system_prefix(12);
+        assert!(e.release_session());
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "warm_reset sys".to_string(),
+                "warm_append Some(\"more\")".into(),
+                "warm_append None".into(),
+                "warm_append_system tail".into(),
+                "sync_to_prefix tr".into(),
+                format!("think {}", ThinkMode::Max.name()),
+                "trusted 12".into(),
+                "release".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_engine_error_comes_back_as_that_error_and_the_link_survives() {
+        let (mut e, _) = connect_script();
+        let err = e.warm_append(Some("fail")).unwrap_err();
+        assert_eq!(err.to_string(), "append refused");
+        e.warm_reset("again").unwrap();
+    }
+
+    #[test]
+    fn warm_sync_forwards_its_events_and_returns_the_engines_answer() {
+        let (mut e, _) = connect_script();
+        let mut seen = Vec::new();
+        let synced = e
+            .warm_sync(&mut |ev| {
+                if let EngineEvent::Notice(n) = ev {
+                    seen.push(n);
+                }
+            })
+            .unwrap();
+        assert!(synced);
+        assert_eq!(seen, ["syncing", "synced"]);
+        // The next reply is not mistaken for a leftover sync message.
+        assert_eq!(
+            e.count_tokens("abcd efgh"),
+            EchoEngine::new(1).count_tokens("abcd efgh")
+        );
+    }
+
+    #[test]
+    fn the_reuse_probe_returns_the_engines_answer() {
+        let (mut e, log) = connect_script();
+        assert_eq!(
+            e.kv_reuse_probe("t", ThinkMode::Low),
+            Some(KvReuse { live: 9, common: 4 })
+        );
+        assert_eq!(
+            *log.lock().unwrap(),
+            [format!("probe t {}", ThinkMode::Low.name())]
+        );
+    }
+
+    #[test]
+    fn kv_round_trips_through_the_pipe() {
+        use engine_api::ds4tokens::{SpanRole, TokenTranscript};
+        use engine_api::kvcache::KVCache;
+        let (mut e, _) = connect_script();
+        assert!(e.get_kv().is_none());
+        let mut tr = TokenTranscript::new();
+        tr.push_span(SpanRole::User, 0, "hi".into(), &[5, 6, 7]);
+        e.set_kv(&KVCache::new(b"kv bytes".to_vec(), tr.clone()))
+            .unwrap();
+        let back = e.get_kv().unwrap();
+        assert_eq!(back.kv(), b"kv bytes");
+        assert_eq!(back.transcript(), &tr);
+        let err = e
+            .set_kv(&KVCache::new(b"refuse".to_vec(), TokenTranscript::new()))
+            .unwrap_err();
+        assert_eq!(err.to_string(), "engine refused kv");
+        // Still in step: the next KV read is the one stored before.
+        assert_eq!(e.get_kv().unwrap().kv(), b"kv bytes");
+    }
+
+    /// A host that sends `hello`, then `Ready` with `ctx` 1, then hangs up.
+    fn fake_host(hello: Hello) -> Result<PluginEngine, EngineError> {
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        let (_req_r, req_w) = pipe().unwrap();
+        let caps = Caps {
+            wants_structured: false,
+            emits_think_tags: false,
+            kv_truncates_exactly: false,
+            splits_system_tail: false,
+            ctx_size: 1,
+            model_name: "fake".into(),
+            is_local: true,
+            has_vision: false,
+            spec_capable: false,
+            supports_aside: false,
+            supports_decide: false,
+            kv_variant: String::new(),
+            max_parallel: 1,
+        };
+        write_json(&mut resp_w, &Response::Hello(hello)).unwrap();
+        write_json(&mut resp_w, &Response::Ready(caps)).unwrap();
+        drop(resp_w);
+        PluginEngine::from_streams(resp_r, req_w, "dsml41")
+    }
+
+    fn hello() -> Hello {
+        Hello {
+            protocol: PROTOCOL_VERSION,
+            plugin: "fake".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+            trace_stream_version: trace_stream::VERSION.into(),
+        }
+    }
+
+    #[test]
+    fn a_protocol_or_trace_stream_mismatch_is_refused() {
+        let err = fake_host(Hello {
+            protocol: PROTOCOL_VERSION + 1,
+            ..hello()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("protocol"), "{err}");
+        let err = fake_host(Hello {
+            trace_stream_version: "0.0.0-other".into(),
+            ..hello()
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("0.0.0-other"), "{err}");
+    }
+
+    #[test]
+    fn a_plugin_that_exits_fails_the_next_call_and_count_tokens_estimates() {
+        let mut e = fake_host(hello()).unwrap();
+        assert_eq!(e.count_tokens("12345678"), 2);
+        let err = e
+            .generate(
+                Prompt::Flat("p"),
+                &GenerationOptions::default(),
+                &|| false,
+                &|| false,
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("engine plugin exited"), "{err}");
+        let err = e.warm_reset("s").unwrap_err();
+        assert!(err.to_string().contains("engine plugin exited"), "{err}");
+    }
+
+    #[test]
+    fn spawn_reports_a_missing_program_and_a_child_that_exits_without_a_hello() {
+        let err =
+            PluginEngine::spawn(Path::new("/nonexistent/plank-plugin"), &[], "dsml41").unwrap_err();
+        assert!(
+            err.to_string().contains("cannot start engine plugin"),
+            "{err}"
+        );
+        let err = PluginEngine::spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exit 3".into()],
+            "dsml41",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("engine plugin exited"), "{err}");
+    }
+}

@@ -110,6 +110,10 @@ cuda = ["gemma", "gemma-engine/cuda"]
 [dependencies]
 trace-stream = { path = "crates/trace-stream" }
 engine-api = { path = "crates/engine-api" }
+# The engine plugin protocol: `pluginengine.rs` is its client, and engine-host
+# serves an in-process engine for its tests and the `--engine-host` mode.
+engine-protocol = { path = "crates/engine-protocol" }
+engine-host = { path = "crates/engine-host" }
 # plank's user files, shared with `pt` (../plank-replay): named steering
 # vectors in ~/.plank/models/vectors.json and installed profiles.
 plank-lib = { path = "crates/plank-lib" }
