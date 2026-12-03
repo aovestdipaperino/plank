@@ -23,20 +23,7 @@ pub const MIN_RAM_BYTES: u64 = 96 * GIB;
 /// of KV at up to ~500 KB a token). An entry's `kvBytesPerToken` replaces it.
 pub const NATIVE_KV_RESERVE_BYTES: u64 = 4 * GIB;
 
-/// Share of physical RAM a native-engine family's (Gemma, Flint) default
-/// context may spend on its KV cache, as a divisor: a third
-/// (`nativeengine::default_ctx`). Inkling sizes its window by its own
-/// budget instead (`inklingbudget`).
-pub const NATIVE_KV_RAM_DIVISOR: usize = 3;
-
-/// The smallest context a native-engine family (Gemma, Flint) opens by
-/// default, however little RAM there is: below this an agent session cannot
-/// hold its own system prompt and a few tool results. Also what the fit rule
-/// reserves KV for, since a machine that can hold the weights and this much
-/// KV can run the engine. Inkling has its own, larger floor
-/// (`inklingbudget::MIN_WINDOW`), which its budget, its open and the menu
-/// share.
-pub const NATIVE_MIN_CTX: usize = 8_192;
+pub use engine_api::{NATIVE_KV_RAM_DIVISOR, NATIVE_MIN_CTX};
 
 /// Free space a download must leave behind, so the disk is not filled to the
 /// last byte by a model.

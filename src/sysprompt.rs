@@ -1215,15 +1215,7 @@ pub fn gemma_profile_prompt_for_tests(profile_text: &str, allow: &[&str]) -> Str
     build_gemma_tools_prompt_parts(Some((profile_text, &spec)), &[], &[], true, true).0
 }
 
-/// Opens the plank-internal fence around Flint's tool lines.
-///
-/// `FlintFamily` cuts the system text at this fence and its close, and hands
-/// the lines between to the template's own tools turn; the model never sees
-/// either marker.
-pub const FLINT_TOOLS_OPEN: &str = "\n<!-- plank:flint-tools -->\n";
-
-/// Closes the fence [`FLINT_TOOLS_OPEN`] opens.
-pub const FLINT_TOOLS_CLOSE: &str = "\n<!-- /plank:flint-tools -->";
+pub use engine_api::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
 
 /// [`IN_THINK_PROHIBITION`] as Flint's call guidance, taught under parity and
 /// repeated by the in-think tool error.

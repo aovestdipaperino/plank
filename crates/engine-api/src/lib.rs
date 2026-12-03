@@ -10,3 +10,8 @@ pub mod decide;
 pub mod ds4tokens;
 pub mod engine;
 pub mod kvcache;
+pub mod native;
+
+pub use native::{
+    Backend, FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, NATIVE_KV_RAM_DIVISOR, NATIVE_MIN_CTX,
+};
