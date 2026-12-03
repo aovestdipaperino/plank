@@ -25,8 +25,8 @@ use flint_engine::template::{self, Kind, Piece};
 use flint_engine::tokenizer::FlintTokenizer;
 use gemma_engine::Device;
 
-use crate::engine::{EngineError, Utf8Stream};
-use crate::sysprompt::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
+use engine_api::engine::{EngineError, Utf8Stream};
+use engine_api::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
 
 /// Bytes one prefill chunk's f32 attention scores may take.
 const SCORE_BUDGET: usize = 2 << 30;
@@ -41,7 +41,7 @@ pub struct FlintFamily {
     heads: usize,
 }
 
-/// Flint behind [`crate::engine::Engine`]: one model, one live session, and
+/// Flint behind [`engine_api::engine::Engine`]: one model, one live session, and
 /// the token transcript that describes what the session's KV was built from.
 pub type FlintEngine = crate::nativeengine::NativeEngine<FlintFamily>;
 
@@ -77,7 +77,7 @@ fn exceeds_gpu_buffer(file_len: u64, page: u64, limit: Option<u64>) -> bool {
 
 /// The VM page size, the granularity a mapping is bound to Metal at.
 fn page_size() -> u64 {
-    crate::platform::page_size().unwrap_or(16_384)
+    crate::sys::page_size().unwrap_or(16_384)
 }
 
 /// Gigabytes (2^30 bytes) with one decimal, for the refusal message.
@@ -295,9 +295,9 @@ impl crate::nativeengine::NativeFamily for FlintFamily {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
     use crate::nativeengine::{NativeFamily, to_u32};
-    use crate::sysprompt::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
+    use engine_api::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
+    use engine_api::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
     use flint_engine::config::{FlintConfig, Sampling};
     use flint_engine::gguf::Value;
     use flint_engine::template::{self, Kind, Piece};
@@ -500,7 +500,7 @@ mod tests {
     /// `(rendered, functions)`.
     fn fixture_system_only_tools() -> (String, Vec<String>) {
         let v: serde_json::Value = serde_json::from_str(include_str!(
-            "../crates/flint-engine/tests/fixtures/flint_template.json"
+            "../../flint-engine/tests/fixtures/flint_template.json"
         ))
         .unwrap();
         let case = v["cases"]
@@ -641,7 +641,7 @@ mod tests {
         // The EOG id that ended the reply was neither recorded nor evaluated.
         assert!(!e.family.tok.is_eog(*session.last().unwrap()));
         let last = e.transcript.spans().last().unwrap();
-        assert_eq!(last.role, crate::ds4tokens::SpanRole::Assistant);
+        assert_eq!(last.role, engine_api::ds4tokens::SpanRole::Assistant);
         assert_eq!(last.text, reply);
         assert_eq!(e.kinds.last(), Some(&Kind::Assistant));
         // The reply opened with the generation prefix.
@@ -714,7 +714,7 @@ mod tests {
     fn control_ids_stream_as_their_spelling() {
         let e = engine();
         let mut tr = ();
-        let mut u = crate::engine::Utf8Stream::default();
+        let mut u = engine_api::engine::Utf8Stream::default();
         let mut out = String::new();
         let mut toks = vec![marker("<think>")];
         toks.extend(e.family.tok.encode_plain("é"));

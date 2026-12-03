@@ -88,12 +88,16 @@ pub use local_inference_engine::ffi;
 /// Flint behind [`engine::Engine`], over the native-Rust `flint-engine`
 /// crate (candle on Metal). On by default, like Gemma.
 #[cfg(feature = "flint")]
-pub mod flintengine;
+pub mod flintengine {
+    pub use native_engine::flintengine::*;
+}
 pub mod framebridge;
 /// Gemma 4 behind [`engine::Engine`], over the native-Rust `gemma-engine`
 /// crate (candle on Metal). Needs no submodule, so it is on by default.
 #[cfg(feature = "gemma")]
-pub mod gemmaengine;
+pub mod gemmaengine {
+    pub use native_engine::gemmaengine::*;
+}
 pub mod gguf;
 pub mod ggufdelta;
 pub mod goal;

@@ -4260,6 +4260,7 @@ dependencies = [
  "flint-engine",
  "gemma-engine",
  "libc",
+ "serde_json",
  "windows-sys 0.61.2",
 ]
 

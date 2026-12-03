@@ -27,6 +27,12 @@ engine-api = { path = "../engine-api" }
 gemma-engine = { path = "../gemma-engine", optional = true }
 flint-engine = { path = "../flint-engine", optional = true }
 
+[dev-dependencies]
+# The families' tests build tiny GGUFs and read the Flint template fixture.
+gemma-engine = { path = "../gemma-engine", features = ["testgguf"] }
+flint-engine = { path = "../flint-engine", features = ["testgguf"] }
+serde_json = "1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
