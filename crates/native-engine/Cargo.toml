@@ -1,0 +1,37 @@
+[package]
+name = "native-engine"
+version = "0.1.0"
+description = "NativeEngine: a native-Rust model family behind plank's Engine trait"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# Each feature mirrors the root feature of the same name: any of them compiles
+# the `nativeengine` adapter, whose session and sampler are gemma-engine's.
+# With none, only `sys` builds, which the root's `platform` always needs.
+gemma = ["dep:gemma-engine", "gemma-engine/candle"]
+flint = ["dep:gemma-engine", "gemma-engine/candle", "dep:flint-engine", "flint-engine/candle"]
+inkling = ["dep:gemma-engine", "gemma-engine/candle"]
+# candle's CUDA backend: the adapter's device order offers CUDA when on.
+cuda = ["gemma", "gemma-engine/cuda"]
+# `NativeEngine::open_on_cpu` for the families' tests in the plank root,
+# which `#[cfg(test)]` alone cannot reach across the crate boundary.
+test-support = []
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+gemma-engine = { path = "../gemma-engine", optional = true }
+flint-engine = { path = "../flint-engine", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+
+[lints]
+workspace = true

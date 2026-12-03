@@ -25,13 +25,13 @@ use gemma_engine::sample::Sampler;
 use gemma_engine::session::Session;
 use gemma_engine::template::{self, Kind};
 
-use crate::config::Backend;
-use crate::ds4tokens::{SectionKey, SpanRole, TokenTranscript, parse_sections};
-use crate::engine::{
+use engine_api::Backend;
+use engine_api::ds4tokens::{SectionKey, SpanRole, TokenTranscript, parse_sections};
+use engine_api::engine::{
     Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, PrefillProgress,
     Prompt, ThinkMode, Utf8Stream,
 };
-use crate::kvcache::KVCache;
+use engine_api::kvcache::KVCache;
 
 /// Tokens a prefill evaluates between progress reports (the session's own
 /// chunk size, so each report is one forward): the default of
@@ -346,8 +346,8 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 /// The context opened when the caller asks for none (`ctx <= 0`): the model's
 /// own `context_length` when its KV passes the half-of-memory refusal in
 /// [`NativeEngine::open`]; otherwise the KV a third of `ram` can hold
-/// ([`crate::enginefit::NATIVE_KV_RAM_DIVISOR`]), in whole 1024-token steps,
-/// never below [`crate::enginefit::NATIVE_MIN_CTX`].
+/// ([`engine_api::NATIVE_KV_RAM_DIVISOR`]), in whole 1024-token steps,
+/// never below [`engine_api::NATIVE_MIN_CTX`].
 ///
 /// The cache is f32 and keeps every position, so the window is what decides
 /// the memory: 688 KB a token on Gemma 4 12B, 115 KB on E4B, 100 KB on Flint
@@ -356,7 +356,8 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 /// 12B's 131K (90 GB) would be refused, so it gets the third instead, which
 /// leaves the weights and the rest of the system room. `ram` of 0 or
 /// `usize::MAX` (not measurable) keeps the old 32K.
-pub(crate) fn default_ctx(ram: usize, context_length: usize, kv_bytes_per_token: usize) -> usize {
+#[must_use]
+pub fn default_ctx(ram: usize, context_length: usize, kv_bytes_per_token: usize) -> usize {
     let fallback = DEFAULT_CTX.min(context_length);
     if ram == 0 || ram == usize::MAX || kv_bytes_per_token == 0 {
         return fallback;
@@ -364,9 +365,9 @@ pub(crate) fn default_ctx(ram: usize, context_length: usize, kv_bytes_per_token:
     if context_length.saturating_mul(kv_bytes_per_token) <= ram / 2 {
         return context_length;
     }
-    let fits = ram / crate::enginefit::NATIVE_KV_RAM_DIVISOR / kv_bytes_per_token;
+    let fits = ram / engine_api::NATIVE_KV_RAM_DIVISOR / kv_bytes_per_token;
     (fits / 1024 * 1024)
-        .max(crate::enginefit::NATIVE_MIN_CTX)
+        .max(engine_api::NATIVE_MIN_CTX)
         .min(context_length)
 }
 
@@ -375,12 +376,12 @@ pub(crate) fn default_ctx(ram: usize, context_length: usize, kv_bytes_per_token:
 #[derive(Debug)]
 pub struct NativeEngine<F: NativeFamily> {
     /// The family's tokenizer, template and stream rules.
-    pub(crate) family: F,
-    pub(crate) model: Arc<F::Model>,
-    pub(crate) session: F::Session,
-    pub(crate) transcript: TokenTranscript,
+    pub family: F,
+    pub model: Arc<F::Model>,
+    pub session: F::Session,
+    pub transcript: TokenTranscript,
     /// The template kind of each span, parallel to `transcript.spans()`.
-    pub(crate) kinds: Vec<Kind>,
+    pub kinds: Vec<Kind>,
     pub(crate) think: ThinkMode,
     pub(crate) trusted_len: usize,
     /// `"metal"` or `"cpu"`: where the model runs.
@@ -422,7 +423,8 @@ fn to_i32(ids: &[u32]) -> Vec<i32> {
         .collect()
 }
 
-pub(crate) fn to_u32(ids: &[i32]) -> Vec<u32> {
+#[must_use]
+pub fn to_u32(ids: &[i32]) -> Vec<u32> {
     ids.iter().map(|&t| u32::try_from(t).unwrap_or(0)).collect()
 }
 
@@ -434,14 +436,15 @@ fn common_prefix(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-pub(crate) fn engine_error(e: gemma_engine::Error) -> EngineError {
+#[must_use]
+pub fn engine_error(e: gemma_engine::Error) -> EngineError {
     EngineError::new(e.0)
 }
 
 /// How the template renders: what [`Render::reconcile`] needs besides the
 /// transcript it edits.
 #[derive(Debug)]
-pub(crate) struct Render<'a, F> {
+pub struct Render<'a, F> {
     family: &'a F,
     think: bool,
     trusted_len: usize,
@@ -495,7 +498,7 @@ impl<'a, F: NativeFamily> Render<'a, F> {
             })
             .collect();
         let keep = transcript.common_prefix(&keys);
-        crate::engine::kv_debug(|| {
+        engine_api::engine::kv_debug(|| {
             format!(
                 "{} reconcile: {} spans held, {} sections in, kept {keep}",
                 F::LABEL,
@@ -511,7 +514,8 @@ impl<'a, F: NativeFamily> Render<'a, F> {
     }
 
     /// The tokens a generation after `kinds`' last span starts with.
-    pub(crate) fn generation_prefix(&self, kinds: &[Kind]) -> Vec<u32> {
+    #[must_use]
+    pub fn generation_prefix(&self, kinds: &[Kind]) -> Vec<u32> {
         self.family
             .generation_prefix(kinds.last().copied(), self.think)
     }
@@ -520,7 +524,8 @@ impl<'a, F: NativeFamily> Render<'a, F> {
 /// Bytes of RAM on this machine, or `usize::MAX` when it cannot be read (so
 /// the KV check never refuses on a failed probe).
 #[cfg(target_os = "macos")]
-pub(crate) fn physical_memory() -> usize {
+#[must_use]
+pub fn physical_memory() -> usize {
     let mut bytes: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
     // SAFETY: the name is NUL-terminated, `bytes` and `len` are valid out
@@ -543,8 +548,9 @@ pub(crate) fn physical_memory() -> usize {
 
 /// Bytes of RAM on this machine, or `usize::MAX` when it cannot be read.
 #[cfg(not(target_os = "macos"))]
-pub(crate) fn physical_memory() -> usize {
-    crate::platform::physical_memory()
+#[must_use]
+pub fn physical_memory() -> usize {
+    crate::sys::physical_memory()
         .and_then(|b| usize::try_from(b).ok())
         .unwrap_or(usize::MAX)
 }
@@ -635,7 +641,7 @@ impl<F: NativeFamily> NativeEngine<F> {
     ///
     /// # Errors
     /// As [`NativeEngine::open`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_on_cpu(path: &Path, ctx: i32) -> Result<Self, EngineError> {
         Self::open_on(path, ctx, &Device::Cpu, "cpu")
     }
@@ -691,12 +697,12 @@ impl<F: NativeFamily> NativeEngine<F> {
         self.device_name
     }
 
-    pub(crate) fn render(&self) -> Render<'_, F> {
+    pub fn render(&self) -> Render<'_, F> {
         Render::new(&self.family, self.think, self.trusted_len)
     }
 
     /// Reconciles the token transcript with the rendered transcript `flat`.
-    pub(crate) fn reconcile(&mut self, flat: &str) {
+    pub fn reconcile(&mut self, flat: &str) {
         Render::new(&self.family, self.think, self.trusted_len).reconcile(
             &mut self.transcript,
             &mut self.kinds,
@@ -822,7 +828,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             && let Some((pos, cached)) = cached_logits
             && pos == full.len()
         {
-            crate::engine::kv_debug(|| {
+            engine_api::engine::kv_debug(|| {
                 format!(
                     "{} generate: prompt={} live={live} reused={common} (cached logits)",
                     F::LABEL,
@@ -838,7 +844,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             }
             // Below a restored snapshot's sliding window the session empties.
             let common = self.session.truncate(common);
-            crate::engine::kv_debug(|| {
+            engine_api::engine::kv_debug(|| {
                 format!(
                     "{} generate: prompt={} live={live} reused={common}",
                     F::LABEL,
@@ -879,19 +885,19 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         let mut generated: i32 = 0;
         let start = std::time::Instant::now();
         let mut steady_mark: Option<(std::time::Instant, i32)> = None;
-        let (max_tokens, bound) = crate::engine::pass_budget(
+        let (max_tokens, bound) = engine_api::engine::pass_budget(
             opts.n_predict,
             count(self.session.ctx()) - count(self.session.tokens().len()),
             opts.ctx_reserve,
         );
-        let mut spec = crate::engine::SpecStats::default();
+        let mut spec = engine_api::engine::SpecStats::default();
         let ban = matches!(opts.think_mode, ThinkMode::Off)
             .then(|| self.family.banned_when_nothink())
             .flatten();
         let mut forced_tok: Option<u32> = None;
         while generated < max_tokens {
             if steady_mark.is_none()
-                && start.elapsed().as_secs_f64() >= crate::engine::STEADY_WARMUP_SECS
+                && start.elapsed().as_secs_f64() >= engine_api::engine::STEADY_WARMUP_SECS
             {
                 steady_mark = Some((std::time::Instant::now(), generated));
             }
@@ -1072,10 +1078,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             } else {
                 0.0
             },
-            steady_tps: crate::engine::rate_since(steady_mark, generated),
+            steady_tps: engine_api::engine::rate_since(steady_mark, generated),
             ctx_used: count(self.session.tokens().len()),
             interrupted,
-            limit: crate::engine::pass_limit(generated, max_tokens, bound, interrupted),
+            limit: engine_api::engine::pass_limit(generated, max_tokens, bound, interrupted),
             usage: None,
             spec,
             prefill_tokens: 0,
@@ -1115,7 +1121,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         let want = to_u32(self.transcript.tokens());
         let common = common_prefix(self.session.tokens(), &want);
         let kept = self.session.truncate(common);
-        crate::engine::kv_debug(|| {
+        engine_api::engine::kv_debug(|| {
             format!(
                 "{} sync_to_prefix: transcript={} common={common} kept={kept}",
                 F::LABEL,
@@ -1302,7 +1308,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         }
 
         let max_suf_len = full_prompts.iter().map(|v| v.len() - common).max().unwrap_or(1);
-        let (max_tokens_i32, _) = crate::engine::pass_budget(
+        let (max_tokens_i32, _) = engine_api::engine::pass_budget(
             opts.n_predict.min(4096),
             count(self.session.ctx()) - count(common + max_suf_len),
             opts.ctx_reserve,
@@ -1343,7 +1349,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             }
         }
 
-        let opening = closed.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+        let opening = closed.as_ref().map_or("", |(s, _)| s.as_str());
         let mut texts: Vec<String> = (0..n).map(|_| opening.to_owned()).collect();
         let mut trs: Vec<_> = (0..n).map(|_| self.family.translator_for(opts)).collect();
         let mut utf8s: Vec<Utf8Stream> = (0..n).map(|_| Utf8Stream::default()).collect();

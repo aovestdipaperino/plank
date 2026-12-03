@@ -4253,6 +4253,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-engine"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "flint-engine",
+ "gemma-engine",
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "native-tls"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4987,6 +4998,7 @@ dependencies = [
  "local-inference-engine",
  "logo-art 0.3.0",
  "nano-cursor",
+ "native-engine",
  "notify-rust",
  "nucleo-matcher",
  "obscura",
