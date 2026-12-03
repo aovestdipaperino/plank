@@ -114,6 +114,7 @@ engine-api = { path = "crates/engine-api" }
 # serves an in-process engine for its tests and the `--engine-host` mode.
 engine-protocol = { path = "crates/engine-protocol" }
 engine-host = { path = "crates/engine-host" }
+engine-client = { path = "crates/engine-client" }
 # plank's user files, shared with `pt` (../plank-replay): named steering
 # vectors in ~/.plank/models/vectors.json and installed profiles.
 plank-lib = { path = "crates/plank-lib" }

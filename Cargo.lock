@@ -1986,6 +1986,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-client"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-host",
+ "engine-protocol",
+ "libc",
+ "trace-stream",
+]
+
+[[package]]
 name = "engine-host"
 version = "0.1.0"
 dependencies = [
@@ -4959,6 +4970,7 @@ dependencies = [
  "crt-off",
  "edit",
  "engine-api",
+ "engine-client",
  "engine-host",
  "engine-protocol",
  "extism",
