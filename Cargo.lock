@@ -1977,6 +1977,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-api"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "trace-stream",
+]
+
+[[package]]
 name = "enum-as-inner"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4931,6 +4939,7 @@ dependencies = [
  "blake2",
  "crt-off",
  "edit",
+ "engine-api",
  "extism",
  "flint-engine",
  "gemma-engine",

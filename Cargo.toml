@@ -109,6 +109,7 @@ cuda = ["gemma", "gemma-engine/cuda"]
 
 [dependencies]
 trace-stream = { path = "crates/trace-stream" }
+engine-api = { path = "crates/engine-api" }
 # plank's user files, shared with `pt` (../plank-replay): named steering
 # vectors in ~/.plank/models/vectors.json and installed profiles.
 plank-lib = { path = "crates/plank-lib" }

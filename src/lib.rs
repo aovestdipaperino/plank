@@ -25,7 +25,6 @@ pub mod context;
 pub mod ctxreport;
 pub mod cursor;
 pub mod debugmirror;
-pub mod decide;
 /// Document ingestion for the `read` tool (PDF → Markdown). Always compiled so
 /// the extension routing is CI-tested; the conversion itself needs `docparse`.
 pub mod doc;
@@ -65,13 +64,15 @@ pub mod ds4engine {
 /// Token-primary transcript core for the ds4 backend (issue #58). FFI-free and
 /// always compiled so its reconciliation/persistence logic is CI-tested; the
 /// gated `ds4engine` drives it.
-pub mod ds4tokens;
 #[cfg(ds4_engine)]
 pub mod ds4web;
 pub mod dump;
 pub use trace_stream::dsml;
 pub mod editor;
-pub mod engine;
+pub use engine_api::{decide, ds4tokens, engine, kvcache};
+
+#[cfg(test)]
+mod engine_ffi_tests;
 pub mod enginefit;
 pub mod enginemigrate;
 pub mod enginepick;
@@ -113,7 +114,6 @@ pub(crate) mod inklingbudget;
 pub mod inklingengine;
 pub mod insights;
 pub mod interrupt;
-pub mod kvcache;
 pub mod kvgc;
 pub mod kvladder;
 pub mod kvmeta;

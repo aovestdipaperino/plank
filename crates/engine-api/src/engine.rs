@@ -262,14 +262,15 @@ pub const THINK_LEVEL_REQUIRES_V41: &str = "--think-level requires a DeepSeek V4
 /// knob?" — today that is `DeepSeek` V4.1 and nothing else.
 ///
 /// Every decision that turns on the numeric-effort family goes through here,
-/// rather than each site re-deriving it from [`crate::sysprompt::ToolSyntax`]:
+/// rather than each site re-deriving it from [`trace_stream::syntax::ToolSyntax`]:
 /// refusing `/think <n>` elsewhere ([`think_level_unsupported`]), showing the
 /// effort number in the footer ([`ThinkMode::for_display`]), and suppressing
 /// plank's own reasoning prose ([`injects_low_preamble`]). One predicate, so a
 /// future family that gains the knob is added in exactly one place.
 #[must_use]
 pub fn numeric_thinking_model(model_name: &str) -> bool {
-    crate::sysprompt::ToolSyntax::for_model_name(model_name) == crate::sysprompt::ToolSyntax::Dsml41
+    trace_stream::syntax::ToolSyntax::for_model_name(model_name)
+        == trace_stream::syntax::ToolSyntax::Dsml41
 }
 
 /// Whether `mode` is a numeric level the named model cannot honour, in which
@@ -614,7 +615,7 @@ pub fn kv_debug(f: impl FnOnce() -> String) {
 /// Lines of the in-memory KV event log kept for `/repro` dumps: the first
 /// [`KV_EVENTS_HEAD`] (the warm-up before the first turn) and the most recent
 /// ones after them. The middle is dropped and counted.
-pub(crate) const KV_EVENTS_HEAD: usize = 40;
+pub const KV_EVENTS_HEAD: usize = 40;
 const KV_EVENTS_KEPT: usize = 400;
 
 struct KvEvents {
@@ -1137,7 +1138,7 @@ pub trait Engine: Debug + Send {
     /// One question per call, deliberately: an earlier design answered several
     /// questions off one prefilled state by rewinding between them, which is
     /// unsound on plank's main model family (see the annotation on
-    /// [`Ds4Session::decide`](crate::ds4engine::Ds4Session::decide) for why). A
+    /// `Ds4Session::decide` for why). A
     /// caller with several questions about one state issues several calls; the
     /// state's tokens are unchanged between them so a real implementation can
     /// still reuse the common prefix.
@@ -1463,7 +1464,7 @@ pub trait Engine: Debug + Send {
     /// `agents.maxParallel` is minimised against it, so a local engine forces
     /// serial dispatch no matter what the setting says.
     ///
-    /// Routing local sidechains through [`crate::host::EngineHost`] sessions
+    /// Routing local sidechains through `EngineHost` sessions
     /// (which already do admission and round-robin scheduling) would let a
     /// KV-backed engine report more than 1; that is the seam for parallel local
     /// sub-agents, which remains future work.
@@ -1604,7 +1605,7 @@ pub const THINK_RECOVERY_TEXT: &str = "</think>\n\n";
 pub struct ThinkToolRecovery {
     inside: bool,
     /// Offset into the accumulated text where the next scan starts. Held back
-    /// by [`crate::dsml::TOOL_START_SCAN_HOLD`] so an opening split across
+    /// by [`trace_stream::dsml::TOOL_START_SCAN_HOLD`] so an opening split across
     /// future tokens is still seen from its first byte.
     scan_from: usize,
 }
@@ -1654,8 +1655,10 @@ impl ThinkToolRecovery {
             .rev()
             .find(|i| text.is_char_boundary(*i))
             .unwrap_or(0);
-        if crate::dsml::find_tool_start(&text[scan_from..]).is_none() {
-            self.scan_from = text.len().saturating_sub(crate::dsml::TOOL_START_SCAN_HOLD);
+        if trace_stream::dsml::find_tool_start(&text[scan_from..]).is_none() {
+            self.scan_from = text
+                .len()
+                .saturating_sub(trace_stream::dsml::TOOL_START_SCAN_HOLD);
             return false;
         }
         true
@@ -2222,18 +2225,6 @@ mod tests {
     fn numeric_levels_think() {
         assert!(ThinkMode::Level(1).thinks());
         assert!(ThinkMode::Level(100).thinks());
-    }
-
-    // The C's `DS4_THINK_LEVEL_BASE` is 1000, and the named modes keep the
-    // exact discriminants the FFI boundary has always carried.
-    #[test]
-    fn ffi_level_repr_matches_the_c_base() {
-        assert_eq!(crate::ffi::Ds4ThinkMode::level(25).0, 1025);
-        assert_eq!(crate::ffi::Ds4ThinkMode::level(0).0, 1000);
-        assert_eq!(crate::ffi::Ds4ThinkMode::level(100).0, 1100);
-        assert_eq!(crate::ffi::Ds4ThinkMode::NONE.0, 0);
-        assert_eq!(crate::ffi::Ds4ThinkMode::HIGH.0, 1);
-        assert_eq!(crate::ffi::Ds4ThinkMode::MAX.0, 2);
     }
 
     // On DeepSeek V4.1 the C maps `Medium` (its `HIGH`) to 75 and `Max` to 100
