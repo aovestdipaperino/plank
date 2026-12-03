@@ -1954,7 +1954,23 @@ fn route_native_with(
             },
         ),
         #[cfg(feature = "flint")]
-        plank::gguf::ModelFamily::Flint => Some(make_flint_engine(cfg, sel, model)),
+        plank::gguf::ModelFamily::Flint => Some(
+            match flint_plugin_routing(
+                std::env::var_os("PLANK_FLINT_PLUGIN").as_deref(),
+                ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
+                &std::env::args().skip(1).collect::<Vec<_>>(),
+            ) {
+                FlintRoute::Plugin(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
+                FlintRoute::Ignored(plugin) => {
+                    eprintln!(
+                        "plank: PLANK_FLINT_PLUGIN ignored: {} is not a file; running Flint in-process",
+                        plugin.display()
+                    );
+                    make_flint_engine(cfg, sel, model)
+                }
+                FlintRoute::InProcess => make_flint_engine(cfg, sel, model),
+            },
+        ),
         #[cfg(all(feature = "inkling", target_os = "macos"))]
         plank::gguf::ModelFamily::Inkling => Some(inkling(cfg, sel, model)),
         // The feature is a default, so this arm is what Linux and Windows
@@ -2042,6 +2058,139 @@ fn make_flint_engine(
     model: std::path::PathBuf,
 ) -> Result<LocalEngine, String> {
     make_native_engine::<plank::flintengine::FlintFamily>(cfg, sel, model)
+}
+
+/// Where a Flint launch runs its engine.
+#[cfg(feature = "flint")]
+#[derive(Debug, PartialEq, Eq)]
+enum FlintRoute {
+    /// In this process, on [`make_flint_engine`].
+    InProcess,
+    /// In this process too: `PLANK_FLINT_PLUGIN` names no existing file.
+    Ignored(std::path::PathBuf),
+    /// In the `flint-plugin` binary `PLANK_FLINT_PLUGIN` names.
+    Plugin(std::path::PathBuf),
+}
+
+/// Whether a Flint launch runs its engine in the plugin binary `var`
+/// (`PLANK_FLINT_PLUGIN`) names: only when it names an existing file, never
+/// inside a `plank --engine-host` (a host must not spawn another host), and
+/// never for `plank serve`, which stays on the in-process engine. `args` is
+/// this launch's, without `argv[0]`.
+#[cfg(feature = "flint")]
+fn flint_plugin_routing(
+    var: Option<&std::ffi::OsStr>,
+    hosting: bool,
+    args: &[String],
+) -> FlintRoute {
+    if hosting || args.first().map(String::as_str) == Some("serve") {
+        return FlintRoute::InProcess;
+    }
+    match var {
+        None => FlintRoute::InProcess,
+        Some(v) if v.is_empty() => FlintRoute::InProcess,
+        Some(v) => {
+            let path = std::path::PathBuf::from(v);
+            if path.is_file() {
+                FlintRoute::Plugin(path)
+            } else {
+                FlintRoute::Ignored(path)
+            }
+        }
+    }
+}
+
+/// The `flint-plugin` command line for `model`: the model path, `--ctx N`
+/// when the launch pins a window (`-c`), and `--cpu` when it asks for the
+/// CPU. Without `--cpu` the plugin picks the device as
+/// [`make_flint_engine`] does with no backend flag.
+///
+/// # Errors
+/// `--cuda`: Flint has no CUDA kernels, refused here as the in-process
+/// engine refuses it.
+#[cfg(feature = "flint")]
+fn flint_plugin_args(
+    model: &std::path::Path,
+    cfg: &AgentConfig,
+) -> Result<Vec<std::ffi::OsString>, String> {
+    if cfg.backend == Some(plank::config::Backend::Cuda) {
+        return Err(
+            "flint has no CUDA kernels yet; run it with --cpu (or --metal on macOS)".into(),
+        );
+    }
+    let mut args = vec![model.as_os_str().to_owned()];
+    if cfg.ctx_size_explicit && cfg.generation.ctx_size > 0 {
+        args.push("--ctx".into());
+        args.push(cfg.generation.ctx_size.to_string().into());
+    }
+    if cfg.backend == Some(plank::config::Backend::Cpu) {
+        args.push("--cpu".into());
+    }
+    Ok(args)
+}
+
+/// The command that runs `plugin` with `args`, its stderr appended to
+/// [`plank::pluginengine::ENGINE_HOST_LOG`] under `home` (the log the Gemma
+/// engine host writes), in its own process group so a Ctrl-C at the
+/// terminal reaches only this plank, which cancels over the protocol.
+///
+/// # Errors
+/// The log cannot be opened.
+#[cfg(feature = "flint")]
+fn flint_plugin_command_in(
+    home: &std::path::Path,
+    plugin: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+) -> std::io::Result<std::process::Command> {
+    let log = plank::pluginengine::engine_host_log_in(home)?;
+    let mut cmd = std::process::Command::new(plugin);
+    cmd.args(args).stderr(log);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    Ok(cmd)
+}
+
+/// Runs the Flint engine in the `flint-plugin` binary at `plugin`
+/// (`PLANK_FLINT_PLUGIN`), driven through
+/// [`plank::pluginengine::PluginEngine`]. The model is fetched here first,
+/// as [`spawn_engine_host`] does, where a missing one can still be offered
+/// on the terminal. The plugin inherits this process's directory, so it
+/// opens the same `model` the in-process engine would. There is no reopen
+/// factory: the GPU-yield cycle does not apply to a hosted engine.
+///
+/// # Errors
+/// The model is absent and cannot be fetched, the launch asks for CUDA,
+/// the log cannot be opened, or the plugin fails to start or to complete
+/// the handshake.
+#[cfg(feature = "flint")]
+fn spawn_flint_plugin(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: &std::path::Path,
+    plugin: &std::path::Path,
+) -> Result<LocalEngine, String> {
+    let args = flint_plugin_args(model, cfg)?;
+    plank::download::check_manifest_at_startup(sel);
+    plank::downloader::spawn_watcher();
+    plank::download::ensure_model(sel)?;
+    let home = plank::home::plank_home();
+    let log_path = home.join(plank::pluginengine::ENGINE_HOST_LOG);
+    let cmd = flint_plugin_command_in(&home, plugin, args)
+        .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
+    eprintln!(
+        "plank: loading model {} in {} (log: {})...",
+        model.display(),
+        plugin.display(),
+        log_path.display()
+    );
+    let syntax = trace_stream::syntax::ToolSyntax::Flint;
+    let engine = plank::pluginengine::PluginEngine::spawn_command(cmd, syntax.id())
+        .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
+    eprintln!("plank: model ready: {} (flint plugin)", engine.model_name());
+    Ok((Box::new(engine), None))
 }
 
 /// Loads an Inkling 2 model on [`plank::inklingengine::InklingEngine`].
@@ -2549,6 +2698,139 @@ mod tests {
             ["--engine-host", "-m", "./g.gguf", "-c"]
         );
         assert_eq!(engine_host_args(std::iter::empty()), ["--engine-host"]);
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn plank_flint_plugin_routes_only_to_an_existing_file() {
+        let launch = ["-m".to_string(), "flint".to_string()];
+        // The test binary itself: a file that certainly exists.
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            flint_plugin_routing(Some(exe.as_os_str()), false, &launch),
+            FlintRoute::Plugin(exe.clone())
+        );
+        assert_eq!(
+            flint_plugin_routing(Some(exe.as_os_str()), false, &[]),
+            FlintRoute::Plugin(exe.clone())
+        );
+        let missing = std::env::temp_dir().join(format!(
+            "plank-no-flint-plugin-{}/flint-plugin",
+            std::process::id()
+        ));
+        assert_eq!(
+            flint_plugin_routing(Some(missing.as_os_str()), false, &launch),
+            FlintRoute::Ignored(missing)
+        );
+        // A directory is no binary to run.
+        let dir = std::env::temp_dir();
+        assert_eq!(
+            flint_plugin_routing(Some(dir.as_os_str()), false, &launch),
+            FlintRoute::Ignored(dir)
+        );
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn an_unset_or_empty_plank_flint_plugin_keeps_flint_in_process() {
+        let launch = ["-m".to_string(), "flint".to_string()];
+        assert_eq!(
+            flint_plugin_routing(None, false, &launch),
+            FlintRoute::InProcess
+        );
+        assert_eq!(
+            flint_plugin_routing(Some(std::ffi::OsStr::new("")), false, &launch),
+            FlintRoute::InProcess
+        );
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn an_engine_host_ignores_plank_flint_plugin() {
+        let launch = ["-m".to_string(), "flint".to_string()];
+        let exe = std::env::current_exe().unwrap();
+        // A host inherits the variable; it must serve its own engine, never
+        // spawn another host behind it.
+        assert_eq!(
+            flint_plugin_routing(Some(exe.as_os_str()), true, &launch),
+            FlintRoute::InProcess
+        );
+        let missing = std::env::temp_dir().join("plank-no-flint-plugin-host");
+        assert_eq!(
+            flint_plugin_routing(Some(missing.as_os_str()), true, &launch),
+            FlintRoute::InProcess
+        );
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn plank_serve_stays_off_the_flint_plugin_route() {
+        let exe = std::env::current_exe().unwrap();
+        let serve = ["serve".to_string(), "-m".to_string(), "flint".to_string()];
+        assert_eq!(
+            flint_plugin_routing(Some(exe.as_os_str()), false, &serve),
+            FlintRoute::InProcess
+        );
+        // Only the subcommand position counts: a model named "serve" routes.
+        let named = ["-m".to_string(), "serve".to_string()];
+        assert_eq!(
+            flint_plugin_routing(Some(exe.as_os_str()), false, &named),
+            FlintRoute::Plugin(exe)
+        );
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn the_flint_plugin_args_carry_the_model_the_window_and_the_backend() {
+        use plank::config::Backend;
+        let model = std::path::Path::new("/models/flint-nvfp4.gguf");
+        let mut cfg =
+            plank::config::AgentConfig::from_settings(&plank::settings::Settings::default());
+        // No `-c` and no backend flag: the plugin sizes the window and picks
+        // the device, as the in-process engine does.
+        cfg.ctx_size_explicit = false;
+        cfg.backend = None;
+        assert_eq!(
+            flint_plugin_args(model, &cfg).unwrap(),
+            ["/models/flint-nvfp4.gguf"]
+        );
+        cfg.ctx_size_explicit = true;
+        cfg.generation.ctx_size = 16_384;
+        cfg.backend = Some(Backend::Cpu);
+        assert_eq!(
+            flint_plugin_args(model, &cfg).unwrap(),
+            ["/models/flint-nvfp4.gguf", "--ctx", "16384", "--cpu"]
+        );
+        // `--metal` is the plugin's own default on macOS; it has no flag.
+        cfg.backend = Some(Backend::Metal);
+        assert_eq!(
+            flint_plugin_args(model, &cfg).unwrap(),
+            ["/models/flint-nvfp4.gguf", "--ctx", "16384"]
+        );
+        cfg.backend = Some(Backend::Cuda);
+        let refused = flint_plugin_args(model, &cfg).unwrap_err();
+        assert!(refused.contains("no CUDA kernels"), "{refused}");
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn the_flint_plugin_command_runs_the_binary_and_appends_to_the_host_log() {
+        let home = std::env::temp_dir().join(format!(
+            "plank-flint-plugin-cmd-{}/.plank",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let plugin = std::path::Path::new("/opt/flint-plugin");
+        let args = vec![
+            std::ffi::OsString::from("m.gguf"),
+            std::ffi::OsString::from("--cpu"),
+        ];
+        let cmd = flint_plugin_command_in(&home, plugin, args).unwrap();
+        assert_eq!(cmd.get_program(), plugin.as_os_str());
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["m.gguf", "--cpu"]);
+        // The log is opened (created) under the given home, never the real one.
+        assert!(home.join(plank::pluginengine::ENGINE_HOST_LOG).is_file());
+        let _ = std::fs::remove_dir_all(home.parent().unwrap());
     }
 
     #[test]
