@@ -298,10 +298,12 @@ mod tests {
     use crate::nativeengine::{NativeFamily, to_u32};
     use engine_api::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
     use engine_api::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
-    use flint_engine::config::{FlintConfig, Sampling};
+    use flint_engine::config::FlintConfig;
     use flint_engine::gguf::Value;
     use flint_engine::template::{self, Kind, Piece};
-    use flint_engine::testgguf::{FLINT_MARKERS, tiny_flint_builder, tiny_vocab};
+    use flint_engine::testgguf::{
+        FLINT_MARKERS, tiny_flint_builder, tiny_flint_config, tiny_vocab,
+    };
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -316,32 +318,7 @@ mod tests {
 
     /// `flint-engine`'s test config with a 256-token window.
     fn config() -> FlintConfig {
-        FlintConfig {
-            layers: 4,
-            hidden: 128,
-            ffn: 128,
-            heads: 4,
-            kv_heads: 2,
-            head_dim: 32,
-            rope_base: 10000.0,
-            rms_eps: 1e-6,
-            context_length: 256,
-            sliding_window: 4,
-            swa: vec![false, true, true, false],
-            rope: vec![false, true, true, false],
-            dense_layers: 1,
-            experts: 8,
-            experts_used: 2,
-            expert_ffn: 64,
-            shared_ffn: 64,
-            weights_norm: true,
-            weights_scale: 1.0,
-            sampling: Sampling {
-                temperature: Some(1.0),
-                top_p: Some(0.95),
-                top_k: Some(20),
-            },
-        }
+        tiny_flint_config(256)
     }
 
     /// The seed whose greedy reply to [`TURN`] is a few tokens ending on an

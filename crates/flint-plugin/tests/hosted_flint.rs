@@ -12,8 +12,8 @@ use engine_api::engine::{
 };
 use engine_api::kvcache::KVCache;
 use engine_client::PluginEngine;
-use flint_engine::config::{FlintConfig, Sampling};
-use flint_engine::testgguf::{FLINT_MARKERS, tiny_flint_builder, tiny_vocab};
+use flint_engine::config::FlintConfig;
+use flint_engine::testgguf::{FLINT_MARKERS, tiny_flint_builder, tiny_flint_config, tiny_vocab};
 use native_engine::flintengine::FlintEngine;
 use trace_stream::syntax::ToolSyntax;
 
@@ -29,34 +29,9 @@ fn plugin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_flint-plugin"))
 }
 
-/// The native-engine Flint tests' config: a 256-token window.
+/// `flint-engine`'s test config with a 256-token window.
 fn config() -> FlintConfig {
-    FlintConfig {
-        layers: 4,
-        hidden: 128,
-        ffn: 128,
-        heads: 4,
-        kv_heads: 2,
-        head_dim: 32,
-        rope_base: 10000.0,
-        rms_eps: 1e-6,
-        context_length: 256,
-        sliding_window: 4,
-        swa: vec![false, true, true, false],
-        rope: vec![false, true, true, false],
-        dense_layers: 1,
-        experts: 8,
-        experts_used: 2,
-        expert_ffn: 64,
-        shared_ffn: 64,
-        weights_norm: true,
-        weights_scale: 1.0,
-        sampling: Sampling {
-            temperature: Some(1.0),
-            top_p: Some(0.95),
-            top_k: Some(20),
-        },
-    }
+    tiny_flint_config(256)
 }
 
 /// A scratch directory holding the tiny Flint GGUF and a `home/.plank`, so
