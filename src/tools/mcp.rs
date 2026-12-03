@@ -2240,8 +2240,8 @@ done
         let flapped = start_servers_with(configs, &names, Some(&root), &mut b_fails);
         assert!(flapped[1].is_offline(), "the middle slot holds a shadow");
 
-        let live_prompt = crate::sysprompt::build_tools_prompt(&live, false);
-        let flapped_prompt = crate::sysprompt::build_tools_prompt(&flapped, false);
+        let live_prompt = crate::sysprompt::build_tools_prompt(&live);
+        let flapped_prompt = crate::sysprompt::build_tools_prompt(&flapped);
         assert_eq!(flapped_prompt, live_prompt);
         assert_eq!(
             crate::kvtier::system_fingerprint(

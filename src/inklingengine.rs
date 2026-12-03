@@ -3020,7 +3020,6 @@ mod family_tests {
             "user words",
             &[],
             &[],
-            true,
             trace_stream::syntax::ToolSyntax::Inkling,
             false,
         );
@@ -4537,7 +4536,6 @@ mod real_tests {
             "",
             &[],
             &[],
-            true,
             crate::sysprompt::ToolSyntax::Inkling,
             false,
         )

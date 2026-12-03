@@ -12,8 +12,6 @@ You have access to native DSML tools. Invoke tools by writing exactly this shape
 
 The marker is spelled DSML. SSML is not supported; do not write <｜SSML｜…>.
 
-Tool calls are not allowed inside <think></think>; finish thinking before emitting DSML.
-
 String parameters use raw text and string="true". Numbers and booleans use JSON text and string="false".
 
 Inside string values only, escape a literal closing parameter tag as &lt;/｜DSML｜parameter>. To write that escaped spelling literally, use &amp;lt;/｜DSML｜parameter>. Other HTML entities are unchanged.

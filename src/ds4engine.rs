@@ -2329,15 +2329,6 @@ impl Engine for Ds4Session {
         let mut shadow_tokens: Vec<i32> = Vec::new();
         let mut reply_text = String::new();
         let mut utf8 = crate::engine::Utf8Stream::default();
-        // The local chat template opens `<think>` in the prefill prefix unless
-        // thinking is off, so generation starts inside the block with no tag of
-        // its own — same rule the stream renderer uses.
-        let mut recovery = opts.think_tool_recovery.then(|| {
-            crate::engine::ThinkToolRecovery::new(!matches!(
-                opts.think_mode,
-                crate::engine::ThinkMode::Off
-            ))
-        });
         let start = std::time::Instant::now();
         // Token count and instant at which this pass crossed the warmup, used
         // to report a decode rate that excludes the unrepresentative opening.
@@ -2371,7 +2362,7 @@ impl Engine for Ds4Session {
                 break;
             }
             // A burst covers the whole remaining budget: the callback stops it
-            // on EOS, on interrupt and at a think-tool recovery point, so there
+            // on EOS and on interrupt, so there
             // is nothing a shorter cap would make the loop notice sooner. Two
             // tokens is the C's floor — a one-token burst never runs a GPU eval
             // and would leave the logits stale.
@@ -2498,49 +2489,6 @@ impl Engine for Ds4Session {
                     on_event(EngineEvent::Text(text));
                 }
                 generated += 1;
-            }
-
-            // Live recovery for a tool call opened inside an unclosed
-            // `<think>`: force-feed the close and let the model restart the
-            // call on the executable side of it.
-            //
-            // Under speculation this runs once per accepted block rather than
-            // once per token, so it can notice the open a few tokens later
-            // than the serial path would. It cannot be checked mid-block: the
-            // whole run is already committed to the KV cache by the time it
-            // returns, so there is nothing to rewind and the injection has to
-            // follow the last accepted token either way.
-            if let Some(rec) = recovery.as_mut()
-                && rec.should_recover(&reply_text)
-            {
-                let inject = self
-                    .model
-                    .tokenize_rendered(crate::engine::THINK_RECOVERY_TEXT);
-                // SAFETY: session valid.
-                let room = unsafe { ffi::ds4_session_ctx(session) - ffi::ds4_session_pos(session) };
-                let n = i32::try_from(inject.len()).unwrap_or(i32::MAX);
-                if inject.is_empty() || n >= room || generated + n >= max_tokens {
-                    // No budget to recover; leave the stream as generated and
-                    // let the turn's parse-time fallback deal with it.
-                    rec.skipped(reply_text.len());
-                } else {
-                    for t in &inject {
-                        // SAFETY: session valid; err buffer valid.
-                        let rc = unsafe {
-                            ffi::ds4_session_eval(session, *t, err.as_mut_ptr(), err.len())
-                        };
-                        if rc != 0 {
-                            return Err(EngineError::new(cstr_message(&err, "decode failed")));
-                        }
-                        reply_tokens.push(*t);
-                        generated += 1;
-                    }
-                    reply_text.push_str(crate::engine::THINK_RECOVERY_TEXT);
-                    on_event(EngineEvent::Text(
-                        crate::engine::THINK_RECOVERY_TEXT.to_owned(),
-                    ));
-                    rec.injected(reply_text.len());
-                }
             }
         }
         let tail = utf8.flush();
@@ -3982,7 +3930,7 @@ mod tests {
         };
         let tuning = crate::config::EngineTuning::default();
         let engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
-        let parts = crate::sysprompt::build_system_prompt_parts("", &[], true);
+        let parts = crate::sysprompt::build_system_prompt_parts("", &[]);
 
         let marker = "｜DSML｜".as_bytes();
         let count_marker_tokens = |toks: &[i32]| {
@@ -4047,7 +3995,7 @@ mod tests {
             return;
         };
         let tuning = crate::config::EngineTuning::default();
-        let parts = crate::sysprompt::build_system_prompt_parts("", &[], true);
+        let parts = crate::sysprompt::build_system_prompt_parts("", &[]);
         // The shape an interrupt mid-thinking leaves behind: the last assistant
         // span opens `<think>` and never closes it.
         let transcript = format!(
@@ -4126,7 +4074,7 @@ mod tests {
             ..crate::config::EngineTuning::default()
         };
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
-        let parts = crate::sysprompt::build_system_prompt_parts("Be terse.", &[], true);
+        let parts = crate::sysprompt::build_system_prompt_parts("Be terse.", &[]);
         let rendered = format!("[system]\n{}\n", parts.text);
 
         for think in [

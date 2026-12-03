@@ -616,64 +616,15 @@ enum PassError {
     Preflight,
     /// The DSML itself was wrong.
     Dsml,
-    /// The DSML was fine but sat inside `<think></think>`.
-    InThink,
 }
 
 /// Builds the model-visible payload for a failed generation pass, matching
 /// the C worker loop: a preflight failure is fed back verbatim, a DSML parse
 /// failure gets the C's `invalid DSML tool call: ` prefix plus the syntax
 /// reminder so the model can correct its markup.
-///
-/// A call made inside `<think></think>` is the exception, and a deliberate
-/// divergence from the C (`ds4_agent.c:7853` routes it through the malformed
-/// path): its markup was *valid*, it was in the wrong place. Prefixing it with
-/// "invalid DSML tool call" and handing over the syntax reminder tells the
-/// model to fix something that was never broken, so it gets the placement rule
-/// verbatim — the same sentence the tools prompt already gave it — and no
-/// syntax reminder at all.
 fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax) -> String {
     match kind {
         PassError::Preflight => format!("Tool error: {err}\n"),
-        // Written without a `\`-continued literal on purpose: continuations
-        // strip the next line's indentation, which is a silent way to mangle
-        // model-facing text (see CLAUDE.md).
-        // Gemma's thinking block closes with `<channel|>`, not `</think>`;
-        // telling it to write a tag it never emits would not close anything.
-        PassError::InThink if syntax == sysprompt::ToolSyntax::Gemma => format!(
-            concat!(
-                "Tool error: {}\n",
-                "The tool call was not run. Close the thinking block with ",
-                "<channel|>, then emit the same call again.\n",
-            ),
-            sysprompt::GEMMA_IN_THINK_PROHIBITION
-        ),
-        // Flint's template deletes `<think>` and `</think>` from tool and user
-        // text, so its wording names neither tag (nor DSML, which it never
-        // speaks). Inkling reuses it: its wording names no tag either.
-        PassError::InThink
-            if matches!(
-                syntax,
-                sysprompt::ToolSyntax::Flint | sysprompt::ToolSyntax::Inkling
-            ) =>
-        {
-            format!(
-                concat!(
-                    "Tool error: {}\n",
-                    "The tool call was not run. End your thinking, ",
-                    "then emit the same call again.\n",
-                ),
-                sysprompt::FLINT_IN_THINK_LINE
-            )
-        }
-        PassError::InThink => format!(
-            concat!(
-                "Tool error: {}\n",
-                "The tool call was not run. Close the thinking block with ",
-                "</think>, then emit the same call again.\n",
-            ),
-            sysprompt::IN_THINK_PROHIBITION
-        ),
         // Named for the dialect the model actually speaks, with its own
         // reminder text, each pinned against the C (`agent_dsml_syntax_reminder`
         // / `agent_dsml41_syntax_reminder` / `agent_qwen_syntax_reminder`) as is
@@ -1121,11 +1072,9 @@ fn stopped_by_user(interrupted: bool, user_interrupt: bool, stopped_at_tool_call
 }
 
 /// Which [`PassError`] a finished pass represents.
-fn pass_error_kind(preflight: bool, in_think_rejected: bool) -> PassError {
+fn pass_error_kind(preflight: bool) -> PassError {
     if preflight {
         PassError::Preflight
-    } else if in_think_rejected {
-        PassError::InThink
     } else {
         PassError::Dsml
     }
@@ -5336,9 +5285,6 @@ impl Agent<'_> {
         let ctx = PassCtx {
             opts: live_opts,
             think_off: matches!(live_opts.think_mode, crate::engine::ThinkMode::Off),
-            // Read here, not inside the pass: `settings::install_for_test` is
-            // thread-local, so a spawned pass would silently see defaults.
-            thinking_tool_calls: crate::settings::active().engine.thinking_tool_calls,
             display: PassDisplay {
                 show_thinking: crate::settings::show_thinking_effective(),
                 show_tool_calls: crate::settings::active().ui.show_tool_calls,
@@ -5467,7 +5413,6 @@ impl QuietAbort {
 struct PassCtx<'a> {
     opts: &'a crate::engine::GenerationOptions,
     think_off: bool,
-    thinking_tool_calls: bool,
     /// What the pass's renderer shows, read on the main thread like the other
     /// fields (`settings::install_for_test` is thread-local).
     display: PassDisplay,
@@ -5798,7 +5743,6 @@ fn generate_pass(
     );
     stream.set_freeze_on_error(true);
     stream.set_preflight(preflight);
-    stream.set_thinking_tool_calls(ctx.thinking_tool_calls);
     stream.set_show_thinking(ctx.display.show_thinking);
     stream.set_show_tool_calls(ctx.display.show_tool_calls);
     stream.set_think_status(ctx.display.think_status);
@@ -5927,7 +5871,7 @@ fn finish_quiet_pass<S: RenderSink>(
     let ended_in_think = finished.ended_in_think;
     if let Some(err) = preflight_error.as_deref().or(finished.error) {
         let payload = tool_error_payload(
-            pass_error_kind(preflight_error.is_some(), finished.in_think_rejected),
+            pass_error_kind(preflight_error.is_some()),
             err,
             stream.syntax(),
         );
@@ -6274,7 +6218,7 @@ impl Agent<'_> {
             }
             if let Some(err) = preflight_error.as_deref().or(finished.error) {
                 let payload = tool_error_payload(
-                    pass_error_kind(preflight_error.is_some(), finished.in_think_rejected),
+                    pass_error_kind(preflight_error.is_some()),
                     err,
                     self.tool_syntax(),
                 );
@@ -6852,10 +6796,7 @@ impl Agent<'_> {
         let mut text = if settings.context.short_reminder {
             sysprompt::build_short_system_prompt_reminder(&self.tool_ctx.mcp, self.tool_syntax())
         } else {
-            sysprompt::build_system_prompt_reminder(
-                &self.tool_ctx.mcp,
-                !settings.engine.thinking_tool_calls,
-            )
+            sysprompt::build_system_prompt_reminder(&self.tool_ctx.mcp)
         };
         if !self.cfg.system.is_empty() {
             text.push_str("\nAdditional system instructions reminder:\n");
@@ -8154,7 +8095,6 @@ impl Agent<'_> {
             m.role == crate::session::Role::User && m.text.starts_with("<tool_result>")
         });
         stream.set_think_status(!crate::settings::show_thinking_effective() && after_tool_result);
-        stream.set_thinking_tool_calls(settings.engine.thinking_tool_calls);
         stream.set_tool_names(sysprompt::tool_names(&self.tool_ctx.mcp));
         stream.set_preflight(edit_preflight(&self.tool_ctx));
     }
@@ -9079,7 +9019,6 @@ impl Agent<'_> {
         let saved = self.session.render.unwrap_or(now);
         let show_tool_calls = saved.show_tool_calls;
         let show_thinking = saved.show_thinking;
-        let thinking_tool_calls = crate::settings::active().engine.thinking_tool_calls;
         let tool_names = sysprompt::tool_names(&self.tool_ctx.mcp);
         let pre_open_think =
             !matches!(self.think, crate::engine::ThinkMode::Off) && !self.engine.wants_structured();
@@ -9129,7 +9068,6 @@ impl Agent<'_> {
                     stream.set_replay(true);
                     stream.set_show_tool_calls(show_tool_calls);
                     stream.set_show_thinking(show_thinking);
-                    stream.set_thinking_tool_calls(thinking_tool_calls);
                     stream.set_tool_names(tool_names.clone());
                     if pre_open_think {
                         stream.begin_in_think();
@@ -12545,7 +12483,6 @@ the original is frozen and listed in /tree"
         let ctx = PassCtx {
             opts: &opts,
             think_off: matches!(opts.think_mode, crate::engine::ThinkMode::Off),
-            thinking_tool_calls: crate::settings::active().engine.thinking_tool_calls,
             display: PassDisplay {
                 show_thinking: crate::settings::show_thinking_effective(),
                 show_tool_calls: crate::settings::active().ui.show_tool_calls,
@@ -18784,13 +18721,9 @@ impl Agent<'_> {
         let error = preflight_error
             .map(|e| tool_error_payload(PassError::Preflight, e, stream.syntax()))
             .or_else(|| {
-                finished.error.map(|e| {
-                    tool_error_payload(
-                        pass_error_kind(false, finished.in_think_rejected),
-                        e,
-                        stream.syntax(),
-                    )
-                })
+                finished
+                    .error
+                    .map(|e| tool_error_payload(pass_error_kind(false), e, stream.syntax()))
             });
         let user_interrupt = shared.interrupt.load(Ordering::Relaxed);
         // A real interrupt (Esc) takes precedence; only otherwise is a stopped
@@ -23027,7 +22960,6 @@ fn new_agent(
             &cfg.system,
             &tool_ctx.mcp,
             &wasm_tools,
-            !crate::settings::active().engine.thinking_tool_calls,
             syntax,
             // The `suspend_model` note: only a run that holds a local model it
             // can reopen (the same factory that arms the GPU-yield cycle).
@@ -27203,7 +27135,7 @@ mod tests {
             // left five `out<N>.txt` behind on every `cargo test --lib`.
             tool_ctx: ToolContext::new(dir.to_path_buf()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -33119,12 +33051,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Regression: `/resume` replays a stored assistant message whose tool
-    /// call was dispatched from inside `<think>`. The replay renderer must
-    /// pick up `thinking_tool_calls` from settings the same way the live
-    /// turn paths do, or the stanza is flagged with an "ignored" notice
-    /// immediately followed by that call's own stored tool result. Under
-    /// default settings `show_tool_calls` is off, so this asserts what is
+    /// Under default settings `show_tool_calls` is off, so this asserts what is
     /// actually observable rather than the banner text (see
     /// `bash_stanza_hides_dsml_and_shows_banner` in `viz.rs` for that case).
     #[test]
@@ -33194,7 +33121,6 @@ mod tests {
 
     #[test]
     fn replay_history_consumes_in_think_tool_call_instead_of_ignoring_it() {
-        // Opt this thread into in-think dispatch; the shipped default is off.
         // Installing settings runs `debugmirror::reconcile`, and with
         // showThinking on that clears the mirror registry process-wide; take
         // the console lock so a concurrent console test is not disconnected.
@@ -33202,7 +33128,6 @@ mod tests {
         // Also opt into showThinking (now off by default) since this test
         // asserts the thinking text itself renders.
         let mut settings = crate::settings::Settings::default();
-        settings.engine.thinking_tool_calls = true;
         settings.ui.show_thinking = true;
         let _settings_guard = crate::settings::install_for_test(settings);
         let dir = scratch_dir("resume-replay-in-think");
@@ -36217,7 +36142,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36363,82 +36288,10 @@ mod tests {
         assert_eq!(exact, "done</think>");
     }
 
+    /// A syntax failure carries the dialect's prefix and reminder; a preflight
+    /// failure is fed back verbatim.
     #[test]
-    fn a_discarded_in_think_stanza_tells_the_model_it_was_misplaced() {
-        // Parity mode (`StreamRenderer` default: thinking tool calls not
-        // allowed): a stanza fired mid-thought is discarded, so the pass
-        // produces no calls. It must still report *why*, and the reason is
-        // placement, not syntax — the markup here is perfectly well formed.
-        const BASH_STANZA: &str = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls -la</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
-        );
-        let mut stream = StreamRenderer::new(NullSink);
-        stream.push(format!("<think>let me look{BASH_STANZA}"));
-        stream.finish();
-        let finished = stream.finished();
-        assert!(finished.ended_in_think, "block should still be open");
-        assert!(finished.calls.is_empty(), "call must be discarded");
-        assert!(finished.in_think_rejected, "rejected for its placement");
-        assert_eq!(
-            finished.error,
-            Some(crate::sysprompt::IN_THINK_PROHIBITION),
-            "the model must be told about placement, not syntax"
-        );
-
-        // The pass continues (an error is fed back), so the open think block
-        // is closed before the tool_result — an unterminated <think> must
-        // never sit in front of a user message.
-        let turn_continues = !finished.calls.is_empty() || finished.error.is_some();
-        assert!(turn_continues);
-        let mut assistant_text = format!("let me look{BASH_STANZA}");
-        close_open_think(
-            &mut assistant_text,
-            finished.ended_in_think && turn_continues,
-        );
-        assert!(
-            assistant_text.ends_with("</think>"),
-            "got: {assistant_text}"
-        );
-    }
-
-    /// Regression: an in-think call used to be reported to the model as
-    /// invalid DSML — sometimes as "incomplete DSML tool call", the parser's
-    /// verdict on a stanza it never got to finish. Both send the model
-    /// rewriting markup that was correct. It gets the placement rule instead,
-    /// with no syntax reminder attached.
-    #[test]
-    fn the_in_think_payload_talks_about_placement_not_syntax() {
-        let payload = tool_error_payload(
-            PassError::InThink,
-            "incomplete DSML tool call",
-            sysprompt::ToolSyntax::Dsml,
-        );
-        assert!(
-            payload.contains(crate::sysprompt::IN_THINK_PROHIBITION),
-            "{payload:?}"
-        );
-        assert_eq!(
-            payload,
-            concat!(
-                "Tool error: Tool calls are not allowed inside <think></think>;",
-                " finish thinking before emitting DSML.\n",
-                "The tool call was not run. Close the thinking block with ",
-                "</think>, then emit the same call again.\n",
-            ),
-            "exact model-facing wording"
-        );
-        assert!(!payload.contains("invalid DSML"), "{payload:?}");
-        assert!(!payload.contains("incomplete DSML"), "{payload:?}");
-        assert!(
-            !payload.contains("DSML syntax reminder"),
-            "the syntax was fine: {payload:?}"
-        );
-
-        // A genuine syntax failure is untouched: prefix and reminder both.
+    fn tool_error_payloads_follow_the_pass_error_kind() {
         let dsml = tool_error_payload(
             PassError::Dsml,
             "unclosed parameter",
@@ -36470,24 +36323,10 @@ mod tests {
             "{p}"
         );
         assert!(p.contains("<|tool_call>call:"), "{p}");
-        let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Gemma);
-        assert!(t.contains("<channel|>") && !t.contains("</think>"), "{t}");
     }
 
     #[test]
     fn inkling_tool_errors_name_no_tag_of_another_dialect() {
-        let t = tool_error_payload(
-            PassError::InThink,
-            "",
-            crate::sysprompt::ToolSyntax::Inkling,
-        );
-        assert!(
-            t.starts_with("Tool error:") && !t.contains("</think>") && !t.contains("<channel|>")
-        );
-        assert!(t.contains(crate::sysprompt::FLINT_IN_THINK_LINE));
-        assert!(t.ends_with(
-            "The tool call was not run. End your thinking, then emit the same call again.\n"
-        ));
         let p = tool_error_payload(
             PassError::Dsml,
             "junk",
@@ -36497,21 +36336,9 @@ mod tests {
         assert!(p.contains(crate::sysprompt::inkling_syntax_reminder()));
     }
 
-    /// Flint's template deletes `<think>` and `</think>` from tool text, so
-    /// its in-think error names neither tag, nor DSML, and survives escaping.
+    /// A malformed Flint call is named for Flint and never speaks DSML.
     #[test]
-    fn tool_error_for_flint_names_no_think_tag_and_no_dsml() {
-        let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Flint);
-        assert_eq!(
-            t,
-            concat!(
-                "Tool error: Tool calls are only run after your thinking block ends:",
-                " finish thinking first, then emit the call.\n",
-                "The tool call was not run. End your thinking, then emit the same call again.\n",
-            )
-        );
-        assert!(!t.contains("think>") && !t.contains("<channel|>"), "{t}");
-        assert!(!t.contains("DSML"), "{t}");
+    fn tool_error_for_flint_names_no_dsml() {
         let p = tool_error_payload(PassError::Dsml, "junk", crate::sysprompt::ToolSyntax::Flint);
         assert!(
             p.starts_with("Tool error: invalid Flint tool call: junk\n"),
@@ -36524,31 +36351,14 @@ mod tests {
         assert!(!p.contains("DSML"), "{p}");
     }
 
-    /// What the model actually reads: the payload after the template's own
-    /// escape is the payload unchanged, with no hole where a tag was.
-    #[cfg(feature = "flint")]
-    #[test]
-    fn flint_in_think_error_survives_the_template_escape() {
-        let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Flint);
-        let seen = flint_engine::template::escape(&t);
-        assert_eq!(seen, t);
-        assert!(!seen.contains("  ") && !seen.contains(" ,"), "{seen}");
-        assert!(
-            seen.contains("finish thinking first, then emit the call"),
-            "{seen}"
-        );
-    }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn tool_call_inside_think_is_dispatched_and_the_block_is_closed() {
         // The interrupt flag is process-wide: a test raising it mid-turn would
         // cut this turn short (see `interrupt::test_guard`).
         let _interrupt_guard = crate::interrupt::test_guard();
-        // Opt this thread into in-think dispatch; the shipped default is off.
-        let mut settings = crate::settings::Settings::default();
-        settings.engine.thinking_tool_calls = true;
-        let _settings_guard = crate::settings::install_for_test(settings);
+        let _settings_guard =
+            crate::settings::install_for_test(crate::settings::Settings::default());
         let dir = std::env::temp_dir().join(format!("plank-ui-think-tool-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let engine = ScriptedEngine {
@@ -36582,7 +36392,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36704,7 +36514,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36815,7 +36625,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36947,7 +36757,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -38115,7 +37925,6 @@ mod tests {
         let ctx = PassCtx {
             opts: &opts,
             think_off: true,
-            thinking_tool_calls: false,
             display: PassDisplay {
                 show_thinking: true,
                 show_tool_calls: true,
@@ -38165,7 +37974,6 @@ mod tests {
         let ctx = PassCtx {
             opts: &opts,
             think_off: true,
-            thinking_tool_calls: false,
             display: PassDisplay {
                 show_thinking: true,
                 show_tool_calls: true,
@@ -39426,7 +39234,7 @@ or the user's next message aborts before its first token"
             "no enum: {}",
             agent_spec.parameters
         );
-        let text_prompt = crate::sysprompt::build_system_prompt("", &[], true);
+        let text_prompt = crate::sysprompt::build_system_prompt("", &[]);
         assert!(
             !text_prompt.contains("reviewer"),
             "a definition name must not reach the system prompt"
@@ -39668,7 +39476,7 @@ or the user's next message aborts before its first token"
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -41317,9 +41125,8 @@ or the user's next message aborts before its first token"
             ..ScriptedEngine::default()
         };
         // Plain (non-thinking) turn: with think on, the prefill opens `<think>`
-        // and the stanza would count as an in-think call, which the shipped
-        // `engine.thinkingToolCalls` default discards. That path has its own
-        // test (`tool_call_inside_think_is_dispatched_and_the_block_is_closed`).
+        // and the stanza would count as an in-think call. That path has its
+        // own test (`tool_call_inside_think_is_dispatched_and_the_block_is_closed`).
         let mut cfg = crate::config::AgentConfig::default();
         cfg.generation.think_mode = crate::engine::ThinkMode::Off;
         let mut agent = Agent {
@@ -41334,7 +41141,7 @@ or the user's next message aborts before its first token"
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,

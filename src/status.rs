@@ -1353,7 +1353,6 @@ pub const TIPS: &[&str] = &[
     "drag with the mouse to select and copy text",
     "ask a mid-turn question with /btw <question>",
     "hide thinking text with /config ui.showThinking false",
-    "let the model act mid-thought with /config engine.thinkingToolCalls true",
     "show tool calls with /config ui.showToolCalls true",
     "echo tool results with /config ui.showToolResults true",
     "settings save to ./.plank/settings.json — commit it to share",
@@ -3707,9 +3706,16 @@ mod tests {
         assert_eq!(rotating_tip(TIP_ROTATE_MS - 1), "");
         // The next window advances by one and is visible again.
         assert_eq!(rotating_tip(TIP_ROTATE_MS), TIPS[1 % TIPS.len()]);
-        // After a full cycle it wraps back to the first.
-        let cycle = TIP_ROTATE_MS * TIPS.len() as u64;
-        assert_eq!(rotating_tip(cycle), TIPS[0]);
+        // Past the end of the table it wraps. The first rotation at or beyond
+        // the table length that is not a promo slot, since the promo takes
+        // every `PROMO_EVERY`th one whatever the table holds.
+        let wrapped = (TIPS.len() as u64..TIPS.len() as u64 + PROMO_EVERY)
+            .find(|r| !r.is_multiple_of(PROMO_EVERY))
+            .unwrap();
+        assert_eq!(
+            rotating_tip(TIP_ROTATE_MS * wrapped),
+            TIPS[usize::try_from(wrapped).unwrap() % TIPS.len()]
+        );
     }
 
     /// The plug takes a rotation slot like any other tip — same window, same

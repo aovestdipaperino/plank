@@ -115,7 +115,7 @@ fn assert_masked_eq(pattern: &str, actual: &str, what: &str) {
 fn tools_prompt_matches_fixture() {
     assert_fixture_eq(
         "tools_prompt.txt",
-        &plank::sysprompt::build_tools_prompt(&[], true),
+        &plank::sysprompt::build_tools_prompt(&[]),
     );
 }
 
@@ -131,7 +131,7 @@ fn dsml_syntax_reminder_matches_fixture() {
 fn dsml41_tools_prompt_matches_fixture() {
     assert_fixture_eq(
         "tools_prompt_dsml41.txt",
-        &plank::sysprompt::dsml41_tools_prompt(&plank::sysprompt::build_tools_prompt(&[], true)),
+        &plank::sysprompt::dsml41_tools_prompt(&plank::sysprompt::build_tools_prompt(&[])),
     );
 }
 
@@ -148,7 +148,7 @@ fn system_prompt_reminder_matches_fixture() {
     assert_fixture_eq(
         "system_prompt_reminder.txt",
         // Empty roster: an agent roster must never perturb the parity bytes.
-        &plank::sysprompt::build_system_prompt_reminder(&[], true),
+        &plank::sysprompt::build_system_prompt_reminder(&[]),
     );
 }
 
@@ -340,6 +340,16 @@ fn tools_prompt_matches_c_source() {
         .find(CONTRACTS_HEAD)
         .expect("intro still ends with the contracts block plank omits");
     expected.truncate(contracts_at);
+    // plank dispatches a tool call the model emits inside `<think>`, so it does
+    // not teach the C's line forbidding it. That paragraph is the only other
+    // departure from the C text.
+    let forbidden = format!("{IN_THINK_PROHIBITION}\n\n");
+    assert_eq!(
+        expected.matches(&forbidden).count(),
+        1,
+        "the intro still carries the in-think paragraph plank omits"
+    );
+    let expected = expected.replace(&forbidden, "");
     // Both editing variants, as `agent_build_dsml_tools_prompt(edit_upto, …)`
     // assembles them: `_edit_exact` is the default on both sides, `_edit_upto`
     // what `--edit-upto` (plank: `tools.editUpto`) selects.
@@ -355,7 +365,7 @@ fn tools_prompt_matches_c_source() {
         // outside the trained table — see `append_native_extra_schemas`.
         assert_identical(
             &expected,
-            &plank::sysprompt::build_tools_prompt_base_with(true, upto),
+            &plank::sysprompt::build_tools_prompt_base_with(upto),
             &format!("tools prompt base ({edit}) vs C"),
         );
     }
@@ -656,6 +666,11 @@ fn metal_kernels_match_the_c_reference() {
 
 /// The C sentence that opens `AGENT_TOOL_CONTRACTS`, which plank omits.
 const CONTRACTS_HEAD: &str = "Read output is limited to 128 KiB.";
+
+/// The C's tools-prompt line forbidding tool calls inside thinking
+/// (`ds4_agent.c:718`), which plank does not teach.
+const IN_THINK_PROHIBITION: &str =
+    "Tool calls are not allowed inside <think></think>; finish thinking before emitting DSML.";
 /// The sentence that follows that block, marking where plank resumes.
 const AFTER_CONTRACTS: &str = "Inside string values only,";
 
