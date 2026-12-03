@@ -2,11 +2,11 @@
 
 # 10. Remote and hosted engines
 
-All of this is off by default. A plain `plank` runs the local Metal engine and nothing else.
+All of this is off by default. A plain `plank` runs your local engine and nothing else.
 
 ## Hosted providers
 
-plank can drive a hosted model instead of the local one. The provider sits behind the same engine boundary as the Metal backend, so tools, sessions, `/btw`, compaction, and the rest of the agent loop behave identically — native provider tool calls are translated back into plank's own tool protocol on the way through.
+plank can drive a hosted model instead of the local one. The provider sits behind the same engine boundary as the local engines, so tools, sessions, `/btw`, compaction, and the rest of the agent loop behave identically — native provider tool calls are translated back into plank's own tool protocol on the way through.
 
 ```sh
 export OPENAI_API_KEY=sk-...
