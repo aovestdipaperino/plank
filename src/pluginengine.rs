@@ -508,12 +508,15 @@ impl Engine for PluginEngine {
         self.caps.spec_capable
     }
 
+    // The protocol carries neither `generate_aside` nor `decide` yet, so the
+    // client cannot honour what the host advertises: callers gate on these
+    // and a true here would route `/btw` and the memory gate to a stub.
     fn supports_aside(&self) -> bool {
-        self.caps.supports_aside
+        false
     }
 
     fn supports_decide(&self) -> bool {
-        self.caps.supports_decide
+        false
     }
 
     fn kv_variant(&self) -> String {
@@ -955,8 +958,10 @@ mod tests {
         assert!(e.is_local());
         assert!(e.has_vision());
         assert!(e.spec_capable());
-        assert!(e.supports_aside());
-        assert!(e.supports_decide());
+        // Advertised by the host (odd_caps sets both) but not implemented by
+        // the client, so masked.
+        assert!(!e.supports_aside());
+        assert!(!e.supports_decide());
         assert_eq!(e.kv_variant(), "fake-kv");
         assert_eq!(e.max_parallel(), 5);
         assert!(!e.can_release_gpu());
