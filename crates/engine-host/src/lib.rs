@@ -265,11 +265,19 @@ fn handle(
             };
         }
         Request::ReleaseSession => Response::Bool(engine.release_session()),
-        // Temporary: Task 3 wires these to the engine's kv_save_to / kv_load_from.
-        Request::SaveKv { .. } | Request::LoadKv { .. } => Response::Failed {
-            id: None,
-            error: EngineError::new("not implemented yet"),
-        },
+        // By path the bytes never cross the pipe, so `max_kv` does not apply.
+        Request::SaveKv { path, signature } => {
+            match engine.kv_save_to(std::path::Path::new(&path), &signature) {
+                Ok(saved) => Response::Saved(saved),
+                Err(error) => Response::Failed { id: None, error },
+            }
+        }
+        Request::LoadKv { path, signature } => {
+            match engine.kv_load_from(std::path::Path::new(&path), &signature) {
+                Ok(loaded) => Response::Loaded(loaded),
+                Err(error) => Response::Failed { id: None, error },
+            }
+        }
         // Consumed by the reader thread (Cancel, SetKv) or by `serve` (Shutdown).
         Request::Cancel { .. } | Request::SetKv | Request::Shutdown => return Ok(()),
     };
@@ -1166,6 +1174,167 @@ mod tests {
             matches!(c.resp(), Response::Failed { id: None, ref error } if error.to_string().contains("engine refused kv"))
         );
         c.finish();
+    }
+
+    fn kv_tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("plank-host-kv-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn path_str(p: &std::path::Path) -> String {
+        p.to_str().unwrap().to_owned()
+    }
+
+    #[test]
+    fn save_kv_writes_the_file_without_a_raw_frame() {
+        let dir = kv_tmp("save");
+        let path = dir.join("a.kv_raw");
+        let kv = cache(b"kv-bytes");
+        let mut c = start(Box::new(ScriptEngine {
+            log: Arc::default(),
+            kv: Some(kv.clone()),
+        }));
+        c.handshake();
+        c.send(&Request::SaveKv {
+            path: path_str(&path),
+            signature: KV_SIGNATURE.into(),
+        });
+        assert!(matches!(c.resp(), Response::Saved(true)));
+        // No stray frame: the next reply is the count, not a raw blob.
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+        let back = KVCache::from_file(&path, KV_SIGNATURE).expect("decodes under the signature");
+        assert_eq!(back.kv(), b"kv-bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_kv_without_a_snapshot_is_saved_false() {
+        let dir = kv_tmp("savenone");
+        let path = dir.join("a.kv_raw");
+        let mut c = start(Box::new(ScriptEngine {
+            log: Arc::default(),
+            kv: None,
+        }));
+        c.handshake();
+        c.send(&Request::SaveKv {
+            path: path_str(&path),
+            signature: KV_SIGNATURE.into(),
+        });
+        assert!(matches!(c.resp(), Response::Saved(false)));
+        c.finish();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_kv_restores_from_the_file() {
+        let dir = kv_tmp("load");
+        let path = dir.join("a.kv_raw");
+        cache(b"12345").persist(&path, KV_SIGNATURE).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut c = start(Box::new(ScriptEngine {
+            log: log.clone(),
+            kv: None,
+        }));
+        c.handshake();
+        c.send(&Request::LoadKv {
+            path: path_str(&path),
+            signature: KV_SIGNATURE.into(),
+        });
+        assert!(matches!(c.resp(), Response::Loaded(true)));
+        c.finish();
+        assert_eq!(*log.lock().unwrap(), ["set_kv 5"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_kv_miss_is_loaded_false() {
+        let dir = kv_tmp("miss");
+        let path = dir.join("a.kv_raw");
+        cache(b"12345").persist(&path, KV_SIGNATURE).unwrap();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut c = start(Box::new(ScriptEngine {
+            log: log.clone(),
+            kv: None,
+        }));
+        c.handshake();
+        c.send(&Request::LoadKv {
+            path: path_str(&path),
+            signature: "someone-else".into(),
+        });
+        assert!(matches!(c.resp(), Response::Loaded(false)));
+        c.send(&Request::LoadKv {
+            path: path_str(&dir.join("absent.kv_raw")),
+            signature: KV_SIGNATURE.into(),
+        });
+        assert!(matches!(c.resp(), Response::Loaded(false)));
+        c.finish();
+        assert!(log.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_engine_refusal_is_failed_not_a_dead_host() {
+        let dir = kv_tmp("refuse");
+        let path = dir.join("a.kv_raw");
+        cache(b"refuse").persist(&path, KV_SIGNATURE).unwrap();
+        let mut c = start(Box::new(ScriptEngine {
+            log: Arc::default(),
+            kv: None,
+        }));
+        c.handshake();
+        c.send(&Request::LoadKv {
+            path: path_str(&path),
+            signature: KV_SIGNATURE.into(),
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { id: None, ref error } if error.to_string().contains("engine refused kv"))
+        );
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_blob_over_the_frame_limit_still_saves_by_path() {
+        let dir = kv_tmp("big");
+        let path = dir.join("a.kv_raw");
+        let big = cache(&[7u8; 64]);
+        let mut engine = ScriptEngine {
+            log: Arc::default(),
+            kv: Some(big),
+        };
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let h = std::thread::spawn(move || serve_limited(&mut engine, &info(), req_r, resp_w, 16));
+        let (out, rx) = mpsc::channel();
+        let (want, wanted) = mpsc::channel();
+        std::thread::spawn(move || reader(resp_r, &out, &wanted));
+        let mut c = Client {
+            tx: req_w,
+            rx,
+            want,
+            h,
+        };
+        c.handshake();
+        // By value it cannot travel...
+        c.send(&Request::GetKv);
+        assert!(matches!(c.resp(), Response::NoKv));
+        // ...by path the same blob saves, because the bytes never cross the pipe.
+        c.send(&Request::SaveKv {
+            path: path_str(&path),
+            signature: KV_SIGNATURE.into(),
+        });
+        assert!(matches!(c.resp(), Response::Saved(true)));
+        c.finish();
+        let back = KVCache::from_file(&path, KV_SIGNATURE).expect("decodes");
+        assert_eq!(back.kv(), &[7u8; 64][..]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `warm_sync` emits one notice and then fails.
