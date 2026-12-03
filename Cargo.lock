@@ -2289,6 +2289,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "flint-plugin"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-client",
+ "engine-host",
+ "engine-protocol",
+ "flint-engine",
+ "libc",
+ "native-engine",
+ "trace-stream",
+]
+
+[[package]]
 name = "float-cmp"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

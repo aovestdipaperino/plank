@@ -1,0 +1,304 @@
+//! The `flint-plugin` binary, driven by [`PluginEngine`] over its stdio,
+//! answers exactly as the in-process [`FlintEngine`] on the same file.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use engine_api::Backend;
+use engine_api::engine::{
+    Engine, EngineEvent, GenerationOptions, GenerationStats, Prompt, ThinkMode,
+};
+use engine_api::kvcache::KVCache;
+use engine_client::PluginEngine;
+use flint_engine::config::{FlintConfig, Sampling};
+use flint_engine::testgguf::{FLINT_MARKERS, tiny_flint_builder, tiny_vocab};
+use native_engine::flintengine::FlintEngine;
+use trace_stream::syntax::ToolSyntax;
+
+const CTX: i32 = 128;
+const SIG: &str = "flint-plugin-test-sig";
+
+/// The seed native-engine's Flint tests use: its greedy reply to a short
+/// turn wins every step by a clear logit gap, so CPU float noise between
+/// two processes cannot flip a token.
+const SEED: u64 = 54;
+
+fn plugin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_flint-plugin"))
+}
+
+/// The native-engine Flint tests' config: a 256-token window.
+fn config() -> FlintConfig {
+    FlintConfig {
+        layers: 4,
+        hidden: 128,
+        ffn: 128,
+        heads: 4,
+        kv_heads: 2,
+        head_dim: 32,
+        rope_base: 10000.0,
+        rms_eps: 1e-6,
+        context_length: 256,
+        sliding_window: 4,
+        swa: vec![false, true, true, false],
+        rope: vec![false, true, true, false],
+        dense_layers: 1,
+        experts: 8,
+        experts_used: 2,
+        expert_ffn: 64,
+        shared_ffn: 64,
+        weights_norm: true,
+        weights_scale: 1.0,
+        sampling: Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+        },
+    }
+}
+
+/// A scratch directory holding the tiny Flint GGUF and a `home/.plank`, so
+/// the child never touches the developer's real home.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("flint-plugin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home").join(".plank")).unwrap();
+        let b = tiny_vocab(
+            tiny_flint_builder(&config(), 256 + FLINT_MARKERS.len(), 0.5, SEED),
+            &FLINT_MARKERS,
+        );
+        std::fs::write(dir.join("tiny.gguf"), b.bytes()).unwrap();
+        Self { dir }
+    }
+
+    fn model(&self) -> PathBuf {
+        self.dir.join("tiny.gguf")
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = Command::new(plugin());
+        cmd.arg(self.model())
+            .args(["--ctx", &CTX.to_string(), "--cpu"])
+            .current_dir(&self.dir)
+            .env("HOME", self.dir.join("home"));
+        cmd
+    }
+
+    /// A plugin process behind [`PluginEngine::spawn_command`], failing
+    /// after a minute instead of hanging when the handshake never ends.
+    fn spawn(&self) -> PluginEngine {
+        let cmd = self.command();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(PluginEngine::spawn_command(cmd, ToolSyntax::Flint.id()));
+        });
+        rx.recv_timeout(Duration::from_secs(60))
+            .expect("flint-plugin never completed the handshake")
+            .unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn direct(path: &Path) -> FlintEngine {
+    FlintEngine::open(path, CTX, Some(Backend::Cpu)).unwrap()
+}
+
+fn opts() -> GenerationOptions {
+    GenerationOptions {
+        n_predict: 16,
+        ctx_size: CTX,
+        temperature: 0.0,
+        think_mode: ThinkMode::Off,
+        ..GenerationOptions::default()
+    }
+}
+
+fn run(e: &mut dyn Engine, flat: &str) -> (String, GenerationStats) {
+    let mut text = String::new();
+    let stats = e
+        .generate(
+            Prompt::Flat(flat),
+            &opts(),
+            &|| false,
+            &|| false,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    text.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+    (text, stats)
+}
+
+const T1: &str = "[system]\nsys\n[user]\nhello\n";
+
+#[test]
+fn the_direct_engine_is_deterministic_at_temperature_zero() {
+    let s = Scratch::new("determinism");
+    let (a, a_stats) = run(&mut direct(&s.model()), T1);
+    let (b, b_stats) = run(&mut direct(&s.model()), T1);
+    assert!(a_stats.generated > 0, "the direct engine generated nothing");
+    assert_eq!(a, b);
+    assert_eq!(a_stats.generated, b_stats.generated);
+}
+
+#[test]
+fn the_plugin_process_behaves_like_the_direct_engine() {
+    let s = Scratch::new("differential");
+    let mut want = direct(&s.model());
+    let mut wire = s.spawn();
+
+    for t in ["hello world", "fn main() {}", "café ☕ 日本語"] {
+        assert_eq!(wire.count_tokens(t), want.count_tokens(t), "{t:?}");
+    }
+    assert_eq!(wire.kv_truncates_exactly(), want.kv_truncates_exactly());
+    assert_eq!(wire.emits_think_tags(), want.emits_think_tags());
+    assert_eq!(wire.ctx_size(), want.ctx_size());
+
+    let (want1, want1_stats) = run(&mut want, T1);
+    let (got1, got1_stats) = run(&mut wire, T1);
+    assert!(
+        want1_stats.generated > 0,
+        "the direct engine generated nothing"
+    );
+    assert_eq!(got1, want1);
+    assert_eq!(got1_stats.generated, want1_stats.generated);
+
+    // Durable KV by path: the plugin writes the file itself.
+    let kv_file = s.dir.join("wire.kv_raw");
+    assert!(wire.kv_save_to(&kv_file, SIG).unwrap());
+    let cache = KVCache::from_file(&kv_file, SIG).expect("the plugin's KV file decodes");
+    assert!(
+        !cache.transcript().tokens().is_empty(),
+        "the saved KV holds no tokens"
+    );
+
+    let t2 = format!("{T1}[assistant]\n{want1}\n[user]\nmore\n");
+    let want_probe = want.kv_reuse_probe(&t2, ThinkMode::Off);
+    assert!(want_probe.is_some_and(|p| p.common > 0), "{want_probe:?}");
+
+    // A fresh process reuses nothing until the file is loaded; greedy text
+    // alone would match without the KV, so the probe is what proves the load.
+    let mut fresh = s.spawn();
+    assert_ne!(fresh.kv_reuse_probe(&t2, ThinkMode::Off), want_probe);
+    assert!(fresh.kv_load_from(&kv_file, SIG).unwrap());
+    assert_eq!(fresh.kv_reuse_probe(&t2, ThinkMode::Off), want_probe);
+
+    let (want2, want2_stats) = run(&mut want, &t2);
+    let (got2, got2_stats) = run(&mut fresh, &t2);
+    assert_eq!(got2, want2);
+    assert_eq!(got2_stats.generated, want2_stats.generated);
+}
+
+/// Dropping the client (Shutdown on the request pipe) ends the process on
+/// its own, with success. The child is spawned here rather than through
+/// `spawn_command`, whose `Drop` kills it, so its own exit is observable.
+#[test]
+fn dropping_the_client_ends_the_plugin_with_success() {
+    let s = Scratch::new("drop");
+    let mut child = s
+        .command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (stdin, stdout) = (child.stdin.take().unwrap(), child.stdout.take().unwrap());
+    let engine = PluginEngine::from_streams(stdout, stdin, ToolSyntax::Flint.id()).unwrap();
+    assert!(engine.count_tokens("hello") > 0);
+    drop(engine);
+    assert!(wait_within(&mut child, Duration::from_secs(30)).success());
+    assert_reaped(&child);
+}
+
+/// A client that hangs up without a word (EOF on stdin) ends the process
+/// with success too.
+#[test]
+fn a_client_hang_up_ends_the_plugin_with_success() {
+    let s = Scratch::new("hangup");
+    let mut child = s
+        .command()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdin.take());
+    assert!(wait_within(&mut child, Duration::from_secs(60)).success());
+    assert_reaped(&child);
+}
+
+/// A model that cannot be opened is reported on stderr with a failure
+/// status, and nothing reaches the protocol stream.
+#[test]
+fn a_missing_model_fails_without_writing_the_protocol_stream() {
+    let s = Scratch::new("missing");
+    let out = Command::new(plugin())
+        .arg(s.dir.join("absent.gguf"))
+        .args(["--cpu"])
+        .env("HOME", s.dir.join("home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(!out.stderr.is_empty());
+}
+
+#[test]
+fn bad_arguments_fail_with_usage() {
+    for args in [
+        &[][..],
+        &["a.gguf", "--ctx"][..],
+        &["a.gguf", "--bogus"][..],
+    ] {
+        let out = Command::new(plugin())
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("usage"),
+            "{args:?}"
+        );
+    }
+}
+
+fn wait_within(child: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("flint-plugin did not exit within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Reaped, not a zombie: the pid no longer exists at all.
+#[cfg(unix)]
+fn assert_reaped(child: &std::process::Child) {
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: signal 0 only checks that the pid exists.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child reaped");
+}
+
+#[cfg(not(unix))]
+fn assert_reaped(_child: &std::process::Child) {}

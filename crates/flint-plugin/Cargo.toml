@@ -1,0 +1,27 @@
+[package]
+name = "flint-plugin"
+version = "0.1.0"
+description = "A standalone Flint engine host: serves native-engine's FlintEngine over the engine plugin protocol"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+engine-host = { path = "../engine-host" }
+engine-protocol = { path = "../engine-protocol" }
+native-engine = { path = "../native-engine", features = ["flint"] }
+trace-stream = { path = "../trace-stream" }
+
+[dev-dependencies]
+engine-client = { path = "../engine-client" }
+# The tiny Flint GGUF builder the native-engine Flint tests use.
+flint-engine = { path = "../flint-engine", features = ["testgguf"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true
