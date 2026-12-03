@@ -493,6 +493,28 @@ impl Engine for PluginEngine {
         }
     }
 
+    /// By path: the host's engine does the file IO, so no raw frame crosses
+    /// the pipe and the frame limit does not apply.
+    fn kv_save_to(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+        match self.call(&Request::SaveKv {
+            path: path.to_string_lossy().into_owned(),
+            signature: signature.to_string(),
+        })? {
+            Response::Saved(saved) => Ok(saved),
+            other => Err(unexpected("SaveKv", &other)),
+        }
+    }
+
+    fn kv_load_from(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+        match self.call(&Request::LoadKv {
+            path: path.to_string_lossy().into_owned(),
+            signature: signature.to_string(),
+        })? {
+            Response::Loaded(loaded) => Ok(loaded),
+            other => Err(unexpected("LoadKv", &other)),
+        }
+    }
+
     fn release_session(&mut self) -> bool {
         matches!(
             self.call(&Request::ReleaseSession),
@@ -818,9 +840,32 @@ mod tests {
             true
         }
         fn get_kv(&mut self) -> Option<engine_api::kvcache::KVCache> {
+            self.note("get_kv".into());
             self.kv.clone()
         }
+        fn kv_save_to(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+            self.note(format!("kv_save_to {signature}"));
+            let Some(cache) = self.kv.clone() else {
+                return Ok(false);
+            };
+            cache
+                .persist(path, signature)
+                .map_err(|e| EngineError::new(format!("disk: {e}")))?;
+            Ok(true)
+        }
+        fn kv_load_from(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+            self.note(format!("kv_load_from {signature}"));
+            let Some(cache) = engine_api::kvcache::KVCache::from_file(path, signature) else {
+                return Ok(false);
+            };
+            if cache.kv() == b"refuse" {
+                return Err(EngineError::new("engine refused kv"));
+            }
+            self.kv = Some(cache);
+            Ok(true)
+        }
         fn set_kv(&mut self, cache: &engine_api::kvcache::KVCache) -> Result<(), EngineError> {
+            self.note("set_kv".into());
             if cache.kv() == b"refuse" {
                 return Err(EngineError::new("engine refused kv"));
             }
@@ -939,6 +984,117 @@ mod tests {
         assert_eq!(err.to_string(), "engine refused kv");
         // Still in step: the next KV read is the one stored before.
         assert_eq!(e.get_kv().unwrap().kv(), b"kv bytes");
+    }
+
+    fn kv_tmp(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("plank-pe-kv-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_cache(payload: Vec<u8>) -> KVCache {
+        use engine_api::ds4tokens::{SpanRole, TokenTranscript};
+        let mut tr = TokenTranscript::new();
+        tr.push_span(SpanRole::User, 0, "hi".into(), &[5, 6, 7]);
+        KVCache::new(payload, tr)
+    }
+
+    #[test]
+    fn kv_save_to_and_kv_load_from_round_trip_through_a_host() {
+        let dir = kv_tmp("rt");
+        let path = dir.join("a.kv_raw");
+        let (mut a, alog) = connect_script();
+        a.set_kv(&sample_cache(b"kv bytes".to_vec())).unwrap();
+        alog.lock().unwrap().clear();
+        assert!(a.kv_save_to(&path, "sig").unwrap());
+        // The host got SaveKv (so the engine's kv_save_to ran), not GetKv.
+        assert_eq!(*alog.lock().unwrap(), ["kv_save_to sig".to_string()]);
+
+        let (mut b, blog) = connect_script();
+        assert!(b.kv_load_from(&path, "sig").unwrap());
+        assert_eq!(*blog.lock().unwrap(), ["kv_load_from sig".to_string()]);
+        let back = b.get_kv().unwrap();
+        assert_eq!(back.kv(), b"kv bytes");
+        assert_eq!(back.transcript(), sample_cache(Vec::new()).transcript());
+        // A wrong signature is a miss, not an error; no KV is a false save.
+        assert!(!b.kv_load_from(&path, "other").unwrap());
+        let (mut c, _) = connect_script();
+        assert!(!c.kv_save_to(&dir.join("none.kv_raw"), "sig").unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_host_failure_surfaces_as_an_error() {
+        let dir = kv_tmp("fail");
+        let path = dir.join("r.kv_raw");
+        sample_cache(b"refuse".to_vec())
+            .persist(&path, "sig")
+            .unwrap();
+        let (mut e, _) = connect_script();
+        let err = e.kv_load_from(&path, "sig").unwrap_err();
+        assert_eq!(err.to_string(), "engine refused kv");
+        // Saving beneath a regular file fails on the host's IO.
+        e.set_kv(&sample_cache(b"ok".to_vec())).unwrap();
+        let err = e.kv_save_to(&path.join("x.kv_raw"), "sig").unwrap_err();
+        assert!(err.to_string().starts_with("disk:"), "{err}");
+        // The link is still in step.
+        assert_eq!(e.get_kv().unwrap().kv(), b"ok");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct Counting<T>(T, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl<T: Read> Read for Counting<T> {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(b)?;
+            self.1.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+    impl<T: Write> Write for Counting<T> {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let n = self.0.write(b)?;
+            self.1.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0.flush()
+        }
+    }
+
+    #[test]
+    fn kv_save_to_does_not_send_a_raw_frame() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = kv_tmp("raw");
+        let path = dir.join("big.kv_raw");
+        let bytes = std::sync::Arc::new(AtomicUsize::new(0));
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "script".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        let mut eng = ScriptEngine {
+            log: Log::default(),
+            kv: Some(sample_cache(vec![7u8; 256 * 1024])),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut eng, &info, req_r, resp_w);
+        });
+        let mut e = PluginEngine::from_streams(
+            Counting(resp_r, bytes.clone()),
+            Counting(req_w, bytes.clone()),
+            "dsml41",
+        )
+        .unwrap();
+        let before = bytes.load(Ordering::SeqCst);
+        assert!(e.kv_save_to(&path, "sig").unwrap());
+        let used = bytes.load(Ordering::SeqCst) - before;
+        // One small request and one small reply; the 256 KiB blob stayed on disk.
+        assert!(used < 1024, "{used} bytes crossed the pipe");
+        assert!(std::fs::metadata(&path).unwrap().len() > 256 * 1024);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Capabilities with every field away from the trait's default.
