@@ -1090,6 +1090,15 @@ static ENGINE_HOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 /// relative paths in the arguments exactly as this process did.
 static LAUNCH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// [`LAUNCH_DIR`], or the current directory before `main` has recorded it.
+#[cfg(feature = "flint")]
+fn launch_dir() -> std::path::PathBuf {
+    LAUNCH_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
 /// Whether a Gemma launch runs its engine in a `plank --engine-host` child:
 /// only when `PLANK_ENGINE_HOST` is exactly `1`, never inside a host, and
 /// never for `plank serve`, whose `args` (this launch's, without `argv[0]`)
@@ -1959,6 +1968,7 @@ fn route_native_with(
                 std::env::var_os("PLANK_FLINT_PLUGIN").as_deref(),
                 ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
                 &std::env::args().skip(1).collect::<Vec<_>>(),
+                &launch_dir(),
             ) {
                 FlintRoute::Plugin(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
                 FlintRoute::Ignored(plugin) => {
@@ -2077,11 +2087,18 @@ enum FlintRoute {
 /// inside a `plank --engine-host` (a host must not spawn another host), and
 /// never for `plank serve`, which stays on the in-process engine. `args` is
 /// this launch's, without `argv[0]`.
+///
+/// A relative value, a bare name included, is a path from `launch_dir`
+/// (the directory plank was launched from, [`LAUNCH_DIR`]), and the route
+/// carries it absolute: checked against the current directory it would
+/// break after `--chdir` or `--worktree`, and a bare name handed to the
+/// spawn would be looked up on `PATH`, running a binary the check never saw.
 #[cfg(feature = "flint")]
 fn flint_plugin_routing(
     var: Option<&std::ffi::OsStr>,
     hosting: bool,
     args: &[String],
+    launch_dir: &std::path::Path,
 ) -> FlintRoute {
     if hosting || args.first().map(String::as_str) == Some("serve") {
         return FlintRoute::InProcess;
@@ -2090,7 +2107,9 @@ fn flint_plugin_routing(
         None => FlintRoute::InProcess,
         Some(v) if v.is_empty() => FlintRoute::InProcess,
         Some(v) => {
-            let path = std::path::PathBuf::from(v);
+            let joined = launch_dir.join(v);
+            // `absolute` drops `.` components; it fails only on an empty path.
+            let path = std::path::absolute(&joined).unwrap_or(joined);
             if path.is_file() {
                 FlintRoute::Plugin(path)
             } else {
@@ -2700,6 +2719,65 @@ mod tests {
         assert_eq!(engine_host_args(std::iter::empty()), ["--engine-host"]);
     }
 
+    /// The directory these tests run from, standing for the launch one.
+    #[cfg(feature = "flint")]
+    fn here() -> std::path::PathBuf {
+        std::env::current_dir().unwrap()
+    }
+
+    /// A fresh scratch directory under the temp dir.
+    #[cfg(feature = "flint")]
+    fn flint_plugin_scratch(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("plank-flint-plugin-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn a_relative_plank_flint_plugin_resolves_against_the_launch_directory() {
+        let launch = flint_plugin_scratch("relative");
+        std::fs::create_dir_all(launch.join("bin")).unwrap();
+        std::fs::write(launch.join("bin").join("fp"), b"").unwrap();
+        std::fs::write(launch.join("fp-bare"), b"").unwrap();
+        let args = ["-m".to_string(), "flint".to_string()];
+        // Neither file is in the directory the tests run from, so only the
+        // launch directory can make them resolve.
+        assert_eq!(
+            flint_plugin_routing(Some("bin/fp".as_ref()), false, &args, &launch),
+            FlintRoute::Plugin(launch.join("bin").join("fp"))
+        );
+        assert_eq!(
+            flint_plugin_routing(Some("./bin/fp".as_ref()), false, &args, &launch),
+            FlintRoute::Plugin(launch.join("bin").join("fp"))
+        );
+        // A bare name is a file in the launch directory, not a PATH lookup.
+        assert_eq!(
+            flint_plugin_routing(Some("fp-bare".as_ref()), false, &args, &launch),
+            FlintRoute::Plugin(launch.join("fp-bare"))
+        );
+        let _ = std::fs::remove_dir_all(&launch);
+    }
+
+    #[cfg(feature = "flint")]
+    #[test]
+    fn a_bare_plank_flint_plugin_absent_from_the_launch_directory_is_ignored() {
+        let launch = flint_plugin_scratch("bare-launch");
+        // A directory standing for one on PATH, holding a file of that name:
+        // the spawn would find it there, so the gate must not route to it.
+        let on_path = flint_plugin_scratch("bare-path");
+        std::fs::write(on_path.join("fp-on-path"), b"").unwrap();
+        let args = ["-m".to_string(), "flint".to_string()];
+        assert_eq!(
+            flint_plugin_routing(Some("fp-on-path".as_ref()), false, &args, &launch),
+            FlintRoute::Ignored(launch.join("fp-on-path"))
+        );
+        let _ = std::fs::remove_dir_all(&launch);
+        let _ = std::fs::remove_dir_all(&on_path);
+    }
+
     #[cfg(feature = "flint")]
     #[test]
     fn plank_flint_plugin_routes_only_to_an_existing_file() {
@@ -2707,11 +2785,11 @@ mod tests {
         // The test binary itself: a file that certainly exists.
         let exe = std::env::current_exe().unwrap();
         assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &launch),
+            flint_plugin_routing(Some(exe.as_os_str()), false, &launch, &here()),
             FlintRoute::Plugin(exe.clone())
         );
         assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &[]),
+            flint_plugin_routing(Some(exe.as_os_str()), false, &[], &here()),
             FlintRoute::Plugin(exe.clone())
         );
         let missing = std::env::temp_dir().join(format!(
@@ -2719,13 +2797,13 @@ mod tests {
             std::process::id()
         ));
         assert_eq!(
-            flint_plugin_routing(Some(missing.as_os_str()), false, &launch),
+            flint_plugin_routing(Some(missing.as_os_str()), false, &launch, &here()),
             FlintRoute::Ignored(missing)
         );
         // A directory is no binary to run.
         let dir = std::env::temp_dir();
         assert_eq!(
-            flint_plugin_routing(Some(dir.as_os_str()), false, &launch),
+            flint_plugin_routing(Some(dir.as_os_str()), false, &launch, &here()),
             FlintRoute::Ignored(dir)
         );
     }
@@ -2735,11 +2813,11 @@ mod tests {
     fn an_unset_or_empty_plank_flint_plugin_keeps_flint_in_process() {
         let launch = ["-m".to_string(), "flint".to_string()];
         assert_eq!(
-            flint_plugin_routing(None, false, &launch),
+            flint_plugin_routing(None, false, &launch, &here()),
             FlintRoute::InProcess
         );
         assert_eq!(
-            flint_plugin_routing(Some(std::ffi::OsStr::new("")), false, &launch),
+            flint_plugin_routing(Some(std::ffi::OsStr::new("")), false, &launch, &here()),
             FlintRoute::InProcess
         );
     }
@@ -2752,12 +2830,12 @@ mod tests {
         // A host inherits the variable; it must serve its own engine, never
         // spawn another host behind it.
         assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), true, &launch),
+            flint_plugin_routing(Some(exe.as_os_str()), true, &launch, &here()),
             FlintRoute::InProcess
         );
         let missing = std::env::temp_dir().join("plank-no-flint-plugin-host");
         assert_eq!(
-            flint_plugin_routing(Some(missing.as_os_str()), true, &launch),
+            flint_plugin_routing(Some(missing.as_os_str()), true, &launch, &here()),
             FlintRoute::InProcess
         );
     }
@@ -2768,13 +2846,13 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let serve = ["serve".to_string(), "-m".to_string(), "flint".to_string()];
         assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &serve),
+            flint_plugin_routing(Some(exe.as_os_str()), false, &serve, &here()),
             FlintRoute::InProcess
         );
         // Only the subcommand position counts: a model named "serve" routes.
         let named = ["-m".to_string(), "serve".to_string()];
         assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &named),
+            flint_plugin_routing(Some(exe.as_os_str()), false, &named, &here()),
             FlintRoute::Plugin(exe)
         );
     }
