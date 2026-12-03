@@ -2295,7 +2295,6 @@ dependencies = [
  "engine-api",
  "engine-client",
  "engine-host",
- "engine-protocol",
  "flint-engine",
  "libc",
  "native-engine",

@@ -11,7 +11,6 @@ repository.workspace = true
 [dependencies]
 engine-api = { path = "../engine-api" }
 engine-host = { path = "../engine-host" }
-engine-protocol = { path = "../engine-protocol" }
 native-engine = { path = "../native-engine", features = ["flint"] }
 trace-stream = { path = "../trace-stream" }
 
