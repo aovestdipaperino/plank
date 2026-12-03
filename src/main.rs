@@ -1091,13 +1091,17 @@ static ENGINE_HOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static LAUNCH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Whether a Gemma launch runs its engine in a `plank --engine-host` child:
-/// only when `PLANK_ENGINE_HOST` is exactly `1`, and never inside a host.
-fn engine_host_routing(var: Option<&str>, hosting: bool) -> bool {
-    !hosting && var == Some("1")
+/// only when `PLANK_ENGINE_HOST` is exactly `1`, never inside a host, and
+/// never for `plank serve`, whose `args` (this launch's, without `argv[0]`)
+/// a host would not parse into the same engine.
+#[cfg(feature = "gemma")]
+fn engine_host_routing(var: Option<&str>, hosting: bool, args: &[String]) -> bool {
+    !hosting && var == Some("1") && args.first().map(String::as_str) != Some("serve")
 }
 
 /// The engine host's command line: `--engine-host`, then this launch's own
 /// arguments unchanged.
+#[cfg(feature = "gemma")]
 fn engine_host_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
     std::iter::once("--engine-host".to_owned())
         .chain(args)
@@ -1965,6 +1969,7 @@ fn route_native_with(
             if engine_host_routing(
                 std::env::var("PLANK_ENGINE_HOST").ok().as_deref(),
                 ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
+                &std::env::args().skip(1).collect::<Vec<_>>(),
             ) {
                 spawn_engine_host(sel, trace_stream::syntax::ToolSyntax::Gemma)
             } else {
@@ -2540,17 +2545,25 @@ fn run(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "gemma")]
     #[test]
     fn only_plank_engine_host_1_routes_and_never_inside_a_host() {
-        assert!(engine_host_routing(Some("1"), false));
-        assert!(!engine_host_routing(None, false));
-        assert!(!engine_host_routing(Some(""), false));
-        assert!(!engine_host_routing(Some("0"), false));
-        assert!(!engine_host_routing(Some("true"), false));
+        let launch = ["-m".to_string(), "gemma4-e4b".to_string()];
+        assert!(engine_host_routing(Some("1"), false, &launch));
+        assert!(engine_host_routing(Some("1"), false, &[]));
+        assert!(!engine_host_routing(None, false, &launch));
+        assert!(!engine_host_routing(Some(""), false, &launch));
+        assert!(!engine_host_routing(Some("0"), false, &launch));
+        assert!(!engine_host_routing(Some("true"), false, &launch));
         // A host inherits the variable; routing again would spawn forever.
-        assert!(!engine_host_routing(Some("1"), true));
+        assert!(!engine_host_routing(Some("1"), true, &launch));
+        // `plank serve` builds its engine from other arguments than a launch's,
+        // so a host re-parsing them would not open the same model.
+        let serve = ["serve".to_string(), "-m".to_string(), "g".to_string()];
+        assert!(!engine_host_routing(Some("1"), false, &serve));
     }
 
+    #[cfg(feature = "gemma")]
     #[test]
     fn the_host_is_launched_with_the_same_arguments_after_the_flag() {
         let args = ["-m".to_string(), "./g.gguf".to_string(), "-c".to_string()];

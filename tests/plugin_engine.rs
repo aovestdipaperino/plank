@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use plank::engine::{Engine, EngineEvent, GenerationOptions, Prompt};
 use plank::pluginengine::PluginEngine;
@@ -51,6 +53,40 @@ fn the_echo_host_handshakes_and_counts_tokens() {
         text,
         "(echo engine 🦀) no model loaded; transcript is 11 bytes\n"
     );
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Spawns `cmd`, failing after `limit` instead of hanging when the child
+/// never completes the handshake.
+fn spawn_within(cmd: Command, syntax: &'static str, limit: Duration) -> PluginEngine {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(PluginEngine::spawn_command(cmd, syntax));
+    });
+    rx.recv_timeout(limit)
+        .expect("the engine host never completed the handshake")
+        .unwrap()
+}
+
+/// The normal startup, then the seam: with `--fake-gpu` (no model, no gate,
+/// no download, in every build) the host builds its engine as a launch
+/// would and serves it, with startup chatter kept off the protocol stream.
+#[test]
+fn a_normal_launch_after_engine_host_serves_its_local_engine() {
+    let home = scratch_home("fake");
+    let mut cmd = Command::new(plank());
+    cmd.args(["--engine-host", "--fake-gpu", "-c", "4096"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env_remove("PLANK_ENGINE_HOST");
+    // The fake engine reports the catalog default's name in its own
+    // namespace, and the host announces the dialect that name selects.
+    let name = format!("ds4vision{}", plank::fakegpu::NAMESPACE_SUFFIX);
+    let syntax = ToolSyntax::for_model_name(&name).id();
+    let engine = spawn_within(cmd, syntax, Duration::from_secs(60));
+    assert_eq!(engine.model_name(), name);
+    assert_eq!(engine.ctx_size(), 4096);
     drop(engine);
     let _ = std::fs::remove_dir_all(&home);
 }
