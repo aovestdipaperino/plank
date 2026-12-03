@@ -357,7 +357,7 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 /// leaves the weights and the rest of the system room. `ram` of 0 or
 /// `usize::MAX` (not measurable) keeps the old 32K.
 #[must_use]
-pub fn default_ctx(ram: usize, context_length: usize, kv_bytes_per_token: usize) -> usize {
+pub(crate) fn default_ctx(ram: usize, context_length: usize, kv_bytes_per_token: usize) -> usize {
     let fallback = DEFAULT_CTX.min(context_length);
     if ram == 0 || ram == usize::MAX || kv_bytes_per_token == 0 {
         return fallback;
@@ -437,14 +437,14 @@ fn common_prefix(a: &[u32], b: &[u32]) -> usize {
 }
 
 #[must_use]
-pub fn engine_error(e: gemma_engine::Error) -> EngineError {
+pub(crate) fn engine_error(e: gemma_engine::Error) -> EngineError {
     EngineError::new(e.0)
 }
 
 /// How the template renders: what [`Render::reconcile`] needs besides the
 /// transcript it edits.
 #[derive(Debug)]
-pub struct Render<'a, F> {
+pub(crate) struct Render<'a, F> {
     family: &'a F,
     think: bool,
     trusted_len: usize,
@@ -515,7 +515,7 @@ impl<'a, F: NativeFamily> Render<'a, F> {
 
     /// The tokens a generation after `kinds`' last span starts with.
     #[must_use]
-    pub fn generation_prefix(&self, kinds: &[Kind]) -> Vec<u32> {
+    pub(crate) fn generation_prefix(&self, kinds: &[Kind]) -> Vec<u32> {
         self.family
             .generation_prefix(kinds.last().copied(), self.think)
     }
@@ -626,7 +626,7 @@ impl<F: NativeFamily> NativeEngine<F> {
     /// Opens the family's GGUF at `path` on the device `backend` names, or
     /// the best one this machine has ([`device_order`]), with a `ctx`-token
     /// context, clamped to the model's; a `ctx` of zero or less means
-    /// [`default_ctx`]: sized from the RAM.
+    /// `default_ctx`: sized from the RAM.
     ///
     /// # Errors
     /// When the requested device is missing, the file does not load as this
@@ -697,7 +697,7 @@ impl<F: NativeFamily> NativeEngine<F> {
         self.device_name
     }
 
-    pub fn render(&self) -> Render<'_, F> {
+    pub(crate) fn render(&self) -> Render<'_, F> {
         Render::new(&self.family, self.think, self.trusted_len)
     }
 
