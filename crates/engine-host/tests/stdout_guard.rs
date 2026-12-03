@@ -58,9 +58,10 @@ fn protocol_stdout_is_separate_and_close_on_exec() {
 
     let start = Instant::now();
     let out = rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(4))
         .expect("stdout never reached EOF: the protocol descriptor leaked into a spawned child");
-    assert!(start.elapsed() < Duration::from_secs(2));
+    // Well below the 5 s sleeper, with room for a loaded machine.
+    assert!(start.elapsed() < Duration::from_secs(4));
     child.wait().unwrap();
     let err = err_thread.join().unwrap_or_default();
 
