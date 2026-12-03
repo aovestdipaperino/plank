@@ -1986,6 +1986,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-host"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-protocol",
+ "trace-stream",
+]
+
+[[package]]
 name = "engine-protocol"
 version = "0.1.0"
 dependencies = [
