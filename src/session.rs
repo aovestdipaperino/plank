@@ -1065,12 +1065,60 @@ impl SessionStore {
     pub fn kv_load(&self, key: &KvKey) -> Option<crate::kvcache::KVCache> {
         let path = self.kv_path(key);
         let cache = crate::kvcache::KVCache::from_file(&path, key.signature())?;
-        if let Some(mut meta) = crate::kvmeta::load(&path) {
-            meta.hits = meta.hits.saturating_add(1);
-            meta.last_used = crate::kvmeta::now_secs();
-            let _ = crate::kvmeta::store(&path, &meta);
-        }
+        count_hit(&path);
         Some(cache)
+    }
+
+    /// Has `engine` restore the cache stored under `key` straight from its
+    /// file, so the bytes never pass through this process.
+    ///
+    /// The path-backed twin of [`kv_load`](Self::kv_load): the engine checks
+    /// the blob's embedded signature against `key.signature()`, and only a
+    /// restore (`Ok(true)`) counts as a hit in the sidecar. `Ok(false)` is a
+    /// miss (absent, stale, corrupt) and means prefill instead.
+    ///
+    /// # Errors
+    /// Returns the engine's [`EngineError`](crate::engine::EngineError) when
+    /// the file was valid but the engine refused it, or could not read it.
+    pub fn kv_load_engine(
+        &self,
+        engine: &mut dyn crate::engine::Engine,
+        key: &KvKey,
+    ) -> std::result::Result<bool, crate::engine::EngineError> {
+        let path = self.kv_path(key);
+        let restored = engine.kv_load_from(&path, key.signature())?;
+        if restored {
+            count_hit(&path);
+        }
+        Ok(restored)
+    }
+
+    /// Has `engine` write its KV under `key` itself, then records the same
+    /// sidecar [`kv_store_labeled`](Self::kv_store_labeled) would.
+    ///
+    /// `Ok(false)` means the engine held no KV: nothing is written, and no
+    /// sidecar either. On an engine error the existing sidecar is left alone,
+    /// since the body it describes may still be the old, good one.
+    ///
+    /// # Errors
+    /// Returns the engine's failure as an [`io::Error`] of kind
+    /// [`io::ErrorKind::Other`], carrying its message.
+    pub fn kv_save_engine(
+        &self,
+        engine: &mut dyn crate::engine::Engine,
+        key: &KvKey,
+        parent: Option<&str>,
+        model: &str,
+        label: &crate::kvmeta::KvLabel,
+    ) -> io::Result<bool> {
+        let path = self.kv_path(key);
+        let wrote = engine
+            .kv_save_to(&path, key.signature())
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        if wrote {
+            write_meta(&path, key, parent, model, label);
+        }
+        Ok(wrote)
     }
 
     /// Persists `cache` under `key` with no lineage or label recorded.
@@ -1109,22 +1157,7 @@ impl SessionStore {
     ) -> io::Result<()> {
         let path = self.kv_path(key);
         cache.persist(&path, key.signature())?;
-        let now = crate::kvmeta::now_secs();
-        let prior = crate::kvmeta::load(&path);
-        let meta = crate::kvmeta::KvMeta {
-            version: crate::kvmeta::META_VERSION,
-            role: kv_role(key),
-            fingerprint: key.signature().to_owned(),
-            parent: parent.map(ToOwned::to_owned),
-            model: model.to_owned(),
-            created: prior.as_ref().map_or(now, |p| p.created),
-            last_used: now,
-            hits: prior.as_ref().map_or(0, |p| p.hits),
-            bytes: fs::metadata(&path).map_or(0, |m| m.len()),
-            pinned: prior.as_ref().is_some_and(|p| p.pinned),
-            label: label.clone(),
-        };
-        let _ = crate::kvmeta::store(&path, &meta);
+        write_meta(&path, key, parent, model, label);
         Ok(())
     }
 
@@ -1936,6 +1969,48 @@ pub fn tier_fingerprint(parent_fp: &str, material: &[u8]) -> String {
 #[must_use]
 pub fn project_checkpoint_name(fp2: &str) -> String {
     format!("{PROJECT_STEM}-{fp2}{PAYLOAD_EXT}")
+}
+
+/// Records the sidecar for a KV body just written at `path` under `key`.
+///
+/// An existing sidecar's `created`, `hits` and `pinned` survive: rewriting
+/// the same fingerprint is a refresh, not a new blob. Best-effort: metadata
+/// is advisory, so a failed sidecar write is swallowed.
+fn write_meta(
+    path: &Path,
+    key: &KvKey,
+    parent: Option<&str>,
+    model: &str,
+    label: &crate::kvmeta::KvLabel,
+) {
+    let now = crate::kvmeta::now_secs();
+    let prior = crate::kvmeta::load(path);
+    let meta = crate::kvmeta::KvMeta {
+        version: crate::kvmeta::META_VERSION,
+        role: kv_role(key),
+        fingerprint: key.signature().to_owned(),
+        parent: parent.map(ToOwned::to_owned),
+        model: model.to_owned(),
+        created: prior.as_ref().map_or(now, |p| p.created),
+        last_used: now,
+        hits: prior.as_ref().map_or(0, |p| p.hits),
+        bytes: fs::metadata(path).map_or(0, |m| m.len()),
+        pinned: prior.as_ref().is_some_and(|p| p.pinned),
+        label: label.clone(),
+    };
+    let _ = crate::kvmeta::store(path, &meta);
+}
+
+/// Bumps the sidecar's `hits` and `last_used` after a successful load.
+///
+/// Best-effort and strictly downstream of the load decision: a missing or
+/// unreadable sidecar is left as it is.
+fn count_hit(path: &Path) {
+    if let Some(mut meta) = crate::kvmeta::load(path) {
+        meta.hits = meta.hits.saturating_add(1);
+        meta.last_used = crate::kvmeta::now_secs();
+        let _ = crate::kvmeta::store(path, &meta);
+    }
 }
 
 /// The metadata role a [`KvKey`] variant corresponds to.
@@ -5573,5 +5648,260 @@ hello\n";
         store
             .load_for_profile(&id, None)
             .expect("plain loads plain");
+    }
+
+    /// Scripted engine for the path-backed store helpers: it holds an
+    /// optional KV, records what it restores, and can refuse either way.
+    #[derive(Debug, Default)]
+    struct PathKvEngine {
+        cache: Option<crate::kvcache::KVCache>,
+        restored: Vec<Vec<u8>>,
+        refuse_load: bool,
+        fail_save: bool,
+        saw_signatures: Vec<String>,
+    }
+
+    impl crate::engine::Engine for PathKvEngine {
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(crate::engine::EngineEvent),
+        ) -> std::result::Result<crate::engine::GenerationStats, crate::engine::EngineError>
+        {
+            Err(crate::engine::EngineError::unsupported())
+        }
+
+        fn ctx_size(&self) -> i32 {
+            0
+        }
+
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            self.cache.clone()
+        }
+
+        fn set_kv(
+            &mut self,
+            cache: &crate::kvcache::KVCache,
+        ) -> std::result::Result<(), crate::engine::EngineError> {
+            if self.refuse_load {
+                return Err(crate::engine::EngineError::new("engine refused the KV"));
+            }
+            self.restored.push(cache.kv().to_vec());
+            Ok(())
+        }
+
+        fn kv_save_to(
+            &mut self,
+            path: &Path,
+            signature: &str,
+        ) -> std::result::Result<bool, crate::engine::EngineError> {
+            self.saw_signatures.push(signature.to_owned());
+            if self.fail_save {
+                return Err(crate::engine::EngineError::new("disk on fire"));
+            }
+            let Some(cache) = self.get_kv() else {
+                return Ok(false);
+            };
+            cache
+                .persist(path, signature)
+                .map_err(|e| crate::engine::EngineError::new(e.to_string()))?;
+            Ok(true)
+        }
+
+        fn kv_load_from(
+            &mut self,
+            path: &Path,
+            signature: &str,
+        ) -> std::result::Result<bool, crate::engine::EngineError> {
+            self.saw_signatures.push(signature.to_owned());
+            let Some(cache) = crate::kvcache::KVCache::from_file(path, signature) else {
+                return Ok(false);
+            };
+            self.set_kv(&cache)?;
+            Ok(true)
+        }
+    }
+
+    fn path_kv_cache() -> crate::kvcache::KVCache {
+        crate::kvcache::KVCache::new(vec![7, 7, 8, 9], crate::ds4tokens::TokenTranscript::new())
+    }
+
+    fn session_label() -> crate::kvmeta::KvLabel {
+        crate::kvmeta::KvLabel::System {
+            think_mode: "max".into(),
+            trusted_len: 3,
+            global_mcp: vec!["tokensave".into()],
+        }
+    }
+
+    #[test]
+    fn kv_save_engine_writes_the_same_body_and_sidecar_as_kv_store_labeled() {
+        let (dir_a, by_value) = temp_store();
+        let (dir_b, by_path) = temp_store();
+        let key = KvKey::Session {
+            id: "brave-turing".into(),
+            fp: "f00d".into(),
+        };
+        let cache = path_kv_cache();
+        by_value
+            .kv_store_labeled(&key, &cache, Some("pa"), "m1", &session_label())
+            .unwrap();
+        let mut engine = PathKvEngine {
+            cache: Some(cache),
+            ..PathKvEngine::default()
+        };
+        let wrote = by_path
+            .kv_save_engine(&mut engine, &key, Some("pa"), "m1", &session_label())
+            .unwrap();
+        assert!(wrote, "an engine holding KV reports a write");
+        assert_eq!(engine.saw_signatures, vec!["f00d".to_owned()]);
+
+        let pa = by_value.kv_path(&key);
+        let pb = by_path.kv_path(&key);
+        assert_eq!(fs::read(&pa).unwrap(), fs::read(&pb).unwrap(), "same body");
+        let ma = crate::kvmeta::load(&pa).expect("by-value sidecar");
+        let mut mb = crate::kvmeta::load(&pb).expect("by-path sidecar");
+        // Only the clock may differ between the two writes.
+        mb.created = ma.created;
+        mb.last_used = ma.last_used;
+        assert_eq!(ma, mb, "same sidecar");
+        assert_eq!(mb.parent.as_deref(), Some("pa"));
+        assert_eq!(mb.bytes, fs::metadata(&pb).unwrap().len());
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn kv_save_engine_preserves_created_pinned_and_hits_across_a_rewrite() {
+        let (dir, store) = temp_store();
+        let key = KvKey::System { fp: "cafe".into() };
+        let mut engine = PathKvEngine {
+            cache: Some(path_kv_cache()),
+            ..PathKvEngine::default()
+        };
+        assert!(
+            store
+                .kv_save_engine(&mut engine, &key, None, "m", &session_label())
+                .unwrap()
+        );
+        let path = store.kv_path(&key);
+        let mut meta = crate::kvmeta::load(&path).unwrap();
+        meta.created = 5;
+        meta.pinned = true;
+        meta.hits = 7;
+        crate::kvmeta::store(&path, &meta).unwrap();
+
+        assert!(
+            store
+                .kv_save_engine(&mut engine, &key, None, "m2", &session_label())
+                .unwrap()
+        );
+        let after = crate::kvmeta::load(&path).unwrap();
+        assert_eq!(after.created, 5, "created survives a rewrite");
+        assert!(after.pinned, "pinned survives a rewrite");
+        assert_eq!(after.hits, 7, "hits survive a rewrite");
+        assert_eq!(after.model, "m2");
+        assert_eq!(after.label, session_label());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_save_engine_without_kv_leaves_no_file_and_no_sidecar() {
+        let (dir, store) = temp_store();
+        let key = KvKey::System { fp: "none".into() };
+        let mut engine = PathKvEngine::default();
+        let wrote = store
+            .kv_save_engine(&mut engine, &key, None, "m", &session_label())
+            .unwrap();
+        assert!(!wrote);
+        let path = store.kv_path(&key);
+        assert!(!path.exists(), "no body");
+        assert!(!crate::kvmeta::sidecar_path(&path).exists(), "no sidecar");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_save_engine_failure_is_an_io_error_and_leaves_the_sidecar_alone() {
+        let (dir, store) = temp_store();
+        let key = KvKey::System { fp: "beef".into() };
+        store
+            .kv_store_labeled(&key, &path_kv_cache(), None, "old", &session_label())
+            .unwrap();
+        let side = crate::kvmeta::sidecar_path(&store.kv_path(&key));
+        let before = fs::read(&side).unwrap();
+        let mut engine = PathKvEngine {
+            cache: Some(path_kv_cache()),
+            fail_save: true,
+            ..PathKvEngine::default()
+        };
+        let err = store
+            .kv_save_engine(&mut engine, &key, None, "new", &session_label())
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(err.to_string().contains("disk on fire"), "{err}");
+        assert_eq!(fs::read(&side).unwrap(), before, "sidecar untouched");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_engine_counts_a_hit_and_not_a_miss() {
+        let (dir, store) = temp_store();
+        let key = KvKey::Session {
+            id: "calm-curie".into(),
+            fp: "aaaa".into(),
+        };
+        store
+            .kv_store_labeled(&key, &path_kv_cache(), None, "m", &session_label())
+            .unwrap();
+        let path = store.kv_path(&key);
+        let mut meta = crate::kvmeta::load(&path).unwrap();
+        meta.last_used = 1;
+        crate::kvmeta::store(&path, &meta).unwrap();
+
+        let mut engine = PathKvEngine::default();
+        assert!(store.kv_load_engine(&mut engine, &key).unwrap());
+        assert_eq!(engine.restored, vec![vec![7, 7, 8, 9]]);
+        assert_eq!(engine.saw_signatures, vec!["aaaa".to_owned()]);
+        let hit = crate::kvmeta::load(&path).unwrap();
+        assert_eq!(hit.hits, 1, "a hit is counted");
+        assert!(hit.last_used > 1, "a hit refreshes last_used");
+
+        // Same path, other signature: a stale payload is a miss.
+        let stale = KvKey::Session {
+            id: "calm-curie".into(),
+            fp: "bbbb".into(),
+        };
+        assert_eq!(store.kv_path(&stale), path);
+        assert!(!store.kv_load_engine(&mut engine, &stale).unwrap());
+        // Absent file: a miss, and no sidecar is invented.
+        let absent = KvKey::System { fp: "zzzz".into() };
+        assert!(!store.kv_load_engine(&mut engine, &absent).unwrap());
+        assert!(!crate::kvmeta::sidecar_path(&store.kv_path(&absent)).exists());
+
+        assert_eq!(engine.restored.len(), 1, "misses restore nothing");
+        let after = crate::kvmeta::load(&path).unwrap();
+        assert_eq!(after.hits, 1, "misses do not count");
+        assert_eq!(after.last_used, hit.last_used);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_engine_surfaces_a_refusal_without_counting_a_hit() {
+        let (dir, store) = temp_store();
+        let key = KvKey::System { fp: "dead".into() };
+        store
+            .kv_store_labeled(&key, &path_kv_cache(), None, "m", &session_label())
+            .unwrap();
+        let mut engine = PathKvEngine {
+            refuse_load: true,
+            ..PathKvEngine::default()
+        };
+        let err = store.kv_load_engine(&mut engine, &key).unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+        assert_eq!(crate::kvmeta::load(&store.kv_path(&key)).unwrap().hits, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
