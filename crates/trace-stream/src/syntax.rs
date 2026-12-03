@@ -69,6 +69,34 @@ impl ToolSyntax {
         }
     }
 
+    /// The stable wire id of this dialect, as the engine plugin handshake
+    /// carries it. The inverse of [`Self::from_id`].
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Dsml => "dsml",
+            Self::Qwen => "qwen",
+            Self::Dsml41 => "dsml41",
+            Self::Gemma => "gemma",
+            Self::Flint => "flint",
+            Self::Inkling => "inkling",
+        }
+    }
+
+    /// The dialect named by a wire id, or `None` for an unknown one.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "dsml" => Self::Dsml,
+            "qwen" => Self::Qwen,
+            "dsml41" => Self::Dsml41,
+            "gemma" => Self::Gemma,
+            "flint" => Self::Flint,
+            "inkling" => Self::Inkling,
+            _ => return None,
+        })
+    }
+
     /// Whether a stanza in this dialect is delimited by plain XML-ish tags,
     /// which is also what decides how the C injects the tools prompt.
     #[must_use]
@@ -206,5 +234,49 @@ mod tests {
         assert!(ToolSyntax::Qwen.is_xml_tool_call());
         assert!(!ToolSyntax::Dsml.is_xml_tool_call());
         assert_eq!(ToolSyntax::default(), ToolSyntax::Dsml);
+    }
+
+    /// Every variant, spelled out with no wildcard, so adding a dialect
+    /// without an id (or without listing it here) fails to compile.
+    fn every_variant() -> Vec<ToolSyntax> {
+        let mut all = Vec::new();
+        for s in [
+            ToolSyntax::Dsml,
+            ToolSyntax::Qwen,
+            ToolSyntax::Dsml41,
+            ToolSyntax::Gemma,
+            ToolSyntax::Flint,
+            ToolSyntax::Inkling,
+        ] {
+            match s {
+                ToolSyntax::Dsml
+                | ToolSyntax::Qwen
+                | ToolSyntax::Dsml41
+                | ToolSyntax::Gemma
+                | ToolSyntax::Flint
+                | ToolSyntax::Inkling => all.push(s),
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn ids_round_trip_for_every_variant() {
+        let all = every_variant();
+        let mut seen = std::collections::HashSet::new();
+        for s in &all {
+            assert!(seen.insert(s.id()), "duplicate id {}", s.id());
+            assert_eq!(ToolSyntax::from_id(s.id()), Some(*s));
+        }
+        assert_eq!(all.len(), 6);
+    }
+
+    #[test]
+    fn ids_are_the_wire_spellings() {
+        let ids: Vec<_> = every_variant().iter().map(|s| s.id()).collect();
+        assert_eq!(ids, ["dsml", "qwen", "dsml41", "gemma", "flint", "inkling"]);
+        assert_eq!(ToolSyntax::from_id("nope"), None);
+        assert_eq!(ToolSyntax::from_id(""), None);
+        assert_eq!(ToolSyntax::from_id("DSML"), None);
     }
 }

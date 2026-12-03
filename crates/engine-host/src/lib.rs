@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 
-use engine_api::engine::{Engine, EngineError, EngineEvent, GenerationOptions, Prompt, ThinkMode};
+use engine_api::engine::{Engine, EngineError, EngineEvent, GenerationOptions, Prompt};
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
 use engine_protocol::frame::{Kind, read_frame, read_json, write_frame, write_json};
@@ -33,6 +33,8 @@ enum Incoming {
     Req(Request),
     /// A `SetKv` request together with the raw frame that follows it.
     SetKv(Vec<u8>),
+    /// The stream broke the protocol; `serve` returns this error.
+    Fatal(io::Error),
     Eof,
 }
 
@@ -43,18 +45,6 @@ struct NoSink;
 impl RenderSink for NoSink {
     fn visible_text(&mut self, _text: &str) {}
     fn think_text(&mut self, _text: &str) {}
-}
-
-fn syntax_from_id(id: &str) -> Option<ToolSyntax> {
-    Some(match id {
-        "dsml" => ToolSyntax::Dsml,
-        "dsml41" => ToolSyntax::Dsml41,
-        "qwen" => ToolSyntax::Qwen,
-        "gemma" => ToolSyntax::Gemma,
-        "flint" => ToolSyntax::Flint,
-        "inkling" => ToolSyntax::Inkling,
-        _ => return None,
-    })
 }
 
 fn caps_of(engine: &dyn Engine) -> Caps {
@@ -88,9 +78,11 @@ fn ack(r: Result<(), EngineError>) -> Response {
 
 /// State the reader thread and the main loop share.
 struct Shared {
-    /// Id of the most recent `Cancel`; 0 means none. Ids are unique and
-    /// increase, so a stale cancel never matches a later generation and no
-    /// reset is needed. Storing on read (not on dequeue) is what lets a
+    /// Id of the most recent `Cancel`; 0 means none. It holds only the latest
+    /// id, so the client must serialize generations: a `Cancel` for one
+    /// generation overwritten by another's before the first runs is lost.
+    /// Ids are unique and increase, so a stale cancel never matches a later
+    /// generation and no reset is needed. Storing on read (not on dequeue) is what lets a
     /// `Cancel` that arrives before its `Generate` has started still stop it.
     cancelled_id: AtomicU64,
     /// The request pipe closed or broke: the client is gone.
@@ -106,12 +98,16 @@ fn reader_loop(mut r: impl Read, tx: &mpsc::Sender<Incoming>, shared: &Shared) {
             }
             Ok(Some(Request::SetKv)) => match read_frame(&mut r) {
                 Ok(Some((Kind::Raw, bytes))) => Incoming::SetKv(bytes),
+                Ok(Some((kind, _))) => Incoming::Fatal(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected a raw frame after SetKv, got {kind:?}"),
+                )),
                 _ => Incoming::Eof,
             },
             Ok(Some(req)) => Incoming::Req(req),
             Ok(None) | Err(_) => Incoming::Eof,
         };
-        let stop = matches!(msg, Incoming::Eof);
+        let stop = matches!(msg, Incoming::Eof | Incoming::Fatal(_));
         if stop {
             shared.closed.store(true, Ordering::Relaxed);
         }
@@ -135,7 +131,7 @@ where
     R: Read + Send + 'static,
     W: Write,
 {
-    let syntax = syntax_from_id(&info.syntax_id).ok_or_else(|| {
+    let syntax = ToolSyntax::from_id(&info.syntax_id).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unknown tool syntax id {:?}", info.syntax_id),
@@ -166,6 +162,7 @@ where
     while let Ok(incoming) = rx.recv() {
         match incoming {
             Incoming::Eof | Incoming::Req(Request::Shutdown) => return Ok(()),
+            Incoming::Fatal(e) => return Err(e),
             Incoming::SetKv(bytes) => {
                 let reply = match KVCache::decode(&bytes, KV_SIGNATURE) {
                     None => Response::Failed {
@@ -190,6 +187,10 @@ fn handle(
     w: &mut impl Write,
 ) -> io::Result<()> {
     let reply = match req {
+        Request::Generate { id: 0, .. } => Response::Failed {
+            id: Some(0),
+            error: EngineError::new("generation id 0 is reserved"),
+        },
         Request::Generate { id, prompt, opts } => {
             return generate(engine, syntax, shared, id, &prompt, &opts, w);
         }
@@ -258,8 +259,9 @@ fn generate(
     // renderer for a pass, restricted to what depends on the engine:
     // - dialect: `syntax` (ui: `with_syntax(sink, tool_syntax())`).
     // - freeze on error: on, as every ui.rs pass sets it.
-    // - starts inside `<think>`: ui's `pass_opens_in_think`, thinking on and
-    //   the engine neither structured nor emitting its own think tags.
+    // - starts inside `<think>`: ui's `pass_opens_in_think` is deliberately
+    //   absent: with permissive thinking tool calls `begin_in_think` is not
+    //   observable through greedy sampling, so calling it would be dead code.
     // - tool calls inside thinking: permissive (true). ui wires this from
     //   `engine.thinkingToolCalls`; the host has no user settings and that
     //   setting is going away, so the permissive behavior is the only one.
@@ -272,12 +274,6 @@ fn generate(
     let mut renderer = StreamRenderer::with_syntax(NoSink, syntax);
     renderer.set_freeze_on_error(true);
     renderer.set_thinking_tool_calls(true);
-    if !matches!(opts.think_mode, ThinkMode::Off)
-        && !engine.wants_structured()
-        && !engine.emits_think_tags()
-    {
-        renderer.begin_in_think();
-    }
 
     let greedy = AtomicBool::new(false);
     let write_failed = AtomicBool::new(false);
@@ -647,34 +643,95 @@ mod tests {
         c.finish();
     }
 
+    /// Answers each capability with a non-default value. Exactly one boolean
+    /// is true, the one `hot` names, so a swapped or dropped field in
+    /// `caps_of` shows up as the wrong slot lighting. The other fields carry
+    /// distinct non-default values.
+    #[derive(Debug)]
+    struct CapsEngine {
+        hot: usize,
+    }
+    impl Engine for CapsEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            12345
+        }
+        fn wants_structured(&self) -> bool {
+            self.hot == 0
+        }
+        fn emits_think_tags(&self) -> bool {
+            self.hot == 1
+        }
+        fn kv_truncates_exactly(&self) -> bool {
+            self.hot == 2
+        }
+        fn splits_system_tail(&self) -> bool {
+            self.hot == 3
+        }
+        fn is_local(&self) -> bool {
+            self.hot == 4
+        }
+        fn has_vision(&self) -> bool {
+            self.hot == 5
+        }
+        fn spec_capable(&self) -> bool {
+            self.hot == 6
+        }
+        fn supports_aside(&self) -> bool {
+            self.hot == 7
+        }
+        fn supports_decide(&self) -> bool {
+            self.hot == 8
+        }
+        fn model_name(&self) -> String {
+            "caps-model".into()
+        }
+        fn kv_variant(&self) -> String {
+            "caps-variant".into()
+        }
+        fn max_parallel(&self) -> usize {
+            7
+        }
+    }
+
     #[test]
     fn caps_are_read_from_the_engine() {
-        let c = start(Box::new(ScriptEngine {
-            log: Arc::default(),
-            kv: None,
-        }));
-        let _ = c.resp();
-        let Response::Ready(caps) = c.resp() else {
-            panic!("expected Ready")
-        };
-        let e = ScriptEngine {
-            log: Arc::default(),
-            kv: None,
-        };
-        assert_eq!(caps.ctx_size, 8192);
-        assert_eq!(caps.model_name, e.model_name());
-        assert_eq!(caps.wants_structured, e.wants_structured());
-        assert_eq!(caps.emits_think_tags, e.emits_think_tags());
-        assert_eq!(caps.kv_truncates_exactly, e.kv_truncates_exactly());
-        assert_eq!(caps.splits_system_tail, e.splits_system_tail());
-        assert_eq!(caps.is_local, e.is_local());
-        assert_eq!(caps.has_vision, e.has_vision());
-        assert_eq!(caps.spec_capable, e.spec_capable());
-        assert_eq!(caps.supports_aside, e.supports_aside());
-        assert_eq!(caps.supports_decide, e.supports_decide());
-        assert_eq!(caps.kv_variant, e.kv_variant());
-        assert_eq!(caps.max_parallel, e.max_parallel());
-        c.finish();
+        for hot in 0..9 {
+            let c = start(Box::new(CapsEngine { hot }));
+            let _ = c.resp();
+            let Response::Ready(caps) = c.resp() else {
+                panic!("expected Ready")
+            };
+            assert_eq!(caps.ctx_size, 12345);
+            assert_eq!(caps.model_name, "caps-model");
+            assert_eq!(caps.kv_variant, "caps-variant");
+            assert_eq!(caps.max_parallel, 7);
+            // Field order matches the engine's accessor index above.
+            let flags = [
+                caps.wants_structured,
+                caps.emits_think_tags,
+                caps.kv_truncates_exactly,
+                caps.splits_system_tail,
+                caps.is_local,
+                caps.has_vision,
+                caps.spec_capable,
+                caps.supports_aside,
+                caps.supports_decide,
+            ];
+            let mut want = [false; 9];
+            want[hot] = true;
+            assert_eq!(flags, want, "hot = {hot}");
+            c.finish();
+        }
     }
 
     #[test]
@@ -1053,6 +1110,134 @@ mod tests {
         c.finish();
     }
 
+    /// `warm_sync` emits one notice and then fails.
+    #[derive(Debug)]
+    struct SyncFailEngine;
+    impl Engine for SyncFailEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn warm_sync(
+            &mut self,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<bool, EngineError> {
+            on_event(EngineEvent::Notice("syncing".into()));
+            Err(EngineError::new("sync broke"))
+        }
+    }
+
+    /// Fails any write whose bytes contain `needle`.
+    struct FailOn {
+        needle: &'static [u8],
+        inner: PipeWriter,
+    }
+    impl Write for FailOn {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if buf.windows(self.needle.len()).any(|w| w == self.needle) {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn a_failing_warm_sync_forwards_events_then_failed_without_an_id() {
+        let mut c = start(Box::new(SyncFailEngine));
+        c.handshake();
+        c.send(&Request::WarmSync);
+        assert!(matches!(
+            c.resp(),
+            Response::Event { id: 0, event: EngineEvent::Notice(ref n) } if n == "syncing"
+        ));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: None, ref error } if error.to_string().contains("sync broke"))
+        );
+        // Serving continues after the failure.
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+    }
+
+    #[test]
+    fn a_write_error_during_warm_sync_ends_serve_with_that_error() {
+        let (req_r, mut req_w) = pipe().unwrap();
+        let (_resp_r, resp_w) = pipe().unwrap();
+        let h = std::thread::spawn(move || {
+            let mut engine = ScriptEngine {
+                log: Arc::default(),
+                kv: None,
+            };
+            let w = FailOn {
+                needle: b"syncing",
+                inner: resp_w,
+            };
+            serve(&mut engine, &info(), req_r, w)
+        });
+        write_json(&mut req_w, &Request::WarmSync).unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(h.join());
+        });
+        let err = rx
+            .recv_timeout(TIMEOUT)
+            .expect("serve hung")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(err.to_string().contains("injected"));
+    }
+
+    #[test]
+    fn generate_with_the_reserved_id_zero_is_refused() {
+        let mut c = start(Box::new(SpinEngine));
+        c.handshake();
+        c.send(&generate(0));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(0), ref error } if error.to_string().contains("reserved"))
+        );
+        // The engine never ran and serving continues.
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+    }
+
+    #[test]
+    fn a_non_raw_frame_after_set_kv_ends_serve_with_invalid_data() {
+        let mut c = start(Box::new(ScriptEngine {
+            log: Arc::default(),
+            kv: None,
+        }));
+        c.handshake();
+        c.send(&Request::SetKv);
+        // A JSON frame where the raw blob must follow.
+        c.send(&Request::CountTokens { text: "x".into() });
+        let (tx, rx) = mpsc::channel();
+        let h = c.h;
+        std::thread::spawn(move || {
+            let _ = tx.send(h.join());
+        });
+        let err = rx
+            .recv_timeout(TIMEOUT)
+            .expect("serve hung")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("SetKv"), "{err}");
+    }
+
     #[test]
     fn greedy_is_derived_host_side_from_the_stream() {
         // Before any text, and after plain prose: sampled normally. Inside a
@@ -1070,10 +1255,9 @@ mod tests {
         // A stanza completes inside `<think>`, then thinking closes and a new
         // stanza opens. Strict parsing (the renderer default) rejects the first
         // stanza and then still reports the second as greedy; the permissive
-        // host (`set_thinking_tool_calls(true)`) does not. The pass starts
-        // inside think because the engine has no think tags of its own. (With
-        // permissive parsing, starting inside think is not observable through
-        // greedy; it is kept for fidelity with src/ui.rs.)
+        // host (`set_thinking_tool_calls(true)`) does not. The host never calls
+        // `begin_in_think`: with permissive parsing it is not observable
+        // through greedy, so the stream is tracked the same either way.
         let chunks = [OPEN, "x", STANZA, "</think>\nhi ", OPEN];
         assert_eq!(
             greedy_trace(&chunks, ThinkMode::Max),
