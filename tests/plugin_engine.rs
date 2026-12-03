@@ -208,4 +208,60 @@ mod gemma_differential {
         drop(fresh);
         let _ = std::fs::remove_file(&path);
     }
+
+    /// Durable KV by path: the hosted engine writes and reads the file at
+    /// core's path itself, and the result matches the direct engine's.
+    #[test]
+    fn a_hosted_gemma_saves_and_loads_kv_by_path() {
+        use plank::kvcache::KVCache;
+
+        const SIG: &str = "plank-plugin-engine-test-sig";
+        let dir =
+            std::env::temp_dir().join(format!("plank-plugin-engine-kvpath-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        gemma_engine::testgguf::write_tiny(&path, &gemma_engine::testgguf::TinyConfig::default())
+            .unwrap();
+        let direct_file = dir.join("direct.kv_raw");
+        let wire_file = dir.join("wire.kv_raw");
+
+        let mut direct = open(&path);
+        let mut wire = piped(&path);
+
+        let t1 = "[system]\nsys\n[user]\nhello\n";
+        let (want1, _) = run(&mut direct, t1);
+        let (got1, _) = run(&mut wire, t1);
+        assert_eq!(got1, want1);
+
+        assert!(direct.kv_save_to(&direct_file, SIG).unwrap());
+        assert!(wire.kv_save_to(&wire_file, SIG).unwrap());
+        let want_cache = KVCache::from_file(&direct_file, SIG).expect("direct file decodes");
+        let got_cache = KVCache::from_file(&wire_file, SIG).expect("piped file decodes");
+        assert!(
+            !want_cache.transcript().tokens().is_empty(),
+            "the saved KV holds no tokens"
+        );
+        assert_eq!(got_cache.encode(SIG), want_cache.encode(SIG));
+
+        let t2 = format!("{t1}[assistant]\n{want1}\n[user]\nmore\n");
+        let want_probe = direct.kv_reuse_probe(&t2, ThinkMode::Off);
+        assert!(want_probe.is_some_and(|p| p.common > 0), "{want_probe:?}");
+
+        let mut fresh = piped(&path);
+        // A wrong signature is a miss through the pipe, and loads nothing.
+        assert!(!fresh.kv_load_from(&direct_file, "wrong-sig").unwrap());
+        assert_ne!(fresh.kv_reuse_probe(&t2, ThinkMode::Off), want_probe);
+
+        assert!(fresh.kv_load_from(&direct_file, SIG).unwrap());
+        assert_eq!(fresh.kv_reuse_probe(&t2, ThinkMode::Off), want_probe);
+        let (want2, want2_stats) = run(&mut direct, &t2);
+        let (got2, got2_stats) = run(&mut fresh, &t2);
+        assert_eq!(got2, want2);
+        assert_eq!(got2_stats.generated, want2_stats.generated);
+
+        drop(wire);
+        drop(fresh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

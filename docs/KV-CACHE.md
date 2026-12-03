@@ -1510,6 +1510,47 @@ sub-agent between the pane being drawn and a `d` press would shift every later
 index down one and the delete would hit the neighbouring body. A refusal is the
 right answer there: the cache moved, so the pane has to be reopened.
 
+### Across the engine boundary
+
+An engine can run in another process, behind `PluginEngine` and the
+`engine-host` adapter that serves any `Engine` over a pipe. A KV blob for a
+large model runs to gigabytes, and copying it through that pipe twice (once
+into plank, once back out to disk) would cost time and memory for nothing,
+since plank only ever wanted the bytes on disk. A single protocol frame is
+also capped at `MAX_FRAME`, just under 2 GiB, so a large enough cache could
+not cross by value at all.
+
+Durable snapshots therefore move by path. `Engine::kv_save_to(path, signature)`
+and `Engine::kv_load_from(path, signature)` hand the engine core's chosen path
+and the signature it expects, and the engine writes or reads the file itself,
+on its own side of the boundary. Through the pipe these are the `SaveKv` and
+`LoadKv` requests: only the path and signature cross, never the bytes, and
+the frame cap does not apply. The sites that use them are the durable ones:
+tier checkpoints in the warm walk (the system-prompt snapshot among them),
+the session payload, and ladder rungs, through `KvStore::kv_save_engine` and
+`kv_load_engine`. Nothing about the policy moves: core still picks the path,
+names the file, writes the advisory sidecar, runs the GC and pins, and the
+blob's embedded signature remains the sole trust input, checked by the engine
+on load exactly as `KVCache::from_file` checks it. A wrong signature is a
+miss (`Ok(false)`), and the caller prefills. The trait's default
+implementations route through `get_kv`/`set_kv` and the same on-disk format,
+so an in-process engine behaves as before and existing `.kv_raw` files keep
+restoring.
+
+The by-value path stays for the sites that never touch disk: sidechain forks,
+the memory pass, the GPU yield, user checkpoints, and `kvtier::restore`. Those
+still call `get_kv`/`set_kv`, and across the pipe the blob travels as a raw
+frame after a JSON header, so it remains bounded by `MAX_FRAME`. Plugin-side
+handles, where `snapshot()` returns an id the engine keeps in its own memory
+and `restore(id)`/`drop(id)` act on it, would remove that copy too; they are
+deferred to the DeepSeek plugin plan, where an extend-only engine is the
+first that needs fork snapshots across the boundary.
+
+`tests/plugin_engine.rs` holds the end-to-end proof: a real tiny Gemma engine,
+run direct and hosted behind a pipe, writes cache files that decode to
+identical contents, and a fresh hosted engine loading the direct engine's file
+reuses the same prefix and generates the same greedy continuation.
+
 ---
 
 ## Part 5: Diagnosing a miss
