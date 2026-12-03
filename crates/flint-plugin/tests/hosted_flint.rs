@@ -180,11 +180,7 @@ fn the_plugin_process_behaves_like_the_direct_engine() {
     // Durable KV by path: the plugin writes the file itself.
     let kv_file = s.dir.join("wire.kv_raw");
     assert!(wire.kv_save_to(&kv_file, SIG).unwrap());
-    let cache = KVCache::from_file(&kv_file, SIG).expect("the plugin's KV file decodes");
-    assert!(
-        !cache.transcript().tokens().is_empty(),
-        "the saved KV holds no tokens"
-    );
+    assert_same_saved_kv(&s, &kv_file, &mut want, "after the first turn");
 
     let t2 = format!("{T1}[assistant]\n{want1}\n[user]\nmore\n");
     let want_probe = want.kv_reuse_probe(&t2, ThinkMode::Off);
@@ -201,6 +197,32 @@ fn the_plugin_process_behaves_like_the_direct_engine() {
     let (got2, got2_stats) = run(&mut fresh, &t2);
     assert_eq!(got2, want2);
     assert_eq!(got2_stats.generated, want2_stats.generated);
+
+    let kv_file2 = s.dir.join("fresh.kv_raw");
+    assert!(fresh.kv_save_to(&kv_file2, SIG).unwrap());
+    assert_same_saved_kv(&s, &kv_file2, &mut want, "after the second turn");
+}
+
+/// The plugin's saved KV at `wire_file` against the direct engine's, saved
+/// now: the same transcript token ids and the same KV bytes. The bytes are
+/// equal on this CPU path because both processes run the same code on the
+/// same file and greedy decode chose the same tokens.
+fn assert_same_saved_kv(s: &Scratch, wire_file: &Path, want: &mut FlintEngine, when: &str) {
+    let want_file = s.dir.join("direct.kv_raw");
+    assert!(want.kv_save_to(&want_file, SIG).unwrap(), "{when}");
+    let got = KVCache::from_file(wire_file, SIG).expect("the plugin's KV file decodes");
+    let exp = KVCache::from_file(&want_file, SIG).expect("the direct KV file decodes");
+    assert!(
+        !got.transcript().tokens().is_empty(),
+        "the saved KV holds no tokens {when}"
+    );
+    assert_eq!(
+        got.transcript().tokens(),
+        exp.transcript().tokens(),
+        "transcript tokens {when}"
+    );
+    assert_eq!(got.kv().len(), exp.kv().len(), "KV length {when}");
+    assert!(got.kv() == exp.kv(), "KV bytes differ {when}");
 }
 
 /// Dropping the client (Shutdown on the request pipe) ends the process on
