@@ -2046,6 +2046,35 @@ mod tests {
         assert!(back.is_unsupported());
     }
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn stats_types_round_trip_through_json() {
+        let stats = super::GenerationStats {
+            generated: 7,
+            limit: Some(GenLimit::Context),
+            usage: Some(super::TokenUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                cache_write_tokens: 4,
+            }),
+            ..super::GenerationStats::default()
+        };
+        let back: super::GenerationStats =
+            serde_json::from_str(&serde_json::to_string(&stats).unwrap()).unwrap();
+        assert_eq!(back.generated, 7);
+        assert_eq!(back.limit, Some(GenLimit::Context));
+        assert_eq!(back.usage, stats.usage);
+
+        let kv = super::KvReuse {
+            live: 10,
+            common: 4,
+        };
+        let back: super::KvReuse =
+            serde_json::from_str(&serde_json::to_string(&kv).unwrap()).unwrap();
+        assert_eq!((back.live, back.common), (10, 4));
+    }
+
     #[test]
     fn pass_budget_keeps_one_token_spare_plus_the_reserve() {
         // Unlimited output: the window decides, short by one and the reserve.
