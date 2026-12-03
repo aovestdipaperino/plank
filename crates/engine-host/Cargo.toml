@@ -13,5 +13,8 @@ engine-api = { path = "../engine-api", features = ["serde"] }
 engine-protocol = { path = "../engine-protocol" }
 trace-stream = { path = "../trace-stream" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

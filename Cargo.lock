@@ -2002,6 +2002,7 @@ version = "0.1.0"
 dependencies = [
  "engine-api",
  "engine-protocol",
+ "libc",
  "trace-stream",
 ]
 

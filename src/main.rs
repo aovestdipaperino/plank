@@ -1108,29 +1108,6 @@ fn engine_host_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-/// Takes fd 1 for the engine protocol and points fd 1 at stderr, so anything
-/// the startup or the engine prints to stdout cannot corrupt a frame. The
-/// protocol descriptor is close-on-exec, so a child this host spawns (the
-/// detached model downloader) cannot hold the pipe open.
-fn take_protocol_stdout() -> Box<dyn std::io::Write> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::FromRawFd as _;
-        // SAFETY: fcntl/dup2 on process-owned descriptors; `fd` is fresh and
-        // owned by the `File` from here on.
-        unsafe {
-            let fd = libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 0);
-            if fd >= 0 && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) >= 0 {
-                return Box::new(std::fs::File::from_raw_fd(fd));
-            }
-            if fd >= 0 {
-                libc::close(fd);
-            }
-        }
-    }
-    Box::new(std::io::stdout())
-}
-
 /// Serves `engine` on stdin and `out` until the client hangs up.
 fn serve_engine(
     engine: &mut dyn Engine,
@@ -1204,7 +1181,7 @@ fn dispatch_before_startup(
     if args.first().map(String::as_str) == Some("--engine-host") {
         args.remove(0);
         ENGINE_HOST_MODE.store(true, std::sync::atomic::Ordering::SeqCst);
-        let out = take_protocol_stdout();
+        let out = engine_host::take_protocol_stdout();
         if args.first().map(String::as_str) == Some("echo") {
             return Err(serve_echo_host(out));
         }
