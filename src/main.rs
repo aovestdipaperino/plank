@@ -1081,6 +1081,149 @@ impl Drop for LowLabels {
     }
 }
 
+/// Set by `main` when this process is `plank --engine-host`: it serves its
+/// engine over stdin/stdout, so it must never route to another host itself.
+static ENGINE_HOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The directory plank was launched from, before `--chdir` or `--worktree`
+/// moved it: an engine host starts there, so it resolves `--chdir` and
+/// relative paths in the arguments exactly as this process did.
+static LAUNCH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Whether a Gemma launch runs its engine in a `plank --engine-host` child:
+/// only when `PLANK_ENGINE_HOST` is exactly `1`, and never inside a host.
+fn engine_host_routing(var: Option<&str>, hosting: bool) -> bool {
+    !hosting && var == Some("1")
+}
+
+/// The engine host's command line: `--engine-host`, then this launch's own
+/// arguments unchanged.
+fn engine_host_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    std::iter::once("--engine-host".to_owned())
+        .chain(args)
+        .collect()
+}
+
+/// Takes fd 1 for the engine protocol and points fd 1 at stderr, so anything
+/// the startup or the engine prints to stdout cannot corrupt a frame. The
+/// protocol descriptor is close-on-exec, so a child this host spawns (the
+/// detached model downloader) cannot hold the pipe open.
+fn take_protocol_stdout() -> Box<dyn std::io::Write> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd as _;
+        // SAFETY: fcntl/dup2 on process-owned descriptors; `fd` is fresh and
+        // owned by the `File` from here on.
+        unsafe {
+            let fd = libc::fcntl(libc::STDOUT_FILENO, libc::F_DUPFD_CLOEXEC, 0);
+            if fd >= 0 && libc::dup2(libc::STDERR_FILENO, libc::STDOUT_FILENO) >= 0 {
+                return Box::new(std::fs::File::from_raw_fd(fd));
+            }
+            if fd >= 0 {
+                libc::close(fd);
+            }
+        }
+    }
+    Box::new(std::io::stdout())
+}
+
+/// Serves `engine` on stdin and `out` until the client hangs up.
+fn serve_engine(
+    engine: &mut dyn Engine,
+    info: &engine_host::HostInfo,
+    out: impl std::io::Write,
+) -> ExitCode {
+    match engine_host::serve(engine, info, std::io::stdin(), out) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("plank: engine host: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `plank --engine-host echo`: serves the echo stub, so the child-process
+/// path is testable without a model. Not reachable from the normal CLI.
+fn serve_echo_host(out: impl std::io::Write) -> ExitCode {
+    let info = engine_host::HostInfo {
+        plugin: "echo".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        syntax_id: trace_stream::syntax::ToolSyntax::Dsml41.id().to_owned(),
+    };
+    serve_engine(&mut EchoEngine::new(8192), &info, out)
+}
+
+/// `plank --engine-host <arguments>` after the normal startup: builds the
+/// local engine exactly as a normal launch would and serves it instead of
+/// starting the agent.
+fn serve_local_engine_host(cfg: &AgentConfig, out: impl std::io::Write) -> ExitCode {
+    let mut engine = match make_local_engine(cfg) {
+        Ok((engine, _reopen)) => engine,
+        Err(e) => {
+            eprintln!("plank: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let syntax = trace_stream::syntax::ToolSyntax::for_model_name(&engine.model_name());
+    let info = engine_host::HostInfo {
+        plugin: "plank".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        syntax_id: syntax.id().to_owned(),
+    };
+    serve_engine(&mut *engine, &info, out)
+}
+
+/// The modes `main` answers before the normal startup: `Err` is a finished
+/// run's exit code, `Ok(Some)` the protocol stream of an engine host that
+/// goes on through the normal startup, `Ok(None)` an ordinary launch.
+fn dispatch_before_startup(
+    args: &mut Vec<String>,
+) -> Result<Option<Box<dyn std::io::Write>>, ExitCode> {
+    // `plank --model-downloader` is the detached background model downloader
+    // (`src/downloader.rs`), re-execing this same binary so the helper can
+    // never disagree with the plank that spawned it. It loads no engine, reads
+    // no settings and touches no session: it takes the download lock, works
+    // through its `~/.plank/downloads/job-<engine>.json`, and exits. Handled before every
+    // other dispatch so nothing above can print to a stream that is /dev/null.
+    if args.first().map(String::as_str) == Some("--model-downloader") {
+        return Err(ExitCode::from(
+            u8::try_from(run_model_downloader(args)).unwrap_or(1),
+        ));
+    }
+
+    // `plank --engine-host <arguments>` is the engine half of a
+    // `PLANK_ENGINE_HOST=1` launch: the normal startup with the remaining
+    // arguments, then the engine is served over stdin/stdout (the engine
+    // plugin protocol) instead of being handed to the agent. fd 1 is taken
+    // for the protocol first, before anything below can print to it.
+    let mut host_out = None;
+    if args.first().map(String::as_str) == Some("--engine-host") {
+        args.remove(0);
+        ENGINE_HOST_MODE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let out = take_protocol_stdout();
+        if args.first().map(String::as_str) == Some("echo") {
+            return Err(serve_echo_host(out));
+        }
+        host_out = Some(out);
+    }
+    let hosting = host_out.is_some();
+
+    // `plank serve ...` runs the flavor-(a) host instead of the interactive
+    // agent (issue #26). It reuses `make_engine`, so it hosts the real ds4
+    // engine on a Metal box and the EchoEngine stub elsewhere.
+    if !hosting && args.first().map(String::as_str) == Some("serve") {
+        return Err(run_serve(&args[1..]));
+    }
+
+    // `plank remote <url>` runs the interactive remote-control client (issue
+    // #25): it connects to another instance's `/rc` WebSocket, mirrors its
+    // output, and drives it. It never loads an engine of its own.
+    if !hosting && args.first().map(String::as_str) == Some("remote") {
+        return Err(run_remote_client(&args[1..]));
+    }
+    Ok(host_out)
+}
+
 fn main() -> ExitCode {
     plank::platform::ensure_home();
     // SAFETY: first thing in `main`, before plank starts a thread.
@@ -1091,34 +1234,17 @@ fn main() -> ExitCode {
     plank::lowil::sweep_stale();
     #[cfg(windows)]
     let _labels = LowLabels;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let launch_dir = LAUNCH_DIR.get_or_init(|| std::env::current_dir().unwrap_or_default());
     // Before anything can move the process: `/edit-profile`'s restart re-runs
     // these arguments from this directory.
-    plank::profileedit::record_launch(std::env::current_dir().unwrap_or_default(), args.clone());
+    plank::profileedit::record_launch(launch_dir.clone(), args.clone());
 
-    // `plank --model-downloader` is the detached background model downloader
-    // (`src/downloader.rs`), re-execing this same binary so the helper can
-    // never disagree with the plank that spawned it. It loads no engine, reads
-    // no settings and touches no session: it takes the download lock, works
-    // through its `~/.plank/downloads/job-<engine>.json`, and exits. Handled before every
-    // other dispatch so nothing above can print to a stream that is /dev/null.
-    if args.first().map(String::as_str) == Some("--model-downloader") {
-        return ExitCode::from(u8::try_from(run_model_downloader(&args)).unwrap_or(1));
-    }
-
-    // `plank serve ...` runs the flavor-(a) host instead of the interactive
-    // agent (issue #26). It reuses `make_engine`, so it hosts the real ds4
-    // engine on a Metal box and the EchoEngine stub elsewhere.
-    if args.first().map(String::as_str) == Some("serve") {
-        return run_serve(&args[1..]);
-    }
-
-    // `plank remote <url>` runs the interactive remote-control client (issue
-    // #25): it connects to another instance's `/rc` WebSocket, mirrors its
-    // output, and drives it. It never loads an engine of its own.
-    if args.first().map(String::as_str) == Some("remote") {
-        return run_remote_client(&args[1..]);
-    }
+    let host_out = match dispatch_before_startup(&mut args) {
+        Ok(host_out) => host_out,
+        Err(code) => return code,
+    };
+    let hosting = host_out.is_some();
 
     // The plugin set has to be built before settings are read, so that a
     // plugin's `settings.json` can be layered in below the user file — but
@@ -1233,7 +1359,9 @@ fn main() -> ExitCode {
     // `--worktree` runs before anything reads the working directory, because
     // the whole session — its hooks, agent definitions, and every tool's cwd —
     // is meant to live inside the worktree rather than the original checkout.
-    if let Err(e) = enter_startup_worktree(&cfg, &settings, &plugins) {
+    // An engine host skips it: the plank that spawned it already entered the
+    // worktree, and the engine needs none.
+    if !hosting && let Err(e) = enter_startup_worktree(&cfg, &settings, &plugins) {
         eprintln!("plank: {e}");
         return ExitCode::FAILURE;
     }
@@ -1249,7 +1377,7 @@ fn main() -> ExitCode {
         // Best-effort, rate-limited (once/day), offline-safe check for a newer
         // release. Never blocks startup; the notice is stashed for whichever
         // front-end comes up to render non-intrusively (issue #56).
-        if settings.update.check {
+        if settings.update.check && !hosting {
             let notice = plank::upgrade::check_for_update(&plank_dir, env!("CARGO_PKG_VERSION"));
             plank::upgrade::set_update_notice(notice);
         }
@@ -1258,6 +1386,13 @@ fn main() -> ExitCode {
     plank::interrupt::install();
     plank::gpuyield::sweep_stray_signals();
     arm_panic_dump();
+    // The seam an engine host hooks: the local engine is served rather than
+    // handed to the agent. Only `make_local_engine` ever spawns a host, so
+    // that is what the host builds, whatever main engine a provider or
+    // `--remote` launch would otherwise pick.
+    if let Some(out) = host_out {
+        return serve_local_engine_host(&cfg, out);
+    }
     let engine = match make_engine_guarded(&cfg, &plugins) {
         Ok(engine) => engine,
         Err(e) => {
@@ -1826,7 +1961,16 @@ fn route_native_with(
     let sel = cfg.selection.as_ref()?;
     match selection_family(sel, &model) {
         #[cfg(feature = "gemma")]
-        plank::gguf::ModelFamily::Gemma => Some(make_gemma_engine(cfg, sel, model)),
+        plank::gguf::ModelFamily::Gemma => Some(
+            if engine_host_routing(
+                std::env::var("PLANK_ENGINE_HOST").ok().as_deref(),
+                ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
+            ) {
+                spawn_engine_host(sel, trace_stream::syntax::ToolSyntax::Gemma)
+            } else {
+                make_gemma_engine(cfg, sel, model)
+            },
+        ),
         #[cfg(feature = "flint")]
         plank::gguf::ModelFamily::Flint => Some(make_flint_engine(cfg, sel, model)),
         #[cfg(all(feature = "inkling", target_os = "macos"))]
@@ -1854,6 +1998,55 @@ fn make_gemma_engine(
     model: std::path::PathBuf,
 ) -> Result<LocalEngine, String> {
     make_native_engine::<plank::gemmaengine::GemmaFamily>(cfg, sel, model)
+}
+
+/// Runs the engine in a `plank --engine-host` child with this launch's own
+/// arguments, driven through [`plank::pluginengine::PluginEngine`]
+/// (`PLANK_ENGINE_HOST=1`). The model is fetched here first, where a missing
+/// one can still be offered on the terminal: the child's stdin is the
+/// protocol pipe. The child's stderr is appended to `~/.plank/engine-host.log`,
+/// and it runs in its own process group so a Ctrl-C at the terminal reaches
+/// only this plank, which cancels over the protocol. There is no reopen
+/// factory: the GPU-yield cycle does not apply to a hosted engine.
+///
+/// # Errors
+/// The model is absent and cannot be fetched, the log cannot be opened, or
+/// the host fails to start or to complete the handshake.
+#[cfg(feature = "gemma")]
+fn spawn_engine_host(
+    sel: &plank::engines::Selection,
+    syntax: trace_stream::syntax::ToolSyntax,
+) -> Result<LocalEngine, String> {
+    plank::download::check_manifest_at_startup(sel);
+    plank::downloader::spawn_watcher();
+    plank::download::ensure_model(sel)?;
+    let exe =
+        std::env::current_exe().map_err(|e| format!("cannot find the plank executable: {e}"))?;
+    let home = plank::home::plank_home();
+    let log_path = home.join(plank::pluginengine::ENGINE_HOST_LOG);
+    let log = plank::pluginengine::engine_host_log_in(&home)
+        .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(engine_host_args(std::env::args().skip(1)))
+        .stderr(log)
+        .env_remove("PLANK_ENGINE_HOST");
+    if let Some(dir) = LAUNCH_DIR.get() {
+        cmd.current_dir(dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    eprintln!(
+        "plank: loading model {} in an engine host (log: {})...",
+        sel.main.display(),
+        log_path.display()
+    );
+    let engine = plank::pluginengine::PluginEngine::spawn_command(cmd, syntax.id())
+        .map_err(|e| format!("engine host: {e} (see {})", log_path.display()))?;
+    eprintln!("plank: model ready: {} (engine host)", engine.model_name());
+    Ok((Box::new(engine), None))
 }
 
 /// Loads a Flint model on [`plank::flintengine::FlintEngine`].
@@ -2346,6 +2539,27 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_plank_engine_host_1_routes_and_never_inside_a_host() {
+        assert!(engine_host_routing(Some("1"), false));
+        assert!(!engine_host_routing(None, false));
+        assert!(!engine_host_routing(Some(""), false));
+        assert!(!engine_host_routing(Some("0"), false));
+        assert!(!engine_host_routing(Some("true"), false));
+        // A host inherits the variable; routing again would spawn forever.
+        assert!(!engine_host_routing(Some("1"), true));
+    }
+
+    #[test]
+    fn the_host_is_launched_with_the_same_arguments_after_the_flag() {
+        let args = ["-m".to_string(), "./g.gguf".to_string(), "-c".to_string()];
+        assert_eq!(
+            engine_host_args(args.iter().cloned()),
+            ["--engine-host", "-m", "./g.gguf", "-c"]
+        );
+        assert_eq!(engine_host_args(std::iter::empty()), ["--engine-host"]);
+    }
 
     #[test]
     fn choice_is_named_default_or_spec() {

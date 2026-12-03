@@ -166,6 +166,23 @@ fn check_hello(hello: &Hello, expect_syntax: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// The file, under the plank home, that a plank-spawned engine host's stderr
+/// is appended to.
+pub const ENGINE_HOST_LOG: &str = "engine-host.log";
+
+/// Opens [`ENGINE_HOST_LOG`] under `plank_home` for appending, creating the
+/// directory and the file as needed.
+///
+/// # Errors
+/// The directory cannot be created or the file cannot be opened.
+pub fn engine_host_log_in(plank_home: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::create_dir_all(plank_home)?;
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(plank_home.join(ENGINE_HOST_LOG))
+}
+
 /// An [`Engine`] served by another process over the engine plugin protocol.
 pub struct PluginEngine {
     conn: Mutex<Conn>,
@@ -232,15 +249,26 @@ impl PluginEngine {
         args: &[String],
         expect_syntax: &str,
     ) -> Result<Self, EngineError> {
-        let mut child = Command::new(program)
-            .args(args)
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        Self::spawn_command(cmd, expect_syntax)
+    }
+
+    /// [`Self::spawn`] over a caller-built `cmd`, whose stderr, environment,
+    /// working directory and process group are left as the caller set them;
+    /// stdin and stdout are always replaced by the protocol pipes.
+    ///
+    /// # Errors
+    /// As [`Self::spawn`].
+    pub fn spawn_command(mut cmd: Command, expect_syntax: &str) -> Result<Self, EngineError> {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| {
                 EngineError::new(format!(
                     "cannot start engine plugin {}: {e}",
-                    program.display()
+                    Path::new(cmd.get_program()).display()
                 ))
             })?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -1108,5 +1136,53 @@ mod tests {
         // Reaped, not a zombie: the pid no longer exists at all.
         // SAFETY: as above.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child reaped");
+    }
+
+    #[test]
+    fn the_host_log_is_created_under_the_home_and_appended_to() {
+        use std::io::Write as _;
+        let home = std::env::temp_dir().join(format!(
+            "plank-pluginengine-log-{}/nested/.plank",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        engine_host_log_in(&home)
+            .unwrap()
+            .write_all(b"first\n")
+            .unwrap();
+        engine_host_log_in(&home)
+            .unwrap()
+            .write_all(b"second\n")
+            .unwrap();
+        let log = home.join(ENGINE_HOST_LOG);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "first\nsecond\n");
+        let _ = std::fs::remove_dir_all(home.parent().unwrap().parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_command_sends_the_child_stderr_where_the_command_says() {
+        let mut hs = Vec::new();
+        write_json(&mut hs, &Response::Hello(hello())).unwrap();
+        write_json(&mut hs, &Response::Ready(odd_caps())).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("plank-pluginengine-stderr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("handshake.bin");
+        std::fs::write(&file, &hs).unwrap();
+        let log = engine_host_log_in(&dir).unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo 'host noise' >&2; cat \"$0\"; exec cat >/dev/null",
+            &file.display().to_string(),
+        ])
+        .stderr(log);
+        let e = PluginEngine::spawn_command(cmd, "dsml41").unwrap();
+        assert_eq!(e.ctx_size(), 1234);
+        drop(e);
+        let logged = std::fs::read_to_string(dir.join(ENGINE_HOST_LOG)).unwrap();
+        assert_eq!(logged, "host noise\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
