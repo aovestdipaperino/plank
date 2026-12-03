@@ -26,6 +26,7 @@ use std::fmt::Debug;
 /// trained response to it.
 ///
 /// [`effort_prefix`]: ThinkMode::effort_prefix
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThinkMode {
     /// Suppress thinking: the assistant prefix opens with `</think>`.
@@ -343,6 +344,7 @@ pub const THINK_LOW_PREFIX: &str = concat!(
 pub const THINK_MAX_MIN_CONTEXT: i32 = 393_216;
 
 /// Sampling and length options for one generation pass.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct GenerationOptions {
     /// Maximum tokens to generate; negative means unlimited.
@@ -407,6 +409,7 @@ impl Default for GenerationOptions {
 }
 
 /// The bound that ended a pass which ran out of tokens instead of stopping.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenLimit {
     /// `n_predict`, the caller's output budget.
@@ -452,6 +455,7 @@ pub fn pass_limit(
 /// work, not the absolute position in the prompt. A turn that reuses 8000
 /// cached tokens and prefills 200 new ones reports `total == 200`, so the bar
 /// spans `[0, 200]` and matches the throughput figure beside it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrefillProgress {
     /// Tokens prefilled so far in this pass (cached prefix excluded).
@@ -559,6 +563,7 @@ pub fn reusable_prefix(pos: i32, common: i32) -> i32 {
 
 /// What a local engine's live KV would do with the next prompt, as reported by
 /// [`Engine::kv_reuse_probe`] before the generation is issued.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvReuse {
     /// Tokens in the live checkpoint (`ds4_session_pos`).
@@ -742,6 +747,7 @@ pub struct StructuredTurn<'a> {
 /// where the C does not speculate), which is what [`active`](Self::active)
 /// tests: the front-ends hide the segment entirely rather than showing `1.0x`
 /// for a run that never drafted anything.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SpecStats {
     /// Speculative steps taken.
@@ -835,6 +841,7 @@ impl<'a> Prompt<'a> {
 }
 
 /// Events streamed by [`Engine::generate`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     /// Prefill progress update.
@@ -852,6 +859,7 @@ pub enum EngineEvent {
 /// Per-pass token accounting reported by an online provider. Local engines do
 /// not populate this (there is no billed usage to report); providers fill it
 /// from the API's `usage` block so the agent can tally `/usage` across a session.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenUsage {
     /// Prompt tokens billed this pass (for Anthropic, the *uncached* remainder;
@@ -912,6 +920,7 @@ pub fn rate_since(mark: Option<(std::time::Instant, i32)>, count: i32) -> f64 {
 }
 
 /// Outcome of a generation pass.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct GenerationStats {
     /// Number of tokens generated.
@@ -951,6 +960,7 @@ pub struct GenerationStats {
 }
 
 /// Engine error with a human-readable message.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug)]
 pub struct EngineError {
     message: String,
@@ -2013,6 +2023,28 @@ mod tests {
         injects_low_preamble, numeric_thinking_model, pass_budget, pass_limit, reusable_prefix,
         think_level_unsupported,
     };
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn wire_types_round_trip_through_json() {
+        let opts = GenerationOptions {
+            think_mode: ThinkMode::Level(25),
+            ..GenerationOptions::default()
+        };
+        let back: GenerationOptions =
+            serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
+        assert_eq!(back.think_mode, ThinkMode::Level(25));
+        assert_eq!(back.n_predict, opts.n_predict);
+
+        let ev = EngineEvent::Text("héllo".to_owned());
+        let back: EngineEvent = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert!(matches!(back, EngineEvent::Text(ref t) if t == "héllo"));
+
+        let err = EngineError::unsupported();
+        let back: EngineError =
+            serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+        assert!(back.is_unsupported());
+    }
 
     #[test]
     fn pass_budget_keeps_one_token_spare_plus_the_reserve() {
