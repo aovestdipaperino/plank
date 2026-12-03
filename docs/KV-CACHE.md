@@ -1102,7 +1102,7 @@ reconciles idempotently.
 
 **Sidechains never write the live session's cache.** A `sidechain_depth`
 counter, raised by `/subagent` and the `agent` tool and read through
-`in_sidechain()`, gates `store_payload`, `save_payload_if_dirty`, rung anchoring
+`in_sidechain()`, gates `save_session_payload`, `save_payload_if_dirty`, rung anchoring
 and opportunistic micro-compaction: the sidechain's messages are about to be
 truncated back out, so a payload or rung captured over them would describe a
 prefix that no longer exists and miss forever. `end_subagent_fork` truncates the

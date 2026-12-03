@@ -9986,37 +9986,25 @@ the original is frozen and listed in /tree"
     /// the backend has no KV to persist (echo stub) — saving is best-effort
     /// and never fails the `/save` itself.
     ///
-    /// The KV comes from the shared [`Engine::get_kv`] primitive; this layer
-    /// only picks the [`KvKey::Session`] it is stored under — the file is named
-    /// by session id but signed with the fingerprint, so a payload captured
-    /// under another model or system prompt reads back as a miss.
+    /// The KV is written by the engine itself through
+    /// [`SessionStore::kv_save_engine`], so a hosted engine's payload never
+    /// crosses its pipe; this layer only picks the [`KvKey::Session`] it is
+    /// stored under — the file is named by session id but signed with the
+    /// fingerprint, so a payload captured under another model or system prompt
+    /// reads back as a miss.
     fn save_session_payload(&mut self) -> Option<String> {
-        if self.session.id.is_empty() {
-            return None;
-        }
-        // No KV support (echo stub) or nothing prefilled yet: nothing to save.
-        let cache = self.engine.get_kv()?;
-        self.store_payload(&cache)
-    }
-
-    /// Writes an already-captured KV as the session payload. Split out of
-    /// [`Agent::save_session_payload`] so a caller that already holds a `get_kv`
-    /// can store it without paying for a second capture of the same bytes. (It
-    /// was originally split so the end-of-turn flush could serve both the
-    /// payload and a ladder rung from one capture; turn-end rung capture is
-    /// gone — rungs are anchored before a tool result instead — but the
-    /// already-captured entry point stays useful.)
-    fn store_payload(&mut self, cache: &crate::kvcache::KVCache) -> Option<String> {
+        // Checked before the engine writes anything: inside a sidechain the
+        // transcript carries a fork about to be truncated away.
         if self.session.id.is_empty() || self.in_sidechain() {
             return None;
         }
         // Same ordering note as `push_rung`, on the payload side: on a turn
-        // where the opportunistic microcompact fired, `cache` here is the
-        // engine's KV for the RESTORED rung's shorter prefix, but the
-        // fingerprint below is computed from `self.session`, i.e. the
-        // POST-rewrite transcript. So the blob's bytes and its signature
-        // describe two different token spans. Safe on read-back for the same
-        // reason: `set_kv` restores the blob's own span buffer, and
+        // where the opportunistic microcompact fired, the engine's KV here is
+        // the KV for the RESTORED rung's shorter prefix, but the fingerprint
+        // below is computed from `self.session`, i.e. the POST-rewrite
+        // transcript. So the blob's bytes and its signature describe two
+        // different token spans. Safe on read-back for the same reason:
+        // `set_kv` restores the blob's own span buffer, and
         // `ds4_session_common_prefix` decides reuse by real token comparison,
         // not by trusting the fingerprint's span. Recorded, not restructured.
         let key = crate::session::KvKey::Session {
@@ -10042,11 +10030,15 @@ the original is frozen and listed in /tree"
             name: self.session.id.clone(),
             title: self.session.title.clone(),
         };
+        let model = self.engine.model_name();
+        // `Ok(false)`: no KV support (echo stub) or nothing prefilled yet,
+        // nothing to save.
         match self
             .store
-            .kv_store_labeled(&key, cache, parent, &self.engine.model_name(), &label)
+            .kv_save_engine(&mut *self.engine, &key, parent, &model, &label)
         {
-            Ok(()) => Some(format!(
+            Ok(false) => None,
+            Ok(true) => Some(format!(
                 "saved KV payload ({:.2} MB)",
                 crate::session::to_mb(self.store.payload_bytes(&self.session.id))
             )),
@@ -10331,9 +10323,11 @@ the original is frozen and listed in /tree"
             index: rung.index,
             fp: self.payload_fingerprint_for(&prefix),
         };
-        // A stale or unloadable rung just means the rebuild happens anyway.
-        let cache = self.store.kv_load(&key)?;
-        self.engine.set_kv(&cache).ok()?;
+        // A stale, unloadable or refused rung just means the rebuild happens
+        // anyway. By path, so a hosted engine reads the blob itself.
+        if !matches!(self.store.kv_load_engine(&mut *self.engine, &key), Ok(true)) {
+            return None;
+        }
         crate::engine::kv_debug(|| {
             format!(
                 "ladder restore: rung {} (spans={} tokens={}) for {why}",
@@ -10440,11 +10434,12 @@ the original is frozen and listed in /tree"
     /// there was a payload to consider; a stale, missing-fingerprint, or
     /// unloadable payload just falls back to re-prefill.
     ///
-    /// The staleness gate is [`SessionStore::kv_load`], which only returns a
-    /// cache when the stored signature equals the fingerprint; a matching cache
-    /// is then fed back through the shared [`Engine::set_kv`] primitive
-    /// (`SessionSnapshot::restore_bytes`, the non-owning path — see
-    /// `FINDINGS.md` on the double-free).
+    /// The staleness gate is [`SessionStore::kv_load_engine`]: the engine
+    /// reads the payload file itself (so a hosted engine's KV never crosses
+    /// its pipe) and restores it only when the stored signature equals the
+    /// fingerprint. In-process engines do that through the shared
+    /// [`Engine::set_kv`] primitive (`SessionSnapshot::restore_bytes`, the
+    /// non-owning path — see `FINDINGS.md` on the double-free).
     fn load_session_payload(&mut self, s: &Session) -> Option<String> {
         if s.id.is_empty() {
             return None;
@@ -10456,13 +10451,13 @@ the original is frozen and listed in /tree"
             id: s.id.clone(),
             fp: self.payload_fingerprint_for(s),
         };
-        // kv_load returns None for a missing file too; the file exists here, so
-        // None means stale/corrupt => re-prefill.
-        let Some(cache) = self.store.kv_load(&key) else {
-            return Some("KV payload is stale; the transcript will be re-prefilled".to_owned());
-        };
-        match self.engine.set_kv(&cache) {
-            Ok(()) => {
+        // A miss is `Ok(false)` for a missing file too; the file exists here,
+        // so a miss means stale/corrupt => re-prefill.
+        match self.store.kv_load_engine(&mut *self.engine, &key) {
+            Ok(false) => {
+                Some("KV payload is stale; the transcript will be re-prefilled".to_owned())
+            }
+            Ok(true) => {
                 self.payload_restored = true;
                 Some("restored KV payload; resume skips re-prefill".to_owned())
             }
@@ -37342,6 +37337,178 @@ mod tests {
         fn set_kv(&mut self, _cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
             Ok(())
         }
+    }
+
+    /// What a [`PathKvEngine`] was asked to do, shared with the test after the
+    /// engine moves into the agent.
+    #[derive(Debug, Default)]
+    struct PathKvLog {
+        saved_to: Vec<std::path::PathBuf>,
+        loaded_from: Vec<std::path::PathBuf>,
+        refuse: bool,
+    }
+
+    /// An engine that moves KV only by path, as a hosted engine does:
+    /// `get_kv`/`set_kv` panic, so a durable site that still captures by
+    /// value (and would send the bytes over a plugin pipe) fails the test.
+    #[derive(Debug)]
+    struct PathKvEngine(std::sync::Arc<std::sync::Mutex<PathKvLog>>);
+
+    impl PathKvEngine {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<PathKvLog>>) {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(PathKvLog::default()));
+            (Self(std::sync::Arc::clone(&log)), log)
+        }
+    }
+
+    impl Engine for PathKvEngine {
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            100_000
+        }
+        fn model_name(&self) -> String {
+            "path-kv-model".to_owned()
+        }
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            panic!("by-value get_kv on a path-only engine")
+        }
+        fn set_kv(&mut self, _cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
+            panic!("by-value set_kv on a path-only engine")
+        }
+        fn kv_save_to(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, EngineError> {
+            crate::kvcache::KVCache::new(
+                b"path-kv-bytes".to_vec(),
+                crate::ds4tokens::TokenTranscript::new(),
+            )
+            .persist(path, signature)
+            .map_err(|e| EngineError::new(e.to_string()))?;
+            self.0.lock().unwrap().saved_to.push(path.to_path_buf());
+            Ok(true)
+        }
+        fn kv_load_from(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, EngineError> {
+            let mut log = self.0.lock().unwrap();
+            log.loaded_from.push(path.to_path_buf());
+            if crate::kvcache::KVCache::from_file(path, signature).is_none() {
+                return Ok(false);
+            }
+            if log.refuse {
+                return Err(EngineError::new("engine refused the KV"));
+            }
+            Ok(true)
+        }
+    }
+
+    /// `/save` writes the session payload by path, and `/switch` restores it
+    /// by path: a hosted engine never sends the payload over its pipe. The
+    /// notes, the stale check and the refusal text are the by-value ones.
+    #[test]
+    fn the_session_payload_moves_by_path() {
+        let dir = scratch_dir("payload-by-path");
+        let cfg = test_cfg();
+        let (engine, log) = PathKvEngine::new();
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("kv payload by path"));
+        agent.session.push(Message::assistant("ack"));
+        let id = agent.store.save(&mut agent.session).unwrap();
+        let payload = agent.store.payload_path(&id);
+
+        let note = agent.save_session_payload().unwrap();
+        assert!(note.starts_with("saved KV payload ("), "got: {note}");
+        assert!(agent.store.payload_bytes(&id) > 0);
+        assert_eq!(log.lock().unwrap().saved_to, vec![payload.clone()]);
+        let meta = crate::kvmeta::load(&payload).expect("the sidecar is written");
+        assert_eq!(meta.model, "path-kv-model");
+
+        let loaded = agent.store.load(&id[..8]).unwrap();
+        assert_eq!(
+            agent.load_session_payload(&loaded).as_deref(),
+            Some("restored KV payload; resume skips re-prefill")
+        );
+        assert!(agent.payload_restored);
+        assert_eq!(log.lock().unwrap().loaded_from, vec![payload.clone()]);
+
+        let mut grown = loaded.clone();
+        grown.push(Message::user("one more turn"));
+        assert_eq!(
+            agent.load_session_payload(&grown).as_deref(),
+            Some("KV payload is stale; the transcript will be re-prefilled")
+        );
+
+        log.lock().unwrap().refuse = true;
+        assert_eq!(
+            agent.load_session_payload(&loaded).as_deref(),
+            Some(
+                "KV payload load failed: engine refused the KV; the transcript will be re-prefilled"
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Inside a sidechain `/save` writes no payload, by path or otherwise:
+    /// the transcript carries a fork that is about to be truncated away.
+    #[test]
+    fn no_session_payload_is_written_by_path_from_a_sidechain() {
+        let dir = scratch_dir("payload-by-path-sidechain");
+        let cfg = test_cfg();
+        let (engine, log) = PathKvEngine::new();
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("one"));
+        let id = agent.store.save(&mut agent.session).unwrap();
+        agent.sidechain_depth = 1;
+        assert_eq!(agent.save_session_payload(), None);
+        assert!(log.lock().unwrap().saved_to.is_empty());
+        assert!(!agent.store.payload_path(&id).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A ladder rung restores by path, under the fingerprint of the transcript
+    /// truncated to the rung's own depth.
+    #[test]
+    fn a_rung_restores_by_path() {
+        let dir = scratch_dir("rung-by-path");
+        let cfg = test_cfg();
+        let (engine, log) = PathKvEngine::new();
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("one"));
+        agent.session.push(Message::assistant("reply"));
+        agent.store.save(&mut agent.session).unwrap();
+        let cache = crate::kvcache::KVCache::new(
+            b"rung-bytes".to_vec(),
+            crate::ds4tokens::TokenTranscript::new(),
+        );
+        let rung = agent.push_rung(&cache, 1_234).unwrap();
+        agent.session.push(Message::user("two"));
+        let path = agent.store.rung_path(&agent.session.id, rung.index);
+
+        assert_eq!(agent.restore_rung(rung, "test"), Some(1_234));
+        assert_eq!(log.lock().unwrap().loaded_from, vec![path.clone()]);
+
+        // A refused rung is a miss: the rebuild happens anyway.
+        log.lock().unwrap().refuse = true;
+        assert_eq!(agent.restore_rung(rung, "test"), None);
+        // So is a stale one.
+        log.lock().unwrap().refuse = false;
+        std::fs::write(&path, b"not a rung").unwrap();
+        assert_eq!(agent.restore_rung(rung, "test"), None);
+        assert_eq!(log.lock().unwrap().loaded_from.len(), 3);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

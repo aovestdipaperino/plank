@@ -636,6 +636,10 @@ pub fn restore(
         debug_trace_tier(None, tier, Restored::NoKey.reason());
         return Ok(Restored::NoKey);
     };
+    // By value, unlike `warm`: `warm_reset` must precede the restore (a
+    // native engine's `set_kv` reads the warm flag it sets), yet a miss must
+    // leave the engine untouched, so the cache is decoded here before the
+    // engine is reset. `kv_load_engine` would have to reset first.
     let Some(cache) = store.kv_load(key) else {
         let outcome = if store.kv_path(key).exists() {
             Restored::Unreadable
@@ -713,16 +717,18 @@ pub fn warm(
     // Restore: deepest tier whose checkpoint loads clean.
     let mut resume = 0;
     for (i, t) in tiers.iter().enumerate().rev() {
-        let Some(cache) = t
-            .key
-            .as_ref()
-            .zip(store)
-            .and_then(|(key, store)| store.kv_load(key))
-        else {
+        // By path: the engine reads the checkpoint file itself, so a hosted
+        // engine's KV never crosses its pipe. `Ok(false)` is the miss
+        // `kv_load` returned `None` for; `Err` is the refusal `set_kv` gave.
+        let loaded = match t.key.as_ref().zip(store) {
+            Some((key, store)) => store.kv_load_engine(engine, key),
+            None => Ok(false),
+        };
+        if matches!(loaded, Ok(false)) {
             debug_trace_tier(store, t, "no checkpoint loaded for this fingerprint");
             continue;
-        };
-        if engine.set_kv(&cache).is_ok() {
+        }
+        if loaded.is_ok() {
             debug_trace_tier(store, t, "resumed here");
             resume = i + 1;
             break;
@@ -808,7 +814,6 @@ pub fn warm(
         prefilled |= did_prefill;
         if let Some(key) = &t.key
             && let Some(store) = store
-            && let Some(cache) = engine.get_kv()
         {
             // Tier checkpoints intentionally carry an **empty**
             // `TokenTranscript`: warming never touches `self.transcript`, and
@@ -816,9 +821,13 @@ pub fn warm(
             // C-side common-prefix probe does the real matching, exactly as the
             // older transcript-less checkpoint format did. Do not start
             // trusting `cache.transcript()` for these.
-            let _ = store.kv_store_labeled(
+            //
+            // Written by path, so a hosted engine's KV never crosses its pipe;
+            // `Ok(false)` (no KV, a remote engine) writes nothing, as `get_kv`
+            // returning `None` did.
+            let _ = store.kv_save_engine(
+                engine,
                 key,
-                &cache,
                 t.parent.as_deref(),
                 &model,
                 &tier_label(t.kind, labels, split),
@@ -1295,6 +1304,7 @@ mod tests {
 /// tested with no model and no filesystem-backed engine.
 #[cfg(test)]
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)] // independent test switches, not a state machine
 struct SpyEngine {
     reset_to: Option<String>,
     /// Every `warm_append` call, in order — the model of the engine's
@@ -1314,6 +1324,38 @@ struct SpyEngine {
     /// so a test can tell the role apart: the tail going back as a user message
     /// would build a buffer the turn never tokenizes.
     system_appended: Vec<String>,
+    /// When true the engine moves KV only by path: `get_kv`/`set_kv` panic,
+    /// so a test proves a durable site used `kv_save_to`/`kv_load_from`, the
+    /// methods a hosted engine serves without sending the bytes over its pipe.
+    path_only: bool,
+    /// Every path `kv_save_to` wrote, in order.
+    saved_to: Vec<std::path::PathBuf>,
+    /// Every path `kv_load_from` was asked for, in order, hit or miss.
+    loaded_from: Vec<std::path::PathBuf>,
+}
+
+#[cfg(test)]
+impl SpyEngine {
+    /// The bytes `get_kv` would capture: how far the session has been synced.
+    fn kv_now(&self) -> crate::kvcache::KVCache {
+        // The byte is *how far the session has been synced*, not a call
+        // counter: a call counter would still increase if every tier were
+        // persisted in a deferred second pass, so it could not detect a capture
+        // that slipped past its tier's boundary.
+        let synced = u8::try_from(self.synced.len()).unwrap_or(u8::MAX);
+        crate::kvcache::KVCache::new(vec![synced], crate::ds4tokens::TokenTranscript::new())
+    }
+
+    fn restore_kv(
+        &mut self,
+        c: &crate::kvcache::KVCache,
+    ) -> Result<(), crate::engine::EngineError> {
+        if self.refuse_kv {
+            return Err(crate::engine::EngineError::new("refused"));
+        }
+        self.restored.push(c.kv().to_vec());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1339,25 +1381,40 @@ impl crate::engine::Engine for SpyEngine {
         4096
     }
     fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
-        if !self.supports_kv {
-            return None;
-        }
-        // The byte is *how far the session has been synced*, not a call
-        // counter: a call counter would still increase if every tier were
-        // persisted in a deferred second pass, so it could not detect a capture
-        // that slipped past its tier's boundary.
-        let synced = u8::try_from(self.synced.len()).unwrap_or(u8::MAX);
-        Some(crate::kvcache::KVCache::new(
-            vec![synced],
-            crate::ds4tokens::TokenTranscript::new(),
-        ))
+        assert!(!self.path_only, "by-value get_kv on a path-only engine");
+        self.supports_kv.then(|| self.kv_now())
     }
     fn set_kv(&mut self, c: &crate::kvcache::KVCache) -> Result<(), crate::engine::EngineError> {
-        if self.refuse_kv {
-            return Err(crate::engine::EngineError::new("refused"));
+        assert!(!self.path_only, "by-value set_kv on a path-only engine");
+        self.restore_kv(c)
+    }
+    // Both mirror the trait defaults, but without going through
+    // `get_kv`/`set_kv`, so a `path_only` engine can still save and restore.
+    fn kv_save_to(
+        &mut self,
+        path: &std::path::Path,
+        signature: &str,
+    ) -> Result<bool, crate::engine::EngineError> {
+        if !self.supports_kv {
+            return Ok(false);
         }
-        self.restored.push(c.kv().to_vec());
-        Ok(())
+        self.kv_now()
+            .persist(path, signature)
+            .map_err(|e| crate::engine::EngineError::new(e.to_string()))?;
+        self.saved_to.push(path.to_path_buf());
+        Ok(true)
+    }
+    fn kv_load_from(
+        &mut self,
+        path: &std::path::Path,
+        signature: &str,
+    ) -> Result<bool, crate::engine::EngineError> {
+        self.loaded_from.push(path.to_path_buf());
+        let Some(cache) = crate::kvcache::KVCache::from_file(path, signature) else {
+            return Ok(false);
+        };
+        self.restore_kv(&cache)?;
+        Ok(true)
     }
     fn warm_reset(&mut self, system: &str) -> Result<(), crate::engine::EngineError> {
         self.reset_to = Some(system.to_owned());
@@ -2370,6 +2427,141 @@ mod warm_tests {
             t0.kv()[0] < t1.kv()[0],
             "each tier must be captured at its own boundary, before the next sync"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The tier warm store moves the bytes by path: a hosted engine writes
+    /// its own checkpoint file, so the KV never crosses the plugin pipe. The
+    /// files and sidecars are the ones the by-value store wrote, captured at
+    /// each tier's own boundary.
+    #[test]
+    fn warm_persists_tier_checkpoints_by_path() {
+        let (store, dir) = spy_store("path-save");
+        let tiers = tiers_for("SYSTEM", "agents", "git");
+        let mut e = SpyEngine {
+            supports_kv: true,
+            path_only: true,
+            ..Default::default()
+        };
+        warm(
+            &mut e,
+            Some(&store),
+            &tiers,
+            &mut |_| {},
+            &mut |_| {},
+            &TierLabels::default(),
+        )
+        .unwrap();
+        let k0 = tiers[0].key.as_ref().unwrap();
+        let k1 = tiers[1].key.as_ref().unwrap();
+        assert_eq!(e.saved_to, vec![store.kv_path(k0), store.kv_path(k1)]);
+        let t0 = store.kv_load(k0).expect("tier 1 decodes under its key");
+        let t1 = store.kv_load(k1).expect("tier 2 decodes under its key");
+        assert!(t0.kv()[0] < t1.kv()[0], "each captured at its own boundary");
+        for k in [k0, k1] {
+            let meta = crate::kvmeta::load(&store.kv_path(k)).expect("sidecar written");
+            assert_eq!(meta.fingerprint, k.signature());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The warm walk's restore moves the bytes by path too: the engine loads
+    /// the deepest checkpoint file itself. A miss walks upward and a refusal
+    /// keeps its notice, as with `set_kv`.
+    #[test]
+    fn warm_restores_tier_checkpoints_by_path() {
+        let (store, dir) = spy_store("path-load");
+        let tiers = tiers_for("SYSTEM", "agents", "git");
+        let mut cold = SpyEngine {
+            supports_kv: true,
+            ..Default::default()
+        };
+        warm(
+            &mut cold,
+            Some(&store),
+            &tiers,
+            &mut |_| {},
+            &mut |_| {},
+            &TierLabels::default(),
+        )
+        .unwrap();
+        let p0 = store.kv_path(tiers[0].key.as_ref().unwrap());
+        let p1 = store.kv_path(tiers[1].key.as_ref().unwrap());
+
+        let mut e = SpyEngine {
+            supports_kv: true,
+            path_only: true,
+            ..Default::default()
+        };
+        warm(
+            &mut e,
+            Some(&store),
+            &tiers,
+            &mut |_| {},
+            &mut |_| {},
+            &TierLabels::default(),
+        )
+        .unwrap();
+        assert_eq!(e.loaded_from, vec![p1.clone()], "the deepest tier hit");
+        assert_eq!(e.restored, vec![vec![2]], "tier 2's bytes, synced twice");
+        assert_eq!(e.synced, vec![Some("git".into())], "only the volatile tier");
+
+        // A corrupt deepest checkpoint is a miss: the walk falls back to the
+        // system tier, which still loads.
+        std::fs::write(&p1, b"not a checkpoint").unwrap();
+        let mut e = SpyEngine {
+            supports_kv: true,
+            path_only: true,
+            ..Default::default()
+        };
+        let mut notices = 0;
+        warm(
+            &mut e,
+            Some(&store),
+            &tiers,
+            &mut |ev| notices += usize::from(matches!(ev, crate::engine::EngineEvent::Notice(_))),
+            &mut |_| {},
+            &TierLabels::default(),
+        )
+        .unwrap();
+        assert_eq!(e.loaded_from, vec![p1.clone(), p0.clone()]);
+        assert_eq!(e.restored, vec![vec![1]]);
+        assert_eq!(notices, 0, "a miss is not an incompatible checkpoint");
+        assert_eq!(e.saved_to, vec![p1.clone()], "tier 2 rebuilt in place");
+
+        // A refusal is the incompatible-build case: noticed, and the walk
+        // keeps going up to a cold prefill.
+        let mut fussy = SpyEngine {
+            supports_kv: true,
+            path_only: true,
+            refuse_kv: true,
+            ..Default::default()
+        };
+        let mut notices = Vec::new();
+        warm(
+            &mut fussy,
+            Some(&store),
+            &tiers,
+            &mut |ev| {
+                if let crate::engine::EngineEvent::Notice(n) = ev {
+                    notices.push(n);
+                }
+            },
+            &mut |_| {},
+            &TierLabels::default(),
+        )
+        .unwrap();
+        assert!(fussy.restored.is_empty());
+        assert_eq!(fussy.loaded_from, vec![p1, p0]);
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|n| n.contains("incompatible with this build"))
+                .count(),
+            2,
+            "both tiers refused: {notices:?}"
+        );
+        assert_eq!(fussy.synced.len(), 3, "everything prefilled");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
