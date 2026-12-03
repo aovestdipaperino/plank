@@ -561,4 +561,54 @@ impl FastInklingSession {
         self.tokens = toks;
         Ok(())
     }
+
+    /// Fork `n_slots` sub-agent slots sharing the current KV prefix `[0..pos)`.
+    pub fn fork_slots(&mut self, n_slots: usize, suffix_cap: usize) -> Result<f64, String> {
+        if self.broken {
+            return Err("inkling-fast: session is broken".into());
+        }
+        if n_slots == 0 || n_slots > engine::MAX_PREFILL_BATCH {
+            return Err(format!("inkling-fast: invalid fanout slot count {n_slots}"));
+        }
+        Ok(self.eng.fork_slots(n_slots, suffix_cap.max(64)))
+    }
+
+    /// Prefill `toks` into fanout slot `slot_id` and return the greedy next token.
+    pub fn prefill_slot(&mut self, slot_id: usize, toks: &[u32]) -> Result<u32, String> {
+        if self.broken {
+            return Err("inkling-fast: session is broken".into());
+        }
+        if toks.is_empty() {
+            return Err("inkling-fast: empty prefill_slot".into());
+        }
+        for &t in toks {
+            if (t as usize) >= VOCAB_UNPADDED {
+                return Err(format!("inkling-fast: token id {t} out of range"));
+            }
+        }
+        let (next, _) = self.eng.prefill_slot(slot_id, toks);
+        Ok(next)
+    }
+
+    /// Advance all active fanout slots by 1 token in a single batched GPU pass.
+    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, String> {
+        if self.broken {
+            return Err("inkling-fast: session is broken".into());
+        }
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &(_, t) in active {
+            if (t as usize) >= VOCAB_UNPADDED {
+                return Err(format!("inkling-fast: token id {t} out of range"));
+            }
+        }
+        let (preds, _) = self.eng.step_batch(active);
+        Ok(preds)
+    }
+
+    /// Release all temporary fanout slot buffers and return to single-session mode.
+    pub fn drop_slots(&mut self) {
+        self.eng.drop_slots();
+    }
 }
