@@ -1297,6 +1297,46 @@ pub trait Engine: Debug + Send {
         Err(EngineError::new("engine does not support KV snapshots"))
     }
 
+    /// Writes the engine's KV to `path` signed with `signature`.
+    ///
+    /// `Ok(true)` means written; `Ok(false)` means the engine holds no KV to
+    /// save. The default routes through [`get_kv`](Self::get_kv) and the
+    /// existing on-disk format, so a remote engine can override it to write
+    /// on its own side of a process boundary.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the file cannot be written.
+    fn kv_save_to(&mut self, path: &std::path::Path, signature: &str) -> Result<bool, EngineError> {
+        let Some(cache) = self.get_kv() else {
+            return Ok(false);
+        };
+        cache
+            .persist(path, signature)
+            .map_err(|e| EngineError::new(format!("writing KV to {}: {e}", path.display())))?;
+        Ok(true)
+    }
+
+    /// Loads `path` if its embedded signature equals `signature` and restores
+    /// it through [`set_kv`](Self::set_kv).
+    ///
+    /// `Ok(true)` means restored; `Ok(false)` is a miss (absent, stale or
+    /// corrupt file) and means prefill instead.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the file was valid but the engine refused
+    /// to restore it.
+    fn kv_load_from(
+        &mut self,
+        path: &std::path::Path,
+        signature: &str,
+    ) -> Result<bool, EngineError> {
+        let Some(cache) = crate::kvcache::KVCache::from_file(path, signature) else {
+            return Ok(false);
+        };
+        self.set_kv(&cache)?;
+        Ok(true)
+    }
+
     /// Frees the live KV session, keeping the model open.
     ///
     /// The yield path for memory pressure: the session is anonymous and partly
@@ -2951,6 +2991,122 @@ mod tests {
         };
         assert_eq!(a, b, "same path + embedding => equal");
         assert_ne!(a, c, "different path => not equal");
+    }
+
+    /// Scripted engine holding a fixed KV, recording what `set_kv` receives.
+    #[derive(Debug, Default)]
+    struct KvEngine {
+        cache: Option<crate::kvcache::KVCache>,
+        restored: Vec<Vec<u8>>,
+        refuse: bool,
+    }
+
+    impl Engine for KvEngine {
+        fn generate(
+            &mut self,
+            _prompt: super::Prompt<'_>,
+            _opts: &GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<super::GenerationStats, EngineError> {
+            Err(EngineError::unsupported())
+        }
+
+        fn ctx_size(&self) -> i32 {
+            0
+        }
+
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            self.cache.clone()
+        }
+
+        fn set_kv(&mut self, cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
+            if self.refuse {
+                return Err(EngineError::new("engine refused the KV"));
+            }
+            self.restored.push(cache.kv().to_vec());
+            Ok(())
+        }
+    }
+
+    fn kv_cache() -> crate::kvcache::KVCache {
+        crate::kvcache::KVCache::new(
+            vec![1, 2, 3, 4, 5],
+            crate::ds4tokens::TokenTranscript::new(),
+        )
+    }
+
+    fn kv_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("plank-kv-api-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn kv_save_to_writes_a_file_that_decodes_under_the_signature() {
+        let dir = kv_dir("save");
+        let path = dir.join("a.kv_raw");
+        let mut e = KvEngine {
+            cache: Some(kv_cache()),
+            ..KvEngine::default()
+        };
+        assert!(e.kv_save_to(&path, "sig").unwrap());
+        let back = crate::kvcache::KVCache::from_file(&path, "sig").expect("decodes");
+        assert_eq!(back.encode("sig"), kv_cache().encode("sig"));
+        assert!(crate::kvcache::KVCache::from_file(&path, "other").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_save_to_reports_false_when_the_engine_has_no_kv() {
+        let dir = kv_dir("nokv");
+        let path = dir.join("a.kv_raw");
+        let mut e = KvEngine::default();
+        assert!(!e.kv_save_to(&path, "sig").unwrap());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_from_restores_a_matching_file() {
+        let dir = kv_dir("load");
+        let path = dir.join("a.kv_raw");
+        kv_cache().persist(&path, "sig").unwrap();
+        let mut e = KvEngine::default();
+        assert!(e.kv_load_from(&path, "sig").unwrap());
+        assert_eq!(e.restored, vec![vec![1, 2, 3, 4, 5]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_from_is_a_miss_on_signature_mismatch_absent_and_corrupt_files() {
+        let dir = kv_dir("miss");
+        let good = dir.join("good.kv_raw");
+        kv_cache().persist(&good, "sig").unwrap();
+        let corrupt = dir.join("corrupt.kv_raw");
+        std::fs::write(&corrupt, b"garbage with no structure").unwrap();
+        let mut e = KvEngine::default();
+        assert!(!e.kv_load_from(&good, "other").unwrap());
+        assert!(!e.kv_load_from(&dir.join("absent.kv_raw"), "sig").unwrap());
+        assert!(!e.kv_load_from(&corrupt, "sig").unwrap());
+        assert!(e.restored.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_from_surfaces_an_engine_refusal() {
+        let dir = kv_dir("refuse");
+        let path = dir.join("a.kv_raw");
+        kv_cache().persist(&path, "sig").unwrap();
+        let mut e = KvEngine {
+            refuse: true,
+            ..KvEngine::default()
+        };
+        let err = e.kv_load_from(&path, "sig").unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
