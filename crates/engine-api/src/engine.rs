@@ -1242,6 +1242,26 @@ pub trait Engine: Debug + Send {
         false
     }
 
+    /// Whether [`generate_batch`](Self::generate_batch) can decode multiple
+    /// sub-agent prompts in a single batched GPU pass over a shared prefix.
+    fn supports_batch_fanout(&self) -> bool {
+        false
+    }
+
+    /// Generates replies for `prompts` concurrently in a single batched GPU
+    /// pass over their longest common token prefix. `on_event` receives
+    /// `(slot_index, event)` for live prefill progress, aggregate batched
+    /// tok/s speed updates, and per-slot debug mirror streaming.
+    fn generate_batch(
+        &mut self,
+        _prompts: &[&str],
+        _opts: &GenerationOptions,
+        _interrupt: &dyn Fn() -> bool,
+        _on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+        None
+    }
+
     /// Approximate token count of `text` for context accounting.
     fn count_tokens(&self, text: &str) -> i32 {
         // ~4 bytes per token is the usual rough estimate.

@@ -140,6 +140,38 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
     fn spec_commit(&mut self, _accepted: usize) -> Result<(), EngineError> {
         Ok(())
     }
+
+    /// Whether this session supports single-session multi-slot batched fanout.
+    fn supports_batch_fanout(&self) -> bool {
+        false
+    }
+
+    /// Forks `n_slots` private suffix slots sharing the current KV prefix `[0..tokens().len())`.
+    ///
+    /// # Errors
+    /// When unsupported or slot allocation fails.
+    fn fork_slots(&mut self, _n_slots: usize, _suffix_cap: usize) -> Result<(), EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Prefills `toks` into fanout slot `slot_id` and returns its greedy next token.
+    ///
+    /// # Errors
+    /// When unsupported or prefill fails.
+    fn prefill_slot(&mut self, _slot_id: usize, _toks: &[u32]) -> Result<u32, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Advances all active fanout slots by 1 token in a single batched GPU pass.
+    ///
+    /// # Errors
+    /// When unsupported or batched decode fails.
+    fn step_batch(&mut self, _active: &[(usize, u32)]) -> Result<Vec<u32>, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Releases all temporary fanout slot buffers and returns to single-session mode.
+    fn drop_slots(&mut self) {}
 }
 
 impl<M> NativeSession for Session<M>
@@ -296,6 +328,14 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 
     /// Applied to each step's logits before sampling (default: nothing).
     fn filter_logits(&self, _logits: &mut [f32], _greedy: bool) {}
+
+    /// Optional token id banned whenever a pass runs with [`ThinkMode::Off`]
+    /// (both session-wide `--nothink` and closed-think recovery), for a family
+    /// whose model still opens a reasoning block at effort 0 unless that
+    /// control token is masked out.
+    fn banned_when_nothink(&self) -> Option<u32> {
+        None
+    }
 
     /// Tokens per prefill forward when the session holds `keys` positions.
     fn prefill_chunk(&self, _keys: usize) -> usize {
@@ -845,6 +885,9 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             opts.ctx_reserve,
         );
         let mut spec = crate::engine::SpecStats::default();
+        let ban = matches!(opts.think_mode, ThinkMode::Off)
+            .then(|| self.family.banned_when_nothink())
+            .flatten();
         let mut forced_tok: Option<u32> = None;
         while generated < max_tokens {
             if steady_mark.is_none()
@@ -860,6 +903,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             let t = if let Some(ft) = forced_tok.take() {
                 ft
             } else {
+                if let Some(id) = ban
+                    && let Some(slot) = logits.get_mut(id as usize)
+                {
+                    *slot = f32::NEG_INFINITY;
+                }
                 self.family.filter_logits(&mut logits, is_greedy);
                 sampler.sample(&logits, opts.temperature, opts.top_p, opts.min_p, is_greedy)
             };
@@ -869,8 +917,8 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             let text = self.family.translate(&mut tr, t, &mut utf8);
             if !text.is_empty() {
                 reply_text.push_str(&text);
-                on_event(EngineEvent::Text(text));
             }
+            on_event(EngineEvent::Text(text));
             reply.push(t);
             generated += 1;
 
@@ -894,6 +942,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             break;
                         }
                         let target_t = target_toks[j];
+                        if Some(target_t) == ban {
+                            next_slot = j;
+                            break;
+                        }
                         if target_t == d_tok {
                             if self.family.is_stop(target_t) {
                                 hit_stop = true;
@@ -903,8 +955,8 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             let text = self.family.translate(&mut tr, target_t, &mut utf8);
                             if !text.is_empty() {
                                 reply_text.push_str(&text);
-                                on_event(EngineEvent::Text(text));
                             }
+                            on_event(EngineEvent::Text(text));
                             reply.push(target_t);
                             generated += 1;
                         } else {
@@ -912,10 +964,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             break;
                         }
                     }
-                    // On non-greedy turns, read back only the single mismatch/bonus
-                    // slot's logits before committing so branch points stay sampled
-                    // while accepted drafts remain zero-copy on GPU (matching ds4 --mtp).
-                    let sampled_next = if !hit_stop && !is_greedy {
+                    // On non-greedy turns, or when the chosen token is banned
+                    // under `--nothink`, read back the mismatch/bonus slot's
+                    // logits before committing so sampling masks the banned id.
+                    let bonus_banned = Some(target_toks[next_slot]) == ban;
+                    let sampled_next = if !hit_stop && (!is_greedy || bonus_banned) {
                         self.session.spec_verify_slot_logits(next_slot)
                     } else {
                         None
@@ -951,6 +1004,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             break;
                         }
                         let is_g = greedy() || opts.temperature == 0.0;
+                        if let Some(id) = ban
+                            && let Some(slot) = verify_logits[j].get_mut(id as usize)
+                        {
+                            *slot = f32::NEG_INFINITY;
+                        }
                         self.family.filter_logits(&mut verify_logits[j], is_g);
                         let target_t = sampler.sample(
                             &verify_logits[j],
@@ -968,8 +1026,8 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             let text = self.family.translate(&mut tr, target_t, &mut utf8);
                             if !text.is_empty() {
                                 reply_text.push_str(&text);
-                                on_event(EngineEvent::Text(text));
                             }
+                            on_event(EngineEvent::Text(text));
                             reply.push(target_t);
                             generated += 1;
                         } else {
@@ -990,7 +1048,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                     continue;
                 }
             }
-            if is_greedy && let Some(next_t) = self.session.step_greedy(t)? {
+            if is_greedy && ban.is_none() && let Some(next_t) = self.session.step_greedy(t)? {
                 forced_tok = Some(next_t);
                 continue;
             }
@@ -1149,6 +1207,218 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     fn can_release_gpu(&self) -> bool {
         true
+    }
+
+    fn supports_batch_fanout(&self) -> bool {
+        self.session.supports_batch_fanout()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn generate_batch(
+        &mut self,
+        prompts: &[&str],
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+        if !self.session.supports_batch_fanout() || prompts.is_empty() {
+            return None;
+        }
+        self.warm_pending = false;
+        self.prefill_logits = None;
+
+        let closed = self.closed_think_for(opts);
+        let mut full_prompts: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+        for &flat in prompts {
+            let mut tx = TokenTranscript::new();
+            let mut kinds = Vec::new();
+            Render::new(&self.family, self.think, self.trusted_len).reconcile(
+                &mut tx,
+                &mut kinds,
+                flat,
+            );
+            let prefix =
+                Render::new(&self.family, self.think, self.trusted_len).generation_prefix(&kinds);
+            let mut full = to_u32(tx.tokens());
+            full.extend_from_slice(&prefix);
+            if let Some((_, ids)) = &closed {
+                full.extend_from_slice(ids);
+            }
+            full_prompts.push(full);
+        }
+
+        let n = full_prompts.len();
+        let min_len = full_prompts.iter().map(Vec::len).min().unwrap_or(0);
+        if min_len == 0 {
+            return Some(
+                (0..n)
+                    .map(|_| Err(EngineError::new("empty prompt in generate_batch")))
+                    .collect(),
+            );
+        }
+        let mut common = min_len.saturating_sub(1);
+        for ids in &full_prompts[1..] {
+            let mut k = 0;
+            while k < common && full_prompts[0][k] == ids[k] {
+                k += 1;
+            }
+            common = k;
+        }
+
+        let max_len = full_prompts.iter().map(Vec::len).max().unwrap_or(0);
+        if let Err(e) = self.check_fits(max_len) {
+            let msg = e.to_string();
+            return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+        }
+
+        // Sync the parent session's KV to the shared prefix [0..common)
+        let shared = &full_prompts[0][..common];
+        let reused = common_prefix(self.session.tokens(), shared);
+        let kept = self.session.truncate(reused);
+        if kept < common {
+            let mut pref_cb = |ev| on_event(0, ev);
+            match self.prefill(kept, &shared[kept..], interrupt, &mut pref_cb) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Some(
+                        (0..n)
+                            .map(|_| {
+                                Ok((
+                                    String::new(),
+                                    GenerationStats {
+                                        interrupted: true,
+                                        ..GenerationStats::default()
+                                    },
+                                ))
+                            })
+                            .collect(),
+                    );
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+                }
+            }
+        }
+
+        let max_suf_len = full_prompts.iter().map(|v| v.len() - common).max().unwrap_or(1);
+        let (max_tokens_i32, _) = crate::engine::pass_budget(
+            opts.n_predict.min(4096),
+            count(self.session.ctx()) - count(common + max_suf_len),
+            opts.ctx_reserve,
+        );
+        let max_tokens = usize::try_from(max_tokens_i32.max(0)).unwrap_or(0);
+        let suffix_cap = (max_suf_len + max_tokens + 16).max(256);
+
+        if let Err(e) = self.session.fork_slots(n, suffix_cap) {
+            let msg = e.to_string();
+            return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+        }
+
+        let mut cur_toks = vec![0u32; n];
+        for s in 0..n {
+            if interrupt() {
+                self.session.drop_slots();
+                return Some(
+                    (0..n)
+                        .map(|_| {
+                            Ok((
+                                String::new(),
+                                GenerationStats {
+                                    interrupted: true,
+                                    ..GenerationStats::default()
+                                },
+                            ))
+                        })
+                        .collect(),
+                );
+            }
+            match self.session.prefill_slot(s, &full_prompts[s][common..]) {
+                Ok(t) => cur_toks[s] = t,
+                Err(e) => {
+                    self.session.drop_slots();
+                    let msg = e.to_string();
+                    return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+                }
+            }
+        }
+
+        let opening = closed.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+        let mut texts: Vec<String> = (0..n).map(|_| opening.to_owned()).collect();
+        let mut trs: Vec<_> = (0..n).map(|_| self.family.translator_for(opts)).collect();
+        let mut utf8s: Vec<Utf8Stream> = (0..n).map(|_| Utf8Stream::default()).collect();
+        let mut generated = vec![0usize; n];
+        let mut done = vec![max_tokens == 0; n];
+        let mut interrupted = false;
+        let start = std::time::Instant::now();
+
+        loop {
+            if interrupt() {
+                interrupted = true;
+                break;
+            }
+            let mut active: Vec<(usize, u32)> = Vec::with_capacity(n);
+            for s in 0..n {
+                if done[s] {
+                    continue;
+                }
+                let t = cur_toks[s];
+                if self.family.is_stop(t) {
+                    done[s] = true;
+                    continue;
+                }
+                let piece = self.family.translate(&mut trs[s], t, &mut utf8s[s]);
+                if !piece.is_empty() {
+                    texts[s].push_str(&piece);
+                }
+                // Report every generated token with its slot index so LiveStatus
+                // tracks aggregate batched tok/s and debugmirror streams live per slot.
+                on_event(s, EngineEvent::Text(piece));
+                generated[s] += 1;
+                if generated[s] >= max_tokens {
+                    done[s] = true;
+                } else {
+                    active.push((s, t));
+                }
+            }
+            if active.is_empty() {
+                break;
+            }
+            match self.session.step_batch(&active) {
+                Ok(preds) => {
+                    for (idx, &(s, _)) in active.iter().enumerate() {
+                        cur_toks[s] = preds[idx];
+                    }
+                }
+                Err(e) => {
+                    self.session.drop_slots();
+                    let msg = e.to_string();
+                    return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+                }
+            }
+        }
+
+        self.session.drop_slots();
+        let elapsed = start.elapsed().as_secs_f64();
+        let results = (0..n)
+            .map(|s| {
+                let gen_count = count(generated[s]);
+                let tps = if elapsed > 0.0 {
+                    f64::from(gen_count) / elapsed
+                } else {
+                    0.0
+                };
+                let stats = GenerationStats {
+                    generated: gen_count,
+                    tps,
+                    ctx_used: count(full_prompts[s].len() + generated[s]),
+                    interrupted,
+                    ..GenerationStats::default()
+                };
+                Ok((std::mem::take(&mut texts[s]), stats))
+            })
+            .collect();
+        Some(results)
     }
 
     /// Places the system turn in the transcript. Nothing is prefilled until
@@ -1712,5 +1982,110 @@ mod tests {
         e.set_think_mode(ThinkMode::Off);
         assert_eq!(e.family.told, [ThinkMode::Off]);
         assert!(e.session.tokens().is_empty() && e.transcript.is_empty());
+    }
+
+    /// `banned_when_nothink` masks the configured token id to `-inf` on
+    /// `ThinkMode::Off` passes (so a model that tries to emit it falls back to
+    /// the next-highest logit) and leaves it untouched when thinking is on.
+    #[test]
+    fn banned_when_nothink_masks_token_only_when_off() {
+        #[derive(Debug)]
+        struct BanFake {
+            ban: u32,
+        }
+        impl NativeFamily for BanFake {
+            type Model = ();
+            type Session = Fake;
+            type Translator = ();
+            const LABEL: &'static str = "ban-fake";
+            const SUPPORTS_CUDA: bool = false;
+            fn open(_: &Path, _: &Device, _: usize) -> Result<(Arc<()>, Self), EngineError> {
+                Ok((Arc::new(()), Self { ban: u32::from(b'T') }))
+            }
+            fn probe(_: &Path) -> Result<(usize, usize), EngineError> {
+                Ok((8, 64))
+            }
+            fn context_length((): &()) -> usize {
+                256
+            }
+            fn kv_bytes_per_token((): &()) -> usize {
+                64
+            }
+            fn session(_: &Arc<()>, _: usize) -> Result<Fake, EngineError> {
+                Ok(Fake::default())
+            }
+            fn model_name(&self) -> String {
+                String::new()
+            }
+            fn bos(&self) -> Option<u32> {
+                None
+            }
+            fn render(&self, _: Kind, text: &str, _: Option<Kind>, _: bool, _: usize) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn generation_prefix(&self, _: Option<Kind>, _: bool) -> Vec<u32> {
+                Vec::new()
+            }
+            fn is_stop(&self, id: u32) -> bool {
+                id == 0
+            }
+            fn count_tokens(&self, text: &str) -> usize {
+                text.len()
+            }
+            fn translate(&self, (): &mut (), id: u32, _: &mut Utf8Stream) -> String {
+                char::from_u32(id).map(String::from).unwrap_or_default()
+            }
+            fn banned_when_nothink(&self) -> Option<u32> {
+                Some(self.ban)
+            }
+        }
+        let mut e = NativeEngine::<BanFake>::open_on_cpu(Path::new("unused"), 256).unwrap();
+        // When thinking is on, the scripted 'T' token is emitted as usual.
+        e.session.script = vec![u32::from(b'T'), 0].into();
+        let mut out_on = String::new();
+        e.generate(
+            Prompt::Flat(T1),
+            &GenerationOptions {
+                n_predict: 4,
+                temperature: 0.0,
+                think_mode: ThinkMode::Medium,
+                ..GenerationOptions::default()
+            },
+            &|| false,
+            &|| true,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    out_on.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out_on, "T");
+
+        // When thinking is Off, 'T' is masked to -inf so it is never emitted.
+        e.set_think_mode(ThinkMode::Off);
+        e.session.script = vec![u32::from(b'T'), 0].into();
+        let mut out_off = String::new();
+        e.generate(
+            Prompt::Flat(T1),
+            &GenerationOptions {
+                n_predict: 4,
+                temperature: 0.0,
+                think_mode: ThinkMode::Off,
+                ..GenerationOptions::default()
+            },
+            &|| false,
+            &|| true,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    out_off.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            !out_off.contains('T'),
+            "banned token must not be sampled under ThinkMode::Off, got {out_off:?}"
+        );
     }
 }

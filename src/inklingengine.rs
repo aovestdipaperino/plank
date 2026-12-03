@@ -158,6 +158,29 @@ pub trait InklingSeq: Send + std::fmt::Debug + Sized + 'static {
         None
     }
 
+    /// Whether this sequence supports multi-slot batched fanout.
+    fn supports_batch_fanout(&self) -> bool {
+        false
+    }
+
+    /// Forks `n_slots` private suffix slots sharing the current KV prefix.
+    fn fork_slots(&mut self, _n_slots: usize, _suffix_cap: usize) -> Result<(), String> {
+        Err("batch fanout unsupported".into())
+    }
+
+    /// Prefills `toks` into fanout slot `slot_id` and returns the greedy next token.
+    fn prefill_slot(&mut self, _slot_id: usize, _toks: &[u32]) -> Result<u32, String> {
+        Err("batch fanout unsupported".into())
+    }
+
+    /// Advances all active fanout slots by 1 token in a single batched GPU pass.
+    fn step_batch(&mut self, _active: &[(usize, u32)]) -> Result<Vec<u32>, String> {
+        Err("batch fanout unsupported".into())
+    }
+
+    /// Releases all temporary fanout slot buffers.
+    fn drop_slots(&mut self) {}
+
     /// Commit `accepted` tokens from the last [`Self::spec_verify`] call.
     fn spec_commit(&mut self, _accepted: usize) -> Result<(), String> {
         Ok(())
@@ -497,6 +520,35 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
             self.mirror = m;
         }
         Ok(())
+    }
+
+    fn supports_batch_fanout(&self) -> bool {
+        self.seq
+            .as_ref()
+            .is_some_and(InklingSeq::supports_batch_fanout)
+    }
+
+    fn fork_slots(&mut self, n_slots: usize, suffix_cap: usize) -> Result<(), EngineError> {
+        let seq = self.live()?;
+        seq.fork_slots(n_slots, suffix_cap)
+            .map_err(|e| failure(&e, false))
+    }
+
+    fn prefill_slot(&mut self, slot_id: usize, toks: &[u32]) -> Result<u32, EngineError> {
+        let seq = self.live()?;
+        seq.prefill_slot(slot_id, toks)
+            .map_err(|e| failure(&e, false))
+    }
+
+    fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, EngineError> {
+        let seq = self.live()?;
+        seq.step_batch(active).map_err(|e| failure(&e, false))
+    }
+
+    fn drop_slots(&mut self) {
+        if let Some(seq) = self.seq.as_mut() {
+            seq.drop_slots();
+        }
     }
 }
 
@@ -961,6 +1013,291 @@ enum Body {
     Opaque,
 }
 
+/// Incremental JSON-object-to-stanza streamer for large-body tool calls
+/// (`write`, `edit`), so `StreamRenderer` sees `● Writing <path>` and live
+/// `… N lines` progress token-by-token instead of waiting for the closing `}`.
+#[derive(Debug, Default)]
+struct JsonToolStreamer {
+    /// Byte cursor into `InklingTranslator::tool`.
+    cursor: usize,
+    /// True once `<tool_call>{name}` has been emitted.
+    opened: bool,
+    /// True if streaming was aborted (e.g. wrapped `{"name":..,"args":..}` or malformed)
+    /// and we should fall back to the buffered `stanza()` parser.
+    aborted: bool,
+    /// Current parser phase.
+    phase: JsonStreamPhase,
+    /// Buffered key string while parsing a top-level object key.
+    key_buf: String,
+    /// True when the previous byte inside a JSON string was `\`.
+    in_escape: bool,
+    /// Pending `\uXXXX` hex digits (0..4).
+    unicode_hex: String,
+    /// Pending UTF-16 high surrogate awaiting `\uYYYY` low surrogate.
+    high_surrogate: Option<u16>,
+    /// Incomplete UTF-8 sequence inside a JSON string value.
+    utf8_buf: Utf8Stream,
+    /// Buffered non-string primitive/nested value + nesting depth.
+    raw_val: Vec<u8>,
+    raw_depth: usize,
+    raw_in_str: bool,
+    raw_esc: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum JsonStreamPhase {
+    #[default]
+    ExpectBrace,
+    ExpectKeyOrEnd,
+    InKey,
+    ExpectColon,
+    ExpectVal,
+    InStringVal,
+    InRawVal,
+    ExpectCommaOrEnd,
+    Done,
+}
+
+impl JsonToolStreamer {
+    fn feed(&mut self, tool_name: &str, buf: &[u8]) -> String {
+        let mut out = String::new();
+        while self.cursor < buf.len() && !self.aborted && self.phase != JsonStreamPhase::Done {
+            let b = buf[self.cursor];
+            match self.phase {
+                JsonStreamPhase::ExpectBrace => {
+                    if b.is_ascii_whitespace() {
+                        self.cursor += 1;
+                    } else if b == b'{' {
+                        self.cursor += 1;
+                        self.phase = JsonStreamPhase::ExpectKeyOrEnd;
+                    } else {
+                        self.aborted = true;
+                    }
+                }
+                JsonStreamPhase::ExpectKeyOrEnd => {
+                    if b.is_ascii_whitespace() {
+                        self.cursor += 1;
+                    } else if b == b'}' {
+                        self.cursor += 1;
+                        if self.opened {
+                            out.push_str(CALL_CLOSE);
+                        }
+                        self.phase = JsonStreamPhase::Done;
+                    } else if b == b'"' {
+                        self.cursor += 1;
+                        self.key_buf.clear();
+                        self.in_escape = false;
+                        self.unicode_hex.clear();
+                        self.high_surrogate = None;
+                        self.phase = JsonStreamPhase::InKey;
+                    } else {
+                        self.aborted = true;
+                    }
+                }
+                JsonStreamPhase::InKey => {
+                    self.cursor += 1;
+                    if let Some(done) = self.feed_json_string_byte(b, true, &mut out)
+                        && done
+                    {
+                        if !self.opened && self.key_buf == "name" {
+                            // Could be wrapped `{"name":..., "args":...}` — fall back cleanly.
+                            self.aborted = true;
+                        } else {
+                            self.phase = JsonStreamPhase::ExpectColon;
+                        }
+                    }
+                }
+                JsonStreamPhase::ExpectColon => {
+                    if b.is_ascii_whitespace() {
+                        self.cursor += 1;
+                    } else if b == b':' {
+                        self.cursor += 1;
+                        if !self.opened {
+                            out.push_str(CALL_OPEN);
+                            out.push_str(tool_name);
+                            self.opened = true;
+                        }
+                        let _ = write!(out, "<arg_key>{}</arg_key><arg_value>", self.key_buf);
+                        self.phase = JsonStreamPhase::ExpectVal;
+                    } else {
+                        self.aborted = true;
+                    }
+                }
+                JsonStreamPhase::ExpectVal => {
+                    if b.is_ascii_whitespace() {
+                        self.cursor += 1;
+                    } else if b == b'"' {
+                        self.cursor += 1;
+                        self.in_escape = false;
+                        self.unicode_hex.clear();
+                        self.high_surrogate = None;
+                        self.phase = JsonStreamPhase::InStringVal;
+                    } else {
+                        self.raw_val.clear();
+                        self.raw_depth = 0;
+                        self.raw_in_str = false;
+                        self.raw_esc = false;
+                        self.phase = JsonStreamPhase::InRawVal;
+                    }
+                }
+                JsonStreamPhase::InStringVal => {
+                    self.cursor += 1;
+                    if let Some(done) = self.feed_json_string_byte(b, false, &mut out)
+                        && done
+                    {
+                        out.push_str(&self.utf8_buf.flush());
+                        out.push_str("</arg_value>");
+                        self.phase = JsonStreamPhase::ExpectCommaOrEnd;
+                    }
+                }
+                JsonStreamPhase::InRawVal => {
+                    if !self.raw_in_str && self.raw_depth == 0 && (b == b',' || b == b'}') {
+                        let s = String::from_utf8_lossy(&self.raw_val);
+                        out.push_str(s.trim());
+                        out.push_str("</arg_value>");
+                        self.raw_val.clear();
+                        self.phase = JsonStreamPhase::ExpectCommaOrEnd;
+                    } else {
+                        self.cursor += 1;
+                        self.raw_val.push(b);
+                        if self.raw_in_str {
+                            if self.raw_esc {
+                                self.raw_esc = false;
+                            } else if b == b'\\' {
+                                self.raw_esc = true;
+                            } else if b == b'"' {
+                                self.raw_in_str = false;
+                            }
+                        } else if b == b'"' {
+                            self.raw_in_str = true;
+                        } else if b == b'{' || b == b'[' {
+                            self.raw_depth += 1;
+                        } else if b == b'}' || b == b']' {
+                            self.raw_depth = self.raw_depth.saturating_sub(1);
+                        }
+                    }
+                }
+                JsonStreamPhase::ExpectCommaOrEnd => {
+                    if b.is_ascii_whitespace() {
+                        self.cursor += 1;
+                    } else if b == b',' {
+                        self.cursor += 1;
+                        self.phase = JsonStreamPhase::ExpectKeyOrEnd;
+                    } else if b == b'}' {
+                        self.cursor += 1;
+                        out.push_str(CALL_CLOSE);
+                        self.phase = JsonStreamPhase::Done;
+                    } else {
+                        self.aborted = true;
+                    }
+                }
+                JsonStreamPhase::Done => break,
+            }
+        }
+        out
+    }
+
+    /// Consumes one byte inside a JSON string. Returns `Some(true)` on closing `"`.
+    fn feed_json_string_byte(&mut self, b: u8, into_key: bool, out: &mut String) -> Option<bool> {
+        let push_ch = |ch: char, into_key: bool, key_buf: &mut String, out: &mut String| {
+            if into_key {
+                key_buf.push(ch);
+            } else {
+                out.push(ch);
+            }
+        };
+        if !self.unicode_hex.is_empty() {
+            if b.is_ascii_hexdigit() {
+                self.unicode_hex.push(b as char);
+                if self.unicode_hex.len() == 5 {
+                    let code = u16::from_str_radix(&self.unicode_hex[1..], 16).unwrap_or(0xFFFD);
+                    self.unicode_hex.clear();
+                    if let Some(hi) = self.high_surrogate.take() {
+                        if (0xDC00..=0xDFFF).contains(&code) {
+                            let cp =
+                                0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(code - 0xDC00));
+                            let ch = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
+                            push_ch(ch, into_key, &mut self.key_buf, out);
+                        } else {
+                            push_ch(char::REPLACEMENT_CHARACTER, into_key, &mut self.key_buf, out);
+                            if let Some(ch) = char::from_u32(u32::from(code)) {
+                                push_ch(ch, into_key, &mut self.key_buf, out);
+                            }
+                        }
+                    } else if (0xD800..=0xDBFF).contains(&code) {
+                        self.high_surrogate = Some(code);
+                    } else {
+                        let ch = char::from_u32(u32::from(code))
+                            .unwrap_or(char::REPLACEMENT_CHARACTER);
+                        push_ch(ch, into_key, &mut self.key_buf, out);
+                    }
+                }
+            } else {
+                self.unicode_hex.clear();
+                self.high_surrogate = None;
+            }
+            return Some(false);
+        }
+        if self.in_escape {
+            self.in_escape = false;
+            match b {
+                b'"' => push_ch('"', into_key, &mut self.key_buf, out),
+                b'\\' => push_ch('\\', into_key, &mut self.key_buf, out),
+                b'/' => push_ch('/', into_key, &mut self.key_buf, out),
+                b'b' => push_ch('\u{0008}', into_key, &mut self.key_buf, out),
+                b'f' => push_ch('\u{000C}', into_key, &mut self.key_buf, out),
+                b'n' => push_ch('\n', into_key, &mut self.key_buf, out),
+                b'r' => push_ch('\r', into_key, &mut self.key_buf, out),
+                b't' => push_ch('\t', into_key, &mut self.key_buf, out),
+                b'u' => {
+                    // Start collecting 4 hex digits; push a sentinel wait by setting
+                    // unicode_hex non-empty only after first digit? Use in_escape=false
+                    // and handle via a helper: push a marker or handle next 4 bytes.
+                    // Simplest: push a leading space that we strip, or check len == 5.
+                    self.unicode_hex.push('u');
+                }
+                other => push_ch(other as char, into_key, &mut self.key_buf, out),
+            }
+            return Some(false);
+        }
+        if b == b'\\' {
+            if !into_key {
+                out.push_str(&self.utf8_buf.flush());
+            }
+            self.in_escape = true;
+            return Some(false);
+        }
+        if b == b'"' {
+            return Some(true);
+        }
+        if into_key {
+            self.key_buf.push(b as char);
+        } else {
+            let s = self.utf8_buf.push(&[b]);
+            if !s.is_empty() {
+                out.push_str(&s);
+            }
+        }
+        Some(false)
+    }
+
+    fn finish_open(&mut self) -> String {
+        if !self.opened || self.phase == JsonStreamPhase::Done {
+            return String::new();
+        }
+        let mut out = self.utf8_buf.flush();
+        if matches!(
+            self.phase,
+            JsonStreamPhase::ExpectVal | JsonStreamPhase::InStringVal | JsonStreamPhase::InRawVal
+        ) {
+            out.push_str("</arg_value>");
+        }
+        out.push_str(CALL_CLOSE);
+        self.phase = JsonStreamPhase::Done;
+        out
+    }
+}
+
 /// Per-reply stream state: the engine's block reader plus what a tool block
 /// has collected so far.
 #[derive(Debug, Default)]
@@ -970,6 +1307,8 @@ pub struct InklingTranslator {
     header: Vec<u8>,
     /// `Some` while inside a tool block: its JSON so far.
     tool: Option<Vec<u8>>,
+    /// Optional incremental streamer for `write` / `edit` tool blocks.
+    streamer: Option<JsonToolStreamer>,
     /// How the open tool block's body is read.
     body: Body,
     /// Whether the open block is a thinking block.
@@ -990,34 +1329,26 @@ impl InklingTranslator {
             self.thinking = false;
             THINK_CLOSE.to_owned()
         } else if let Some(json) = self.tool.take() {
+            let streamer = self.streamer.take();
             match std::mem::take(&mut self.body) {
                 Body::Called => String::new(),
                 Body::Opaque => malformed(&String::from_utf8_lossy(&self.header), &json),
-                Body::Json => stanza(&self.header, &json),
+                Body::Json => {
+                    if let Some(mut st) = streamer
+                        && st.opened
+                    {
+                        st.finish_open()
+                    } else {
+                        stanza(&self.header, &json)
+                    }
+                }
             }
         } else {
+            self.streamer = None;
             String::new()
         }
     }
 
-    /// One byte run of the open tool block's body: the stanza, as soon as the
-    /// body is a whole call, else nothing.
-    ///
-    /// A call is whole when the body parses as a JSON object and names a
-    /// tool (the header, or the wrapped form's `name`): an object cannot
-    /// grow into a longer valid one, so the stanza never needs taking back.
-    /// It is written then rather than at `<|end_message|>` because a model
-    /// may end the reply with a stop id instead, and a stanza written only at
-    /// the close would then never reach the text though its ids are in the
-    /// record (closed by [`InklingFamily::reply_closing`]). The front end
-    /// also stops the pass at a complete stanza, which the closing ids
-    /// account for the same way.
-    ///
-    /// The first whole parse wins: bytes after it (whitespace, in practice)
-    /// are left out of the text, and the ids keep them. An empty or `null`
-    /// body (no arguments) is not taken early, since whitespace or a body may
-    /// still follow: it is written at `<|end_message|>`, and nothing is
-    /// written when a stop id ends it, as for a body cut mid-JSON.
     fn tool_bytes(&mut self, bytes: &[u8]) -> String {
         let Some(json) = self.tool.as_mut() else {
             return String::new();
@@ -1029,6 +1360,28 @@ impl InklingTranslator {
         if self.body == Body::Opaque {
             return String::new();
         }
+
+        // Incremental streaming for `write` and `edit` so StreamRenderer shows
+        // `● Writing <path>` and live `… N lines` progress while generating!
+        let header_str = String::from_utf8_lossy(&self.header);
+        let tool_name = header_str.trim();
+        if matches!(tool_name, "write" | "edit") {
+            let st = self.streamer.get_or_insert_with(JsonToolStreamer::default);
+            if !st.aborted {
+                let chunk = st.feed(tool_name, json);
+                if st.phase == JsonStreamPhase::Done {
+                    if st.opened {
+                        self.body = Body::Called;
+                        return chunk;
+                    }
+                    // Empty `{}` object: let `stanza()` emit `<tool_call>write</tool_call>` below.
+                    st.aborted = true;
+                } else if st.opened {
+                    return chunk;
+                }
+            }
+        }
+
         // Cheap gate first: only a body ending in `}` can be a whole object.
         if json.trim_ascii_end().last() != Some(&b'}') {
             return String::new();
@@ -1037,8 +1390,7 @@ impl InklingTranslator {
             .ok()
             .and_then(|t| serde_json::from_str::<Json>(t).ok())
             .is_some_and(|v| v.is_object());
-        let header = String::from_utf8_lossy(&self.header);
-        if is_object && tool_call_of(&header, json).is_some() {
+        if is_object && tool_call_of(&header_str, json).is_some() {
             self.body = Body::Called;
             stanza(&self.header, json)
         } else {
@@ -1458,6 +1810,13 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
         }
     }
 
+    /// Ban `<|content_thinking|>` whenever a pass runs with [`ThinkMode::Off`]
+    /// so `--nothink` (including tool-return turns) and closed-think recovery
+    /// cannot open a reasoning block and trip `guard: budget`.
+    fn banned_when_nothink(&self) -> Option<u32> {
+        Some(self.ids.content_thinking)
+    }
+
     /// The engine's own chunk, one interrupt poll per chunk.
     fn prefill_chunk(&self, _keys: usize) -> usize {
         512
@@ -1548,6 +1907,26 @@ impl InklingSeq for MetalSeq {
 
     fn spec_commit(&mut self, accepted: usize) -> Result<(), String> {
         self.0.spec_commit(accepted)
+    }
+
+    fn supports_batch_fanout(&self) -> bool {
+        true
+    }
+
+    fn fork_slots(&mut self, n_slots: usize, suffix_cap: usize) -> Result<(), String> {
+        self.0.fork_slots(n_slots, suffix_cap).map(|_| ())
+    }
+
+    fn prefill_slot(&mut self, slot_id: usize, toks: &[u32]) -> Result<u32, String> {
+        self.0.prefill_slot(slot_id, toks)
+    }
+
+    fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, String> {
+        self.0.step_batch(active)
+    }
+
+    fn drop_slots(&mut self) {
+        self.0.drop_slots();
     }
 
     fn fast_kv_bytes_per_position() -> Option<usize> {

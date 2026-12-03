@@ -760,6 +760,12 @@ const REPEAT_THINK_BUDGET_CTX_SHARE: usize = 10;
 /// from zero after every stop, so the task could never finish through
 /// reasoning. The rung is a backstop against drift, not a ration.
 fn repeat_think_budget(ctx_size: i32) -> usize {
+    if let Some(raw) = std::env::var_os("PLANK_THINK_BUDGET_BYTES")
+        && let Ok(n) = raw.to_string_lossy().parse::<usize>()
+        && n > 0
+    {
+        return n;
+    }
     (usize::try_from(ctx_size).unwrap_or(0) / REPEAT_THINK_BUDGET_CTX_SHARE)
         .max(REPEAT_THINK_BUDGET_FLOOR)
 }
@@ -5042,6 +5048,39 @@ impl Agent<'_> {
         if parsed.is_empty() {
             return "Tool error: fanout requires a non-empty 'subtasks' JSON array\n".to_string();
         }
+
+        // Single-session batched GPU fanout path (e.g. Inkling 2 Metal):
+        // when >= 2 subtasks share the local engine and none ask for a custom
+        // alt engine or git worktree isolation, decode all subtasks together
+        // in batched GPU steps over a shared prefix!
+        if parsed.len() >= 2
+            && self.engine.supports_batch_fanout()
+            && self.tool_ctx.subagent_depth < crate::tools::SUBAGENT_DEPTH_CAP
+        {
+            let mut specs: Vec<(String, String, Option<String>)> =
+                Vec::with_capacity(parsed.len());
+            let mut eligible = true;
+            for st in &parsed {
+                if let Some(def) = self.agents.iter().find(|d| d.name == st.name) {
+                    if def.engine.is_some() || def.isolate {
+                        eligible = false;
+                        break;
+                    }
+                    specs.push((st.name.clone(), st.task.clone(), Some(def.body.clone())));
+                } else {
+                    specs.push((st.name.clone(), st.task.clone(), None));
+                }
+            }
+            if eligible {
+                let reports = self.run_batched_fanout(&specs);
+                let mut out = String::new();
+                for (i, (st, (_, report))) in parsed.iter().zip(reports).enumerate() {
+                    let _ = writeln!(out, "Subtask {} ({name}):\n{report}", i + 1, name = st.name);
+                }
+                return out;
+            }
+        }
+
         let mut out = String::new();
         for (i, st) in parsed.iter().enumerate() {
             // Reuse the `agent` driver: it resolves the name, sets up worktree
@@ -5065,6 +5104,343 @@ impl Agent<'_> {
             let _ = writeln!(out, "Subtask {} ({name}):\n{report}", i + 1, name = st.name);
         }
         out
+    }
+
+    /// Runs `specs` (`(label, task, optional_agent_body)`) concurrently on a
+    /// single local engine that supports [`Engine::generate_batch`]: all live
+    /// sub-agents decode together in one batched Metal pass per round over
+    /// their shared prefix KV, driving the native sub-agent UX (roster rows,
+    /// live tok/s speed meter, buffered sub-agent panes, sidechain dumps) while
+    /// dispatching tool calls safely on the main thread between rounds.
+    fn run_batched_fanout(
+        &mut self,
+        specs: &[(String, String, Option<String>)],
+    ) -> Vec<(String, String)> {
+        const MAX_ROUNDS: usize = 40;
+        struct BatchedSlot {
+            label: String,
+            task: String,
+            session: Session,
+            output: String,
+            done: bool,
+            force_final: bool,
+            error: Option<String>,
+            pending_calls: Vec<ToolCall>,
+            mirror: crate::debugmirror::SubagentMirror,
+        }
+
+        let goal = self.active_goal();
+        // Disambiguate duplicate labels (e.g. four "general-purpose" subtasks ->
+        // "general-purpose #1" .. "general-purpose #4") so SubagentPane::begin
+        // opens a distinct roster row for every concurrent sub-agent.
+        let mut label_totals: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        for (label, _, _) in specs {
+            *label_totals.entry(label.as_str()).or_insert(0) += 1;
+        }
+        let mut label_seen: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut slots: Vec<BatchedSlot> = specs
+            .iter()
+            .map(|(label, task, body)| {
+                let count = label_totals.get(label.as_str()).copied().unwrap_or(1);
+                let display_label = if count > 1 {
+                    let k = label_seen.entry(label.as_str()).or_insert(0);
+                    *k += 1;
+                    format!("{label} #{k}")
+                } else {
+                    label.clone()
+                };
+                let mut session = Session::new();
+                session.push(Message::user(crate::agents::task_message(
+                    body.as_deref(),
+                    task,
+                    goal,
+                )));
+                BatchedSlot {
+                    mirror: crate::debugmirror::open_subagent(&display_label),
+                    label: display_label,
+                    task: task.clone(),
+                    session,
+                    output: String::new(),
+                    done: false,
+                    force_final: false,
+                    error: None,
+                    pending_calls: Vec::new(),
+                }
+            })
+            .collect();
+
+        let labels: Vec<&str> = slots.iter().map(|s| s.label.as_str()).collect();
+        self.emit_sub(crate::worker::UiEvent::Dim(crate::tui::subagents_signpost(
+            &labels,
+        )));
+        for slot in &slots {
+            self.emit_sub(crate::worker::UiEvent::SubStart {
+                label: slot.label.clone(),
+                task: slot.task.clone(),
+            });
+        }
+
+        // Route tool status notices into the sub-agent pane instead of the main
+        // transcript, matching `run_sidechain_quietly`.
+        let parent_sink = self.tool_ctx.status_sink.take();
+        self.tool_ctx.status_sink = match &self.sub_sink {
+            SubSinkTarget::Events(tx) => {
+                let tx = tx.clone();
+                Some(Box::new(move |msg: &str| {
+                    let _ = tx.send(crate::worker::UiEvent::Sub(Box::new(
+                        crate::worker::UiEvent::SystemStatus(msg.to_owned()),
+                    )));
+                }))
+            }
+            SubSinkTarget::Null | SubSinkTarget::Stdout => None,
+        };
+
+        let system = self.system.clone();
+        let mut opts = self.gen_opts.clone();
+        opts.think_mode = self.think;
+        let think_off = matches!(opts.think_mode, crate::engine::ThinkMode::Off);
+        let thinking_tool_calls = crate::settings::active().engine.thinking_tool_calls;
+        let show_thinking = crate::settings::show_thinking_effective();
+        let show_tool_calls = crate::settings::active().ui.show_tool_calls;
+        let tool_names = sysprompt::tool_names(&self.tool_ctx.mcp);
+        let syntax = crate::sysprompt::ToolSyntax::for_model_name(&self.engine.model_name());
+        let wants_structured = self.engine.wants_structured();
+        let status_tx = match &self.sub_sink {
+            SubSinkTarget::Events(tx) => Some(tx.clone()),
+            SubSinkTarget::Null | SubSinkTarget::Stdout => None,
+        };
+
+        self.tool_ctx.subagent_depth += 1;
+        let fanout_start = Instant::now();
+        for round in 0..MAX_ROUNDS {
+            if slots.iter().all(|s| s.done) || crate::interrupt::pending() {
+                break;
+            }
+            let last_round = round + 1 == MAX_ROUNDS;
+            if last_round {
+                for slot in slots.iter_mut().filter(|s| !s.done && !s.force_final) {
+                    slot.session
+                        .push(Message::user(crate::agents::final_round_reminder()));
+                }
+            }
+
+            let mut live_indices: Vec<usize> = Vec::new();
+            let mut prompt_strings: Vec<String> = Vec::new();
+            for (i, slot) in slots.iter().enumerate() {
+                if !slot.done {
+                    let recovery = recovery_session(&slot.session);
+                    prompt_strings.push(render_transcript(&recovery, &system));
+                    live_indices.push(i);
+                }
+            }
+            if live_indices.is_empty() {
+                break;
+            }
+            let prompt_refs: Vec<&str> = prompt_strings.iter().map(String::as_str).collect();
+            let mirror_ids: Vec<crate::debugmirror::MirrorId> = live_indices
+                .iter()
+                .map(|&idx| slots[idx].mirror.id())
+                .collect();
+            if !think_off && !wants_structured {
+                for &mid in &mirror_ids {
+                    crate::debugmirror::push_to(mid, "<think>");
+                }
+            }
+
+            // Drive LiveStatus + LocalPass so the footer speed meter shows live
+            // prefill progress and aggregate batched decode tok/s, and tee each
+            // slot's tokens live into its own debugmirror window.
+            let _local = self.engine.is_local().then(crate::status::LocalPass::begin);
+            let mut live = status_tx.as_ref().map(|_| {
+                LiveStatus::new(
+                    self.engine.count_tokens(prompt_refs[0]),
+                    fanout_start,
+                    self.engine.ctx_size(),
+                    self.power_percent,
+                    self.think,
+                    self.engine.model_name(),
+                    self.tool_ctx.bash.running_count(),
+                )
+            });
+            let batch_res = self.engine.generate_batch(
+                &prompt_refs,
+                &opts,
+                &crate::interrupt::pending,
+                &mut |bi, ev| {
+                    if let EngineEvent::Text(t) = &ev
+                        && !t.is_empty()
+                        && let Some(&mid) = mirror_ids.get(bi)
+                    {
+                        crate::debugmirror::push_to(mid, t);
+                    }
+                    if let (Some(live), Some(tx)) = (live.as_mut(), status_tx.as_ref())
+                        && let Some(status) = live.on_event(&ev, false, false, false)
+                    {
+                        let _ = tx.send(UiEvent::Status(status));
+                    }
+                },
+            );
+            drop(_local);
+            for &mid in &mirror_ids {
+                crate::debugmirror::flush_to(mid);
+            }
+
+            let Some(batch_res) = batch_res else {
+                for &idx in &live_indices {
+                    slots[idx].error = Some("batched generation unavailable".to_owned());
+                    slots[idx].done = true;
+                }
+                break;
+            };
+
+            for (idx, res) in live_indices.into_iter().zip(batch_res) {
+                match res {
+                    Err(e) => {
+                        slots[idx].error = Some(e.to_string());
+                        slots[idx].done = true;
+                    }
+                    Ok((raw_text, stats)) => {
+                        let sink = crate::viz::CollectSink::default();
+                        let collected = sink.clone();
+                        let mut stream = StreamRenderer::with_syntax(sink, syntax);
+                        stream.set_freeze_on_error(true);
+                        stream.set_thinking_tool_calls(thinking_tool_calls);
+                        stream.set_show_thinking(show_thinking);
+                        stream.set_show_tool_calls(show_tool_calls);
+                        stream.set_think_status(false);
+                        stream.set_tool_names(tool_names.clone());
+                        if !think_off && !wants_structured {
+                            stream.begin_in_think();
+                        }
+                        stream.push(&raw_text);
+                        stream.finish();
+                        slots[idx].output.push_str(&collected.take());
+                        match finish_quiet_pass(
+                            &stream,
+                            raw_text,
+                            stats,
+                            crate::insights::GuardSnapshot::default(),
+                        ) {
+                            Err(abort) => {
+                                if !abort.partial.is_empty() {
+                                    slots[idx].session.push(Message::assistant(abort.partial));
+                                }
+                                slots[idx].error = Some(abort.error);
+                                slots[idx].done = true;
+                            }
+                            Ok(pass) => {
+                                self.emit_sub(crate::worker::UiEvent::SubTokens {
+                                    label: Some(slots[idx].label.clone()),
+                                    prefill: u64::try_from(pass.stats.prefill_tokens.max(0))
+                                        .unwrap_or(0),
+                                    generated: u64::try_from(pass.stats.generated.max(0))
+                                        .unwrap_or(0),
+                                });
+                                self.note_pass(
+                                    Some(&slots[idx].label),
+                                    &pass.stats,
+                                    pass.guard.clone(),
+                                    pass_stop_text(
+                                        false,
+                                        pass.tool_error.as_deref(),
+                                        pass.calls.len(),
+                                    ),
+                                );
+                                slots[idx]
+                                    .session
+                                    .push(Message::assistant(pass.assistant_text));
+                                if last_round || slots[idx].force_final {
+                                    slots[idx].done = true;
+                                } else if let Some(payload) = pass.tool_error {
+                                    slots[idx].session.push(Message::user(format!(
+                                        "<tool_result>{payload}</tool_result>"
+                                    )));
+                                } else if pass.calls.is_empty() {
+                                    slots[idx].done = true;
+                                } else {
+                                    slots[idx].pending_calls = pass.calls;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let pending: Vec<(usize, Vec<ToolCall>)> = slots
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(i, s)| {
+                    let calls = std::mem::take(&mut s.pending_calls);
+                    (!calls.is_empty()).then_some((i, calls))
+                })
+                .collect();
+            for (i, calls) in pending {
+                // Switch active sub-agent context so tool activity appears under
+                // this slot's label in the sub-agent pane.
+                self.emit_sub(crate::worker::UiEvent::SubStart {
+                    label: slots[i].label.clone(),
+                    task: slots[i].task.clone(),
+                });
+                let outer_label = self.tool_ctx.subagent_label.replace(slots[i].label.clone());
+                let observations = self.run_tool_calls(&calls);
+                self.tool_ctx.subagent_label = outer_label;
+                self.sync_tasks_after_dispatch();
+                self.tool_ctx.edit_previews.clear();
+                self.tool_ctx.task_completions.clear();
+                self.tool_ctx.hook_warnings.clear();
+                let images = std::mem::take(&mut self.pending_images);
+                slots[i].session.push(
+                    Message::user(format!("<tool_result>{observations}</tool_result>"))
+                        .with_images(images),
+                );
+            }
+        }
+        self.tool_ctx.subagent_depth -= 1;
+        self.tool_ctx.status_sink = parent_sink;
+
+        // Flush every slot's buffered output into the sub-agent pane and record
+        // its sidechain dump, matching `run_agent_fanout` + `flush_fanout_panes`.
+        let fork_at = self.session.transcript.len();
+        let mut results = Vec::with_capacity(slots.len());
+        for slot in &slots {
+            self.emit_sub(crate::worker::UiEvent::SubStart {
+                label: slot.label.clone(),
+                task: slot.task.clone(),
+            });
+            if !slot.output.trim().is_empty() {
+                self.emit_sub(crate::worker::UiEvent::Sub(Box::new(
+                    crate::worker::UiEvent::Visible(slot.output.clone()),
+                )));
+            }
+            self.emit_sub(crate::worker::UiEvent::SubEnd);
+
+            let report = last_assistant_text(&slot.session.transcript);
+            let (out, outcome) = match (&slot.error, report) {
+                (Some(e), _) => (
+                    format!("Tool error: sub-agent failed: {e}\n"),
+                    format!("failed: {e}"),
+                ),
+                (None, Some(r)) => (format!("Sub-agent report:\n{r}\n"), "report".to_owned()),
+                (None, None) => (
+                    "Tool error: sub-agent produced no report\n".to_string(),
+                    "no report".to_owned(),
+                ),
+            };
+            let mut dump = crate::repro::SidechainDump::new(
+                &slot.label,
+                &slot.task,
+                fork_at,
+                &slot.session.transcript,
+                slot.mirror.ordinal(),
+                crate::debugmirror::is_connected(slot.mirror.id()),
+            );
+            dump.outcome = outcome;
+            self.remember_sidechain(dump);
+            results.push(("agent".to_string(), out));
+        }
+        results
     }
 
     /// Creates the throwaway worktree for an `isolation: worktree` sub-agent
@@ -12429,6 +12805,39 @@ the original is frozen and listed in /tree"
         if self.tool_ctx.subagent_depth >= crate::tools::SUBAGENT_DEPTH_CAP {
             return None;
         }
+        // Single-session batched GPU fanout path for local sub-agents (e.g.
+        // Inkling 2 Metal): when every call targets the main local engine
+        // (no alt engine, no git worktree isolation), decode all sub-agents
+        // together in batched GPU passes over a shared prefix.
+        if self.engine.supports_batch_fanout() {
+            let mut local_specs: Vec<(String, String, Option<String>)> =
+                Vec::with_capacity(calls.len());
+            let mut all_local = true;
+            for call in calls {
+                let task = call
+                    .arg_value("task")
+                    .or_else(|| call.arg_value("prompt"))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if task.is_empty() {
+                    all_local = false;
+                    break;
+                }
+                let name = call.arg_value("name").unwrap_or("").trim();
+                let Some(def) = self.agents.iter().find(|d| d.name == name && d.auto) else {
+                    all_local = false;
+                    break;
+                };
+                if def.engine.is_some() || def.isolate {
+                    all_local = false;
+                    break;
+                }
+                local_specs.push((def.name.clone(), task.to_owned(), Some(def.body.clone())));
+            }
+            if all_local && local_specs.len() >= 2 {
+                return Some(self.run_batched_fanout(&local_specs));
+            }
+        }
         // Resolve every call before touching the cache, so an ineligible block
         // leaves no engine removed and no transcript disturbed.
         let mut specs = Vec::with_capacity(calls.len());
@@ -12609,6 +13018,11 @@ the original is frozen and listed in /tree"
                 })
                 .collect();
             for (i, calls) in pending {
+                self.emit_sub(crate::worker::UiEvent::Dim(format!(
+                    "fanout [{}]: running {} tool call(s)...",
+                    slots[i].label,
+                    calls.len()
+                )));
                 let observations = self.run_tool_calls(&calls);
                 self.sync_tasks_after_dispatch();
                 // The sidechain has no UI to drain these into.
