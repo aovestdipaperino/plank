@@ -265,6 +265,11 @@ fn handle(
             };
         }
         Request::ReleaseSession => Response::Bool(engine.release_session()),
+        // Temporary: Task 3 wires these to the engine's kv_save_to / kv_load_from.
+        Request::SaveKv { .. } | Request::LoadKv { .. } => Response::Failed {
+            id: None,
+            error: EngineError::new("not implemented yet"),
+        },
         // Consumed by the reader thread (Cancel, SetKv) or by `serve` (Shutdown).
         Request::Cancel { .. } | Request::SetKv | Request::Shutdown => return Ok(()),
     };

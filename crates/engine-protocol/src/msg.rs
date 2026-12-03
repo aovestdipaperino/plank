@@ -125,6 +125,25 @@ pub enum Request {
     /// Install a KV cache. Raw-frame contract: the sender then writes one
     /// `Kind::Raw` frame holding `KVCache::encode(KV_SIGNATURE)`.
     SetKv,
+    /// Save the KV cache to `path` on the host's filesystem (today the same
+    /// machine), tagged with `signature`. No raw frame follows. Answered with
+    /// `Saved(true)` (written), `Saved(false)` (no KV to save), or `Failed`.
+    SaveKv {
+        /// Destination file on the host's filesystem.
+        path: String,
+        /// Signature the blob is tagged with.
+        signature: String,
+    },
+    /// Restore the KV cache from `path` on the host's filesystem, accepting
+    /// only a blob tagged `signature`. No raw frame follows. Answered with
+    /// `Loaded(true)` (restored), `Loaded(false)` (a miss), or `Failed` (the
+    /// engine refused).
+    LoadKv {
+        /// Source file on the host's filesystem.
+        path: String,
+        /// Signature the blob must carry.
+        signature: String,
+    },
     /// Drop the live session.
     ReleaseSession,
     /// Exit the plugin.
@@ -170,6 +189,12 @@ pub enum Response {
     KvFollows,
     /// Answer to `GetKv` when there is no KV to send.
     NoKv,
+    /// Answer to `SaveKv`: `true` when written, `false` when there was no KV.
+    /// No raw frame follows.
+    Saved(bool),
+    /// Answer to `LoadKv`: `true` when restored, `false` on a miss. No raw
+    /// frame follows.
+    Loaded(bool),
     /// Request completed with nothing to return.
     Ack,
 }
@@ -262,6 +287,14 @@ mod tests {
             Request::SetTrustedSystemPrefix { len: 123 },
             Request::GetKv,
             Request::SetKv,
+            Request::SaveKv {
+                path: "/tmp/ké dir/a b.kv".into(),
+                signature: "sig é".into(),
+            },
+            Request::LoadKv {
+                path: "/tmp/ké dir/a b.kv".into(),
+                signature: "sig é".into(),
+            },
             Request::ReleaseSession,
             Request::Shutdown,
         ]
@@ -272,8 +305,8 @@ mod tests {
         let reqs = all_requests();
         assert_eq!(
             reqs.len(),
-            16,
-            "15 variants, WarmAppend covered with Some and None"
+            18,
+            "17 variants, WarmAppend covered with Some and None"
         );
         for r in &reqs {
             let back: Request = round(r);
@@ -348,6 +381,26 @@ mod tests {
         ));
         assert!(matches!(rt(Request::GetKv), Request::GetKv));
         assert!(matches!(rt(Request::SetKv), Request::SetKv));
+        match rt(Request::SaveKv {
+            path: "/tmp/ké dir/a b.kv".into(),
+            signature: "sig é".into(),
+        }) {
+            Request::SaveKv { path, signature } => {
+                assert_eq!(path, "/tmp/ké dir/a b.kv");
+                assert_eq!(signature, "sig é");
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match rt(Request::LoadKv {
+            path: "/tmp/ké dir/a b.kv".into(),
+            signature: "sig é".into(),
+        }) {
+            Request::LoadKv { path, signature } => {
+                assert_eq!(path, "/tmp/ké dir/a b.kv");
+                assert_eq!(signature, "sig é");
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
         assert!(matches!(
             rt(Request::ReleaseSession),
             Request::ReleaseSession
@@ -445,6 +498,10 @@ mod tests {
             Response::Probe(None),
             Response::KvFollows,
             Response::NoKv,
+            Response::Saved(true),
+            Response::Saved(false),
+            Response::Loaded(true),
+            Response::Loaded(false),
             Response::Ack,
         ]
     }
@@ -454,8 +511,8 @@ mod tests {
         let rs = all_responses();
         assert_eq!(
             rs.len(),
-            16,
-            "11 variants, with Event/Failed/Probe in several shapes"
+            20,
+            "13 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
         );
         for r in &rs {
             let back: Response = round(r);
@@ -533,7 +590,42 @@ mod tests {
         assert!(matches!(rt(Response::Probe(None)), Response::Probe(None)));
         assert!(matches!(rt(Response::KvFollows), Response::KvFollows));
         assert!(matches!(rt(Response::NoKv), Response::NoKv));
+        assert!(matches!(rt(Response::Saved(true)), Response::Saved(true)));
+        assert!(matches!(rt(Response::Saved(false)), Response::Saved(false)));
+        assert!(matches!(rt(Response::Loaded(true)), Response::Loaded(true)));
+        assert!(matches!(
+            rt(Response::Loaded(false)),
+            Response::Loaded(false)
+        ));
         assert!(matches!(rt(Response::Ack), Response::Ack));
+    }
+
+    #[test]
+    fn path_kv_requests_carry_exactly_path_and_signature() {
+        // No raw frame follows these: if a follow-up payload field ever appears,
+        // this fails and the framing contract must be revisited.
+        for r in [
+            Request::SaveKv {
+                path: "p".into(),
+                signature: "s".into(),
+            },
+            Request::LoadKv {
+                path: "p".into(),
+                signature: "s".into(),
+            },
+        ] {
+            let v: serde_json::Value = serde_json::from_str(&json(&r)).unwrap();
+            let (tag, body) = v.as_object().unwrap().iter().next().unwrap();
+            assert!(tag == "SaveKv" || tag == "LoadKv");
+            let mut keys: Vec<&str> = body
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["path", "signature"], "{tag}");
+        }
     }
 
     #[test]
