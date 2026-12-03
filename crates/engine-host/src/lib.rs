@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use engine_api::engine::{Engine, EngineError, EngineEvent, GenerationOptions, Prompt};
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
-use engine_protocol::frame::{Kind, read_frame, read_json, write_frame, write_json};
+use engine_protocol::frame::{Kind, MAX_FRAME, read_frame, read_json, write_frame, write_json};
 use engine_protocol::msg::{Caps, Hello, KV_SIGNATURE, Request, Response};
 use trace_stream::syntax::ToolSyntax;
 use trace_stream::viz::{RenderSink, StreamRenderer};
@@ -126,7 +126,23 @@ fn reader_loop(mut r: impl Read, tx: &mpsc::Sender<Incoming>, shared: &Shared) {
 /// # Errors
 /// `InvalidInput` for an unknown `info.syntax_id`; otherwise the first write
 /// error on `w`.
-pub fn serve<R, W>(engine: &mut dyn Engine, info: &HostInfo, r: R, mut w: W) -> io::Result<()>
+pub fn serve<R, W>(engine: &mut dyn Engine, info: &HostInfo, r: R, w: W) -> io::Result<()>
+where
+    R: Read + Send + 'static,
+    W: Write,
+{
+    serve_limited(engine, info, r, w, MAX_FRAME as usize)
+}
+
+/// [`serve`] with the largest KV blob it will send made explicit, so a test
+/// can exercise the over-limit path without a 2 GiB allocation.
+fn serve_limited<R, W>(
+    engine: &mut dyn Engine,
+    info: &HostInfo,
+    r: R,
+    mut w: W,
+    max_kv: usize,
+) -> io::Result<()>
 where
     R: Read + Send + 'static,
     W: Write,
@@ -173,7 +189,7 @@ where
                 };
                 send(&mut w, &reply)?;
             }
-            Incoming::Req(req) => handle(engine, syntax, &shared, req, &mut w)?,
+            Incoming::Req(req) => handle(engine, syntax, &shared, req, &mut w, max_kv)?,
         }
     }
     Ok(())
@@ -185,6 +201,7 @@ fn handle(
     shared: &Shared,
     req: Request,
     w: &mut impl Write,
+    max_kv: usize,
 ) -> io::Result<()> {
     let reply = match req {
         Request::Generate { id: 0, .. } => Response::Failed {
@@ -231,10 +248,18 @@ fn handle(
             Response::Ack
         }
         Request::GetKv => {
-            return match engine.get_kv() {
-                Some(c) => {
+            // Encode before announcing: `write_frame` refuses a payload over
+            // the frame limit, and by then `KvFollows` would already be sent
+            // and the error would take the host down. An over-limit blob is
+            // answered as "no snapshot" instead.
+            return match engine
+                .get_kv()
+                .map(|c| c.encode(KV_SIGNATURE))
+                .filter(|blob| blob.len() <= max_kv)
+            {
+                Some(blob) => {
                     send(w, &Response::KvFollows)?;
-                    write_frame(w, Kind::Raw, &c.encode(KV_SIGNATURE))
+                    write_frame(w, Kind::Raw, &blob)
                 }
                 None => send(w, &Response::NoKv),
             };
@@ -1045,6 +1070,34 @@ mod tests {
             KVCache::decode(&bytes, KV_SIGNATURE).unwrap().kv(),
             b"kv-bytes"
         );
+        c.finish();
+    }
+
+    #[test]
+    fn get_kv_over_the_frame_limit_answers_no_kv_and_keeps_serving() {
+        let big = cache(&[7u8; 64]);
+        let mut engine = ScriptEngine {
+            log: Arc::default(),
+            kv: Some(big),
+        };
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let h = std::thread::spawn(move || serve_limited(&mut engine, &info(), req_r, resp_w, 16));
+        let (out, rx) = mpsc::channel();
+        let (want, wanted) = mpsc::channel();
+        std::thread::spawn(move || reader(resp_r, &out, &wanted));
+        let mut c = Client {
+            tx: req_w,
+            rx,
+            want,
+            h,
+        };
+        c.handshake();
+        c.send(&Request::GetKv);
+        assert!(matches!(c.resp(), Response::NoKv));
+        // The host is still alive and answering.
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
         c.finish();
     }
 
