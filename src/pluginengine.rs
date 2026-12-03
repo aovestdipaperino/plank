@@ -58,6 +58,17 @@ fn unexpected(what: &str, resp: &Response) -> EngineError {
     ))
 }
 
+/// The wire carries paths as strings, and a lossy conversion would name a
+/// different file than the caller meant, so a non-UTF-8 path is refused.
+fn utf8_kv_path(path: &Path) -> Result<String, EngineError> {
+    path.to_str().map(str::to_owned).ok_or_else(|| {
+        EngineError::new(format!(
+            "kv path {} is not valid UTF-8 and cannot be sent to the engine plugin",
+            path.display()
+        ))
+    })
+}
+
 impl Conn {
     fn fail(&mut self, why: String) -> EngineError {
         let err = exited(&why);
@@ -496,8 +507,9 @@ impl Engine for PluginEngine {
     /// By path: the host's engine does the file IO, so no raw frame crosses
     /// the pipe and the frame limit does not apply.
     fn kv_save_to(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+        let path = utf8_kv_path(path)?;
         match self.call(&Request::SaveKv {
-            path: path.to_string_lossy().into_owned(),
+            path,
             signature: signature.to_string(),
         })? {
             Response::Saved(saved) => Ok(saved),
@@ -506,8 +518,9 @@ impl Engine for PluginEngine {
     }
 
     fn kv_load_from(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+        let path = utf8_kv_path(path)?;
         match self.call(&Request::LoadKv {
-            path: path.to_string_lossy().into_owned(),
+            path,
             signature: signature.to_string(),
         })? {
             Response::Loaded(loaded) => Ok(loaded),
@@ -1041,6 +1054,21 @@ mod tests {
         // The link is still in step.
         assert_eq!(e.get_kv().unwrap().kv(), b"ok");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_kv_path_is_refused_before_the_host_sees_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/bad\xff.kv_raw"));
+        let (mut e, _) = connect_script();
+        let err = e.kv_save_to(bad, "sig").unwrap_err();
+        assert!(err.to_string().contains("bad"), "{err}");
+        let err = e.kv_load_from(bad, "sig").unwrap_err();
+        assert!(err.to_string().contains("bad"), "{err}");
+        // Nothing was sent, so the link is still in step.
+        e.set_kv(&sample_cache(b"ok".to_vec())).unwrap();
+        assert_eq!(e.get_kv().unwrap().kv(), b"ok");
     }
 
     struct Counting<T>(T, std::sync::Arc<std::sync::atomic::AtomicUsize>);
