@@ -820,25 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn every_capability_getter_reports_the_hosts_caps() {
-        let (e, _) = connect_script();
-        assert_eq!(e.ctx_size(), 8192);
-        assert_eq!(e.model_name(), "Script 1");
-        assert_eq!(e.kv_variant(), "script-kv");
-        assert_eq!(e.max_parallel(), 3);
-        assert!(e.emits_think_tags());
-        assert!(e.kv_truncates_exactly());
-        assert!(e.splits_system_tail());
-        assert!(e.is_local());
-        assert!(e.has_vision());
-        assert!(e.spec_capable());
-        assert!(!e.wants_structured());
-        assert!(!e.supports_aside());
-        assert!(!e.supports_decide());
-        assert!(!e.can_release_gpu());
-    }
-
-    #[test]
     fn warm_and_setting_calls_reach_the_engine_in_order() {
         let (mut e, log) = connect_script();
         e.warm_reset("sys").unwrap();
@@ -926,29 +907,59 @@ mod tests {
         assert_eq!(e.get_kv().unwrap().kv(), b"kv bytes");
     }
 
-    /// A host that sends `hello`, then `Ready` with `ctx` 1, then hangs up.
-    fn fake_host(hello: Hello) -> Result<PluginEngine, EngineError> {
-        let (resp_r, mut resp_w) = pipe().unwrap();
-        let (_req_r, req_w) = pipe().unwrap();
-        let caps = Caps {
-            wants_structured: false,
-            emits_think_tags: false,
-            kv_truncates_exactly: false,
-            splits_system_tail: false,
-            ctx_size: 1,
+    /// Capabilities with every field away from the trait's default.
+    fn odd_caps() -> Caps {
+        Caps {
+            wants_structured: true,
+            emits_think_tags: true,
+            kv_truncates_exactly: true,
+            splits_system_tail: true,
+            ctx_size: 1234,
             model_name: "fake".into(),
             is_local: true,
-            has_vision: false,
-            spec_capable: false,
-            supports_aside: false,
-            supports_decide: false,
-            kv_variant: String::new(),
-            max_parallel: 1,
-        };
+            has_vision: true,
+            spec_capable: true,
+            supports_aside: true,
+            supports_decide: true,
+            kv_variant: "fake-kv".into(),
+            max_parallel: 5,
+        }
+    }
+
+    /// The host ends of a fake plugin's pipes, kept open by the test.
+    struct FakeHost {
+        resp_w: std::io::PipeWriter,
+        req_r: std::io::PipeReader,
+    }
+
+    /// Writes `hello` then `Ready(odd_caps())` and connects to it.
+    fn fake_host(hello: Hello) -> (Result<PluginEngine, EngineError>, FakeHost) {
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        let (req_r, req_w) = pipe().unwrap();
         write_json(&mut resp_w, &Response::Hello(hello)).unwrap();
-        write_json(&mut resp_w, &Response::Ready(caps)).unwrap();
-        drop(resp_w);
-        PluginEngine::from_streams(resp_r, req_w, "dsml41")
+        write_json(&mut resp_w, &Response::Ready(odd_caps())).unwrap();
+        let e = PluginEngine::from_streams(resp_r, req_w, "dsml41");
+        (e, FakeHost { resp_w, req_r })
+    }
+
+    #[test]
+    fn every_capability_getter_reports_the_hosts_caps() {
+        let (e, _host) = fake_host(hello());
+        let e = e.unwrap();
+        assert!(e.wants_structured());
+        assert!(e.emits_think_tags());
+        assert!(e.kv_truncates_exactly());
+        assert!(e.splits_system_tail());
+        assert_eq!(e.ctx_size(), 1234);
+        assert_eq!(e.model_name(), "fake");
+        assert!(e.is_local());
+        assert!(e.has_vision());
+        assert!(e.spec_capable());
+        assert!(e.supports_aside());
+        assert!(e.supports_decide());
+        assert_eq!(e.kv_variant(), "fake-kv");
+        assert_eq!(e.max_parallel(), 5);
+        assert!(!e.can_release_gpu());
     }
 
     fn hello() -> Hello {
@@ -967,19 +978,23 @@ mod tests {
             protocol: PROTOCOL_VERSION + 1,
             ..hello()
         })
+        .0
         .unwrap_err();
         assert!(err.to_string().contains("protocol"), "{err}");
         let err = fake_host(Hello {
             trace_stream_version: "0.0.0-other".into(),
             ..hello()
         })
+        .0
         .unwrap_err();
         assert!(err.to_string().contains("0.0.0-other"), "{err}");
     }
 
     #[test]
     fn a_plugin_that_exits_fails_the_next_call_and_count_tokens_estimates() {
-        let mut e = fake_host(hello()).unwrap();
+        let (e, host) = fake_host(hello());
+        drop(host);
+        let mut e = e.unwrap();
         assert_eq!(e.count_tokens("12345678"), 2);
         let err = e
             .generate(
@@ -995,6 +1010,7 @@ mod tests {
         assert!(err.to_string().contains("engine plugin exited"), "{err}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn spawn_reports_a_missing_program_and_a_child_that_exits_without_a_hello() {
         let err =
@@ -1010,5 +1026,82 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("engine plugin exited"), "{err}");
+    }
+
+    #[test]
+    fn a_plugin_that_hangs_up_mid_generation_ends_it_with_an_error() {
+        let (
+            e,
+            FakeHost {
+                mut resp_w,
+                mut req_r,
+            },
+        ) = fake_host(hello());
+        let mut e = e.unwrap();
+        // The host reads the Generate, streams one event, then closes its
+        // response side while still holding the request side open, so the
+        // failure can only arrive through the reader thread.
+        let host = std::thread::spawn(move || {
+            let req: Request = read_json(&mut req_r).unwrap().unwrap();
+            let Request::Generate { id, .. } = req else {
+                panic!("expected Generate, got {req:?}");
+            };
+            let event = EngineEvent::Text("partial".into());
+            write_json(&mut resp_w, &Response::Event { id, event }).unwrap();
+            drop(resp_w);
+            req_r
+        });
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut got = String::new();
+            let r = e.generate(
+                Prompt::Flat("p"),
+                &GenerationOptions::default(),
+                &|| false,
+                &|| false,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        got.push_str(&t);
+                    }
+                },
+            );
+            let _ = tx.send((r.map(|_| ()).map_err(|e| e.to_string()), got));
+        });
+        let (r, got) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("generate hung after the plugin hung up");
+        assert_eq!(got, "partial");
+        let err = r.unwrap_err();
+        assert!(err.contains("engine plugin exited"), "{err}");
+        let _req_r = host.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_spawned_plugin_connects_and_is_reaped_on_drop() {
+        let mut hs = Vec::new();
+        write_json(&mut hs, &Response::Hello(hello())).unwrap();
+        write_json(&mut hs, &Response::Ready(odd_caps())).unwrap();
+        let file = std::env::temp_dir().join(format!(
+            "plank-pluginengine-handshake-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&file, &hs).unwrap();
+        // Replays the handshake, then swallows requests until killed.
+        let args = [
+            "-c".to_string(),
+            "cat \"$0\"; exec cat >/dev/null".to_string(),
+            file.display().to_string(),
+        ];
+        let e = PluginEngine::spawn(Path::new("/bin/sh"), &args, "dsml41").unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(e.ctx_size(), 1234);
+        let pid = libc::pid_t::try_from(e.child.as_ref().unwrap().id()).unwrap();
+        // SAFETY: signal 0 only checks that the pid exists.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child running");
+        drop(e);
+        // Reaped, not a zombie: the pid no longer exists at all.
+        // SAFETY: as above.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child reaped");
     }
 }
