@@ -528,8 +528,11 @@ impl Engine for PluginEngine {
         self.caps.is_local
     }
 
+    // The protocol carries neither `vision_encode_file` nor
+    // `set_pending_images`, so images could never reach the host: report no
+    // vision rather than accept attachments that would be dropped.
     fn has_vision(&self) -> bool {
-        self.caps.has_vision
+        false
     }
 
     fn spec_capable(&self) -> bool {
@@ -984,10 +987,10 @@ mod tests {
         assert_eq!(e.ctx_size(), 1234);
         assert_eq!(e.model_name(), "fake");
         assert!(e.is_local());
-        assert!(e.has_vision());
         assert!(e.spec_capable());
-        // Advertised by the host (odd_caps sets both) but not implemented by
-        // the client, so masked.
+        // Advertised by the host (odd_caps sets all three) but not
+        // implemented by the client, so masked.
+        assert!(!e.has_vision());
         assert!(!e.supports_aside());
         assert!(!e.supports_decide());
         assert_eq!(e.kv_variant(), "fake-kv");
