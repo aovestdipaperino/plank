@@ -14,6 +14,9 @@
 //! - [`render`] — [`render::TokenRenderer`], the byte-at-a-time ANSI markdown
 //!   and syntax-highlighting renderer (the ds4 C parity path).
 
+/// This crate's version; an engine host and its client compare it in the handshake.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod dsml;
 pub mod flint;
 pub mod gemma;
