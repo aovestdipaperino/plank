@@ -101,8 +101,6 @@ Reminder:
 - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 </IMPORTANT>
 
-Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.
-
 # Rules
 
 - read path alone returns a context-sized bounded chunk, not the whole file; for first looks at large files, prefer max_lines around 80-160.
@@ -3979,10 +3977,7 @@ mod tests {
         let text = format!("You are HAL.\n\n{TOOL_PROTOCOL_TOKEN}\n\nBe brief.\n");
         let out = compose_qwen_profile_prompt(&text, &allowing(&["read", "glob"]), "");
         assert!(out.starts_with("You are HAL.\n\n# Tools\n"), "{out}");
-        assert!(
-            out.ends_with("before emitting <tool_call>.\n\nBe brief.\n"),
-            "{out}"
-        );
+        assert!(out.ends_with("</IMPORTANT>\n\nBe brief.\n"), "{out}");
         let (fence, after) = out.split_once("</tools>").expect("one fence");
         assert!(
             fence.contains("{\"name\":\"read\","),

@@ -1,6 +1,4 @@
-use crate::engine::{
-    D, EPS, HEAD_DIM, KV_DIM, N_HEADS, N_KV_HEADS, Q_DIM, VOCAB_UNPADDED,
-};
+use crate::engine::{D, EPS, HEAD_DIM, KV_DIM, N_HEADS, N_KV_HEADS, Q_DIM, VOCAB_UNPADDED};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::metal::{Buffer, ComputeEncoder, MetalDevice, Pipeline};
 use std::sync::Arc;
@@ -98,41 +96,41 @@ pub struct DSparkDrafter {
     pub draft_vocab: usize,
     pruned_lm_head: Option<Buffer>, // [draft_vocab, D] Q8_0 when frequency-pruned
     remap_buf: Option<Buffer>,      // [draft_vocab] u32 -> original vocab ID
-    fold_w: Buffer, // [draft_vocab, 256] half
-    fold_b: Buffer, // [draft_vocab] f32
+    fold_w: Buffer,                 // [draft_vocab, 256] half
+    fold_b: Buffer,                 // [draft_vocab] f32
     // Persistent per-layer context KV cache:
     kv: Vec<DSparkKv>,
     pub ctx_end: usize,
     // Scratch buffers for drafting up to 8 tokens:
-    anchor: Buffer,      // [D] f32
-    ctx_mix: Buffer,     // [256, D] f32 (projects up to 256 new context positions per chunk)
-    ctx_k: Buffer,       // [256, KV_DIM] f32
-    ctx_v: Buffer,       // [256, KV_DIM] f32
-    part_o: Buffer,      // [8, 24, 16, 128] f32
-    part_m: Buffer,      // [8, 24, 16] f32
-    part_l: Buffer,      // [8, 24, 16] f32
-    h: Buffer,           // [8, D] f32
-    x_norm: Buffer,      // [8, D] f32
-    q: Buffer,           // [8, Q_DIM] f32
-    k_blk: Buffer,       // [8, KV_DIM] f32
-    v_blk: Buffer,       // [8, KV_DIM] f32
-    attn_out: Buffer,    // [8, Q_DIM] f32
-    o_out: Buffer,       // [8, D] f32
-    ffn_gate: Buffer,    // [8, 9216] f32
-    ffn_up: Buffer,      // [8, 9216] f32
-    ffn_act: Buffer,     // [8, 9216] f32
-    ffn_down: Buffer,    // [8, D] f32
-    rows_norm: Buffer,   // [8, D] f32
-    base_logits: Buffer, // [7, VOCAB_UNPADDED] f32
-    newest: Buffer,      // [D] f32
-    rnn_state: Buffer,   // [256] f32 (shared so we can zero easily)
-    rnn_fed: Buffer,     // [5120] f32
-    rnn_p: Buffer,       // [768] f32
-    rnn_latent: Buffer,  // [256] f32
-    step_logits: Buffer, // [VOCAB_UNPADDED] f32
-    argmax_val: Buffer,  // [256] f32
-    argmax_idx: Buffer,  // [256] u32
-    draft_tokens: Buffer,// [8] u32 (shared! [0] = anchor t1, [1..=k] = drafted tokens)
+    anchor: Buffer,       // [D] f32
+    ctx_mix: Buffer,      // [256, D] f32 (projects up to 256 new context positions per chunk)
+    ctx_k: Buffer,        // [256, KV_DIM] f32
+    ctx_v: Buffer,        // [256, KV_DIM] f32
+    part_o: Buffer,       // [8, 24, 16, 128] f32
+    part_m: Buffer,       // [8, 24, 16] f32
+    part_l: Buffer,       // [8, 24, 16] f32
+    h: Buffer,            // [8, D] f32
+    x_norm: Buffer,       // [8, D] f32
+    q: Buffer,            // [8, Q_DIM] f32
+    k_blk: Buffer,        // [8, KV_DIM] f32
+    v_blk: Buffer,        // [8, KV_DIM] f32
+    attn_out: Buffer,     // [8, Q_DIM] f32
+    o_out: Buffer,        // [8, D] f32
+    ffn_gate: Buffer,     // [8, 9216] f32
+    ffn_up: Buffer,       // [8, 9216] f32
+    ffn_act: Buffer,      // [8, 9216] f32
+    ffn_down: Buffer,     // [8, D] f32
+    rows_norm: Buffer,    // [8, D] f32
+    base_logits: Buffer,  // [7, VOCAB_UNPADDED] f32
+    newest: Buffer,       // [D] f32
+    rnn_state: Buffer,    // [256] f32 (shared so we can zero easily)
+    rnn_fed: Buffer,      // [5120] f32
+    rnn_p: Buffer,        // [768] f32
+    rnn_latent: Buffer,   // [256] f32
+    step_logits: Buffer,  // [VOCAB_UNPADDED] f32
+    argmax_val: Buffer,   // [256] f32
+    argmax_idx: Buffer,   // [256] u32
+    draft_tokens: Buffer, // [8] u32 (shared! [0] = anchor t1, [1..=k] = drafted tokens)
     pipelines: DSparkPipelines,
 }
 
@@ -244,7 +242,11 @@ impl DSparkDrafter {
                 ffn_up: tref(&gguf, &format!("{}.ffn_up.weight", p))?,
                 ffn_down: tref(&gguf, &format!("{}.ffn_down.weight", p))?,
             });
-            let cap = if is_sliding { DSPARK_SLIDING_CAP } else { max_ctx };
+            let cap = if is_sliding {
+                DSPARK_SLIDING_CAP
+            } else {
+                max_ctx
+            };
             kv.push(DSparkKv {
                 is_sliding,
                 cap,
@@ -318,7 +320,10 @@ impl DSparkDrafter {
 
             enc.end();
             let fold_ms = cb.commit_and_wait();
-            eprintln!("[dspark] loaded & pre-folded Markov head (vocab={}) in {:.1} ms", draft_vocab, fold_ms);
+            eprintln!(
+                "[dspark] loaded & pre-folded Markov head (vocab={}) in {:.1} ms",
+                draft_vocab, fold_ms
+            );
         }
 
         let anchor = device.new_private_buffer(D * 4);
@@ -522,8 +527,30 @@ impl DSparkDrafter {
                 enc.set_bytes(6, &eps);
                 enc.dispatch_threadgroups((n_chunk, 1, 1), (256, 1, 1));
 
-                self.enc_q8_mm(&enc, &self.weights_buf, layer.k_ctx.offset, &self.ctx_mix, 0, &self.ctx_k, 0, n_chunk, KV_DIM as u32, dim);
-                self.enc_q8_mm(&enc, &self.weights_buf, layer.v_ctx.offset, &self.ctx_mix, 0, &self.ctx_v, 0, n_chunk, KV_DIM as u32, dim);
+                self.enc_q8_mm(
+                    &enc,
+                    &self.weights_buf,
+                    layer.k_ctx.offset,
+                    &self.ctx_mix,
+                    0,
+                    &self.ctx_k,
+                    0,
+                    n_chunk,
+                    KV_DIM as u32,
+                    dim,
+                );
+                self.enc_q8_mm(
+                    &enc,
+                    &self.weights_buf,
+                    layer.v_ctx.offset,
+                    &self.ctx_mix,
+                    0,
+                    &self.ctx_v,
+                    0,
+                    n_chunk,
+                    KV_DIM as u32,
+                    dim,
+                );
 
                 // k_ctx_norm + RoPE + write to kv.k_cache
                 let nkv = N_KV_HEADS as u32;
@@ -566,9 +593,42 @@ impl DSparkDrafter {
             enc.set_bytes(5, &has_w);
             enc.dispatch_threadgroups((block, 1, 1), (256, 1, 1));
 
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.q.offset, &self.x_norm, 0, &self.q, 0, block, Q_DIM as u32, dim);
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.k.offset, &self.x_norm, 0, &self.k_blk, 0, block, KV_DIM as u32, dim);
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.v.offset, &self.x_norm, 0, &self.v_blk, 0, block, KV_DIM as u32, dim);
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.q.offset,
+                &self.x_norm,
+                0,
+                &self.q,
+                0,
+                block,
+                Q_DIM as u32,
+                dim,
+            );
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.k.offset,
+                &self.x_norm,
+                0,
+                &self.k_blk,
+                0,
+                block,
+                KV_DIM as u32,
+                dim,
+            );
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.v.offset,
+                &self.x_norm,
+                0,
+                &self.v_blk,
+                0,
+                block,
+                KV_DIM as u32,
+                dim,
+            );
 
             // q_norm + RoPE & k_norm + RoPE at `position`
             let pos_u32 = position as u32;
@@ -646,7 +706,18 @@ impl DSparkDrafter {
             }
 
             // O proj + residual
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.o.offset, &self.attn_out, 0, &self.o_out, 0, block, dim, Q_DIM as u32);
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.o.offset,
+                &self.attn_out,
+                0,
+                &self.o_out,
+                0,
+                block,
+                dim,
+                Q_DIM as u32,
+            );
             let bd = block * dim;
             enc.set_pipeline(&self.pipelines.vec_add);
             enc.set_buffer(0, &self.h, 0);
@@ -665,8 +736,30 @@ impl DSparkDrafter {
             enc.set_bytes(5, &has_w);
             enc.dispatch_threadgroups((block, 1, 1), (256, 1, 1));
 
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.ffn_gate.offset, &self.x_norm, 0, &self.ffn_gate, 0, block, DSPARK_INTER as u32, dim);
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.ffn_up.offset, &self.x_norm, 0, &self.ffn_up, 0, block, DSPARK_INTER as u32, dim);
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.ffn_gate.offset,
+                &self.x_norm,
+                0,
+                &self.ffn_gate,
+                0,
+                block,
+                DSPARK_INTER as u32,
+                dim,
+            );
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.ffn_up.offset,
+                &self.x_norm,
+                0,
+                &self.ffn_up,
+                0,
+                block,
+                DSPARK_INTER as u32,
+                dim,
+            );
 
             let bi = block * DSPARK_INTER as u32;
             enc.set_pipeline(&self.pipelines.silu_mul);
@@ -676,7 +769,18 @@ impl DSparkDrafter {
             enc.set_bytes(3, &bi);
             enc.dispatch_threads((bi, 1, 1), (256, 1, 1));
 
-            self.enc_q8_mm(&enc, &self.weights_buf, layer.ffn_down.offset, &self.ffn_act, 0, &self.ffn_down, 0, block, dim, DSPARK_INTER as u32);
+            self.enc_q8_mm(
+                &enc,
+                &self.weights_buf,
+                layer.ffn_down.offset,
+                &self.ffn_act,
+                0,
+                &self.ffn_down,
+                0,
+                block,
+                dim,
+                DSPARK_INTER as u32,
+            );
             enc.set_pipeline(&self.pipelines.vec_add);
             enc.set_buffer(0, &self.h, 0);
             enc.set_buffer(1, &self.ffn_down, 0);
