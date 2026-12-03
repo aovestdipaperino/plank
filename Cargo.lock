@@ -1986,6 +1986,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-protocol"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "enum-as-inner"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
