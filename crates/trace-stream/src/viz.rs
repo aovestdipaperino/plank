@@ -2348,8 +2348,8 @@ impl<S: RenderSink> StreamRenderer<S> {
         match self.parser.state() {
             DsmlState::Done => {
                 // The stanza parsed clean, so a `</think>` inside it really was
-                // payload text: leave `in_think` as it stands (the placement
-                // verdict below depends on it) and drop the pending question.
+                // payload text: leave `in_think` as it stands and drop the
+                // pending question.
                 self.think_close_swallowed = false;
                 // Accumulated, not assigned: the parser is reset when a
                 // later stanza opens (see `start_dsml`), so an assignment
@@ -2361,9 +2361,9 @@ impl<S: RenderSink> StreamRenderer<S> {
                 self.dsml_active = false;
             }
             DsmlState::Error => {
-                // Before the placement verdict: a stanza that swallowed a
-                // `</think>` and then failed to parse was not inside thinking
-                // when it died, so it must not be reported as if it were.
+                // Settle a swallowed `</think>` first: a stanza that swallowed
+                // one and then failed to parse was not inside thinking when it
+                // died, so `in_think` must not stay stuck.
                 self.resolve_swallowed_think_close();
                 let err = if self.parser.error().is_empty() {
                     "parse error"
@@ -2910,6 +2910,25 @@ mod tests {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_tool_names(vec!["task".to_string(), "read".to_string()]);
         sr
+    }
+
+    // A real call dispatched from inside `<think>` followed by invented markup
+    // in the answer region: the call is kept and the pseudo-tool error is what
+    // the model is told, since the answer-region mistake is the one to fix.
+    #[test]
+    fn pseudo_tool_error_is_reported_alongside_a_dispatched_in_think_call() {
+        let mut sr = pseudo_tool_renderer();
+        sr.push(format!("<think>{BASH_STANZA}</think>\n<task>\nx\n</task>"));
+        sr.finish();
+        let fin = sr.finished();
+        assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
+        assert_eq!(fin.calls[0].name, "bash");
+        assert_eq!(
+            fin.error,
+            Some(
+                "<task> is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+            )
+        );
     }
 
     /// `dispatch` routes any `mcp__server__tool` name to the MCP bridge via a

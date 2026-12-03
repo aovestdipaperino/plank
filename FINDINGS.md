@@ -1062,6 +1062,23 @@ without the model files).
   runs only on the path where the turn is already over. Both loops
   (`run_turn`, `worker_turn`) now check on each round past the first.
 
+## Removing the in-think tool-call guard — two loose ends
+
+- **Inkling's counted prompt size was raised without a recount.** With the
+  `engine.thinkingToolCalls` switch gone, Flint and Inkling always carry
+  `FLINT_NO_DRAFT_LINE` (the old permissive mode dropped it along with the
+  in-think line). `COUNTED_PROMPT_BYTES` in `src/inklingbudget.rs` went from
+  21,053 to 21,176 to match, but `TOOLS_PROMPT_TOKENS` (6,421) was left
+  unchanged and no real-file count was taken, so the token constant is about
+  30 tokens optimistic until it is recounted on the real model file (see the
+  test's own instructions). The window floor has a 473-token margin over the
+  usable minimum, so nothing is known to break.
+- **`TOOLS_PROMPT_QWEN` still says "Tool calls are not allowed inside
+  <think></think>".** The old switch only ever stripped the DSML prompt's
+  line, never the Qwen one, so the removal did not touch it. Qwen is
+  unreachable without its feature; drop the sentence if that dialect is
+  revived.
+
 ## Part 2 — Environment & tooling
 
 - **libgit2 reports 0 insertions for untracked files.** `DiffStats::insertions`

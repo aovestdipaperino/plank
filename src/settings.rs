@@ -2820,6 +2820,18 @@ mod tests {
             !s.provenance.contains_key("engine.thinkingToolCalls"),
             "the retired key is not tracked"
         );
+
+        let dir = std::env::temp_dir().join(format!("plank-cfg-retired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"engine":{"thinkingToolCalls":false}}"#).unwrap();
+        Settings::default().save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("thinkingToolCalls"),
+            "the stale key survives a save:\n{text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

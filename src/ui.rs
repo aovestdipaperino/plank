@@ -1309,8 +1309,8 @@ impl Drop for TuiCompactSink<'_> {
 ///
 /// Callers pass `ended_in_think` already gated on whether the pass actually
 /// produced tool calls or a tool-error payload to feed back — never on
-/// `ended_in_think` alone. An in-think stanza that gets discarded (parity
-/// mode) or a stream cut short by user interrupt produces no continuation,
+/// `ended_in_think` alone. A stream cut short by user interrupt (or a
+/// pass that produced neither calls nor an error) produces no continuation,
 /// so the C reference never appends `</think>` there either; appending one
 /// keeps the transcript well-formed only for the continuing case. The chat
 /// template re-opens thinking on the next pass, so reasoning resumes. Cheap
