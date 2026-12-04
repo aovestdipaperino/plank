@@ -1,0 +1,27 @@
+[package]
+name = "ds4-engine"
+version = "0.1.0"
+description = "Ds4Engine: the ds4 C engine (DeepSeek V4/V4.1 Flash, Qwen, GLM) behind plank's Engine trait"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# The bodies of the model-gated tests that need the root's system prompt
+# (`ds4engine::test_support`), which the root's own tests call; `#[cfg(test)]`
+# alone cannot reach across the crate boundary.
+test-support = []
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+trace-stream = { path = "../trace-stream" }
+# Its `links = "ds4core"` metadata (`DEP_DS4CORE_ENGINE`) is what `build.rs`
+# turns into the `ds4_engine` cfg.
+local-inference-engine = { path = "../local-inference-engine", default-features = false }
+libc = "0.2"
+
+[lints]
+workspace = true

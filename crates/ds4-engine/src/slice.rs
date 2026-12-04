@@ -49,6 +49,13 @@ use engine_api::host::HostSession;
 /// Raising this mostly helps a *long* aside: a one-line answer finishes inside
 /// a single slice either way, and what follows is the main task running alone
 /// because there is nothing left to share with.
+#[cfg_attr(
+    not(ds4_engine),
+    allow(
+        dead_code,
+        reason = "read by the ds4 engine's aside scheduler, absent without it"
+    )
+)]
 pub const ASIDE_SLICE_WEIGHT: usize = 2;
 
 /// Identifies one job within a [`SliceRunner`], and tags the events it emits.
@@ -62,6 +69,13 @@ pub struct JobId(pub usize);
 #[derive(Debug)]
 pub struct JobOutcome {
     /// The job's dispatch index.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it; the engine's aside scheduler calls `run_with`"
+        )
+    )]
     pub id: JobId,
     /// Terminal stats, or the backend error that stopped this job. One job
     /// failing never stops the others.
@@ -155,12 +169,23 @@ impl<'a> SliceRunner<'a> {
 
     /// Number of jobs added so far, finished or not.
     #[must_use]
+    #[allow(
+        dead_code,
+        reason = "kept as `is_empty`'s pair; nothing in the crate counts jobs"
+    )]
     pub fn len(&self) -> usize {
         self.jobs.len()
     }
 
     /// True when no jobs have been added.
     #[must_use]
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it; the engine's aside scheduler calls `run_with`"
+        )
+    )]
     pub fn is_empty(&self) -> bool {
         self.jobs.is_empty()
     }
@@ -175,6 +200,13 @@ impl<'a> SliceRunner<'a> {
     /// A job that returns an error is recorded and dropped from the rotation;
     /// the rest keep running. Interrupting a job likewise ends only that job —
     /// its stats carry `interrupted`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "only the tests read it; the engine's aside scheduler calls `run_with`"
+        )
+    )]
     pub fn run(&mut self, on_event: &mut dyn FnMut(JobId, EngineEvent)) -> Vec<JobOutcome> {
         self.run_with(on_event, &mut |_| {})
     }

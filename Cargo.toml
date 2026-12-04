@@ -100,6 +100,9 @@ engine-client = { path = "crates/engine-client" }
 # The native adapter (`nativeengine`) behind the gemma/flint/inkling features,
 # plus the RAM and page-size probes `platform` re-exports, so it is always on.
 native-engine = { path = "crates/native-engine" }
+# The ds4 C-engine wrapper (`Ds4Model`/`Ds4Session`), re-exported as
+# `plank::ds4engine`; an empty shell without the `ds4_engine` cfg.
+ds4-engine = { path = "crates/ds4-engine" }
 # plank's user files, shared with `pt` (../plank-replay): named steering
 # vectors in ~/.plank/models/vectors.json and installed profiles.
 plank-lib = { path = "crates/plank-lib" }
@@ -244,6 +247,7 @@ trace-stream = { path = "crates/trace-stream", features = ["no-tool-error-log"] 
 gemma-engine = { path = "crates/gemma-engine", features = ["testgguf"] }
 flint-engine = { path = "crates/flint-engine", features = ["testgguf"] }
 native-engine = { path = "crates/native-engine", features = ["test-support"] }
+ds4-engine = { path = "crates/ds4-engine", features = ["test-support"] }
 
 [lints]
 workspace = true
