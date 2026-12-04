@@ -19,6 +19,9 @@ pub(crate) mod cbuf;
 pub(crate) mod ds4chatter;
 #[cfg(ds4_engine)]
 pub mod ds4engine;
+/// Plugin-side KV handles: the byte-capped in-memory snapshot table.
+#[cfg(any(ds4_engine, test))]
+pub(crate) mod handles;
 /// Cooperative round-robin over several sessions on the caller's thread — the
 /// hostless counterpart to plank's `EngineHost` scheduler, for fanning out forks.
 #[cfg(any(ds4_engine, test))]

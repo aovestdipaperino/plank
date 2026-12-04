@@ -1,0 +1,33 @@
+[package]
+name = "ds4-plugin"
+version = "0.1.0"
+description = "A standalone ds4 engine host: serves ds4-engine's Ds4Engine (DeepSeek V4/V4.1 Flash, Qwen) over the engine plugin protocol"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+ds4-engine = { path = "../ds4-engine" }
+# `serde` for `EngineTuning`, which `--tuning-json` carries.
+engine-api = { path = "../engine-api", features = ["serde"] }
+engine-host = { path = "../engine-host" }
+trace-stream = { path = "../trace-stream" }
+# A direct dependency for its `links = "ds4core"` metadata
+# (`DEP_DS4CORE_ENGINE`), which only reaches the build scripts of direct
+# dependents and is what `build.rs` turns into the `ds4_engine` cfg; also the
+# `ffi::Ds4Backend` that `Ds4Engine::open` takes. No default features: the
+# Gemma and Flint halves are not this binary's.
+local-inference-engine = { path = "../local-inference-engine", default-features = false }
+serde_json = "1"
+
+[dev-dependencies]
+engine-client = { path = "../engine-client" }
+engine-conformance = { path = "../engine-conformance" }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

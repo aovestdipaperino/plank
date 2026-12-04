@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
+use crate::handles::{HandleSettings, HandleTable};
 use crate::snapshot::{RestoreOnDrop, SessionSnapshot};
 use engine_api::ds4tokens::{self, SectionKey, SpanRole, TokenTranscript, parse_sections};
 use engine_api::engine::{
@@ -1158,6 +1159,7 @@ impl ModelHandle for Ds4Model {
             decide_letters: Vec::new(),
             #[cfg(ds4_engine)]
             decide_letters_tried: false,
+            handles: None,
         };
         #[cfg(ds4_engine)]
         inner.init_decide_letters();
@@ -1256,6 +1258,11 @@ pub struct Ds4Session {
     /// letters, so an unsupported family is not re-tokenized on every call.
     #[cfg(ds4_engine)]
     decide_letters_tried: bool,
+    /// Plugin-side KV handles (`Engine::snapshot_handle` and friends):
+    /// in-memory snapshots in the [`capture_bytes`](Self::capture_bytes)
+    /// format. Created at the first snapshot, so a session that never takes
+    /// one (a fork, a host session) never reads the budget.
+    handles: Option<HandleTable>,
 }
 
 /// Back-compatible alias: the single-owner engine callers used before the split
@@ -1315,6 +1322,7 @@ impl Ds4Session {
             decide_letters: Vec::new(),
             #[cfg(ds4_engine)]
             decide_letters_tried: false,
+            handles: None,
         };
         #[cfg(ds4_engine)]
         session.init_decide_letters();
@@ -1431,14 +1439,102 @@ impl Ds4Session {
     /// rejects the payload.
     fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
         let session = self.ensure_session()?;
-        let (transcript, kv) = match ds4tokens::decode(bytes) {
-            Some((transcript, off)) => (transcript, &bytes[off..]),
-            None => (TokenTranscript::new(), strip_legacy(bytes)),
-        };
+        let (transcript, kv) = split_capture(bytes);
         // Rust owns `bytes`, so this is the non-owning restore path: the engine
         // must never free our buffer (FINDINGS double-free).
         SessionSnapshot::restore_bytes(session, kv)?;
         self.transcript = transcript;
+        Ok(())
+    }
+
+    /// Whether the live session holds image-conditioned state, by either of
+    /// the two gates `get_kv` and `release_session` read: plank's own
+    /// `vision_spans`, or the engine's internal record. `false` with no live
+    /// session.
+    fn holds_vision_state(&self) -> bool {
+        if !self.vision_spans.is_empty() {
+            return true;
+        }
+        // SAFETY: session is non-null here and freed only on drop.
+        !self.session.is_null() && unsafe { ffi::ds4_session_has_vision_state(self.session) }
+    }
+
+    /// Refuses a handle restore before anything is mutated: an unknown id,
+    /// or a live session holding vision state.
+    ///
+    /// The vision refusal is not caution for its own sake. A handle never
+    /// carries vision state (`snapshot_handle` refuses to capture it), but
+    /// `ds4_session_load_snapshot` does not clear the engine's
+    /// `checkpoint_images`, and plank's `vision_spans` would still describe
+    /// the old prompt: the restored text KV would sit under a stale image
+    /// identity, which the next sync answers with a full rebuild or a
+    /// "does not cover image placeholder tokens" error.
+    fn check_restorable(&self, handle: u64) -> Result<(), EngineError> {
+        if self.handles.as_ref().and_then(|t| t.get(handle)).is_none() {
+            return Err(unknown_handle(handle));
+        }
+        if self.holds_vision_state() {
+            return Err(EngineError::new(
+                "cannot restore a KV handle while the live session holds vision state",
+            ));
+        }
+        if let Some(taken) = self.handles.as_ref().and_then(|t| t.settings(handle)) {
+            crate::handles::check_settings(handle, taken, &self.handle_settings())?;
+        }
+        Ok(())
+    }
+
+    /// The settings a handle's transcript depends on, as this session holds
+    /// them now: [`Engine::kv_variant`](engine_api::engine::Engine::kv_variant), the trusted system-prefix length, and
+    /// the think level's effort preamble compared the way `set_think_mode`
+    /// compares it. A handle records them at `snapshot_handle` and
+    /// [`check_restorable`](Self::check_restorable) refuses a restore when
+    /// they moved since, because each such change drops the live transcript.
+    fn handle_settings(&self) -> HandleSettings {
+        let numeric = engine_api::engine::numeric_thinking_model(&self.model_name());
+        HandleSettings {
+            kv_variant: self.kv_variant(),
+            trusted_system_len: self.trusted_system_len,
+            effort_prefix: self
+                .think
+                .effort_prefix(numeric)
+                .map(std::borrow::Cow::into_owned),
+        }
+    }
+
+    /// Restores the snapshot behind `handle` after
+    /// [`check_restorable`](Self::check_restorable) passed: the
+    /// [`load_bytes`](Self::load_bytes) path (KV through the non-owning
+    /// restore, then the captured transcript), reading the bytes in place.
+    ///
+    /// On a failed restore the engine may hold a partly loaded checkpoint, so
+    /// the KV is invalidated and the transcript cleared: the session is then
+    /// empty and consistent, and the next `warm_sync` or `generate` rebuilds
+    /// it from the prompt.
+    fn restore_checked(&mut self, handle: u64) -> Result<(), EngineError> {
+        let session = self.ensure_session()?;
+        let bytes = self
+            .handles
+            .as_ref()
+            .and_then(|t| t.get(handle))
+            .ok_or_else(|| unknown_handle(handle))?;
+        let (transcript, kv) = split_capture(bytes);
+        let t0 = std::time::Instant::now();
+        let kv_len = kv.len();
+        if let Err(e) = SessionSnapshot::restore_bytes(session, kv) {
+            // SAFETY: session is non-null (ensure_session) and owned by us.
+            unsafe { ffi::ds4_session_invalidate(session) };
+            self.transcript = TokenTranscript::new();
+            return Err(e);
+        }
+        self.transcript = transcript;
+        kv_debug(|| {
+            format!(
+                "restore_handle {handle}: {:.1} MB restored in {:.0} ms",
+                to_mb(kv_len as u64),
+                t0.elapsed().as_secs_f64() * 1e3,
+            )
+        });
         Ok(())
     }
 
@@ -2913,6 +3009,62 @@ impl Engine for Ds4Session {
         Ok(())
     }
 
+    fn supports_handles(&self) -> bool {
+        true
+    }
+
+    fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+        if self.session.is_null() {
+            return Err(EngineError::new("no live session to snapshot"));
+        }
+        // `get_kv`'s vision gates: a handle restore cannot bring image
+        // embeddings back, so image-conditioned KV is never captured.
+        if self.holds_vision_state() {
+            return Err(EngineError::new(
+                "cannot snapshot a session that holds vision state",
+            ));
+        }
+        let settings = self.handle_settings();
+        let table = self
+            .handles
+            .get_or_insert_with(|| HandleTable::new(crate::handles::default_handle_cap()));
+        // The `capture_bytes` format, built here so the budget is checked
+        // before the multi-GiB copy out of the engine buffer is made.
+        let snap = SessionSnapshot::capture(self.session)?;
+        let head = ds4tokens::encode(&self.transcript);
+        let size = head.len() + snap.as_bytes().len();
+        table.fits(size)?;
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(&head);
+        bytes.extend_from_slice(snap.as_bytes());
+        drop(snap);
+        let id = table.insert(bytes, settings)?;
+        kv_debug(|| format!("snapshot_handle {id}: {:.1} MB held", to_mb(size as u64)));
+        Ok(id)
+    }
+
+    fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+        self.check_restorable(handle)?;
+        self.restore_checked(handle)
+    }
+
+    fn drop_handle(&mut self, handle: u64) {
+        if let Some(table) = self.handles.as_mut() {
+            table.remove(handle);
+        }
+    }
+
+    fn reset_and_load_handle(&mut self, system: &str, handle: u64) -> Result<(), EngineError> {
+        // Refuse an unknown handle (or a vision-holding session) before the
+        // reset, so a refusal leaves the session exactly as it was.
+        self.check_restorable(handle)?;
+        self.warm_reset(system)?;
+        // A failed restore leaves the KV invalidated and the transcript empty
+        // (`restore_checked`), with `warm_tokens` holding `system`: the next
+        // `warm_sync` rebuilds the session from `system`.
+        self.restore_checked(handle)
+    }
+
     fn can_release_gpu(&self) -> bool {
         // Dropping this session closes the model only when no sibling (a fork,
         // a host session) still holds the `Arc`: the last owner's drop is what
@@ -3580,6 +3732,21 @@ fn ds4_think(think: ThinkMode) -> ffi::Ds4ThinkMode {
 /// The legacy layout is: magic, `u32` reply count, then per reply
 /// `think:u8 ntok:u32 ntok×i32 text_len:u32 text`. We parse it only to find
 /// where the KV begins; the replies themselves are discarded.
+/// Splits bytes in the `capture_bytes` format into the token transcript and
+/// the KV payload behind it; bytes without a transcript header are a legacy
+/// payload with an empty transcript.
+fn split_capture(bytes: &[u8]) -> (TokenTranscript, &[u8]) {
+    match ds4tokens::decode(bytes) {
+        Some((transcript, off)) => (transcript, &bytes[off..]),
+        None => (TokenTranscript::new(), strip_legacy(bytes)),
+    }
+}
+
+/// The error for a handle this session does not hold.
+fn unknown_handle(handle: u64) -> EngineError {
+    EngineError::new(format!("unknown KV handle {handle}"))
+}
+
 fn strip_legacy(bytes: &[u8]) -> &[u8] {
     let Some(rest) = bytes.strip_prefix(ds4tokens::LEGACY_REPLIES_MAGIC) else {
         return bytes;
@@ -4257,6 +4424,68 @@ mod tests {
         )
         .unwrap();
         super::Ds4Session::from_model(model)
+    }
+
+    /// Plugin-side KV handles round-trip the live session: a restore and a
+    /// reset-and-load both return the cursor and token transcript the
+    /// snapshot captured, a dropped or unknown handle is refused, and a
+    /// refused reset-and-load leaves the session as it was.
+    #[cfg(ds4_engine)]
+    #[test]
+    #[ignore = "needs PLANK_TEST_DS4_MODEL"]
+    fn handles_round_trip_the_live_session() {
+        use engine_api::engine::{Engine, GenerationOptions};
+
+        let model_path =
+            std::env::var_os("PLANK_TEST_DS4_MODEL").expect("set PLANK_TEST_DS4_MODEL to a GGUF");
+        let mut e = open_test_session(&model_path);
+        assert!(e.supports_handles());
+        assert!(
+            e.snapshot_handle().is_err(),
+            "no live session yet, nothing to capture"
+        );
+        let opts = GenerationOptions {
+            seed: 42,
+            n_predict: 16,
+            ..GenerationOptions::default()
+        };
+        // A real turn, so the snapshot carries a non-empty token transcript
+        // (the warm walk alone fills only `warm_tokens`).
+        gen_capture_reply(&mut e, "[user]\nName a fruit.\n", &opts);
+        let (pos, tokens) = (e.ctx_tokens(), e.transcript_tokens().to_vec());
+        assert!(!tokens.is_empty());
+        let h = e.snapshot_handle().unwrap();
+
+        gen_capture_reply(&mut e, "[user]\nName a colour instead.\n", &opts);
+        assert_ne!(e.transcript_tokens(), &tokens[..]);
+        e.restore_handle(h).unwrap();
+        assert_eq!(e.ctx_tokens(), pos);
+        assert_eq!(e.transcript_tokens(), &tokens[..]);
+
+        gen_capture_reply(&mut e, "[user]\nName a river.\n", &opts);
+        e.reset_and_load_handle("Another system.", h).unwrap();
+        assert_eq!(e.ctx_tokens(), pos);
+        assert_eq!(e.transcript_tokens(), &tokens[..]);
+
+        // A refused reset-and-load touches nothing.
+        let err = e.reset_and_load_handle("Third.", h + 1).unwrap_err();
+        assert!(err.to_string().contains("unknown KV handle"), "{err}");
+        assert_eq!(e.ctx_tokens(), pos);
+        assert_eq!(e.transcript_tokens(), &tokens[..]);
+
+        // A handle taken under other settings is refused until they return.
+        e.set_trusted_system_prefix(7);
+        let err = e.restore_handle(h).unwrap_err();
+        assert!(err.to_string().contains("trusted system prefix"), "{err}");
+        e.set_trusted_system_prefix(0);
+        e.restore_handle(h).unwrap();
+        assert_eq!(e.transcript_tokens(), &tokens[..]);
+
+        e.drop_handle(h);
+        assert!(e.restore_handle(h).is_err());
+        e.drop_handle(h);
+        let h2 = e.snapshot_handle().unwrap();
+        assert!(h2 > h, "ids are never reused");
     }
 
     #[cfg(ds4_engine)]
