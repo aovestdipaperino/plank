@@ -8,6 +8,10 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Forwarded to native-engine: the CUDA backend for `--cuda`.
+cuda = ["native-engine/cuda"]
+
 [dependencies]
 engine-api = { path = "../engine-api" }
 engine-host = { path = "../engine-host" }

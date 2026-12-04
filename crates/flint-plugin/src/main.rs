@@ -1,11 +1,13 @@
-//! `flint-plugin <model.gguf> [--ctx N] [--cpu]`: opens native-engine's
+//! `flint-plugin <model.gguf> [--ctx N] [--cpu|--metal|--cuda]`: opens native-engine's
 //! [`FlintEngine`] on `model.gguf` and serves it over the engine plugin
 //! protocol on stdin/stdout. Stderr is the log.
 //!
 //! With no `--ctx` the engine sizes its window from the RAM, up to the
 //! file's own (`nativeengine::default_ctx`), as a plank launch without `-c`
-//! does. Without `--cpu` the device is chosen as plank chooses it (Metal on
-//! macOS, else the CPU).
+//! does. Without a backend flag the device is chosen as plank chooses it
+//! (Metal on macOS, else the CPU). The three flags are mutually exclusive,
+//! and one this build cannot run exits with status 2 before the model is
+//! opened, rather than silently falling back to the CPU.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -16,7 +18,7 @@ use engine_host::HostInfo;
 use native_engine::flintengine::FlintEngine;
 use trace_stream::syntax::ToolSyntax;
 
-const USAGE: &str = "usage: flint-plugin <model.gguf> [--ctx N] [--cpu]";
+const USAGE: &str = "usage: flint-plugin <model.gguf> [--ctx N] [--cpu|--metal|--cuda]";
 
 /// What the command line asks for.
 #[derive(Debug, PartialEq, Eq)]
@@ -27,6 +29,37 @@ struct Args {
     backend: Option<Backend>,
 }
 
+/// The flag that selects `backend`.
+fn flag_of(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Cpu => "--cpu",
+        Backend::Metal => "--metal",
+        Backend::Cuda => "--cuda",
+    }
+}
+
+/// Records the backend flag `flag`, refusing a second one.
+fn set_backend(
+    slot: &mut Option<(&'static str, Backend)>,
+    flag: &'static str,
+    backend: Backend,
+) -> Result<(), String> {
+    if let Some((first, _)) = slot {
+        return Err(format!("{first} and {flag} are mutually exclusive"));
+    }
+    *slot = Some((flag, backend));
+    Ok(())
+}
+
+/// Whether this build can run `backend`.
+fn backend_available(backend: Backend) -> bool {
+    match backend {
+        Backend::Cpu => true,
+        Backend::Metal => cfg!(target_os = "macos"),
+        Backend::Cuda => cfg!(feature = "cuda"),
+    }
+}
+
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut model = None;
     let mut ctx = 0;
@@ -34,7 +67,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--cpu" => backend = Some(Backend::Cpu),
+            "--cpu" => set_backend(&mut backend, "--cpu", Backend::Cpu)?,
+            "--metal" => set_backend(&mut backend, "--metal", Backend::Metal)?,
+            "--cuda" => set_backend(&mut backend, "--cuda", Backend::Cuda)?,
             "--ctx" => {
                 let v = it.next().ok_or("--ctx needs a value")?;
                 ctx = v
@@ -51,7 +86,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     Ok(Args {
         model: model.ok_or("no model given")?,
         ctx,
-        backend,
+        backend: backend.map(|(_, b)| b),
     })
 }
 
@@ -67,6 +102,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Some(b) = args.backend.filter(|&b| !backend_available(b)) {
+        eprintln!(
+            "flint-plugin: {} is not available in this build",
+            flag_of(b)
+        );
+        return ExitCode::from(2);
+    }
     eprintln!("flint-plugin: loading model {}...", args.model.display());
     let mut engine = match FlintEngine::open(&args.model, args.ctx, args.backend) {
         Ok(e) => e,
@@ -134,7 +176,39 @@ mod tests {
         assert!(parse(&["m.gguf", "--ctx"]).is_err());
         assert!(parse(&["m.gguf", "--ctx", "0"]).is_err());
         assert!(parse(&["m.gguf", "--ctx", "x"]).is_err());
-        assert!(parse(&["m.gguf", "--metal"]).is_err());
+        assert!(parse(&["m.gguf", "--bogus"]).is_err());
         assert!(parse(&["a.gguf", "b.gguf"]).is_err());
+    }
+
+    #[test]
+    fn metal_and_cuda_flags_pick_their_backends() {
+        assert_eq!(
+            parse(&["m.gguf", "--metal"]).unwrap().backend,
+            Some(Backend::Metal)
+        );
+        assert_eq!(
+            parse(&["--cuda", "m.gguf"]).unwrap().backend,
+            Some(Backend::Cuda)
+        );
+    }
+
+    #[test]
+    fn two_backend_flags_are_mutually_exclusive() {
+        assert_eq!(
+            parse(&["m.gguf", "--cpu", "--metal"]),
+            Err("--cpu and --metal are mutually exclusive".to_owned())
+        );
+        assert_eq!(
+            parse(&["m.gguf", "--metal", "--cuda"]),
+            Err("--metal and --cuda are mutually exclusive".to_owned())
+        );
+        assert!(parse(&["m.gguf", "--cpu", "--cpu"]).is_err());
+    }
+
+    #[test]
+    fn availability_follows_the_build() {
+        assert!(backend_available(Backend::Cpu));
+        assert_eq!(backend_available(Backend::Metal), cfg!(target_os = "macos"));
+        assert_eq!(backend_available(Backend::Cuda), cfg!(feature = "cuda"));
     }
 }

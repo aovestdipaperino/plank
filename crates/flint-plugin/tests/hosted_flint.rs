@@ -253,6 +253,27 @@ fn a_missing_model_fails_without_writing_the_protocol_stream() {
     assert!(!out.stderr.is_empty());
 }
 
+/// A backend this build cannot run is refused with status 2 and one line,
+/// before the model is opened (the file does not even exist here).
+#[cfg(not(feature = "cuda"))]
+#[test]
+fn an_unavailable_backend_is_refused_before_the_model_opens() {
+    let s = Scratch::new("nocuda");
+    let out = Command::new(plugin())
+        .arg(s.dir.join("absent.gguf"))
+        .arg("--cuda")
+        .env("HOME", s.dir.join("home"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "flint-plugin: --cuda is not available in this build"
+    );
+}
+
 #[test]
 fn bad_arguments_fail_with_usage() {
     for args in [
