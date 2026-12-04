@@ -234,7 +234,7 @@ runner, not run in CI) and `x86_64-pc-windows-msvc`, uploads each binary as
 `flint-plugin-<triple>[.exe]`, and for a tag attaches them to the release. Each
 build job also prints, in its summary, the target's entry:
 
-    scripts/plugin-catalog-entry.sh flint-plugin-<triple> <download url>
+    .github/scripts/plugin-catalog-entry.sh flint-plugin-<triple> <download url>
     {"url":"...","bytes":123,"sha256":"..."}
 
 The catalog entry is added by hand once the release exists: copy each target's

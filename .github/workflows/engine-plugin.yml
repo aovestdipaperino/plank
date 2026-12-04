@@ -4,7 +4,7 @@ name: engine plugin
 # uploads each binary as `flint-plugin-<triple>[.exe]`, and, for a tag push,
 # attaches them to the GitHub release of that tag. The job summary prints the
 # `engines.json` target entry (url, bytes, sha256) for each binary, produced by
-# scripts/plugin-catalog-entry.sh; the catalog entry itself is added by hand
+# .github/scripts/plugin-catalog-entry.sh; the catalog entry itself is added by hand
 # from that output once the release exists (docs/ENGINE-PLUGINS.md).
 #
 # Tag: engine-plugin-vX.Y.Z. A manual run builds and uploads artifacts only.
@@ -83,7 +83,7 @@ jobs:
           else
             URL="<release url>/${{ steps.stage.outputs.name }}"
           fi
-          ENTRY=$(sh scripts/plugin-catalog-entry.sh "out/${{ steps.stage.outputs.name }}" "$URL")
+          ENTRY=$(sh .github/scripts/plugin-catalog-entry.sh "out/${{ steps.stage.outputs.name }}" "$URL")
           {
             echo "### plugins.flint.targets.${{ matrix.target }}"
             echo
