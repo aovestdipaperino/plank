@@ -452,7 +452,8 @@ pub fn evaluate(
 /// `plugin needs trust` after the catalog's own notes, from `launch_of`.
 /// When the plugin has no build for `target`, nothing changes unless this
 /// build cannot run the engine in-process either, which dims it as
-/// `no plugin for this platform`.
+/// `no plugin for this platform`. Engines without a `family` hint are left
+/// alone; [`annotate_plugins_with`] also places those.
 pub fn annotate_plugins(
     rows: &mut [EngineRow],
     catalog: &Catalog,
@@ -460,19 +461,44 @@ pub fn annotate_plugins(
     target: &str,
     launch_of: &dyn Fn(&crate::engines::PluginEntry) -> crate::engineplugin::Launch,
 ) {
+    annotate_plugins_with(rows, catalog, caps, target, launch_of, &|_| None);
+}
+
+/// [`annotate_plugins`], plus the engines without a `family` hint, which
+/// are the C engine's (`DeepSeek`, Qwen): `syntax_of` names the dialect of
+/// such an engine's model, from its file on disk or else its catalog
+/// `syntax` hint ([`crate::ds4plugin::route_syntax`]; `None` with neither),
+/// and the ds4 plugin entry for that dialect ([`crate::pluginroute::DS4`])
+/// is the one annotated, as the launch route selects it. An engine whose
+/// dialect is unknown is left alone, as the route then runs it in-process.
+pub fn annotate_plugins_with(
+    rows: &mut [EngineRow],
+    catalog: &Catalog,
+    caps: BuildCaps,
+    target: &str,
+    launch_of: &dyn Fn(&crate::engines::PluginEntry) -> crate::engineplugin::Launch,
+    syntax_of: &dyn Fn(&str) -> Option<&'static str>,
+) {
     use crate::engineplugin::Launch;
     for row in rows {
         let Some(engine) = catalog.engines.get(&row.name) else {
             continue;
         };
-        let Some(family) = raw_str(engine, "family") else {
-            continue;
+        let family = raw_str(engine, "family");
+        let key = match &family {
+            Some(family) => family.clone(),
+            None => match syntax_of(&row.name) {
+                Some(id) if crate::pluginroute::DS4.catalog_syntax_ids.contains(&id) => {
+                    id.to_owned()
+                }
+                _ => continue,
+            },
         };
-        let Some(plugin) = catalog.plugins.values().find(|p| p.syntax_id == family) else {
+        let Some(plugin) = catalog.plugins.values().find(|p| p.syntax_id == key) else {
             continue;
         };
         let Some(build) = plugin.targets.get(target) else {
-            if unsupported_family(Some(&family), caps).is_some() {
+            if unsupported_family(family.as_deref(), caps).is_some() {
                 row.fit = Fit::Disabled {
                     reason: "no plugin for this platform".to_owned(),
                 };
@@ -1788,5 +1814,130 @@ mod tests {
             Launch::NeedsInstall
         });
         assert_eq!(rows, before);
+    }
+
+    /// Three hintless C-engine engines (V4, V4.1, Qwen) and the two catalog
+    /// entries of one `ds4-plugin` binary, built for `target`.
+    fn ds4_with_plugins(target: &str) -> Catalog {
+        let sha = "a".repeat(64);
+        let engine = |file: &str| {
+            format!(
+                r#"{{"version": 1, "main": {{"name": "{file}", "url": "https://h/{file}",
+                  "bytes": 1000, "sha256": "{sha}"}}}}"#
+            )
+        };
+        let plugin = |id: &str| {
+            format!(
+                r#"{{"version": 1, "binary": "ds4-plugin", "syntax_id": "{id}",
+                  "targets": {{"{target}": {{"url": "https://h/d", "bytes": 3145728,
+                  "sha256": "{sha}"}}}}}}"#
+            )
+        };
+        let text = format!(
+            r#"{{"version": 3, "engines": {{"ds4vision": {}, "ds41": {}, "qwen": {}}},
+              "plugins": {{"ds4-deepseek": {}, "ds4-qwen": {}}}}}"#,
+            engine("v4.gguf"),
+            engine("v41.gguf"),
+            engine("q.gguf"),
+            plugin("dsml41"),
+            plugin("qwen")
+        );
+        parse(&text, Layer::Published, &mut Vec::new()).expect("parses")
+    }
+
+    /// The dialect each engine's file would report, as if all were on disk.
+    fn on_disk(name: &str) -> Option<&'static str> {
+        match name {
+            "ds4vision" => Some("dsml"),
+            "ds41" => Some("dsml41"),
+            "qwen" => Some("qwen"),
+            _ => None,
+        }
+    }
+
+    fn ds4_rows(
+        cat: &Catalog,
+        m: &Machine,
+        target: &str,
+        syntax_of: &dyn Fn(&str) -> Option<&'static str>,
+    ) -> Vec<EngineRow> {
+        let mut rows = evaluate(Path::new("/r"), cat, m, &none, None, &no_staged);
+        annotate_plugins_with(
+            &mut rows,
+            cat,
+            m.caps,
+            target,
+            &|p| {
+                if p.name == "ds4-qwen" {
+                    Launch::NeedsTrust {
+                        sha256: "b".repeat(64),
+                        previously_trusted: None,
+                    }
+                } else {
+                    Launch::NeedsInstall
+                }
+            },
+            syntax_of,
+        );
+        rows
+    }
+
+    fn notes_of<'r>(rows: &'r [EngineRow], name: &str) -> &'r str {
+        &rows.iter().find(|r| r.name == name).unwrap().notes
+    }
+
+    #[test]
+    fn a_hintless_engine_takes_the_ds4_plugin_of_its_file_s_dialect() {
+        let here = crate::engineplugin::current_target();
+        let m = machine(Some(256), Some(5000));
+        let rows = ds4_rows(&ds4_with_plugins(here), &m, here, &on_disk);
+        assert_eq!(notes_of(&rows, "ds41"), "plugin not installed (3 MiB)");
+        assert_eq!(notes_of(&rows, "qwen"), "plugin needs trust");
+        // DeepSeek V4 speaks `dsml`, which no entry serves.
+        assert_eq!(notes_of(&rows, "ds4vision"), "");
+    }
+
+    #[test]
+    fn a_hintless_engine_not_on_disk_is_left_alone() {
+        let here = crate::engineplugin::current_target();
+        let m = machine(Some(256), Some(5000));
+        let cat = ds4_with_plugins(here);
+        let before = evaluate(Path::new("/r"), &cat, &m, &none, None, &no_staged);
+        assert_eq!(ds4_rows(&cat, &m, here, &|_| None), before);
+        // Nor does a hintless engine ever take a plugin outside the ds4
+        // family's dialects.
+        assert_eq!(ds4_rows(&cat, &m, here, &|_| Some("flint")), before);
+        // And without the lookup, as for Flint, the ds4 rows do not change.
+        let mut rows = before.clone();
+        annotate_plugins(&mut rows, &cat, m.caps, here, &|_| Launch::NeedsInstall);
+        assert_eq!(rows, before);
+    }
+
+    #[test]
+    fn no_ds4_plugin_build_dims_only_a_build_without_the_c_engine() {
+        let m = machine(Some(256), Some(5000));
+        let cat = ds4_with_plugins("riscv64-unknown-none");
+        let here = crate::engineplugin::current_target();
+        let before = evaluate(Path::new("/r"), &cat, &m, &none, None, &no_staged);
+        assert_eq!(ds4_rows(&cat, &m, here, &on_disk), before);
+        let mut no_ds4 = m;
+        no_ds4.caps.ds4 = false;
+        let rows = ds4_rows(&cat, &no_ds4, here, &on_disk);
+        let fit = |n: &str| rows.iter().find(|r| r.name == n).unwrap().fit.clone();
+        let dimmed = Fit::Disabled {
+            reason: "no plugin for this platform".into(),
+        };
+        assert_eq!(fit("ds41"), dimmed);
+        assert_eq!(fit("qwen"), dimmed);
+        // V4 has no plugin to lack: its row is whatever `evaluate` said.
+        let unchanged = evaluate(Path::new("/r"), &cat, &no_ds4, &none, None, &no_staged);
+        assert_eq!(
+            fit("ds4vision"),
+            unchanged
+                .iter()
+                .find(|r| r.name == "ds4vision")
+                .unwrap()
+                .fit
+        );
     }
 }

@@ -510,6 +510,15 @@ pub struct Selection {
     /// used to route an engine whose file is not downloaded yet. `None` for
     /// bare paths and for engines that declare none.
     pub family: Option<String>,
+    /// The tool-call dialect the engine's model speaks (`"dsml"`,
+    /// `"dsml41"`, `"qwen"`), when the catalog says: the C-engine engines
+    /// carry no `family` (a 7.0.x client reads any family other than
+    /// `gemma` as `DeepSeek`), so this separate key is what names their
+    /// dialect before the file is downloaded. Always a value
+    /// [`trace_stream::syntax::ToolSyntax::from_id`] knows: an unknown one
+    /// is dropped and the engine behaves as if it declared none. The file's
+    /// own header wins once it is on disk.
+    pub syntax: Option<String>,
 }
 
 fn select(root: &Path, entry: &EngineEntry, id: EngineId) -> Selection {
@@ -522,6 +531,7 @@ fn select(root: &Path, entry: &EngineEntry, id: EngineId) -> Selection {
                 .flatten()
         })
     };
+    let raw = serde_json::from_str::<serde_json::Value>(&entry.raw).ok();
     Selection {
         id: Some(id),
         main: role("main").expect("parse guarantees a main role"),
@@ -529,10 +539,22 @@ fn select(root: &Path, entry: &EngineEntry, id: EngineId) -> Selection {
         vision: role("vision"),
         managed_main: entry.files.contains_key("main"),
         urls: entry.path_urls.clone(),
-        family: serde_json::from_str::<serde_json::Value>(&entry.raw)
-            .ok()
+        family: raw
+            .as_ref()
             .and_then(|v| v["family"].as_str().map(str::to_owned)),
+        syntax: raw.as_ref().and_then(|v| known_syntax(&v["syntax"])),
     }
+}
+
+/// A catalog `syntax` value when it names a dialect plank knows; anything
+/// else (absent, not a string, an id no `ToolSyntax` carries) is `None`, so
+/// a newer catalog's unknown dialect leaves the engine hintless rather than
+/// failing the parse.
+fn known_syntax(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|id| trace_stream::syntax::ToolSyntax::from_id(id).is_some())
+        .map(str::to_owned)
 }
 
 /// Pre-catalog artifact names under `~/.plank`, and the engine role each one
@@ -641,6 +663,7 @@ pub fn resolve_with_note_in(
                     managed_main: false,
                     urls: BTreeMap::new(),
                     family: None,
+                    syntax: None,
                 },
                 None,
             ))
@@ -826,6 +849,7 @@ pub fn inherit_companions_in(
             // companions' urls only.
             urls: engine.urls,
             family: engine.family,
+            syntax: engine.syntax,
         },
         None => sel,
     }
@@ -889,6 +913,60 @@ mod tests {
             (1, "flint-plugin", "flint")
         );
         assert_eq!(p.targets["aarch64-apple-darwin"].bytes, 10);
+    }
+
+    /// The two entries one `ds4-plugin` binary is listed under, one per
+    /// dialect it serves, as the release job prints them. A fixture only: the
+    /// shipped `engines.json` gets them once a release exists.
+    fn ds4_plugins_json(targets: &str) -> String {
+        let entry = |id: &str| {
+            format!(
+                r#"{{"version":1,"binary":"ds4-plugin","syntax_id":"{id}","targets":{{{targets}}}}}"#
+            )
+        };
+        format!(
+            r#"{{"version":2,"plugins":{{"ds4-deepseek":{},"ds4-qwen":{}}}}}"#,
+            entry("dsml41"),
+            entry("qwen")
+        )
+    }
+
+    #[test]
+    fn the_two_ds4_plugin_entries_parse_and_share_one_binary() {
+        let target = format!(
+            r#""aarch64-apple-darwin":{{"url":"https://h/d","bytes":10,"sha256":"{}"}}"#,
+            sha('a')
+        );
+        let mut w = Vec::new();
+        let c = parse(&ds4_plugins_json(&target), Layer::Published, &mut w).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        for (name, id) in [("ds4-deepseek", "dsml41"), ("ds4-qwen", "qwen")] {
+            let p = &c.plugins[name];
+            assert_eq!((p.name.as_str(), p.version), (name, 1));
+            assert_eq!(
+                (p.binary.as_str(), p.syntax_id.as_str()),
+                ("ds4-plugin", id)
+            );
+            assert_eq!(p.targets["aarch64-apple-darwin"].sha256, sha('a'));
+            assert_eq!(p.targets.len(), 1, "{name}: one build, macOS arm64");
+        }
+        // A bad hash drops each entry, each with a warning naming it.
+        let bad = target.replace(&sha('a'), &"A".repeat(64));
+        let mut w = Vec::new();
+        let c = parse(&ds4_plugins_json(&bad), Layer::Published, &mut w).unwrap();
+        assert!(c.plugins.is_empty(), "{:?}", c.plugins);
+        for name in ["ds4-deepseek", "ds4-qwen"] {
+            assert!(w.iter().any(|m| m.contains(name)), "{name}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_catalog_lists_no_ds4_plugin_yet() {
+        let c = compiled();
+        assert!(
+            c.plugins.values().all(|p| p.binary != "ds4-plugin"),
+            "added with the real URL and hash once a release exists"
+        );
     }
 
     #[test]
@@ -994,6 +1072,61 @@ mod tests {
             assert!(raw.get("vision").is_none());
         }
         assert_eq!(cat.default_name(), "ds4vision");
+    }
+
+    /// The C-engine engines name their dialect through `syntax` and carry no
+    /// `family`: a 7.0.x client reads any family other than `gemma` as
+    /// `DeepSeek` and never reads `syntax`, so this keeps its behaviour.
+    #[test]
+    fn the_c_engine_engines_carry_a_syntax_hint_and_no_family() {
+        let cat = compiled();
+        let root = std::env::temp_dir().join("plank-syntax-sel");
+        for (name, syntax) in [("ds4vision", "dsml"), ("ds41", "dsml41"), ("qwen", "qwen")] {
+            let raw: serde_json::Value =
+                serde_json::from_str(&cat.get(name).expect(name).raw).unwrap();
+            assert_eq!(raw["syntax"], syntax, "{name}");
+            assert!(raw.get("family").is_none(), "{name} must stay family-less");
+            let sel = resolve_in(&root, &cat, Choice::Named(name)).unwrap();
+            assert_eq!(sel.syntax.as_deref(), Some(syntax), "{name}");
+            assert_eq!(sel.family, None, "{name}");
+        }
+        // The native engines declare a family and no syntax hint.
+        for name in [
+            "gemma4-e4b",
+            "gemma4-12b",
+            "flint",
+            "inkling2",
+            "inkling2-fast",
+        ] {
+            let sel = resolve_in(&root, &cat, Choice::Named(name)).unwrap();
+            assert_eq!(sel.syntax, None, "{name}");
+        }
+        let raw: serde_json::Value = serde_json::from_str(COMPILED_IN).unwrap();
+        assert_eq!(raw["version"], 2, "the catalog version stays 2");
+    }
+
+    #[test]
+    fn an_unknown_syntax_hint_is_ignored() {
+        let root = std::env::temp_dir().join("plank-syntax-unknown");
+        for bad in [r#""dsml42""#, r#""""#, "7", "null", r#"["qwen"]"#] {
+            let text = one_engine(2, "e", "e", 1).replace(
+                r#""version":1,"main""#,
+                &format!(r#""version":1,"syntax":{bad},"main""#),
+            );
+            assert!(text.contains("\"syntax\""), "{text}");
+            let mut w = Vec::new();
+            let cat = parse(&text, Layer::Published, &mut w).expect("still parses");
+            let sel = resolve_in(&root, &cat, Choice::Named("e")).unwrap();
+            assert_eq!(sel.syntax, None, "{bad}");
+            assert_eq!(sel.family, None, "{bad}");
+        }
+        let text = one_engine(2, "e", "e", 1).replace(
+            r#""version":1,"main""#,
+            r#""version":1,"syntax":"qwen","main""#,
+        );
+        let cat = parse(&text, Layer::Published, &mut Vec::new()).unwrap();
+        let sel = resolve_in(&root, &cat, Choice::Named("e")).unwrap();
+        assert_eq!(sel.syntax.as_deref(), Some("qwen"));
     }
 
     #[test]
@@ -1428,6 +1561,7 @@ mod tests {
             managed_main: false,
             urls: BTreeMap::new(),
             family: None,
+            syntax: None,
         }
     }
 
@@ -1441,6 +1575,11 @@ mod tests {
         let s = inherit_companions_in(&r, &c, &base, clone_selection(clone.clone()));
         assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
         assert_eq!(s.main, clone, "the patched clone stays the main");
+        assert_eq!(
+            s.syntax.as_deref(),
+            Some("dsml"),
+            "the dialect hint comes along"
+        );
         assert_eq!(s.mtp, Some(r.join("ds4vision.mtp.gguf")));
         assert_eq!(s.vision, Some(r.join("ds4vision.vision.gguf")));
         assert!(!s.managed_main, "the clone is never upgraded or downloaded");

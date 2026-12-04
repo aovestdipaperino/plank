@@ -6,6 +6,7 @@
       "version": 1,
       "released": "2026-09-04",
       "notes": "DeepSeek V4 Flash Vision-Experimental",
+      "syntax": "dsml",
       "main": {
         "name": "DeepSeek-V4-Flash-Vision-Exp-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8.gguf",
         "url": "https://huggingface.co/antirez/deepseek-v4-gguf/resolve/main/DeepSeek-V4-Flash-Vision-Exp-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8.gguf",
@@ -29,6 +30,7 @@
       "version": 1,
       "released": "2026-09-28",
       "notes": "DeepSeek V4.1 Flash Q2",
+      "syntax": "dsml41",
       "main": {
         "name": "DeepSeek-V4.1-Flash-Q2.gguf",
         "url": "https://huggingface.co/antirez/deepseek-v4.1-flash-gguf/resolve/main/DeepSeek-V4.1-Flash-Q2.gguf",
@@ -46,6 +48,7 @@
       "version": 2,
       "released": "2026-09-14",
       "notes": "Qwen3.8-Flash-Next Q4; n-grams and MTP inside the main GGUF",
+      "syntax": "qwen",
       "main": {
         "name": "Qwen3.8-Flash-Next-Q4.gguf",
         "url": "https://huggingface.co/antirez/qwen3.8-flash-next-gguf/resolve/main/Qwen3.8-Flash-Next-Q4.gguf",

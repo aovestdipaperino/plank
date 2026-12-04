@@ -4032,6 +4032,29 @@ C engine that cannot open it. This deliberately departs from the Inkling
 adapter spec, which asked for "version 2 to 3": the rule above wins, and the
 release notes should say the catalog version did not move.
 
+## The ds4 catalog engines gained a `syntax` hint without a version bump
+
+`ds4vision`, `ds41` and `qwen` now carry `"syntax": "dsml"`, `"dsml41"` and
+`"qwen"`, the tool-call dialect their checkpoints speak (the C's shape names
+"DeepSeek V4 Flash Vision Experimental", "DeepSeek V4.1 Flash" and "Qwen3.8
+Flash Next", through `ToolSyntax::for_model_name`). Without it the managed
+ds4 plugin route could not pick a plugin entry for an engine not downloaded
+yet, so the first launch of a fresh ds41 or qwen ran in-process.
+
+`family` was the obvious slot and is the wrong one. 7.0.x clients read any
+`family` other than `gemma` as a DeepSeek engine, and today's `family`
+already decides the transcript extension, the fit rules and the native
+routing (an unknown value means "needs a newer plank"). A new key that old
+clients never read changes nothing for them, and nothing for the new
+client's `family` paths either: `selection_family` still resolves an
+undownloaded ds41 to `Ds4`, so its transcript extension is what it was.
+
+The hint is only a forecast. `ds4plugin::route_syntax` uses it only while
+the file is absent; once the file is on disk its header wins and a mismatch
+is not an error (the handshake then checks the file's dialect). An unknown
+value is dropped at selection and the engine behaves as hintless. The
+catalog `version` stays 2, for the reason in the section above.
+
 
 ## Inkling behind `NativeEngine`
 

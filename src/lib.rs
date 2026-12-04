@@ -68,6 +68,7 @@ pub mod ds4engine {
 /// gated `ds4engine` drives it.
 #[cfg(ds4_engine)]
 pub mod ds4web;
+pub mod ds4plugin;
 pub mod dump;
 pub use trace_stream::dsml;
 pub mod editor;
@@ -158,6 +159,7 @@ pub mod platform;
 pub mod pluginengine {
     pub use engine_client::*;
 }
+pub mod pluginroute;
 pub mod plugins;
 pub mod prefix;
 pub mod profile;

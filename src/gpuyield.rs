@@ -408,12 +408,61 @@ pub enum Snapshot {
 }
 
 impl Snapshot {
+    /// Captures `engine`'s KV for the cycle under `dir`, or `None` when it
+    /// has none to give.
+    ///
+    /// An engine in this process hands its KV over through `get_kv` and
+    /// [`store`](Self::store), as it always has. One whose KV lives in another
+    /// process ([`Engine::saves_kv_by_path`], an engine plugin) writes the file
+    /// itself through `kv_save_to`, so the multi-GiB state never crosses its
+    /// pipe; there is no in-memory fallback for it, and a failed save is a
+    /// rebuild from the transcript.
+    pub fn take(engine: &mut dyn Engine, dir: &Path) -> Option<Self> {
+        if !engine.saves_kv_by_path() {
+            return engine.get_kv().map(|kv| Self::store(kv, dir));
+        }
+        let signature = nonce();
+        let path = snapshot_path(dir, &signature);
+        if let Ok(true) = engine.kv_save_to(&path, &signature) {
+            return Some(Self::Disk { path, signature });
+        }
+        // Nothing to save, or the far side failed partway.
+        let _ = std::fs::remove_file(&path);
+        None
+    }
+
+    /// Restores the snapshot into `engine`, removing its file either way:
+    /// through `kv_load_from` for an engine that
+    /// [saves its KV by path](Engine::saves_kv_by_path), else through
+    /// [`load`](Self::load) and `set_kv`.
+    ///
+    /// # Errors
+    /// The file did not read back under its signature, or the engine refused
+    /// the KV.
+    pub fn restore_into(self, engine: &mut dyn Engine) -> Result<(), String> {
+        match self {
+            Self::Disk { path, signature } if engine.saves_kv_by_path() => {
+                let loaded = engine.kv_load_from(&path, &signature);
+                let _ = std::fs::remove_file(&path);
+                match loaded {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err(format!("snapshot {} did not read back", path.display())),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            other => {
+                let cache = other.load()?;
+                engine.set_kv(&cache).map_err(|e| e.to_string())
+            }
+        }
+    }
+
     /// Persists `cache` to a fresh file under `dir`, falling back to keeping
     /// it in memory.
     #[must_use]
     pub fn store(cache: crate::kvcache::KVCache, dir: &Path) -> Self {
         let signature = nonce();
-        let path = dir.join(format!("plank-gpu-yield-{signature}.kv"));
+        let path = snapshot_path(dir, &signature);
         match cache.persist(&path, &signature) {
             Ok(()) => Self::Disk { path, signature },
             Err(_) => Self::Memory(cache),
@@ -442,6 +491,11 @@ impl Snapshot {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+/// The file a snapshot signed with `signature` is written to under `dir`.
+fn snapshot_path(dir: &Path, signature: &str) -> PathBuf {
+    dir.join(format!("plank-gpu-yield-{signature}.kv"))
 }
 
 /// A signature no other snapshot shares: pid, a process-wide counter and the
@@ -848,5 +902,140 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.to_string(), "model unloaded");
+    }
+
+    /// An engine that logs which KV path the cycle took: `by_path` stands
+    /// for an engine plugin, whose `kv_save_to` writes the file itself.
+    #[derive(Debug)]
+    struct KvPaths {
+        by_path: bool,
+        save_fails: bool,
+        log: Vec<String>,
+    }
+
+    impl KvPaths {
+        fn new(by_path: bool) -> Self {
+            Self {
+                by_path,
+                save_fails: false,
+                log: Vec::new(),
+            }
+        }
+    }
+
+    fn sample_kv() -> crate::kvcache::KVCache {
+        crate::kvcache::KVCache::new(vec![7, 9], crate::ds4tokens::TokenTranscript::new())
+    }
+
+    impl Engine for KvPaths {
+        fn generate(
+            &mut self,
+            _prompt: Prompt<'_>,
+            _opts: &GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn model_name(&self) -> String {
+            "kv".into()
+        }
+        fn saves_kv_by_path(&self) -> bool {
+            self.by_path
+        }
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            self.log.push("get_kv".into());
+            Some(sample_kv())
+        }
+        fn set_kv(&mut self, cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
+            self.log.push(format!("set_kv:{:?}", cache.kv()));
+            Ok(())
+        }
+        fn kv_save_to(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+            self.log.push("kv_save_to".into());
+            if self.save_fails {
+                return Err(EngineError::new("disk full"));
+            }
+            sample_kv()
+                .persist(path, signature)
+                .map_err(|e| EngineError::new(e.to_string()))?;
+            Ok(true)
+        }
+        fn kv_load_from(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+            let cache = crate::kvcache::KVCache::from_file(path, signature);
+            self.log.push(format!(
+                "kv_load_from:{:?}",
+                cache.as_ref().map(crate::kvcache::KVCache::kv)
+            ));
+            Ok(cache.is_some())
+        }
+    }
+
+    fn kv_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("plank-gpuyield-{tag}-{}", nonce()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn snapshot_files(dir: &Path) -> usize {
+        std::fs::read_dir(dir).map_or(0, |d| d.flatten().count())
+    }
+
+    #[test]
+    fn a_plugin_engine_s_kv_goes_out_and_back_by_path_never_through_the_pipe() {
+        let dir = kv_dir("by-path");
+        let mut first = KvPaths::new(true);
+        let snap = Snapshot::take(&mut first, &dir).expect("saved");
+        assert!(matches!(snap, Snapshot::Disk { .. }));
+        assert_eq!(first.log, ["kv_save_to"]);
+        assert_eq!(snapshot_files(&dir), 1);
+        let mut second = KvPaths::new(true);
+        snap.restore_into(&mut second).unwrap();
+        assert_eq!(second.log, ["kv_load_from:Some([7, 9])"]);
+        assert_eq!(snapshot_files(&dir), 0, "the file goes once restored");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_in_process_engine_keeps_get_kv_and_set_kv() {
+        let dir = kv_dir("in-process");
+        let mut first = KvPaths::new(false);
+        let snap = Snapshot::take(&mut first, &dir).expect("saved");
+        assert_eq!(first.log, ["get_kv"]);
+        let mut second = KvPaths::new(false);
+        snap.restore_into(&mut second).unwrap();
+        assert_eq!(second.log, ["set_kv:[7, 9]"]);
+        assert_eq!(snapshot_files(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_by_path_is_no_snapshot_and_never_falls_back_to_get_kv() {
+        let dir = kv_dir("save-fails");
+        let mut first = KvPaths::new(true);
+        first.save_fails = true;
+        assert!(Snapshot::take(&mut first, &dir).is_none());
+        assert_eq!(first.log, ["kv_save_to"]);
+        assert_eq!(snapshot_files(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_by_path_snapshot_that_does_not_read_back_is_an_error_and_is_removed() {
+        let dir = kv_dir("miss");
+        let path = snapshot_path(&dir, "sig");
+        std::fs::write(&path, b"not a kv file").unwrap();
+        let snap = Snapshot::Disk {
+            path,
+            signature: "sig".into(),
+        };
+        let err = snap.restore_into(&mut KvPaths::new(true)).unwrap_err();
+        assert!(err.contains("did not read back"), "{err}");
+        assert_eq!(snapshot_files(&dir), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

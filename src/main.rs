@@ -1090,7 +1090,6 @@ static ENGINE_HOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static LAUNCH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// [`LAUNCH_DIR`], or the current directory before `main` has recorded it.
-#[cfg(feature = "flint")]
 fn launch_dir() -> std::path::PathBuf {
     LAUNCH_DIR
         .get()
@@ -1487,7 +1486,6 @@ fn acquire_model_lock() -> Result<(), String> {
 ///
 /// # Errors
 /// Returns an explanatory message when the machine cannot hold the model.
-#[cfg(ds4_engine)]
 fn require_min_ram(
     backend: plank::ffi::Ds4Backend,
     tuning: &plank::config::EngineTuning,
@@ -1518,7 +1516,6 @@ fn require_min_ram(
 ///
 /// # Errors
 /// When the core cannot run the backend asked for ([`plank::ffi::check_backend`]).
-#[cfg(ds4_engine)]
 fn ds4_backend(
     choice: Option<plank::config::Backend>,
     tuning: &plank::config::EngineTuning,
@@ -1734,7 +1731,6 @@ fn make_fake_engine(cfg: &AgentConfig) -> Box<dyn Engine> {
 /// gave one, else the configured default capped at the window the model file
 /// declares ([`plank::gguf::default_ctx_size`]), so Qwen3.8 opens at its
 /// native 262144 tokens rather than past it without `YaRN`.
-#[cfg(ds4_engine)]
 fn ds4_ctx_size(cfg: &AgentConfig, model: &std::path::Path) -> i32 {
     if cfg.ctx_size_explicit {
         return cfg.generation.ctx_size;
@@ -1763,10 +1759,14 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
         return Err(refusal);
     }
+    // The ds4 plugin route (`PLANK_DS4_PLUGIN`, or `PLANK_ENGINE_PLUGINS=1`),
+    // in both cfgs: on a build without the C engine it is the only ds4 engine
+    // there is. `None` is the in-process path below, exactly as without it.
+    if let Some(plugin) = ds4_engine_on_route(cfg) {
+        return plugin;
+    }
     #[cfg(ds4_engine)]
     {
-        use plank::ds4engine::Ds4Engine;
-
         // A backend the core was not built for is refused before anything
         // else, downloads included.
         let backend = ds4_backend(cfg.backend, &cfg.engine)?;
@@ -1784,118 +1784,166 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
         // model when it is not present.
         let model = cfg.model_path.clone().expect("resolved by parse_config");
         let sel = cfg.selection.as_ref().expect("resolved by parse_config");
-        // Install anything a previous run downloaded and verified, then decide
-        // whether to start a new background download. Must precede
-        // `ensure_model`, so a staged upgrade is in place before the engine
-        // maps the file. Never fatal.
-        plank::download::check_manifest_at_startup(sel);
-        // Mirrors the background downloader's state into the status bar. Cheap
-        // and idempotent: it does nothing at all when no download is running.
-        plank::downloader::spawn_watcher();
-        plank::download::ensure_model(sel)?;
-        // The vision encoder sits beside the main model and is fetched on
-        // demand when the model can use it (the pinned Vision-Exp checkpoint);
-        // any other DeepSeek checkpoint runs text-only.
-        // Speculation is on by default; without `--mtp-model` a DeepSeek run
-        // takes its companion from the selected engine's `mtp` role and
-        // fetches it on demand (`--mtp-off` skips that). A run with no such
-        // companion — a bare `--model PATH` or a `.ggd` on no managed base,
-        // or an engine that declares none — has speculation turned off
-        // instead of failing to open. Kept local rather than written back
-        // into `cfg`: only the engine open needs it. A Qwen model skips both side artifacts, since it opens
-        // neither.
-        let mut tuning = cfg.engine.clone();
-        let ctx_size = ds4_ctx_size(cfg, &model);
-        if place_on_gpus {
-            tuning.gpu_vram = Some("auto".to_string());
-        }
-        plank::download::ensure_side_artifacts(sel, ctx_size, backend, &mut tuning)?;
-        eprintln!("plank: loading model {}...", model.display());
-        // Render the C engine's noisy startup log in place on one row.
-        let replacer = plank::stderrline::StderrLineReplacer::start();
-        let opened = (|| {
-            let first = match Ds4Engine::open(
-                &model,
-                backend,
-                ctx_size,
-                cfg.n_threads,
-                cfg.power_percent,
-                &tuning,
-            ) {
-                Ok(engine) => return Ok((engine, tuning.clone())),
-                Err(e) => e.to_string(),
-            };
-            // The C refuses to open a checkpoint at all when the DSpark draft
-            // model does not match it. When plank picked that companion itself,
-            // retry once (never in a loop) rather than making the user discover
-            // `--mtp-off`; a companion the user named is never dropped (see
-            // `EngineTuning::without_auto_companion`).
-            let Some(solo) = tuning.without_auto_companion() else {
-                return Err(first);
-            };
-            eprintln!(
-                "note: speculative decoding disabled (the DSpark draft model is not compatible with this checkpoint)"
-            );
-            Ds4Engine::open(
-                &model,
-                backend,
-                ctx_size,
-                cfg.n_threads,
-                cfg.power_percent,
-                &solo,
-            )
-            .map(|engine| (engine, solo))
-            // Report the original failure, with the retry's as context: the
-            // retry only rules the companion out, it does not diagnose a
-            // corrupt model.
-            .map_err(|second| {
-                format!(
-                    "{first}\n(retried without the DSpark draft model, which also failed: {second})"
-                )
-            })
-        })();
-        drop(replacer);
-        let (engine, opened_with) = opened?;
-        eprintln!(
-            "plank: model ready: {} ({}){}",
-            engine.model_name(),
-            backend.label(),
-            cfg.model_delta
-                .as_ref()
-                .map_or_else(String::new, |d| format!(" ({})", d.describe()))
-        );
-        let reopen_path = model;
-        let (n_threads, power) = (cfg.n_threads, cfg.power_percent);
-        let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
-            // Everything the C would `exit` on, checked here first so it is an
-            // error instead: a file gone or unreadable since startup is an
-            // `exit(1)` inside `model_open`, and a contended lock inside
-            // `ds4_engine_open` is an `exit(2)` (another plank may have
-            // started while this one had the model unloaded).
-            let mut files = vec![("model", reopen_path.as_path())];
-            if let Some(p) = &opened_with.mtp_path {
-                files.push(("DSpark draft model", p.as_path()));
-            }
-            if let Some(p) = &opened_with.vision_path {
-                files.push(("vision encoder", p.as_path()));
-            }
-            plank::gpuyield::check_model_files(files)?;
-            acquire_model_lock()?;
-            Ds4Engine::open(
-                &reopen_path,
-                backend,
-                ctx_size,
-                n_threads,
-                power,
-                &opened_with,
-            )
-            .map(|engine| Box::new(engine) as Box<dyn Engine>)
-            .map_err(|e| e.to_string())
-        });
-        Ok((Box::new(engine), Some(reopen)))
+        ensure_ds4_downloads(sel)?;
+        let (ctx_size, tuning) = ds4_open_tuning(cfg, sel, &model, backend, place_on_gpus)?;
+        open_ds4_in_process(cfg, model, backend, ctx_size, &tuning)
     }
     #[cfg(not(ds4_engine))]
     make_echo_engine(cfg)
+}
+
+/// Installs anything a previous run downloaded and verified, starts the
+/// download watcher, and offers the model when it is not present: the ds4
+/// open's downloads, shared by the in-process engine and the plugin route.
+///
+/// # Errors
+/// The model is absent and cannot be fetched.
+fn ensure_ds4_downloads(sel: &plank::engines::Selection) -> Result<(), String> {
+    // Install anything a previous run downloaded and verified, then decide
+    // whether to start a new background download. Must precede
+    // `ensure_model`, so a staged upgrade is in place before the engine
+    // maps the file. Never fatal.
+    plank::download::check_manifest_at_startup(sel);
+    // Mirrors the background downloader's state into the status bar. Cheap
+    // and idempotent: it does nothing at all when no download is running.
+    plank::downloader::spawn_watcher();
+    plank::download::ensure_model(sel)
+}
+
+/// The window and the finished tuning a ds4 open runs with, decided in the
+/// core whichever process opens the model: the companions (fetched on
+/// demand), SSD streaming and GPU placement.
+///
+/// # Errors
+/// A companion download fails.
+fn ds4_open_tuning(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: &std::path::Path,
+    backend: plank::ffi::Ds4Backend,
+    place_on_gpus: bool,
+) -> Result<(i32, plank::config::EngineTuning), String> {
+    // The vision encoder sits beside the main model and is fetched on
+    // demand when the model can use it (the pinned Vision-Exp checkpoint);
+    // any other DeepSeek checkpoint runs text-only.
+    // Speculation is on by default; without `--mtp-model` a DeepSeek run
+    // takes its companion from the selected engine's `mtp` role and
+    // fetches it on demand (`--mtp-off` skips that). A run with no such
+    // companion — a bare `--model PATH` or a `.ggd` on no managed base,
+    // or an engine that declares none — has speculation turned off
+    // instead of failing to open. Kept local rather than written back
+    // into `cfg`: only the engine open needs it. A Qwen model skips both side artifacts, since it opens
+    // neither.
+    let mut tuning = cfg.engine.clone();
+    let ctx_size = ds4_ctx_size(cfg, model);
+    if place_on_gpus {
+        tuning.gpu_vram = Some("auto".to_string());
+    }
+    plank::download::ensure_side_artifacts(sel, ctx_size, backend, &mut tuning)?;
+    Ok((ctx_size, tuning))
+}
+
+/// Opens `model` on the ds4 C engine in this process, with the window and
+/// tuning [`ds4_open_tuning`] decided, and the factory that reopens it after
+/// a GPU yield. The caller holds no lock: [`acquire_model_lock`] has already
+/// probed it.
+///
+/// # Errors
+/// The engine refuses to open, after one retry without a `DSpark` companion
+/// plank chose itself.
+#[cfg(ds4_engine)]
+fn open_ds4_in_process(
+    cfg: &AgentConfig,
+    model: std::path::PathBuf,
+    backend: plank::ffi::Ds4Backend,
+    ctx_size: i32,
+    tuning: &plank::config::EngineTuning,
+) -> Result<LocalEngine, String> {
+    use plank::ds4engine::Ds4Engine;
+
+    eprintln!("plank: loading model {}...", model.display());
+    // Render the C engine's noisy startup log in place on one row.
+    let replacer = plank::stderrline::StderrLineReplacer::start();
+    let opened = (|| {
+        let first = match Ds4Engine::open(
+            &model,
+            backend,
+            ctx_size,
+            cfg.n_threads,
+            cfg.power_percent,
+            tuning,
+        ) {
+            Ok(engine) => return Ok((engine, tuning.clone())),
+            Err(e) => e.to_string(),
+        };
+        // The C refuses to open a checkpoint at all when the DSpark draft
+        // model does not match it. When plank picked that companion itself,
+        // retry once (never in a loop) rather than making the user discover
+        // `--mtp-off`; a companion the user named is never dropped (see
+        // `EngineTuning::without_auto_companion`).
+        let Some(solo) = tuning.without_auto_companion() else {
+            return Err(first);
+        };
+        eprintln!(
+            "note: speculative decoding disabled (the DSpark draft model is not compatible with this checkpoint)"
+        );
+        Ds4Engine::open(
+            &model,
+            backend,
+            ctx_size,
+            cfg.n_threads,
+            cfg.power_percent,
+            &solo,
+        )
+        .map(|engine| (engine, solo))
+        // Report the original failure, with the retry's as context: the
+        // retry only rules the companion out, it does not diagnose a
+        // corrupt model.
+        .map_err(|second| {
+            format!(
+                "{first}\n(retried without the DSpark draft model, which also failed: {second})"
+            )
+        })
+    })();
+    drop(replacer);
+    let (engine, opened_with) = opened?;
+    eprintln!(
+        "plank: model ready: {} ({}){}",
+        engine.model_name(),
+        backend.label(),
+        cfg.model_delta
+            .as_ref()
+            .map_or_else(String::new, |d| format!(" ({})", d.describe()))
+    );
+    let reopen_path = model;
+    let (n_threads, power) = (cfg.n_threads, cfg.power_percent);
+    let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
+        // Everything the C would `exit` on, checked here first so it is an
+        // error instead: a file gone or unreadable since startup is an
+        // `exit(1)` inside `model_open`, and a contended lock inside
+        // `ds4_engine_open` is an `exit(2)` (another plank may have
+        // started while this one had the model unloaded).
+        let mut files = vec![("model", reopen_path.as_path())];
+        if let Some(p) = &opened_with.mtp_path {
+            files.push(("DSpark draft model", p.as_path()));
+        }
+        if let Some(p) = &opened_with.vision_path {
+            files.push(("vision encoder", p.as_path()));
+        }
+        plank::gpuyield::check_model_files(files)?;
+        acquire_model_lock()?;
+        Ds4Engine::open(
+            &reopen_path,
+            backend,
+            ctx_size,
+            n_threads,
+            power,
+            &opened_with,
+        )
+        .map(|engine| Box::new(engine) as Box<dyn Engine>)
+        .map_err(|e| e.to_string())
+    });
+    Ok((Box::new(engine), Some(reopen)))
 }
 
 /// The echo stub, on a build without the ds4 engine. A named model is refused
@@ -1962,75 +2010,7 @@ fn route_native_with(
             },
         ),
         #[cfg(feature = "flint")]
-        plank::gguf::ModelFamily::Flint => {
-            let managed =
-                std::env::var("PLANK_ENGINE_PLUGINS").is_ok_and(|v| managed_plugins_enabled(&v));
-            let home = plank::home::plank_home();
-            let home_known = plank::home::plank_home_opt().is_some();
-            let entry = managed
-                .then(|| flint_plugin_entry(&plank::engines::load(&mut Vec::new())))
-                .flatten();
-            let resolved = entry
-                .as_ref()
-                .map(|e| plank::engineplugin::resolve_in(&home, e));
-            Some(
-                match flint_route(
-                    std::env::var_os("PLANK_FLINT_PLUGIN").as_deref(),
-                    managed,
-                    ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
-                    &std::env::args().skip(1).collect::<Vec<_>>(),
-                    &launch_dir(),
-                    resolved,
-                    home_known,
-                ) {
-                    FlintRoute::Plugin(plugin) => flint_spawn_or_fall_back(
-                        spawn_flint_plugin(cfg, sel, &model, &plugin, None),
-                        std::env::var_os("PLANK_FLINT_PLUGIN").is_none_or(|v| v.is_empty()),
-                        || make_flint_engine(cfg, sel, model),
-                    ),
-                    FlintRoute::Ignored(plugin) => {
-                        eprintln!(
-                            "plank: PLANK_FLINT_PLUGIN ignored: {} is not a file; running Flint in-process",
-                            plugin.display()
-                        );
-                        make_flint_engine(cfg, sel, model)
-                    }
-                    FlintRoute::Managed => {
-                        let ready = entry
-                            .as_ref()
-                            .ok_or_else(|| "no plugin entry".to_owned())
-                            .and_then(|e| {
-                                plank::engineplugin::ensure_ready_in(
-                                    &home,
-                                    e,
-                                    &plank::engineplugin::UreqFetch,
-                                    &mut |q| {
-                                        ask_plugin_trust(
-                                            q,
-                                            std::io::stdin().is_terminal(),
-                                            &mut std::io::stdin().lock(),
-                                            &mut std::io::stdout(),
-                                            &mut std::io::stderr(),
-                                        )
-                                    },
-                                )
-                            });
-                        let spawned = ready.and_then(|p| {
-                            let check = managed_check(home.clone(), entry.clone());
-                            spawn_flint_plugin(cfg, sel, &model, &p, Some(check))
-                        });
-                        flint_spawn_or_fall_back(spawned, true, || {
-                            make_flint_engine(cfg, sel, model)
-                        })
-                    }
-                    FlintRoute::Unavailable(reason) => {
-                        eprintln!("{}", flint_plugin_fallback_line(&reason));
-                        make_flint_engine(cfg, sel, model)
-                    }
-                    FlintRoute::InProcess => make_flint_engine(cfg, sel, model),
-                },
-            )
-        }
+        plank::gguf::ModelFamily::Flint => Some(flint_engine_on_route(cfg, sel, model)),
         #[cfg(all(feature = "inkling", target_os = "macos"))]
         plank::gguf::ModelFamily::Inkling => Some(inkling(cfg, sel, model)),
         // The feature is a default, so this arm is what Linux and Windows
@@ -2107,6 +2087,370 @@ fn spawn_engine_host(
     Ok((Box::new(engine), None))
 }
 
+/// Runs a `DeepSeek` or Qwen model in `ds4-plugin` when the route
+/// [`plank::pluginroute::route_by_syntax`] picks says so: the binary
+/// `PLANK_DS4_PLUGIN` names, or the managed plugin (`PLANK_ENGINE_PLUGINS=1`)
+/// of the catalog entry serving the model's dialect, installed and trusted
+/// first. `None` is the in-process path, exactly as without the route; with
+/// neither variable set nothing is read, the catalog included.
+///
+/// Without the C engine there is nothing in-process to fall back to: a
+/// route that ran no plugin still gets `None` (the echo stub, as before),
+/// but a failure once the plugin route was taken is the error.
+fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
+    use plank::pluginroute::{DS4, Route};
+    let managed = std::env::var("PLANK_ENGINE_PLUGINS")
+        .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v));
+    let env_plugin = std::env::var_os(DS4.env_var);
+    let explicit = explicit_plugin(env_plugin.as_deref());
+    if !managed && !explicit {
+        return None;
+    }
+    let model = cfg.model_path.clone()?;
+    let sel = cfg.selection.as_ref()?;
+    // The dialect selects the catalog entry: the file's own once it is on
+    // disk, else the catalog's `syntax` hint; with neither the managed route
+    // runs in-process.
+    let syntax = plank::ds4plugin::route_syntax(&model, sel.syntax.as_deref())
+        .map(trace_stream::syntax::ToolSyntax::id);
+    let home = plank::home::plank_home();
+    let entry = managed
+        .then(|| {
+            let catalog = plank::engines::load(&mut Vec::new());
+            syntax.and_then(|id| {
+                plank::pluginroute::entry_for(
+                    &DS4,
+                    id,
+                    &catalog,
+                    plank::engineplugin::current_target(),
+                )
+            })
+        })
+        .flatten();
+    let resolved = entry
+        .as_ref()
+        .map(|e| plank::engineplugin::resolve_in(&home, e));
+    let route = plank::pluginroute::route_by_syntax(
+        &DS4,
+        syntax,
+        env_plugin.as_deref(),
+        managed,
+        ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+        &launch_dir(),
+        resolved,
+        plank::home::plank_home_opt().is_some(),
+    );
+    match &route {
+        Route::Plugin(_) | Route::Managed => {}
+        Route::Ignored(plugin) => {
+            eprintln!("{}", ds4_ignored_line(plugin));
+            return None;
+        }
+        Route::Unavailable(reason) => {
+            eprintln!("{}", ds4_unavailable_line(reason));
+            return None;
+        }
+        Route::InProcess => return None,
+    }
+    // Refused here as the in-process open would refuse it.
+    let backend = match ds4_backend(cfg.backend, &cfg.engine) {
+        Ok(backend) => backend,
+        Err(e) => return Some(Err(e)),
+    };
+    // Checked before anything is installed or downloaded: the plugin never
+    // sees `--cpu`/`--cuda` and would open on Metal anyway.
+    if let Some(why) = plank::ds4plugin::backend_refusal(backend) {
+        return if explicit {
+            Some(Err(why))
+        } else {
+            ds4_managed_unusable(&why)
+        };
+    }
+    // The RAM floor too, before a plugin is downloaded or trusted for a
+    // machine that cannot hold the model.
+    let place_on_gpus = match require_min_ram(backend, &cfg.engine) {
+        Ok(place) => place,
+        Err(e) => return Some(Err(e)),
+    };
+    let plugin = match route {
+        Route::Plugin(plugin) => plugin,
+        _ => match ensure_managed_ready(&home, entry.as_ref()) {
+            Ok(plugin) => plugin,
+            Err(reason) => return ds4_managed_unusable(&reason),
+        },
+    };
+    // The managed binary is re-verified before every start, the first
+    // included; the one the user named is theirs.
+    let check = route_check(explicit, home, entry);
+    Some(ds4_on_plugin(
+        cfg,
+        sel,
+        &model,
+        (backend, place_on_gpus),
+        &plugin,
+        check,
+        explicit,
+    ))
+}
+
+/// The line for a ds4 managed route that cannot be used
+/// ([`plank::pluginroute::fallback_line`]); without the C engine nothing
+/// runs in-process, so it says only why.
+fn ds4_unavailable_line(reason: &str) -> String {
+    if cfg!(ds4_engine) {
+        plank::pluginroute::fallback_line(&plank::pluginroute::DS4, reason)
+    } else {
+        format!(
+            "plank: {} plugin unavailable: {reason}",
+            plank::pluginroute::DS4.name
+        )
+    }
+}
+
+/// The line for a `PLANK_DS4_PLUGIN` naming no file
+/// ([`plank::pluginroute::ignored_line`]), likewise without its in-process
+/// clause on a build without the C engine.
+fn ds4_ignored_line(path: &std::path::Path) -> String {
+    if cfg!(ds4_engine) {
+        plank::pluginroute::ignored_line(&plank::pluginroute::DS4, path)
+    } else {
+        format!(
+            "plank: {} ignored: {} is not a file",
+            plank::pluginroute::DS4.env_var,
+            path.display()
+        )
+    }
+}
+
+/// A managed ds4 plugin that cannot run, found before the core prepared
+/// anything: with the C engine, one line and the in-process path (`None`);
+/// without it, the error.
+fn ds4_managed_unusable(reason: &str) -> Option<Result<LocalEngine, String>> {
+    if cfg!(ds4_engine) {
+        eprintln!("{}", ds4_unavailable_line(reason));
+        None
+    } else {
+        Some(Err(format!(
+            "{} plugin: {reason}",
+            plank::pluginroute::DS4.name
+        )))
+    }
+}
+
+/// Opens `model` in the ds4 plugin at `plugin` on `backend` (already
+/// checked to be Metal). The core keeps every decision that needs the
+/// machine or a download, in the in-process order: the RAM floor, the model and
+/// companion downloads, the window and the finished tuning, which the
+/// plugin gets whole through `--tuning-json`. The model lock is the
+/// plugin's to probe (it exits with status 3 and its stderr names the
+/// holder). A failure on the managed route (`!explicit`) falls back to the
+/// in-process engine with what was already decided, after the lock probe
+/// the C needs; on the explicit route, or without the C engine, it is the
+/// error.
+///
+/// # Errors
+/// As above.
+fn ds4_on_plugin(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: &std::path::Path,
+    (backend, place_on_gpus): (plank::ffi::Ds4Backend, bool),
+    plugin: &std::path::Path,
+    check: Option<ManagedCheck>,
+    explicit: bool,
+) -> Result<LocalEngine, String> {
+    use plank::pluginroute::DS4;
+    ensure_ds4_downloads(sel)?;
+    let (ctx_size, tuning) = ds4_open_tuning(cfg, sel, model, backend, place_on_gpus)?;
+    // The dialect the plugin must report at the handshake, read from the
+    // file now that it is on disk.
+    let syntax = plank::ds4plugin::syntax_for_family(selection_family(sel, model))
+        .unwrap_or(trace_stream::syntax::ToolSyntax::Dsml);
+    let started = plank::ds4plugin::ds4_plugin_args(
+        model,
+        ctx_size,
+        cfg.n_threads,
+        cfg.power_percent,
+        &tuning,
+    )
+    .and_then(|args| {
+        start_ds4_plugin(model, plugin, args.clone(), check.clone(), syntax.id())
+            .map(|engine| (engine, args))
+    });
+    let spawned = started.map(|(engine, args)| {
+        eprintln!(
+            "plank: model ready: {} ({} plugin){}",
+            engine.model_name(),
+            DS4.name,
+            cfg.model_delta
+                .as_ref()
+                .map_or_else(String::new, |d| format!(" ({})", d.describe()))
+        );
+        // A GPU yield drops the engine, which waits for the plugin to exit
+        // and so frees Metal and the model lock; this starts it again.
+        let reopen = ds4_plugin_reopen(model, plugin, args, check, syntax.id(), &tuning);
+        (Box::new(engine) as Box<dyn Engine>, Some(reopen))
+    });
+    // Without the C engine every failure is the error, whichever route.
+    spawn_or_fall_back(&DS4, spawned, !explicit && cfg!(ds4_engine), || {
+        #[cfg(ds4_engine)]
+        {
+            // The lock probe the plugin route skipped, which the C needs.
+            acquire_model_lock()?;
+            open_ds4_in_process(cfg, model.to_path_buf(), backend, ctx_size, &tuning)
+        }
+        #[cfg(not(ds4_engine))]
+        unreachable!("no in-process ds4 engine to fall back to")
+    })
+}
+
+/// Starts the ds4 plugin through [`start_plugin`]. What the plugin writes
+/// to the host log from here on is its own: on a failed start its last
+/// lines (the model lock's refusal, say) join the error.
+///
+/// # Errors
+/// As [`start_plugin`].
+fn start_ds4_plugin(
+    model: &std::path::Path,
+    plugin: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+    check: Option<ManagedCheck>,
+    syntax: &str,
+) -> Result<plank::pluginengine::PluginEngine, String> {
+    let log = plank::home::plank_home().join(plank::pluginengine::ENGINE_HOST_LOG);
+    let start = std::fs::metadata(&log).map_or(0, |m| m.len());
+    start_plugin(&plank::pluginroute::DS4, model, plugin, args, check, syntax)
+        .map_err(|e| with_log_tail(e, &log, start))
+}
+
+/// The GPU-yield reopen of the ds4 plugin route: the plugin at `plugin`
+/// started again with the launch's `args` (the finished tuning included)
+/// and handshake dialect, after the checks [`plugin_reopen`] runs over the
+/// model and the companions `tuning` names, as the in-process reopen checks
+/// them. A failure leaves the cycle's placeholder; it never falls back
+/// in-process, which would need the model lock this route left to the
+/// plugin.
+fn ds4_plugin_reopen(
+    model: &std::path::Path,
+    plugin: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+    check: Option<ManagedCheck>,
+    syntax: &'static str,
+    tuning: &plank::config::EngineTuning,
+) -> plank::gpuyield::ReopenFn {
+    let mut files = vec![("model", model.to_path_buf())];
+    if let Some(p) = &tuning.mtp_path {
+        files.push(("DSpark draft model", p.clone()));
+    }
+    if let Some(p) = &tuning.vision_path {
+        files.push(("vision encoder", p.clone()));
+    }
+    let (model, plugin) = (model.to_path_buf(), plugin.to_path_buf());
+    let start_check = check.clone();
+    plugin_reopen(&plank::pluginroute::DS4, check, files, move || {
+        start_ds4_plugin(&model, &plugin, args.clone(), start_check.clone(), syntax)
+            .map(|engine| Box::new(engine) as Box<dyn Engine>)
+    })
+}
+
+/// A [`plank::gpuyield::ReopenFn`] for `family`'s plugin: `check` (the
+/// managed route's hash and trust re-verification) first, then
+/// [`plank::gpuyield::check_model_files`] over `files`, then `start`, which
+/// re-runs `check` before its exec as every plugin start does. A failed check
+/// starts nothing.
+fn plugin_reopen(
+    family: &'static plank::pluginroute::PluginFamily,
+    check: Option<ManagedCheck>,
+    files: Vec<(&'static str, std::path::PathBuf)>,
+    mut start: impl FnMut() -> Result<Box<dyn Engine>, String> + Send + 'static,
+) -> plank::gpuyield::ReopenFn {
+    Box::new(move || {
+        if let Some(Err(why)) = check.as_ref().map(|c| c()) {
+            return Err(format!("{} plugin not started: {why}", family.name));
+        }
+        plank::gpuyield::check_model_files(files.iter().map(|(role, p)| (*role, p.as_path())))?;
+        start()
+    })
+}
+
+/// Opens a Flint model on the route [`plank::pluginroute::route`] picks:
+/// in this process, in the plugin `PLANK_FLINT_PLUGIN` names, or in the
+/// managed plugin (`PLANK_ENGINE_PLUGINS=1`), installed and trusted first.
+///
+/// # Errors
+/// As [`spawn_flint_plugin`] on the explicit route, else as
+/// [`make_flint_engine`].
+#[cfg(feature = "flint")]
+fn flint_engine_on_route(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: std::path::PathBuf,
+) -> Result<LocalEngine, String> {
+    use plank::pluginroute::{FLINT, Route};
+    let managed = std::env::var("PLANK_ENGINE_PLUGINS")
+        .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v));
+    let home = plank::home::plank_home();
+    let home_known = plank::home::plank_home_opt().is_some();
+    let entry = managed
+        .then(|| {
+            plank::pluginroute::entry_for(
+                &FLINT,
+                trace_stream::syntax::ToolSyntax::Flint.id(),
+                &plank::engines::load(&mut Vec::new()),
+                plank::engineplugin::current_target(),
+            )
+        })
+        .flatten();
+    let resolved = entry
+        .as_ref()
+        .map(|e| plank::engineplugin::resolve_in(&home, e));
+    let env_plugin = std::env::var_os(FLINT.env_var);
+    let explicit = explicit_plugin(env_plugin.as_deref());
+    match plank::pluginroute::route(
+        &FLINT,
+        env_plugin.as_deref(),
+        managed,
+        ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
+        &std::env::args().skip(1).collect::<Vec<_>>(),
+        &launch_dir(),
+        resolved,
+        home_known,
+    ) {
+        // The variable's binary is the user's; a plugin the managed
+        // resolver found ready is re-verified before every exec.
+        Route::Plugin(plugin) => spawn_or_fall_back(
+            &FLINT,
+            spawn_flint_plugin(
+                cfg,
+                sel,
+                &model,
+                &plugin,
+                route_check(explicit, home, entry),
+            ),
+            !explicit,
+            || make_flint_engine(cfg, sel, model),
+        ),
+        Route::Ignored(plugin) => {
+            eprintln!("{}", plank::pluginroute::ignored_line(&FLINT, &plugin));
+            make_flint_engine(cfg, sel, model)
+        }
+        Route::Managed => {
+            let ready = ensure_managed_ready(&home, entry.as_ref());
+            let spawned = ready.and_then(|p| {
+                let check = managed_check(home.clone(), entry.clone());
+                spawn_flint_plugin(cfg, sel, &model, &p, Some(check))
+            });
+            spawn_or_fall_back(&FLINT, spawned, true, || make_flint_engine(cfg, sel, model))
+        }
+        Route::Unavailable(reason) => {
+            eprintln!("{}", plank::pluginroute::fallback_line(&FLINT, &reason));
+            make_flint_engine(cfg, sel, model)
+        }
+        Route::InProcess => make_flint_engine(cfg, sel, model),
+    }
+}
+
 /// Loads a Flint model on [`plank::flintengine::FlintEngine`].
 ///
 /// # Errors
@@ -2120,160 +2464,63 @@ fn make_flint_engine(
     make_native_engine::<plank::flintengine::FlintFamily>(cfg, sel, model)
 }
 
-/// Where a Flint launch runs its engine.
-#[cfg(feature = "flint")]
-#[derive(Debug, PartialEq, Eq)]
-enum FlintRoute {
-    /// In this process, on [`make_flint_engine`].
-    InProcess,
-    /// In this process too: `PLANK_FLINT_PLUGIN` names no existing file.
-    Ignored(std::path::PathBuf),
-    /// In the `flint-plugin` binary `PLANK_FLINT_PLUGIN` names, or the
-    /// managed one already installed and trusted.
-    Plugin(std::path::PathBuf),
-    /// In the managed plugin (`PLANK_ENGINE_PLUGINS=1`), which still has to
-    /// be installed or trusted: the caller runs `ensure_ready_in`.
-    Managed,
-    /// In this process, because the managed plugin cannot be used: the
-    /// reason is printed as one line.
-    Unavailable(String),
-}
-
-/// Whether a Flint launch runs its engine in the plugin binary `var`
-/// (`PLANK_FLINT_PLUGIN`) names: only when it names an existing file, never
-/// inside a `plank --engine-host` (a host must not spawn another host), and
-/// never for `plank serve`, which stays on the in-process engine. `args` is
-/// this launch's, without `argv[0]`.
-///
-/// A relative value, a bare name included, is a path from `launch_dir`
-/// (the directory plank was launched from, [`LAUNCH_DIR`]), and the route
-/// carries it absolute: checked against the current directory it would
-/// break after `--chdir` or `--worktree`, and a bare name handed to the
-/// spawn would be looked up on `PATH`, running a binary the check never saw.
-#[cfg(feature = "flint")]
-fn flint_plugin_routing(
-    var: Option<&std::ffi::OsStr>,
-    hosting: bool,
-    args: &[String],
-    launch_dir: &std::path::Path,
-) -> FlintRoute {
-    if hosting || args.first().map(String::as_str) == Some("serve") {
-        return FlintRoute::InProcess;
-    }
-    match var {
-        None => FlintRoute::InProcess,
-        Some(v) if v.is_empty() => FlintRoute::InProcess,
-        Some(v) => {
-            let joined = launch_dir.join(v);
-            // `absolute` drops `.` components; it fails only on an empty path.
-            let path = std::path::absolute(&joined).unwrap_or(joined);
-            if path.is_file() {
-                FlintRoute::Plugin(path)
-            } else {
-                FlintRoute::Ignored(path)
-            }
-        }
-    }
-}
-
 /// Adds the engine-plugin notes to the menu rows, only under
-/// `PLANK_ENGINE_PLUGINS=1`; otherwise the rows stay as they are.
+/// `PLANK_ENGINE_PLUGINS=1`; otherwise the rows stay as they are. The
+/// `DeepSeek` and Qwen engines carry no `family` hint, so their ds4 plugin
+/// entry is chosen by their dialect: the file's on disk, else the catalog's
+/// `syntax` hint.
 fn annotate_menu_plugins(
     rows: &mut [plank::enginefit::EngineRow],
     catalog: &plank::engines::Catalog,
     caps: plank::enginefit::BuildCaps,
     root: &std::path::Path,
 ) {
-    if std::env::var("PLANK_ENGINE_PLUGINS").is_ok_and(|v| managed_plugins_enabled(&v)) {
-        plank::enginefit::annotate_plugins(
+    if std::env::var("PLANK_ENGINE_PLUGINS")
+        .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v))
+    {
+        plank::enginefit::annotate_plugins_with(
             rows,
             catalog,
             caps,
             plank::engineplugin::current_target(),
             &|e| plank::engineplugin::resolve_in(root, e),
+            // A C-engine engine's dialect, from its file once it is on disk,
+            // else from its catalog `syntax` hint: the same one the launch
+            // route selects the ds4 plugin entry by.
+            &|name| {
+                plank::engines::resolve_in(root, catalog, plank::engines::Choice::Named(name))
+                    .ok()
+                    .and_then(|sel| {
+                        plank::ds4plugin::route_syntax(&sel.main, sel.syntax.as_deref())
+                    })
+                    .map(trace_stream::syntax::ToolSyntax::id)
+            },
         );
     }
 }
 
-/// Whether `PLANK_ENGINE_PLUGINS` turns the managed plugin route on: only
-/// the exact value `1`.
-fn managed_plugins_enabled(var: &str) -> bool {
-    var == "1"
-}
-
-/// The catalog's Flint plugin when it has a build for this machine.
-#[cfg(feature = "flint")]
-fn flint_plugin_entry(catalog: &plank::engines::Catalog) -> Option<plank::engines::PluginEntry> {
-    let target = plank::engineplugin::current_target();
-    catalog
-        .plugins
-        .values()
-        .find(|p| p.syntax_id == "flint" && p.targets.contains_key(target))
-        .cloned()
-}
-
-/// [`flint_plugin_routing`] plus the managed route. `PLANK_FLINT_PLUGIN`
-/// (`env_plugin`) keeps priority, and a host or `plank serve` never routes.
-/// Otherwise, with `managed_enabled`, `resolved` (the catalog plugin's
-/// [`Launch`](plank::engineplugin::Launch), `None` when the catalog has no
-/// entry or target for this machine) picks the route.
-#[cfg(feature = "flint")]
-fn flint_route(
-    env_plugin: Option<&std::ffi::OsStr>,
-    managed_enabled: bool,
-    host_mode: bool,
-    args: &[String],
-    launch_dir: &std::path::Path,
-    resolved: Option<plank::engineplugin::Launch>,
-    home_known: bool,
-) -> FlintRoute {
-    use plank::engineplugin::Launch;
-    let route = flint_plugin_routing(env_plugin, host_mode, args, launch_dir);
-    let skipped = host_mode || args.first().map(String::as_str) == Some("serve");
-    if !managed_enabled || skipped || env_plugin.is_some_and(|v| !v.is_empty()) {
-        return route;
-    }
-    // Without `HOME` the plank home is `./.plank`, a path relative to
-    // wherever the launch happens to run: a plugin installed, trusted and
-    // executed from there would be whatever that directory holds.
-    if !home_known {
-        return FlintRoute::Unavailable("HOME is not set".to_owned());
-    }
-    match resolved {
-        Some(Launch::Ready(path)) => FlintRoute::Plugin(path),
-        Some(Launch::NeedsInstall | Launch::NeedsTrust { .. }) => FlintRoute::Managed,
-        None => FlintRoute::Unavailable("no flint plugin for this platform".to_owned()),
-    }
-}
-
-/// `spawned` as is for the explicit `PLANK_FLINT_PLUGIN` route (the user
-/// named that binary, so its failure is an error); on the managed route a
-/// failure prints the fallback line and runs `in_process` instead.
-#[cfg(feature = "flint")]
-fn flint_spawn_or_fall_back(
+/// `spawned` as is for the explicit route through `family`'s variable
+/// (`PLANK_FLINT_PLUGIN`; the user named that binary, so its failure is an
+/// error); on the managed route a failure prints the fallback line and runs
+/// `in_process` instead.
+fn spawn_or_fall_back(
+    family: &plank::pluginroute::PluginFamily,
     spawned: Result<LocalEngine, String>,
     managed: bool,
     in_process: impl FnOnce() -> Result<LocalEngine, String>,
 ) -> Result<LocalEngine, String> {
     match spawned {
         Err(reason) if managed => {
-            eprintln!("{}", flint_plugin_fallback_line(&reason));
+            eprintln!("{}", plank::pluginroute::fallback_line(family, &reason));
             in_process()
         }
         other => other,
     }
 }
 
-/// The one line printed when the managed plugin cannot be used.
-#[cfg(feature = "flint")]
-fn flint_plugin_fallback_line(reason: &str) -> String {
-    format!("plank: flint plugin unavailable: {reason}; running Flint in-process")
-}
-
 /// A plain `[y/N]` on `question`, the plain REPL's shape for a trust offer:
 /// off a terminal it declines without reading. `err` takes the decline line
 /// so it never lands in machine-read stdout.
-#[cfg(feature = "flint")]
 fn ask_plugin_trust(
     question: &str,
     is_terminal: bool,
@@ -2333,8 +2580,7 @@ fn flint_plugin_args(
 ///
 /// # Errors
 /// The log cannot be opened.
-#[cfg(feature = "flint")]
-fn flint_plugin_command_in(
+fn plugin_command_in(
     home: &std::path::Path,
     plugin: &std::path::Path,
     args: Vec<std::ffi::OsString>,
@@ -2354,16 +2600,15 @@ fn flint_plugin_command_in(
 /// still match its install record and the catalog, and that hash must still
 /// be trusted. The launch-time check can be stale by a model download or a
 /// crash hours later, and another plank may have replaced the file since.
-#[cfg(feature = "flint")]
-type ManagedCheck = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Shared, because a GPU-yield reopen starts the plugin again with it.
+type ManagedCheck = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// The [`ManagedCheck`] for `entry` under `home`.
-#[cfg(feature = "flint")]
 fn managed_check(
     home: std::path::PathBuf,
     entry: Option<plank::engines::PluginEntry>,
 ) -> ManagedCheck {
-    Box::new(move || {
+    std::sync::Arc::new(move || {
         entry.as_ref().map_or_else(
             || Err("no plugin entry".to_owned()),
             |e| verify_managed_in(&home, e),
@@ -2371,9 +2616,27 @@ fn managed_check(
     })
 }
 
+/// Whether `var` (a family's `PLANK_*_PLUGIN`) names a binary: set and not
+/// empty. Only then is a [`plank::pluginroute::Route::Plugin`] the user's own
+/// choice; otherwise it came from the managed resolver (`Launch::Ready`).
+fn explicit_plugin(var: Option<&std::ffi::OsStr>) -> bool {
+    var.is_some_and(|v| !v.is_empty())
+}
+
+/// The check a plugin start runs before every exec: none for the binary the
+/// user named (`explicit`), else the managed re-verification of `entry`
+/// under `home`, whether the plugin was installed just now or was already
+/// ready at launch.
+fn route_check(
+    explicit: bool,
+    home: std::path::PathBuf,
+    entry: Option<plank::engines::PluginEntry>,
+) -> Option<ManagedCheck> {
+    (!explicit).then(|| managed_check(home, entry))
+}
+
 /// [`ManagedCheck`]'s body: `Ok` only for an installed, intact, trusted
 /// plugin.
-#[cfg(feature = "flint")]
 fn verify_managed_in(
     home: &std::path::Path,
     entry: &plank::engines::PluginEntry,
@@ -2387,11 +2650,11 @@ fn verify_managed_in(
     }
 }
 
-/// The [`SpawnFn`](plank::pluginengine::SpawnFn) for `plugin`: `check` (the
-/// managed route's re-verification) runs before every start, and its
-/// failure starts nothing and says so on one stderr line.
-#[cfg(feature = "flint")]
-fn flint_spawn_fn(
+/// The [`SpawnFn`](plank::pluginengine::SpawnFn) for `family`'s `plugin`:
+/// `check` (the managed route's re-verification) runs before every start,
+/// and its failure starts nothing and says so on one stderr line.
+fn plugin_spawn_fn(
+    family: &'static plank::pluginroute::PluginFamily,
     home: std::path::PathBuf,
     plugin: std::path::PathBuf,
     args: Vec<std::ffi::OsString>,
@@ -2399,15 +2662,96 @@ fn flint_spawn_fn(
 ) -> plank::pluginengine::SpawnFn {
     Box::new(move || {
         if let Some(Err(why)) = check.as_ref().map(|c| c()) {
-            eprintln!("plank: flint plugin not started: {why}");
+            eprintln!("plank: {} plugin not started: {why}", family.name);
             return Err(plank::engine::EngineError::new(format!(
-                "flint plugin not started: {why}"
+                "{} plugin not started: {why}",
+                family.name
             )));
         }
-        let cmd = flint_plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
+        let cmd = plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
             plank::engine::EngineError::new(format!("cannot open the host log: {e}"))
         })?;
         plank::pluginengine::Link::from_command(cmd)
+    })
+}
+
+/// Starts `family`'s plugin binary `plugin` with `args` on `model`, driven
+/// through [`plank::pluginengine::PluginEngine`], which replaces it once per
+/// crash (posting the note through [`plank::enginenote::post`]) and checks
+/// the handshake reports `syntax`. Its stderr goes to the host log under
+/// the plank home. `check` (the managed route only) runs before every
+/// start, the first included.
+///
+/// # Errors
+/// The log cannot be opened, or the plugin fails to start or to complete
+/// the handshake.
+fn start_plugin(
+    family: &'static plank::pluginroute::PluginFamily,
+    model: &std::path::Path,
+    plugin: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+    check: Option<ManagedCheck>,
+    syntax: &str,
+) -> Result<plank::pluginengine::PluginEngine, String> {
+    let home = plank::home::plank_home();
+    let log_path = home.join(plank::pluginengine::ENGINE_HOST_LOG);
+    // Opened once up front so an unwritable log is refused by name before
+    // anything starts; each (re)spawn opens it again for its own stderr.
+    plugin_command_in(&home, plugin, args.clone())
+        .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
+    eprintln!(
+        "plank: loading model {} in {} (log: {})...",
+        model.display(),
+        plugin.display(),
+        log_path.display()
+    );
+    let spawn = plugin_spawn_fn(family, home.clone(), plugin.to_path_buf(), args, check);
+    let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
+    plank::pluginengine::PluginEngine::with_respawn(spawn, syntax, note)
+        .map_err(|e| format!("{} plugin: {e} (see {})", family.name, log_path.display()))
+}
+
+/// `error` followed by the last lines the plugin appended to `log` past
+/// byte `start` ([`plank::ds4plugin::stderr_tail`]), when it wrote any.
+fn with_log_tail(error: String, log: &std::path::Path, start: u64) -> String {
+    use std::io::{Read as _, Seek as _};
+    // At most the last 64 KiB past `start`: a tail, not the whole load log.
+    const WINDOW: u64 = 64 << 10;
+    let mut appended = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(log) {
+        let end = f.metadata().map_or(start, |m| m.len());
+        let from = start.max(end.saturating_sub(WINDOW));
+        if f.seek(std::io::SeekFrom::Start(from)).is_ok() {
+            let _ = f.take(WINDOW).read_to_end(&mut appended);
+        }
+    }
+    let tail = plank::ds4plugin::stderr_tail(&String::from_utf8_lossy(&appended), 3);
+    if tail.is_empty() {
+        error
+    } else {
+        format!("{error}\n{tail}")
+    }
+}
+
+/// Installs and trusts the managed plugin `entry` under `home` when it
+/// needs it (`engineplugin::ensure_ready_in`), asking the plain `[y/N]` of
+/// [`ask_plugin_trust`] on the terminal, and returns the binary to run.
+///
+/// # Errors
+/// No entry, or the download, the hash check or the trust fails.
+fn ensure_managed_ready(
+    home: &std::path::Path,
+    entry: Option<&plank::engines::PluginEntry>,
+) -> Result<std::path::PathBuf, String> {
+    let entry = entry.ok_or_else(|| "no plugin entry".to_owned())?;
+    plank::engineplugin::ensure_ready_in(home, entry, &plank::engineplugin::UreqFetch, &mut |q| {
+        ask_plugin_trust(
+            q,
+            std::io::stdin().is_terminal(),
+            &mut std::io::stdin().lock(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        )
     })
 }
 
@@ -2434,28 +2778,18 @@ fn spawn_flint_plugin(
     plugin: &std::path::Path,
     check: Option<ManagedCheck>,
 ) -> Result<LocalEngine, String> {
+    use plank::pluginroute::FLINT;
     let args = flint_plugin_args(model, cfg)?;
     plank::download::check_manifest_at_startup(sel);
     plank::downloader::spawn_watcher();
     plank::download::ensure_model(sel)?;
-    let home = plank::home::plank_home();
-    let log_path = home.join(plank::pluginengine::ENGINE_HOST_LOG);
-    // Opened once up front so an unwritable log is refused by name before
-    // anything starts; each (re)spawn opens it again for its own stderr.
-    flint_plugin_command_in(&home, plugin, args.clone())
-        .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
-    eprintln!(
-        "plank: loading model {} in {} (log: {})...",
-        model.display(),
-        plugin.display(),
-        log_path.display()
-    );
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
-    let spawn = flint_spawn_fn(home.clone(), plugin.to_path_buf(), args, check);
-    let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
-    let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax.id(), note)
-        .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
-    eprintln!("plank: model ready: {} (flint plugin)", engine.model_name());
+    let engine = start_plugin(&FLINT, model, plugin, args, check, syntax.id())?;
+    eprintln!(
+        "plank: model ready: {} ({} plugin)",
+        engine.model_name(),
+        FLINT.name
+    );
     Ok((Box::new(engine), None))
 }
 
@@ -2966,253 +3300,205 @@ mod tests {
         assert_eq!(engine_host_args(std::iter::empty()), ["--engine-host"]);
     }
 
-    /// The directory these tests run from, standing for the launch one.
-    #[cfg(feature = "flint")]
-    fn here() -> std::path::PathBuf {
-        std::env::current_dir().unwrap()
-    }
+    mod managed_ds4 {
+        use super::*;
+        use plank::pluginroute::DS4;
 
-    /// A fresh scratch directory under the temp dir.
-    #[cfg(feature = "flint")]
-    fn flint_plugin_scratch(tag: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("plank-flint-plugin-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+        #[test]
+        fn a_ds4_spawn_failure_falls_back_only_when_managed() {
+            let engine = || Ok((Box::new(EchoEngine::new(64)) as Box<dyn Engine>, None));
+            let ran = std::cell::Cell::new(0);
+            let fallback = || {
+                ran.set(ran.get() + 1);
+                engine()
+            };
+            assert!(spawn_or_fall_back(&DS4, Err("boom".into()), true, fallback).is_ok());
+            assert_eq!(ran.get(), 1);
+            // `PLANK_DS4_PLUGIN` named the binary: its failure is the error.
+            let err = spawn_or_fall_back(&DS4, Err("boom".into()), false, fallback).err();
+            assert_eq!(err.as_deref(), Some("boom"));
+            assert_eq!(ran.get(), 1);
+        }
 
-    #[cfg(feature = "flint")]
-    #[test]
-    fn a_relative_plank_flint_plugin_resolves_against_the_launch_directory() {
-        let launch = flint_plugin_scratch("relative");
-        std::fs::create_dir_all(launch.join("bin")).unwrap();
-        std::fs::write(launch.join("bin").join("fp"), b"").unwrap();
-        std::fs::write(launch.join("fp-bare"), b"").unwrap();
-        let args = ["-m".to_string(), "flint".to_string()];
-        // Neither file is in the directory the tests run from, so only the
-        // launch directory can make them resolve.
-        assert_eq!(
-            flint_plugin_routing(Some("bin/fp".as_ref()), false, &args, &launch),
-            FlintRoute::Plugin(launch.join("bin").join("fp"))
-        );
-        assert_eq!(
-            flint_plugin_routing(Some("./bin/fp".as_ref()), false, &args, &launch),
-            FlintRoute::Plugin(launch.join("bin").join("fp"))
-        );
-        // A bare name is a file in the launch directory, not a PATH lookup.
-        assert_eq!(
-            flint_plugin_routing(Some("fp-bare".as_ref()), false, &args, &launch),
-            FlintRoute::Plugin(launch.join("fp-bare"))
-        );
-        let _ = std::fs::remove_dir_all(&launch);
-    }
+        fn counting_check(
+            calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            pass: bool,
+        ) -> ManagedCheck {
+            let calls = calls.clone();
+            std::sync::Arc::new(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if pass {
+                    Ok(())
+                } else {
+                    Err("plugin ds4-qwen changed on disk since it was trusted".into())
+                }
+            })
+        }
 
-    #[cfg(feature = "flint")]
-    #[test]
-    fn a_bare_plank_flint_plugin_absent_from_the_launch_directory_is_ignored() {
-        let launch = flint_plugin_scratch("bare-launch");
-        // A directory standing for one on PATH, holding a file of that name:
-        // the spawn would find it there, so the gate must not route to it.
-        let on_path = flint_plugin_scratch("bare-path");
-        std::fs::write(on_path.join("fp-on-path"), b"").unwrap();
-        let args = ["-m".to_string(), "flint".to_string()];
-        assert_eq!(
-            flint_plugin_routing(Some("fp-on-path".as_ref()), false, &args, &launch),
-            FlintRoute::Ignored(launch.join("fp-on-path"))
-        );
-        let _ = std::fs::remove_dir_all(&launch);
-        let _ = std::fs::remove_dir_all(&on_path);
-    }
+        fn reopen_scratch(tag: &str) -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("plank-ds4-reopen-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("model.gguf"), b"m").unwrap();
+            dir
+        }
 
-    #[cfg(feature = "flint")]
-    #[test]
-    fn plank_flint_plugin_routes_only_to_an_existing_file() {
-        let launch = ["-m".to_string(), "flint".to_string()];
-        // The test binary itself: a file that certainly exists.
-        let exe = std::env::current_exe().unwrap();
-        assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &launch, &here()),
-            FlintRoute::Plugin(exe.clone())
-        );
-        assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &[], &here()),
-            FlintRoute::Plugin(exe.clone())
-        );
-        let missing = std::env::temp_dir().join(format!(
-            "plank-no-flint-plugin-{}/flint-plugin",
-            std::process::id()
-        ));
-        assert_eq!(
-            flint_plugin_routing(Some(missing.as_os_str()), false, &launch, &here()),
-            FlintRoute::Ignored(missing)
-        );
-        // A directory is no binary to run.
-        let dir = std::env::temp_dir();
-        assert_eq!(
-            flint_plugin_routing(Some(dir.as_os_str()), false, &launch, &here()),
-            FlintRoute::Ignored(dir)
-        );
-    }
+        #[test]
+        fn a_plugin_reopen_checks_trust_then_files_then_starts() {
+            use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+            let dir = reopen_scratch("order");
+            let model = dir.join("model.gguf");
+            let started = std::sync::Arc::new(AtomicUsize::new(0));
+            let start = |started: &std::sync::Arc<AtomicUsize>| {
+                let started = started.clone();
+                move || {
+                    started.fetch_add(1, SeqCst);
+                    Ok(Box::new(EchoEngine::new(64)) as Box<dyn Engine>)
+                }
+            };
+            // A failed check starts nothing, whatever the files.
+            let checks = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut reopen = plugin_reopen(
+                &DS4,
+                Some(counting_check(&checks, false)),
+                vec![("model", model.clone())],
+                start(&started),
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.starts_with("ds4 plugin not started: "), "{err}");
+            assert!(err.contains("changed on disk"), "{err}");
+            assert_eq!(started.load(SeqCst), 0);
+            // A companion gone since the launch is named by its role.
+            let draft = dir.join("draft.gguf");
+            let mut reopen = plugin_reopen(
+                &DS4,
+                Some(counting_check(&checks, true)),
+                vec![
+                    ("model", model.clone()),
+                    ("DSpark draft model", draft.clone()),
+                ],
+                start(&started),
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.contains("DSpark draft model"), "{err}");
+            assert!(err.contains(&draft.display().to_string()), "{err}");
+            assert_eq!(started.load(SeqCst), 0);
+            // Every file there and trusted: each reopen checks again, then starts.
+            std::fs::write(&draft, b"d").unwrap();
+            let before = checks.load(SeqCst);
+            assert!(reopen().is_ok());
+            assert!(reopen().is_ok());
+            assert_eq!(started.load(SeqCst), 2);
+            assert_eq!(checks.load(SeqCst), before + 2);
+            // The explicit route has no check: files, then the start.
+            let mut unchecked = plugin_reopen(&DS4, None, vec![("model", model)], start(&started));
+            assert!(unchecked().is_ok());
+            assert_eq!(started.load(SeqCst), 3);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
-    #[cfg(feature = "flint")]
-    #[test]
-    fn an_unset_or_empty_plank_flint_plugin_keeps_flint_in_process() {
-        let launch = ["-m".to_string(), "flint".to_string()];
-        assert_eq!(
-            flint_plugin_routing(None, false, &launch, &here()),
-            FlintRoute::InProcess
-        );
-        assert_eq!(
-            flint_plugin_routing(Some(std::ffi::OsStr::new("")), false, &launch, &here()),
-            FlintRoute::InProcess
-        );
-    }
+        #[test]
+        fn the_ds4_reopen_checks_the_companions_the_tuning_sent() {
+            let dir = reopen_scratch("companions");
+            let model = dir.join("model.gguf");
+            let tuning = plank::config::EngineTuning {
+                vision_path: Some(dir.join("vision.gguf")),
+                ..plank::config::EngineTuning::default()
+            };
+            // The plugin path does not exist: reaching the start would fail
+            // differently, so this error proves the start never ran.
+            let mut reopen = ds4_plugin_reopen(
+                &model,
+                &dir.join("no-plugin"),
+                Vec::new(),
+                None,
+                "qwen",
+                &tuning,
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.starts_with("the vision encoder file"), "{err}");
+            let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut reopen = ds4_plugin_reopen(
+                &model,
+                &dir.join("no-plugin"),
+                Vec::new(),
+                Some(counting_check(&checks, false)),
+                "qwen",
+                &tuning,
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.starts_with("ds4 plugin not started: "), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
 
-    #[cfg(feature = "flint")]
-    #[test]
-    fn an_engine_host_ignores_plank_flint_plugin() {
-        let launch = ["-m".to_string(), "flint".to_string()];
-        let exe = std::env::current_exe().unwrap();
-        // A host inherits the variable; it must serve its own engine, never
-        // spawn another host behind it.
-        assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), true, &launch, &here()),
-            FlintRoute::InProcess
-        );
-        let missing = std::env::temp_dir().join("plank-no-flint-plugin-host");
-        assert_eq!(
-            flint_plugin_routing(Some(missing.as_os_str()), true, &launch, &here()),
-            FlintRoute::InProcess
-        );
-    }
+        #[test]
+        fn a_failed_start_shows_what_the_plugin_wrote_to_the_log() {
+            let log =
+                std::env::temp_dir().join(format!("plank-ds4-log-tail-{}.log", std::process::id()));
+            std::fs::write(&log, "an earlier plugin's line\n").unwrap();
+            let start = std::fs::metadata(&log).unwrap().len();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(
+                f,
+                "ds4-plugin: another plank (ds4) instance is already running (PID 7)."
+            )
+            .unwrap();
+            assert_eq!(
+                with_log_tail("ds4 plugin: engine plugin exited".into(), &log, start),
+                "ds4 plugin: engine plugin exited\n\
+                 ds4-plugin: another plank (ds4) instance is already running (PID 7)."
+            );
+            // Nothing new, or no log at all: the error alone.
+            let end = std::fs::metadata(&log).unwrap().len();
+            assert_eq!(with_log_tail("e".into(), &log, end), "e");
+            std::fs::remove_file(&log).ok();
+            assert_eq!(with_log_tail("e".into(), &log, 0), "e");
+        }
 
-    #[cfg(feature = "flint")]
-    #[test]
-    fn plank_serve_stays_off_the_flint_plugin_route() {
-        let exe = std::env::current_exe().unwrap();
-        let serve = ["serve".to_string(), "-m".to_string(), "flint".to_string()];
-        assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &serve, &here()),
-            FlintRoute::InProcess
-        );
-        // Only the subcommand position counts: a model named "serve" routes.
-        let named = ["-m".to_string(), "serve".to_string()];
-        assert_eq!(
-            flint_plugin_routing(Some(exe.as_os_str()), false, &named, &here()),
-            FlintRoute::Plugin(exe)
-        );
+        #[test]
+        fn the_ds4_lines_claim_an_in_process_engine_only_when_built() {
+            let unavailable = ds4_unavailable_line("no ds4 plugin serves dsml models");
+            let ignored = ds4_ignored_line(std::path::Path::new("/x/d"));
+            if cfg!(ds4_engine) {
+                assert_eq!(
+                    unavailable,
+                    plank::pluginroute::fallback_line(&DS4, "no ds4 plugin serves dsml models")
+                );
+                assert_eq!(
+                    ignored,
+                    plank::pluginroute::ignored_line(&DS4, std::path::Path::new("/x/d"))
+                );
+            } else {
+                assert_eq!(
+                    unavailable,
+                    "plank: ds4 plugin unavailable: no ds4 plugin serves dsml models"
+                );
+                assert_eq!(
+                    ignored,
+                    "plank: PLANK_DS4_PLUGIN ignored: /x/d is not a file"
+                );
+            }
+        }
+
+        #[test]
+        fn an_unusable_managed_plugin_is_an_error_only_without_the_c_engine() {
+            let got = ds4_managed_unusable("plugin ds4-qwen not trusted");
+            if cfg!(ds4_engine) {
+                assert!(got.is_none(), "the in-process path runs");
+            } else {
+                assert_eq!(
+                    got.and_then(Result::err).as_deref(),
+                    Some("ds4 plugin: plugin ds4-qwen not trusted")
+                );
+            }
+        }
     }
 
     #[cfg(feature = "flint")]
     mod managed_flint {
         use super::*;
-        use plank::engineplugin::Launch;
-
-        fn route(
-            env: Option<&std::ffi::OsStr>,
-            managed: bool,
-            hosting: bool,
-            args: &[String],
-            resolved: Option<Launch>,
-        ) -> FlintRoute {
-            flint_route(env, managed, hosting, args, &here(), resolved, true)
-        }
-
-        #[test]
-        fn the_managed_route_refuses_without_a_home() {
-            let ready = Some(Launch::Ready(std::path::PathBuf::from("/p/flint-plugin")));
-            assert_eq!(
-                flint_route(None, true, false, &[], &here(), ready.clone(), false),
-                FlintRoute::Unavailable("HOME is not set".to_owned())
-            );
-            // The explicit variable and the skipped modes do not need a home.
-            assert_eq!(
-                flint_route(None, true, true, &[], &here(), ready, false),
-                FlintRoute::InProcess
-            );
-        }
-
-        #[test]
-        fn the_managed_route_is_off_unless_enabled() {
-            for l in [
-                Some(Launch::Ready("/p".into())),
-                Some(Launch::NeedsInstall),
-                None,
-            ] {
-                assert_eq!(route(None, false, false, &[], l), FlintRoute::InProcess);
-            }
-        }
-
-        #[test]
-        fn a_ready_plugin_runs_and_a_pending_one_is_resolved_by_the_caller() {
-            let ready = Launch::Ready("/p/flint-plugin".into());
-            assert_eq!(
-                route(None, true, false, &[], Some(ready)),
-                FlintRoute::Plugin("/p/flint-plugin".into())
-            );
-            assert_eq!(
-                route(None, true, false, &[], Some(Launch::NeedsInstall)),
-                FlintRoute::Managed
-            );
-            let trust = Launch::NeedsTrust {
-                sha256: "a".repeat(64),
-                previously_trusted: None,
-            };
-            assert_eq!(
-                route(None, true, false, &[], Some(trust)),
-                FlintRoute::Managed
-            );
-            // An empty variable is unset.
-            assert_eq!(
-                route(
-                    Some("".as_ref()),
-                    true,
-                    false,
-                    &[],
-                    Some(Launch::NeedsInstall)
-                ),
-                FlintRoute::Managed
-            );
-        }
-
-        #[test]
-        fn no_entry_or_target_falls_back_in_process_with_a_reason() {
-            let FlintRoute::Unavailable(reason) = route(None, true, false, &[], None) else {
-                panic!("expected a fallback");
-            };
-            assert_eq!(reason, "no flint plugin for this platform");
-        }
-
-        #[test]
-        fn plank_flint_plugin_keeps_priority_over_the_managed_route() {
-            let exe = std::env::current_exe().unwrap();
-            let ready = Some(Launch::Ready("/managed".into()));
-            assert_eq!(
-                route(Some(exe.as_os_str()), true, false, &[], ready.clone()),
-                FlintRoute::Plugin(exe)
-            );
-            let missing = std::env::temp_dir().join("plank-no-such-flint-plugin");
-            assert_eq!(
-                route(Some(missing.as_os_str()), true, false, &[], ready),
-                FlintRoute::Ignored(missing)
-            );
-        }
-
-        #[test]
-        fn host_mode_and_serve_never_route() {
-            let ready = Some(Launch::Ready("/managed".into()));
-            assert_eq!(
-                route(None, true, true, &[], ready.clone()),
-                FlintRoute::InProcess
-            );
-            assert_eq!(route(None, true, true, &[], None), FlintRoute::InProcess);
-            let serve = ["serve".to_string()];
-            assert_eq!(
-                route(None, true, false, &serve, ready),
-                FlintRoute::InProcess
-            );
-        }
+        use plank::pluginroute::FLINT;
 
         #[test]
         fn a_managed_spawn_failure_falls_back_but_an_explicit_one_errors() {
@@ -3222,41 +3508,13 @@ mod tests {
                 ran.set(ran.get() + 1);
                 engine()
             };
-            assert!(flint_spawn_or_fall_back(Err("boom".into()), true, fallback).is_ok());
+            assert!(spawn_or_fall_back(&FLINT, Err("boom".into()), true, fallback).is_ok());
             assert_eq!(ran.get(), 1);
-            let err = flint_spawn_or_fall_back(Err("boom".into()), false, fallback).err();
+            let err = spawn_or_fall_back(&FLINT, Err("boom".into()), false, fallback).err();
             assert_eq!(err.as_deref(), Some("boom"));
             assert_eq!(ran.get(), 1, "the explicit route must not fall back");
-            assert!(flint_spawn_or_fall_back(engine(), true, fallback).is_ok());
+            assert!(spawn_or_fall_back(&FLINT, engine(), true, fallback).is_ok());
             assert_eq!(ran.get(), 1, "a success never falls back");
-        }
-
-        #[test]
-        fn the_fallback_line_names_the_reason() {
-            assert_eq!(
-                flint_plugin_fallback_line("plugin flint not trusted"),
-                "plank: flint plugin unavailable: plugin flint not trusted; \
-                 running Flint in-process"
-            );
-        }
-
-        fn catalog_with(target: &str) -> plank::engines::Catalog {
-            let sha = "a".repeat(64);
-            let text = format!(
-                r#"{{"version":2,"plugins":{{"flint":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"{target}":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
-            );
-            plank::engines::parse(&text, plank::engines::Layer::Published, &mut Vec::new())
-                .expect("parses")
-        }
-
-        #[test]
-        fn the_flint_entry_needs_a_build_for_this_machine() {
-            let here = plank::engineplugin::current_target();
-            assert_eq!(
-                flint_plugin_entry(&catalog_with(here)).map(|e| e.name.clone()),
-                Some("flint".to_string())
-            );
-            assert!(flint_plugin_entry(&catalog_with("riscv64-unknown-none")).is_none());
         }
 
         struct Bytes(Vec<u8>);
@@ -3313,16 +3571,38 @@ mod tests {
         }
 
         #[test]
+        fn a_ready_managed_plugin_is_checked_but_a_named_one_is_not() {
+            use std::ffi::OsStr;
+            assert!(!explicit_plugin(None));
+            assert!(!explicit_plugin(Some(OsStr::new(""))));
+            assert!(explicit_plugin(Some(OsStr::new("/x/flint-plugin"))));
+            let (home, entry) = trusted_home("route-check", b"plugin ready bytes");
+            // The managed resolver's `Launch::Ready`: re-verified before
+            // every exec, like a plugin installed at this launch.
+            let check = route_check(false, home.clone(), Some(entry.clone()))
+                .expect("a managed plugin gets the check");
+            assert!(check().is_ok());
+            let path = plank::engineplugin::binary_path_in(&home, &entry);
+            std::fs::write(&path, b"swapped bytes").unwrap();
+            let err = check().unwrap_err();
+            assert!(err.contains("changed on disk"), "{err}");
+            // `PLANK_FLINT_PLUGIN` named the binary: it is the user's.
+            assert!(route_check(true, home.clone(), Some(entry)).is_none());
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        #[test]
         fn the_spawn_closure_runs_the_check_before_every_start_and_starts_nothing_on_failure() {
             let home =
                 std::env::temp_dir().join(format!("plank-main-spawn-{}", std::process::id()));
             let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let c2 = calls.clone();
-            let check: ManagedCheck = Box::new(move || {
+            let check: ManagedCheck = std::sync::Arc::new(move || {
                 c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err("plugin flint changed on disk since it was trusted".into())
             });
-            let spawn = flint_spawn_fn(
+            let spawn = plugin_spawn_fn(
+                &FLINT,
                 home.clone(),
                 home.join("never-run"),
                 Vec::new(),
@@ -3335,7 +3615,13 @@ mod tests {
             }
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
             // Without a check (the explicit route) the exec is attempted.
-            let unchecked = flint_spawn_fn(home.clone(), home.join("never-run"), Vec::new(), None);
+            let unchecked = plugin_spawn_fn(
+                &FLINT,
+                home.clone(),
+                home.join("never-run"),
+                Vec::new(),
+                None,
+            );
             let err = unchecked().unwrap_err().to_string();
             assert!(!err.contains("not started"), "{err}");
             let _ = std::fs::remove_dir_all(&home);
@@ -3421,7 +3707,7 @@ mod tests {
             std::ffi::OsString::from("m.gguf"),
             std::ffi::OsString::from("--cpu"),
         ];
-        let cmd = flint_plugin_command_in(&home, plugin, args).unwrap();
+        let cmd = plugin_command_in(&home, plugin, args).unwrap();
         assert_eq!(cmd.get_program(), plugin.as_os_str());
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["m.gguf", "--cpu"]);
         // The log is opened (created) under the given home, never the real one.
@@ -3694,6 +3980,7 @@ mod tests {
             managed_main: true,
             urls: std::collections::BTreeMap::new(),
             family: Some("flint".to_string()),
+            syntax: None,
         };
         assert_eq!(
             selection_family(&sel, &missing),
@@ -3724,6 +4011,7 @@ mod tests {
             managed_main: true,
             urls: std::collections::BTreeMap::new(),
             family: family.map(str::to_string),
+            syntax: None,
         }
     }
 

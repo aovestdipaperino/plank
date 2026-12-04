@@ -92,7 +92,9 @@ cuda = ["gemma", "gemma-engine/cuda", "native-engine/cuda"]
 
 [dependencies]
 trace-stream = { path = "crates/trace-stream" }
-engine-api = { path = "crates/engine-api" }
+# `serde` for `EngineTuning`, which the ds4 plugin route hands to
+# `ds4-plugin --tuning-json` (`ds4plugin::ds4_plugin_args`).
+engine-api = { path = "crates/engine-api", features = ["serde"] }
 # engine-host serves an in-process engine for the tests and the `--engine-host`
 # mode; engine-client is the `PluginEngine` that drives a plugin process.
 engine-host = { path = "crates/engine-host" }
