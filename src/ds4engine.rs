@@ -1014,7 +1014,7 @@ impl Ds4Model {
                 return Some((delta, spans));
             }
         };
-        crate::errlog::log_error(
+        engine_api::hooks::log_error(
             "vision",
             &format!(
                 "multimodal append failed, image dropped: {}",
@@ -1836,7 +1836,7 @@ impl Ds4Session {
         // key carries the message text verbatim, so any message ending in
         // whitespace misses; log enough to tell that apart from a real absence.
         let Some(pos) = pos else {
-            crate::errlog::log_error(
+            engine_api::hooks::log_error(
                 "vision",
                 &format!(
                     "no pending image matched section (len={}, head={:?}); \
@@ -2437,8 +2437,8 @@ impl Engine for Ds4Session {
                     let text = utf8.push(self.model.token_bytes(t));
                     reply_tokens.push(t);
                     kept += 1;
-                    // Feeds the status bar's expert-routing glyph; see `crate::experts`.
-                    crate::status::note_routed_token(t);
+                    // Feeds the status bar's expert-routing glyph, through the hook the agent registers.
+                    engine_api::hooks::note_routed_token(t);
                     if !text.is_empty() {
                         reply_text.push_str(&text);
                         on_event(EngineEvent::Text(text));
@@ -2482,8 +2482,8 @@ impl Engine for Ds4Session {
                 }
                 let text = utf8.push(self.model.token_bytes(token));
                 reply_tokens.push(token);
-                // Feeds the status bar's expert-routing glyph; see `crate::experts`.
-                crate::status::note_routed_token(token);
+                // Feeds the status bar's expert-routing glyph, through the hook the agent registers.
+                engine_api::hooks::note_routed_token(token);
                 if !text.is_empty() {
                     reply_text.push_str(&text);
                     on_event(EngineEvent::Text(text));
@@ -3377,8 +3377,8 @@ impl HostSession for Ds4HostSession {
             }
             let text = st.utf8.push(self.inner.model.token_bytes(token));
             st.reply_tokens.push(token);
-            // Feeds the status bar's expert-routing glyph; see `crate::experts`.
-            crate::status::note_routed_token(token);
+            // Feeds the status bar's expert-routing glyph, through the hook the agent registers.
+            engine_api::hooks::note_routed_token(token);
             if !text.is_empty() {
                 st.reply_text.push_str(&text);
                 sink(EngineEvent::Text(text));
