@@ -53,6 +53,14 @@ pub struct Caps {
     pub supports_aside: bool,
     /// The engine supports System-1 decisions.
     pub supports_decide: bool,
+    /// The engine supports forked aside generations.
+    pub supports_forked_aside: bool,
+    /// The engine can run a main and an aside generation at once.
+    pub supports_multiplexing: bool,
+    /// The engine can fan a batch of prompts out across slots.
+    pub supports_batch_fanout: bool,
+    /// The engine keeps KV snapshots behind plugin-side handles.
+    pub supports_handles: bool,
     /// KV layout variant tag.
     pub kv_variant: String,
     /// Maximum concurrent sessions.
@@ -431,6 +439,10 @@ mod tests {
             spec_capable: true,
             supports_aside: true,
             supports_decide: true,
+            supports_forked_aside: true,
+            supports_multiplexing: true,
+            supports_batch_fanout: true,
+            supports_handles: true,
             kv_variant: "f16".into(),
             max_parallel: 3,
         }
@@ -446,6 +458,8 @@ mod tests {
         assert!(c.wants_structured && c.emits_think_tags && c.kv_truncates_exactly);
         assert!(c.splits_system_tail && c.is_local && c.has_vision);
         assert!(c.spec_capable && c.supports_aside && c.supports_decide);
+        assert!(c.supports_forked_aside && c.supports_multiplexing);
+        assert!(c.supports_batch_fanout && c.supports_handles);
         assert_eq!((c.ctx_size, c.max_parallel), (8192, 3));
     }
 

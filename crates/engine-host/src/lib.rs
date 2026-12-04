@@ -60,6 +60,11 @@ fn caps_of(engine: &dyn Engine) -> Caps {
         spec_capable: engine.spec_capable(),
         supports_aside: engine.supports_aside(),
         supports_decide: engine.supports_decide(),
+        supports_forked_aside: engine.supports_forked_aside(),
+        supports_multiplexing: engine.supports_multiplexing(),
+        supports_batch_fanout: engine.supports_batch_fanout(),
+        // Plugin-side KV handles arrive with the handle requests.
+        supports_handles: false,
         kv_variant: engine.kv_variant(),
         max_parallel: engine.max_parallel(),
     }
@@ -752,6 +757,15 @@ mod tests {
         fn supports_decide(&self) -> bool {
             self.hot == 8
         }
+        fn supports_forked_aside(&self) -> bool {
+            self.hot == 9
+        }
+        fn supports_multiplexing(&self) -> bool {
+            self.hot == 10
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            self.hot == 11
+        }
         fn model_name(&self) -> String {
             "caps-model".into()
         }
@@ -765,7 +779,7 @@ mod tests {
 
     #[test]
     fn caps_are_read_from_the_engine() {
-        for hot in 0..9 {
+        for hot in 0..12 {
             let c = start(Box::new(CapsEngine { hot }));
             let _ = c.resp();
             let Response::Ready(caps) = c.resp() else {
@@ -786,8 +800,12 @@ mod tests {
                 caps.spec_capable,
                 caps.supports_aside,
                 caps.supports_decide,
+                caps.supports_forked_aside,
+                caps.supports_multiplexing,
+                caps.supports_batch_fanout,
             ];
-            let mut want = [false; 9];
+            assert!(!caps.supports_handles);
+            let mut want = [false; 12];
             want[hot] = true;
             assert_eq!(flags, want, "hot = {hot}");
             c.finish();

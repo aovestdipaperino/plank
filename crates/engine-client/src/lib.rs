@@ -915,6 +915,18 @@ impl Engine for PluginEngine {
         false
     }
 
+    fn supports_forked_aside(&self) -> bool {
+        self.caps.supports_forked_aside
+    }
+
+    fn supports_multiplexing(&self) -> bool {
+        self.caps.supports_multiplexing
+    }
+
+    fn supports_batch_fanout(&self) -> bool {
+        self.caps.supports_batch_fanout
+    }
+
     fn kv_variant(&self) -> String {
         self.caps.kv_variant.clone()
     }
@@ -1469,6 +1481,10 @@ mod tests {
             spec_capable: true,
             supports_aside: true,
             supports_decide: true,
+            supports_forked_aside: true,
+            supports_multiplexing: true,
+            supports_batch_fanout: true,
+            supports_handles: true,
             kv_variant: "fake-kv".into(),
             max_parallel: 5,
         }
@@ -1507,6 +1523,9 @@ mod tests {
         assert!(!e.has_vision());
         assert!(!e.supports_aside());
         assert!(!e.supports_decide());
+        assert!(e.supports_forked_aside());
+        assert!(e.supports_multiplexing());
+        assert!(e.supports_batch_fanout());
         assert_eq!(e.kv_variant(), "fake-kv");
         assert_eq!(e.max_parallel(), 5);
         assert!(!e.can_release_gpu());
@@ -1520,6 +1539,57 @@ mod tests {
             syntax_id: "dsml41".into(),
             trace_stream_version: trace_stream::VERSION.into(),
         }
+    }
+
+    #[test]
+    fn a_v2_hello_is_refused() {
+        let err = fake_host(Hello {
+            protocol: 2,
+            ..hello()
+        })
+        .0
+        .unwrap_err();
+        assert!(err.to_string().contains("speaks protocol 2"), "{err}");
+    }
+
+    /// Claims multiplexing only, so a swapped flag would show.
+    #[derive(Debug)]
+    struct MuxEngine;
+    impl Engine for MuxEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            64
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_hosted_engine_claiming_multiplexing_shows_through_the_client() {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "mux".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut MuxEngine, &info, req_r, resp_w);
+        });
+        let e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert!(e.supports_multiplexing());
+        assert!(!e.supports_forked_aside());
+        assert!(!e.supports_batch_fanout());
     }
 
     #[test]

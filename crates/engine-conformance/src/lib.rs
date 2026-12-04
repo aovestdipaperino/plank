@@ -29,6 +29,12 @@ pub struct ExpectedCaps {
     pub wants_structured: bool,
     /// `Engine::model_name`.
     pub model_name: String,
+    /// `Engine::supports_forked_aside`.
+    pub supports_forked_aside: bool,
+    /// `Engine::supports_multiplexing`.
+    pub supports_multiplexing: bool,
+    /// `Engine::supports_batch_fanout`.
+    pub supports_batch_fanout: bool,
 }
 
 impl ExpectedCaps {
@@ -41,6 +47,9 @@ impl ExpectedCaps {
             emits_think_tags: engine.emits_think_tags(),
             wants_structured: engine.wants_structured(),
             model_name: engine.model_name(),
+            supports_forked_aside: engine.supports_forked_aside(),
+            supports_multiplexing: engine.supports_multiplexing(),
+            supports_batch_fanout: engine.supports_batch_fanout(),
         }
     }
 }
