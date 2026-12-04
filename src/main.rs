@@ -2080,7 +2080,8 @@ fn flint_engine_on_route(
         resolved,
         home_known,
     ) {
-        Route::Plugin(plugin) => flint_spawn_or_fall_back(
+        Route::Plugin(plugin) => spawn_or_fall_back(
+            &FLINT,
             spawn_flint_plugin(cfg, sel, &model, &plugin, None),
             std::env::var_os(FLINT.env_var).is_none_or(|v| v.is_empty()),
             || make_flint_engine(cfg, sel, model),
@@ -2113,7 +2114,7 @@ fn flint_engine_on_route(
                 let check = managed_check(home.clone(), entry.clone());
                 spawn_flint_plugin(cfg, sel, &model, &p, Some(check))
             });
-            flint_spawn_or_fall_back(spawned, true, || make_flint_engine(cfg, sel, model))
+            spawn_or_fall_back(&FLINT, spawned, true, || make_flint_engine(cfg, sel, model))
         }
         Route::Unavailable(reason) => {
             eprintln!("{}", plank::pluginroute::fallback_line(&FLINT, &reason));
@@ -2157,21 +2158,20 @@ fn annotate_menu_plugins(
     }
 }
 
-/// `spawned` as is for the explicit `PLANK_FLINT_PLUGIN` route (the user
-/// named that binary, so its failure is an error); on the managed route a
-/// failure prints the fallback line and runs `in_process` instead.
+/// `spawned` as is for the explicit route through `family`'s variable
+/// (`PLANK_FLINT_PLUGIN`; the user named that binary, so its failure is an
+/// error); on the managed route a failure prints the fallback line and runs
+/// `in_process` instead.
 #[cfg(feature = "flint")]
-fn flint_spawn_or_fall_back(
+fn spawn_or_fall_back(
+    family: &plank::pluginroute::PluginFamily,
     spawned: Result<LocalEngine, String>,
     managed: bool,
     in_process: impl FnOnce() -> Result<LocalEngine, String>,
 ) -> Result<LocalEngine, String> {
     match spawned {
         Err(reason) if managed => {
-            eprintln!(
-                "{}",
-                plank::pluginroute::fallback_line(&plank::pluginroute::FLINT, &reason)
-            );
+            eprintln!("{}", plank::pluginroute::fallback_line(family, &reason));
             in_process()
         }
         other => other,
@@ -2242,7 +2242,7 @@ fn flint_plugin_args(
 /// # Errors
 /// The log cannot be opened.
 #[cfg(feature = "flint")]
-fn flint_plugin_command_in(
+fn plugin_command_in(
     home: &std::path::Path,
     plugin: &std::path::Path,
     args: Vec<std::ffi::OsString>,
@@ -2295,11 +2295,12 @@ fn verify_managed_in(
     }
 }
 
-/// The [`SpawnFn`](plank::pluginengine::SpawnFn) for `plugin`: `check` (the
-/// managed route's re-verification) runs before every start, and its
-/// failure starts nothing and says so on one stderr line.
+/// The [`SpawnFn`](plank::pluginengine::SpawnFn) for `family`'s `plugin`:
+/// `check` (the managed route's re-verification) runs before every start,
+/// and its failure starts nothing and says so on one stderr line.
 #[cfg(feature = "flint")]
-fn flint_spawn_fn(
+fn plugin_spawn_fn(
+    family: &'static plank::pluginroute::PluginFamily,
     home: std::path::PathBuf,
     plugin: std::path::PathBuf,
     args: Vec<std::ffi::OsString>,
@@ -2307,12 +2308,13 @@ fn flint_spawn_fn(
 ) -> plank::pluginengine::SpawnFn {
     Box::new(move || {
         if let Some(Err(why)) = check.as_ref().map(|c| c()) {
-            eprintln!("plank: flint plugin not started: {why}");
+            eprintln!("plank: {} plugin not started: {why}", family.name);
             return Err(plank::engine::EngineError::new(format!(
-                "flint plugin not started: {why}"
+                "{} plugin not started: {why}",
+                family.name
             )));
         }
-        let cmd = flint_plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
+        let cmd = plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
             plank::engine::EngineError::new(format!("cannot open the host log: {e}"))
         })?;
         plank::pluginengine::Link::from_command(cmd)
@@ -2342,6 +2344,7 @@ fn spawn_flint_plugin(
     plugin: &std::path::Path,
     check: Option<ManagedCheck>,
 ) -> Result<LocalEngine, String> {
+    use plank::pluginroute::FLINT;
     let args = flint_plugin_args(model, cfg)?;
     plank::download::check_manifest_at_startup(sel);
     plank::downloader::spawn_watcher();
@@ -2350,7 +2353,7 @@ fn spawn_flint_plugin(
     let log_path = home.join(plank::pluginengine::ENGINE_HOST_LOG);
     // Opened once up front so an unwritable log is refused by name before
     // anything starts; each (re)spawn opens it again for its own stderr.
-    flint_plugin_command_in(&home, plugin, args.clone())
+    plugin_command_in(&home, plugin, args.clone())
         .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
     eprintln!(
         "plank: loading model {} in {} (log: {})...",
@@ -2359,11 +2362,15 @@ fn spawn_flint_plugin(
         log_path.display()
     );
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
-    let spawn = flint_spawn_fn(home.clone(), plugin.to_path_buf(), args, check);
+    let spawn = plugin_spawn_fn(&FLINT, home.clone(), plugin.to_path_buf(), args, check);
     let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
     let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax.id(), note)
-        .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
-    eprintln!("plank: model ready: {} (flint plugin)", engine.model_name());
+        .map_err(|e| format!("{} plugin: {e} (see {})", FLINT.name, log_path.display()))?;
+    eprintln!(
+        "plank: model ready: {} ({} plugin)",
+        engine.model_name(),
+        FLINT.name
+    );
     Ok((Box::new(engine), None))
 }
 
@@ -2877,6 +2884,7 @@ mod tests {
     #[cfg(feature = "flint")]
     mod managed_flint {
         use super::*;
+        use plank::pluginroute::FLINT;
 
         #[test]
         fn a_managed_spawn_failure_falls_back_but_an_explicit_one_errors() {
@@ -2886,12 +2894,12 @@ mod tests {
                 ran.set(ran.get() + 1);
                 engine()
             };
-            assert!(flint_spawn_or_fall_back(Err("boom".into()), true, fallback).is_ok());
+            assert!(spawn_or_fall_back(&FLINT, Err("boom".into()), true, fallback).is_ok());
             assert_eq!(ran.get(), 1);
-            let err = flint_spawn_or_fall_back(Err("boom".into()), false, fallback).err();
+            let err = spawn_or_fall_back(&FLINT, Err("boom".into()), false, fallback).err();
             assert_eq!(err.as_deref(), Some("boom"));
             assert_eq!(ran.get(), 1, "the explicit route must not fall back");
-            assert!(flint_spawn_or_fall_back(engine(), true, fallback).is_ok());
+            assert!(spawn_or_fall_back(&FLINT, engine(), true, fallback).is_ok());
             assert_eq!(ran.get(), 1, "a success never falls back");
         }
 
@@ -2958,7 +2966,8 @@ mod tests {
                 c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err("plugin flint changed on disk since it was trusted".into())
             });
-            let spawn = flint_spawn_fn(
+            let spawn = plugin_spawn_fn(
+                &FLINT,
                 home.clone(),
                 home.join("never-run"),
                 Vec::new(),
@@ -2971,7 +2980,13 @@ mod tests {
             }
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
             // Without a check (the explicit route) the exec is attempted.
-            let unchecked = flint_spawn_fn(home.clone(), home.join("never-run"), Vec::new(), None);
+            let unchecked = plugin_spawn_fn(
+                &FLINT,
+                home.clone(),
+                home.join("never-run"),
+                Vec::new(),
+                None,
+            );
             let err = unchecked().unwrap_err().to_string();
             assert!(!err.contains("not started"), "{err}");
             let _ = std::fs::remove_dir_all(&home);
@@ -3057,7 +3072,7 @@ mod tests {
             std::ffi::OsString::from("m.gguf"),
             std::ffi::OsString::from("--cpu"),
         ];
-        let cmd = flint_plugin_command_in(&home, plugin, args).unwrap();
+        let cmd = plugin_command_in(&home, plugin, args).unwrap();
         assert_eq!(cmd.get_program(), plugin.as_os_str());
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["m.gguf", "--cpu"]);
         // The log is opened (created) under the given home, never the real one.
