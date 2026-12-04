@@ -83,7 +83,7 @@ flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-e
 # "Inkling needs Metal on this build". It runs on `nativeengine`, whose
 # sampler and template kinds are gemma-engine's, and reads GGUF headers
 # through flint-engine.
-inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/candle", "dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle", "native-engine/inkling"]
+inkling = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle", "native-engine/inkling"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
@@ -113,7 +113,6 @@ gguf-delta = { path = "crates/gguf-delta", version = "0.1.0" }
 libc = "0.2"
 gemma-engine = { path = "crates/gemma-engine", optional = true }
 flint-engine = { path = "crates/flint-engine", optional = true }
-inkling-engine = { path = "crates/inkling-engine", optional = true }
 # unstable-rendered-line-info exposes Paragraph::line_count for exact
 # wrapped-line counts, so scrollback can clamp to the true bottom (word-wrap
 # produces more rows than a char-packing estimate).
@@ -244,14 +243,12 @@ gguf-delta = { path = "crates/gguf-delta", version = "0.1.0", features = ["testi
 trace-stream = { path = "crates/trace-stream", features = ["no-tool-error-log"] }
 gemma-engine = { path = "crates/gemma-engine", features = ["testgguf"] }
 flint-engine = { path = "crates/flint-engine", features = ["testgguf"] }
-inkling-engine = { path = "crates/inkling-engine", features = ["testgguf"] }
 native-engine = { path = "crates/native-engine", features = ["test-support"] }
 
 [lints]
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-inkling-fast-engine = { path = "crates/inkling-fast-engine", optional = true }
 # Native macOS notifications (NSUserNotification via an embedded ObjC helper,
 # no external binary). `default-features = false` drops the crate's Linux-only
 # zbus/dbus tree; the macOS `image_path` (content image) needs no feature.

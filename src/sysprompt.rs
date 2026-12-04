@@ -1215,7 +1215,9 @@ pub fn gemma_profile_prompt_for_tests(profile_text: &str, allow: &[&str]) -> Str
     build_gemma_tools_prompt_parts(Some((profile_text, &spec)), &[], &[], true, true).0
 }
 
-pub use engine_api::{FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN};
+pub use engine_api::{
+    FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN,
+};
 
 /// [`IN_THINK_PROHIBITION`] as Flint's call guidance, taught under parity and
 /// repeated by the in-think tool error.
@@ -1380,13 +1382,6 @@ fn build_fenced_tools_prompt_parts(
     (out, trusted_len)
 }
 
-/// Opens the plank-internal fence around Inkling's tool lines, read by
-/// `InklingFamily` the way `FlintFamily` reads [`FLINT_TOOLS_OPEN`].
-pub const INKLING_TOOLS_OPEN: &str = "\n<!-- plank:inkling-tools -->\n";
-
-/// Closes the fence [`INKLING_TOOLS_OPEN`] opens.
-pub const INKLING_TOOLS_CLOSE: &str = "\n<!-- /plank:inkling-tools -->";
-
 /// The anchored-edit example of [`TOOLS_PROMPT_EDIT_LINE`], as an Inkling
 /// call: the tool name and its JSON arguments, same file and values as
 /// [`FLINT_EDIT_EXAMPLE`].
@@ -1453,6 +1448,14 @@ fn compose_flint_profile_prompt(profile_text: &str, parity: bool) -> String {
 #[must_use]
 pub fn flint_tools_prompt_for_tests(gpu_suspend: bool) -> String {
     build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Flint, gpu_suspend).0
+}
+
+/// The `PLANK_REGEN_FIXTURES` hook for `tests/inkling_engine_root.rs`: the
+/// Inkling tools prompt with no MCP, WASM or profile.
+#[doc(hidden)]
+#[must_use]
+pub fn inkling_tools_prompt_for_tests() -> String {
+    build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Inkling, false).0
 }
 
 /// One function as transformers' `tojson` filter writes it in Flint's chat

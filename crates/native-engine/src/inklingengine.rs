@@ -43,7 +43,7 @@ use inkling_engine::tokenizer::InklingTokenizer;
 use serde_json::{Map, Value as Json};
 use trace_stream::flint::FlintParser;
 
-use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
+use engine_api::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
 // The memory budget lives in `inklingbudget`, compiled in every build,
 // because the engine menu (`enginefit`) dims Inkling rows with the same
 // predicate.
@@ -57,6 +57,22 @@ thread_local! {
     static RAM_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
+/// What [`InklingSession::truncate`] polls for a Ctrl-C while it replays; set
+/// once by the host (plank registers its `interrupt::pending`). Unset, a
+/// truncation is never interrupted.
+static INTERRUPT_POLL: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Registers the poll a truncation's replay consults for an interrupt. The
+/// first registration wins; later ones are ignored.
+pub fn set_interrupt_poll(poll: fn() -> bool) {
+    let _ = INTERRUPT_POLL.set(poll);
+}
+
+#[cfg(target_os = "macos")]
+fn interrupt_pending() -> bool {
+    INTERRUPT_POLL.get().is_some_and(|poll| poll())
+}
+
 /// This machine's RAM, as the window and the refusal read it.
 fn physical_memory() -> usize {
     #[cfg(test)]
@@ -66,7 +82,7 @@ fn physical_memory() -> usize {
     crate::nativeengine::physical_memory()
 }
 use crate::nativeengine::{NativeFamily, NativeSession};
-use crate::sysprompt::{INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN};
+use engine_api::{INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN};
 
 /// One Inkling sequence as the adapter needs it: the engine's owned session
 /// on Metal, a scripted fake in tests.
@@ -659,8 +675,9 @@ pub(crate) fn default_window_with_cap(
 /// fail, and an explicit `-c` from opening past the budget. The tests and
 /// the menu's agreement test call it with `usize` figures, as the open has
 /// them.
-#[cfg(test)]
-pub(crate) fn memory_refusal(
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn memory_refusal(
     ram: usize,
     file_len: u64,
     per_position: usize,
@@ -706,7 +723,7 @@ fn trained_context(path: &Path, context_length: usize) -> Result<usize, EngineEr
     Ok(context_length)
 }
 
-/// [`Engine::kv_truncates_exactly`](crate::engine::Engine::kv_truncates_exactly)
+/// [`Engine::kv_truncates_exactly`](engine_api::engine::Engine::kv_truncates_exactly)
 /// for Inkling: `true` unless `PLANK_INKLING_EXACT=0`.
 ///
 /// The flag is read as "a divergence behind the live end does not rebuild
@@ -1214,12 +1231,17 @@ impl JsonToolStreamer {
                     self.unicode_hex.clear();
                     if let Some(hi) = self.high_surrogate.take() {
                         if (0xDC00..=0xDFFF).contains(&code) {
-                            let cp =
-                                0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(code - 0xDC00));
+                            let cp = 0x10000
+                                + ((u32::from(hi - 0xD800) << 10) | u32::from(code - 0xDC00));
                             let ch = char::from_u32(cp).unwrap_or(char::REPLACEMENT_CHARACTER);
                             push_ch(ch, into_key, &mut self.key_buf, out);
                         } else {
-                            push_ch(char::REPLACEMENT_CHARACTER, into_key, &mut self.key_buf, out);
+                            push_ch(
+                                char::REPLACEMENT_CHARACTER,
+                                into_key,
+                                &mut self.key_buf,
+                                out,
+                            );
                             if let Some(ch) = char::from_u32(u32::from(code)) {
                                 push_ch(ch, into_key, &mut self.key_buf, out);
                             }
@@ -1227,8 +1249,8 @@ impl JsonToolStreamer {
                     } else if (0xD800..=0xDBFF).contains(&code) {
                         self.high_surrogate = Some(code);
                     } else {
-                        let ch = char::from_u32(u32::from(code))
-                            .unwrap_or(char::REPLACEMENT_CHARACTER);
+                        let ch =
+                            char::from_u32(u32::from(code)).unwrap_or(char::REPLACEMENT_CHARACTER);
                         push_ch(ch, into_key, &mut self.key_buf, out);
                     }
                 }
@@ -1445,7 +1467,7 @@ pub struct InklingFamily<S: InklingSeq> {
     top_k: usize,
     /// The template's reasoning effort, from the level plank last told us.
     effort: Effort,
-    /// [`Engine::kv_truncates_exactly`](crate::engine::Engine::kv_truncates_exactly)
+    /// [`Engine::kv_truncates_exactly`](engine_api::engine::Engine::kv_truncates_exactly)
     /// for this engine.
     pub(crate) exact: bool,
     _seq: std::marker::PhantomData<fn() -> S>,
@@ -1861,8 +1883,7 @@ impl InklingSeq for MetalSeq {
     }
 
     fn truncate(&mut self, p: usize) -> Result<(), String> {
-        self.0
-            .truncate_with_interrupt(p, &crate::interrupt::pending)
+        self.0.truncate_with_interrupt(p, &interrupt_pending)
     }
 
     fn broken(&self) -> bool {
@@ -1936,19 +1957,19 @@ impl InklingSeq for MetalSeq {
     }
 }
 
-/// Inkling 2 behind [`crate::engine::Engine`].
+/// Inkling 2 behind [`engine_api::engine::Engine`].
 #[cfg(target_os = "macos")]
 pub type InklingEngine = crate::nativeengine::NativeEngine<InklingFamily<MetalSeq>>;
 
 /// The refusal for a backend flag Inkling has no kernels for (`--cuda`,
 /// `--cpu`), naming the flag, or `None` for Metal or no flag
-/// ([`crate::enginefit::inkling_backend_flag`]). The launch checks it before
+/// ([`engine_api::inkling_backend_flag`]). The launch checks it before
 /// `download::ensure_model`, and the engine menu dims Inkling under the same
 /// flags, so neither path downloads a model this refuses.
 #[cfg(target_os = "macos")]
 #[must_use]
-pub fn backend_refusal(backend: Option<crate::config::Backend>) -> Option<String> {
-    let flag = crate::enginefit::inkling_backend_flag(backend)?;
+pub fn backend_refusal(backend: Option<engine_api::Backend>) -> Option<String> {
+    let flag = engine_api::inkling_backend_flag(backend)?;
     Some(format!(
         "{NEEDS_METAL} (it has no CPU or CUDA kernels yet; drop {flag})"
     ))
@@ -1974,7 +1995,7 @@ pub(crate) mod fake {
     use gemma_engine::Device;
 
     use super::InklingSeq;
-    use crate::engine::EngineError;
+    use engine_api::engine::EngineError;
 
     thread_local! {
         /// Ids the fake will "predict", one per logits request, then `stop`.
@@ -2616,9 +2637,9 @@ mod tests {
 mod family_tests {
     use super::fake::{self, FakeSeq};
     use super::*;
-    use crate::ds4tokens::{SpanRole, TokenTranscript};
-    use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt};
     use crate::nativeengine::{NativeEngine, to_u32};
+    use engine_api::ds4tokens::{SpanRole, TokenTranscript};
+    use engine_api::engine::{Engine, EngineEvent, GenerationOptions, Prompt};
     use inkling_engine::chat::{
         CONTENT_INVOKE_TOOL_JSON, CONTENT_TEXT, CONTENT_THINKING, CONTENT_XML, END_MESSAGE,
         MESSAGE_MODEL, MESSAGE_SYSTEM, MESSAGE_TOOL, MESSAGE_USER,
@@ -2647,6 +2668,11 @@ mod family_tests {
     fn spell(f: &Family, ids: &[u32]) -> String {
         String::from_utf8_lossy(&f.tok.decode(ids)).into_owned()
     }
+
+    /// The Inkling tools prompt plank's builder writes, pinned by
+    /// `tests/inkling_engine_root.rs` in the plank root (which can build it);
+    /// this crate cannot, so it reads the pinned copy.
+    const REAL_TOOLS_PROMPT: &str = include_str!("../tests/fixtures/inkling_tools_prompt.txt");
 
     const LINE_A: &str = r#"{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object"}}}"#;
     const LINE_B: &str = r#"{"name":"bash","parameters":{}}"#;
@@ -3395,15 +3421,7 @@ mod family_tests {
     /// tools and without a failure).
     #[test]
     fn the_real_inkling_tools_prompt_declares_every_fenced_tool() {
-        let parts = crate::sysprompt::build_system_prompt_parts_with_wasm(
-            "user words",
-            &[],
-            &[],
-            true,
-            trace_stream::syntax::ToolSyntax::Inkling,
-            false,
-        );
-        let text = &parts.text;
+        let text = &format!("{REAL_TOOLS_PROMPT}\n\nuser words");
         let open = text.find(INKLING_TOOLS_OPEN).unwrap() + INKLING_TOOLS_OPEN.len();
         let close = text.find(INKLING_TOOLS_CLOSE).unwrap();
         let fenced: Vec<&str> = text[open..close]
@@ -3412,7 +3430,7 @@ mod family_tests {
             .collect();
         assert!(fenced.len() >= 4, "{}", fenced.len());
         let f = family();
-        let ids = f.render(Kind::System, text, None, true, parts.trusted_len);
+        let ids = f.render(Kind::System, text, None, true, REAL_TOOLS_PROMPT.len());
         let got = spell(&f, &ids);
         let body = got
             .strip_prefix("<|message_system|>tool_declare<|content_xml|>")
@@ -3707,8 +3725,8 @@ mod family_tests {
     /// text (reasoning is dropped) and whether it ended inside `<think>`,
     /// optionally starting inside it as a resumed pass does.
     fn rendered(text: &str, begin_in_think: bool) -> (String, bool) {
-        let sink = crate::viz::CollectSink::default();
-        let mut r = crate::viz::StreamRenderer::with_syntax(
+        let sink = trace_stream::viz::CollectSink::default();
+        let mut r = trace_stream::viz::StreamRenderer::with_syntax(
             sink.clone(),
             trace_stream::syntax::ToolSyntax::Inkling,
         );
@@ -4011,11 +4029,11 @@ mod family_tests {
 mod engine_tests {
     use super::fake::{self, FakeSeq, How};
     use super::*;
-    use crate::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
     use crate::inklingbudget::{
         DENSE_UPLOAD_BYTES, RESIDENT_RAM_PERCENT, SNAPSHOT_PEAK_RAM_PERCENT, snapshot_bytes,
     };
     use crate::nativeengine::{NativeFamily, to_u32};
+    use engine_api::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
     use gemma_engine::template::Kind;
     use inkling_engine::chat::Piece;
 
@@ -4062,7 +4080,7 @@ mod engine_tests {
         }
     }
 
-    fn run(e: &mut FakeEngine, transcript: &str) -> (String, crate::engine::GenerationStats) {
+    fn run(e: &mut FakeEngine, transcript: &str) -> (String, engine_api::engine::GenerationStats) {
         let mut text = String::new();
         let stats = e
             .generate(
@@ -4532,10 +4550,10 @@ mod engine_tests {
     #[test]
     fn the_cpu_and_cuda_are_refused_by_name() {
         let p = temp_gguf("model", &inkling_engine::testgguf::tiny_chat_model());
-        let direct = InklingEngine::open(&p, 64, Some(crate::config::Backend::Cpu)).unwrap_err();
-        let cpu = backend_refusal(Some(crate::config::Backend::Cpu)).expect("--cpu");
-        let cuda = backend_refusal(Some(crate::config::Backend::Cuda)).expect("--cuda");
-        assert_eq!(backend_refusal(Some(crate::config::Backend::Metal)), None);
+        let direct = InklingEngine::open(&p, 64, Some(engine_api::Backend::Cpu)).unwrap_err();
+        let cpu = backend_refusal(Some(engine_api::Backend::Cpu)).expect("--cpu");
+        let cuda = backend_refusal(Some(engine_api::Backend::Cuda)).expect("--cuda");
+        assert_eq!(backend_refusal(Some(engine_api::Backend::Metal)), None);
         assert_eq!(backend_refusal(None), None);
         // a CPU device with no flag: no Metal device was found, no flag named
         let unflagged = MetalSeq::load(&p, &Device::Cpu).unwrap_err();
@@ -4555,7 +4573,7 @@ mod engine_tests {
     }
 }
 
-/// Real-file tests at the [`Engine`](crate::engine::Engine) level: the
+/// Real-file tests at the [`Engine`](engine_api::engine::Engine) level: the
 /// Unsloth and mainline GGUFs named by `INKLING_UNSLOTH_GGUF` and
 /// `INKLING_MAINLINE_GGUF`, on Metal. Each is `#[ignore]`d and prints
 /// `SKIPPED` and passes when its variable is unset;
@@ -4563,7 +4581,7 @@ mod engine_tests {
 #[cfg(all(test, target_os = "macos"))]
 mod real_tests {
     use super::*;
-    use crate::engine::{
+    use engine_api::engine::{
         Engine, EngineEvent, GenerationOptions, GenerationStats, Prompt, ThinkMode,
     };
 
@@ -4651,7 +4669,7 @@ mod real_tests {
             .transcript
             .spans()
             .last()
-            .filter(|s| s.role == crate::ds4tokens::SpanRole::Assistant)
+            .filter(|s| s.role == engine_api::ds4tokens::SpanRole::Assistant)
             .map_or(0, |s| s.ntokens);
         let ids: Vec<u32> = crate::nativeengine::to_u32(&toks[toks.len() - n..]);
         let spelled = String::from_utf8_lossy(&e.family.tok.decode(&ids)).into_owned();
@@ -4912,15 +4930,7 @@ mod real_tests {
         let Some(mut e) = real("INKLING_UNSLOTH_GGUF", 13_312) else {
             return;
         };
-        let system = crate::sysprompt::build_system_prompt_parts_with_wasm(
-            "",
-            &[],
-            &[],
-            true,
-            crate::sysprompt::ToolSyntax::Inkling,
-            false,
-        )
-        .text;
+        let system = include_str!("../tests/fixtures/inkling_tools_prompt.txt");
         let t1 = format!(
             "[system]\n{system}\n[user]\nUse the read tool to read the file Cargo.toml, then tell me its first line.\n"
         );

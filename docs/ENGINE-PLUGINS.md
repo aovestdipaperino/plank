@@ -40,8 +40,10 @@ package, so a plugin binary links them alone.
   (`nativeengine.rs`) with the Gemma (`gemmaengine.rs`) and Flint
   (`flintengine.rs`) families and the OS probes they need (`sys.rs`). The
   root re-exports them as `plank::nativeengine`, `plank::gemmaengine` and
-  `plank::flintengine`. Inkling still lives in the root (`inklingengine.rs`,
-  `inklingbudget.rs`), because it pulls too much of it to move yet.
+  `plank::flintengine`. Inkling lives there too (`inklingengine.rs`, feature `inkling`, and the
+  budget arithmetic in `inklingbudget.rs`), re-exported as
+  `plank::inklingengine`; only the compaction-dependent `prompt_problem` stays in
+  the root's `src/inklingbudget.rs`. The engine's one hook into the root is `inklingengine::set_interrupt_poll`, which `interrupt::install` registers so a truncation replay can stop on Ctrl-C; the real tools prompt is pinned in `crates/native-engine/tests/fixtures/inkling_tools_prompt.txt`, which `tests/inkling_engine_root.rs` checks against `sysprompt` (regenerate with `PLANK_REGEN_FIXTURES=1`).
 - `crates/flint-plugin` is the first plugin binary:
   `flint-plugin <model.gguf> [--ctx N] [--cpu|--metal|--cuda]` opens native-engine's
   `FlintEngine` and serves it on stdio, logging to stderr. With no `--ctx`

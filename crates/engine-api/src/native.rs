@@ -36,6 +36,26 @@ pub const FLINT_TOOLS_OPEN: &str = "\n<!-- plank:flint-tools -->\n";
 /// Closes the fence [`FLINT_TOOLS_OPEN`] opens.
 pub const FLINT_TOOLS_CLOSE: &str = "\n<!-- /plank:flint-tools -->";
 
+/// Opens the plank-internal fence around Inkling's tool lines, read by
+/// `InklingFamily` the way `FlintFamily` reads [`FLINT_TOOLS_OPEN`].
+pub const INKLING_TOOLS_OPEN: &str = "\n<!-- plank:inkling-tools -->\n";
+
+/// Closes the fence [`INKLING_TOOLS_OPEN`] opens.
+pub const INKLING_TOOLS_CLOSE: &str = "\n<!-- /plank:inkling-tools -->";
+
+/// The flag Inkling has no kernels for (`--cuda`, `--cpu`), or `None` for
+/// Metal or no flag: Inkling has Metal kernels only. The one rule both the
+/// engine menu (which dims Inkling under it) and the open
+/// (`inklingengine::backend_refusal`) read.
+#[must_use]
+pub fn inkling_backend_flag(backend: Option<Backend>) -> Option<&'static str> {
+    match backend {
+        Some(Backend::Cuda) => Some("--cuda"),
+        Some(Backend::Cpu) => Some("--cpu"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -46,6 +66,16 @@ mod tests {
         assert_eq!(NATIVE_MIN_CTX, 8_192);
         assert_eq!(FLINT_TOOLS_OPEN, "\n<!-- plank:flint-tools -->\n");
         assert_eq!(FLINT_TOOLS_CLOSE, "\n<!-- /plank:flint-tools -->");
+        assert_eq!(INKLING_TOOLS_OPEN, "\n<!-- plank:inkling-tools -->\n");
+        assert_eq!(INKLING_TOOLS_CLOSE, "\n<!-- /plank:inkling-tools -->");
+    }
+
+    #[test]
+    fn inkling_flag_names_the_unsupported_backends() {
+        assert_eq!(inkling_backend_flag(Some(Backend::Cuda)), Some("--cuda"));
+        assert_eq!(inkling_backend_flag(Some(Backend::Cpu)), Some("--cpu"));
+        assert_eq!(inkling_backend_flag(Some(Backend::Metal)), None);
+        assert_eq!(inkling_backend_flag(None), None);
     }
 
     #[test]

@@ -313,7 +313,7 @@ loop — with piped stdin there is no live input to multiplex.
 
 - `goal.rs` — `/goal` autonomous loop: iteration state, adjudication prompt, and verdict parsing. Pure logic; `ui.rs` drives it from both front ends.
 
-### Engine abstraction (`engine.rs`, `ds4engine.rs`, `crates/native-engine` (`nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`), `inklingengine.rs`, `crates/local-inference-engine`, the engine plugin crates, `snapshot.rs`)
+### Engine abstraction (`engine.rs`, `ds4engine.rs`, `crates/native-engine` (`nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`), `crates/local-inference-engine`, the engine plugin crates, `snapshot.rs`)
 - `engine.rs` — the `Engine` trait (`generate` over `Prompt::{Flat, Structured}`,
   `warm_reset`/`warm_append`/`warm_sync`, `get_kv`/`set_kv`, `count_tokens`,
   `ctx_size`, plus `generate_aside` /
@@ -404,7 +404,7 @@ loop — with piped stdin there is no live input to multiplex.
   Gemma model in a `plank --engine-host` child and
   `PLANK_FLINT_PLUGIN=<path>` runs Flint in that binary; see
   `docs/ENGINE-PLUGINS.md`.
-- `inklingengine.rs`: `InklingFamily` and `InklingSession` (feature
+- `crates/native-engine/src/inklingengine.rs`: `InklingFamily` and `InklingSession` (feature
   `inkling`, default on; the engine itself is macOS only). `InklingSession`
   puts one `crates/inkling-engine` `OwnedSession` behind `NativeSession`:
   its K/V is allocated at open, its truncation replays up to 64 tokens (within
@@ -414,10 +414,11 @@ loop — with piped stdin there is no live input to multiplex.
   messages, turns the tools fence into one `tool_declare` message, translates
   the reply's blocks (thinking to `<think>`, a tool block to Flint's text
   stanza) and sizes the window by RAM (`default_window`, at most 32,768; the
-  budget is `inklingbudget.rs`, shared with the engine menu). Both are
+  budget is `crates/native-engine/src/inklingbudget.rs`, shared with the engine menu; the root's `src/inklingbudget.rs` re-exports it and keeps `prompt_problem`). Both are
   generic over an `InklingSeq` trait so a scripted fake runs the whole adapter
   in `cargo test --lib`. `kv_truncates_exactly` is true by default and
   `PLANK_INKLING_EXACT=0` makes it false. Details in `docs/INKLING.md`.
+  The engine's one hook into the root is `inklingengine::set_interrupt_poll`, which `interrupt::install` registers so a truncation replay can stop on Ctrl-C; the real tools prompt is pinned in `crates/native-engine/tests/fixtures/inkling_tools_prompt.txt`, which `tests/inkling_engine_root.rs` checks against `sysprompt` (regenerate with `PLANK_REGEN_FIXTURES=1`).
 - `crates/inkling-engine`: the native-Rust Inkling-2-Mini inference crate:
   GGUF loading for both layouts, a scalar reference, the Metal forward pass
   and decode graph, and `api::OwnedSession`, a session that keeps its model

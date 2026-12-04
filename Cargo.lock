@@ -4283,8 +4283,11 @@ dependencies = [
  "engine-api",
  "flint-engine",
  "gemma-engine",
+ "inkling-engine",
+ "inkling-fast-engine",
  "libc",
  "serde_json",
+ "trace-stream",
  "windows-sys 0.61.2",
 ]
 
@@ -5015,8 +5018,6 @@ dependencies = [
  "gguf-delta",
  "git2",
  "image",
- "inkling-engine",
- "inkling-fast-engine",
  "libc",
  "liteparse",
  "local-inference-engine",
