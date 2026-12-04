@@ -1,0 +1,11 @@
+[
+  "/m/DeepSeek-V4.1-Flash-Q2.gguf",
+  "--ctx",
+  "65536",
+  "--threads",
+  "8",
+  "--power",
+  "90",
+  "--tuning-json",
+  "{\"ssd_streaming\":true,\"mtp_path\":\"/m/draft.gguf\",\"vision_path\":\"/m/vision.gguf\"}"
+]

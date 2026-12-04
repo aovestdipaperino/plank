@@ -389,6 +389,23 @@ mod tests {
         assert!(!a.chat);
     }
 
+    /// The command line plank's core builds for this binary
+    /// (`plank::ds4plugin::ds4_plugin_args`, which pins the same fixture):
+    /// it must parse, with the companions still chosen by plank.
+    #[test]
+    fn the_core_s_command_line_parses() {
+        let fixture: Vec<String> =
+            serde_json::from_str(include_str!("../tests/fixtures/core-args.json")).unwrap();
+        let a = parse_args(&fixture).unwrap();
+        assert_eq!(a.model, PathBuf::from("/m/DeepSeek-V4.1-Flash-Q2.gguf"));
+        assert_eq!((a.ctx, a.threads, a.power), (65536, 8, 90));
+        assert!(a.tuning.ssd_streaming);
+        assert_eq!(a.tuning.mtp_path, Some(PathBuf::from("/m/draft.gguf")));
+        assert!(!a.tuning.mtp_path_explicit, "plank chose this companion");
+        assert_eq!(a.tuning.vision_path, Some(PathBuf::from("/m/vision.gguf")));
+        assert!(!a.chat);
+    }
+
     #[test]
     fn ctx_zero_means_size_it_like_no_ctx() {
         assert_eq!(parse(&["m.gguf", "--ctx", "0"]).unwrap().ctx, 0);
