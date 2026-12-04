@@ -525,7 +525,7 @@ mod tests {
             },
         );
         PluginEntry {
-            name: "flint-plugin".to_string(),
+            name: "flint".to_string(),
             version,
             binary: "flint-plugin".to_string(),
             syntax_id: "flint".to_string(),
@@ -813,7 +813,7 @@ mod tests {
             false
         })
         .unwrap_err();
-        assert_eq!(err, "plugin flint-plugin not trusted");
+        assert_eq!(err, "plugin flint not trusted");
         assert_eq!(n, 1);
         assert!(!TrustStore::load_in(&r).trusted(&e.name, &sha(&data)));
     }
@@ -831,7 +831,7 @@ mod tests {
         let e = entry(b"0123456789", 1);
         let q = trust_question(&e, &"ab".repeat(32), None);
         assert!(
-            q.contains("flint-plugin") && q.contains("abababababab"),
+            q.contains("flint") && q.contains("abababababab"),
             "{q}"
         );
         assert!(!q.contains("abababababab "), "{q}");

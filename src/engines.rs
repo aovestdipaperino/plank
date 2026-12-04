@@ -874,7 +874,7 @@ mod tests {
 
     fn plugin_json(sha: &str) -> String {
         format!(
-            r#"{{"version":2,"plugins":{{"flint-plugin":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"aarch64-apple-darwin":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
+            r#"{{"version":2,"plugins":{{"flint":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"aarch64-apple-darwin":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
         )
     }
 
@@ -883,7 +883,7 @@ mod tests {
         let mut w = Vec::new();
         let c = parse(&plugin_json(&"a".repeat(64)), Layer::Published, &mut w).unwrap();
         assert!(w.is_empty(), "{w:?}");
-        let p = &c.plugins["flint-plugin"];
+        let p = &c.plugins["flint"];
         assert_eq!(
             (p.version, p.binary.as_str(), p.syntax_id.as_str()),
             (1, "flint-plugin", "flint")
@@ -897,7 +897,7 @@ mod tests {
             let mut w = Vec::new();
             let c = parse(&plugin_json(&bad), Layer::Published, &mut w).unwrap();
             assert!(c.plugins.is_empty());
-            assert!(w.iter().any(|m| m.contains("flint-plugin")), "{w:?}");
+            assert!(w.iter().any(|m| m.contains("flint")), "{w:?}");
         }
     }
 
@@ -919,7 +919,7 @@ mod tests {
         let second = parse(&plugin_json(&"b".repeat(64)), Layer::Published, &mut warn).unwrap();
         let m = layer(layer(base, first), second);
         assert_eq!(
-            m.plugins["flint-plugin"].targets["aarch64-apple-darwin"].sha256,
+            m.plugins["flint"].targets["aarch64-apple-darwin"].sha256,
             "b".repeat(64)
         );
     }

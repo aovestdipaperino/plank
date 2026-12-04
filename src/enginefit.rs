@@ -1690,7 +1690,7 @@ mod tests {
               "family": "flint", "kvBytesPerToken": 100352,
               "main": {{"name": "flint-nvfp4.gguf", "url": "https://h/f", "bytes": 22863084160,
                 "sha256": "97cc8009ff9b132d5cf3c488e6767962bb5a5dc158a90ed661bbbddf876b8bde"}}}}}},
-              "plugins": {{"flint-plugin": {{"version": 1, "binary": "flint-plugin",
+              "plugins": {{"flint": {{"version": 1, "binary": "flint-plugin",
                 "syntax_id": "flint", "targets": {{"{target}": {{"url": "https://h/p",
                 "bytes": {bytes}, "sha256": "{sha}"}}}}}}}}}}"#
         );

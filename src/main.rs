@@ -1983,7 +1983,7 @@ fn route_native_with(
                     resolved,
                 ) {
                     FlintRoute::Plugin(plugin) => flint_spawn_or_fall_back(
-                        spawn_flint_plugin(cfg, sel, &model, &plugin),
+                        spawn_flint_plugin(cfg, sel, &model, &plugin, None),
                         std::env::var_os("PLANK_FLINT_PLUGIN").is_none_or(|v| v.is_empty()),
                         || make_flint_engine(cfg, sel, model),
                     ),
@@ -2009,11 +2009,15 @@ fn route_native_with(
                                             std::io::stdin().is_terminal(),
                                             &mut std::io::stdin().lock(),
                                             &mut std::io::stdout(),
+                                            &mut std::io::stderr(),
                                         )
                                     },
                                 )
                             });
-                        let spawned = ready.and_then(|p| spawn_flint_plugin(cfg, sel, &model, &p));
+                        let spawned = ready.and_then(|p| {
+                            let check = managed_check(home.clone(), entry.clone());
+                            spawn_flint_plugin(cfg, sel, &model, &p, Some(check))
+                        });
                         flint_spawn_or_fall_back(spawned, true, || {
                             make_flint_engine(cfg, sel, model)
                         })
@@ -2259,16 +2263,18 @@ fn flint_plugin_fallback_line(reason: &str) -> String {
 }
 
 /// A plain `[y/N]` on `question`, the plain REPL's shape for a trust offer:
-/// off a terminal it declines without reading.
+/// off a terminal it declines without reading. `err` takes the decline line
+/// so it never lands in machine-read stdout.
 #[cfg(feature = "flint")]
 fn ask_plugin_trust(
     question: &str,
     is_terminal: bool,
     input: &mut dyn std::io::BufRead,
     out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
 ) -> bool {
     if !is_terminal {
-        let _ = writeln!(out, "{question} — declined (stdin is not a terminal)");
+        let _ = writeln!(err, "{question} — declined (stdin is not a terminal)");
         return false;
     }
     let _ = writeln!(out, "{question}");
@@ -2334,6 +2340,67 @@ fn flint_plugin_command_in(
     Ok(cmd)
 }
 
+/// Re-checks a managed plugin just before each exec: the binary on disk must
+/// still match its install record and the catalog, and that hash must still
+/// be trusted. The launch-time check can be stale by a model download or a
+/// crash hours later, and another plank may have replaced the file since.
+#[cfg(feature = "flint")]
+type ManagedCheck = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// The [`ManagedCheck`] for `entry` under `home`.
+#[cfg(feature = "flint")]
+fn managed_check(
+    home: std::path::PathBuf,
+    entry: Option<plank::engines::PluginEntry>,
+) -> ManagedCheck {
+    Box::new(move || {
+        entry.as_ref().map_or_else(
+            || Err("no plugin entry".to_owned()),
+            |e| verify_managed_in(&home, e),
+        )
+    })
+}
+
+/// [`ManagedCheck`]'s body: `Ok` only for an installed, intact, trusted
+/// plugin.
+#[cfg(feature = "flint")]
+fn verify_managed_in(
+    home: &std::path::Path,
+    entry: &plank::engines::PluginEntry,
+) -> Result<(), String> {
+    match plank::engineplugin::resolve_in(home, entry) {
+        plank::engineplugin::Launch::Ready(_) => Ok(()),
+        _ => Err(format!(
+            "plugin {} changed on disk since it was trusted",
+            entry.name
+        )),
+    }
+}
+
+/// The [`SpawnFn`](plank::pluginengine::SpawnFn) for `plugin`: `check` (the
+/// managed route's re-verification) runs before every start, and its
+/// failure starts nothing and says so on one stderr line.
+#[cfg(feature = "flint")]
+fn flint_spawn_fn(
+    home: std::path::PathBuf,
+    plugin: std::path::PathBuf,
+    args: Vec<std::ffi::OsString>,
+    check: Option<ManagedCheck>,
+) -> plank::pluginengine::SpawnFn {
+    Box::new(move || {
+        if let Some(Err(why)) = check.as_ref().map(|c| c()) {
+            eprintln!("plank: flint plugin not started: {why}");
+            return Err(plank::engine::EngineError::new(format!(
+                "flint plugin not started: {why}"
+            )));
+        }
+        let cmd = flint_plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
+            plank::engine::EngineError::new(format!("cannot open the host log: {e}"))
+        })?;
+        plank::pluginengine::Link::from_command(cmd)
+    })
+}
+
 /// Runs the Flint engine in the `flint-plugin` binary at `plugin`
 /// (`PLANK_FLINT_PLUGIN`), driven through
 /// [`plank::pluginengine::PluginEngine`]. The model is fetched here first,
@@ -2342,6 +2409,8 @@ fn flint_plugin_command_in(
 /// opens the same `model` the in-process engine would. There is no reopen
 /// factory: the GPU-yield cycle does not apply to a hosted engine. A plugin
 /// that crashes is replaced once per crash ([`plank::pluginengine::PluginEngine::with_respawn`]).
+/// `check` (the managed route only) runs before every start, the first one
+/// included, because the model download above can take long enough to go stale.
 ///
 /// # Errors
 /// The model is absent and cannot be fetched, the launch asks for CUDA,
@@ -2353,6 +2422,7 @@ fn spawn_flint_plugin(
     sel: &plank::engines::Selection,
     model: &std::path::Path,
     plugin: &std::path::Path,
+    check: Option<ManagedCheck>,
 ) -> Result<LocalEngine, String> {
     let args = flint_plugin_args(model, cfg)?;
     plank::download::check_manifest_at_startup(sel);
@@ -2371,14 +2441,7 @@ fn spawn_flint_plugin(
         log_path.display()
     );
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
-    let (spawn_home, spawn_plugin) = (home.clone(), plugin.to_path_buf());
-    let spawn: plank::pluginengine::SpawnFn = Box::new(move || {
-        let cmd =
-            flint_plugin_command_in(&spawn_home, &spawn_plugin, args.clone()).map_err(|e| {
-                plank::engine::EngineError::new(format!("cannot open the host log: {e}"))
-            })?;
-        plank::pluginengine::Link::from_command(cmd)
-    });
+    let spawn = flint_spawn_fn(home.clone(), plugin.to_path_buf(), args, check);
     let note: plank::pluginengine::CrashNote = Box::new(|line| eprintln!("\x1b[2m{line}\x1b[0m"));
     let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax.id(), note)
         .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
@@ -3147,8 +3210,8 @@ mod tests {
         #[test]
         fn the_fallback_line_names_the_reason() {
             assert_eq!(
-                flint_plugin_fallback_line("plugin flint-plugin not trusted"),
-                "plank: flint plugin unavailable: plugin flint-plugin not trusted; \
+                flint_plugin_fallback_line("plugin flint not trusted"),
+                "plank: flint plugin unavailable: plugin flint not trusted; \
                  running Flint in-process"
             );
         }
@@ -3156,7 +3219,7 @@ mod tests {
         fn catalog_with(target: &str) -> plank::engines::Catalog {
             let sha = "a".repeat(64);
             let text = format!(
-                r#"{{"version":2,"plugins":{{"flint-plugin":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"{target}":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
+                r#"{{"version":2,"plugins":{{"flint":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"{target}":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
             );
             plank::engines::parse(&text, plank::engines::Layer::Published, &mut Vec::new())
                 .expect("parses")
@@ -3167,18 +3230,104 @@ mod tests {
             let here = plank::engineplugin::current_target();
             assert_eq!(
                 flint_plugin_entry(&catalog_with(here)).map(|e| e.name.clone()),
-                Some("flint-plugin".to_string())
+                Some("flint".to_string())
             );
             assert!(flint_plugin_entry(&catalog_with("riscv64-unknown-none")).is_none());
+        }
+
+        struct Bytes(Vec<u8>);
+        impl plank::engineplugin::Fetch for Bytes {
+            fn get(&self, _: &str) -> Result<Box<dyn std::io::Read + Send>, String> {
+                Ok(Box::new(std::io::Cursor::new(self.0.clone())))
+            }
+        }
+
+        /// A catalog entry for `data` plus a home where it is installed and
+        /// trusted.
+        fn trusted_home(
+            tag: &str,
+            data: &[u8],
+        ) -> (std::path::PathBuf, plank::engines::PluginEntry) {
+            use sha2::Digest as _;
+            let home =
+                std::env::temp_dir().join(format!("plank-main-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let sha: String = sha2::Sha256::digest(data)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let text = format!(
+                r#"{{"version":2,"plugins":{{"flint":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"{}":{{"url":"https://h/f","bytes":{},"sha256":"{sha}"}}}}}}}}}}"#,
+                plank::engineplugin::current_target(),
+                data.len()
+            );
+            let catalog =
+                plank::engines::parse(&text, plank::engines::Layer::Published, &mut Vec::new())
+                    .expect("parses");
+            let entry = catalog.plugins["flint"].clone();
+            plank::engineplugin::ensure_ready_in(&home, &entry, &Bytes(data.to_vec()), &mut |_| {
+                true
+            })
+            .expect("installs and trusts");
+            (home, entry)
+        }
+
+        #[test]
+        fn the_respawn_check_passes_an_intact_plugin_and_refuses_a_replaced_one() {
+            let (home, entry) = trusted_home("verify", b"plugin v1 bytes");
+            assert!(verify_managed_in(&home, &entry).is_ok());
+            let path = plank::engineplugin::binary_path_in(&home, &entry);
+            std::fs::write(&path, b"plugin v2 bytes").unwrap();
+            let err = verify_managed_in(&home, &entry).unwrap_err();
+            assert!(err.contains("changed on disk"), "{err}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        #[test]
+        fn the_spawn_closure_runs_the_check_before_every_start_and_starts_nothing_on_failure() {
+            let home =
+                std::env::temp_dir().join(format!("plank-main-spawn-{}", std::process::id()));
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let c2 = calls.clone();
+            let check: ManagedCheck = Box::new(move || {
+                c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err("plugin flint changed on disk since it was trusted".into())
+            });
+            let spawn = flint_spawn_fn(
+                home.clone(),
+                home.join("never-run"),
+                Vec::new(),
+                Some(check),
+            );
+            for _ in 0..2 {
+                let err = spawn().unwrap_err().to_string();
+                assert!(err.contains("not started"), "{err}");
+                assert!(!err.contains("cannot start"), "reached the exec: {err}");
+            }
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+            // Without a check (the explicit route) the exec is attempted.
+            let unchecked = flint_spawn_fn(home.clone(), home.join("never-run"), Vec::new(), None);
+            let err = unchecked().unwrap_err().to_string();
+            assert!(!err.contains("not started"), "{err}");
+            let _ = std::fs::remove_dir_all(&home);
         }
 
         #[test]
         fn the_trust_question_is_refused_unasked_off_a_terminal_and_read_on_one() {
             let mut out = Vec::new();
             let mut input = std::io::Cursor::new(b"y\n".to_vec());
-            assert!(!ask_plugin_trust("Trust it?", false, &mut input, &mut out));
+            let mut err = Vec::new();
+            assert!(!ask_plugin_trust(
+                "Trust it?",
+                false,
+                &mut input,
+                &mut out,
+                &mut err
+            ));
             assert_eq!(input.position(), 0, "must not read stdin");
-            assert!(String::from_utf8(out).unwrap().contains("declined"));
+            assert!(out.is_empty(), "the decline must not reach stdout");
+            assert!(String::from_utf8(err).unwrap().contains("declined"));
             for (line, want) in [
                 ("y\n", true),
                 ("YES\n", true),
@@ -3188,7 +3337,7 @@ mod tests {
                 let mut out = Vec::new();
                 let mut input = std::io::Cursor::new(line.as_bytes().to_vec());
                 assert_eq!(
-                    ask_plugin_trust("Trust it?", true, &mut input, &mut out),
+                    ask_plugin_trust("Trust it?", true, &mut input, &mut out, &mut Vec::new()),
                     want,
                     "{line:?}"
                 );
