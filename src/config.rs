@@ -657,11 +657,6 @@ impl AgentConfig {
             c.generation.ctx_size = ctx;
             c.ctx_size_explicit = true;
         }
-        // Forward recovery from an in-think tool call only pays where such a
-        // call is otherwise wasted. With `thinkingToolCalls` on the stanza is
-        // dispatched as-is, so there is nothing to recover from and forcing a
-        // `</think>` would only cut reasoning short.
-        c.generation.think_tool_recovery = !s.engine.thinking_tool_calls;
         c.sandbox_override = s.safety.sandbox;
         if let Some(b) = s.safety.btw_suspend {
             c.btw.suspend = b;
@@ -2151,7 +2146,6 @@ mod tests {
                 backend: Some("cpu".to_string()),
                 power: Some(50),
                 ctx: Some(4096),
-                thinking_tool_calls: true,
             },
             safety: crate::settings::SafetySettings {
                 sandbox: Some(true),

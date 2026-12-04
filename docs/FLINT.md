@@ -109,10 +109,9 @@ llama.cpp emits three control ids and plank emits the same bytes with none.
 On top of that, the template's `flint_text` escaping applies to every system,
 user and tool section: it drops `<think>` and `</think>` and spells each turn
 marker as `&lt;|…|&gt;`. That is why plank's model-facing Flint text never
-names the think tags: the in-think guidance line
-(`sysprompt::FLINT_IN_THINK_LINE`) and the in-think tool error say "finish
-thinking first" instead, and a test runs both through the escape to prove
-they arrive unchanged.
+names the think tags: the no-draft guidance line
+(`sysprompt::FLINT_NO_DRAFT_LINE`) says "while thinking" instead, and a test
+runs it through the escape to prove it arrives unchanged.
 
 ### Thinking is always on
 

@@ -300,9 +300,8 @@ fn generate(
     // - starts inside `<think>`: ui's `pass_opens_in_think` is deliberately
     //   absent: with permissive thinking tool calls `begin_in_think` is not
     //   observable through greedy sampling, so calling it would be dead code.
-    // - tool calls inside thinking: permissive (true). ui wires this from
-    //   `engine.thinkingToolCalls`; the host has no user settings and that
-    //   setting is going away, so the permissive behavior is the only one.
+    // - tool calls inside thinking: always dispatched; the renderer has no
+    //   switch for it any more.
     // Left at the renderer default on purpose: `set_tool_names` (only feeds
     // the pseudo-tool detector, never greedy), `set_preflight` (edit
     // validation is a plank-side tool concern and stops generation there),
@@ -311,7 +310,6 @@ fn generate(
     // alone because it always knows the dialect).
     let mut renderer = StreamRenderer::with_syntax(NoSink, syntax);
     renderer.set_freeze_on_error(true);
-    renderer.set_thinking_tool_calls(true);
 
     let greedy = AtomicBool::new(false);
     let write_failed = AtomicBool::new(false);
@@ -1504,9 +1502,8 @@ mod tests {
     #[test]
     fn tool_calls_inside_thinking_are_tracked_permissively() {
         // A stanza completes inside `<think>`, then thinking closes and a new
-        // stanza opens. Strict parsing (the renderer default) rejects the first
-        // stanza and then still reports the second as greedy; the permissive
-        // host (`set_thinking_tool_calls(true)`) does not. The host never calls
+        // stanza opens. A stanza inside thinking is dispatched as-is, so the
+        // second is not reported as greedy after the first. The host never calls
         // `begin_in_think`: with permissive parsing it is not observable
         // through greedy, so the stream is tracked the same either way.
         let chunks = [OPEN, "x", STANZA, "</think>\nhi ", OPEN];

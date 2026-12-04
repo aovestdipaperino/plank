@@ -260,8 +260,8 @@ the CPU elsewhere, on a Rust engine that needs neither the
 <code>refs/ds4</code> submodule nor macOS, so a plain
 <code>cargo build</code> does real inference with it. Tool calls,
 thinking, sessions, sub-agents, memory and KV reuse all work as they do
-on DeepSeek; vision, speculative decoding and the System-1 memory gate
-do not exist for it yet.</p>
+on the other engines; vision, speculative decoding and the System-1
+memory gate do not exist for it yet.</p>
 <p>With no <code>-c</code>, Gemma opens the model's whole trained window
 when its KV fits in half of memory; otherwise it takes the largest
 window whose KV fits a third of memory, never below 8,192 tokens. On a

@@ -31,7 +31,7 @@ line and nowhere near these files.
 ## Settings Sections
 
     {
-      "engine":  { "model", "threads", "backend", "power", "ctx", "thinkingToolCalls" },
+      "engine":  { "model", "threads", "backend", "power", "ctx" },
       "ui":      { "respectGitignore", "popupRows", "indexRefreshSecs", "historySize",
                    "showToolCalls", "showToolResults", "showThinking", "crtOff",
                    "easterEggs", "screensaver", "screensaverFace" },

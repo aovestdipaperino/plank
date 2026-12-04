@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>plank — the agent local inference deserves</title>
-<meta name="description" content="A coding agent that runs entirely on your Mac. No cloud, no API keys, no queue. Just you, your Metal GPU, and a very good piece of wood.">
+<title>plank — a coding agent for local and remote models</title>
+<meta name="description" content="A feature-rich coding agent harness for local and remote models. Run Gemma, Inkling or DeepSeek on your own machine, or point it at an OpenAI-compatible or Anthropic endpoint. Same tools, same sessions, same cache, and a very good piece of wood.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%AA%B5%3C/text%3E%3C/svg%3E">
 <style>
   :root{
@@ -224,12 +224,13 @@
   <main>
     <section class="hero">
       <div class="copy">
-        <span class="eyebrow">Local-first coding agent · macOS</span>
+        <span class="eyebrow">Coding-agent harness · local &amp; remote models</span>
         <h1 class="rounded">Meet Plank.<br>It's <span class="say">a good board.</span></h1>
-        <p class="tag rounded">The agent <b>local inference</b> deserves.</p>
-        <p class="blurb">A coding agent that runs entirely on your Mac. No cloud, no API keys,
-        no <span class="mono">“your request has been queued.”</span> Just you, your Metal GPU,
-        and a suspiciously capable piece of wood.</p>
+        <p class="tag rounded">One harness for <b>every model</b>, local or remote.</p>
+        <p class="blurb">A coding agent with a full tool belt, real sessions and a smart cache,
+        built to get the most out of whichever model you give it. Run one on your own
+        hardware and nothing leaves the machine, or point plank at a hosted endpoint
+        when you want more brain. Either way, you get a suspiciously capable piece of wood.</p>
 
         <div class="chan rounded" role="tablist" aria-label="Release channel">
           <button class="seg is-on" id="segStable" role="tab" aria-selected="true" onclick="setChan('stable')">🌲 Stable</button>
@@ -259,28 +260,28 @@
     </section>
 
     <section>
-      <p class="kicker">Why keep it local</p>
-      <h2 class="rounded">Your code stays in the workshop.</h2>
+      <p class="kicker">Your model, your call</p>
+      <h2 class="rounded">Keep it in the workshop, or take it on the road.</h2>
       <div class="whys">
         <div class="why">
           <div class="big">✈️</div>
           <h3>Works in airplane mode</h3>
-          <p>The only agent that respects your window seat. Zero bars, full brain.</p>
+          <p>With a local model, the only agent that respects your window seat. Zero bars, full brain.</p>
         </div>
         <div class="why">
           <div class="big">🔒</div>
-          <h3>No secrets leave the Mac</h3>
-          <p>Your API keys, your NDAs, your embarrassing variable names — all stay home.</p>
+          <h3>Private when you want it</h3>
+          <p>Run locally and your NDAs and embarrassing variable names stay home. Go hosted and you choose exactly which endpoint sees them.</p>
         </div>
         <div class="why">
           <div class="big">🧾</div>
-          <h3>$0.00 per token</h3>
-          <p>The bill for local inference is a slightly warmer laptop. That's the whole invoice.</p>
+          <h3>Pay in watts or in tokens</h3>
+          <p>Local inference costs a slightly warmer laptop. A hosted model costs tokens, and <span class="mono">/usage</span> keeps count.</p>
         </div>
         <div class="why">
           <div class="big">⚡</div>
-          <h3>No round trips</h3>
-          <p>Runs DeepSeek V4 Flash right there on Metal, or Gemma 4 in 5 GB on a laptop. The latency is you thinking.</p>
+          <h3>Bring any engine</h3>
+          <p>Gemma 4, Inkling 2 and DeepSeek V4 Flash run on your own hardware, and any OpenAI-compatible or Anthropic endpoint works too. Swap models without changing how you work.</p>
         </div>
       </div>
     </section>
@@ -305,6 +306,11 @@
           <p>Plug in your own MCP servers via a tidy <span class="mono">.mcp.json</span>. Plank makes friends easily.</p>
         </div>
         <div class="card">
+          <div class="ico">🌐</div>
+          <h3 class="rounded">Local or hosted, same plank</h3>
+          <p>Drive a local engine or an OpenAI-compatible or Anthropic endpoint behind the same trait. Tools, sessions, <span class="mono">/btw</span> and compaction behave the same either way, and a sub-agent can run on a different engine than the main one.</p>
+        </div>
+        <div class="card">
           <div class="ico">💾</div>
           <h3 class="rounded">Remembers things</h3>
           <p>Persistent sessions with a real KV-cache, so it only re-reads the new stuff. Elephants, meet lumber.</p>
@@ -312,7 +318,7 @@
         <div class="card">
           <div class="ico">👁️</div>
           <h3 class="rounded">Looks at your screenshots</h3>
-          <p>Paste a picture and ask what broke. A vision encoder ships beside the model and runs on the same Metal device, so the pixels never leave the Mac.</p>
+          <p>Paste a picture and ask what broke. With a local vision model the pixels never leave your machine.</p>
         </div>
         <div class="card">
           <div class="ico">🔔</div>
@@ -366,8 +372,8 @@
         <figure class="shot">
           <div class="frame"><i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i><b>plank — /context</b></div>
           <img loading="lazy" decoding="async" src="https://raw.githubusercontent.com/aovestdipaperino/plank/main/assets/context-usage.png"
-               alt="plank's /context report showing 12.4k of 1,000,000 tokens used on DeepSeek V4 Flash, broken down by category">
-          <figcaption><b>The <span class="mono">/context</span> report.</b> 12.4k of 1,000,000 tokens used — DeepSeek V4 Flash still has 98.8% of the workshop free.</figcaption>
+               alt="plank's /context report showing 12.4k of 1,000,000 tokens used, broken down by category">
+          <figcaption><b>The <span class="mono">/context</span> report.</b> 12.4k of 1,000,000 tokens used — the model still has 98.8% of the workshop free.</figcaption>
         </figure>
         <figure class="shot">
           <div class="frame"><i class="dot-r"></i><i class="dot-y"></i><i class="dot-g"></i><b>plank — /toks</b></div>
@@ -464,7 +470,7 @@
         <a href="https://github.com/aovestdipaperino/homebrew-tap" target="_blank" rel="noopener">Homebrew tap</a>
       </div>
     </div>
-    <p class="fine">Mac first — Plank is a Mac guy (DeepSeek needs Metal; Gemma will settle for a CPU). No planks were harmed in the making of this agent.
+    <p class="fine">Mac first — Linux and Windows builds are experimental. Gemma will settle for a CPU, the bigger local models want a GPU, and hosted models work anywhere plank builds. No planks were harmed in the making of this agent.
     Not affiliated with your local hardware store. Please do not attempt to actually walk the plank.</p>
   </footer>
 </div>

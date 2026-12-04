@@ -221,7 +221,7 @@ Neither changes what the model receives — the tools run and the results are fe
 
 ## Tool calls inside thinking
 
-By default plank dispatches tool calls the model emits inside its thinking block. Set `engine.thinkingToolCalls` to `false` for strict parity with the ds4 reference, where such a call is instead recovered forward by force-closing the thinking block.
+plank dispatches tool calls the model emits inside its thinking block like any other call.
 
 ---
 

@@ -204,8 +204,7 @@ A few keys cannot take effect until you restart, because what they configure is 
 ```json
 {
   "engine": { "model": "~/models/ds4.gguf", "threads": 8,
-              "backend": "metal", "power": 80, "ctx": 262144,
-              "thinkingToolCalls": true },
+              "backend": "metal", "power": 80, "ctx": 262144 },
   "ui":     { "respectGitignore": true, "popupRows": 15, "indexRefreshSecs": 5,
               "historySize": 512, "showToolCalls": false, "showToolResults": false,
               "showThinking": false, "notifications": "always", "notifyAfterSecs": 10,
@@ -227,7 +226,6 @@ A few keys cannot take effect until you restart, because what they configure is 
 | | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. The default is the ds4 engine's built backend (Metal on macOS, the CPU, CUDA or ROCm on Linux); native engines try Metal, then CUDA, then the CPU. A ROCm build is selected with `cuda`. |
 | | `power` | unset | GPU power cap percent. Same as `--power`. |
 | | `ctx` | 1048576 | Context window in tokens. Same as `-c`. |
-| | `thinkingToolCalls` | `true` | Dispatch tool calls the model emits inside its thinking block. Set `false` for strict `refs/ds4` parity. |
 | `ui` | `respectGitignore` | `true` | Whether `@` completion honours `.gitignore` for untracked files. |
 | | `popupRows` | 15 | Rows the `@` completion popup offers. |
 | | `indexRefreshSecs` | 5 | How long the file index is trusted before a rebuild. |
