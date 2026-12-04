@@ -12,6 +12,7 @@ pub mod engine;
 pub mod hooks;
 pub mod kvcache;
 pub mod native;
+pub mod tuning;
 
 pub use native::{
     Backend, FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN,
