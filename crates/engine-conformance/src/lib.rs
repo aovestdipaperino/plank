@@ -49,7 +49,7 @@ impl ExpectedCaps {
 #[derive(Debug, Clone)]
 pub struct Expect {
     /// Whether the engine keeps durable KV by path (`kv_save_to` and
-    /// `kv_load_from`). When false the three KV checks are skipped.
+    /// `kv_load_from`). When false the KV checks ([`KV_CHECKS`]) are skipped.
     pub kv_by_path: bool,
     /// The capabilities the handshake must report.
     pub caps: ExpectedCaps,
@@ -143,7 +143,20 @@ fn generate_with(
     prompt: &str,
     interrupt: &dyn Fn() -> bool,
 ) -> Result<(String, GenerationStats), String> {
-    let o = opts(engine);
+    generate_n(engine, prompt, None, interrupt)
+}
+
+/// [`generate_with`] with the token budget replaced by `n_predict`.
+fn generate_n(
+    engine: &mut dyn Engine,
+    prompt: &str,
+    n_predict: Option<i32>,
+    interrupt: &dyn Fn() -> bool,
+) -> Result<(String, GenerationStats), String> {
+    let mut o = opts(engine);
+    if let Some(n) = n_predict {
+        o.n_predict = n;
+    }
     let mut text = String::new();
     let stats = engine
         .generate(Prompt::Flat(prompt), &o, interrupt, &|| false, &mut |ev| {
@@ -276,6 +289,9 @@ fn check_kv_wrong_signature(engine: &mut dyn Engine, _expect: &Expect) -> Result
     }
 }
 
+/// Tokens the cancel check allows.
+const CANCEL_BUDGET: i32 = 4096;
+
 fn check_cancel(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
     const LIMIT: Duration = Duration::from_secs(5);
     fresh_session(engine)?;
@@ -283,15 +299,20 @@ fn check_cancel(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String>
     // the generation is under way, then ask it to stop.
     let polls = AtomicUsize::new(0);
     let started = Instant::now();
-    let (_, stats) = generate_with(engine, PROMPT, &|| {
+    // A budget no fast plugin can exhaust in two polls, so the interrupt is
+    // observable; a generation that ended on its own before the budget
+    // (a natural stop) is accepted, one that ran the whole budget is not.
+    let budget = CANCEL_BUDGET.min(engine.ctx_size() / 2).max(16);
+    let (_, stats) = generate_n(engine, PROMPT, Some(budget), &|| {
         polls.fetch_add(1, Ordering::SeqCst) >= 1
     })?;
     let took = started.elapsed();
     if took > LIMIT {
         return Err(format!("the generation took {took:?} after a cancel"));
     }
-    if !stats.interrupted {
-        return Err("the generation finished without reporting the interrupt".into());
+    let ran_out = i64::from(stats.generated) >= i64::from(budget);
+    if !stats.interrupted && ran_out {
+        return Err("the generation ran its whole budget without reporting the interrupt".into());
     }
     Ok(())
 }
