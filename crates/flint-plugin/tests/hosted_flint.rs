@@ -313,7 +313,13 @@ fn wait_within(child: &mut std::process::Child, limit: Duration) -> std::process
 /// Reaped, not a zombie: the pid no longer exists at all.
 #[cfg(unix)]
 fn assert_reaped(child: &std::process::Child) {
-    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    assert_pid_reaped(child.id());
+}
+
+/// [`assert_reaped`] for a pid whose `Child` the client owns.
+#[cfg(unix)]
+fn assert_pid_reaped(pid: u32) {
+    let pid = libc::pid_t::try_from(pid).unwrap();
     // SAFETY: signal 0 only checks that the pid exists.
     assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child reaped");
 }
@@ -362,6 +368,7 @@ fn a_killed_plugin_is_respawned_once_and_answers_again() {
     assert!(err.is_crashed(), "{err}");
     assert_eq!(spawns.load(Ordering::SeqCst), 2);
     assert_ne!(pid.load(Ordering::SeqCst), old, "a new process");
+    assert_pid_reaped(old);
     assert_eq!(*notes.lock().unwrap(), ["engine plugin restarted"]);
     let (again, _) = run(&mut e, T1);
     assert_eq!(again, first);

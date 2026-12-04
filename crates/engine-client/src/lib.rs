@@ -8,6 +8,12 @@
 //! the host relies on (it remembers only the latest cancelled id). Generation
 //! ids start at 1; the host reserves 0 for `WarmSync` events.
 //!
+//! A [`PluginEngine::with_respawn`] engine replaces a crashed plugin, at
+//! most [`MAX_RESPAWNS`] times in its life and never twice in a row without
+//! a completed request in between; see that function. A respawn that only an
+//! error-less call (`count_tokens`, `sync_to_prefix`, ...) met is reported
+//! by the next fallible call, once, as a crashed error.
+//!
 //! The `greedy` argument of `generate` is ignored: the host derives greedy
 //! sampling itself from the stream, so nothing about it crosses the pipe.
 
@@ -26,6 +32,9 @@ use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
 use engine_protocol::frame::{Kind, MAX_FRAME, read_frame, read_json, write_frame, write_json};
 use engine_protocol::msg::{Caps, Hello, KV_SIGNATURE, Request, Response};
+
+/// Respawns allowed over an engine's lifetime.
+const MAX_RESPAWNS: usize = 3;
 
 /// How often `generate` polls `interrupt()` while no message arrives.
 const POLL: Duration = Duration::from_millis(25);
@@ -54,6 +63,10 @@ struct Conn {
     /// How to replace a crashed process; `None` without respawn, or once
     /// the engine has failed for good.
     respawn: Option<Respawn>,
+    /// A respawn happened that no fallible call has reported yet (a call
+    /// without an error channel met the crash). The next fallible call
+    /// returns a crashed error once, so the core learns the session is gone.
+    unreported: bool,
 }
 
 /// The two ends of a connection to a plugin process, as a spawn closure
@@ -136,10 +149,25 @@ struct Respawn {
     spawn: SpawnFn,
     expect_syntax: String,
     note: CrashNote,
+    /// The first handshake's capabilities, which a replacement must match.
+    caps: Option<Caps>,
+    /// Respawns done so far, against [`MAX_RESPAWNS`].
+    done: usize,
     /// The current process crashed or was started without having answered
     /// anything yet; another crash in that state is a crash loop, so the
     /// engine fails for good instead of respawning again.
     unproven: bool,
+}
+
+/// The capabilities a respawned plugin must keep: the ones `PluginEngine`
+/// answers from the first handshake.
+fn same_caps(a: &Caps, b: &Caps) -> bool {
+    a.ctx_size == b.ctx_size
+        && a.wants_structured == b.wants_structured
+        && a.emits_think_tags == b.emits_think_tags
+        && a.kv_truncates_exactly == b.kv_truncates_exactly
+        && a.splits_system_tail == b.splits_system_tail
+        && a.kv_variant == b.kv_variant
 }
 
 fn kill_and_reap(child: &mut Option<Child>) {
@@ -202,10 +230,19 @@ impl Conn {
             return Some(String::new());
         };
         kill_and_reap(&mut self.child);
+        if rs.done >= MAX_RESPAWNS {
+            return Some(format!(
+                "; not restarted again: {MAX_RESPAWNS} restarts already used"
+            ));
+        }
         if rs.unproven {
             return Some("; not restarted again: the last restart crashed at once".into());
         }
         match (rs.spawn)().and_then(|link| connect(link, &rs.expect_syntax)) {
+            Ok((mut fresh, caps, _)) if rs.caps.as_ref().is_some_and(|c| !same_caps(c, &caps)) => {
+                kill_and_reap(&mut fresh.child);
+                Some("; restart failed: the new plugin reports different capabilities".into())
+            }
             Ok((fresh, _, _)) => {
                 // Dropping the old receiver ends the old reader thread at
                 // its next send, so none of its frames reach the new link.
@@ -213,12 +250,32 @@ impl Conn {
                 self.rx = fresh.rx;
                 self.child = fresh.child;
                 rs.unproven = true;
+                rs.done += 1;
+                self.unreported = true;
                 (rs.note)(RESTART_NOTE);
                 self.respawn = Some(rs);
                 None
             }
             Err(e) => Some(format!("; restart failed: {e}")),
         }
+    }
+
+    /// Fails once with a crashed error if a respawn has gone unreported.
+    fn take_unreported(&mut self) -> Result<(), EngineError> {
+        if std::mem::take(&mut self.unreported) {
+            return Err(EngineError::crashed(
+                "engine plugin exited and was restarted since the last call; its session is empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clears the unreported mark when `r` is itself the crash report.
+    fn reported<T>(&mut self, r: Result<T, EngineError>) -> Result<T, EngineError> {
+        if r.as_ref().is_err_and(EngineError::is_crashed) {
+            self.unreported = false;
+        }
+        r
     }
 
     /// The current process completed a request: it is proven.
@@ -400,6 +457,7 @@ fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), 
         dead: None,
         child: link.child,
         respawn: None,
+        unreported: false,
     };
     Ok((conn, caps, plugin))
 }
@@ -429,6 +487,9 @@ impl PluginEngine {
         let (mut conn, caps, plugin) = connect(link, expect_syntax)?;
         conn.was_respawnable = respawn.is_some();
         conn.respawn = respawn;
+        if let Some(rs) = &mut conn.respawn {
+            rs.caps = Some(caps.clone());
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             caps,
@@ -463,6 +524,8 @@ impl PluginEngine {
             spawn,
             expect_syntax: expect_syntax.to_string(),
             note: crash_note,
+            caps: None,
+            done: 0,
             unproven: false,
         };
         Self::from_link(link, expect_syntax, Some(respawn))
@@ -505,9 +568,27 @@ impl PluginEngine {
         self.lock()?.call(req)
     }
 
+    /// [`Self::call`] for a caller that passes the error on: a respawn no
+    /// call has reported yet is reported first, once, before anything is
+    /// sent.
+    fn call_fallible(&self, req: &Request) -> Result<Response, EngineError> {
+        let mut conn = self.lock()?;
+        conn.take_unreported()?;
+        let r = conn.call(req);
+        conn.reported(r)
+    }
+
+    /// [`Self::call_ack`] for callers that drop the error.
+    fn call_ack_quiet(&self, what: &str, req: &Request) -> Result<(), EngineError> {
+        match self.call(req)? {
+            Response::Ack => Ok(()),
+            other => Err(unexpected(what, &other)),
+        }
+    }
+
     /// A request answered with `Ack`.
     fn call_ack(&self, what: &str, req: &Request) -> Result<(), EngineError> {
-        match self.call(req)? {
+        match self.call_fallible(req)? {
             Response::Ack => Ok(()),
             other => Err(unexpected(what, &other)),
         }
@@ -542,39 +623,45 @@ impl Engine for PluginEngine {
             ));
         };
         let mut conn = self.lock()?;
-        let id = conn.next_id;
-        conn.next_id += 1;
-        conn.send(&Request::Generate {
-            id,
-            prompt: text.to_string(),
-            opts: opts.clone(),
-        })?;
-        let mut cancelled = false;
-        loop {
-            conn.check_alive()?;
-            match conn.rx.recv_timeout(POLL) {
-                Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
-                Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
-                    conn.mark_alive();
-                    return Ok(stats);
+        conn.take_unreported()?;
+        let r = (|conn: &mut Conn| -> Result<GenerationStats, EngineError> {
+            let id = conn.next_id;
+            conn.next_id += 1;
+            conn.send(&Request::Generate {
+                id,
+                prompt: text.to_string(),
+                opts: opts.clone(),
+            })?;
+            let mut cancelled = false;
+            loop {
+                conn.check_alive()?;
+                match conn.rx.recv_timeout(POLL) {
+                    Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
+                    Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
+                        conn.mark_alive();
+                        return Ok(stats);
+                    }
+                    Ok(Msg::Resp(Response::Failed { id: x, error }))
+                        if x.is_none_or(|x| x == id) =>
+                    {
+                        return Err(error);
+                    }
+                    Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
+                    Ok(Msg::Kv(_)) => {
+                        return Err(conn.fail("a raw frame arrived without KvFollows".into()));
+                    }
+                    Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(conn.fail("connection closed".into()));
+                    }
                 }
-                Ok(Msg::Resp(Response::Failed { id: x, error })) if x.is_none_or(|x| x == id) => {
-                    return Err(error);
-                }
-                Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
-                Ok(Msg::Kv(_)) => {
-                    return Err(conn.fail("a raw frame arrived without KvFollows".into()));
-                }
-                Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => {
-                    return Err(conn.fail("connection closed".into()));
+                if !cancelled && interrupt() {
+                    cancelled = true;
+                    conn.send(&Request::Cancel { id })?;
                 }
             }
-            if !cancelled && interrupt() {
-                cancelled = true;
-                conn.send(&Request::Cancel { id })?;
-            }
-        }
+        })(&mut conn);
+        conn.reported(r)
     }
 
     fn count_tokens(&self, text: &str) -> i32 {
@@ -620,29 +707,33 @@ impl Engine for PluginEngine {
     /// final `Bool`, so this cannot use the plain request/reply path.
     fn warm_sync(&mut self, on_event: &mut dyn FnMut(EngineEvent)) -> Result<bool, EngineError> {
         let mut conn = self.lock()?;
-        conn.send(&Request::WarmSync)?;
-        loop {
-            match conn.recv()? {
-                Msg::Resp(Response::Event { id: 0, event }) => on_event(event),
-                Msg::Resp(Response::Bool(b)) => {
-                    conn.mark_alive();
-                    return Ok(b);
+        conn.take_unreported()?;
+        let r = (|conn: &mut Conn| -> Result<bool, EngineError> {
+            conn.send(&Request::WarmSync)?;
+            loop {
+                match conn.recv()? {
+                    Msg::Resp(Response::Event { id: 0, event }) => on_event(event),
+                    Msg::Resp(Response::Bool(b)) => {
+                        conn.mark_alive();
+                        return Ok(b);
+                    }
+                    Msg::Resp(Response::Failed { error, .. }) => return Err(error),
+                    Msg::Resp(Response::Event { .. } | Response::Done { .. }) => {}
+                    Msg::Resp(other) => return Err(unexpected("WarmSync", &other)),
+                    Msg::Kv(_) => {
+                        return Err(conn.fail("a raw frame arrived without KvFollows".into()));
+                    }
+                    Msg::Closed(_) => unreachable!("recv maps Closed to an error"),
                 }
-                Msg::Resp(Response::Failed { error, .. }) => return Err(error),
-                Msg::Resp(Response::Event { .. } | Response::Done { .. }) => {}
-                Msg::Resp(other) => return Err(unexpected("WarmSync", &other)),
-                Msg::Kv(_) => {
-                    return Err(conn.fail("a raw frame arrived without KvFollows".into()));
-                }
-                Msg::Closed(_) => unreachable!("recv maps Closed to an error"),
             }
-        }
+        })(&mut conn);
+        conn.reported(r)
     }
 
     // The next four have no error channel: a failure is dropped here and the
     // next fallible call reports a broken connection.
     fn sync_to_prefix(&mut self, transcript: &str) {
-        let _ = self.call_ack(
+        let _ = self.call_ack_quiet(
             "SyncToPrefix",
             &Request::SyncToPrefix {
                 transcript: transcript.to_string(),
@@ -662,11 +753,11 @@ impl Engine for PluginEngine {
     }
 
     fn set_think_mode(&mut self, mode: ThinkMode) {
-        let _ = self.call_ack("SetThinkMode", &Request::SetThinkMode { mode });
+        let _ = self.call_ack_quiet("SetThinkMode", &Request::SetThinkMode { mode });
     }
 
     fn set_trusted_system_prefix(&mut self, len: usize) {
-        let _ = self.call_ack(
+        let _ = self.call_ack_quiet(
             "SetTrustedSystemPrefix",
             &Request::SetTrustedSystemPrefix { len },
         );
@@ -693,21 +784,25 @@ impl Engine for PluginEngine {
             ));
         }
         let mut conn = self.lock()?;
-        conn.send(&Request::SetKv)?;
-        if let Err(e) = write_frame(&mut conn.writer, Kind::Raw, &blob) {
-            return Err(conn.fail(format!("write failed: {e}")));
-        }
-        match conn.reply()? {
-            Response::Ack => Ok(()),
-            other => Err(unexpected("SetKv", &other)),
-        }
+        conn.take_unreported()?;
+        let r = (|conn: &mut Conn| -> Result<(), EngineError> {
+            conn.send(&Request::SetKv)?;
+            if let Err(e) = write_frame(&mut conn.writer, Kind::Raw, &blob) {
+                return Err(conn.fail(format!("write failed: {e}")));
+            }
+            match conn.reply()? {
+                Response::Ack => Ok(()),
+                other => Err(unexpected("SetKv", &other)),
+            }
+        })(&mut conn);
+        conn.reported(r)
     }
 
     /// By path: the host's engine does the file IO, so no raw frame crosses
     /// the pipe and the frame limit does not apply.
     fn kv_save_to(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
         let path = utf8_kv_path(path)?;
-        match self.call(&Request::SaveKv {
+        match self.call_fallible(&Request::SaveKv {
             path,
             signature: signature.to_string(),
         })? {
@@ -718,7 +813,7 @@ impl Engine for PluginEngine {
 
     fn kv_load_from(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
         let path = utf8_kv_path(path)?;
-        match self.call(&Request::LoadKv {
+        match self.call_fallible(&Request::LoadKv {
             path,
             signature: signature.to_string(),
         })? {
@@ -1594,6 +1689,27 @@ mod tests {
         NoSpawn,
     }
 
+    /// The capabilities an `EchoEngine` host announces, so a dying host can
+    /// be replaced by a live one without a capabilities mismatch.
+    fn echo_caps() -> Caps {
+        let (req_r, _req_w) = pipe().unwrap();
+        let (mut resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "life".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = EchoEngine::new(4096);
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        let _hello: Option<Response> = read_json(&mut resp_r).unwrap();
+        match read_json(&mut resp_r).unwrap() {
+            Some(Response::Ready(c)) => c,
+            other => panic!("expected Ready, got {other:?}"),
+        }
+    }
+
     fn host_for(life: Life) -> std::io::Result<Link> {
         let (req_r, req_w) = pipe()?;
         let (resp_r, mut resp_w) = pipe()?;
@@ -1623,7 +1739,7 @@ mod tests {
                     0
                 };
                 write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
-                write_json(&mut resp_w, &Response::Ready(odd_caps())).unwrap();
+                write_json(&mut resp_w, &Response::Ready(echo_caps())).unwrap();
                 std::thread::spawn(move || {
                     let mut req_r = req_r;
                     if matches!(life, Life::DiesIdle) {
@@ -1820,5 +1936,123 @@ mod tests {
         drop(req_r);
         let err = e.warm_reset("s").unwrap_err();
         assert!(!err.is_crashed(), "{err}");
+    }
+
+    #[test]
+    fn a_crash_hit_by_an_errorless_call_is_reported_once_by_the_next_fallible_one() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Echo]);
+        let mut e = r.engine.take().unwrap();
+        // count_tokens has no error channel: it estimates and moves on.
+        assert!(e.count_tokens("hello world") > 0);
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+        let err = gen_text(&mut e).unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        assert!(gen_text(&mut e).is_ok());
+        assert!(gen_text(&mut e).is_ok());
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_crash_reported_by_its_own_call_is_not_reported_again() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Echo]);
+        let mut e = r.engine.take().unwrap();
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        e.warm_reset("s").unwrap();
+    }
+
+    #[test]
+    fn respawns_are_capped_per_engine_lifetime() {
+        let lives = vec![Life::DiesAfter { ok: 1 }; 6];
+        let mut r = rig(lives);
+        let mut e = r.engine.take().unwrap();
+        for _ in 0..MAX_RESPAWNS {
+            e.warm_reset("s").unwrap();
+            assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        }
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 1 + MAX_RESPAWNS);
+        e.warm_reset("s").unwrap();
+        let err = gen_text(&mut e).unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        assert!(e.warm_reset("s").unwrap_err().is_crashed());
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 1 + MAX_RESPAWNS);
+        assert_eq!(r.notes.lock().unwrap().len(), MAX_RESPAWNS);
+    }
+
+    /// Handshakes with `ctx` as the window, reads one request, records a
+    /// Generate's id and hangs up (or, with `answer`, completes it).
+    fn id_host(
+        ctx: i32,
+        ids: Arc<std::sync::Mutex<Vec<u64>>>,
+        answer: bool,
+    ) -> std::io::Result<Link> {
+        let (req_r, req_w) = pipe()?;
+        let (resp_r, mut resp_w) = pipe()?;
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(
+            &mut resp_w,
+            &Response::Ready(Caps {
+                ctx_size: ctx,
+                ..odd_caps()
+            }),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            let mut req_r = req_r;
+            if let Ok(Some(Request::Generate { id, .. })) = read_json(&mut req_r) {
+                ids.lock().unwrap().push(id);
+                if answer {
+                    let stats = GenerationStats::default();
+                    let _ = write_json(&mut resp_w, &Response::Done { id, stats });
+                    let _ = read_json::<Request>(&mut req_r);
+                }
+            }
+        });
+        Ok(Link::from_streams(resp_r, req_w))
+    }
+
+    #[test]
+    fn generation_ids_keep_counting_across_a_respawn() {
+        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let n = Arc::new(AtomicUsize::new(0));
+        let (i2, n2) = (ids.clone(), n.clone());
+        let mut e = PluginEngine::with_respawn(
+            Box::new(move || {
+                let k = n2.fetch_add(1, Ordering::SeqCst);
+                id_host(1234, i2.clone(), k > 0).map_err(|e| EngineError::new(e.to_string()))
+            }),
+            "dsml41",
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        gen_text(&mut e).unwrap();
+        assert_eq!(*ids.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn a_respawned_plugin_with_different_capabilities_is_a_failed_restart() {
+        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let n = Arc::new(AtomicUsize::new(0));
+        let notes = Arc::new(AtomicUsize::new(0));
+        let (n2, notes2) = (n.clone(), notes.clone());
+        let mut e = PluginEngine::with_respawn(
+            Box::new(move || {
+                let k = n2.fetch_add(1, Ordering::SeqCst);
+                let ctx = if k == 0 { 1234 } else { 99 };
+                id_host(ctx, ids.clone(), true).map_err(|e| EngineError::new(e.to_string()))
+            }),
+            "dsml41",
+            Box::new(move |_| {
+                notes2.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+        let err = e.warm_reset("s").unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        assert!(err.to_string().contains("capabilities"), "{err}");
+        assert_eq!(notes.load(Ordering::SeqCst), 0);
+        assert_eq!(e.ctx_size(), 1234);
+        assert!(e.warm_reset("s").unwrap_err().is_crashed());
+        assert_eq!(n.load(Ordering::SeqCst), 2);
     }
 }
