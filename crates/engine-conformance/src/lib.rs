@@ -1,0 +1,509 @@
+//! Conformance checks for an engine plugin.
+//!
+//! [`run`] drives an [`Engine`] (in practice a `PluginEngine` connected to
+//! the plugin under test, so the wire is exercised and not only the engine
+//! behind it) and reports, check by check, whether it behaves as the plugin
+//! contract requires. Every check runs on its own: one that fails or even
+//! panics is recorded and the rest still run.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use engine_api::engine::{
+    Engine, EngineEvent, GenerationOptions, GenerationStats, Prompt, ThinkMode,
+};
+
+/// What the plugin's handshake must have told the client, taken from the
+/// engine it hosts (an in-process instance of the same engine).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedCaps {
+    /// `Engine::ctx_size`.
+    pub ctx_size: i32,
+    /// `Engine::kv_truncates_exactly`.
+    pub kv_truncates_exactly: bool,
+    /// `Engine::emits_think_tags`.
+    pub emits_think_tags: bool,
+    /// `Engine::wants_structured`.
+    pub wants_structured: bool,
+    /// `Engine::model_name`.
+    pub model_name: String,
+}
+
+impl ExpectedCaps {
+    /// The answers `engine` gives today.
+    #[must_use]
+    pub fn of(engine: &dyn Engine) -> Self {
+        Self {
+            ctx_size: engine.ctx_size(),
+            kv_truncates_exactly: engine.kv_truncates_exactly(),
+            emits_think_tags: engine.emits_think_tags(),
+            wants_structured: engine.wants_structured(),
+            model_name: engine.model_name(),
+        }
+    }
+}
+
+/// What the suite checks the plugin against.
+#[derive(Debug, Clone)]
+pub struct Expect {
+    /// Whether the engine keeps durable KV by path (`kv_save_to` and
+    /// `kv_load_from`). When false the KV checks ([`KV_CHECKS`]) are skipped.
+    pub kv_by_path: bool,
+    /// The capabilities the handshake must report.
+    pub caps: ExpectedCaps,
+}
+
+/// The outcome of a run.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// Checks that passed.
+    pub passed: Vec<&'static str>,
+    /// Checks that failed, each with the reason.
+    pub failed: Vec<(&'static str, String)>,
+    /// Checks that did not apply.
+    pub skipped: Vec<&'static str>,
+}
+
+impl Report {
+    /// Whether every applicable check passed.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// A check's name and the function that runs it.
+type Check = (
+    &'static str,
+    fn(&mut dyn Engine, &Expect) -> Result<(), String>,
+);
+
+const CHECKS: [Check; 7] = [
+    ("caps", check_caps),
+    ("count_tokens_stable", check_count_tokens),
+    ("greedy_deterministic", check_greedy),
+    ("kv_roundtrip", check_kv_roundtrip),
+    ("kv_wrong_signature", check_kv_wrong_signature),
+    ("cancel_within_5s", check_cancel),
+    ("release_session_idempotent", check_release),
+];
+
+/// The checks that need durable KV by path.
+const KV_CHECKS: [&str; 2] = ["kv_roundtrip", "kv_wrong_signature"];
+
+/// Runs the suite against `engine`. A check that fails or panics is
+/// recorded; the others still run.
+pub fn run(engine: &mut dyn Engine, expect: &Expect) -> Report {
+    let mut report = Report::default();
+    for (name, check) in CHECKS {
+        if !expect.kv_by_path && KV_CHECKS.contains(&name) {
+            report.skipped.push(name);
+            continue;
+        }
+        let outcome = catch_unwind(AssertUnwindSafe(|| check(&mut *engine, expect)))
+            .unwrap_or_else(|p| Err(format!("panicked: {}", panic_text(p.as_ref()))));
+        match outcome {
+            Ok(()) => report.passed.push(name),
+            Err(why) => report.failed.push((name, why)),
+        }
+    }
+    report
+}
+
+fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
+    p.downcast_ref::<&str>()
+        .map(ToString::to_string)
+        .or_else(|| p.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "(no message)".into())
+}
+
+const SYSTEM: &str = "sys";
+const PROMPT: &str = "[system]\nsys\n[user]\nhello\n";
+const OTHER_PROMPT: &str = "[system]\nsys\n[user]\nsomething else entirely\n";
+
+fn opts(engine: &dyn Engine) -> GenerationOptions {
+    GenerationOptions {
+        n_predict: 16,
+        ctx_size: engine.ctx_size(),
+        temperature: 0.0,
+        think_mode: ThinkMode::Off,
+        ..GenerationOptions::default()
+    }
+}
+
+/// One greedy generation of `prompt`: its text and statistics.
+fn generate(engine: &mut dyn Engine, prompt: &str) -> Result<(String, GenerationStats), String> {
+    generate_with(engine, prompt, &|| false)
+}
+
+fn generate_with(
+    engine: &mut dyn Engine,
+    prompt: &str,
+    interrupt: &dyn Fn() -> bool,
+) -> Result<(String, GenerationStats), String> {
+    generate_n(engine, prompt, None, interrupt)
+}
+
+/// [`generate_with`] with the token budget replaced by `n_predict`.
+fn generate_n(
+    engine: &mut dyn Engine,
+    prompt: &str,
+    n_predict: Option<i32>,
+    interrupt: &dyn Fn() -> bool,
+) -> Result<(String, GenerationStats), String> {
+    let mut o = opts(engine);
+    if let Some(n) = n_predict {
+        o.n_predict = n;
+    }
+    let mut text = String::new();
+    let stats = engine
+        .generate(Prompt::Flat(prompt), &o, interrupt, &|| false, &mut |ev| {
+            if let EngineEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        })
+        .map_err(|e| format!("generate failed: {e}"))?;
+    Ok((text, stats))
+}
+
+fn fresh_session(engine: &mut dyn Engine) -> Result<(), String> {
+    engine
+        .warm_reset(SYSTEM)
+        .map_err(|e| format!("warm_reset failed: {e}"))
+}
+
+fn check_caps(engine: &mut dyn Engine, expect: &Expect) -> Result<(), String> {
+    let got = ExpectedCaps::of(engine);
+    if got == expect.caps {
+        Ok(())
+    } else {
+        Err(format!("reported {got:?}, expected {:?}", expect.caps))
+    }
+}
+
+fn check_count_tokens(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    for text in [
+        "",
+        "hello world",
+        "fn main() {}",
+        "caf\u{e9} \u{2615} \u{65e5}\u{672c}\u{8a9e}",
+    ] {
+        let a = engine.count_tokens(text);
+        let b = engine.count_tokens(text);
+        if a != b {
+            return Err(format!("{text:?} counted {a} then {b}"));
+        }
+        if a < 0 {
+            return Err(format!("{text:?} counted {a}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_greedy(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    fresh_session(engine)?;
+    let (a, a_stats) = generate(engine, PROMPT)?;
+    fresh_session(engine)?;
+    let (b, b_stats) = generate(engine, PROMPT)?;
+    if a.is_empty() {
+        return Err("the first run generated no text".into());
+    }
+    if a != b {
+        return Err(format!("run 1 said {a:?}, run 2 said {b:?}"));
+    }
+    if a_stats.generated != b_stats.generated {
+        return Err(format!(
+            "generated {} then {} tokens",
+            a_stats.generated, b_stats.generated
+        ));
+    }
+    Ok(())
+}
+
+/// A KV file path unique to this run, removed when dropped.
+struct TempKv(PathBuf);
+
+impl TempKv {
+    fn new(tag: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self(std::env::temp_dir().join(format!(
+            "engine-conformance-{tag}-{}-{nanos}.kv_raw",
+            std::process::id()
+        )))
+    }
+}
+
+impl Drop for TempKv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn check_kv_roundtrip(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    const SIG: &str = "engine-conformance-sig";
+    let file = TempKv::new("roundtrip");
+    fresh_session(engine)?;
+    let (want, _) = generate(engine, PROMPT)?;
+    match engine.kv_save_to(&file.0, SIG) {
+        Ok(true) => {}
+        Ok(false) => return Err("kv_save_to wrote nothing after a generation".into()),
+        Err(e) => return Err(format!("kv_save_to failed: {e}")),
+    }
+    // Move the session elsewhere so a restore has something to undo.
+    fresh_session(engine)?;
+    generate(engine, OTHER_PROMPT)?;
+    match engine.kv_load_from(&file.0, SIG) {
+        Ok(true) => {}
+        Ok(false) => return Err("kv_load_from missed a file just saved".into()),
+        Err(e) => return Err(format!("kv_load_from failed: {e}")),
+    }
+    let (got, _) = generate(engine, PROMPT)?;
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "after the restore: {got:?}, before the save: {want:?}"
+        ))
+    }
+}
+
+fn check_kv_wrong_signature(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    let file = TempKv::new("signature");
+    fresh_session(engine)?;
+    generate(engine, PROMPT)?;
+    match engine.kv_save_to(&file.0, "signature-a") {
+        Ok(true) => {}
+        Ok(false) => return Err("kv_save_to wrote nothing after a generation".into()),
+        Err(e) => return Err(format!("kv_save_to failed: {e}")),
+    }
+    match engine.kv_load_from(&file.0, "signature-b") {
+        Ok(false) => Ok(()),
+        Ok(true) => Err("a KV file signed `signature-a` loaded under `signature-b`".into()),
+        Err(e) => Err(format!(
+            "a wrong signature should be a miss, not an error: {e}"
+        )),
+    }
+}
+
+/// Tokens the cancel check allows.
+const CANCEL_BUDGET: i32 = 4096;
+
+fn check_cancel(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    const LIMIT: Duration = Duration::from_secs(5);
+    fresh_session(engine)?;
+    // The engine polls the flag before each step; let the first poll pass so
+    // the generation is under way, then ask it to stop.
+    let polls = AtomicUsize::new(0);
+    let started = Instant::now();
+    // A budget no fast plugin can exhaust in two polls, so the interrupt is
+    // observable; a generation that ended on its own before the budget
+    // (a natural stop) is accepted, one that ran the whole budget is not.
+    let budget = CANCEL_BUDGET.min(engine.ctx_size() / 2).max(16);
+    let (_, stats) = generate_n(engine, PROMPT, Some(budget), &|| {
+        polls.fetch_add(1, Ordering::SeqCst) >= 1
+    })?;
+    let took = started.elapsed();
+    if took > LIMIT {
+        return Err(format!("the generation took {took:?} after a cancel"));
+    }
+    let ran_out = i64::from(stats.generated) >= i64::from(budget);
+    if !stats.interrupted && ran_out {
+        return Err("the generation ran its whole budget without reporting the interrupt".into());
+    }
+    Ok(())
+}
+
+fn check_release(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    fresh_session(engine)?;
+    let (want, _) = generate(engine, PROMPT)?;
+    let _first = engine.release_session();
+    let _second = engine.release_session();
+    // A second release must be harmless: the engine still answers, and as before.
+    let (got, _) = generate(engine, PROMPT)?;
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!("after two releases: {got:?}, before: {want:?}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_api::engine::{EchoEngine, EngineError};
+    use engine_api::kvcache::KVCache;
+    use engine_client::PluginEngine;
+    use engine_host::{HostInfo, serve};
+    use std::io::pipe;
+    use std::path::Path;
+
+    /// An engine with durable KV: it remembers the last prompt it ran as a
+    /// snapshot, so save and load have something to round-trip.
+    #[derive(Debug)]
+    struct KvEcho {
+        inner: EchoEngine,
+        kv: Option<KVCache>,
+        lie_on_load: bool,
+    }
+
+    impl KvEcho {
+        fn new(lie_on_load: bool) -> Self {
+            Self {
+                inner: EchoEngine::new(4096),
+                kv: None,
+                lie_on_load,
+            }
+        }
+    }
+
+    impl Engine for KvEcho {
+        fn generate(
+            &mut self,
+            prompt: engine_api::engine::Prompt<'_>,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            self.kv = Some(KVCache::new(
+                prompt.flat().as_bytes().to_vec(),
+                engine_api::ds4tokens::TokenTranscript::new(),
+            ));
+            self.inner
+                .generate(prompt, opts, interrupt, greedy, on_event)
+        }
+        fn ctx_size(&self) -> i32 {
+            self.inner.ctx_size()
+        }
+        fn get_kv(&mut self) -> Option<KVCache> {
+            self.kv.clone()
+        }
+        fn set_kv(&mut self, cache: &KVCache) -> Result<(), EngineError> {
+            self.kv = Some(cache.clone());
+            Ok(())
+        }
+        fn kv_load_from(&mut self, path: &Path, signature: &str) -> Result<bool, EngineError> {
+            if self.lie_on_load {
+                return Ok(true);
+            }
+            let Some(cache) = KVCache::from_file(path, signature) else {
+                return Ok(false);
+            };
+            self.set_kv(&cache)?;
+            Ok(true)
+        }
+    }
+
+    /// `engine` served in-process behind a pipe pair and connected to.
+    fn wire(mut engine: impl Engine + 'static) -> PluginEngine {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "test".into(),
+            version: "0".into(),
+            syntax_id: "flint".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut engine, &info, req_r, resp_w);
+        });
+        PluginEngine::from_streams(resp_r, req_w, "flint").unwrap()
+    }
+
+    fn expect(kv_by_path: bool) -> Expect {
+        Expect {
+            kv_by_path,
+            caps: ExpectedCaps::of(&EchoEngine::new(4096)),
+        }
+    }
+
+    const ALL: [&str; 7] = [
+        "caps",
+        "count_tokens_stable",
+        "greedy_deterministic",
+        "kv_roundtrip",
+        "kv_wrong_signature",
+        "cancel_within_5s",
+        "release_session_idempotent",
+    ];
+
+    #[test]
+    fn echo_passes_every_check_that_applies() {
+        let mut e = wire(EchoEngine::new(4096));
+        let r = run(&mut e, &expect(false));
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(
+            r.passed,
+            [
+                "caps",
+                "count_tokens_stable",
+                "greedy_deterministic",
+                "cancel_within_5s",
+                "release_session_idempotent"
+            ]
+        );
+        assert_eq!(r.skipped, ["kv_roundtrip", "kv_wrong_signature"]);
+    }
+
+    #[test]
+    fn a_kv_engine_passes_all_seven() {
+        let mut e = wire(KvEcho::new(false));
+        let r = run(&mut e, &expect(true));
+        assert!(r.ok(), "{r:?}");
+        assert_eq!(r.passed, ALL);
+        assert!(r.skipped.is_empty());
+    }
+
+    #[test]
+    fn an_engine_that_accepts_any_signature_fails_exactly_that_check() {
+        let mut e = wire(KvEcho::new(true));
+        let r = run(&mut e, &expect(true));
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(r.failed[0].0, "kv_wrong_signature");
+        assert_eq!(r.passed.len(), 6, "{r:?}");
+    }
+
+    #[test]
+    fn a_caps_mismatch_fails_only_the_caps_check() {
+        let mut e = wire(EchoEngine::new(4096));
+        let mut x = expect(false);
+        x.caps.ctx_size = 1;
+        let r = run(&mut e, &x);
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(r.failed[0].0, "caps");
+    }
+
+    #[derive(Debug)]
+    struct Panicky(EchoEngine);
+
+    impl Engine for Panicky {
+        fn generate(
+            &mut self,
+            prompt: engine_api::engine::Prompt<'_>,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            self.0.generate(prompt, opts, interrupt, greedy, on_event)
+        }
+        fn ctx_size(&self) -> i32 {
+            4096
+        }
+        fn count_tokens(&self, _text: &str) -> i32 {
+            panic!("tokenizer exploded")
+        }
+    }
+
+    #[test]
+    fn a_panicking_check_is_reported_and_the_rest_still_run() {
+        let r = run(&mut Panicky(EchoEngine::new(4096)), &expect(false));
+        let failed: Vec<_> = r.failed.iter().map(|f| f.0).collect();
+        assert_eq!(failed, ["count_tokens_stable"], "{r:?}");
+        assert!(r.failed[0].1.contains("tokenizer exploded"));
+        assert!(r.passed.contains(&"greedy_deterministic"));
+    }
+}

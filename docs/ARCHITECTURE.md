@@ -313,7 +313,7 @@ loop — with piped stdin there is no live input to multiplex.
 
 - `goal.rs` — `/goal` autonomous loop: iteration state, adjudication prompt, and verdict parsing. Pure logic; `ui.rs` drives it from both front ends.
 
-### Engine abstraction (`engine.rs`, `ds4engine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`, `crates/local-inference-engine`, `snapshot.rs`)
+### Engine abstraction (`engine.rs`, `ds4engine.rs`, `crates/native-engine` (`nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`), `inklingengine.rs`, `crates/local-inference-engine`, the engine plugin crates, `snapshot.rs`)
 - `engine.rs` — the `Engine` trait (`generate` over `Prompt::{Flat, Structured}`,
   `warm_reset`/`warm_append`/`warm_sync`, `get_kv`/`set_kv`, `count_tokens`,
   `ctx_size`, plus `generate_aside` /
@@ -349,7 +349,7 @@ loop — with piped stdin there is no live input to multiplex.
   `ds4_session_eval_speculative_argmax` instead of one `ds4_session_eval` per
   token — the only entry point that consumes drafts, and the reason configuring
   the engine for speculation is not on its own enough to get any benefit from it.
-- `nativeengine.rs` — `NativeEngine<F: NativeFamily>`, the one `Engine`
+- `nativeengine.rs` (in `crates/native-engine`, re-exported as `plank::nativeengine`; the Gemma and Flint families below live there too) — `NativeEngine<F: NativeFamily>`, the one `Engine`
   implementation for models that run in native Rust. The live session is a
   `NativeSession` (a trait: gemma-engine's `Session` for Gemma and Flint, the
   Inkling engine's `OwnedSession` behind `InklingSession` for Inkling). It owns the model, the
@@ -363,7 +363,7 @@ loop — with piped stdin there is no live input to multiplex.
   counts as exact (`truncates_exactly`) and what closes a cut-short reply
   (`reply_closing`).
   `make_local_engine` routes a Gemma or Flint model here under either cfg.
-- `gemmaengine.rs` — `GemmaFamily` and `GemmaEngine`
+- `gemmaengine.rs` (`crates/native-engine/src/gemmaengine.rs`) — `GemmaFamily` and `GemmaEngine`
   (`NativeEngine<GemmaFamily>`), Gemma 4 behind `Engine` (feature `gemma`,
   default on). Unlike `Ds4Engine` it needs neither `refs/ds4` nor macOS. It
   keeps the ds4 engine's transcript discipline: the leading sections that
@@ -386,7 +386,7 @@ loop — with piped stdin there is no live input to multiplex.
   sliding layers. `session.rs` holds the live session, with chunked prefill
   and truncate. `sample.rs` is the sampler. `tests/reference.rs` checks the
   forward pass against llama.cpp; it is opt-in through `PLANK_GEMMA_GGUF`.
-- `flintengine.rs` — `FlintFamily` and `FlintEngine`
+- `flintengine.rs` (`crates/native-engine/src/flintengine.rs`) — `FlintFamily` and `FlintEngine`
   (`NativeEngine<FlintFamily>`), Flint behind `Engine` (feature `flint`,
   default on). It renders with `flint_engine::template`, turns the tools
   block that the system text carries between the `sysprompt::FLINT_TOOLS_OPEN`
@@ -395,6 +395,15 @@ loop — with piped stdin there is no live input to multiplex.
   stays within 2 GiB (`chunk_for`), and refuses a file larger than the Metal
   device's `maxBufferLength`. The format, the decisions behind it and the v1
   limits are in `docs/FLINT.md`.
+- Engine plugin crates — `crates/engine-api` (the `Engine` seam and the
+  small shared types), `crates/engine-protocol` (frames and messages),
+  `crates/engine-host` (`serve` any `Engine` on stdio), `crates/engine-client`
+  (`PluginEngine`, re-exported as `plank::pluginengine`) and
+  `crates/flint-plugin` (a standalone Flint host binary that links neither
+  the root crate nor the C engine). Opt-in only: `PLANK_ENGINE_HOST=1` runs a
+  Gemma model in a `plank --engine-host` child and
+  `PLANK_FLINT_PLUGIN=<path>` runs Flint in that binary; see
+  `docs/ENGINE-PLUGINS.md`.
 - `inklingengine.rs`: `InklingFamily` and `InklingSession` (feature
   `inkling`, default on; the engine itself is macOS only). `InklingSession`
   puts one `crates/inkling-engine` `OwnedSession` behind `NativeSession`:

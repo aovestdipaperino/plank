@@ -12,7 +12,7 @@
 //! sees what it sees from every other local model. Past turns' thoughts stay
 //! in history: recorded tokens are reused verbatim.
 //!
-//! [`Engine`]: crate::engine::Engine
+//! [`Engine`]: engine_api::engine::Engine
 //! [`NativeEngine`]: crate::nativeengine::NativeEngine
 
 use std::path::Path;
@@ -23,8 +23,8 @@ use gemma_engine::model::Model;
 use gemma_engine::template::{self, Kind};
 use gemma_engine::tokenizer::GemmaTokenizer;
 
-use crate::engine::{EngineError, Utf8Stream};
 use crate::nativeengine::engine_error;
+use engine_api::engine::{EngineError, Utf8Stream};
 
 /// Bytes of a thought block's channel name held back before giving up on
 /// finding its `\n`. The model writes `thought\n`; anything longer is not a
@@ -41,7 +41,7 @@ pub struct GemmaFamily {
     controls: Controls,
 }
 
-/// Gemma 4 behind [`crate::engine::Engine`]: one model, one live session, and
+/// Gemma 4 behind [`engine_api::engine::Engine`]: one model, one live session, and
 /// the token transcript that describes what the session's KV was built from.
 pub type GemmaEngine = crate::nativeengine::NativeEngine<GemmaFamily>;
 
@@ -199,10 +199,10 @@ impl ThinkTranslator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{
+    use crate::nativeengine::to_u32;
+    use engine_api::engine::{
         Engine, EngineEvent, GenerationOptions, GenerationStats, Prompt, ThinkMode,
     };
-    use crate::nativeengine::to_u32;
 
     /// The shared [`crate::nativeengine::default_ctx`] as Gemma calls it:
     /// the file's limits.
@@ -248,7 +248,7 @@ mod tests {
         assert_eq!(default_ctx(128 * GIB, tiny), 4_096);
         assert_eq!(default_ctx(0, tiny), 4_096);
     }
-    use crate::kvcache::KVCache;
+    use engine_api::kvcache::KVCache;
 
     fn engine() -> GemmaEngine {
         let p = std::env::temp_dir().join(format!(
@@ -558,7 +558,7 @@ mod tests {
         let mut c = engine();
         c.set_kv(&KVCache::new(
             snap.unwrap().kv().to_vec(),
-            crate::ds4tokens::TokenTranscript::new(),
+            engine_api::ds4tokens::TokenTranscript::new(),
         ))
         .unwrap();
         c.reconcile(flat);
@@ -569,7 +569,7 @@ mod tests {
     fn byte_fallback_pieces_stream_as_whole_chars() {
         let e = engine();
         let ids = e.model.tokenizer.encode_plain("✓");
-        let mut u = crate::engine::Utf8Stream::default();
+        let mut u = engine_api::engine::Utf8Stream::default();
         let mut out = String::new();
         for id in ids {
             out.push_str(&u.push(e.model.tokenizer.piece_bytes(id)));
@@ -602,7 +602,7 @@ mod tests {
         assert!(
             e.set_kv(&KVCache::new(
                 vec![0; 16],
-                crate::ds4tokens::TokenTranscript::new()
+                engine_api::ds4tokens::TokenTranscript::new()
             ))
             .is_err()
         );
@@ -615,7 +615,7 @@ mod tests {
         let mut tr = ThinkTranslator::default();
         let tok = &e.model.tokenizer;
         let mut out = String::new();
-        let mut u = crate::engine::Utf8Stream::default();
+        let mut u = engine_api::engine::Utf8Stream::default();
         for id in tok.encode_trusted("<|channel>thought\nplan<channel|>Answer") {
             out.push_str(&tr.push(tok, id, &mut u));
         }

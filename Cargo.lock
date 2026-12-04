@@ -1977,6 +1977,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-api"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "trace-stream",
+]
+
+[[package]]
+name = "engine-client"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-host",
+ "engine-protocol",
+ "libc",
+ "trace-stream",
+]
+
+[[package]]
+name = "engine-conformance"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-client",
+ "engine-host",
+ "trace-stream",
+]
+
+[[package]]
+name = "engine-host"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-protocol",
+ "libc",
+ "trace-stream",
+]
+
+[[package]]
+name = "engine-protocol"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "enum-as-inner"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2247,6 +2296,20 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tokenizers",
+]
+
+[[package]]
+name = "flint-plugin"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-client",
+ "engine-conformance",
+ "engine-host",
+ "flint-engine",
+ "libc",
+ "native-engine",
+ "trace-stream",
 ]
 
 [[package]]
@@ -4214,6 +4277,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "native-engine"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "flint-engine",
+ "gemma-engine",
+ "libc",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "native-tls"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4931,6 +5006,9 @@ dependencies = [
  "blake2",
  "crt-off",
  "edit",
+ "engine-api",
+ "engine-client",
+ "engine-host",
  "extism",
  "flint-engine",
  "gemma-engine",
@@ -4944,6 +5022,7 @@ dependencies = [
  "local-inference-engine",
  "logo-art 0.3.0",
  "nano-cursor",
+ "native-engine",
  "notify-rust",
  "nucleo-matcher",
  "obscura",

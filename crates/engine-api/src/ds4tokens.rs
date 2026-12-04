@@ -22,7 +22,7 @@
 //! because the live KV is invalidated at that same divergence point anyway.
 //!
 //! This module is deliberately **FFI-free** so its logic is unit-tested in CI
-//! without the native engine. The gated [`crate::ds4engine`] owns the FFI that
+//! without the native engine. The gated `ds4engine` owns the FFI that
 //! produces the token ids and derives text; it drives this type.
 
 /// Role of a transcript span. `[tool]` sections map to [`SpanRole::User`], the

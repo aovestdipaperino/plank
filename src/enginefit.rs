@@ -23,20 +23,7 @@ pub const MIN_RAM_BYTES: u64 = 96 * GIB;
 /// of KV at up to ~500 KB a token). An entry's `kvBytesPerToken` replaces it.
 pub const NATIVE_KV_RESERVE_BYTES: u64 = 4 * GIB;
 
-/// Share of physical RAM a native-engine family's (Gemma, Flint) default
-/// context may spend on its KV cache, as a divisor: a third
-/// (`nativeengine::default_ctx`). Inkling sizes its window by its own
-/// budget instead (`inklingbudget`).
-pub const NATIVE_KV_RAM_DIVISOR: usize = 3;
-
-/// The smallest context a native-engine family (Gemma, Flint) opens by
-/// default, however little RAM there is: below this an agent session cannot
-/// hold its own system prompt and a few tool results. Also what the fit rule
-/// reserves KV for, since a machine that can hold the weights and this much
-/// KV can run the engine. Inkling has its own, larger floor
-/// (`inklingbudget::MIN_WINDOW`), which its budget, its open and the menu
-/// share.
-pub const NATIVE_MIN_CTX: usize = 8_192;
+pub use engine_api::{NATIVE_KV_RAM_DIVISOR, NATIVE_MIN_CTX};
 
 /// Free space a download must leave behind, so the disk is not filled to the
 /// last byte by a model.
@@ -470,6 +457,57 @@ pub fn evaluate(
         .collect()
 }
 
+/// Adds the engine-plugin state to the menu rows of the engines whose family
+/// a catalog plugin serves (`syntax_id` equal to the engine's `family`), for
+/// `PLANK_ENGINE_PLUGINS=1` only: `plugin not installed (<n> MiB)` or
+/// `plugin needs trust` after the catalog's own notes, from `launch_of`.
+/// When the plugin has no build for `target`, nothing changes unless this
+/// build cannot run the engine in-process either, which dims it as
+/// `no plugin for this platform`.
+pub fn annotate_plugins(
+    rows: &mut [EngineRow],
+    catalog: &Catalog,
+    caps: BuildCaps,
+    target: &str,
+    launch_of: &dyn Fn(&crate::engines::PluginEntry) -> crate::engineplugin::Launch,
+) {
+    use crate::engineplugin::Launch;
+    for row in rows {
+        let Some(engine) = catalog.engines.get(&row.name) else {
+            continue;
+        };
+        let Some(family) = raw_str(engine, "family") else {
+            continue;
+        };
+        let Some(plugin) = catalog.plugins.values().find(|p| p.syntax_id == family) else {
+            continue;
+        };
+        let Some(build) = plugin.targets.get(target) else {
+            if unsupported_family(Some(&family), caps).is_some() {
+                row.fit = Fit::Disabled {
+                    reason: "no plugin for this platform".to_owned(),
+                };
+            }
+            continue;
+        };
+        let note = match launch_of(plugin) {
+            Launch::Ready(_) => continue,
+            Launch::NeedsInstall => {
+                format!(
+                    "plugin not installed ({} MiB)",
+                    build.bytes.div_ceil(1 << 20)
+                )
+            }
+            Launch::NeedsTrust { .. } => "plugin needs trust".to_owned(),
+        };
+        row.notes = if row.notes.is_empty() {
+            note
+        } else {
+            format!("{}; {note}", row.notes)
+        };
+    }
+}
+
 /// The page a Metal no-copy buffer is bound in on Apple silicon. The open-time
 /// check (`flintengine`) compares the mapping rounded up to whole pages, so
 /// the menu rounds the same way and never offers a file the open refuses.
@@ -670,6 +708,7 @@ pub fn free_bytes(path: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engineplugin::Launch;
     use crate::engines::{Layer, parse};
     use std::path::{Path, PathBuf};
 
@@ -1640,5 +1679,125 @@ mod tests {
     fn free_bytes_walks_up_to_an_existing_directory() {
         let missing = std::env::temp_dir().join("plank-enginefit-no-such-dir/a/b");
         assert!(free_bytes(&missing).is_some_and(|b| b > 0));
+    }
+
+    /// A catalog of the FLINT engine plus a `flint` plugin built for `target`
+    /// (`bytes` long).
+    fn flint_with_plugin(target: &str, bytes: u64) -> Catalog {
+        let sha = "a".repeat(64);
+        let text = format!(
+            r#"{{"version": 3, "engines": {{"flint": {{"version": 1,
+              "family": "flint", "kvBytesPerToken": 100352,
+              "main": {{"name": "flint-nvfp4.gguf", "url": "https://h/f", "bytes": 22863084160,
+                "sha256": "97cc8009ff9b132d5cf3c488e6767962bb5a5dc158a90ed661bbbddf876b8bde"}}}}}},
+              "plugins": {{"flint": {{"version": 1, "binary": "flint-plugin",
+                "syntax_id": "flint", "targets": {{"{target}": {{"url": "https://h/p",
+                "bytes": {bytes}, "sha256": "{sha}"}}}}}}}}}}"#
+        );
+        parse(&text, Layer::Published, &mut Vec::new()).expect("parses")
+    }
+
+    fn plugin_rows(cat: &Catalog, m: &Machine, launch: &Launch) -> Vec<EngineRow> {
+        let mut rows = evaluate(Path::new("/r"), cat, m, &none, None, &no_staged);
+        annotate_plugins(
+            &mut rows,
+            cat,
+            m.caps,
+            crate::engineplugin::current_target(),
+            &|_| launch.clone(),
+        );
+        rows
+    }
+
+    /// Pins today's menu rows: a `plugins` section changes nothing unless
+    /// `annotate_plugins` is called (it is only under `PLANK_ENGINE_PLUGINS=1`).
+    #[test]
+    fn the_menu_rows_ignore_a_plugins_section() {
+        let m = machine(Some(64), Some(500));
+        let with = flint_with_plugin(crate::engineplugin::current_target(), 5 << 20);
+        let without = parse(FLINT, Layer::Published, &mut Vec::new()).expect("parses");
+        let a = evaluate(Path::new("/r"), &with, &m, &none, None, &no_staged);
+        let b = evaluate(Path::new("/r"), &without, &m, &none, None, &no_staged);
+        assert_eq!(a, b);
+        assert_eq!(
+            b,
+            vec![EngineRow {
+                name: "flint".into(),
+                notes: String::new(),
+                fit: Fit::Download {
+                    bytes: Some(22_863_084_160)
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn an_uninstalled_plugin_notes_its_size_in_mib() {
+        let m = machine(Some(64), Some(500));
+        let cat = flint_with_plugin(crate::engineplugin::current_target(), 5 << 20);
+        let rows = plugin_rows(&cat, &m, &Launch::NeedsInstall);
+        assert_eq!(rows[0].notes, "plugin not installed (5 MiB)");
+        // A partial MiB rounds up.
+        let cat = flint_with_plugin(crate::engineplugin::current_target(), (5 << 20) + 1);
+        let rows = plugin_rows(&cat, &m, &Launch::NeedsInstall);
+        assert_eq!(rows[0].notes, "plugin not installed (6 MiB)");
+    }
+
+    #[test]
+    fn an_untrusted_plugin_notes_it_needs_trust_and_a_ready_one_is_silent() {
+        let m = machine(Some(64), Some(500));
+        let cat = flint_with_plugin(crate::engineplugin::current_target(), 5 << 20);
+        let trust = Launch::NeedsTrust {
+            sha256: "b".repeat(64),
+            previously_trusted: None,
+        };
+        assert_eq!(plugin_rows(&cat, &m, &trust)[0].notes, "plugin needs trust");
+        let ready = Launch::Ready(PathBuf::from("/p"));
+        assert_eq!(plugin_rows(&cat, &m, &ready)[0].notes, "");
+    }
+
+    #[test]
+    fn a_note_follows_the_catalog_notes() {
+        let mut rows = vec![EngineRow {
+            name: "flint".into(),
+            notes: "Flint".into(),
+            fit: Fit::Installed,
+        }];
+        let cat = flint_with_plugin(crate::engineplugin::current_target(), 1 << 20);
+        let m = machine(Some(64), Some(500));
+        annotate_plugins(
+            &mut rows,
+            &cat,
+            m.caps,
+            crate::engineplugin::current_target(),
+            &|_| Launch::NeedsInstall,
+        );
+        assert_eq!(rows[0].notes, "Flint; plugin not installed (1 MiB)");
+    }
+
+    #[test]
+    fn no_plugin_target_leaves_a_runnable_engine_alone_and_dims_an_unrunnable_one() {
+        let m = machine(Some(64), Some(500));
+        let cat = flint_with_plugin("riscv64-unknown-none", 5 << 20);
+        let rows = plugin_rows(&cat, &m, &Launch::NeedsInstall);
+        assert_eq!(rows[0].notes, "");
+        assert!(rows[0].selectable());
+        let mut no_flint = m;
+        no_flint.caps.flint = false;
+        let rows = plugin_rows(&cat, &no_flint, &Launch::NeedsInstall);
+        assert_eq!(
+            rows[0].fit,
+            Fit::Disabled {
+                reason: "no plugin for this platform".into()
+            }
+        );
+        // Another engine family is untouched.
+        let ds4 = parse(CATALOG, Layer::Published, &mut Vec::new()).expect("parses");
+        let mut rows = evaluate(Path::new("/r"), &ds4, &m, &none, None, &no_staged);
+        let before = rows.clone();
+        annotate_plugins(&mut rows, &cat, m.caps, "riscv64-unknown-none", &|_| {
+            Launch::NeedsInstall
+        });
+        assert_eq!(rows, before);
     }
 }

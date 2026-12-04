@@ -1,0 +1,17 @@
+[package]
+name = "engine-protocol"
+version = "0.1.0"
+description = "plank's engine plugin wire protocol: framing and message types"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+engine-api = { path = "../engine-api", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

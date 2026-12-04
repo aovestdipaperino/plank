@@ -537,16 +537,7 @@ impl UiMode {
     }
 }
 
-/// Inference backend selector, mirroring `ds4_backend`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    /// Apple Metal GPU backend.
-    Metal,
-    /// NVIDIA CUDA backend.
-    Cuda,
-    /// CPU reference backend.
-    Cpu,
-}
+pub use engine_api::Backend;
 
 impl Default for AgentConfig {
     fn default() -> Self {
@@ -2103,6 +2094,12 @@ mod tests {
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn backend_is_the_engine_api_type() {
+        assert_eq!(Backend::Cpu, engine_api::Backend::Cpu);
+        assert_ne!(Backend::Metal, engine_api::Backend::Cuda);
     }
 
     #[test]

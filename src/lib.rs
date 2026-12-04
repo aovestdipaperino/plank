@@ -25,7 +25,6 @@ pub mod context;
 pub mod ctxreport;
 pub mod cursor;
 pub mod debugmirror;
-pub mod decide;
 /// Document ingestion for the `read` tool (PDF → Markdown). Always compiled so
 /// the extension routing is CI-tested; the conversion itself needs `docparse`.
 pub mod doc;
@@ -65,15 +64,18 @@ pub mod ds4engine {
 /// Token-primary transcript core for the ds4 backend (issue #58). FFI-free and
 /// always compiled so its reconciliation/persistence logic is CI-tested; the
 /// gated `ds4engine` drives it.
-pub mod ds4tokens;
 #[cfg(ds4_engine)]
 pub mod ds4web;
 pub mod dump;
 pub use trace_stream::dsml;
 pub mod editor;
-pub mod engine;
+pub use engine_api::{decide, ds4tokens, engine, kvcache};
+
+#[cfg(test)]
+mod engine_ffi_tests;
 pub mod enginefit;
 pub mod enginemigrate;
+pub mod engineplugin;
 pub mod enginepick;
 pub mod engines;
 pub mod errlog;
@@ -87,12 +89,16 @@ pub use local_inference_engine::ffi;
 /// Flint behind [`engine::Engine`], over the native-Rust `flint-engine`
 /// crate (candle on Metal). On by default, like Gemma.
 #[cfg(feature = "flint")]
-pub mod flintengine;
+pub mod flintengine {
+    pub use native_engine::flintengine::*;
+}
 pub mod framebridge;
 /// Gemma 4 behind [`engine::Engine`], over the native-Rust `gemma-engine`
 /// crate (candle on Metal). Needs no submodule, so it is on by default.
 #[cfg(feature = "gemma")]
-pub mod gemmaengine;
+pub mod gemmaengine {
+    pub use native_engine::gemmaengine::*;
+}
 pub mod gguf;
 pub mod ggufdelta;
 pub mod goal;
@@ -113,7 +119,6 @@ pub(crate) mod inklingbudget;
 pub mod inklingengine;
 pub mod insights;
 pub mod interrupt;
-pub mod kvcache;
 pub mod kvgc;
 pub mod kvladder;
 pub mod kvmeta;
@@ -136,12 +141,17 @@ pub mod names;
 /// A native-Rust model behind [`engine::Engine`], generic over its family
 /// (Gemma, Flint and Inkling): the transcript reconcile, the KV and the warm walk.
 #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
-pub mod nativeengine;
+pub mod nativeengine {
+    pub use native_engine::nativeengine::*;
+}
 pub mod notify;
 #[cfg(feature = "use_obscura")]
 pub mod obscura_web;
 pub mod openfile;
 pub mod platform;
+pub mod pluginengine {
+    pub use engine_client::*;
+}
 pub mod plugins;
 pub mod prefix;
 pub mod profile;

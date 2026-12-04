@@ -1,0 +1,21 @@
+[package]
+name = "engine-client"
+version = "0.1.0"
+description = "PluginEngine: drives an engine plugin process over the engine plugin protocol"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+engine-api = { path = "../engine-api", features = ["serde"] }
+engine-protocol = { path = "../engine-protocol" }
+trace-stream = { path = "../trace-stream" }
+
+[dev-dependencies]
+engine-host = { path = "../engine-host" }
+libc = "0.2"
+
+[lints]
+workspace = true

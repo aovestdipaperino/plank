@@ -1,0 +1,20 @@
+[package]
+name = "engine-api"
+version = "0.1.0"
+description = "plank's Engine trait and the data types it exchanges: the seam between the agent core and any inference engine"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"], optional = true }
+trace-stream = { path = "../trace-stream" }
+serde_json = "1"
+
+[lints]
+workspace = true
