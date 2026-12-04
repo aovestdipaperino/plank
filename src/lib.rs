@@ -75,6 +75,7 @@ pub use engine_api::{decide, ds4tokens, engine, kvcache};
 mod engine_ffi_tests;
 pub mod enginefit;
 pub mod enginemigrate;
+pub mod enginenote;
 pub mod engineplugin;
 pub mod enginepick;
 pub mod engines;

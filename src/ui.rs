@@ -14793,6 +14793,11 @@ impl Agent<'_> {
                 clip_has_image = crate::imagepaste::clipboard_has_image();
                 clip_checked = Instant::now();
             }
+            // A hosted engine's notes (a plugin respawned mid-turn) wait for
+            // here because a raw stderr write would paint over the frame.
+            for note in crate::enginenote::drain() {
+                log.push_dim(note);
+            }
             remote_drain(rem);
             // Blink the idle title's cursor. Unconditional because `title::tick`
             // is a no-op unless an animating title is up and skips the write

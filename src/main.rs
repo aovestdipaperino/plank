@@ -1967,6 +1967,7 @@ fn route_native_with(
             let managed =
                 std::env::var("PLANK_ENGINE_PLUGINS").is_ok_and(|v| managed_plugins_enabled(&v));
             let home = plank::home::plank_home();
+            let home_known = plank::home::plank_home_opt().is_some();
             let entry = managed
                 .then(|| flint_plugin_entry(&plank::engines::load(&mut Vec::new())))
                 .flatten();
@@ -1981,6 +1982,7 @@ fn route_native_with(
                     &std::env::args().skip(1).collect::<Vec<_>>(),
                     &launch_dir(),
                     resolved,
+                    home_known,
                 ) {
                     FlintRoute::Plugin(plugin) => flint_spawn_or_fall_back(
                         spawn_flint_plugin(cfg, sel, &model, &plugin, None),
@@ -2224,12 +2226,19 @@ fn flint_route(
     args: &[String],
     launch_dir: &std::path::Path,
     resolved: Option<plank::engineplugin::Launch>,
+    home_known: bool,
 ) -> FlintRoute {
     use plank::engineplugin::Launch;
     let route = flint_plugin_routing(env_plugin, host_mode, args, launch_dir);
     let skipped = host_mode || args.first().map(String::as_str) == Some("serve");
     if !managed_enabled || skipped || env_plugin.is_some_and(|v| !v.is_empty()) {
         return route;
+    }
+    // Without `HOME` the plank home is `./.plank`, a path relative to
+    // wherever the launch happens to run: a plugin installed, trusted and
+    // executed from there would be whatever that directory holds.
+    if !home_known {
+        return FlintRoute::Unavailable("HOME is not set".to_owned());
     }
     match resolved {
         Some(Launch::Ready(path)) => FlintRoute::Plugin(path),
@@ -2289,7 +2298,7 @@ fn ask_plugin_trust(
 
 /// The `flint-plugin` command line for `model`: the model path, `--ctx N`
 /// when the launch pins a window (`-c`), and `--cpu` when it asks for the
-/// CPU. Without `--cpu` the plugin picks the device as
+/// CPU or `--metal` when it asks for Metal. Without either the plugin picks the device as
 /// [`make_flint_engine`] does with no backend flag.
 ///
 /// # Errors
@@ -2310,8 +2319,10 @@ fn flint_plugin_args(
         args.push("--ctx".into());
         args.push(cfg.generation.ctx_size.to_string().into());
     }
-    if cfg.backend == Some(plank::config::Backend::Cpu) {
-        args.push("--cpu".into());
+    match cfg.backend {
+        Some(plank::config::Backend::Cpu) => args.push("--cpu".into()),
+        Some(plank::config::Backend::Metal) => args.push("--metal".into()),
+        _ => {}
     }
     Ok(args)
 }
@@ -2442,7 +2453,7 @@ fn spawn_flint_plugin(
     );
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
     let spawn = flint_spawn_fn(home.clone(), plugin.to_path_buf(), args, check);
-    let note: plank::pluginengine::CrashNote = Box::new(|line| eprintln!("\x1b[2m{line}\x1b[0m"));
+    let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
     let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax.id(), note)
         .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
     eprintln!("plank: model ready: {} (flint plugin)", engine.model_name());
@@ -3106,7 +3117,21 @@ mod tests {
             args: &[String],
             resolved: Option<Launch>,
         ) -> FlintRoute {
-            flint_route(env, managed, hosting, args, &here(), resolved)
+            flint_route(env, managed, hosting, args, &here(), resolved, true)
+        }
+
+        #[test]
+        fn the_managed_route_refuses_without_a_home() {
+            let ready = Some(Launch::Ready(std::path::PathBuf::from("/p/flint-plugin")));
+            assert_eq!(
+                flint_route(None, true, false, &[], &here(), ready.clone(), false),
+                FlintRoute::Unavailable("HOME is not set".to_owned())
+            );
+            // The explicit variable and the skipped modes do not need a home.
+            assert_eq!(
+                flint_route(None, true, true, &[], &here(), ready, false),
+                FlintRoute::InProcess
+            );
         }
 
         #[test]
@@ -3368,11 +3393,12 @@ mod tests {
             flint_plugin_args(model, &cfg).unwrap(),
             ["/models/flint-nvfp4.gguf", "--ctx", "16384", "--cpu"]
         );
-        // `--metal` is the plugin's own default on macOS; it has no flag.
+        // An explicit `--metal` is forwarded, so the plugin refuses a build
+        // without Metal as the in-process engine does.
         cfg.backend = Some(Backend::Metal);
         assert_eq!(
             flint_plugin_args(model, &cfg).unwrap(),
-            ["/models/flint-nvfp4.gguf", "--ctx", "16384"]
+            ["/models/flint-nvfp4.gguf", "--ctx", "16384", "--metal"]
         );
         cfg.backend = Some(Backend::Cuda);
         let refused = flint_plugin_args(model, &cfg).unwrap_err();
