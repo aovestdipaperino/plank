@@ -4,10 +4,13 @@
 //! The binary lands at `<root>/plugins/engines/<name>/<binary>` with an
 //! `installed.json` record written last. [`installed_in`] re-hashes the file
 //! every time, so a swapped or edited binary reads as "not installed".
+//! There is an unavoidable window between that check and the caller's exec in
+//! which a same-user process could swap the binary.
 
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
@@ -32,6 +35,15 @@ pub fn current_target() -> &'static str {
     }
 }
 
+/// Makes temp names unique within this process.
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn has_ext(name: &str, ext: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
 /// `<root>/plugins/engines/<name>`.
 #[must_use]
 pub fn install_dir_in(root: &Path, name: &str) -> PathBuf {
@@ -42,11 +54,24 @@ pub fn install_dir_in(root: &Path, name: &str) -> PathBuf {
 #[must_use]
 pub fn binary_path_in(root: &Path, entry: &PluginEntry) -> PathBuf {
     let dir = install_dir_in(root, &entry.name);
-    if cfg!(windows) {
+    if cfg!(windows) && !has_ext(&entry.binary, "exe") {
         dir.join(format!("{}.exe", entry.binary))
     } else {
         dir.join(&entry.binary)
     }
+}
+
+/// Whether `s` is usable as the plugin binary's file name: a plain name that
+/// cannot collide with the install record or a temp file.
+#[must_use]
+pub fn valid_binary_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(['/', '\\', ':'])
+        && s != "."
+        && s != ".."
+        && s != "installed.json"
+        && !has_ext(s, "part")
+        && !has_ext(s, "tmp")
 }
 
 /// A source of bytes for a URL.
@@ -68,7 +93,10 @@ impl Fetch for UreqFetch {
             return Err(format!("unsupported url `{url}`: only https:// is fetched"));
         }
         let agent = ureq::Agent::config_builder()
+            .https_only(true)
             .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_global(Some(Duration::from_mins(15)))
             .build()
             .new_agent();
         let resp = agent
@@ -135,7 +163,13 @@ fn stream_to(
     part: &Path,
     limit: u64,
 ) -> Result<(u64, String), InstallError> {
-    let mut file = fs::File::create(part).map_err(|e| io("create", e))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part)
+        .map_err(|e| io("create", e))?;
+    // Never read more than one byte past the limit.
+    let mut reader = reader.take(limit.saturating_add(1));
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buf = vec![0u8; 64 * 1024];
@@ -170,12 +204,20 @@ pub fn install_in(
         .targets
         .get(current_target())
         .ok_or_else(|| InstallError::NoTarget(current_target().to_string()))?;
+    if !crate::engines::valid_name(&entry.name) || !valid_binary_name(&entry.binary) {
+        return Err(InstallError::Io(
+            "invalid plugin name or binary".to_string(),
+        ));
+    }
     let dir = install_dir_in(root, &entry.name);
     fs::create_dir_all(&dir).map_err(|e| io("create dir", e))?;
     let dest = binary_path_in(root, entry);
-    let mut part_name = dest.file_name().unwrap_or_default().to_os_string();
-    part_name.push(".part");
-    let part = dir.join(part_name);
+    let part = dir.join(format!(
+        "{}.{}.{}.part",
+        entry.binary,
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
 
     let result = (|| {
         let mut reader = fetch.get(&target.url).map_err(InstallError::Fetch)?;
@@ -205,7 +247,17 @@ pub fn install_in(
         return Err(e);
     }
     let record = serde_json::json!({"version": entry.version, "sha256": target.sha256});
-    fs::write(dir.join("installed.json"), record.to_string()).map_err(|e| io("record", e))?;
+    let tmp = dir.join(format!(
+        "installed.json.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&tmp, record.to_string())
+        .and_then(|()| fs::rename(&tmp, dir.join("installed.json")))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            io("record", e)
+        })?;
     Ok(dest)
 }
 
@@ -270,13 +322,27 @@ mod tests {
         }
     }
 
-    /// Endless zeros, counting what was read.
+    /// Endless zeros that panic if more than 11 bytes are requested in total,
+    /// so a missing cap fails the test instead of hanging it.
     struct Endless(Arc<AtomicU64>);
     impl Read for Endless {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            self.0.fetch_add(buf.len() as u64, Ordering::SeqCst);
+            let total = self.0.fetch_add(buf.len() as u64, Ordering::SeqCst) + buf.len() as u64;
+            assert!(total <= 64 * 1024, "read past the cap: {total}");
             buf.fill(0);
             Ok(buf.len())
+        }
+    }
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("reset"))
+        }
+    }
+    struct FailFetch;
+    impl Fetch for FailFetch {
+        fn get(&self, _: &str) -> Result<Box<dyn Read + Send>, String> {
+            Ok(Box::new(Failing))
         }
     }
     struct EndlessFetch(Arc<AtomicU64>);
@@ -452,6 +518,47 @@ mod tests {
         install_in(&r, &e, &Fake(data)).unwrap();
         fs::remove_file(install_dir_in(&r, &e.name).join("installed.json")).unwrap();
         assert!(installed_in(&r, &e).is_none());
+    }
+
+    #[test]
+    fn a_mid_stream_read_error_cleans_the_part() {
+        let r = root("readerr");
+        let e = entry(b"0123456789", 1);
+        let err = install_in(&r, &e, &FailFetch).unwrap_err();
+        assert!(matches!(err, InstallError::Fetch(_)), "{err}");
+        no_part(&r, &e);
+        assert!(!binary_path_in(&r, &e).exists());
+    }
+
+    #[test]
+    fn a_garbage_record_is_not_installed() {
+        let r = root("garbage");
+        let data = b"binary-bytes".to_vec();
+        let e = entry(&data, 1);
+        install_in(&r, &e, &Fake(data)).unwrap();
+        fs::write(
+            install_dir_in(&r, &e.name).join("installed.json"),
+            "{not json",
+        )
+        .unwrap();
+        assert!(installed_in(&r, &e).is_none());
+    }
+
+    #[test]
+    fn reserved_binary_names_are_refused() {
+        for bad in ["installed.json", "x.part", "C:x", "a/b", "..", "x.tmp"] {
+            assert!(!valid_binary_name(bad), "{bad}");
+        }
+        assert!(valid_binary_name("flint-plugin"));
+        let r = root("reserved");
+        let mut e = entry(b"x", 1);
+        e.binary = "installed.json".to_string();
+        assert!(install_in(&r, &e, &Fake(b"x".to_vec())).is_err());
+    }
+
+    #[test]
+    fn ureq_fetch_refuses_http_urls() {
+        assert!(UreqFetch.get("http://127.0.0.1:1/x").is_err());
     }
 
     #[test]

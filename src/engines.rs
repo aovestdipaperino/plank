@@ -231,7 +231,7 @@ fn parse_plugin(name: &str, value: &serde_json::Value) -> Result<PluginEntry, St
         .filter(|v| *v > 0)
         .ok_or("missing or zero `version`")?;
     let binary = str_field("binary")?;
-    if binary.contains(['/', '\\']) || binary == "." || binary == ".." {
+    if !crate::engineplugin::valid_binary_name(&binary) {
         return Err("`binary` must be a plain file name".to_string());
     }
     let syntax_id = str_field("syntax_id")?;
