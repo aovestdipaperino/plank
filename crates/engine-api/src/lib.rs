@@ -1,10 +1,13 @@
 //! The seam between plank's agent core and an inference engine.
 //!
-//! Everything here is engine-agnostic: the [`engine::Engine`] trait, the
-//! prompt, event and option types it exchanges, the in-memory KV snapshot
-//! ([`kvcache::KVCache`]) and the System-1 decision types ([`decide`]). Nothing
-//! depends on the C engine, a GPU backend or the `plank` package, so an engine
-//! host process can link this crate alone.
+//! The [`engine::Engine`] trait, the prompt, event and option types it
+//! exchanges, the in-memory KV snapshot ([`kvcache::KVCache`]) and the
+//! System-1 decision types ([`decide`]), plus what an engine crate needs from
+//! the agent without depending on it: the shared-host traits ([`host`]), the
+//! ds4 tuning options ([`tuning`]), the GGUF header reader ([`gguf`]) and the
+//! registered call-outs ([`hooks`]). Nothing depends on the C engine, a GPU
+//! backend or the `plank` package, so an engine host process can link this
+//! crate alone.
 
 pub mod decide;
 pub mod ds4tokens;
