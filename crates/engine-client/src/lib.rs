@@ -39,6 +39,12 @@ use engine_protocol::msg::{Caps, Hello, KV_SIGNATURE, Request, Response};
 /// Respawns allowed over an engine's lifetime.
 const MAX_RESPAWNS: usize = 3;
 
+/// A handle core sees is `(epoch << HANDLE_EPOCH_SHIFT) | plugin_id`: the
+/// plugin numbers its handles from scratch in every process, so the epoch
+/// (bumped at each respawn) keeps a stale handle from matching a fresh one.
+const HANDLE_EPOCH_SHIFT: u32 = 48;
+const HANDLE_ID_MASK: u64 = (1 << HANDLE_EPOCH_SHIFT) - 1;
+
 /// How often `generate` polls `interrupt()` while no message arrives.
 const POLL: Duration = Duration::from_millis(25);
 
@@ -81,6 +87,28 @@ struct Conn {
     /// Handles the current process issued and has not been told to drop.
     /// A respawn empties it: a handle names state in the dead process.
     handles: HashSet<u64>,
+    /// How many times the process was replaced; the high bits of every
+    /// handle handed out.
+    epoch: u64,
+}
+
+impl Conn {
+    /// The handle core sees for a plugin-issued number.
+    fn wrap_handle(&self, id: u64) -> Result<u64, EngineError> {
+        if id > HANDLE_ID_MASK {
+            return Err(EngineError::new(
+                "the plugin issued a handle that does not fit 48 bits",
+            ));
+        }
+        Ok((self.epoch << HANDLE_EPOCH_SHIFT) | id)
+    }
+
+    /// The plugin-side number of a handle core holds, or `None` when it
+    /// belongs to an earlier process or is not live.
+    fn live_handle(&self, handle: u64) -> Option<u64> {
+        let id = handle & HANDLE_ID_MASK;
+        (handle >> HANDLE_EPOCH_SHIFT == self.epoch && self.handles.contains(&id)).then_some(id)
+    }
 }
 
 /// The two ends of a connection to a plugin process, as a spawn closure
@@ -294,6 +322,7 @@ impl Conn {
                 self.rx = fresh.rx;
                 self.child = fresh.child;
                 self.handles.clear();
+                self.epoch += 1;
                 rs.unproven = true;
                 rs.done += 1;
                 self.unreported = true;
@@ -511,6 +540,7 @@ fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), 
         steer_dir: None,
         steer_ffn: None,
         handles: HashSet::new(),
+        epoch: 0,
     };
     Ok((conn, caps, plugin))
 }
@@ -1213,10 +1243,17 @@ impl Engine for PluginEngine {
         let mut conn = self.lock()?;
         conn.take_unreported()?;
         let r = match conn.call(&Request::SnapshotKv) {
-            Ok(Response::Handle(h)) => {
-                conn.handles.insert(h);
-                Ok(h)
-            }
+            Ok(Response::Handle(h)) => match conn.wrap_handle(h) {
+                Ok(wrapped) => {
+                    conn.handles.insert(h);
+                    Ok(wrapped)
+                }
+                Err(e) => {
+                    // Not storable on our side: free it on the plugin's.
+                    let _ = conn.call(&Request::DropKv { handle: h });
+                    Err(e)
+                }
+            },
             Ok(other) => Err(unexpected("SnapshotKv", &other)),
             Err(e) => Err(e),
         };
@@ -1228,12 +1265,12 @@ impl Engine for PluginEngine {
             return Err(EngineError::unsupported());
         }
         let mut conn = self.lock()?;
-        if !conn.handles.contains(&handle) {
+        let Some(handle) = conn.live_handle(handle) else {
             // A respawn reports itself through this error: the caller falls
             // back to its durable snapshot, so there is nothing left to tell.
             conn.unreported = false;
             return Err(EngineError::new("handle lost"));
-        }
+        };
         let r = match conn.call(&Request::RestoreKv { handle }) {
             Ok(Response::Ack) => Ok(()),
             Ok(other) => Err(unexpected("RestoreKv", &other)),
@@ -1244,8 +1281,9 @@ impl Engine for PluginEngine {
 
     fn drop_handle(&mut self, handle: u64) {
         let Ok(mut conn) = self.lock() else { return };
-        if conn.handles.remove(&handle) {
-            let _ = conn.call(&Request::DropKv { handle });
+        if let Some(id) = conn.live_handle(handle) {
+            conn.handles.remove(&id);
+            let _ = conn.call(&Request::DropKv { handle: id });
         }
     }
 
@@ -1254,10 +1292,10 @@ impl Engine for PluginEngine {
             return Err(EngineError::unsupported());
         }
         let mut conn = self.lock()?;
-        if !conn.handles.contains(&handle) {
+        let Some(handle) = conn.live_handle(handle) else {
             conn.unreported = false;
             return Err(EngineError::new("handle lost"));
-        }
+        };
         let r = match conn.call(&Request::ResetAndLoad {
             system: system.to_string(),
             handle,
@@ -3273,5 +3311,28 @@ mod tests {
         e.warm_append(None).unwrap();
         e.restore_handle(fresh).unwrap();
         assert_eq!(state(&mut e), (1, 3));
+    }
+
+    #[test]
+    fn a_reissued_plugin_number_does_not_revive_a_stale_handle() {
+        let mut e = handle_engine();
+        e.warm_reset("abc").unwrap();
+        let h1 = e.snapshot_handle().unwrap();
+        let _ = e.count_tokens("die");
+        // The first fallible call reports the crash once.
+        assert!(e.warm_reset("xyz").unwrap_err().is_crashed());
+        // The replacement numbers from 1 again, so its first handle carries
+        // the same plugin-side number as h1 under a newer epoch.
+        e.warm_reset("xyz").unwrap();
+        let h2 = e.snapshot_handle().unwrap();
+        assert_ne!(h1, h2, "the epoch tells them apart");
+        assert_eq!(h1 & HANDLE_ID_MASK, h2 & HANDLE_ID_MASK);
+        assert_eq!(e.restore_handle(h1).unwrap_err().to_string(), "handle lost");
+        assert_eq!(
+            e.reset_and_load_handle("s", h1).unwrap_err().to_string(),
+            "handle lost"
+        );
+        e.drop_handle(h1);
+        e.restore_handle(h2).unwrap();
     }
 }
