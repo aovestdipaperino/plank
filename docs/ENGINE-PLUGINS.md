@@ -100,6 +100,43 @@ Ctrl-C at the terminal reaches only plank, which cancels over the protocol.
 A hosted engine has no reopen factory, so the GPU-yield cycle does not
 apply to it.
 
+## The managed route
+
+`PLANK_ENGINE_PLUGINS=1` (exactly `1`) routes Flint through the plugin the
+catalog's `plugins` section lists, installed under
+`~/.plank/plugins/engines/<name>/` and trusted by exact SHA-256. With the
+variable unset nothing changes, including the engine menu, which renders
+byte for byte as before.
+
+The order of precedence is fixed. `PLANK_FLINT_PLUGIN`, when set, wins and
+the managed route is not consulted. A host (`--engine-host`) and `plank
+serve` never route. Otherwise a catalog plugin whose `syntax_id` is `flint`
+and that has a build for this machine's target triple is resolved
+(`engineplugin::resolve_in`): when it is installed, intact and trusted it
+runs at once; when it is missing or its hash was never trusted,
+`ensure_ready_in` downloads it over https, verifies size and SHA-256, and
+asks a plain `[y/N]` on a terminal stdin (the plain REPL's shape for a
+profile's component offer). On a stdin that is not a terminal the question
+is refused without being asked.
+
+Any failure (no catalog entry, no build for this target, a download or hash
+failure, a declined trust) prints one line on stderr and Flint runs
+in-process:
+
+    plank: flint plugin unavailable: <reason>; running Flint in-process
+
+The managed route decides in `flint_route` (`src/main.rs`), a pure function
+over the environment value, the host flag, the arguments and the resolved
+`Launch`, so its precedence is tested without a network or a `~/.plank`.
+
+With `PLANK_ENGINE_PLUGINS=1` the engine menu adds a note to an engine whose
+family a catalog plugin serves: `plugin not installed (<n> MiB)` when it has
+to be downloaded, `plugin needs trust` when it is installed but untrusted,
+nothing when it is ready. When the plugin has no build for this machine and
+this plank build cannot run the engine in-process either, the engine is
+dimmed as `no plugin for this platform`; when it can, the row is unchanged.
+`enginefit::annotate_plugins` does this on top of the ordinary rows.
+
 ## What keeps it honest
 
 `crates/flint-plugin/tests/dependency_guard.rs` runs `cargo tree` on

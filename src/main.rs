@@ -528,11 +528,10 @@ fn pick_engine_before_resolve(
     // downloads a doomed model.
     let mut machine = plank::enginefit::machine(root);
     machine.backend = cfg.backend;
-    machine.ctx = cfg
-        .ctx_size_explicit
-        .then(|| u64::try_from(cfg.generation.ctx_size).ok())
-        .flatten();
-    let rows = plank::enginefit::evaluate(
+    machine.ctx = u64::try_from(cfg.generation.ctx_size)
+        .ok()
+        .filter(|_| cfg.ctx_size_explicit);
+    let mut rows = plank::enginefit::evaluate(
         root,
         &catalog,
         &machine,
@@ -543,6 +542,7 @@ fn pick_engine_before_resolve(
                 .is_some_and(|id| plank::downloader::is_staged_in(root, id))
         },
     );
+    annotate_menu_plugins(&mut rows, &catalog, machine.caps, root);
     let current = probe.as_ref().and_then(|s| s.id).map(|id| id.to_string());
     let Some(name) = plank::enginepick::run(&rows, current.as_deref())? else {
         if main_exists {
@@ -1963,24 +1963,68 @@ fn route_native_with(
             },
         ),
         #[cfg(feature = "flint")]
-        plank::gguf::ModelFamily::Flint => Some(
-            match flint_plugin_routing(
-                std::env::var_os("PLANK_FLINT_PLUGIN").as_deref(),
-                ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
-                &std::env::args().skip(1).collect::<Vec<_>>(),
-                &launch_dir(),
-            ) {
-                FlintRoute::Plugin(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
-                FlintRoute::Ignored(plugin) => {
-                    eprintln!(
-                        "plank: PLANK_FLINT_PLUGIN ignored: {} is not a file; running Flint in-process",
-                        plugin.display()
-                    );
-                    make_flint_engine(cfg, sel, model)
-                }
-                FlintRoute::InProcess => make_flint_engine(cfg, sel, model),
-            },
-        ),
+        plank::gguf::ModelFamily::Flint => {
+            let managed =
+                std::env::var("PLANK_ENGINE_PLUGINS").is_ok_and(|v| managed_plugins_enabled(&v));
+            let home = plank::home::plank_home();
+            let entry = managed
+                .then(|| flint_plugin_entry(&plank::engines::load(&mut Vec::new())))
+                .flatten();
+            let resolved = entry
+                .as_ref()
+                .map(|e| plank::engineplugin::resolve_in(&home, e));
+            Some(
+                match flint_route(
+                    std::env::var_os("PLANK_FLINT_PLUGIN").as_deref(),
+                    managed,
+                    ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
+                    &std::env::args().skip(1).collect::<Vec<_>>(),
+                    &launch_dir(),
+                    resolved,
+                ) {
+                    FlintRoute::Plugin(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
+                    FlintRoute::Ignored(plugin) => {
+                        eprintln!(
+                            "plank: PLANK_FLINT_PLUGIN ignored: {} is not a file; running Flint in-process",
+                            plugin.display()
+                        );
+                        make_flint_engine(cfg, sel, model)
+                    }
+                    FlintRoute::Managed => {
+                        let ready = entry
+                            .as_ref()
+                            .ok_or_else(|| "no plugin entry".to_owned())
+                            .and_then(|e| {
+                                plank::engineplugin::ensure_ready_in(
+                                    &home,
+                                    e,
+                                    &plank::engineplugin::UreqFetch,
+                                    &mut |q| {
+                                        ask_plugin_trust(
+                                            q,
+                                            std::io::stdin().is_terminal(),
+                                            &mut std::io::stdin().lock(),
+                                            &mut std::io::stdout(),
+                                        )
+                                    },
+                                )
+                            });
+                        match ready {
+                            Ok(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
+                            Err(reason) => {
+                                eprintln!("{}", flint_plugin_fallback_line(&reason));
+                                make_flint_engine(cfg, sel, model)
+                            }
+                        }
+                    }
+                    FlintRoute::Unavailable(reason) => {
+                        eprintln!("{}", flint_plugin_fallback_line(&reason));
+                        make_flint_engine(cfg, sel, model)
+                    }
+                    FlintRoute::InProcess => make_flint_engine(cfg, sel, model),
+                },
+            )
+        }
         #[cfg(all(feature = "inkling", target_os = "macos"))]
         plank::gguf::ModelFamily::Inkling => Some(inkling(cfg, sel, model)),
         // The feature is a default, so this arm is what Linux and Windows
@@ -2078,8 +2122,15 @@ enum FlintRoute {
     InProcess,
     /// In this process too: `PLANK_FLINT_PLUGIN` names no existing file.
     Ignored(std::path::PathBuf),
-    /// In the `flint-plugin` binary `PLANK_FLINT_PLUGIN` names.
+    /// In the `flint-plugin` binary `PLANK_FLINT_PLUGIN` names, or the
+    /// managed one already installed and trusted.
     Plugin(std::path::PathBuf),
+    /// In the managed plugin (`PLANK_ENGINE_PLUGINS=1`), which still has to
+    /// be installed or trusted: the caller runs `ensure_ready_in`.
+    Managed,
+    /// In this process, because the managed plugin cannot be used: the
+    /// reason is printed as one line.
+    Unavailable(String),
 }
 
 /// Whether a Flint launch runs its engine in the plugin binary `var`
@@ -2117,6 +2168,98 @@ fn flint_plugin_routing(
             }
         }
     }
+}
+
+/// Adds the engine-plugin notes to the menu rows, only under
+/// `PLANK_ENGINE_PLUGINS=1`; otherwise the rows stay as they are.
+fn annotate_menu_plugins(
+    rows: &mut [plank::enginefit::EngineRow],
+    catalog: &plank::engines::Catalog,
+    caps: plank::enginefit::BuildCaps,
+    root: &std::path::Path,
+) {
+    if std::env::var("PLANK_ENGINE_PLUGINS").is_ok_and(|v| managed_plugins_enabled(&v)) {
+        plank::enginefit::annotate_plugins(
+            rows,
+            catalog,
+            caps,
+            plank::engineplugin::current_target(),
+            &|e| plank::engineplugin::resolve_in(root, e),
+        );
+    }
+}
+
+/// Whether `PLANK_ENGINE_PLUGINS` turns the managed plugin route on: only
+/// the exact value `1`.
+fn managed_plugins_enabled(var: &str) -> bool {
+    var == "1"
+}
+
+/// The catalog's Flint plugin when it has a build for this machine.
+#[cfg(feature = "flint")]
+fn flint_plugin_entry(catalog: &plank::engines::Catalog) -> Option<plank::engines::PluginEntry> {
+    let target = plank::engineplugin::current_target();
+    catalog
+        .plugins
+        .values()
+        .find(|p| p.syntax_id == "flint" && p.targets.contains_key(target))
+        .cloned()
+}
+
+/// [`flint_plugin_routing`] plus the managed route. `PLANK_FLINT_PLUGIN`
+/// (`env_plugin`) keeps priority, and a host or `plank serve` never routes.
+/// Otherwise, with `managed_enabled`, `resolved` (the catalog plugin's
+/// [`Launch`](plank::engineplugin::Launch), `None` when the catalog has no
+/// entry or target for this machine) picks the route.
+#[cfg(feature = "flint")]
+fn flint_route(
+    env_plugin: Option<&std::ffi::OsStr>,
+    managed_enabled: bool,
+    host_mode: bool,
+    args: &[String],
+    launch_dir: &std::path::Path,
+    resolved: Option<plank::engineplugin::Launch>,
+) -> FlintRoute {
+    use plank::engineplugin::Launch;
+    let route = flint_plugin_routing(env_plugin, host_mode, args, launch_dir);
+    let skipped = host_mode || args.first().map(String::as_str) == Some("serve");
+    if !managed_enabled || skipped || env_plugin.is_some_and(|v| !v.is_empty()) {
+        return route;
+    }
+    match resolved {
+        Some(Launch::Ready(path)) => FlintRoute::Plugin(path),
+        Some(Launch::NeedsInstall | Launch::NeedsTrust { .. }) => FlintRoute::Managed,
+        None => FlintRoute::Unavailable("no flint plugin for this platform".to_owned()),
+    }
+}
+
+/// The one line printed when the managed plugin cannot be used.
+#[cfg(feature = "flint")]
+fn flint_plugin_fallback_line(reason: &str) -> String {
+    format!("plank: flint plugin unavailable: {reason}; running Flint in-process")
+}
+
+/// A plain `[y/N]` on `question`, the plain REPL's shape for a trust offer:
+/// off a terminal it declines without reading.
+#[cfg(feature = "flint")]
+fn ask_plugin_trust(
+    question: &str,
+    is_terminal: bool,
+    input: &mut dyn std::io::BufRead,
+    out: &mut dyn std::io::Write,
+) -> bool {
+    if !is_terminal {
+        let _ = writeln!(out, "{question} — declined (stdin is not a terminal)");
+        return false;
+    }
+    let _ = writeln!(out, "{question}");
+    let _ = write!(out, "trust it? [y/N] ");
+    let _ = out.flush();
+    let mut answer = String::new();
+    if input.read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// The `flint-plugin` command line for `model`: the model path, `--ctx N`
@@ -2855,6 +2998,155 @@ mod tests {
             flint_plugin_routing(Some(exe.as_os_str()), false, &named, &here()),
             FlintRoute::Plugin(exe)
         );
+    }
+
+    #[cfg(feature = "flint")]
+    mod managed_flint {
+        use super::*;
+        use plank::engineplugin::Launch;
+
+        fn route(
+            env: Option<&std::ffi::OsStr>,
+            managed: bool,
+            hosting: bool,
+            args: &[String],
+            resolved: Option<Launch>,
+        ) -> FlintRoute {
+            flint_route(env, managed, hosting, args, &here(), resolved)
+        }
+
+        #[test]
+        fn the_managed_route_is_off_unless_enabled() {
+            for l in [
+                Some(Launch::Ready("/p".into())),
+                Some(Launch::NeedsInstall),
+                None,
+            ] {
+                assert_eq!(route(None, false, false, &[], l), FlintRoute::InProcess);
+            }
+        }
+
+        #[test]
+        fn a_ready_plugin_runs_and_a_pending_one_is_resolved_by_the_caller() {
+            let ready = Launch::Ready("/p/flint-plugin".into());
+            assert_eq!(
+                route(None, true, false, &[], Some(ready)),
+                FlintRoute::Plugin("/p/flint-plugin".into())
+            );
+            assert_eq!(
+                route(None, true, false, &[], Some(Launch::NeedsInstall)),
+                FlintRoute::Managed
+            );
+            let trust = Launch::NeedsTrust {
+                sha256: "a".repeat(64),
+                previously_trusted: None,
+            };
+            assert_eq!(
+                route(None, true, false, &[], Some(trust)),
+                FlintRoute::Managed
+            );
+            // An empty variable is unset.
+            assert_eq!(
+                route(
+                    Some("".as_ref()),
+                    true,
+                    false,
+                    &[],
+                    Some(Launch::NeedsInstall)
+                ),
+                FlintRoute::Managed
+            );
+        }
+
+        #[test]
+        fn no_entry_or_target_falls_back_in_process_with_a_reason() {
+            let FlintRoute::Unavailable(reason) = route(None, true, false, &[], None) else {
+                panic!("expected a fallback");
+            };
+            assert_eq!(reason, "no flint plugin for this platform");
+        }
+
+        #[test]
+        fn plank_flint_plugin_keeps_priority_over_the_managed_route() {
+            let exe = std::env::current_exe().unwrap();
+            let ready = Some(Launch::Ready("/managed".into()));
+            assert_eq!(
+                route(Some(exe.as_os_str()), true, false, &[], ready.clone()),
+                FlintRoute::Plugin(exe)
+            );
+            let missing = std::env::temp_dir().join("plank-no-such-flint-plugin");
+            assert_eq!(
+                route(Some(missing.as_os_str()), true, false, &[], ready),
+                FlintRoute::Ignored(missing)
+            );
+        }
+
+        #[test]
+        fn host_mode_and_serve_never_route() {
+            let ready = Some(Launch::Ready("/managed".into()));
+            assert_eq!(
+                route(None, true, true, &[], ready.clone()),
+                FlintRoute::InProcess
+            );
+            assert_eq!(route(None, true, true, &[], None), FlintRoute::InProcess);
+            let serve = ["serve".to_string()];
+            assert_eq!(
+                route(None, true, false, &serve, ready),
+                FlintRoute::InProcess
+            );
+        }
+
+        #[test]
+        fn the_fallback_line_names_the_reason() {
+            assert_eq!(
+                flint_plugin_fallback_line("plugin flint-plugin not trusted"),
+                "plank: flint plugin unavailable: plugin flint-plugin not trusted; \
+                 running Flint in-process"
+            );
+        }
+
+        fn catalog_with(target: &str) -> plank::engines::Catalog {
+            let sha = "a".repeat(64);
+            let text = format!(
+                r#"{{"version":2,"plugins":{{"flint-plugin":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"{target}":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
+            );
+            plank::engines::parse(&text, plank::engines::Layer::Published, &mut Vec::new())
+                .expect("parses")
+        }
+
+        #[test]
+        fn the_flint_entry_needs_a_build_for_this_machine() {
+            let here = plank::engineplugin::current_target();
+            assert_eq!(
+                flint_plugin_entry(&catalog_with(here)).map(|e| e.name.clone()),
+                Some("flint-plugin".to_string())
+            );
+            assert!(flint_plugin_entry(&catalog_with("riscv64-unknown-none")).is_none());
+        }
+
+        #[test]
+        fn the_trust_question_is_refused_unasked_off_a_terminal_and_read_on_one() {
+            let mut out = Vec::new();
+            let mut input = std::io::Cursor::new(b"y\n".to_vec());
+            assert!(!ask_plugin_trust("Trust it?", false, &mut input, &mut out));
+            assert_eq!(input.position(), 0, "must not read stdin");
+            assert!(String::from_utf8(out).unwrap().contains("declined"));
+            for (line, want) in [
+                ("y\n", true),
+                ("YES\n", true),
+                ("\n", false),
+                ("no\n", false),
+            ] {
+                let mut out = Vec::new();
+                let mut input = std::io::Cursor::new(line.as_bytes().to_vec());
+                assert_eq!(
+                    ask_plugin_trust("Trust it?", true, &mut input, &mut out),
+                    want,
+                    "{line:?}"
+                );
+                assert!(String::from_utf8(out).unwrap().contains("[y/N]"));
+            }
+        }
     }
 
     #[cfg(feature = "flint")]
