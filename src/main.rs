@@ -2273,15 +2273,10 @@ fn ds4_on_plugin(
         &tuning,
     )
     .and_then(|args| {
-        // What the plugin writes to the host log from here on is its own:
-        // on a failed start its last lines (the model lock's refusal, say)
-        // join the error.
-        let log = plank::home::plank_home().join(plank::pluginengine::ENGINE_HOST_LOG);
-        let start = std::fs::metadata(&log).map_or(0, |m| m.len());
-        start_plugin(&DS4, model, plugin, args, check, syntax.id())
-            .map_err(|e| with_log_tail(e, &log, start))
+        start_ds4_plugin(model, plugin, args.clone(), check.clone(), syntax.id())
+            .map(|engine| (engine, args))
     });
-    let spawned = started.map(|engine| {
+    let spawned = started.map(|(engine, args)| {
         eprintln!(
             "plank: model ready: {} ({} plugin){}",
             engine.model_name(),
@@ -2290,9 +2285,10 @@ fn ds4_on_plugin(
                 .as_ref()
                 .map_or_else(String::new, |d| format!(" ({})", d.describe()))
         );
-        // Task 3: the GPU-yield reopen factory for the plugin route. Until
-        // then a plugin engine cannot give the GPU back.
-        (Box::new(engine) as Box<dyn Engine>, None)
+        // A GPU yield drops the engine, which waits for the plugin to exit
+        // and so frees Metal and the model lock; this starts it again.
+        let reopen = ds4_plugin_reopen(model, plugin, args, check, syntax.id(), &tuning);
+        (Box::new(engine) as Box<dyn Engine>, Some(reopen))
     });
     // Without the C engine every failure is the error, whichever route.
     spawn_or_fall_back(&DS4, spawned, !explicit && cfg!(ds4_engine), || {
@@ -2304,6 +2300,75 @@ fn ds4_on_plugin(
         }
         #[cfg(not(ds4_engine))]
         unreachable!("no in-process ds4 engine to fall back to")
+    })
+}
+
+/// Starts the ds4 plugin through [`start_plugin`]. What the plugin writes
+/// to the host log from here on is its own: on a failed start its last
+/// lines (the model lock's refusal, say) join the error.
+///
+/// # Errors
+/// As [`start_plugin`].
+fn start_ds4_plugin(
+    model: &std::path::Path,
+    plugin: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+    check: Option<ManagedCheck>,
+    syntax: &str,
+) -> Result<plank::pluginengine::PluginEngine, String> {
+    let log = plank::home::plank_home().join(plank::pluginengine::ENGINE_HOST_LOG);
+    let start = std::fs::metadata(&log).map_or(0, |m| m.len());
+    start_plugin(&plank::pluginroute::DS4, model, plugin, args, check, syntax)
+        .map_err(|e| with_log_tail(e, &log, start))
+}
+
+/// The GPU-yield reopen of the ds4 plugin route: the plugin at `plugin`
+/// started again with the launch's `args` (the finished tuning included)
+/// and handshake dialect, after the checks [`plugin_reopen`] runs over the
+/// model and the companions `tuning` names, as the in-process reopen checks
+/// them. A failure leaves the cycle's placeholder; it never falls back
+/// in-process, which would need the model lock this route left to the
+/// plugin.
+fn ds4_plugin_reopen(
+    model: &std::path::Path,
+    plugin: &std::path::Path,
+    args: Vec<std::ffi::OsString>,
+    check: Option<ManagedCheck>,
+    syntax: &'static str,
+    tuning: &plank::config::EngineTuning,
+) -> plank::gpuyield::ReopenFn {
+    let mut files = vec![("model", model.to_path_buf())];
+    if let Some(p) = &tuning.mtp_path {
+        files.push(("DSpark draft model", p.clone()));
+    }
+    if let Some(p) = &tuning.vision_path {
+        files.push(("vision encoder", p.clone()));
+    }
+    let (model, plugin) = (model.to_path_buf(), plugin.to_path_buf());
+    let start_check = check.clone();
+    plugin_reopen(&plank::pluginroute::DS4, check, files, move || {
+        start_ds4_plugin(&model, &plugin, args.clone(), start_check.clone(), syntax)
+            .map(|engine| Box::new(engine) as Box<dyn Engine>)
+    })
+}
+
+/// A [`plank::gpuyield::ReopenFn`] for `family`'s plugin: `check` (the
+/// managed route's hash and trust re-verification) first, then
+/// [`plank::gpuyield::check_model_files`] over `files`, then `start`, which
+/// re-runs `check` before its exec as every plugin start does. A failed check
+/// starts nothing.
+fn plugin_reopen(
+    family: &'static plank::pluginroute::PluginFamily,
+    check: Option<ManagedCheck>,
+    files: Vec<(&'static str, std::path::PathBuf)>,
+    mut start: impl FnMut() -> Result<Box<dyn Engine>, String> + Send + 'static,
+) -> plank::gpuyield::ReopenFn {
+    Box::new(move || {
+        if let Some(Err(why)) = check.as_ref().map(|c| c()) {
+            return Err(format!("{} plugin not started: {why}", family.name));
+        }
+        plank::gpuyield::check_model_files(files.iter().map(|(role, p)| (*role, p.as_path())))?;
+        start()
     })
 }
 
@@ -2530,14 +2595,15 @@ fn plugin_command_in(
 /// still match its install record and the catalog, and that hash must still
 /// be trusted. The launch-time check can be stale by a model download or a
 /// crash hours later, and another plank may have replaced the file since.
-type ManagedCheck = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+/// Shared, because a GPU-yield reopen starts the plugin again with it.
+type ManagedCheck = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// The [`ManagedCheck`] for `entry` under `home`.
 fn managed_check(
     home: std::path::PathBuf,
     entry: Option<plank::engines::PluginEntry>,
 ) -> ManagedCheck {
-    Box::new(move || {
+    std::sync::Arc::new(move || {
         entry.as_ref().map_or_else(
             || Err("no plugin entry".to_owned()),
             |e| verify_managed_in(&home, e),
@@ -3249,6 +3315,118 @@ mod tests {
             assert_eq!(ran.get(), 1);
         }
 
+        fn counting_check(
+            calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            pass: bool,
+        ) -> ManagedCheck {
+            let calls = calls.clone();
+            std::sync::Arc::new(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if pass {
+                    Ok(())
+                } else {
+                    Err("plugin ds4-qwen changed on disk since it was trusted".into())
+                }
+            })
+        }
+
+        fn reopen_scratch(tag: &str) -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("plank-ds4-reopen-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("model.gguf"), b"m").unwrap();
+            dir
+        }
+
+        #[test]
+        fn a_plugin_reopen_checks_trust_then_files_then_starts() {
+            use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+            let dir = reopen_scratch("order");
+            let model = dir.join("model.gguf");
+            let started = std::sync::Arc::new(AtomicUsize::new(0));
+            let start = |started: &std::sync::Arc<AtomicUsize>| {
+                let started = started.clone();
+                move || {
+                    started.fetch_add(1, SeqCst);
+                    Ok(Box::new(EchoEngine::new(64)) as Box<dyn Engine>)
+                }
+            };
+            // A failed check starts nothing, whatever the files.
+            let checks = std::sync::Arc::new(AtomicUsize::new(0));
+            let mut reopen = plugin_reopen(
+                &DS4,
+                Some(counting_check(&checks, false)),
+                vec![("model", model.clone())],
+                start(&started),
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.starts_with("ds4 plugin not started: "), "{err}");
+            assert!(err.contains("changed on disk"), "{err}");
+            assert_eq!(started.load(SeqCst), 0);
+            // A companion gone since the launch is named by its role.
+            let draft = dir.join("draft.gguf");
+            let mut reopen = plugin_reopen(
+                &DS4,
+                Some(counting_check(&checks, true)),
+                vec![
+                    ("model", model.clone()),
+                    ("DSpark draft model", draft.clone()),
+                ],
+                start(&started),
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.contains("DSpark draft model"), "{err}");
+            assert!(err.contains(&draft.display().to_string()), "{err}");
+            assert_eq!(started.load(SeqCst), 0);
+            // Every file there and trusted: each reopen checks again, then starts.
+            std::fs::write(&draft, b"d").unwrap();
+            let before = checks.load(SeqCst);
+            assert!(reopen().is_ok());
+            assert!(reopen().is_ok());
+            assert_eq!(started.load(SeqCst), 2);
+            assert_eq!(checks.load(SeqCst), before + 2);
+            // The explicit route has no check: files, then the start.
+            let mut unchecked = plugin_reopen(&DS4, None, vec![("model", model)], start(&started));
+            assert!(unchecked().is_ok());
+            assert_eq!(started.load(SeqCst), 3);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn the_ds4_reopen_checks_the_companions_the_tuning_sent() {
+            let dir = reopen_scratch("companions");
+            let model = dir.join("model.gguf");
+            let tuning = plank::config::EngineTuning {
+                vision_path: Some(dir.join("vision.gguf")),
+                ..plank::config::EngineTuning::default()
+            };
+            // The plugin path does not exist: reaching the start would fail
+            // differently, so this error proves the start never ran.
+            let mut reopen = ds4_plugin_reopen(
+                &model,
+                &dir.join("no-plugin"),
+                Vec::new(),
+                None,
+                "qwen",
+                &tuning,
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.starts_with("the vision encoder file"), "{err}");
+            let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut reopen = ds4_plugin_reopen(
+                &model,
+                &dir.join("no-plugin"),
+                Vec::new(),
+                Some(counting_check(&checks, false)),
+                "qwen",
+                &tuning,
+            );
+            let err = reopen().err().unwrap();
+            assert!(err.starts_with("ds4 plugin not started: "), "{err}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
         #[test]
         fn a_failed_start_shows_what_the_plugin_wrote_to_the_log() {
             let log =
@@ -3414,7 +3592,7 @@ mod tests {
                 std::env::temp_dir().join(format!("plank-main-spawn-{}", std::process::id()));
             let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let c2 = calls.clone();
-            let check: ManagedCheck = Box::new(move || {
+            let check: ManagedCheck = std::sync::Arc::new(move || {
                 c2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Err("plugin flint changed on disk since it was trusted".into())
             });
