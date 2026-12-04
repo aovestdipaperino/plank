@@ -2369,7 +2369,9 @@ fn make_flint_engine(
 }
 
 /// Adds the engine-plugin notes to the menu rows, only under
-/// `PLANK_ENGINE_PLUGINS=1`; otherwise the rows stay as they are.
+/// `PLANK_ENGINE_PLUGINS=1`; otherwise the rows stay as they are. The
+/// `DeepSeek` and Qwen engines carry no `family` hint, so their ds4 plugin
+/// entry is chosen by the dialect of their file on disk.
 fn annotate_menu_plugins(
     rows: &mut [plank::enginefit::EngineRow],
     catalog: &plank::engines::Catalog,
@@ -2379,12 +2381,21 @@ fn annotate_menu_plugins(
     if std::env::var("PLANK_ENGINE_PLUGINS")
         .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v))
     {
-        plank::enginefit::annotate_plugins(
+        plank::enginefit::annotate_plugins_with(
             rows,
             catalog,
             caps,
             plank::engineplugin::current_target(),
             &|e| plank::engineplugin::resolve_in(root, e),
+            // A hintless (C-engine) engine's dialect, from its file once it
+            // is on disk: the same one the launch route selects the ds4
+            // plugin entry by.
+            &|name| {
+                plank::engines::resolve_in(root, catalog, plank::engines::Choice::Named(name))
+                    .ok()
+                    .and_then(|sel| plank::ds4plugin::syntax_on_disk(&sel.main))
+                    .map(trace_stream::syntax::ToolSyntax::id)
+            },
         );
     }
 }
