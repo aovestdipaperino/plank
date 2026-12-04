@@ -2,7 +2,7 @@
 
 use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
-    EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, ThinkMode,
+    AsideStream, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, ThinkMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -108,7 +108,29 @@ pub enum Request {
         /// The question and its options.
         question: Question,
     },
-    /// Interrupt the generation (or aside) with this id.
+    /// Decode `prompts` in one batched pass; answered with tagged
+    /// `SlotEvent`s and a final `BatchDone`, all under `id`.
+    GenerateBatch {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// One prompt per slot.
+        prompts: Vec<String>,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Run the main task and an aside interleaved; answered with tagged
+    /// `StreamEvent`s, a `StreamEnd` per stream and a final `MultiDone`.
+    GenerateMultiplexed {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// The main task's prompt.
+        main_prompt: String,
+        /// The aside's prompt.
+        aside_prompt: String,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Interrupt the generation (aside, batch or multiplexed run) with this id.
     Cancel {
         /// Generation id.
         id: u64,
@@ -234,6 +256,49 @@ pub enum Response {
     Loaded(bool),
     /// Answer to `Decide`.
     Verdict(RawVerdict),
+    /// One event of batch slot `slot` of request `id`.
+    SlotEvent {
+        /// Generation id.
+        id: u64,
+        /// Index into the request's prompts.
+        slot: usize,
+        /// The event.
+        event: EngineEvent,
+    },
+    /// One event of a multiplexed request, tagged with its stream in the
+    /// frame, never inferred from order.
+    StreamEvent {
+        /// Generation id.
+        id: u64,
+        /// Which stream the event belongs to.
+        stream: AsideStream,
+        /// The event.
+        event: EngineEvent,
+    },
+    /// A stream of a multiplexed request finished; sent as soon as it does,
+    /// before `MultiDone`.
+    StreamEnd {
+        /// Generation id.
+        id: u64,
+        /// The stream that ended.
+        stream: AsideStream,
+    },
+    /// A batch finished: one result per prompt, in order.
+    BatchDone {
+        /// Generation id.
+        id: u64,
+        /// Each slot's text and statistics, or its error.
+        results: Vec<Result<(String, GenerationStats), EngineError>>,
+    },
+    /// A multiplexed run finished.
+    MultiDone {
+        /// Generation id.
+        id: u64,
+        /// The main stream's statistics.
+        main: GenerationStats,
+        /// The aside stream's statistics.
+        aside: GenerationStats,
+    },
     /// Request completed with nothing to return.
     Ack,
 }
@@ -312,6 +377,17 @@ mod tests {
                 state: "st".into(),
                 question: Question::choice("q?", &["a", "b", "c"]),
             },
+            Request::GenerateBatch {
+                id: 4,
+                prompts: vec!["a".into(), "b".into()],
+                opts: opts(),
+            },
+            Request::GenerateMultiplexed {
+                id: 5,
+                main_prompt: "m".into(),
+                aside_prompt: "s".into(),
+                opts: opts(),
+            },
             Request::Cancel { id: 9 },
             Request::CountTokens {
                 text: "count me".into(),
@@ -358,8 +434,8 @@ mod tests {
         let reqs = all_requests();
         assert_eq!(
             reqs.len(),
-            21,
-            "20 variants, WarmAppend covered with Some and None"
+            23,
+            "22 variants, WarmAppend covered with Some and None"
         );
         for r in &reqs {
             let back: Request = round(r);
@@ -562,6 +638,32 @@ mod tests {
             Response::Loaded(true),
             Response::Loaded(false),
             Response::Verdict(verdict()),
+            Response::SlotEvent {
+                id: 4,
+                slot: 1,
+                event: EngineEvent::Text("s".into()),
+            },
+            Response::StreamEvent {
+                id: 5,
+                stream: AsideStream::Aside,
+                event: EngineEvent::Text("a".into()),
+            },
+            Response::StreamEnd {
+                id: 5,
+                stream: AsideStream::Main,
+            },
+            Response::BatchDone {
+                id: 4,
+                results: vec![
+                    Ok(("t".into(), GenerationStats::default())),
+                    Err(EngineError::new("slot failed")),
+                ],
+            },
+            Response::MultiDone {
+                id: 5,
+                main: GenerationStats::default(),
+                aside: GenerationStats::default(),
+            },
             Response::Ack,
         ]
     }
@@ -622,12 +724,51 @@ mod tests {
     }
 
     #[test]
+    fn batch_and_multiplexed_payloads_survive() {
+        match round(&Request::GenerateBatch {
+            id: 4,
+            prompts: vec!["a".into(), "b".into()],
+            opts: opts(),
+        }) {
+            Request::GenerateBatch { id, prompts, .. } => {
+                assert_eq!((id, prompts), (4, vec!["a".to_string(), "b".to_string()]));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match round(&Response::StreamEvent {
+            id: 5,
+            stream: AsideStream::Aside,
+            event: EngineEvent::Text("a".into()),
+        }) {
+            Response::StreamEvent { id, stream, event } => {
+                assert_eq!((id, stream), (5, AsideStream::Aside));
+                assert!(matches!(event, EngineEvent::Text(t) if t == "a"));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match round(&Response::BatchDone {
+            id: 4,
+            results: vec![
+                Ok(("t".into(), GenerationStats::default())),
+                Err(EngineError::new("slot failed")),
+            ],
+        }) {
+            Response::BatchDone { results, .. } => {
+                assert_eq!(results.len(), 2);
+                assert!(matches!(&results[0], Ok((t, _)) if t == "t"));
+                assert!(matches!(&results[1], Err(e) if e.to_string().contains("slot failed")));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+    }
+
+    #[test]
     fn every_response_round_trips() {
         let rs = all_responses();
         assert_eq!(
             rs.len(),
-            21,
-            "14 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
+            26,
+            "19 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
         );
         for r in &rs {
             let back: Response = round(r);

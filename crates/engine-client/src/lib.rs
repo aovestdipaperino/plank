@@ -27,8 +27,8 @@ use std::time::Duration;
 
 use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
-    Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, Prompt,
-    ThinkMode,
+    AsideStream, Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse,
+    Prompt, ThinkMode,
 };
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
@@ -614,22 +614,23 @@ impl PluginEngine {
         }
     }
 
-    /// Sends the request `make(id)` builds and relays its events until `Done`
-    /// or `Failed`, sending a `Cancel` once `interrupt` fires. Shared by
-    /// `generate` and the two aside tiers: all three answer with
-    /// `Event`/`Done`/`Failed` under the request's own id.
-    fn stream(
+    /// Sends the request `make(id)` builds and feeds each response to `on`
+    /// until it returns `Some`, sending a `Cancel` once `interrupt` fires. A
+    /// `Failed` for this id (or none) ends the call with its error. Shared by
+    /// every generation-shaped request: they all answer under the request's
+    /// own id and differ only in which responses they use.
+    fn drive<T>(
         &self,
         make: impl FnOnce(u64) -> Request,
         interrupt: &dyn Fn() -> bool,
-        on_event: &mut dyn FnMut(EngineEvent),
-    ) -> Result<GenerationStats, EngineError> {
+        mut on: impl FnMut(u64, Response) -> Option<T>,
+    ) -> Result<T, EngineError> {
         let mut conn = self.lock()?;
         // A respawn that only an error-less call met is not worth failing a
         // generation for: the request carries the whole prompt and the fresh
         // process prefills it cold, so serve it and clear the mark.
         conn.unreported = false;
-        let r = (|conn: &mut Conn| -> Result<GenerationStats, EngineError> {
+        let r = (|conn: &mut Conn| -> Result<T, EngineError> {
             let id = conn.next_id;
             conn.next_id += 1;
             conn.send(&make(id))?;
@@ -637,21 +638,22 @@ impl PluginEngine {
             loop {
                 conn.check_alive()?;
                 match conn.rx.recv_timeout(POLL) {
-                    Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
-                    Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
-                        conn.mark_alive();
-                        return Ok(stats);
-                    }
                     Ok(Msg::Resp(Response::Failed { id: x, error }))
                         if x.is_none_or(|x| x == id) =>
                     {
                         return Err(error);
                     }
+                    Ok(Msg::Resp(resp)) => {
+                        if let Some(v) = on(id, resp) {
+                            conn.mark_alive();
+                            return Ok(v);
+                        }
+                    }
                     Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
                     Ok(Msg::Kv(_)) => {
                         return Err(conn.fail("a raw frame arrived without KvFollows".into()));
                     }
-                    Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
                         return Err(conn.fail("connection closed".into()));
                     }
@@ -663,6 +665,25 @@ impl PluginEngine {
             }
         })(&mut conn);
         conn.reported(r)
+    }
+
+    /// Sends the request `make(id)` builds and relays its events until `Done`
+    /// or `Failed`. Shared by `generate` and the two aside tiers: all three
+    /// answer with `Event`/`Done`/`Failed` under the request's own id.
+    fn stream(
+        &self,
+        make: impl FnOnce(u64) -> Request,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        self.drive(make, interrupt, |id, resp| match resp {
+            Response::Event { id: x, event } if x == id => {
+                on_event(event);
+                None
+            }
+            Response::Done { id: x, stats } if x == id => Some(stats),
+            _ => None,
+        })
     }
 
     /// A request answered with `Ack`.
@@ -752,6 +773,87 @@ impl Engine for PluginEngine {
             interrupt,
             on_event,
         )
+    }
+
+    fn generate_multiplexed(
+        &mut self,
+        main_prompt: &str,
+        aside_prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+        on_stream_end: &mut dyn FnMut(AsideStream),
+    ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+        if !self.caps.supports_multiplexing {
+            return Err(EngineError::unsupported());
+        }
+        self.drive(
+            |id| Request::GenerateMultiplexed {
+                id,
+                main_prompt: main_prompt.to_string(),
+                aside_prompt: aside_prompt.to_string(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            |id, resp| match resp {
+                Response::StreamEvent {
+                    id: x,
+                    stream,
+                    event,
+                } if x == id => {
+                    on_event(stream, event);
+                    None
+                }
+                Response::StreamEnd { id: x, stream } if x == id => {
+                    on_stream_end(stream);
+                    None
+                }
+                Response::MultiDone {
+                    id: x, main, aside, ..
+                } if x == id => Some((main, aside)),
+                _ => None,
+            },
+        )
+    }
+
+    fn generate_batch(
+        &mut self,
+        prompts: &[&str],
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+        if !self.caps.supports_batch_fanout {
+            return None;
+        }
+        let r = self.drive(
+            |id| Request::GenerateBatch {
+                id,
+                prompts: prompts.iter().map(|p| (*p).to_string()).collect(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            |id, resp| match resp {
+                Response::SlotEvent { id: x, slot, event } if x == id => {
+                    on_event(slot, event);
+                    None
+                }
+                Response::BatchDone { id: x, results } if x == id => Some(results),
+                _ => None,
+            },
+        );
+        match r {
+            Ok(results) => Some(results),
+            // The host cannot batch after all: the caller falls back.
+            Err(e) if e.is_unsupported() => None,
+            // A failed link or request fails every slot the same way.
+            Err(e) => Some(
+                prompts
+                    .iter()
+                    .map(|_| Err(EngineError::new(e.to_string())))
+                    .collect(),
+            ),
+        }
     }
 
     fn decide(&mut self, state: &str, question: &Question) -> Result<RawVerdict, EngineError> {
@@ -2499,5 +2601,208 @@ mod tests {
         assert_eq!(e.ctx_size(), 1234);
         assert!(e.warm_reset("s").unwrap_err().is_crashed());
         assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+
+    /// Batch and multiplexed runs, scripted; `spin` as main prompt runs until
+    /// interrupted.
+    #[derive(Debug)]
+    struct MultiEngine;
+    impl Engine for MultiEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate_multiplexed(
+            &mut self,
+            main_prompt: &str,
+            _a: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+            on_stream_end: &mut dyn FnMut(AsideStream),
+        ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+            let s = |generated, interrupted| GenerationStats {
+                generated,
+                interrupted,
+                ..GenerationStats::default()
+            };
+            if main_prompt == "spin" {
+                while !interrupt() {
+                    on_event(AsideStream::Main, EngineEvent::Text("m".into()));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                return Ok((s(7, true), s(8, true)));
+            }
+            on_event(AsideStream::Main, EngineEvent::Text("m1".into()));
+            on_event(AsideStream::Aside, EngineEvent::Text("a1".into()));
+            on_stream_end(AsideStream::Aside);
+            on_event(AsideStream::Main, EngineEvent::Text("m2".into()));
+            on_stream_end(AsideStream::Main);
+            Ok((s(2, false), s(1, false)))
+        }
+        fn generate_batch(
+            &mut self,
+            prompts: &[&str],
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+            for (slot, p) in prompts.iter().enumerate().rev() {
+                on_event(slot, EngineEvent::Text((*p).into()));
+            }
+            Some(
+                prompts
+                    .iter()
+                    .map(|p| {
+                        if *p == "bad" {
+                            Err(EngineError::new("slot refused"))
+                        } else {
+                            Ok((format!("r:{p}"), GenerationStats::default()))
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    fn connect_multi() -> PluginEngine {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "multi".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut MultiEngine, &info, req_r, resp_w);
+        });
+        PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap()
+    }
+
+    fn run_multi(
+        e: &mut PluginEngine,
+        main: &str,
+        interrupt: &dyn Fn() -> bool,
+    ) -> (Vec<String>, (GenerationStats, GenerationStats)) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let stats = e
+            .generate_multiplexed(
+                main,
+                "side",
+                &GenerationOptions::default(),
+                interrupt,
+                &mut |s, ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        log.borrow_mut().push(format!("{s:?}:{t}"));
+                    }
+                },
+                &mut |s| log.borrow_mut().push(format!("end {s:?}")),
+            )
+            .unwrap();
+        (log.into_inner(), stats)
+    }
+
+    #[test]
+    fn multiplexed_events_reach_the_callbacks_tagged_and_in_order() {
+        let mut e = connect_multi();
+        assert!(e.supports_multiplexing() && e.supports_batch_fanout());
+        let (log, (main, aside)) = run_multi(&mut e, "go", &|| false);
+        assert_eq!(
+            log,
+            ["Main:m1", "Aside:a1", "end Aside", "Main:m2", "end Main"]
+        );
+        assert_eq!((main.generated, aside.generated), (2, 1));
+    }
+
+    #[test]
+    fn cancelling_a_multiplexed_run_returns_both_stats() {
+        let mut e = connect_multi();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = 0usize;
+        let stats = e
+            .generate_multiplexed(
+                "spin",
+                "side",
+                &GenerationOptions::default(),
+                &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+                &mut |_, _| {
+                    seen += 1;
+                    if seen == 3 {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(stats.0.interrupted && stats.1.interrupted);
+        assert_eq!((stats.0.generated, stats.1.generated), (7, 8));
+        // The link survives.
+        let (log, _) = run_multi(&mut e, "go", &|| false);
+        assert_eq!(log.len(), 5);
+    }
+
+    #[test]
+    fn a_batch_gives_one_result_per_prompt_in_order_with_slot_events() {
+        let mut e = connect_multi();
+        let mut slots = Vec::new();
+        let r = e
+            .generate_batch(
+                &["x", "bad", "z"],
+                &GenerationOptions::default(),
+                &|| false,
+                &mut |slot, ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        slots.push((slot, t));
+                    }
+                },
+            )
+            .expect("supported");
+        assert_eq!(
+            slots,
+            [(2, "z".to_string()), (1, "bad".into()), (0, "x".into())]
+        );
+        assert_eq!(r.len(), 3);
+        assert!(matches!(&r[0], Ok((t, _)) if t == "r:x"));
+        assert!(matches!(&r[1], Err(err) if err.to_string().contains("slot refused")));
+        assert!(matches!(&r[2], Ok((t, _)) if t == "r:z"));
+    }
+
+    #[test]
+    fn a_plugin_without_batch_or_multiplexing_gets_none_and_unsupported_on_an_empty_wire() {
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        let (mut req_r, req_w) = pipe().unwrap();
+        let mut caps = odd_caps();
+        caps.supports_multiplexing = false;
+        caps.supports_batch_fanout = false;
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(caps)).unwrap();
+        let mut e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert!(!e.supports_multiplexing() && !e.supports_batch_fanout());
+        let o = GenerationOptions::default();
+        assert!(
+            e.generate_batch(&["x"], &o, &|| false, &mut |_, _| {})
+                .is_none()
+        );
+        let r = e.generate_multiplexed("m", "a", &o, &|| false, &mut |_, _| {}, &mut |_| {});
+        assert!(r.unwrap_err().is_unsupported());
+        drop(e);
+        let first: Option<Request> = read_json(&mut req_r).unwrap();
+        assert!(matches!(first, Some(Request::Shutdown)), "{first:?}");
     }
 }

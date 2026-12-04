@@ -89,7 +89,7 @@ type Check = (
     fn(&mut dyn Engine, &Expect) -> Result<(), String>,
 );
 
-const CHECKS: [Check; 10] = [
+const CHECKS: [Check; 12] = [
     ("caps", check_caps),
     ("count_tokens_stable", check_count_tokens),
     ("greedy_deterministic", check_greedy),
@@ -100,6 +100,8 @@ const CHECKS: [Check; 10] = [
     ("aside", check_aside),
     ("forked_aside", check_forked_aside),
     ("decide", check_decide),
+    ("batch", check_batch),
+    ("multiplexed", check_multiplexed),
 ];
 
 /// A check's name and the engine's answer to "is this supported".
@@ -107,10 +109,12 @@ type CapabilityCheck = (&'static str, fn(&dyn Engine) -> bool);
 
 /// The checks that apply only when the engine (for a plugin, its `Caps`)
 /// says it supports the operation they exercise.
-const CAPABILITY_CHECKS: [CapabilityCheck; 3] = [
+const CAPABILITY_CHECKS: [CapabilityCheck; 5] = [
     ("aside", |e| e.supports_aside()),
     ("forked_aside", |e| e.supports_forked_aside()),
     ("decide", |e| e.supports_decide()),
+    ("batch", |e| e.supports_batch_fanout()),
+    ("multiplexed", |e| e.supports_multiplexing()),
 ];
 
 /// The checks that need durable KV by path.
@@ -435,6 +439,90 @@ fn check_decide(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String>
     Ok(())
 }
 
+/// A batch answers one result per prompt, in order, with slot indices inside
+/// the batch, and leaves the session usable.
+fn check_batch(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    fresh_session(engine)?;
+    let prompts = [PROMPT, OTHER_PROMPT];
+    let o = opts(engine);
+    let mut bad_slot = None;
+    let results = engine
+        .generate_batch(&prompts, &o, &|| false, &mut |slot, _| {
+            if slot >= prompts.len() {
+                bad_slot = Some(slot);
+            }
+        })
+        .ok_or("generate_batch returned None though the engine supports it")?;
+    if let Some(slot) = bad_slot {
+        return Err(format!("event for slot {slot} of {}", prompts.len()));
+    }
+    if results.len() != prompts.len() {
+        return Err(format!(
+            "{} results for {} prompts",
+            results.len(),
+            prompts.len()
+        ));
+    }
+    for (i, r) in results.iter().enumerate() {
+        match r {
+            Ok((text, _)) if text.is_empty() => return Err(format!("slot {i} produced no text")),
+            Ok(_) => {}
+            Err(e) => return Err(format!("slot {i} failed: {e}")),
+        }
+    }
+    fresh_session(engine)?;
+    generate(engine, PROMPT)?;
+    Ok(())
+}
+
+/// A multiplexed run tags events with both streams, ends each stream once
+/// before it returns, stops promptly when interrupted, and leaves the
+/// session usable.
+fn check_multiplexed(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    use engine_api::engine::AsideStream;
+    fresh_session(engine)?;
+    let o = opts(engine);
+    let (mut main_events, mut ends) = (0usize, Vec::new());
+    engine
+        .generate_multiplexed(
+            PROMPT,
+            OTHER_PROMPT,
+            &o,
+            &|| false,
+            &mut |stream, _| {
+                if stream == AsideStream::Main {
+                    main_events += 1;
+                }
+            },
+            &mut |stream| ends.push(stream),
+        )
+        .map_err(|e| format!("multiplexed failed: {e}"))?;
+    if main_events == 0 {
+        return Err("the main stream produced no events".into());
+    }
+    if ends.len() != 2 || ends[0] == ends[1] {
+        return Err(format!("stream ends were {ends:?}, want one per stream"));
+    }
+    let started = Instant::now();
+    fresh_session(engine)?;
+    engine
+        .generate_multiplexed(
+            PROMPT,
+            OTHER_PROMPT,
+            &o,
+            &|| true,
+            &mut |_, _| {},
+            &mut |_| {},
+        )
+        .map_err(|e| format!("interrupted multiplexed failed: {e}"))?;
+    if started.elapsed() > Duration::from_secs(5) {
+        return Err("an interrupted multiplexed run took more than 5s".into());
+    }
+    fresh_session(engine)?;
+    generate(engine, PROMPT)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,7 +644,9 @@ mod tests {
                 "kv_wrong_signature",
                 "aside",
                 "forked_aside",
-                "decide"
+                "decide",
+                "batch",
+                "multiplexed"
             ]
         );
     }
@@ -567,7 +657,10 @@ mod tests {
         let r = run(&mut e, &expect(true));
         assert!(r.ok(), "{r:?}");
         assert_eq!(r.passed, ALL);
-        assert_eq!(r.skipped, ["aside", "forked_aside", "decide"]);
+        assert_eq!(
+            r.skipped,
+            ["aside", "forked_aside", "decide", "batch", "multiplexed"]
+        );
     }
 
     /// An echo engine with both aside tiers and decide. `broken` makes the
@@ -682,7 +775,10 @@ mod tests {
         for name in ["aside", "forked_aside", "decide"] {
             assert!(r.passed.contains(&name), "{name} in {r:?}");
         }
-        assert_eq!(r.skipped, ["kv_roundtrip", "kv_wrong_signature"]);
+        assert_eq!(
+            r.skipped,
+            ["kv_roundtrip", "kv_wrong_signature", "batch", "multiplexed"]
+        );
     }
 
     #[test]
@@ -691,6 +787,154 @@ mod tests {
         let r = run(&mut e, &side_expect());
         assert_eq!(r.failed.len(), 1, "{r:?}");
         assert_eq!(r.failed[0].0, "aside");
+    }
+
+    /// An echo engine with batch and multiplexed runs. `broken` drops a
+    /// batch result and never ends the aside stream.
+    #[derive(Debug)]
+    struct MultiEcho {
+        inner: EchoEngine,
+        broken: bool,
+    }
+
+    impl Engine for MultiEcho {
+        fn generate(
+            &mut self,
+            prompt: engine_api::engine::Prompt<'_>,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            self.inner
+                .generate(prompt, opts, interrupt, greedy, on_event)
+        }
+        fn ctx_size(&self) -> i32 {
+            self.inner.ctx_size()
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+        fn generate_batch(
+            &mut self,
+            prompts: &[&str],
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(usize, engine_api::engine::EngineEvent),
+        ) -> Option<Vec<Result<(String, engine_api::engine::GenerationStats), EngineError>>>
+        {
+            let mut out = Vec::new();
+            for (slot, p) in prompts.iter().enumerate() {
+                let mut text = String::new();
+                let r = EchoEngine::new(4096).generate(
+                    engine_api::engine::Prompt::Flat(p),
+                    opts,
+                    interrupt,
+                    &|| false,
+                    &mut |ev| {
+                        if let engine_api::engine::EngineEvent::Text(t) = &ev {
+                            text.push_str(t);
+                        }
+                        on_event(slot, ev);
+                    },
+                );
+                out.push(r.map(|s| (text, s)));
+            }
+            if self.broken {
+                out.pop();
+            }
+            Some(out)
+        }
+        fn generate_multiplexed(
+            &mut self,
+            main_prompt: &str,
+            aside_prompt: &str,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(
+                engine_api::engine::AsideStream,
+                engine_api::engine::EngineEvent,
+            ),
+            on_stream_end: &mut dyn FnMut(engine_api::engine::AsideStream),
+        ) -> Result<
+            (
+                engine_api::engine::GenerationStats,
+                engine_api::engine::GenerationStats,
+            ),
+            EngineError,
+        > {
+            use engine_api::engine::{AsideStream, Prompt};
+            let aside = EchoEngine::new(4096).generate(
+                Prompt::Flat(aside_prompt),
+                opts,
+                interrupt,
+                &|| false,
+                &mut |ev| on_event(AsideStream::Aside, ev),
+            )?;
+            if !self.broken {
+                on_stream_end(AsideStream::Aside);
+            }
+            let main = EchoEngine::new(4096).generate(
+                Prompt::Flat(main_prompt),
+                opts,
+                interrupt,
+                &|| false,
+                &mut |ev| on_event(AsideStream::Main, ev),
+            )?;
+            on_stream_end(AsideStream::Main);
+            Ok((main, aside))
+        }
+    }
+
+    #[test]
+    fn an_engine_with_batch_and_multiplexing_passes_those_checks() {
+        let mut e = wire(MultiEcho {
+            inner: EchoEngine::new(4096),
+            broken: false,
+        });
+        let x = Expect {
+            kv_by_path: false,
+            caps: ExpectedCaps {
+                supports_multiplexing: true,
+                supports_batch_fanout: true,
+                ..ExpectedCaps::of(&EchoEngine::new(4096))
+            },
+        };
+        let r = run(&mut e, &x);
+        assert!(r.ok(), "{r:?}");
+        assert!(r.passed.contains(&"batch") && r.passed.contains(&"multiplexed"));
+        assert_eq!(
+            r.skipped,
+            [
+                "kv_roundtrip",
+                "kv_wrong_signature",
+                "aside",
+                "forked_aside",
+                "decide"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_short_batch_and_a_missing_stream_end_fail_exactly_their_checks() {
+        let mut e = wire(MultiEcho {
+            inner: EchoEngine::new(4096),
+            broken: true,
+        });
+        let x = Expect {
+            kv_by_path: false,
+            caps: ExpectedCaps {
+                supports_multiplexing: true,
+                supports_batch_fanout: true,
+                ..ExpectedCaps::of(&EchoEngine::new(4096))
+            },
+        };
+        let r = run(&mut e, &x);
+        let failed: Vec<_> = r.failed.iter().map(|(n, _)| *n).collect();
+        assert_eq!(failed, ["batch", "multiplexed"], "{r:?}");
     }
 
     #[test]

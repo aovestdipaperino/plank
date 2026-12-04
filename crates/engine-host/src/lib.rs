@@ -211,7 +211,9 @@ fn handle(
     let reply = match req {
         Request::Generate { id: 0, .. }
         | Request::GenerateAside { id: 0, .. }
-        | Request::GenerateAsideForked { id: 0, .. } => Response::Failed {
+        | Request::GenerateAsideForked { id: 0, .. }
+        | Request::GenerateBatch { id: 0, .. }
+        | Request::GenerateMultiplexed { id: 0, .. } => Response::Failed {
             id: Some(0),
             error: EngineError::new("generation id 0 is reserved"),
         },
@@ -223,6 +225,17 @@ fn handle(
         }
         Request::GenerateAsideForked { id, prompt, opts } => {
             return aside(engine, shared, id, &prompt, &opts, true, w);
+        }
+        Request::GenerateBatch { id, prompts, opts } => {
+            return batch(engine, shared, id, &prompts, &opts, w);
+        }
+        Request::GenerateMultiplexed {
+            id,
+            main_prompt,
+            aside_prompt,
+            opts,
+        } => {
+            return multiplexed(engine, shared, id, (&main_prompt, &aside_prompt), &opts, w);
         }
         Request::Decide { state, question } => match engine.decide(&state, &question) {
             Ok(v) => Response::Verdict(v),
@@ -415,6 +428,101 @@ fn aside(
     }
 }
 
+/// Runs a batch on the serving thread, tagging each event with its slot and
+/// honouring `Cancel`. The engine's `None` (no batch support) is answered with
+/// `unsupported` under the request's id.
+fn batch(
+    engine: &mut dyn Engine,
+    shared: &Shared,
+    id: u64,
+    prompts: &[String],
+    opts: &GenerationOptions,
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let write_failed = AtomicBool::new(false);
+    let mut write_err: Option<io::Error> = None;
+    let interrupt = || {
+        shared.cancelled_id.load(Ordering::Relaxed) == id
+            || shared.closed.load(Ordering::Relaxed)
+            || write_failed.load(Ordering::Relaxed)
+    };
+    let mut on_event = |slot, event| {
+        if write_err.is_none()
+            && let Err(e) = send(w, &Response::SlotEvent { id, slot, event })
+        {
+            write_failed.store(true, Ordering::Relaxed);
+            write_err = Some(e);
+        }
+    };
+    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let result = engine.generate_batch(&refs, opts, &interrupt, &mut on_event);
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    match result {
+        Some(results) => send(w, &Response::BatchDone { id, results }),
+        None => send(
+            w,
+            &Response::Failed {
+                id: Some(id),
+                error: EngineError::unsupported(),
+            },
+        ),
+    }
+}
+
+/// Runs the main task and an aside interleaved on the serving thread. Each
+/// event is tagged with its stream in the frame, a `StreamEnd` goes out the
+/// moment a stream finishes (so before `MultiDone`), and `Cancel` interrupts
+/// both.
+fn multiplexed(
+    engine: &mut dyn Engine,
+    shared: &Shared,
+    id: u64,
+    (main_prompt, aside_prompt): (&str, &str),
+    opts: &GenerationOptions,
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let write_failed = AtomicBool::new(false);
+    let w = std::cell::RefCell::new(w);
+    let write_err: std::cell::RefCell<Option<io::Error>> = std::cell::RefCell::new(None);
+    let relay = |resp: Response| {
+        if write_err.borrow().is_none()
+            && let Err(e) = send(&mut **w.borrow_mut(), &resp)
+        {
+            write_failed.store(true, Ordering::Relaxed);
+            *write_err.borrow_mut() = Some(e);
+        }
+    };
+    let interrupt = || {
+        shared.cancelled_id.load(Ordering::Relaxed) == id
+            || shared.closed.load(Ordering::Relaxed)
+            || write_failed.load(Ordering::Relaxed)
+    };
+    let result = engine.generate_multiplexed(
+        main_prompt,
+        aside_prompt,
+        opts,
+        &interrupt,
+        &mut |stream, event| relay(Response::StreamEvent { id, stream, event }),
+        &mut |stream| relay(Response::StreamEnd { id, stream }),
+    );
+    if let Some(e) = write_err.into_inner() {
+        return Err(e);
+    }
+    let w = w.into_inner();
+    match result {
+        Ok((main, aside)) => send(w, &Response::MultiDone { id, main, aside }),
+        Err(error) => send(
+            w,
+            &Response::Failed {
+                id: Some(id),
+                error,
+            },
+        ),
+    }
+}
+
 /// Takes fd 1 for the engine protocol and points fd 1 at stderr, so anything
 /// the startup or the engine prints to stdout cannot corrupt a frame. The
 /// protocol descriptor is close-on-exec, so a child this host spawns (the
@@ -444,8 +552,8 @@ mod tests {
     use super::*;
     use engine_api::ds4tokens::TokenTranscript;
     use engine_api::engine::{
-        EchoEngine, Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse,
-        Prompt, ThinkMode,
+        AsideStream, EchoEngine, Engine, EngineError, EngineEvent, GenerationOptions,
+        GenerationStats, KvReuse, Prompt, ThinkMode,
     };
     use engine_api::kvcache::KVCache;
     use engine_protocol::frame::{Kind, read_frame, read_json, write_frame, write_json};
@@ -1763,6 +1871,208 @@ mod tests {
         );
         c.send(&Request::CountTokens { text: "x".into() });
         assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+    }
+
+    /// Batch and multiplexed runs: interleaved tagged events, an aside that
+    /// ends first, a per-slot error, and a main prompt `spin` that runs until
+    /// interrupted.
+    #[derive(Debug)]
+    struct MultiEngine;
+    impl Engine for MultiEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate_multiplexed(
+            &mut self,
+            main_prompt: &str,
+            _aside_prompt: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+            on_stream_end: &mut dyn FnMut(AsideStream),
+        ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+            if main_prompt == "spin" {
+                while !interrupt() {
+                    on_event(AsideStream::Main, EngineEvent::Text("m".into()));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let s = |generated| GenerationStats {
+                    generated,
+                    interrupted: true,
+                    ..GenerationStats::default()
+                };
+                return Ok((s(7), s(8)));
+            }
+            on_event(AsideStream::Main, EngineEvent::Text("m1".into()));
+            on_event(AsideStream::Aside, EngineEvent::Text("a1".into()));
+            on_stream_end(AsideStream::Aside);
+            on_event(AsideStream::Main, EngineEvent::Text("m2".into()));
+            on_stream_end(AsideStream::Main);
+            let s = |generated| GenerationStats {
+                generated,
+                ..GenerationStats::default()
+            };
+            Ok((s(2), s(1)))
+        }
+        fn generate_batch(
+            &mut self,
+            prompts: &[&str],
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+            for (slot, p) in prompts.iter().enumerate().rev() {
+                on_event(slot, EngineEvent::Text((*p).into()));
+            }
+            Some(
+                prompts
+                    .iter()
+                    .map(|p| {
+                        if *p == "bad" {
+                            Err(EngineError::new("slot refused"))
+                        } else {
+                            Ok((format!("r:{p}"), GenerationStats::default()))
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    fn multi_req(id: u64, main: &str) -> Request {
+        Request::GenerateMultiplexed {
+            id,
+            main_prompt: main.into(),
+            aside_prompt: "side".into(),
+            opts: GenerationOptions::default(),
+        }
+    }
+
+    #[test]
+    fn multiplexed_events_carry_their_stream_and_the_aside_ends_before_multidone() {
+        let mut c = start(Box::new(MultiEngine));
+        c.handshake();
+        c.send(&multi_req(3, "go"));
+        let mut seen = Vec::new();
+        loop {
+            match c.resp() {
+                Response::StreamEvent {
+                    id: 3,
+                    stream,
+                    event: EngineEvent::Text(t),
+                } => seen.push(format!("{stream:?}:{t}")),
+                Response::StreamEnd { id: 3, stream } => seen.push(format!("end {stream:?}")),
+                Response::MultiDone { id: 3, main, aside } => {
+                    assert_eq!((main.generated, aside.generated), (2, 1));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            ["Main:m1", "Aside:a1", "end Aside", "Main:m2", "end Main"]
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn a_cancel_stops_a_multiplexed_run_and_returns_both_stats() {
+        let mut c = start(Box::new(MultiEngine));
+        c.handshake();
+        c.send(&multi_req(6, "spin"));
+        assert!(matches!(c.resp(), Response::StreamEvent { id: 6, .. }));
+        c.send(&Request::Cancel { id: 6 });
+        loop {
+            match c.resp() {
+                Response::StreamEvent { .. } => {}
+                Response::MultiDone { id: 6, main, aside } => {
+                    assert!(main.interrupted && aside.interrupted);
+                    assert_eq!((main.generated, aside.generated), (7, 8));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        c.send(&generate(7));
+        let (text, last) = c.drain();
+        assert_eq!(text, "main");
+        assert!(matches!(last, Response::Done { id: 7, .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn a_batch_tags_slots_and_answers_one_result_per_prompt_in_order() {
+        let mut c = start(Box::new(MultiEngine));
+        c.handshake();
+        c.send(&Request::GenerateBatch {
+            id: 2,
+            prompts: vec!["x".into(), "bad".into(), "z".into()],
+            opts: GenerationOptions::default(),
+        });
+        let mut slots = Vec::new();
+        let results = loop {
+            match c.resp() {
+                Response::SlotEvent {
+                    id: 2,
+                    slot,
+                    event: EngineEvent::Text(t),
+                } => slots.push((slot, t)),
+                Response::BatchDone { id: 2, results } => break results,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(
+            slots,
+            [(2, "z".to_string()), (1, "bad".into()), (0, "x".into())]
+        );
+        assert_eq!(results.len(), 3);
+        assert!(matches!(&results[0], Ok((t, _)) if t == "r:x"));
+        assert!(matches!(&results[1], Err(e) if e.to_string().contains("slot refused")));
+        assert!(matches!(&results[2], Ok((t, _)) if t == "r:z"));
+        c.finish();
+    }
+
+    #[test]
+    fn an_unsupported_engine_answers_batch_and_multiplexed_with_unsupported() {
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&Request::GenerateBatch {
+            id: 2,
+            prompts: vec!["x".into()],
+            opts: GenerationOptions::default(),
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(2), ref error } if error.is_unsupported())
+        );
+        c.send(&multi_req(3, "go"));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(3), ref error } if error.is_unsupported())
+        );
+        c.send(&Request::GenerateBatch {
+            id: 0,
+            prompts: vec![],
+            opts: GenerationOptions::default(),
+        });
+        assert!(matches!(c.resp(), Response::Failed { id: Some(0), .. }));
         c.finish();
     }
 }

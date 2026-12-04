@@ -637,6 +637,7 @@ pub fn kv_events() -> (Vec<String>, usize) {
 /// Which of two interleaved streams an event belongs to, so a front-end can
 /// route the main task and a concurrent aside to different places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AsideStream {
     /// The main task's continuation.
     Main,
