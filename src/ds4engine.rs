@@ -698,7 +698,7 @@ impl Ds4Model {
         // stderr on every session creation — startup, `/clear`, each aside and
         // sub-agent — which lands in the middle of the user's screen. Only that
         // line is dropped; anything else the call prints still comes through.
-        let rc = crate::stderrline::without_ds4_chatter(|| unsafe {
+        let rc = crate::ds4chatter::without_ds4_chatter(|| unsafe {
             ffi::ds4_session_create(&raw mut session, self.engine, ctx_size)
         });
         if rc != 0 || session.is_null() {
