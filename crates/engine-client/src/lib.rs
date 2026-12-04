@@ -24,7 +24,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
@@ -47,6 +47,14 @@ const HANDLE_ID_MASK: u64 = (1 << HANDLE_EPOCH_SHIFT) - 1;
 
 /// How often `generate` polls `interrupt()` while no message arrives.
 const POLL: Duration = Duration::from_millis(25);
+
+/// How long dropping a [`PluginEngine`] waits for its plugin to exit after
+/// `Shutdown` and the close of its stdin, before killing it. A model's
+/// teardown takes a moment; a plugin that hangs must not hang plank's exit.
+pub const DROP_WAIT: Duration = Duration::from_secs(10);
+
+/// How often that wait polls the child.
+const DROP_POLL: Duration = Duration::from_millis(10);
 
 /// What the reader thread hands the caller.
 enum Msg {
@@ -149,8 +157,8 @@ impl Link {
     }
 
     /// Starts `cmd` with piped stdin and stdout, as
-    /// [`PluginEngine::spawn_command`] does; the child is killed and reaped
-    /// with the link's connection.
+    /// [`PluginEngine::spawn_command`] does; the child is reaped with the
+    /// link's connection (see the engine's drop).
     ///
     /// # Errors
     /// The program cannot be started or its pipes were not created.
@@ -220,6 +228,27 @@ fn kill_and_reap(child: &mut Option<Child>) {
         let _ = c.kill();
         let _ = c.wait();
     }
+}
+
+/// Waits up to `bound` for `child` to exit on its own, polling `try_wait`,
+/// then kills and reaps it. Either way it is reaped when this returns.
+fn reap_within(child: &mut Option<Child>, bound: Duration) {
+    let Some(c) = child.as_mut() else {
+        return;
+    };
+    let deadline = Instant::now() + bound;
+    loop {
+        match c.try_wait() {
+            Ok(Some(_)) => {
+                *child = None;
+                return;
+            }
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(DROP_POLL),
+            // Timed out, or the status cannot be read: kill to be sure.
+            _ => break,
+        }
+    }
+    kill_and_reap(child);
 }
 
 fn exited(why: &str) -> EngineError {
@@ -490,6 +519,12 @@ pub struct PluginEngine {
     /// The FFN steering scale in force, kept outside `conn` so the `&self`
     /// getter never waits behind a running generation.
     steering: Mutex<Option<f32>>,
+    /// Built with a respawn factory ([`Self::with_respawn`]): such an engine
+    /// can be dropped to free the GPU and built again the same way. Outside
+    /// `conn` so asking never waits behind a generation.
+    releasable: bool,
+    /// How long `drop` waits for the plugin to exit before killing it.
+    drop_wait: Duration,
 }
 
 impl std::fmt::Debug for PluginEngine {
@@ -568,7 +603,8 @@ impl PluginEngine {
         respawn: Option<Respawn>,
     ) -> Result<Self, EngineError> {
         let (mut conn, caps, plugin) = connect(link, expect_syntax)?;
-        conn.was_respawnable = respawn.is_some();
+        let releasable = respawn.is_some();
+        conn.was_respawnable = releasable;
         conn.respawn = respawn;
         if let Some(rs) = &mut conn.respawn {
             rs.caps = Some(caps.clone());
@@ -578,6 +614,8 @@ impl PluginEngine {
             steering: Mutex::new(caps.steering_ffn),
             caps,
             plugin,
+            releasable,
+            drop_wait: DROP_WAIT,
         })
     }
 
@@ -597,6 +635,10 @@ impl PluginEngine {
     /// answered anything, or a `spawn` or handshake that fails, leaves the
     /// engine failed for good: every call reports a crash and nothing is
     /// spawned again. A clean shutdown at drop never respawns.
+    ///
+    /// Only an engine built here answers `true` to
+    /// [`Engine::can_release_gpu`]: dropping it ends the process, and
+    /// building it again through the same kind of factory brings it back.
     ///
     /// # Errors
     /// As [`Self::from_streams`] for the first connection, or its `spawn`.
@@ -618,8 +660,10 @@ impl PluginEngine {
     }
 
     /// Starts `program` with piped stdin and stdout and connects to it. The
-    /// child is killed and reaped when the engine drops, or here when the
-    /// handshake fails.
+    /// child is killed and reaped here when the handshake fails. When the
+    /// engine drops it is sent `Shutdown` and its stdin is closed, and the drop
+    /// waits up to [`DROP_WAIT`] for it to exit before killing it; either way
+    /// it is reaped by the time the drop returns.
     ///
     /// # Errors
     /// The program cannot be started, or [`Self::from_streams`] fails.
@@ -762,7 +806,13 @@ impl Drop for PluginEngine {
         // A Shutdown that meets a dead plugin must not start another one.
         conn.respawn = None;
         let _ = conn.send(&Request::Shutdown);
-        kill_and_reap(&mut conn.child);
+        // Closing its stdin says it again: a host that missed the Shutdown
+        // ends at EOF.
+        conn.writer = Box::new(std::io::sink());
+        // The plugin frees the GPU and its model lock only as it exits, and
+        // a GPU-yield cycle reopens right after this drop: wait for the exit
+        // (bounded, then kill) rather than kill at once mid-teardown.
+        reap_within(&mut conn.child, self.drop_wait);
     }
 }
 
@@ -1089,6 +1139,13 @@ impl Engine for PluginEngine {
             Response::Loaded(loaded) => Ok(loaded),
             other => Err(unexpected("LoadKv", &other)),
         }
+    }
+
+    /// True only for an engine built with a respawn factory: dropping it
+    /// ends the plugin process (`Drop` waits for the exit), which frees the
+    /// GPU and the model lock, and the same factory can start it again.
+    fn can_release_gpu(&self) -> bool {
+        self.releasable
     }
 
     fn release_session(&mut self) -> bool {
@@ -2302,6 +2359,135 @@ mod tests {
         // Reaped, not a zombie: the pid no longer exists at all.
         // SAFETY: as above.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "child reaped");
+    }
+
+    /// The handshake a fake plugin replays, written to a file for `/bin/sh`.
+    #[cfg(unix)]
+    fn handshake_file(tag: &str) -> std::path::PathBuf {
+        let mut hs = Vec::new();
+        write_json(&mut hs, &Response::Hello(hello())).unwrap();
+        write_json(&mut hs, &Response::Ready(odd_caps())).unwrap();
+        let file = std::env::temp_dir().join(format!(
+            "plank-pluginengine-{tag}-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&file, &hs).unwrap();
+        file
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: signal 0 only checks that the pid exists.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_waits_for_a_plugin_that_exits_on_its_own_instead_of_killing_it() {
+        let file = handshake_file("graceful");
+        let marker = file.with_extension("exited");
+        let _ = std::fs::remove_file(&marker);
+        // Swallows requests until stdin closes, then leaves a mark: only a
+        // child that was allowed to finish writes it.
+        let args = [
+            "-c".to_string(),
+            "cat \"$0\"; cat >/dev/null; echo ok > \"$1\"".to_string(),
+            file.display().to_string(),
+            marker.display().to_string(),
+        ];
+        let e = PluginEngine::spawn(Path::new("/bin/sh"), &args, "dsml41").unwrap();
+        let pid = e.conn.lock().unwrap().child.as_ref().unwrap().id();
+        let started = std::time::Instant::now();
+        drop(e);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "waited for the bound"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).ok().as_deref(),
+            Some("ok\n"),
+            "the child was killed instead of exiting"
+        );
+        assert!(!pid_alive(pid), "child reaped");
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_plugin_that_ignores_shutdown_is_killed_after_the_bound() {
+        let file = handshake_file("stubborn");
+        let args = [
+            "-c".to_string(),
+            "cat \"$0\"; exec sleep 600".to_string(),
+            file.display().to_string(),
+        ];
+        let mut e = PluginEngine::spawn(Path::new("/bin/sh"), &args, "dsml41").unwrap();
+        let _ = std::fs::remove_file(&file);
+        e.drop_wait = Duration::from_millis(300);
+        let pid = e.conn.lock().unwrap().child.as_ref().unwrap().id();
+        let started = std::time::Instant::now();
+        drop(e);
+        let took = started.elapsed();
+        assert!(took >= Duration::from_millis(300), "killed early: {took:?}");
+        assert!(took < Duration::from_secs(5), "hung: {took:?}");
+        assert!(!pid_alive(pid), "child killed and reaped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_respawning_engine_reaps_its_child_on_drop_and_can_release_the_gpu() {
+        let file = handshake_file("respawn-drop");
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let pids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s, p, f) = (spawns.clone(), pids.clone(), file.clone());
+        let e = PluginEngine::with_respawn(
+            Box::new(move || {
+                s.fetch_add(1, Ordering::SeqCst);
+                let mut cmd = Command::new("/bin/sh");
+                cmd.args([
+                    "-c",
+                    "cat \"$0\"; exec cat >/dev/null",
+                    &f.display().to_string(),
+                ]);
+                let link = Link::from_command(cmd)?;
+                p.lock().unwrap().extend(link.pid());
+                Ok(link)
+            }),
+            "dsml41",
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        assert!(e.can_release_gpu(), "built with a respawn factory");
+        let pid = pids.lock().unwrap()[0];
+        assert!(pid_alive(pid));
+        drop(e);
+        assert!(!pid_alive(pid), "child reaped when drop returns");
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "drop never respawns");
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_respawning_engine_can_release_the_gpu() {
+        let file = handshake_file("no-respawn");
+        let args = [
+            "-c".to_string(),
+            "cat \"$0\"; exec cat >/dev/null".to_string(),
+            file.display().to_string(),
+        ];
+        let e = PluginEngine::spawn(Path::new("/bin/sh"), &args, "dsml41").unwrap();
+        assert!(!e.can_release_gpu(), "spawn has no way back");
+        drop(e);
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(&args);
+        let e = PluginEngine::spawn_command(cmd, "dsml41").unwrap();
+        assert!(!e.can_release_gpu(), "spawn_command has no way back");
+        drop(e);
+        let _ = std::fs::remove_file(&file);
+        let mut r = rig(vec![Life::Echo]);
+        assert!(r.engine.take().unwrap().can_release_gpu());
     }
 
     #[test]
