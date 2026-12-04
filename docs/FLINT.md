@@ -36,6 +36,9 @@ and `--cpu` when the CPU is asked for, and drives it over the engine plugin
 protocol, its stderr appended to `~/.plank/engine-host.log`. Unset, or set to
 a path that is not a file, Flint runs in-process as above. The crates, the
 protocol and what is still to come are in `docs/ENGINE-PLUGINS.md`.
+`flint-plugin <model.gguf> --chat` skips the protocol and the agent for a bare
+line-per-turn chat with no system prompt, a quick harness for trying the
+model (`docs/ENGINE-PLUGINS.md`, "Quick harness").
 
 `flint` is a catalog engine in `engines.json` with a main role only. It
 carries a `"family": "flint"` hint, so an engine that has not been downloaded

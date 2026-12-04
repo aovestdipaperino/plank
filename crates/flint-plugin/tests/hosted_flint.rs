@@ -295,6 +295,38 @@ fn bad_arguments_fail_with_usage() {
     }
 }
 
+/// `--chat` runs the bare harness on the real tiny model: two stdin turns
+/// give two stdout replies, with the stats lines (and no protocol frames) on
+/// stderr, and a `/quit` ends the process with success.
+#[test]
+fn chat_mode_answers_two_turns_without_the_protocol() {
+    let scratch = Scratch::new("chat");
+    let mut child = scratch
+        .command()
+        .args(["--chat", "--temp", "0", "--max-tokens", "6"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"hi\n\nthere\n/quit\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The tiny model may end a turn at once, so only the second reply is
+    // known to carry text.
+    assert!(stdout.trim().len() > 1, "{stdout:?}");
+    let stats = stderr.lines().filter(|l| l.starts_with('[')).count();
+    assert_eq!(stats, 2, "{stderr}");
+    assert!(!stderr.contains("> "), "no prompt marker off a terminal");
+    assert!(!stdout.contains("tokens,"), "stats stay off stdout");
+}
+
 fn wait_within(child: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
     let deadline = Instant::now() + limit;
     loop {

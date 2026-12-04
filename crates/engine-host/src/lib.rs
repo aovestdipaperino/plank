@@ -4,6 +4,8 @@
 //! [`Response`]s written to `w`. Generation ids start at 1; 0 is reserved (a
 //! `WarmSync` tags its events with it, and 0 doubles as "no cancel yet").
 
+pub mod chat;
+
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

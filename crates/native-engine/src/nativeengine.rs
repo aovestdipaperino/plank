@@ -1793,6 +1793,29 @@ mod tests {
         assert_eq!(e.session.prefills.last(), Some(&(full.len() + 1 - common)));
     }
 
+    /// A transcript with no `[system]` section (the bare chat harness sends
+    /// none) opens on the user turn, the adapter appends the generation
+    /// prefix itself, and a second turn reuses the whole first one.
+    #[test]
+    fn a_transcript_without_a_system_section_generates_and_reuses_its_prefix() {
+        let mut e = fake();
+        let turn1 = "[user]\nhi\n";
+        pass(&mut e, turn1, "ok");
+        // Nothing precedes the user text: no system span, no marker bytes.
+        assert_eq!(e.transcript.spans().len(), 2);
+        assert_eq!(to_u32(e.transcript.tokens()), e.session.tokens());
+        assert_eq!(&e.session.tokens()[..2], &[104, 105]);
+        assert_eq!(e.session.tokens()[2], 1, "the generation prefix follows");
+        let live = e.session.tokens().len();
+
+        let turn2 = format!("{turn1}[assistant]\nok\n[user]\nmore\n");
+        let probe = e.kv_reuse_probe(&turn2, ThinkMode::Medium).unwrap();
+        assert_eq!((probe.live, probe.common), (count(live), count(live)));
+        pass(&mut e, &turn2, "");
+        // "more" and the generation prefix, nothing of the first turn.
+        assert_eq!(e.session.prefills.last(), Some(&5));
+    }
+
     /// A truncation that keeps less than asked (a session past its window)
     /// is what the loop continues from, and the probe reports the rebuild.
     #[test]

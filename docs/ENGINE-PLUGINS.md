@@ -305,6 +305,24 @@ expectation from an in-process engine on the same file, and assert
 it passing for a served `EchoEngine` and failing exactly the signature check
 for an engine whose `kv_load_from` always answers `true`.
 
+## Quick harness (`--chat`)
+
+An engine binary can also be a bare chat harness for quick tests, with no
+agent and no system prompt. `engine_host::chat::chat` reads one stdin line per
+user turn, grows a flat transcript that begins at the first user turn
+(`[user]\n{text}\n`, then `[assistant]\n{reply}\n`, the shape the native
+families parse), streams the reply to stdout, and appends it so the next turn
+reuses the KV prefix. A stats line (tokens, tok/s, prefilled tokens, context
+in use) goes to stderr after each turn, so stdout can be piped. A blank line
+is skipped; `/quit` or end of input ends it; the first Ctrl-C stops the reply
+in progress and returns to the prompt, a second exits. The turn shape is a
+`TurnFormat`, `Flat` by default, so an engine that needs another transcript
+plugs its own. `flint-plugin <model.gguf> --chat [--temp F] [--max-tokens N]`
+wires it to Flint (other flags as usual); with `--chat` the binary does not
+speak the protocol, and a `> ` prompt is written to stderr only on a terminal.
+The native adapter needs no `[system]` section: a transcript ending on a user
+turn starts the reply itself, which a `native-engine` test pins.
+
 ## Installing a plugin
 
 A plugin lives under `~/.plank/plugins/engines/<name>/`:
