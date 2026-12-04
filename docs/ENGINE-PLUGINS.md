@@ -52,14 +52,15 @@ package, so a plugin binary links them alone.
   `engine_api::hooks`, which the root registers at startup. Its `test-support`
   feature exposes `ds4engine::test_support`, the bodies of the model-gated
   tests that need the root's system prompt; only the root's dev-dependencies
-  turn it on. The `ds4-plugin` binary that serves it over this protocol is
-  plan 4c and does not exist yet.
+  turn it on. The `ds4-plugin` binary serves it over this protocol (below).
 - `crates/flint-plugin` is the first plugin binary:
   `flint-plugin <model.gguf> [--ctx N] [--cpu|--metal|--cuda]` opens native-engine's
   `FlintEngine` and serves it on stdio, logging to stderr. With no `--ctx`
   it sizes the window from the RAM up to the file's own, as a plank launch
   without `-c` does; without `--cpu` it opens on Metal on macOS and on the
   CPU elsewhere.
+- `crates/ds4-plugin` is the ds4 plugin binary, described under "The ds4
+  plugin".
 
 ## The protocol at a glance
 
@@ -196,6 +197,98 @@ file, so the plugin's lifetime is the GPU's lifetime. Because the process is
 replaced, every handle the old one issued is lost by the epoch rule above, and
 the path snapshot is the only thing that crosses the yield.
 
+## The ds4 plugin
+
+`crates/ds4-plugin` serves `ds4-engine`'s `Ds4Engine` (DeepSeek V4 and V4.1
+Flash, Qwen; the C engine, Metal on macOS only) over the same protocol, on
+stdio, logging to stderr. It is built and tested, but **not yet routed by
+plank**: nothing in the launch path spawns it until plan 4d, so a default
+launch still runs the C engine in-process.
+
+    ds4-plugin <model.gguf> [--ctx N] [--threads N] [--power P] [--mtp PATH]
+        [--vision PATH] [--tuning-json JSON] [--chat [--max-tokens N] [--temp F]]
+
+The options mean what plank's own do: `--ctx` is the window (absent or 0, the
+RAM-sized default `engine_api::gguf::default_ctx_size` gives plank), `--threads`
+the CPU helper threads, `--power` 1 to 100 percent, `--mtp` and `--vision` the
+companion GGUFs. `--tuning-json` is an `EngineTuning` object: serde defaults
+fill every missing field, unknown fields are ignored, a wrongly typed one is
+refused. `--mtp` and `--vision` override the same fields in the JSON, and a
+`--mtp` is explicit, so the open never drops it. The plugin does not download
+anything and leaves the companion decisions that need no machine probing to its
+own rules: Qwen takes neither companion, V4.1 and a V4 without a companion run
+without speculation, and a draft model the checkpoint rejects is dropped once,
+as plank's `make_local_engine` does.
+
+**SSD streaming is the caller's decision.** plank enables it by itself when the
+model file exceeds 80 percent of RAM less the context reserve, a heuristic that
+lives in the root crate. The plugin opens with whatever `ssd_streaming` the
+tuning says, so a hand run of a bare V4.1 checkpoint on a 128 GiB Mac needs
+`--tuning-json '{"ssd_streaming":true}'`, and the core's future route (plan
+4d) must pass its resolved tuning.
+
+**The model lock.** The C engine allows one process per machine through
+`flock` on `/tmp/ds4.lock` (or `DS4_LOCK_FILE`). The plugin probes it before
+reading the model and refuses at once when a plank (or another plugin) holds
+it, with plank's message and the holder's PID. Exit codes: 0 on `Shutdown` or a
+client hang-up; 1 for a model or companion file that cannot be read or an open
+that fails; 2 for a bad command line or backend (a non-Metal tuning, a non-macOS
+host) and for a build without the C engine, which prints one line and does
+nothing else; 3 for a held model lock. Every refusal writes to stderr and leaves
+stdout, the protocol stream, empty. Because the process owns the engine, ending
+it is what frees Metal and the lock, which is how the hosted GPU-yield cycle
+works ("GPU yield in a hosted engine").
+
+**KV handles.** The plugin advertises `supports_handles`: a handle is a copy of
+the live session's KV in the plugin's memory (`Ds4Session::snapshot_handle`).
+It refuses to restore, with an `EngineError` and without changing anything, in
+two cases. One is a session holding vision embeddings, whose state a handle
+does not capture. The other is a handle taken under different settings: it
+records the steering variant, the trusted system prefix length and the think
+preamble, and a restore under another value names which differ. Steering under
+`dir_steering_from_user` (the default) is part of the activations but not of the
+recorded variant, so a handle restored across a `/steer` change in that mode is
+not refused. Vision and decide depend on the checkpoint, so the handshake
+reports them per file rather than the plugin promising either.
+
+**`--chat`.** As with Flint, `--chat` runs the bare harness (see "Quick harness")
+on the loaded model with the `Flat` turn format, which writes the `[user]` and
+`[assistant]` headers `Ds4Session` parses, so it works for DeepSeek and Qwen
+alike. There is no system prompt and no tools; the first reply of a turn
+prefills only the new text. `--temp` and `--max-tokens` only apply with it.
+
+**Catalog entries, one per family.** `PluginEntry.syntax_id` is one string and
+the resolver matches on it (`flint_plugin_entry` in `src/main.rs` for Flint), but
+one ds4 binary speaks the dialect of whichever checkpoint it loads, so the
+catalog lists the same binary twice: `ds4-deepseek` with `syntax_id` `dsml41`
+and `ds4-qwen` with `qwen`, both `binary: ds4-plugin`. The handshake reports
+the dialect from the loaded model's name, and the client refuses a mismatch, so
+a V4 (`dsml`) checkpoint is not served by either entry until it gets its own.
+`.github/scripts/plugin-catalog-entry.sh <binary> <url> ds4-deepseek|ds4-qwen`
+prints a family's whole entry (see "Producing a catalog entry").
+
+**Release.** Tagging `ds4-plugin-vX.Y.Z` (or running
+`.github/workflows/engine-plugin.yml` by hand) builds `ds4-plugin` on the
+macOS 15 arm64 runner for `aarch64-apple-darwin` only, linking the published
+pre-built core (`PLANK_DS4_PREBUILT=github`, `docs/PLATFORMS.md`), which must
+already exist for the commit `refs/ds4` pins (`ds4core-<first 12 hex>`). The
+job first runs the model-free tests, then attaches the bare executable
+`ds4-plugin-aarch64-apple-darwin` and its `.sha256` to the tag's prerelease
+(never latest, no clobber). The executable is uploaded as it is, not as an
+archive, because the installer hashes and runs the downloaded file itself.
+The two catalog entries are printed in the job summary.
+
+**Tests.** `crates/ds4-plugin/tests/binary.rs` and the `cli` unit tests need no
+model; `tests/dependency_guard.rs` bans `plank`, `engine-client` and
+`native-engine` from the normal dependency graph (`local-inference-engine` is
+allowed: the plugin links the C core). `tests/hosted_ds4.rs` runs the real
+binary on a real checkpoint through `PluginEngine`: the conformance suite, a
+handle round trip, a clean shutdown and a respawn after a kill. Its tests are
+`#[ignore]`d because a live plank holds the model lock; run them by hand with
+`PLANK_TEST_DS4_MODEL=<gguf>` (and `PLANK_TEST_DS4_SSD=1` for a bare V4.1,
+`PLANK_TEST_DS4_SYNTAX` for a checkpoint other than `dsml41`) and
+`-- --ignored --test-threads=1`.
+
 ## Turning it on
 
 Two variables route an engine to another process. Both are ignored by
@@ -276,8 +369,11 @@ A plugin is one executable that:
 - keeps durable KV by path (`SaveKv`/`LoadKv`), treating a signature that does
   not match as a miss (`false`), never as an error.
 
-It must not link the `plank` package or `local-inference-engine`;
-`crates/flint-plugin/tests/dependency_guard.rs` enforces that for Flint.
+It must not link the `plank` package; a plugin that does not need the C engine
+must not link `local-inference-engine` either.
+`crates/flint-plugin/tests/dependency_guard.rs` enforces both for Flint, and
+`crates/ds4-plugin/tests/dependency_guard.rs` the first for ds4, which is the
+plugin that links the C core.
 
 ## The conformance suite
 
@@ -403,6 +499,12 @@ catalog layer only once clients that tolerate it are the floor. A rotated
 hash needs a plank release the same way. No release URL is committed before
 the release exists.
 
+For a ds4 family the same script takes the family and prints that family's whole
+`plugins` entry, the target keyed by the triple in the file name:
+
+    .github/scripts/plugin-catalog-entry.sh ds4-plugin-aarch64-apple-darwin <url> ds4-deepseek
+    {"ds4-deepseek":{"version":1,"binary":"ds4-plugin","syntax_id":"dsml41","targets":{"aarch64-apple-darwin":{...}}}}
+
 ## What keeps it honest
 
 `crates/flint-plugin/tests/dependency_guard.rs` runs `cargo tree` on
@@ -415,4 +517,5 @@ linking the root crate or the C engine.
 tiny Gemma engine hosted behind a pipe, including the KV files written and
 read by path.
 `crates/flint-plugin/tests/conformance.rs` runs the conformance suite against
-the real binary.
+the real binary, and `crates/ds4-plugin/tests/hosted_ds4.rs` does for ds4 on a
+checkpoint you supply.
