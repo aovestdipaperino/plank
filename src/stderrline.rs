@@ -131,7 +131,7 @@ fn render_lines(mut reader: std::fs::File, out: RawFd) {
 
 /// Serializes [`discarding`] and [`logging_to`]. Its own lock, not the ds4
 /// engine's chatter-capture lock: a session created inside `f` takes that one
-/// through `ds4chatter::without_ds4_chatter`, and the same thread locking it
+/// through `ds4-engine`'s `ds4chatter::without_ds4_chatter`, and the same thread locking it
 /// twice would deadlock.
 static DISCARD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

@@ -51,8 +51,3 @@ pub fn disarm_exit_report() {}
 
 /// No exit hook to inform on Windows.
 pub fn set_exit_resume(_id: Option<String>) {}
-
-/// Runs `f`; the chatter it filters comes only from the C engine.
-pub fn without_ds4_chatter<T>(f: impl FnOnce() -> T) -> T {
-    f()
-}
