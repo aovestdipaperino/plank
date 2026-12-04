@@ -451,6 +451,25 @@ mod tests {
             assert!(
                 entry_for(&FLINT, "flint", &catalog_with("riscv64-unknown-none"), here).is_none()
             );
+            // A syntax id outside the family selects nothing.
+            assert!(entry_for(&FLINT, "gemma", &catalog_with(here), here).is_none());
+        }
+
+        #[test]
+        fn the_ignored_line_names_the_variable_and_the_path() {
+            assert_eq!(
+                ignored_line(&FLINT, std::path::Path::new("/x/fp")),
+                "plank: PLANK_FLINT_PLUGIN ignored: /x/fp is not a file; \
+                 running Flint in-process"
+            );
+        }
+
+        #[test]
+        fn managed_plugins_are_enabled_only_by_exactly_one() {
+            assert!(managed_plugins_enabled("1"));
+            for v in ["", "0", "true", "yes", " 1"] {
+                assert!(!managed_plugins_enabled(v), "{v:?}");
+            }
         }
     }
 }
