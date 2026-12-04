@@ -1907,7 +1907,10 @@ version = "0.1.0"
 dependencies = [
  "ds4-engine",
  "engine-api",
+ "engine-client",
+ "engine-conformance",
  "engine-host",
+ "libc",
  "local-inference-engine",
  "serde_json",
  "trace-stream",

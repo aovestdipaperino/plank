@@ -22,5 +22,12 @@ trace-stream = { path = "../trace-stream" }
 local-inference-engine = { path = "../local-inference-engine", default-features = false }
 serde_json = "1"
 
+[dev-dependencies]
+engine-client = { path = "../engine-client" }
+engine-conformance = { path = "../engine-conformance" }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true
