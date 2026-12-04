@@ -306,6 +306,156 @@ pub fn installed_in(root: &Path, entry: &PluginEntry) -> Option<InstalledPlugin>
     })
 }
 
+/// The user's decisions about which plugin binaries may run, by exact SHA-256.
+///
+/// Lives at `<root>/plugins/engines/trust.json` beside the per-plugin
+/// directories; plugin names are `[a-z0-9-]`, so none can be called
+/// `trust.json`, and the temp names carry dots no plugin name can.
+#[derive(Debug, Default, Clone)]
+pub struct TrustStore {
+    map: std::collections::BTreeMap<String, String>,
+}
+
+fn trust_path_in(root: &Path) -> PathBuf {
+    root.join("plugins").join("engines").join("trust.json")
+}
+
+impl TrustStore {
+    /// Reads the record; a missing or corrupt file is empty.
+    #[must_use]
+    pub fn load_in(root: &Path) -> Self {
+        let map = fs::read_to_string(trust_path_in(root))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default();
+        Self { map }
+    }
+
+    /// Whether `name` is trusted at exactly `sha256`.
+    #[must_use]
+    pub fn trusted(&self, name: &str, sha256: &str) -> bool {
+        self.map.get(name).is_some_and(|h| h == sha256)
+    }
+
+    fn previous(&self, name: &str) -> Option<String> {
+        self.map.get(name).cloned()
+    }
+}
+
+/// Records that `name` is trusted at `sha256`, keeping the other names.
+///
+/// # Errors
+/// Any filesystem failure; the temp file is removed.
+pub fn trust_in(root: &Path, name: &str, sha256: &str) -> std::io::Result<()> {
+    let mut store = TrustStore::load_in(root);
+    store.map.insert(name.to_string(), sha256.to_string());
+    let path = trust_path_in(root);
+    let dir = path.parent().unwrap_or(root);
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(format!(
+        "trust.json.{}.{}.tmp",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let body = serde_json::to_string(&store.map).map_err(std::io::Error::other)?;
+    fs::write(&tmp, body)
+        .and_then(|()| fs::rename(&tmp, &path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+/// What a launch must do before the plugin can run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    /// Installed, intact and trusted: run this binary.
+    Ready(PathBuf),
+    /// Not installed, or the binary no longer matches its record.
+    NeedsInstall,
+    /// Installed but this exact hash was never trusted.
+    NeedsTrust {
+        /// The binary's fresh SHA-256.
+        sha256: String,
+        /// The hash trusted earlier for this name, when there is one.
+        previously_trusted: Option<String>,
+    },
+}
+
+/// Decides the launch state, re-hashing the binary on disk.
+#[must_use]
+pub fn resolve_in(root: &Path, entry: &PluginEntry) -> Launch {
+    let Some(inst) = installed_in(root, entry) else {
+        return Launch::NeedsInstall;
+    };
+    let store = TrustStore::load_in(root);
+    if store.trusted(&entry.name, &inst.sha256) {
+        Launch::Ready(inst.path)
+    } else {
+        Launch::NeedsTrust {
+            previously_trusted: store.previous(&entry.name),
+            sha256: inst.sha256,
+        }
+    }
+}
+
+/// The yes/no question shown before a plugin binary is trusted.
+#[must_use]
+pub fn trust_question(
+    entry: &PluginEntry,
+    sha256: &str,
+    previously_trusted: Option<&str>,
+) -> String {
+    let short = &sha256[..sha256.len().min(12)];
+    let size = entry.targets.get(current_target()).map_or_else(
+        || "unknown size".to_string(),
+        |t| format!("{} bytes", t.bytes),
+    );
+    let what = if previously_trusted.is_some() {
+        "has changed since you last trusted it"
+    } else {
+        "has not been trusted yet"
+    };
+    format!(
+        "Engine plugin {} (sha256 {short}, {size}) {what}. It runs as a process with your \
+         user permissions and no sandbox. Trust it?",
+        entry.name
+    )
+}
+
+/// Installs `entry` when needed, asks once when its hash is untrusted, and
+/// records trust on a yes. Prints nothing itself.
+///
+/// # Errors
+/// The install failure, or `plugin <name> not trusted` on a no.
+pub fn ensure_ready_in(
+    root: &Path,
+    entry: &PluginEntry,
+    fetch: &dyn Fetch,
+    ask: &mut dyn FnMut(&str) -> bool,
+) -> Result<PathBuf, String> {
+    if matches!(resolve_in(root, entry), Launch::NeedsInstall) {
+        install_in(root, entry, fetch).map_err(|e| e.to_string())?;
+    }
+    match resolve_in(root, entry) {
+        Launch::Ready(p) => Ok(p),
+        Launch::NeedsInstall => Err(format!("plugin {} did not install", entry.name)),
+        Launch::NeedsTrust {
+            sha256,
+            previously_trusted,
+        } => {
+            if !ask(&trust_question(
+                entry,
+                &sha256,
+                previously_trusted.as_deref(),
+            )) {
+                return Err(format!("plugin {} not trusted", entry.name));
+            }
+            trust_in(root, &entry.name, &sha256).map_err(|e| format!("trust record: {e}"))?;
+            Ok(binary_path_in(root, entry))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,5 +714,130 @@ mod tests {
     #[test]
     fn ureq_fetch_refuses_file_urls() {
         assert!(UreqFetch.get("file:///etc/passwd").is_err());
+    }
+
+    fn installed(r: &Path, data: &[u8], version: u32) -> PluginEntry {
+        let e = entry(data, version);
+        install_in(r, &e, &Fake(data.to_vec())).unwrap();
+        e
+    }
+
+    #[test]
+    fn launch_walks_install_trust_and_update() {
+        let r = root("launch");
+        let one = b"version-one".to_vec();
+        let e1 = entry(&one, 1);
+        assert_eq!(resolve_in(&r, &e1), Launch::NeedsInstall);
+        install_in(&r, &e1, &Fake(one.clone())).unwrap();
+        assert_eq!(
+            resolve_in(&r, &e1),
+            Launch::NeedsTrust {
+                sha256: sha(&one),
+                previously_trusted: None
+            }
+        );
+        trust_in(&r, &e1.name, &sha(&one)).unwrap();
+        assert_eq!(resolve_in(&r, &e1), Launch::Ready(binary_path_in(&r, &e1)));
+        let two = b"version-two!".to_vec();
+        let e2 = entry(&two, 2);
+        install_in(&r, &e2, &Fake(two.clone())).unwrap();
+        assert_eq!(
+            resolve_in(&r, &e2),
+            Launch::NeedsTrust {
+                sha256: sha(&two),
+                previously_trusted: Some(sha(&one))
+            }
+        );
+    }
+
+    #[test]
+    fn an_edited_binary_needs_install_not_ready() {
+        let r = root("trustedit");
+        let data = b"binary-bytes".to_vec();
+        let e = installed(&r, &data, 1);
+        trust_in(&r, &e.name, &sha(&data)).unwrap();
+        let mut edited = data;
+        edited[0] ^= 1;
+        fs::write(binary_path_in(&r, &e), edited).unwrap();
+        assert_eq!(resolve_in(&r, &e), Launch::NeedsInstall);
+    }
+
+    #[test]
+    fn trust_keeps_other_names_and_survives_corruption() {
+        let r = root("trustfile");
+        trust_in(&r, "a", "aa").unwrap();
+        trust_in(&r, "b", "bb").unwrap();
+        let t = TrustStore::load_in(&r);
+        assert!(t.trusted("a", "aa") && t.trusted("b", "bb"));
+        assert!(!t.trusted("a", "bb") && !t.trusted("c", "aa"));
+        let dir = r.join("plugins").join("engines");
+        let tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|f| f.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "{tmps:?}");
+        fs::write(dir.join("trust.json"), "{not json").unwrap();
+        let t = TrustStore::load_in(&r);
+        assert!(!t.trusted("a", "aa"));
+        trust_in(&r, "c", "cc").unwrap();
+        assert!(TrustStore::load_in(&r).trusted("c", "cc"));
+    }
+
+    #[test]
+    fn ensure_ready_asks_once_and_records_on_yes() {
+        let r = root("ensureyes");
+        let data = b"binary-bytes".to_vec();
+        let e = entry(&data, 1);
+        let mut asked = Vec::new();
+        let p = ensure_ready_in(&r, &e, &Fake(data.clone()), &mut |q| {
+            asked.push(q.to_string());
+            true
+        })
+        .unwrap();
+        assert_eq!(p, binary_path_in(&r, &e));
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains(&sha(&data)[..12]), "{}", asked[0]);
+        let p = ensure_ready_in(&r, &e, &FailFetch, &mut |_| panic!("asked again")).unwrap();
+        assert_eq!(p, binary_path_in(&r, &e));
+    }
+
+    #[test]
+    fn ensure_ready_refuses_on_no_and_records_nothing() {
+        let r = root("ensureno");
+        let data = b"binary-bytes".to_vec();
+        let e = entry(&data, 1);
+        let mut n = 0;
+        let err = ensure_ready_in(&r, &e, &Fake(data.clone()), &mut |_| {
+            n += 1;
+            false
+        })
+        .unwrap_err();
+        assert_eq!(err, "plugin flint-plugin not trusted");
+        assert_eq!(n, 1);
+        assert!(!TrustStore::load_in(&r).trusted(&e.name, &sha(&data)));
+    }
+
+    #[test]
+    fn ensure_ready_reports_install_failure() {
+        let r = root("ensurefail");
+        let e = entry(b"0123456789", 1);
+        let err = ensure_ready_in(&r, &e, &FailFetch, &mut |_| panic!("asked")).unwrap_err();
+        assert!(err.contains("download failed"), "{err}");
+    }
+
+    #[test]
+    fn the_question_names_plugin_hash_size_and_risk() {
+        let e = entry(b"0123456789", 1);
+        let q = trust_question(&e, &"ab".repeat(32), None);
+        assert!(
+            q.contains("flint-plugin") && q.contains("abababababab"),
+            "{q}"
+        );
+        assert!(!q.contains("abababababab "), "{q}");
+        assert!(q.contains("10 bytes") && q.contains("no sandbox"), "{q}");
+        assert!(!q.contains("changed"));
+        let q = trust_question(&e, &"ab".repeat(32), Some("cd".repeat(32)).as_deref());
+        assert!(q.contains("changed"), "{q}");
     }
 }
