@@ -96,19 +96,23 @@ other plank first (Ctrl+D): one process per machine may hold the model.
        fi
        rm -f .gpu-once.marker
        echo "got the GPU"
-       pgrep -fl ds4-plugin || echo "no ds4-plugin running"
+       pgrep -fl ds4-plugin
+       echo "pgrep exit $?"
        EOF
        chmod +x gpu-once.sh
 
    In plank, type `!./gpu-once.sh`.
    Pass: the status line shows `plank: ./gpu-once.sh needs the GPU;
    unloading the model and running it again`, then the re-run prints `got the
-   GPU` and `no ds4-plugin running` (the plugin exited, which is what freed
-   Metal and the lock), and afterwards `pgrep -fl ds4-plugin` shows a new
+   GPU` and `pgrep exit 1` with no process listed (no ds4 plugin was
+   running, which is what freed Metal and the lock; an exit of 2 or more is a
+   pgrep error, not a pass), and afterwards `pgrep -fl ds4-plugin` shows a new
    child with a different PID. Ask a follow-up about the earlier
    conversation: it answers without a long prefill. `kv-debug.log` has no
    `gpu yield: ...; rebuilding` line, and `ls "$TMPDIR"/plank-gpu-yield-*.kv`
-   finds nothing. Fail: `the model could not be reloaded after a command used
+   finds nothing. Fail: no notice at all, only `GPU not available: smoke
+   test` with exit 75 (the route returned no reopen factory, so the cycle is
+   disarmed; delete `.gpu-once.marker` before retrying), or `the model could not be reloaded after a command used
    the GPU (<error>); it will be retried at the next prompt` (read
    `~/.plank/gpu-yield.log` and `~/.plank/engine-host.log`; the next prompt
    should retry the load), or a `rebuilding` line in `kv-debug.log` (the KV
@@ -117,13 +121,14 @@ other plank first (Ctrl+D): one process per machine may hold the model.
 6. GPU yield from the model's bash tool. Ask: "Run ./gpu-once.sh with the
    bash tool and tell me exactly what it printed."
    Pass: the same notice as step 5, and the model reports `got the GPU` and
-   `no ds4-plugin running`; the conversation continues on the reloaded
+   `pgrep exit 1`; the conversation continues on the reloaded
    plugin, with no `rebuilding` line added to `kv-debug.log`.
 
 7. `suspend_model`. Ask: "Use the bash tool with suspend_model set to true to
-   run `pgrep -fl ds4-plugin || echo none`, and tell me what it printed."
+   run `pgrep -fl ds4-plugin; echo "pgrep exit $?"`, and tell me what it
+   printed."
    Pass: the status line shows `plank: suspending the model for this
-   command`, the output is `none`, and the next reply comes from a fresh
+   command`, the output is `pgrep exit 1` with no process listed, and the next reply comes from a fresh
    plugin (new PID) with no `rebuilding` line. Fail: the call result says
    `suspend_model ignored: no local model to release` (the route returned no
    reopen factory), or the model never sends the parameter (check that the
