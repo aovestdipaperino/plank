@@ -1,11 +1,13 @@
 # Inkling on the native Rust engine
 
 Status: implemented as a library (v1). Inkling-2-Mini runs as plank's main
-agent model on `InklingEngine` (`src/inklingengine.rs`), which is
+agent model on `InklingEngine` (`crates/native-engine/src/inklingengine.rs`, feature `inkling`), which is
 `NativeEngine<InklingFamily>`: the shared native adapter in
-`src/nativeengine.rs` that Gemma and Flint also use, with Inkling's template,
+`crates/native-engine/src/nativeengine.rs` that Gemma and Flint also use, with Inkling's template,
 stream rules and session plugged in. The weights run on
 `crates/inkling-engine`.
+
+The engine's one hook into the root is `inklingengine::set_interrupt_poll`, which `interrupt::install` registers so a truncation replay can stop on Ctrl-C; the real tools prompt is pinned in `crates/native-engine/tests/fixtures/inkling_tools_prompt.txt`, which `tests/inkling_engine_root.rs` checks against `sysprompt` (regenerate with `PLANK_REGEN_FIXTURES=1`).
 
 ## What it is
 
@@ -59,7 +61,7 @@ gigabytes at launch. Inkling's `probe` reports its own window instead,
 at least 13,312 and at most 32,768 (13 GB of K/V at the cap). `-c N` asks for
 more, and a `-c` below 13,312 is refused (see The floor below).
 
-The budget (`src/inklingbudget.rs`, shared by the engine and the menu) has two
+The budget (`crates/native-engine/src/inklingbudget.rs`, shared by the engine and the menu; the root's `src/inklingbudget.rs` re-exports it) has two
 shares of physical RAM, because Metal caps the GPU working set below the whole
 of RAM and because saving the session copies all of it into host memory:
 
@@ -437,7 +439,7 @@ against `inkling_engine::testgguf`'s tiny tokenizer, and the whole
 `NativeEngine` behaviour through a scripted `InklingSeq` fake):
 
 ```sh
-PLANK_NO_DS4=1 cargo test --lib inklingengine
+PLANK_NO_DS4=1 cargo test -p native-engine --features inkling inklingengine
 PLANK_NO_DS4=1 cargo test --lib
 ```
 

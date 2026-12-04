@@ -2073,7 +2073,7 @@ entries gone (the other needles still match exactly once).
 
 ## B3: the plank adapter
 
-plank runs this crate behind its `Engine` trait (`src/inklingengine.rs`,
+plank runs this crate behind its `Engine` trait (`crates/native-engine/src/inklingengine.rs`,
 `docs/INKLING.md`). B3 added what that needs and changed no kernel and no
 `Backend`; the Spec D gates did not move.
 
