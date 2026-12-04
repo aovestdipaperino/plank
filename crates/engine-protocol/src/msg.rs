@@ -1,5 +1,6 @@
 //! Message types exchanged between plank core and an engine plugin.
 
+use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
     EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, ThinkMode,
 };
@@ -79,7 +80,35 @@ pub enum Request {
         /// Sampling and limit options.
         opts: GenerationOptions,
     },
-    /// Interrupt the generation with this id.
+    /// Start a destructive-with-restore aside on the live session; events and
+    /// a final `Done` carry the same `id`, like `Generate`.
+    GenerateAside {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// Prompt text.
+        prompt: String,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Start an aside on a forked session; events and a final `Done` carry
+    /// the same `id`.
+    GenerateAsideForked {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// Prompt text.
+        prompt: String,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Answer one System-1 `question` about `state`; answered with
+    /// `Response::Verdict`.
+    Decide {
+        /// The state the question is asked against.
+        state: String,
+        /// The question and its options.
+        question: Question,
+    },
+    /// Interrupt the generation (or aside) with this id.
     Cancel {
         /// Generation id.
         id: u64,
@@ -203,6 +232,8 @@ pub enum Response {
     /// Answer to `LoadKv`: `true` when restored, `false` on a miss. No raw
     /// frame follows.
     Loaded(bool),
+    /// Answer to `Decide`.
+    Verdict(RawVerdict),
     /// Request completed with nothing to return.
     Ack,
 }
@@ -267,6 +298,20 @@ mod tests {
                 prompt: "p".into(),
                 opts: opts(),
             },
+            Request::GenerateAside {
+                id: 2,
+                prompt: "btw".into(),
+                opts: opts(),
+            },
+            Request::GenerateAsideForked {
+                id: 3,
+                prompt: "fork".into(),
+                opts: opts(),
+            },
+            Request::Decide {
+                state: "st".into(),
+                question: Question::choice("q?", &["a", "b", "c"]),
+            },
             Request::Cancel { id: 9 },
             Request::CountTokens {
                 text: "count me".into(),
@@ -313,8 +358,8 @@ mod tests {
         let reqs = all_requests();
         assert_eq!(
             reqs.len(),
-            18,
-            "17 variants, WarmAppend covered with Some and None"
+            21,
+            "20 variants, WarmAppend covered with Some and None"
         );
         for r in &reqs {
             let back: Request = round(r);
@@ -516,8 +561,64 @@ mod tests {
             Response::Saved(false),
             Response::Loaded(true),
             Response::Loaded(false),
+            Response::Verdict(verdict()),
             Response::Ack,
         ]
+    }
+
+    fn verdict() -> RawVerdict {
+        RawVerdict {
+            index: 1,
+            p: 0.75,
+            runner_up: Some((0, 0.125)),
+            abstained: true,
+            letter_mass: 0.5,
+        }
+    }
+
+    #[test]
+    fn aside_and_decide_payloads_survive() {
+        match round(&Request::GenerateAside {
+            id: 2,
+            prompt: "btw".into(),
+            opts: opts(),
+        }) {
+            Request::GenerateAside {
+                id,
+                prompt,
+                opts: o,
+            } => {
+                assert_eq!((id, prompt.as_str(), o.seed), (2, "btw", 42));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match round(&Request::GenerateAsideForked {
+            id: 3,
+            prompt: "fork".into(),
+            opts: opts(),
+        }) {
+            Request::GenerateAsideForked {
+                id,
+                prompt,
+                opts: o,
+            } => {
+                assert_eq!((id, prompt.as_str(), o.n_predict), (3, "fork", 77));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        let q = Question::choice("q?", &["a", "b", "c"]);
+        match round(&Request::Decide {
+            state: "st".into(),
+            question: q.clone(),
+        }) {
+            Request::Decide { state, question } => {
+                assert_eq!(state, "st");
+                assert_eq!(question, q);
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        assert!(matches!(round(&Response::Verdict(verdict())),
+            Response::Verdict(v) if v == verdict()));
     }
 
     #[test]
@@ -525,8 +626,8 @@ mod tests {
         let rs = all_responses();
         assert_eq!(
             rs.len(),
-            20,
-            "13 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
+            21,
+            "14 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
         );
         for r in &rs {
             let back: Response = round(r);

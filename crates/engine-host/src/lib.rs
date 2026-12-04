@@ -209,13 +209,25 @@ fn handle(
     max_kv: usize,
 ) -> io::Result<()> {
     let reply = match req {
-        Request::Generate { id: 0, .. } => Response::Failed {
+        Request::Generate { id: 0, .. }
+        | Request::GenerateAside { id: 0, .. }
+        | Request::GenerateAsideForked { id: 0, .. } => Response::Failed {
             id: Some(0),
             error: EngineError::new("generation id 0 is reserved"),
         },
         Request::Generate { id, prompt, opts } => {
             return generate(engine, syntax, shared, id, &prompt, &opts, w);
         }
+        Request::GenerateAside { id, prompt, opts } => {
+            return aside(engine, shared, id, &prompt, &opts, false, w);
+        }
+        Request::GenerateAsideForked { id, prompt, opts } => {
+            return aside(engine, shared, id, &prompt, &opts, true, w);
+        }
+        Request::Decide { state, question } => match engine.decide(&state, &question) {
+            Ok(v) => Response::Verdict(v),
+            Err(error) => Response::Failed { id: None, error },
+        },
         Request::CountTokens { text } => Response::Count(engine.count_tokens(&text)),
         Request::WarmReset { system } => ack(engine.warm_reset(&system)),
         Request::WarmAppend { text } => ack(engine.warm_append(text.as_deref())),
@@ -341,6 +353,53 @@ fn generate(
             }
         },
     );
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    match result {
+        Ok(stats) => send(w, &Response::Done { id, stats }),
+        Err(error) => send(
+            w,
+            &Response::Failed {
+                id: Some(id),
+                error,
+            },
+        ),
+    }
+}
+
+/// Runs an aside (`forked` picks the non-destructive tier) on the serving
+/// thread, streaming its events and honouring `Cancel` like [`generate`]. An
+/// aside is tool-free, so there is no renderer and no greedy tracking.
+fn aside(
+    engine: &mut dyn Engine,
+    shared: &Shared,
+    id: u64,
+    prompt: &str,
+    opts: &GenerationOptions,
+    forked: bool,
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let write_failed = AtomicBool::new(false);
+    let mut write_err: Option<io::Error> = None;
+    let interrupt = || {
+        shared.cancelled_id.load(Ordering::Relaxed) == id
+            || shared.closed.load(Ordering::Relaxed)
+            || write_failed.load(Ordering::Relaxed)
+    };
+    let mut on_event = |event| {
+        if write_err.is_none()
+            && let Err(e) = send(w, &Response::Event { id, event })
+        {
+            write_failed.store(true, Ordering::Relaxed);
+            write_err = Some(e);
+        }
+    };
+    let result = if forked {
+        engine.generate_aside_forked(prompt, opts, &interrupt, &mut on_event)
+    } else {
+        engine.generate_aside(prompt, opts, &interrupt, &mut on_event)
+    };
     if let Some(e) = write_err {
         return Err(e);
     }
@@ -1529,5 +1588,181 @@ mod tests {
             greedy_trace(&chunks, ThinkMode::Max),
             [false, true, true, false, false, false]
         );
+    }
+
+    /// Aside tiers that spin until interrupted, and a decide that answers or
+    /// fails on the state; `generate` is a short fixed reply.
+    #[derive(Debug)]
+    struct AsideEngine;
+    impl Engine for AsideEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats {
+                generated: 1,
+                ..GenerationStats::default()
+            })
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn generate_aside(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            if prompt == "fail" {
+                return Err(EngineError::new("aside refused"));
+            }
+            if prompt == "spin" {
+                while !interrupt() {
+                    on_event(EngineEvent::Text("x".into()));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Ok(GenerationStats {
+                    interrupted: true,
+                    ..GenerationStats::default()
+                });
+            }
+            on_event(EngineEvent::Text("aside:".into()));
+            on_event(EngineEvent::Text(prompt.into()));
+            Ok(GenerationStats {
+                generated: 2,
+                ..GenerationStats::default()
+            })
+        }
+        fn generate_aside_forked(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text(format!("forked:{prompt}")));
+            Ok(GenerationStats {
+                generated: 3,
+                ..GenerationStats::default()
+            })
+        }
+        fn decide(
+            &mut self,
+            state: &str,
+            question: &engine_api::decide::Question,
+        ) -> Result<engine_api::decide::RawVerdict, EngineError> {
+            if state == "bad" {
+                return Err(EngineError::new("decide refused"));
+            }
+            Ok(engine_api::decide::RawVerdict {
+                index: question.options.len() - 1,
+                p: 0.75,
+                runner_up: Some((0, 0.125)),
+                abstained: false,
+                letter_mass: 0.5,
+            })
+        }
+    }
+
+    fn aside_req(id: u64, prompt: &str, forked: bool) -> Request {
+        let (prompt, opts) = (prompt.into(), GenerationOptions::default());
+        if forked {
+            Request::GenerateAsideForked { id, prompt, opts }
+        } else {
+            Request::GenerateAside { id, prompt, opts }
+        }
+    }
+
+    #[test]
+    fn both_aside_tiers_stream_their_events_and_finish_with_stats() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(4, "hi", false));
+        let (text, last) = c.drain();
+        assert_eq!(text, "aside:hi");
+        assert!(matches!(last, Response::Done { id: 4, ref stats } if stats.generated == 2));
+        c.send(&aside_req(5, "hi", true));
+        let (text, last) = c.drain();
+        assert_eq!(text, "forked:hi");
+        assert!(matches!(last, Response::Done { id: 5, ref stats } if stats.generated == 3));
+        c.finish();
+    }
+
+    #[test]
+    fn an_aside_error_carries_its_id_and_serving_continues() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(6, "fail", false));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(6), ref error } if error.to_string().contains("aside refused"))
+        );
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+    }
+
+    #[test]
+    fn an_unsupported_engine_answers_an_aside_with_unsupported_under_its_id() {
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&aside_req(2, "x", false));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(2), ref error } if error.is_unsupported())
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn a_cancel_stops_an_aside_and_the_next_generation_runs() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(8, "spin", false));
+        assert!(matches!(c.resp(), Response::Event { id: 8, .. }));
+        c.send(&Request::Cancel { id: 8 });
+        let (_, last) = c.drain();
+        assert!(matches!(last, Response::Done { id: 8, ref stats } if stats.interrupted));
+        c.send(&generate(9));
+        let (text, last) = c.drain();
+        assert_eq!(text, "main");
+        assert!(matches!(last, Response::Done { id: 9, .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn an_aside_with_the_reserved_id_is_refused() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(0, "x", true));
+        assert!(matches!(c.resp(), Response::Failed { id: Some(0), .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn decide_answers_with_the_engines_verdict_or_its_error() {
+        use engine_api::decide::Question;
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&Request::Decide {
+            state: "ok".into(),
+            question: Question::choice("q", &["a", "b", "c"]),
+        });
+        assert!(matches!(c.resp(), Response::Verdict(v)
+            if v.index == 2 && (v.p - 0.75).abs() < f32::EPSILON && v.runner_up == Some((0, 0.125))));
+        c.send(&Request::Decide {
+            state: "bad".into(),
+            question: Question::boolean("q"),
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { id: None, ref error } if error.to_string().contains("decide refused"))
+        );
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
     }
 }

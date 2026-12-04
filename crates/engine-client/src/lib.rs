@@ -25,6 +25,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
     Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, Prompt,
     ThinkMode,
@@ -613,6 +614,57 @@ impl PluginEngine {
         }
     }
 
+    /// Sends the request `make(id)` builds and relays its events until `Done`
+    /// or `Failed`, sending a `Cancel` once `interrupt` fires. Shared by
+    /// `generate` and the two aside tiers: all three answer with
+    /// `Event`/`Done`/`Failed` under the request's own id.
+    fn stream(
+        &self,
+        make: impl FnOnce(u64) -> Request,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        let mut conn = self.lock()?;
+        // A respawn that only an error-less call met is not worth failing a
+        // generation for: the request carries the whole prompt and the fresh
+        // process prefills it cold, so serve it and clear the mark.
+        conn.unreported = false;
+        let r = (|conn: &mut Conn| -> Result<GenerationStats, EngineError> {
+            let id = conn.next_id;
+            conn.next_id += 1;
+            conn.send(&make(id))?;
+            let mut cancelled = false;
+            loop {
+                conn.check_alive()?;
+                match conn.rx.recv_timeout(POLL) {
+                    Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
+                    Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
+                        conn.mark_alive();
+                        return Ok(stats);
+                    }
+                    Ok(Msg::Resp(Response::Failed { id: x, error }))
+                        if x.is_none_or(|x| x == id) =>
+                    {
+                        return Err(error);
+                    }
+                    Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
+                    Ok(Msg::Kv(_)) => {
+                        return Err(conn.fail("a raw frame arrived without KvFollows".into()));
+                    }
+                    Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(conn.fail("connection closed".into()));
+                    }
+                }
+                if !cancelled && interrupt() {
+                    cancelled = true;
+                    conn.send(&Request::Cancel { id })?;
+                }
+            }
+        })(&mut conn);
+        conn.reported(r)
+    }
+
     /// A request answered with `Ack`.
     fn call_ack(&self, what: &str, req: &Request) -> Result<(), EngineError> {
         match self.call_fallible(req)? {
@@ -649,49 +701,70 @@ impl Engine for PluginEngine {
                 "structured prompts are not supported by plugin engines",
             ));
         };
-        let mut conn = self.lock()?;
-        // A respawn that only an error-less call met is not worth failing a
-        // generation for: `generate` carries the whole prompt and the fresh
-        // process prefills it cold, so serve it and clear the mark.
-        conn.unreported = false;
-        let r = (|conn: &mut Conn| -> Result<GenerationStats, EngineError> {
-            let id = conn.next_id;
-            conn.next_id += 1;
-            conn.send(&Request::Generate {
+        self.stream(
+            |id| Request::Generate {
                 id,
                 prompt: text.to_string(),
                 opts: opts.clone(),
-            })?;
-            let mut cancelled = false;
-            loop {
-                conn.check_alive()?;
-                match conn.rx.recv_timeout(POLL) {
-                    Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
-                    Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
-                        conn.mark_alive();
-                        return Ok(stats);
-                    }
-                    Ok(Msg::Resp(Response::Failed { id: x, error }))
-                        if x.is_none_or(|x| x == id) =>
-                    {
-                        return Err(error);
-                    }
-                    Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
-                    Ok(Msg::Kv(_)) => {
-                        return Err(conn.fail("a raw frame arrived without KvFollows".into()));
-                    }
-                    Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(conn.fail("connection closed".into()));
-                    }
-                }
-                if !cancelled && interrupt() {
-                    cancelled = true;
-                    conn.send(&Request::Cancel { id })?;
-                }
-            }
-        })(&mut conn);
-        conn.reported(r)
+            },
+            interrupt,
+            on_event,
+        )
+    }
+
+    fn generate_aside(
+        &mut self,
+        prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        if !self.caps.supports_aside {
+            return Err(EngineError::unsupported());
+        }
+        self.stream(
+            |id| Request::GenerateAside {
+                id,
+                prompt: prompt.to_string(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            on_event,
+        )
+    }
+
+    fn generate_aside_forked(
+        &mut self,
+        prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        if !self.caps.supports_forked_aside {
+            return Err(EngineError::unsupported());
+        }
+        self.stream(
+            |id| Request::GenerateAsideForked {
+                id,
+                prompt: prompt.to_string(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            on_event,
+        )
+    }
+
+    fn decide(&mut self, state: &str, question: &Question) -> Result<RawVerdict, EngineError> {
+        if !self.caps.supports_decide {
+            return Err(EngineError::unsupported());
+        }
+        match self.call_fallible(&Request::Decide {
+            state: state.to_string(),
+            question: question.clone(),
+        })? {
+            Response::Verdict(v) => Ok(v),
+            other => Err(unexpected("Decide", &other)),
+        }
     }
 
     fn count_tokens(&self, text: &str) -> i32 {
@@ -904,15 +977,12 @@ impl Engine for PluginEngine {
         self.caps.spec_capable
     }
 
-    // The protocol carries neither `generate_aside` nor `decide` yet, so the
-    // client cannot honour what the host advertises: callers gate on these
-    // and a true here would route `/btw` and the memory gate to a stub.
     fn supports_aside(&self) -> bool {
-        false
+        self.caps.supports_aside
     }
 
     fn supports_decide(&self) -> bool {
-        false
+        self.caps.supports_decide
     }
 
     fn supports_forked_aside(&self) -> bool {
@@ -1506,6 +1576,207 @@ mod tests {
         (e, FakeHost { resp_w, req_r })
     }
 
+    /// Both aside tiers and `decide`, scripted; `generate` answers "main".
+    #[derive(Debug)]
+    struct AsideEngine;
+    impl Engine for AsideEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn supports_aside(&self) -> bool {
+            true
+        }
+        fn supports_forked_aside(&self) -> bool {
+            true
+        }
+        fn supports_decide(&self) -> bool {
+            true
+        }
+        fn generate_aside(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            if prompt == "spin" {
+                while !interrupt() {
+                    on_event(EngineEvent::Text("x".into()));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                return Ok(GenerationStats {
+                    interrupted: true,
+                    ..GenerationStats::default()
+                });
+            }
+            on_event(EngineEvent::Text(format!("aside:{prompt}")));
+            Ok(GenerationStats {
+                generated: 2,
+                ..GenerationStats::default()
+            })
+        }
+        fn generate_aside_forked(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text(format!("forked:{prompt}")));
+            Ok(GenerationStats {
+                generated: 3,
+                ..GenerationStats::default()
+            })
+        }
+        fn decide(&mut self, state: &str, q: &Question) -> Result<RawVerdict, EngineError> {
+            if state == "bad" {
+                return Err(EngineError::new("decide refused"));
+            }
+            Ok(RawVerdict {
+                index: q.options.len() - 1,
+                p: 0.75,
+                runner_up: Some((0, 0.125)),
+                abstained: true,
+                letter_mass: 0.5,
+            })
+        }
+    }
+
+    fn connect_aside() -> PluginEngine {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "aside".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut AsideEngine, &info, req_r, resp_w);
+        });
+        PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap()
+    }
+
+    fn run_aside(
+        e: &mut PluginEngine,
+        prompt: &str,
+        forked: bool,
+    ) -> Result<(String, GenerationStats), EngineError> {
+        let mut text = String::new();
+        let mut on = |ev| {
+            if let EngineEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        };
+        let o = GenerationOptions::default();
+        let r = if forked {
+            e.generate_aside_forked(prompt, &o, &|| false, &mut on)
+        } else {
+            e.generate_aside(prompt, &o, &|| false, &mut on)
+        };
+        r.map(|s| (text, s))
+    }
+
+    #[test]
+    fn an_aside_streams_its_text_and_returns_stats_on_both_tiers() {
+        let mut e = connect_aside();
+        assert!(e.supports_aside() && e.supports_forked_aside() && e.supports_decide());
+        let (t, s) = run_aside(&mut e, "hi", false).unwrap();
+        assert_eq!((t.as_str(), s.generated), ("aside:hi", 2));
+        let (t, s) = run_aside(&mut e, "hi", true).unwrap();
+        assert_eq!((t.as_str(), s.generated), ("forked:hi", 3));
+    }
+
+    #[test]
+    fn cancelling_an_aside_returns_and_the_next_generate_works() {
+        let mut e = connect_aside();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = 0usize;
+        let stats = e
+            .generate_aside(
+                "spin",
+                &GenerationOptions::default(),
+                &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+                &mut |_| {
+                    seen += 1;
+                    if seen == 3 {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(stats.interrupted && seen >= 3);
+        let mut text = String::new();
+        e.generate(
+            Prompt::Flat("p"),
+            &GenerationOptions::default(),
+            &|| false,
+            &|| false,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    text.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "main");
+    }
+
+    #[test]
+    fn an_unsupported_plugin_gets_unsupported_without_a_request_on_the_wire() {
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        let (mut req_r, req_w) = pipe().unwrap();
+        let mut caps = odd_caps();
+        caps.supports_aside = false;
+        caps.supports_forked_aside = false;
+        caps.supports_decide = false;
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(caps)).unwrap();
+        let mut e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert!(!e.supports_aside() && !e.supports_forked_aside() && !e.supports_decide());
+        assert!(run_aside(&mut e, "x", false).unwrap_err().is_unsupported());
+        assert!(run_aside(&mut e, "x", true).unwrap_err().is_unsupported());
+        let d = e.decide("s", &Question::boolean("q"));
+        assert!(d.unwrap_err().is_unsupported());
+        // Dropping sends Shutdown: it must be the first and only frame.
+        drop(e);
+        let first: Option<Request> = read_json(&mut req_r).unwrap();
+        assert!(matches!(first, Some(Request::Shutdown)), "{first:?}");
+    }
+
+    #[test]
+    fn decide_returns_the_verdict_and_maps_an_engine_error_back() {
+        let mut e = connect_aside();
+        let v = e
+            .decide("ok", &Question::choice("q", &["a", "b", "c"]))
+            .unwrap();
+        assert_eq!(
+            v,
+            RawVerdict {
+                index: 2,
+                p: 0.75,
+                runner_up: Some((0, 0.125)),
+                abstained: true,
+                letter_mass: 0.5,
+            }
+        );
+        let err = e.decide("bad", &Question::boolean("q")).unwrap_err();
+        assert!(err.to_string().contains("decide refused"), "{err}");
+        assert!(!err.is_unsupported());
+        // The link survives the error.
+        assert_eq!(e.count_tokens("x"), e.count_tokens("x"));
+    }
+
     #[test]
     fn every_capability_getter_reports_the_hosts_caps() {
         let (e, _host) = fake_host(hello());
@@ -1518,11 +1789,11 @@ mod tests {
         assert_eq!(e.model_name(), "fake");
         assert!(e.is_local());
         assert!(e.spec_capable());
-        // Advertised by the host (odd_caps sets all three) but not
-        // implemented by the client, so masked.
+        // Advertised by the host (odd_caps sets it) but not implemented by
+        // the client, so masked.
         assert!(!e.has_vision());
-        assert!(!e.supports_aside());
-        assert!(!e.supports_decide());
+        assert!(e.supports_aside());
+        assert!(e.supports_decide());
         assert!(e.supports_forked_aside());
         assert!(e.supports_multiplexing());
         assert!(e.supports_batch_fanout());

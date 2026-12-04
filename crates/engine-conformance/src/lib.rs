@@ -89,7 +89,7 @@ type Check = (
     fn(&mut dyn Engine, &Expect) -> Result<(), String>,
 );
 
-const CHECKS: [Check; 7] = [
+const CHECKS: [Check; 10] = [
     ("caps", check_caps),
     ("count_tokens_stable", check_count_tokens),
     ("greedy_deterministic", check_greedy),
@@ -97,6 +97,20 @@ const CHECKS: [Check; 7] = [
     ("kv_wrong_signature", check_kv_wrong_signature),
     ("cancel_within_5s", check_cancel),
     ("release_session_idempotent", check_release),
+    ("aside", check_aside),
+    ("forked_aside", check_forked_aside),
+    ("decide", check_decide),
+];
+
+/// A check's name and the engine's answer to "is this supported".
+type CapabilityCheck = (&'static str, fn(&dyn Engine) -> bool);
+
+/// The checks that apply only when the engine (for a plugin, its `Caps`)
+/// says it supports the operation they exercise.
+const CAPABILITY_CHECKS: [CapabilityCheck; 3] = [
+    ("aside", |e| e.supports_aside()),
+    ("forked_aside", |e| e.supports_forked_aside()),
+    ("decide", |e| e.supports_decide()),
 ];
 
 /// The checks that need durable KV by path.
@@ -108,6 +122,13 @@ pub fn run(engine: &mut dyn Engine, expect: &Expect) -> Report {
     let mut report = Report::default();
     for (name, check) in CHECKS {
         if !expect.kv_by_path && KV_CHECKS.contains(&name) {
+            report.skipped.push(name);
+            continue;
+        }
+        if CAPABILITY_CHECKS
+            .iter()
+            .any(|(n, supported)| *n == name && !supported(&*engine))
+        {
             report.skipped.push(name);
             continue;
         }
@@ -340,6 +361,80 @@ fn check_release(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String
     }
 }
 
+/// One aside of `prompt` on the chosen tier: its text and statistics.
+fn aside(
+    engine: &mut dyn Engine,
+    prompt: &str,
+    forked: bool,
+    interrupt: &dyn Fn() -> bool,
+) -> Result<(String, GenerationStats), String> {
+    let o = opts(engine);
+    let mut text = String::new();
+    let mut on_event = |ev| {
+        if let EngineEvent::Text(t) = ev {
+            text.push_str(&t);
+        }
+    };
+    let r = if forked {
+        engine.generate_aside_forked(prompt, &o, interrupt, &mut on_event)
+    } else {
+        engine.generate_aside(prompt, &o, interrupt, &mut on_event)
+    };
+    r.map(|stats| (text, stats))
+        .map_err(|e| format!("aside failed: {e}"))
+}
+
+/// An aside answers, and leaves the main session as it found it: the same
+/// greedy generation before and after gives the same text.
+fn check_aside_tier(engine: &mut dyn Engine, forked: bool) -> Result<(), String> {
+    fresh_session(engine)?;
+    let (want, _) = generate(engine, PROMPT)?;
+    let (text, _) = aside(engine, OTHER_PROMPT, forked, &|| false)?;
+    if text.is_empty() {
+        return Err("the aside produced no text".into());
+    }
+    // An interrupted aside returns instead of hanging or failing the session.
+    let started = Instant::now();
+    aside(engine, OTHER_PROMPT, forked, &|| true)?;
+    if started.elapsed() > Duration::from_secs(5) {
+        return Err("an interrupted aside took more than 5s".into());
+    }
+    let (got, _) = generate(engine, PROMPT)?;
+    if got == want {
+        Ok(())
+    } else {
+        Err(format!("after the asides: {got:?}, before: {want:?}"))
+    }
+}
+
+fn check_aside(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    check_aside_tier(engine, false)
+}
+
+fn check_forked_aside(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    check_aside_tier(engine, true)
+}
+
+fn check_decide(engine: &mut dyn Engine, _expect: &Expect) -> Result<(), String> {
+    use engine_api::decide::Question;
+    fresh_session(engine)?;
+    let q = Question::choice("Pick one.", &["a", "b", "c"]);
+    let v = engine
+        .decide(PROMPT, &q)
+        .map_err(|e| format!("decide failed: {e}"))?;
+    if v.index >= q.options.len() {
+        return Err(format!(
+            "index {} is outside {} options",
+            v.index,
+            q.options.len()
+        ));
+    }
+    if !v.p.is_finite() || !(0.0..=1.0).contains(&v.p) {
+        return Err(format!("probability {} is not in [0, 1]", v.p));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,7 +549,16 @@ mod tests {
                 "release_session_idempotent"
             ]
         );
-        assert_eq!(r.skipped, ["kv_roundtrip", "kv_wrong_signature"]);
+        assert_eq!(
+            r.skipped,
+            [
+                "kv_roundtrip",
+                "kv_wrong_signature",
+                "aside",
+                "forked_aside",
+                "decide"
+            ]
+        );
     }
 
     #[test]
@@ -463,7 +567,130 @@ mod tests {
         let r = run(&mut e, &expect(true));
         assert!(r.ok(), "{r:?}");
         assert_eq!(r.passed, ALL);
-        assert!(r.skipped.is_empty());
+        assert_eq!(r.skipped, ["aside", "forked_aside", "decide"]);
+    }
+
+    /// An echo engine with both aside tiers and decide. `broken` makes the
+    /// destructive aside clobber the live session's answer afterwards.
+    #[derive(Debug)]
+    struct SideEcho {
+        inner: EchoEngine,
+        broken: bool,
+        clobbered: bool,
+    }
+
+    impl SideEcho {
+        fn new(broken: bool) -> Self {
+            Self {
+                inner: EchoEngine::new(4096),
+                broken,
+                clobbered: false,
+            }
+        }
+        fn side(
+            prompt: &str,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            EchoEngine::new(4096).generate(
+                engine_api::engine::Prompt::Flat(prompt),
+                opts,
+                interrupt,
+                &|| false,
+                on_event,
+            )
+        }
+    }
+
+    impl Engine for SideEcho {
+        fn generate(
+            &mut self,
+            prompt: engine_api::engine::Prompt<'_>,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            greedy: &dyn Fn() -> bool,
+            mut on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            if self.clobbered {
+                on_event(engine_api::engine::EngineEvent::Text("clobbered".into()));
+            }
+            self.inner
+                .generate(prompt, opts, interrupt, greedy, &mut on_event)
+        }
+        fn ctx_size(&self) -> i32 {
+            self.inner.ctx_size()
+        }
+        fn generate_aside(
+            &mut self,
+            prompt: &str,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            self.clobbered = self.broken;
+            Self::side(prompt, opts, interrupt, on_event)
+        }
+        fn supports_aside(&self) -> bool {
+            true
+        }
+        fn generate_aside_forked(
+            &mut self,
+            prompt: &str,
+            opts: &engine_api::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(engine_api::engine::EngineEvent),
+        ) -> Result<engine_api::engine::GenerationStats, EngineError> {
+            Self::side(prompt, opts, interrupt, on_event)
+        }
+        fn supports_forked_aside(&self) -> bool {
+            true
+        }
+        fn decide(
+            &mut self,
+            _state: &str,
+            _q: &engine_api::decide::Question,
+        ) -> Result<engine_api::decide::RawVerdict, EngineError> {
+            Ok(engine_api::decide::RawVerdict {
+                index: 1,
+                p: 0.75,
+                runner_up: None,
+                abstained: false,
+                letter_mass: 0.5,
+            })
+        }
+        fn supports_decide(&self) -> bool {
+            true
+        }
+    }
+
+    fn side_expect() -> Expect {
+        Expect {
+            kv_by_path: false,
+            caps: ExpectedCaps {
+                supports_forked_aside: true,
+                ..ExpectedCaps::of(&EchoEngine::new(4096))
+            },
+        }
+    }
+
+    #[test]
+    fn an_engine_with_asides_and_decide_passes_those_checks() {
+        let mut e = wire(SideEcho::new(false));
+        let r = run(&mut e, &side_expect());
+        assert!(r.ok(), "{r:?}");
+        for name in ["aside", "forked_aside", "decide"] {
+            assert!(r.passed.contains(&name), "{name} in {r:?}");
+        }
+        assert_eq!(r.skipped, ["kv_roundtrip", "kv_wrong_signature"]);
+    }
+
+    #[test]
+    fn an_aside_that_clobbers_the_session_fails_exactly_the_aside_check() {
+        let mut e = wire(SideEcho::new(true));
+        let r = run(&mut e, &side_expect());
+        assert_eq!(r.failed.len(), 1, "{r:?}");
+        assert_eq!(r.failed[0].0, "aside");
     }
 
     #[test]
