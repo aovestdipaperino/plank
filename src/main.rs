@@ -1984,7 +1984,7 @@ fn route_native_with(
                 ) {
                     FlintRoute::Plugin(plugin) => flint_spawn_or_fall_back(
                         spawn_flint_plugin(cfg, sel, &model, &plugin),
-                        !std::env::var_os("PLANK_FLINT_PLUGIN").is_some_and(|v| !v.is_empty()),
+                        std::env::var_os("PLANK_FLINT_PLUGIN").is_none_or(|v| v.is_empty()),
                         || make_flint_engine(cfg, sel, model),
                     ),
                     FlintRoute::Ignored(plugin) => {
