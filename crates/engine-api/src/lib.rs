@@ -10,6 +10,7 @@ pub mod decide;
 pub mod ds4tokens;
 pub mod engine;
 pub mod hooks;
+pub mod host;
 pub mod kvcache;
 pub mod native;
 pub mod tuning;
