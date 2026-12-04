@@ -12,7 +12,8 @@
 //! most [`MAX_RESPAWNS`] times in its life and never twice in a row without
 //! a completed request in between; see that function. A respawn that only an
 //! error-less call (`count_tokens`, `sync_to_prefix`, ...) met is reported
-//! by the next fallible call, once, as a crashed error.
+//! by the next `warm_*`, KV or `set_kv` call, once, as a crashed error; the
+//! next `generate` just runs, cold, on the fresh process.
 //!
 //! The `greedy` argument of `generate` is ignored: the host derives greedy
 //! sampling itself from the stream, so nothing about it crosses the pipe.
@@ -67,6 +68,10 @@ struct Conn {
     /// without an error channel met the crash). The next fallible call
     /// returns a crashed error once, so the core learns the session is gone.
     unreported: bool,
+    /// The last think mode sent, replayed on a replacement process.
+    think: Option<ThinkMode>,
+    /// The last trusted system prefix length sent, replayed likewise.
+    trusted_prefix: Option<usize>,
 }
 
 /// The two ends of a connection to a plugin process, as a spawn closure
@@ -243,7 +248,25 @@ impl Conn {
                 kill_and_reap(&mut fresh.child);
                 Some("; restart failed: the new plugin reports different capabilities".into())
             }
-            Ok((fresh, _, _)) => {
+            Ok((mut fresh, _, _)) => {
+                // Configuration the core sent once at setup is not session
+                // work: put it back before any request is served.
+                let replay = self
+                    .think
+                    .map(|mode| Request::SetThinkMode { mode })
+                    .into_iter()
+                    .chain(
+                        self.trusted_prefix
+                            .map(|len| Request::SetTrustedSystemPrefix { len }),
+                    );
+                for req in replay {
+                    if !matches!(fresh.call(&req), Ok(Response::Ack)) {
+                        kill_and_reap(&mut fresh.child);
+                        return Some(
+                            "; restart failed: the new plugin refused the replayed settings".into(),
+                        );
+                    }
+                }
                 // Dropping the old receiver ends the old reader thread at
                 // its next send, so none of its frames reach the new link.
                 self.writer = fresh.writer;
@@ -458,6 +481,8 @@ fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), 
         child: link.child,
         respawn: None,
         unreported: false,
+        think: None,
+        trusted_prefix: None,
     };
     Ok((conn, caps, plugin))
 }
@@ -506,8 +531,10 @@ impl PluginEngine {
     /// killed, `spawn` is called once and its handshake redone, `crash_note`
     /// gets [`RESTART_NOTE`], and the failed call returns an error for which
     /// [`EngineError::is_crashed`] is true; nothing is replayed. The next
-    /// call runs on the fresh process, whose session is empty (the core
-    /// treats that as a cold session). A crash before the fresh process has
+    /// call runs on the fresh process, whose session is empty; the last
+    /// think mode and trusted system prefix are replayed onto it first. A
+    /// respawn only an error-less call met is reported once by the next
+    /// `warm_*` or KV call, while `generate` simply runs cold. A crash before the fresh process has
     /// answered anything, or a `spawn` or handshake that fails, leaves the
     /// engine failed for good: every call reports a crash and nothing is
     /// spawned again. A clean shutdown at drop never respawns.
@@ -570,7 +597,7 @@ impl PluginEngine {
 
     /// [`Self::call`] for a caller that passes the error on: a respawn no
     /// call has reported yet is reported first, once, before anything is
-    /// sent.
+    /// sent (not used by `generate`, which proceeds cold).
     fn call_fallible(&self, req: &Request) -> Result<Response, EngineError> {
         let mut conn = self.lock()?;
         conn.take_unreported()?;
@@ -623,7 +650,10 @@ impl Engine for PluginEngine {
             ));
         };
         let mut conn = self.lock()?;
-        conn.take_unreported()?;
+        // A respawn that only an error-less call met is not worth failing a
+        // generation for: `generate` carries the whole prompt and the fresh
+        // process prefills it cold, so serve it and clear the mark.
+        conn.unreported = false;
         let r = (|conn: &mut Conn| -> Result<GenerationStats, EngineError> {
             let id = conn.next_id;
             conn.next_id += 1;
@@ -753,10 +783,16 @@ impl Engine for PluginEngine {
     }
 
     fn set_think_mode(&mut self, mode: ThinkMode) {
+        if let Ok(mut conn) = self.lock() {
+            conn.think = Some(mode);
+        }
         let _ = self.call_ack_quiet("SetThinkMode", &Request::SetThinkMode { mode });
     }
 
     fn set_trusted_system_prefix(&mut self, len: usize) {
+        if let Ok(mut conn) = self.lock() {
+            conn.trusted_prefix = Some(len);
+        }
         let _ = self.call_ack_quiet(
             "SetTrustedSystemPrefix",
             &Request::SetTrustedSystemPrefix { len },
@@ -1939,17 +1975,85 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_hit_by_an_errorless_call_is_reported_once_by_the_next_fallible_one() {
+    fn a_crash_hit_by_an_errorless_call_is_followed_by_a_generate_that_runs_cold() {
         let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Echo]);
         let mut e = r.engine.take().unwrap();
         // count_tokens has no error channel: it estimates and moves on.
         assert!(e.count_tokens("hello world") > 0);
         assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
-        let err = gen_text(&mut e).unwrap_err();
-        assert!(err.is_crashed(), "{err}");
+        // A generate proceeds cold on the fresh process instead of failing.
         assert!(gen_text(&mut e).is_ok());
         assert!(gen_text(&mut e).is_ok());
         assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_crash_hit_by_an_errorless_call_is_reported_once_by_the_next_warm_call() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Echo]);
+        let mut e = r.engine.take().unwrap();
+        assert!(e.count_tokens("hello world") > 0);
+        let err = e.warm_reset("s").unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        e.warm_reset("s").unwrap();
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+    }
+
+    /// Handshakes, then records every request it reads into `log`, acking
+    /// all but `Generate`, which it hangs up on when `die`.
+    fn logging_host(log: Arc<std::sync::Mutex<Vec<Request>>>, die: bool) -> std::io::Result<Link> {
+        let (req_r, req_w) = pipe()?;
+        let (resp_r, mut resp_w) = pipe()?;
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(echo_caps())).unwrap();
+        std::thread::spawn(move || {
+            let mut req_r = req_r;
+            while let Ok(Some(req)) = read_json::<Request>(&mut req_r) {
+                let is_gen = matches!(req, Request::Generate { .. });
+                log.lock().unwrap().push(req);
+                if is_gen && die {
+                    return;
+                }
+                let _ = write_json(&mut resp_w, &Response::Ack);
+            }
+        });
+        Ok(Link::from_streams(resp_r, req_w))
+    }
+
+    #[test]
+    fn think_mode_and_trusted_prefix_are_replayed_after_a_respawn() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let n = Arc::new(AtomicUsize::new(0));
+        let (l2, n2) = (log.clone(), n.clone());
+        let mut e = PluginEngine::with_respawn(
+            Box::new(move || {
+                let k = n2.fetch_add(1, Ordering::SeqCst);
+                logging_host(l2.clone(), k == 0).map_err(|e| EngineError::new(e.to_string()))
+            }),
+            "dsml41",
+            Box::new(|_| {}),
+        )
+        .unwrap();
+        e.set_think_mode(ThinkMode::Max);
+        e.set_think_mode(ThinkMode::Off);
+        e.set_trusted_system_prefix(42);
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        e.warm_reset("s").unwrap();
+        let log = log.lock().unwrap();
+        let tail: Vec<_> = log.iter().skip(4).collect();
+        assert!(
+            matches!(
+                tail[0],
+                Request::SetThinkMode {
+                    mode: ThinkMode::Off
+                }
+            ),
+            "{tail:?}"
+        );
+        assert!(
+            matches!(tail[1], Request::SetTrustedSystemPrefix { len: 42 }),
+            "{tail:?}"
+        );
+        assert!(matches!(tail[2], Request::WarmReset { .. }), "{tail:?}");
     }
 
     #[test]
