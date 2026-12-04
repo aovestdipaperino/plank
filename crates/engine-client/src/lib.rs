@@ -1148,6 +1148,11 @@ impl Engine for PluginEngine {
         self.releasable
     }
 
+    /// The KV is the plugin's: `SaveKv`/`LoadKv` keep it off the pipe.
+    fn saves_kv_by_path(&self) -> bool {
+        true
+    }
+
     fn release_session(&mut self) -> bool {
         matches!(
             self.call(&Request::ReleaseSession),
@@ -2488,6 +2493,13 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let mut r = rig(vec![Life::Echo]);
         assert!(r.engine.take().unwrap().can_release_gpu());
+    }
+
+    #[test]
+    fn a_plugin_engine_moves_its_kv_by_path() {
+        let (e, _host) = fake_host(hello());
+        assert!(e.unwrap().saves_kv_by_path());
+        assert!(!EchoEngine::new(64).saves_kv_by_path());
     }
 
     #[test]

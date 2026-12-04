@@ -3103,9 +3103,7 @@ impl<'a, R: CycleRerun<'a>> crate::gpuyield::CycleHost for AgentCycle<'_, 'a, R>
     fn save(&mut self) -> Option<Self::Snapshot> {
         let dir = self.agent.gpu_yield.snapshot_dir();
         let engine = self.agent.slot_mut(&self.slot)?;
-        engine
-            .get_kv()
-            .map(|kv| crate::gpuyield::Snapshot::store(kv, &dir))
+        crate::gpuyield::Snapshot::take(engine.as_mut(), &dir)
     }
 
     fn release(&mut self) {
@@ -4784,11 +4782,12 @@ impl Agent<'_> {
         slot: &EngineSlot,
         snapshot: crate::gpuyield::Snapshot,
     ) -> Result<(), String> {
-        let cache = snapshot.load()?;
-        let engine = self
-            .slot_mut(slot)
-            .ok_or_else(|| "the model's engine slot is gone".to_owned())?;
-        engine.set_kv(&cache).map_err(|e| e.to_string())
+        let Some(engine) = self.slot_mut(slot) else {
+            snapshot.discard();
+            return Err("the model's engine slot is gone".to_owned());
+        };
+        // By path for an engine plugin, so the KV never crosses its pipe.
+        snapshot.restore_into(engine.as_mut())
     }
 
     /// The fallback after a missing or refused snapshot: the reopened engine
@@ -42734,6 +42733,188 @@ or the user's next message aborts before its first token"
             logged(&log).iter().any(|e| e.starts_with("restore:second")),
             "the model is reloaded regardless: {:?}",
             logged(&log)
+        );
+        drop(agent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The engine behind a test plugin: the echo engine, logging every KV
+    /// call so a cycle test can tell the path API from the pipe one.
+    #[derive(Debug)]
+    struct HostedKv {
+        id: &'static str,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        inner: crate::engine::EchoEngine,
+    }
+
+    impl HostedKv {
+        fn push(&self, what: String) {
+            self.log.lock().unwrap().push(what);
+        }
+    }
+
+    impl Engine for HostedKv {
+        fn generate(
+            &mut self,
+            prompt: crate::engine::Prompt<'_>,
+            opts: &crate::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<crate::engine::GenerationStats, crate::engine::EngineError> {
+            self.push(format!("generate:{}", self.id));
+            self.inner
+                .generate(prompt, opts, interrupt, greedy, on_event)
+        }
+        fn ctx_size(&self) -> i32 {
+            self.inner.ctx_size()
+        }
+        fn model_name(&self) -> String {
+            self.inner.model_name()
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            self.push(format!("get_kv:{}", self.id));
+            None
+        }
+        fn set_kv(
+            &mut self,
+            _cache: &crate::kvcache::KVCache,
+        ) -> Result<(), crate::engine::EngineError> {
+            self.push(format!("set_kv:{}", self.id));
+            Ok(())
+        }
+        fn kv_save_to(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, crate::engine::EngineError> {
+            self.push(format!("kv_save_to:{}", self.id));
+            crate::kvcache::KVCache::new(vec![4, 2], crate::ds4tokens::TokenTranscript::new())
+                .persist(path, signature)
+                .map_err(|e| crate::engine::EngineError::new(e.to_string()))?;
+            Ok(true)
+        }
+        fn kv_load_from(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, crate::engine::EngineError> {
+            let cache = crate::kvcache::KVCache::from_file(path, signature);
+            self.push(format!(
+                "kv_load_from:{}:{:?}",
+                self.id,
+                cache.as_ref().map(crate::kvcache::KVCache::kv)
+            ));
+            Ok(cache.is_some())
+        }
+    }
+
+    /// A [`crate::pluginengine::PluginEngine`] built as the ds4 plugin route
+    /// builds it (with a respawn factory), whose plugin is a thread serving
+    /// [`HostedKv`] over pipes.
+    fn hosted_plugin(
+        id: &'static str,
+        log: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Result<crate::pluginengine::PluginEngine, String> {
+        let log = std::sync::Arc::clone(log);
+        crate::pluginengine::PluginEngine::with_respawn(
+            Box::new(move || {
+                let (req_r, req_w) =
+                    std::io::pipe().map_err(|e| EngineError::new(e.to_string()))?;
+                let (resp_r, resp_w) =
+                    std::io::pipe().map_err(|e| EngineError::new(e.to_string()))?;
+                let log = std::sync::Arc::clone(&log);
+                std::thread::spawn(move || {
+                    let mut engine = HostedKv {
+                        id,
+                        log,
+                        inner: crate::engine::EchoEngine::new(4096),
+                    };
+                    let info = engine_host::HostInfo {
+                        plugin: "test".into(),
+                        version: "0".into(),
+                        syntax_id: "dsml41".into(),
+                    };
+                    let _ = engine_host::serve(&mut engine, &info, req_r, resp_w);
+                });
+                Ok(crate::pluginengine::Link::from_streams(resp_r, req_w))
+            }),
+            "dsml41",
+            Box::new(|_| {}),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_plugin_engine_yields_the_gpu_and_its_kv_comes_back_by_path() {
+        let _interrupt_guard = crate::interrupt::test_guard();
+        let dir = gpu_dir("plugin");
+        let counter = dir.join("runs");
+        let log = std::sync::Arc::default();
+        let cfg = test_cfg();
+        let first = hosted_plugin("first", &log).unwrap();
+        assert!(first.can_release_gpu());
+        let mut agent = test_agent_boxed(&dir, Box::new(first), &cfg);
+        let (l, c) = (std::sync::Arc::clone(&log), counter.clone());
+        arm_gpu_yield(
+            &mut agent,
+            &dir,
+            Box::new(move || {
+                l.lock().unwrap().push(format!("reopen(runs={})", runs(&c)));
+                hosted_plugin("second", &l).map(|e| Box::new(e) as Box<dyn Engine>)
+            }),
+        );
+
+        let out = agent.run_tool_calls(&[gpu_bash_call(&gpu_command(&counter, false))]);
+
+        assert!(out.contains("second-run-ok"), "{out}");
+        assert_eq!(runs(&counter), 2);
+        let got = logged(&log);
+        assert_eq!(
+            got,
+            [
+                "kv_save_to:first",
+                "reopen(runs=2)",
+                "kv_load_from:second:Some([4, 2])",
+            ],
+            "saved and restored by path, never through get_kv/set_kv"
+        );
+        assert!(
+            agent.engine.can_release_gpu(),
+            "the reopened plugin is live"
+        );
+        assert!(!agent.engine.is_gpu_placeholder());
+        assert!(agent.gpu_yield.pending.is_none());
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("plank-gpu-yield-")),
+            "snapshot left behind"
+        );
+        // The reopened plugin serves a generation.
+        let mut text = String::new();
+        agent
+            .engine
+            .generate(
+                crate::engine::Prompt::Flat("hello"),
+                &crate::engine::GenerationOptions::default(),
+                &|| false,
+                &|| false,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        text.push_str(&t);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(text.contains("echo engine"), "{text}");
+        assert_eq!(
+            logged(&log).last().map(String::as_str),
+            Some("generate:second")
         );
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);

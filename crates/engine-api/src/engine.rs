@@ -1437,6 +1437,17 @@ pub trait Engine: Debug + Send {
         false
     }
 
+    /// Whether this engine's KV lives in another process, so a caller moving
+    /// a whole snapshot should use [`kv_save_to`](Self::kv_save_to) and
+    /// [`kv_load_from`](Self::kv_load_from), whose file IO happens on the far
+    /// side, rather than [`get_kv`](Self::get_kv) and
+    /// [`set_kv`](Self::set_kv), which would carry the multi-GiB blob
+    /// through the connection. The default `false` keeps such a caller on
+    /// `get_kv`/`set_kv`, as for every engine in this process.
+    fn saves_kv_by_path(&self) -> bool {
+        false
+    }
+
     /// An opaque description of any **activation edit** this engine applies on
     /// top of the model's own weights, used as KV-fingerprint key material
     /// (`kvtier::system_fingerprint`).
