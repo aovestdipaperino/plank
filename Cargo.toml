@@ -25,7 +25,7 @@ version = "7.1.0"
 edition = "2024"
 authors = ["Enzo Lombardi <enzinol@gmail.com>"]
 repository = "https://github.com/aovestdipaperino/plank"
-description = "Rust port of the ds4 agent: an interactive coding agent for local models on macOS, Linux and Windows"
+description = "An interactive coding agent for local models on macOS, Linux and Windows"
 license = "MIT"
 keywords = ["agent", "llm", "tui", "coding-agent", "cli"]
 categories = ["command-line-utilities"]
@@ -40,12 +40,6 @@ default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "ge
 # (`transcribe_image` reads the cached file), so the gate has outlived its
 # reason and pasting is on by default. Disable with `--no-default-features`.
 images = []
-# Key the system-prompt KV checkpoint by project directory
-# (`sysprompt-<hash>.kv`) so per-project prompt inputs (AGENTS.md, local MCP
-# config) don't invalidate other projects' snapshots. Off by default: the
-# shared single `sysprompt.kv` is kept until the per-project scheme has more
-# mileage.
-per_project_kv = []
 # Web tools (google_search / visit_page) fetch pages through the embedded
 # obscura headless browser (refs/obscura submodule, statically linked — no
 # external binary) instead of curl or the ds4 C engine's visible Chrome.
@@ -95,24 +89,12 @@ inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/cand
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
 # its NVFP4 kernels exist for Metal and the CPU only.
 cuda = ["gemma", "gemma-engine/cuda", "native-engine/cuda"]
-# Qwen3.8-Flash-Next support: the `--qwen` flag and its default model paths,
-# the model's own tools prompt and `<tool_call>` dialect, the PLE n-gram
-# sidecar wiring, and the downloader's Qwen artifacts.
-#
-# **Off by default.** The DeepSeek V4 Flash path is the product; Qwen3.8 was
-# ported for dialect parity with the C reference and its output quality does
-# not justify offering it to everyone who builds plank. A build without this
-# still *recognises* a Qwen GGUF — `gguf::family_of` is unconditional — and
-# refuses it by name rather than misparsing it as DeepSeek, and it still reads,
-# sweeps and GCs `.qwn.kv` transcripts left by a build that had the feature on.
-# On-disk compatibility is deliberately not part of the gate.
 
 [dependencies]
 trace-stream = { path = "crates/trace-stream" }
 engine-api = { path = "crates/engine-api" }
-# The engine plugin protocol: `pluginengine.rs` is its client, and engine-host
-# serves an in-process engine for its tests and the `--engine-host` mode.
-engine-protocol = { path = "crates/engine-protocol" }
+# engine-host serves an in-process engine for the tests and the `--engine-host`
+# mode; engine-client is the `PluginEngine` that drives a plugin process.
 engine-host = { path = "crates/engine-host" }
 engine-client = { path = "crates/engine-client" }
 # The native adapter (`nativeengine`) behind the gemma/flint/inkling features,

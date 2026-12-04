@@ -4998,7 +4998,6 @@ dependencies = [
  "engine-api",
  "engine-client",
  "engine-host",
- "engine-protocol",
  "extism",
  "flint-engine",
  "gemma-engine",
