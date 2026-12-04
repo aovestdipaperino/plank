@@ -25,9 +25,15 @@ pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
 /// Engine tuning options forwarded to the native ds4 engine, mirroring the
 /// engine-relevant fields of the C `agent_config.engine`. Zero/`None` values
 /// keep the engine defaults; the whole struct is ignored by `EchoEngine`.
+///
+/// With the `serde` feature it travels as JSON (the `ds4-plugin` binary's
+/// `--tuning-json`). A field left out takes its [`Default`] value, not zero,
+/// and an unknown field is ignored, as on every other wire struct here.
 // The bools deliberately mirror the C options struct one-to-one.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct EngineTuning {
     /// The model's companion GGUF, from `--mtp PATH`.
     ///
@@ -229,5 +235,66 @@ impl Default for EngineTuning {
             gpu_vram: None,
             gpu_devices: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EngineTuning;
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn tuning_round_trips_through_json() {
+        let t = EngineTuning {
+            mtp_path: Some("/m/draft.gguf".into()),
+            mtp_path_explicit: true,
+            vision_path: Some("/m/vision.gguf".into()),
+            mtp_confidence: Some(0.5),
+            ssd_streaming: true,
+            ssd_streaming_cache_bytes: 1 << 33,
+            dir_steering_file: Some("/v/dir.f32".into()),
+            dir_steering_ffn: 0.75,
+            dir_steering_from_user: false,
+            gpu_vram: Some("auto".to_owned()),
+            ..EngineTuning::default()
+        };
+        let back: EngineTuning = serde_json::from_str(&serde_json::to_string(&t).unwrap()).unwrap();
+        assert_eq!(back, t);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn missing_fields_take_the_defaults_not_zero() {
+        let empty: EngineTuning = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, EngineTuning::default());
+        let one: EngineTuning = serde_json::from_str(r#"{"ssd_streaming": true}"#).unwrap();
+        assert!(one.ssd_streaming);
+        // The non-zero defaults survive a partial object.
+        assert!(one.mtp);
+        assert_eq!(one.prefill_chunk, super::DEFAULT_PREFILL_CHUNK);
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn an_unknown_field_is_ignored_like_on_the_other_wire_structs() {
+        let t: EngineTuning =
+            serde_json::from_str(r#"{"quality": true, "from_a_newer_core": 1}"#).unwrap();
+        assert!(t.quality);
+        assert!(serde_json::from_str::<EngineTuning>(r#"{"quality": "yes"}"#).is_err());
+    }
+
+    #[test]
+    fn without_auto_companion_drops_only_a_chosen_companion() {
+        let auto = EngineTuning {
+            mtp_path: Some("/m/draft.gguf".into()),
+            ..EngineTuning::default()
+        };
+        let solo = auto.without_auto_companion().unwrap();
+        assert_eq!((solo.mtp_path, solo.mtp), (None, false));
+        let named = EngineTuning {
+            mtp_path_explicit: true,
+            ..auto
+        };
+        assert!(named.without_auto_companion().is_none());
     }
 }
