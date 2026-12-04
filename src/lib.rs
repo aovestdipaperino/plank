@@ -158,6 +158,7 @@ pub mod platform;
 pub mod pluginengine {
     pub use engine_client::*;
 }
+pub mod pluginroute;
 pub mod plugins;
 pub mod prefix;
 pub mod profile;
