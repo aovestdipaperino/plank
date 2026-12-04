@@ -43,7 +43,7 @@ package, so a plugin binary links them alone.
   `plank::flintengine`. Inkling still lives in the root (`inklingengine.rs`,
   `inklingbudget.rs`), because it pulls too much of it to move yet.
 - `crates/flint-plugin` is the first plugin binary:
-  `flint-plugin <model.gguf> [--ctx N] [--cpu]` opens native-engine's
+  `flint-plugin <model.gguf> [--ctx N] [--cpu|--metal|--cuda]` opens native-engine's
   `FlintEngine` and serves it on stdio, logging to stderr. With no `--ctx`
   it sizes the window from the RAM up to the file's own, as a plank launch
   without `-c` does; without `--cpu` it opens on Metal on macOS and on the
@@ -142,7 +142,7 @@ dimmed as `no plugin for this platform`; when it can, the row is unchanged.
 A plugin is one executable that:
 
 - takes the model path first, then its own options (`flint-plugin <model.gguf>
-  [--ctx N] [--cpu]`), and opens the model before saying anything;
+  [--ctx N] [--cpu|--metal|--cuda]`), and opens the model before saying anything;
 - calls `engine_host::take_protocol_stdout` first, so stray prints go to
   stderr, and then serves its engine with `engine_host::serve` on stdin and
   stdout, speaking first with `Hello` then `Ready`;
@@ -206,23 +206,33 @@ asks once, `[y/N]`, on a terminal stdin (a stdin that is not a terminal is
 refused without asking). The answer is stored against the binary's hash, so a
 release with a different hash asks again, and a declined or unanswered prompt
 falls back to the in-process engine. The installed binary is re-hashed at every
-launch, so a swapped or edited file reads as not installed and goes through
-download and trust again rather than running.
+launch, and again just before every start, a crash restart included, so a
+swapped or edited file reads as not installed and is never run. A reinstall
+restores the hash that was already trusted, so it is a silent re-download, not
+a new question; a different hash asks again. If the file no longer matches when
+a crashed plugin is to be restarted, the restart is refused with one stderr
+line and the engine stays failed.
 
 ## The managed route and crashes
 
-The route itself (`PLANK_ENGINE_PLUGINS=1`, its precedence over
-`PLANK_FLINT_PLUGIN`, and the one-line fallback to the in-process engine,
-`plank: flint plugin unavailable: <reason>; running Flint in-process`) is
-described above under "The managed route".
+The route itself (`PLANK_ENGINE_PLUGINS=1`, the one-line fallback to the
+in-process engine, `plank: flint plugin unavailable: <reason>; running Flint
+in-process`, and the rule that `PLANK_FLINT_PLUGIN` wins over it) is described
+above under "The managed route".
 
-A managed plugin that dies mid-session is replaced. The failed call is
-reported as a crash and nothing is replayed; plank prints one dim line
-(`engine plugin restarted`) and the next call runs on the fresh process, whose
-session is empty, so the core treats it as a cold session. A plugin is
-restarted at most three times in the life of the engine, and never twice in a
-row without a completed request between the restarts; after that every call
-reports the crash and nothing is spawned again.
+A plugin that dies mid-session is replaced, on the managed route and on the
+`PLANK_FLINT_PLUGIN` route alike. The failed call is reported as a crash and
+nothing is replayed; plank prints one dim line (`engine plugin restarted`).
+The fresh process has an empty session, so before it serves anything plank
+replays the last think mode and trusted system prefix the core set, which are
+configuration and not session work. A `generate` after a restart then simply
+runs on the fresh process with the full prompt, prefilling cold. When the
+crash was met by a call with no error channel (`count_tokens`, for one), the
+next `warm_*`, KV or `set_kv` call reports it once as a crash, because a
+silently empty session would be wrong for those. A plugin is restarted at
+most three times in the life of the engine, and never twice in a row without
+a completed request between the restarts; after that every call reports the
+crash and nothing is spawned again.
 
 ## Producing a catalog entry from a release
 
@@ -239,8 +249,15 @@ build job also prints, in its summary, the target's entry:
 
 The catalog entry is added by hand once the release exists: copy each target's
 JSON under `plugins.flint.targets.<triple>` in `engines.json`, alongside the
-plugin's `version`, `binary` and `syntax_id`, and raise the catalog `version`
-so clients pick it up. No release URL is committed before the release exists.
+plugin's `version`, `binary` and `syntax_id`. The catalog `version` stays at 2
+(`FINDINGS.md`, "The flint catalog entry shipped without a catalog version
+bump"): releases 7.0.8 and older adopt any remote catalog with a higher
+version and treat families other than `gemma` as ds4, so a bump would offer
+them downloads their C engine cannot open. The entry therefore reaches users
+in a new plank release's compiled-in `engines.json`, or through the remote
+catalog layer only once clients that tolerate it are the floor. A rotated
+hash needs a plank release the same way. No release URL is committed before
+the release exists.
 
 ## What keeps it honest
 
