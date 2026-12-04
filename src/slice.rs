@@ -3,7 +3,7 @@
 
 //! Cooperative multiplexing of several sessions on the caller's own thread.
 //!
-//! [`EngineHost`](crate::host::EngineHost) already interleaves sessions
+//! plank's `host::EngineHost` already interleaves sessions
 //! round-robin, but it owns a dedicated GPU worker thread and an admission
 //! layer, and only `plank serve --shared-engine` runs one. The interactive
 //! agent drives a single [`Ds4Session`](crate::ds4engine::Ds4Session) directly
@@ -33,8 +33,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use crate::engine::{EngineError, EngineEvent, GenerationOptions, GenerationStats};
-use crate::host::HostSession;
+use engine_api::engine::{EngineError, EngineEvent, GenerationOptions, GenerationStats};
+use engine_api::host::HostSession;
 
 /// Share of the thread a `/btw` aside gets relative to the main task it runs
 /// beside ([`SliceRunner::add_weighted`]).
@@ -94,7 +94,7 @@ pub struct SliceRunner<'a> {
 impl<'a> SliceRunner<'a> {
     /// Creates an empty runner that yields between jobs every `slice_tokens`
     /// generated tokens. Smaller slices interleave more smoothly and cost more
-    /// switching; the host's [`DEFAULT_SLICE_TOKENS`](crate::host::DEFAULT_SLICE_TOKENS)
+    /// switching; the host's [`DEFAULT_SLICE_TOKENS`](engine_api::host::DEFAULT_SLICE_TOKENS)
     /// is a reasonable default. Zero is treated as one.
     #[must_use]
     pub fn new(slice_tokens: usize) -> Self {

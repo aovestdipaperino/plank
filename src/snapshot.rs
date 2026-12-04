@@ -49,8 +49,8 @@ pub(crate) use ds4::SessionSnapshot;
 mod ds4 {
     use std::ffi::CStr;
 
-    use crate::engine::EngineError;
-    use crate::ffi;
+    use engine_api::engine::EngineError;
+    use local_inference_engine::ffi;
 
     /// Owns a serialized copy of a session's KV state.
     ///
