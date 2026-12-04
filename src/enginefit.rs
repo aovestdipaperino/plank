@@ -466,12 +466,11 @@ pub fn annotate_plugins(
 
 /// [`annotate_plugins`], plus the engines without a `family` hint, which
 /// are the C engine's (`DeepSeek`, Qwen): `syntax_of` names the dialect of
-/// such an engine's model from its file on disk (`None` when it is not
-/// there), and the ds4 plugin entry for that dialect
-/// ([`crate::pluginroute::DS4`]) is the one annotated, as the launch route
-/// selects it. The catalog cannot say which dialect a hintless engine
-/// speaks before its file exists, so such an engine is left alone until
-/// then, as the route then runs it in-process.
+/// such an engine's model, from its file on disk or else its catalog
+/// `syntax` hint ([`crate::ds4plugin::route_syntax`]; `None` with neither),
+/// and the ds4 plugin entry for that dialect ([`crate::pluginroute::DS4`])
+/// is the one annotated, as the launch route selects it. An engine whose
+/// dialect is unknown is left alone, as the route then runs it in-process.
 pub fn annotate_plugins_with(
     rows: &mut [EngineRow],
     catalog: &Catalog,

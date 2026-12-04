@@ -141,8 +141,9 @@ pub fn route(
 }
 
 /// [`route`] for a family whose catalog entry is chosen by the model's
-/// dialect: `syntax_id` is the model's tool-syntax id, `None` when its file
-/// is not on disk yet and the dialect cannot be read. When the managed route
+/// dialect: `syntax_id` is the model's tool-syntax id
+/// ([`crate::ds4plugin::route_syntax`]: the file's, else the catalog's
+/// `syntax` hint), `None` when neither says. When the managed route
 /// would have used the catalog, a dialect none of `family`'s entries serves
 /// (or an unknown one) is the reason it falls back, rather than the generic
 /// "no plugin for this platform". `resolved` is `None` in both cases, since
@@ -589,6 +590,47 @@ mod tests {
             assert_eq!(name("dsml"), None);
             assert_eq!(name("flint"), None);
             assert!(entry_for(&DS4, "qwen", &catalog_with("riscv64-unknown-none"), here).is_none());
+        }
+
+        /// The shipped catalog's `syntax` hints, for engines whose file is not
+        /// downloaded, pick the entry the launch route and the menu use:
+        /// V4.1 and Qwen their own, V4 none (it runs in-process).
+        #[test]
+        fn an_undownloaded_engine_s_catalog_hint_selects_its_entry() {
+            let here = crate::engineplugin::current_target();
+            let plugins = catalog_with(here);
+            let shipped = crate::engines::parse(
+                include_str!("../engines.json"),
+                crate::engines::Layer::Published,
+                &mut Vec::new(),
+            )
+            .unwrap();
+            let root = std::env::temp_dir().join("plank-ds4-hint-route-absent");
+            let hint_of = |name: &str| {
+                let sel = crate::engines::resolve_in(
+                    &root,
+                    &shipped,
+                    crate::engines::Choice::Named(name),
+                )
+                .unwrap();
+                assert!(!sel.main.exists(), "{name} must not be on disk here");
+                crate::ds4plugin::route_syntax(&sel.main, sel.syntax.as_deref())
+                    .map(trace_stream::syntax::ToolSyntax::id)
+            };
+            let entry =
+                |name: &str| hint_of(name).and_then(|id| entry_for(&DS4, id, &plugins, here));
+            assert_eq!(
+                entry("ds41").map(|e| e.name).as_deref(),
+                Some("ds4-deepseek")
+            );
+            assert_eq!(entry("qwen").map(|e| e.name).as_deref(), Some("ds4-qwen"));
+            assert_eq!(hint_of("ds4vision"), Some("dsml"));
+            assert!(entry("ds4vision").is_none());
+            // V4's reason is its dialect, no longer "not downloaded yet".
+            assert_eq!(
+                route(hint_of("ds4vision"), None, true, None),
+                Route::Unavailable("no ds4 plugin serves dsml models".to_owned())
+            );
         }
 
         #[test]

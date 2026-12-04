@@ -3264,6 +3264,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         }
     }
 
@@ -3404,6 +3405,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         let mut e = crate::config::EngineTuning::default();
         assert!(e.mtp, "speculation defaults to on");
@@ -3432,6 +3434,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         let mut e = crate::config::EngineTuning::default();
         assert!(ensure_side_artifacts(&sel, 32768, crate::ffi::Ds4Backend::Metal, &mut e).is_ok());
@@ -3565,6 +3568,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         let catalog = crate::engines::parse(
             crate::engines::COMPILED_IN,
@@ -3621,6 +3625,7 @@ mod tests {
             managed_main: true,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         assert!(ensure_model_in(&crate::engines::Catalog::default(), &sel, false).is_ok());
         let _ = std::fs::remove_dir_all(&root);
@@ -3912,6 +3917,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         check_manifest_at_startup_with(
             &sel,
@@ -3941,6 +3947,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         let sel = crate::engines::inherit_companions_in(root, &catalog(), &base, clone);
         assert_eq!(

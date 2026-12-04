@@ -2108,9 +2108,11 @@ fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>>
     }
     let model = cfg.model_path.clone()?;
     let sel = cfg.selection.as_ref()?;
-    // The dialect selects the catalog entry; a model not on disk yet has
-    // none to read, and the managed route then runs in-process.
-    let syntax = plank::ds4plugin::syntax_on_disk(&model).map(trace_stream::syntax::ToolSyntax::id);
+    // The dialect selects the catalog entry: the file's own once it is on
+    // disk, else the catalog's `syntax` hint; with neither the managed route
+    // runs in-process.
+    let syntax = plank::ds4plugin::route_syntax(&model, sel.syntax.as_deref())
+        .map(trace_stream::syntax::ToolSyntax::id);
     let home = plank::home::plank_home();
     let entry = managed
         .then(|| {
@@ -2465,7 +2467,8 @@ fn make_flint_engine(
 /// Adds the engine-plugin notes to the menu rows, only under
 /// `PLANK_ENGINE_PLUGINS=1`; otherwise the rows stay as they are. The
 /// `DeepSeek` and Qwen engines carry no `family` hint, so their ds4 plugin
-/// entry is chosen by the dialect of their file on disk.
+/// entry is chosen by their dialect: the file's on disk, else the catalog's
+/// `syntax` hint.
 fn annotate_menu_plugins(
     rows: &mut [plank::enginefit::EngineRow],
     catalog: &plank::engines::Catalog,
@@ -2481,13 +2484,15 @@ fn annotate_menu_plugins(
             caps,
             plank::engineplugin::current_target(),
             &|e| plank::engineplugin::resolve_in(root, e),
-            // A hintless (C-engine) engine's dialect, from its file once it
-            // is on disk: the same one the launch route selects the ds4
-            // plugin entry by.
+            // A C-engine engine's dialect, from its file once it is on disk,
+            // else from its catalog `syntax` hint: the same one the launch
+            // route selects the ds4 plugin entry by.
             &|name| {
                 plank::engines::resolve_in(root, catalog, plank::engines::Choice::Named(name))
                     .ok()
-                    .and_then(|sel| plank::ds4plugin::syntax_on_disk(&sel.main))
+                    .and_then(|sel| {
+                        plank::ds4plugin::route_syntax(&sel.main, sel.syntax.as_deref())
+                    })
                     .map(trace_stream::syntax::ToolSyntax::id)
             },
         );
@@ -3975,6 +3980,7 @@ mod tests {
             managed_main: true,
             urls: std::collections::BTreeMap::new(),
             family: Some("flint".to_string()),
+            syntax: None,
         };
         assert_eq!(
             selection_family(&sel, &missing),
@@ -4005,6 +4011,7 @@ mod tests {
             managed_main: true,
             urls: std::collections::BTreeMap::new(),
             family: family.map(str::to_string),
+            syntax: None,
         }
     }
 

@@ -79,16 +79,30 @@ pub fn syntax_for_family(family: ModelFamily) -> Option<ToolSyntax> {
 }
 
 /// [`syntax_for_family`] for the model file at `path`, read from its own
-/// header, or `None` when it is not on disk yet. A catalog engine without a
-/// `family` hint (`ds4vision`, `ds41`, `qwen`) says nothing about its
-/// dialect until its file exists, so the managed route and the menu select
-/// no plugin for it before the download.
+/// header, or `None` when it is not on disk yet. Before the download the
+/// catalog's `syntax` hint stands in for it ([`route_syntax`]).
 #[must_use]
 pub fn syntax_on_disk(path: &Path) -> Option<ToolSyntax> {
     if !path.is_file() {
         return None;
     }
     syntax_for_family(crate::gguf::family_of(path))
+}
+
+/// The dialect the ds4 route selects a plugin entry by: the file's own
+/// ([`syntax_on_disk`]) once it is on disk, else the catalog's `syntax`
+/// hint (`Selection::syntax`), which is what lets an engine not downloaded
+/// yet reach its plugin on the first launch. The file wins whenever it
+/// exists, whatever the hint says: a mismatch is not an error, the hint is
+/// only a forecast of what the header will say. A hint that is not one of
+/// the ds4 engine's dialects (`dsml`, `dsml41`, `qwen`) is ignored.
+#[must_use]
+pub fn route_syntax(path: &Path, hint: Option<&str>) -> Option<ToolSyntax> {
+    if path.is_file() {
+        return syntax_on_disk(path);
+    }
+    hint.and_then(ToolSyntax::from_id)
+        .filter(|s| matches!(s, ToolSyntax::Dsml | ToolSyntax::Dsml41 | ToolSyntax::Qwen))
 }
 
 /// Why `ds4-plugin` cannot serve a launch on `backend`, or `None` for
@@ -285,6 +299,40 @@ mod tests {
             syntax_on_disk(Path::new("/nonexistent/ds4plugin-test.gguf")),
             None
         );
+    }
+
+    #[test]
+    fn the_catalog_hint_names_the_dialect_while_the_file_is_absent() {
+        let absent = Path::new("/nonexistent/ds4plugin-hint.gguf");
+        for (hint, want) in [
+            ("dsml", ToolSyntax::Dsml),
+            ("dsml41", ToolSyntax::Dsml41),
+            ("qwen", ToolSyntax::Qwen),
+        ] {
+            assert_eq!(route_syntax(absent, Some(hint)), Some(want), "{hint}");
+        }
+        assert_eq!(route_syntax(absent, None), None);
+    }
+
+    #[test]
+    fn the_file_on_disk_wins_over_the_hint() {
+        // Not a GGUF: the header reads as DeepSeek V4, as the C's own
+        // fallthrough does, so a `qwen` hint is overruled by the file.
+        let dir = std::env::temp_dir().join(format!("plank-ds4hint-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"not a gguf").unwrap();
+        assert_eq!(route_syntax(&file, Some("qwen")), Some(ToolSyntax::Dsml));
+        assert_eq!(route_syntax(&file, None), Some(ToolSyntax::Dsml));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_hint_outside_the_ds4_dialects_is_ignored() {
+        let absent = Path::new("/nonexistent/ds4plugin-hint.gguf");
+        for hint in ["gemma", "flint", "inkling", "dsml42", "", "QWEN"] {
+            assert_eq!(route_syntax(absent, Some(hint)), None, "{hint}");
+        }
     }
 
     #[test]
