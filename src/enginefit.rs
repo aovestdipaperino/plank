@@ -96,18 +96,7 @@ pub fn machine(root: &Path) -> Machine {
     }
 }
 
-/// The flag Inkling has no kernels for (`--cuda`, `--cpu`), or `None` for
-/// Metal or no flag: Inkling has Metal kernels only. The one rule both the
-/// engine menu (which dims Inkling under it) and the open
-/// (`inklingengine::backend_refusal`) read.
-#[must_use]
-pub fn inkling_backend_flag(backend: Option<crate::config::Backend>) -> Option<&'static str> {
-    match backend {
-        Some(crate::config::Backend::Cuda) => Some("--cuda"),
-        Some(crate::config::Backend::Cpu) => Some("--cpu"),
-        _ => None,
-    }
-}
+pub use engine_api::inkling_backend_flag;
 
 /// What the ds4 launch does about memory ([`ds4_memory_verdict`]).
 #[derive(Debug, Clone, PartialEq, Eq)]

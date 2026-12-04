@@ -13,5 +13,6 @@ pub mod kvcache;
 pub mod native;
 
 pub use native::{
-    Backend, FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, NATIVE_KV_RAM_DIVISOR, NATIVE_MIN_CTX,
+    Backend, FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN,
+    NATIVE_KV_RAM_DIVISOR, NATIVE_MIN_CTX, inkling_backend_flag,
 };
