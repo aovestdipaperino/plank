@@ -96,6 +96,32 @@ impl EngineEntry {
     }
 }
 
+/// One downloadable build of an engine plugin for a Rust target triple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginTarget {
+    /// Where to fetch the binary (`https://`).
+    pub url: String,
+    /// Exact size of the binary in bytes.
+    pub bytes: u64,
+    /// Lowercase 64-hex SHA-256 of the binary.
+    pub sha256: String,
+}
+
+/// An engine plugin binary the catalog offers, by target triple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginEntry {
+    /// The plugin's name, the key it was listed under.
+    pub name: String,
+    /// Monotonic version, recorded beside the installed binary.
+    pub version: u32,
+    /// The binary's file name inside the install directory (no separator).
+    pub binary: String,
+    /// The protocol syntax id the plugin speaks.
+    pub syntax_id: String,
+    /// Builds keyed by Rust target triple.
+    pub targets: BTreeMap<String, PluginTarget>,
+}
+
 /// A parsed, possibly layered catalog.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Catalog {
@@ -105,6 +131,8 @@ pub struct Catalog {
     pub default: Option<String>,
     /// Engines by name.
     pub engines: BTreeMap<String, EngineEntry>,
+    /// Engine plugins by name (the optional top-level `plugins` object).
+    pub plugins: BTreeMap<String, PluginEntry>,
 }
 
 impl Catalog {
@@ -165,10 +193,83 @@ pub fn parse(text: &str, layer: Layer, warn: &mut Vec<String>) -> Result<Catalog
             }
         }
     }
+    let mut plugins = BTreeMap::new();
+    if let Some(list) = obj.get("plugins").and_then(serde_json::Value::as_object) {
+        for (name, value) in list {
+            match parse_plugin(name, value) {
+                Ok(p) => {
+                    plugins.insert(name.clone(), p);
+                }
+                Err(e) => warn.push(format!("plugins: skipping `{name}`: {e}")),
+            }
+        }
+    }
     Ok(Catalog {
         version,
         default,
         engines,
+        plugins,
+    })
+}
+
+fn parse_plugin(name: &str, value: &serde_json::Value) -> Result<PluginEntry, String> {
+    if !valid_name(name) {
+        return Err("names may use only a-z, 0-9 and -".to_string());
+    }
+    let obj = value.as_object().ok_or("not a JSON object")?;
+    let str_field = |k: &str| {
+        obj.get(k)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("missing `{k}`"))
+    };
+    let version = obj
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|v| *v > 0)
+        .ok_or("missing or zero `version`")?;
+    let binary = str_field("binary")?;
+    if binary.contains(['/', '\\']) || binary == "." || binary == ".." {
+        return Err("`binary` must be a plain file name".to_string());
+    }
+    let syntax_id = str_field("syntax_id")?;
+    let mut targets = BTreeMap::new();
+    let list = obj
+        .get("targets")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("missing `targets`")?;
+    for (triple, t) in list {
+        let url = t
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .filter(|u| u.starts_with("https://") && u.len() > "https://".len())
+            .ok_or_else(|| format!("{triple}: the url must start with https://"))?
+            .to_string();
+        let bytes = t
+            .get("bytes")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|b| *b > 0)
+            .ok_or_else(|| format!("{triple}: `bytes` must be a nonzero number"))?;
+        let sha256 = t
+            .get("sha256")
+            .and_then(serde_json::Value::as_str)
+            .filter(|h| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+            .ok_or_else(|| format!("{triple}: `sha256` must be 64 lowercase hex digits"))?
+            .to_string();
+        targets.insert(triple.clone(), PluginTarget { url, bytes, sha256 });
+    }
+    Ok(PluginEntry {
+        name: name.to_string(),
+        version,
+        binary,
+        syntax_id,
+        targets,
     })
 }
 
@@ -290,6 +391,7 @@ pub fn download_url(url: &str) -> Option<String> {
 #[must_use]
 pub fn layer(mut base: Catalog, over: Catalog) -> Catalog {
     base.engines.extend(over.engines);
+    base.plugins.extend(over.plugins);
     if over.default.is_some() {
         base.default = over.default;
     }
@@ -768,6 +870,58 @@ mod tests {
             r#"{{"version":{cat_version},"default":"{default}","engines":{{"{engine}":{{"version":{ver},"main":{}}}}}}}"#,
             entry_json("m.gguf")
         )
+    }
+
+    fn plugin_json(sha: &str) -> String {
+        format!(
+            r#"{{"version":2,"plugins":{{"flint-plugin":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"aarch64-apple-darwin":{{"url":"https://h/f","bytes":10,"sha256":"{sha}"}}}}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn a_plugins_section_parses() {
+        let mut w = Vec::new();
+        let c = parse(&plugin_json(&"a".repeat(64)), Layer::Published, &mut w).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        let p = &c.plugins["flint-plugin"];
+        assert_eq!(
+            (p.version, p.binary.as_str(), p.syntax_id.as_str()),
+            (1, "flint-plugin", "flint")
+        );
+        assert_eq!(p.targets["aarch64-apple-darwin"].bytes, 10);
+    }
+
+    #[test]
+    fn a_plugin_with_a_bad_hash_is_dropped_with_a_warning() {
+        for bad in ["A".repeat(64), "a".repeat(63)] {
+            let mut w = Vec::new();
+            let c = parse(&plugin_json(&bad), Layer::Published, &mut w).unwrap();
+            assert!(c.plugins.is_empty());
+            assert!(w.iter().any(|m| m.contains("flint-plugin")), "{w:?}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_binary_with_a_path_separator_is_dropped() {
+        let text = plugin_json(&"a".repeat(64))
+            .replace("\"binary\":\"flint-plugin\"", "\"binary\":\"../x\"");
+        let mut w = Vec::new();
+        let c = parse(&text, Layer::Published, &mut w).unwrap();
+        assert!(c.plugins.is_empty() && w.len() == 1, "{w:?}");
+    }
+
+    #[test]
+    fn a_catalog_without_plugins_has_none_and_layering_merges_by_name() {
+        let mut warn = Vec::new();
+        let base = parse(COMPILED_IN, Layer::Published, &mut warn).unwrap();
+        assert!(base.plugins.is_empty());
+        let first = parse(&plugin_json(&"a".repeat(64)), Layer::Published, &mut warn).unwrap();
+        let second = parse(&plugin_json(&"b".repeat(64)), Layer::Published, &mut warn).unwrap();
+        let m = layer(layer(base, first), second);
+        assert_eq!(
+            m.plugins["flint-plugin"].targets["aarch64-apple-darwin"].sha256,
+            "b".repeat(64)
+        );
     }
 
     #[test]
