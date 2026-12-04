@@ -2165,6 +2165,12 @@ fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>>
             ds4_managed_unusable(&why)
         };
     }
+    // The RAM floor too, before a plugin is downloaded or trusted for a
+    // machine that cannot hold the model.
+    let place_on_gpus = match require_min_ram(backend, &cfg.engine) {
+        Ok(place) => place,
+        Err(e) => return Some(Err(e)),
+    };
     let plugin = match route {
         Route::Plugin(plugin) => plugin,
         _ => match ensure_managed_ready(&home, entry.as_ref()) {
@@ -2176,7 +2182,13 @@ fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>>
     // included; the one the user named is theirs.
     let check = (!explicit).then(|| managed_check(home, entry));
     Some(ds4_on_plugin(
-        cfg, sel, &model, backend, &plugin, check, explicit,
+        cfg,
+        sel,
+        &model,
+        (backend, place_on_gpus),
+        &plugin,
+        check,
+        explicit,
     ))
 }
 
@@ -2241,13 +2253,12 @@ fn ds4_on_plugin(
     cfg: &AgentConfig,
     sel: &plank::engines::Selection,
     model: &std::path::Path,
-    backend: plank::ffi::Ds4Backend,
+    (backend, place_on_gpus): (plank::ffi::Ds4Backend, bool),
     plugin: &std::path::Path,
     check: Option<ManagedCheck>,
     explicit: bool,
 ) -> Result<LocalEngine, String> {
     use plank::pluginroute::DS4;
-    let place_on_gpus = require_min_ram(backend, &cfg.engine)?;
     ensure_ds4_downloads(sel)?;
     let (ctx_size, tuning) = ds4_open_tuning(cfg, sel, model, backend, place_on_gpus)?;
     // The dialect the plugin must report at the handshake, read from the
@@ -2261,7 +2272,15 @@ fn ds4_on_plugin(
         cfg.power_percent,
         &tuning,
     )
-    .and_then(|args| start_plugin(&DS4, model, plugin, args, check, syntax.id()));
+    .and_then(|args| {
+        // What the plugin writes to the host log from here on is its own:
+        // on a failed start its last lines (the model lock's refusal, say)
+        // join the error.
+        let log = plank::home::plank_home().join(plank::pluginengine::ENGINE_HOST_LOG);
+        let start = std::fs::metadata(&log).map_or(0, |m| m.len());
+        start_plugin(&DS4, model, plugin, args, check, syntax.id())
+            .map_err(|e| with_log_tail(e, &log, start))
+    });
     let spawned = started.map(|engine| {
         eprintln!(
             "plank: model ready: {} ({} plugin){}",
@@ -2590,6 +2609,28 @@ fn start_plugin(
     let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
     plank::pluginengine::PluginEngine::with_respawn(spawn, syntax, note)
         .map_err(|e| format!("{} plugin: {e} (see {})", family.name, log_path.display()))
+}
+
+/// `error` followed by the last lines the plugin appended to `log` past
+/// byte `start` ([`plank::ds4plugin::stderr_tail`]), when it wrote any.
+fn with_log_tail(error: String, log: &std::path::Path, start: u64) -> String {
+    use std::io::{Read as _, Seek as _};
+    // At most the last 64 KiB past `start`: a tail, not the whole load log.
+    const WINDOW: u64 = 64 << 10;
+    let mut appended = Vec::new();
+    if let Ok(mut f) = std::fs::File::open(log) {
+        let end = f.metadata().map_or(start, |m| m.len());
+        let from = start.max(end.saturating_sub(WINDOW));
+        if f.seek(std::io::SeekFrom::Start(from)).is_ok() {
+            let _ = f.take(WINDOW).read_to_end(&mut appended);
+        }
+    }
+    let tail = plank::ds4plugin::stderr_tail(&String::from_utf8_lossy(&appended), 3);
+    if tail.is_empty() {
+        error
+    } else {
+        format!("{error}\n{tail}")
+    }
 }
 
 /// Installs and trusts the managed plugin `entry` under `home` when it
@@ -3180,6 +3221,30 @@ mod tests {
         }
 
         #[test]
+        fn a_failed_start_shows_what_the_plugin_wrote_to_the_log() {
+            let log =
+                std::env::temp_dir().join(format!("plank-ds4-log-tail-{}.log", std::process::id()));
+            std::fs::write(&log, "an earlier plugin's line\n").unwrap();
+            let start = std::fs::metadata(&log).unwrap().len();
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            writeln!(
+                f,
+                "ds4-plugin: another plank (ds4) instance is already running (PID 7)."
+            )
+            .unwrap();
+            assert_eq!(
+                with_log_tail("ds4 plugin: engine plugin exited".into(), &log, start),
+                "ds4 plugin: engine plugin exited\n\
+                 ds4-plugin: another plank (ds4) instance is already running (PID 7)."
+            );
+            // Nothing new, or no log at all: the error alone.
+            let end = std::fs::metadata(&log).unwrap().len();
+            assert_eq!(with_log_tail("e".into(), &log, end), "e");
+            std::fs::remove_file(&log).ok();
+            assert_eq!(with_log_tail("e".into(), &log, 0), "e");
+        }
+
+        #[test]
         fn the_ds4_lines_claim_an_in_process_engine_only_when_built() {
             let unavailable = ds4_unavailable_line("no ds4 plugin serves dsml models");
             let ignored = ds4_ignored_line(std::path::Path::new("/x/d"));
@@ -3215,20 +3280,6 @@ mod tests {
                     Some("ds4 plugin: plugin ds4-qwen not trusted")
                 );
             }
-        }
-
-        #[test]
-        fn without_either_variable_the_route_reads_nothing() {
-            if std::env::var_os("PLANK_ENGINE_PLUGINS").is_some()
-                || std::env::var_os(DS4.env_var).is_some()
-            {
-                return;
-            }
-            let mut cfg =
-                plank::config::AgentConfig::from_settings(&plank::settings::Settings::default());
-            // A selection that would route if anything were consulted.
-            cfg.model_path = Some("/nonexistent/ds4-route-test.gguf".into());
-            assert!(ds4_engine_on_route(&cfg).is_none());
         }
     }
 

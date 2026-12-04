@@ -105,6 +105,21 @@ pub fn backend_refusal(backend: Ds4Backend) -> Option<String> {
     })
 }
 
+/// The last `max_lines` non-blank lines of `appended`, the text a plugin
+/// added to the host log during a failed start, joined by newlines: what it
+/// said before exiting (for the model lock, plank's own "another plank (ds4)
+/// instance is already running" line), shown with the error instead of only
+/// pointing at the log. Empty when it wrote nothing.
+#[must_use]
+pub fn stderr_tail(appended: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = appended
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(max_lines)..].join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +299,20 @@ mod tests {
                 .unwrap()
                 .contains(Ds4Backend::Cuda.label())
         );
+    }
+
+    #[test]
+    fn the_stderr_tail_keeps_the_last_said_lines() {
+        let log = "ds4-plugin: loading\n\nds4-plugin: another plank (ds4) instance is already running (PID 7).\n\n";
+        assert_eq!(
+            stderr_tail(log, 1),
+            "ds4-plugin: another plank (ds4) instance is already running (PID 7)."
+        );
+        assert_eq!(
+            stderr_tail(log, 5),
+            "ds4-plugin: loading\nds4-plugin: another plank (ds4) instance is already running (PID 7)."
+        );
+        assert_eq!(stderr_tail("", 3), "");
+        assert_eq!(stderr_tail("\n  \n", 3), "");
     }
 }
