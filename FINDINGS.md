@@ -79,7 +79,7 @@ test` and review the diff before committing.
   fixture).
 - **KV-cache identity is textual, not structural.** The sysprompt checkpoint
   fingerprint is SHA-1(model name ‖ NUL ‖ system prompt text); a mismatched
-  fingerprint means rebuild, never trust (`src/ds4engine.rs`,
+  fingerprint means rebuild, never trust (`crates/ds4-engine/src/ds4engine.rs`,
   `checkpoint_fingerprint`). Retokenizing a previous reply's *text* does
   not reproduce its sampled token ids: BPE encoding is many-to-one, and the
   tokenizer picks *one* canonical segmentation (its merge order), while the
@@ -142,7 +142,7 @@ test` and review the diff before committing.
   C's `w->transcript`) instead of the `replies: Vec<SampledReply>` splice cache.
   Each turn *reconciles* the UI's rendered transcript against the buffer's spans
   by a structural common-prefix on (role, text) keys (`build_prompt` →
-  `reconcile` in `src/ds4engine.rs`): the matching prefix keeps its exact tokens
+  `reconcile` in `crates/ds4-engine/src/ds4engine.rs`): the matching prefix keeps its exact tokens
   verbatim; at the first divergence the tail is dropped and retokenized (user/
   system/tool retokenize deterministically; a re-appended assistant section pays
   one re-prefill the KV was already going to force). This is robust to any text
@@ -267,13 +267,13 @@ test` and review the diff before committing.
   savings need a real model or the `PLANK_KV_DEBUG` trace to observe.
 - **`count_tokens` must subtract chat-template overhead** so it reports
   text-only counts; the template wrapper is measured once at engine startup
-  (`src/ds4engine.rs`).
+  (`crates/ds4-engine/src/ds4engine.rs`).
 - **Trace timestamps are byte-for-byte `agent_trace_time`**
   (`clock_gettime`-derived formatting, `src/trace.rs:127`).
 - **A session snapshot owns its buffer; `ds4_session_snapshot_free` frees only
   what the engine allocated.** `ds4_session_save_snapshot` allocates the
   buffer, so the owning `SessionSnapshot` wrapper frees it on drop
-  (`src/snapshot.rs`). But *loading* a snapshot read back from disk must wrap
+  (`crates/ds4-engine/src/snapshot.rs`). But *loading* a snapshot read back from disk must wrap
   the caller's `Vec` in a **transient, non-owning** `Ds4SessionSnapshot` and
   never call the free — the buffer is Rust's, and freeing it via the C
   allocator double-frees. Hence `SessionSnapshot::restore_bytes` builds the
@@ -1193,7 +1193,7 @@ without the model files).
   Metal kernel dir compiled in via `env!("DS4_METAL_DIR")` was the CI
   runner's checkout, so every brew install failed model load with a
   misleading "failed to open model" (fixed in v0.9.10). `metal_source_dir`
-  in `src/ds4engine.rs` now resolves at runtime: `DS4_METAL_DIR` env →
+  in `crates/ds4-engine/src/ds4engine.rs` now resolves at runtime: `DS4_METAL_DIR` env →
   compile-time path (dev builds) → `../share/plank/metal` next to the
   executable (bottles ship the kernels there). Keep any new bundled-asset
   lookup on the same pattern.
@@ -1416,7 +1416,7 @@ without the model files).
   as `<｜SSML｜tool_calls>` with every other byte right. `engine.thinkingToolCalls`
   amplifies it: stripping `IN_THINK_PROHIBITION` puts every tool call
   off-distribution inside `<think>`, which flattens the distribution over those
-  spelled-out pieces. `src/ds4engine.rs:517` notes that a re-appended assistant
+  spelled-out pieces. `crates/ds4-engine/src/ds4engine.rs:517` notes that a re-appended assistant
   section retokenizes from text, so a compaction or resume converts the whole
   call history from control-token DSML to the spelled-out form at once.
   Mitigated, not fixed, by `dsml::MARKER_NAMES`: `SSML` is accepted as a parse
@@ -2119,7 +2119,7 @@ without the model files).
   plain-REPL Ctrl-C reached the child only by accident and the TUI never
   signalled it at all.
 - **The engine's cancel flag outlives the generation that raised it.** The
-  thread-local `INTERRUPT` in `src/ds4engine.rs` and the C `cancel_cb`
+  thread-local `INTERRUPT` in `crates/ds4-engine/src/ds4engine.rs` and the C `cancel_cb`
   registered on the session both stay set after an interrupted generation;
   `generate`/`prefill` reset them on entry but `warm_sync` never did, so the
   next sync stopped at once with rc 2 and was reported as a *failed* prefill.

@@ -44,6 +44,16 @@ package, so a plugin binary links them alone.
   budget arithmetic in `inklingbudget.rs`), re-exported as
   `plank::inklingengine`; only the compaction-dependent `prompt_problem` stays in
   the root's `src/inklingbudget.rs`. The engine's one hook into the root is `inklingengine::set_interrupt_poll`, which `interrupt::install` registers so a truncation replay can stop on Ctrl-C; the real tools prompt is pinned in `crates/native-engine/tests/fixtures/inkling_tools_prompt.txt`, which `tests/inkling_engine_root.rs` checks against `sysprompt` (regenerate with `PLANK_REGEN_FIXTURES=1`).
+- `crates/ds4-engine` holds the ds4 C-engine wrapper (`Ds4Engine`, with its
+  `snapshot`, `slice`, `cbuf` and `ds4chatter` helpers), moved out of the root
+  so a plugin can link it without the `plank` package; the root re-exports it
+  as `plank::ds4engine`. The facilities the engine used to take from the root
+  (system prompt, pressure and interrupt call-outs) are the hooks in
+  `engine_api::hooks`, which the root registers at startup. Its `test-support`
+  feature exposes `ds4engine::test_support`, the bodies of the model-gated
+  tests that need the root's system prompt; only the root's dev-dependencies
+  turn it on. The `ds4-plugin` binary that serves it over this protocol is
+  plan 4c and does not exist yet.
 - `crates/flint-plugin` is the first plugin binary:
   `flint-plugin <model.gguf> [--ctx N] [--cpu|--metal|--cuda]` opens native-engine's
   `FlintEngine` and serves it on stdio, logging to stderr. With no `--ctx`

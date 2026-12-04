@@ -313,7 +313,7 @@ loop — with piped stdin there is no live input to multiplex.
 
 - `goal.rs` — `/goal` autonomous loop: iteration state, adjudication prompt, and verdict parsing. Pure logic; `ui.rs` drives it from both front ends.
 
-### Engine abstraction (`engine.rs`, `ds4engine.rs`, `crates/native-engine` (`nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`), `crates/local-inference-engine`, the engine plugin crates, `snapshot.rs`)
+### Engine abstraction (`engine.rs`, `crates/ds4-engine` (`ds4engine.rs`), `crates/native-engine` (`nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`), `crates/local-inference-engine`, the engine plugin crates, `crates/ds4-engine/src/snapshot.rs`)
 - `engine.rs` — the `Engine` trait (`generate` over `Prompt::{Flat, Structured}`,
   `warm_reset`/`warm_append`/`warm_sync`, `get_kv`/`set_kv`, `count_tokens`,
   `ctx_size`, plus `generate_aside` /
@@ -340,7 +340,7 @@ loop — with piped stdin there is no live input to multiplex.
   current session (tokens and wall-clock seconds), printed in the exit message
   as a time plus the session average rate for each phase. Session-scoped and
   never persisted.
-- `ds4engine.rs` — the safe wrapper, split (issue #28) into `Ds4Model` (immutable
+- `crates/ds4-engine/src/ds4engine.rs` (re-exported as `plank::ds4engine` under the `ds4_engine` cfg) — the safe wrapper, split (issue #28) into `Ds4Model` (immutable
   `Arc`-shareable weights / tokenizer / Metal queue) and `Ds4Session` (one live
   FFI session, its KV suffix + cursor, implements `Engine`). The single-owner
   path is a `Ds4Session` over a solely-owned `Ds4Model`; it keeps one live session
@@ -435,7 +435,19 @@ loop — with piped stdin there is no live input to multiplex.
   `tests/reference_model.rs` checks the tokenizer and the forward pass
   against llama.cpp and an f64 NumPy oracle; it is opt-in through
   `PLANK_FLINT_GGUF`.
-- `snapshot.rs` — the safe KV snapshot primitive: `SessionSnapshot`
+- `crates/ds4-engine`: a leaf crate holding the ds4 C-engine wrapper
+  (`ds4engine.rs`, `Ds4Model`/`Ds4Session`/`Ds4Engine`) with the pieces only it
+  uses: `snapshot.rs`, the slice scheduler `slice.rs`, the `cbuf.rs` C-buffer
+  helper and, on unix, the `ds4chatter.rs` stderr filter. It depends on
+  `engine-api`, `trace-stream` and `local-inference-engine` and never on the
+  `plank` package (`tests/dependency_guard.rs` enforces it). The root
+  re-exports `ds4engine` under `#[cfg(ds4_engine)]`, so `plank::ds4engine::*`
+  paths are unchanged; the crate's own `build.rs` derives the same cfg from
+  `DEP_DS4CORE_ENGINE`. The root's remaining engine-side facilities
+  (system-prompt access, pressure and interrupt call-outs) reach the crate
+  through `engine_api::hooks`. `host.rs` (`EngineHost`) and `ds4web.rs` stay in
+  the root.
+- `crates/ds4-engine/src/snapshot.rs` — the safe KV snapshot primitive: `SessionSnapshot`
   (`capture`/`restore`/`as_bytes`/`restore_bytes`) over the FFI, plus an
   unconditional-restore `RestoreOnDrop` guard. Shared by `generate_aside`,
   `/checkpoint`, and per-session KV payloads.
@@ -1046,7 +1058,7 @@ re-prefilling, rather than only a clean `/save`.
 `/save` also snapshots the live engine KV to a sidecar next to the transcript
 (`~/.plank/kvcache/<sha>.payload`). The raw KV bytes come from the shared
 `Engine::snapshot_kv` / `restore_kv` primitive (the same one `/checkpoint`
-uses, wrapping `SessionSnapshot::as_bytes` / `restore_bytes` in `snapshot.rs`);
+uses, wrapping `SessionSnapshot::as_bytes` / `restore_bytes` in `crates/ds4-engine/src/snapshot.rs`);
 `snapshot_kv` returns `None` on the echo stub, so no payload is written there.
 The payload sidecar and fingerprint staleness check live one layer up, in the
 `Agent` (`save_session_payload` / `load_session_payload` in `ui.rs`, backed by

@@ -133,6 +133,11 @@ pub fn install() {
     // crate that cannot name this module.
     #[cfg(feature = "inkling")]
     native_engine::inklingengine::set_interrupt_poll(pending);
+    // The ds4 engine reports its decoded tokens, its errors and its open
+    // failures through hooks, so it needs no path back into this crate.
+    engine_api::hooks::set_routed_token_hook(crate::status::note_routed_token);
+    engine_api::hooks::set_error_log_hook(crate::errlog::log_error);
+    engine_api::hooks::set_open_failure_detail_hook(crate::gguf::open_failure_detail);
     // SAFETY: handle_sigint only performs an atomic store, which is
     // async-signal-safe; libc::signal itself has no other preconditions.
     unsafe {

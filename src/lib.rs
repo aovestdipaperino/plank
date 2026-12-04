@@ -13,7 +13,6 @@ pub mod anim;
 pub mod arcade;
 pub mod branch;
 pub mod buddy;
-pub mod cbuf;
 pub mod checkpoint;
 pub mod claudeplugin;
 pub mod compact;
@@ -30,8 +29,11 @@ pub mod debugmirror;
 pub mod doc;
 pub mod download;
 pub mod downloader;
+/// The ds4 C-engine wrapper, which lives in `crates/ds4-engine`.
 #[cfg(ds4_engine)]
-pub mod ds4engine;
+pub mod ds4engine {
+    pub use ds4_engine::ds4engine::*;
+}
 /// The no-engine stand-in for the cancel-flag entry points `ui.rs` calls
 /// unconditionally. Without the native engine no generation reads the flag,
 /// but the flag itself keeps the real one's per-thread semantics, so the
@@ -176,10 +178,6 @@ pub mod settings;
 pub mod singleton;
 pub mod skills;
 pub mod slashmenu;
-/// Cooperative round-robin over several sessions on the caller's thread — the
-/// hostless counterpart to `EngineHost`'s scheduler, for fanning out forks.
-pub mod slice;
-pub mod snapshot;
 pub mod speeds;
 pub mod spill;
 pub mod stats;

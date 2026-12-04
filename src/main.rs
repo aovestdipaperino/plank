@@ -26,7 +26,6 @@ use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
 
 use plank::config::{AgentConfig, usage};
-#[cfg(not(ds4_engine))]
 use plank::engine::EchoEngine;
 use plank::engine::Engine;
 use plank::status;

@@ -12,7 +12,7 @@
 //! `Arc`, and [`Ds4Session`] owns one live FFI session (its private KV suffix +
 //! cursor) and implements [`Engine`]. Today's single-owner path is a
 //! `Ds4Session` over a solely-owned `Ds4Model` — behavior-identical to before
-//! the split. The [`crate::host`] shared engine hands out many `Ds4Session`s
+//! the split. The root crate's `host` shared engine hands out many `Ds4Session`s
 //! over one shared `Ds4Model`.
 
 use std::ffi::{CStr, CString};
@@ -22,19 +22,25 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
-use crate::ds4tokens::{self, SectionKey, SpanRole, TokenTranscript, parse_sections};
-use crate::engine::{
+use crate::snapshot::{RestoreOnDrop, SessionSnapshot};
+use engine_api::ds4tokens::{self, SectionKey, SpanRole, TokenTranscript, parse_sections};
+use engine_api::engine::{
     Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, PrefillProgress,
     ThinkMode, kv_debug,
 };
-use crate::ffi;
-use crate::host::{HostSession, ModelHandle};
-use crate::snapshot::{RestoreOnDrop, SessionSnapshot};
+use engine_api::host::{HostSession, ModelHandle};
+use local_inference_engine::ffi;
 
 /// Tokens a single speculative step may commit: the sampled token plus the
 /// longest draft block the engine proposes. Matches the C CLI's buffer, which
 /// is the ceiling the entry point itself is written against.
 const SPEC_ACCEPT_CAP: usize = 17;
+
+/// Bytes as mebibytes, for the KV-size debug lines.
+#[allow(clippy::cast_precision_loss)]
+fn to_mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
 
 /// The token span recorded for an assistant reply: the assistant prefix, the
 /// rendered reply, then any `shadow` tokens the engine committed but the pass
@@ -102,10 +108,10 @@ pub struct Ds4Model {
 /// the turn open (the C pushes the EOS itself, after a sampled reply and after
 /// each `--prefix-file` assistant turn), and not Qwen, whose template closes
 /// its own turns.
-fn ends_assistant_with_eos(family: crate::gguf::ModelFamily) -> bool {
+fn ends_assistant_with_eos(family: engine_api::gguf::ModelFamily) -> bool {
     matches!(
         family,
-        crate::gguf::ModelFamily::Ds4 | crate::gguf::ModelFamily::Ds41
+        engine_api::gguf::ModelFamily::Ds4 | engine_api::gguf::ModelFamily::Ds41
     )
 }
 
@@ -155,7 +161,7 @@ fn from_c_scale(scale: f32) -> f32 {
 fn steering_key(path: Option<&std::path::Path>, attn: f32) -> Option<SteeringKey> {
     let path = path?;
     let bytes = std::fs::read(path).ok()?;
-    let digest = crate::session::sha1_hex(&bytes);
+    let digest = engine_api::util::sha1_hex(&bytes);
     Some(SteeringKey {
         digest: digest[..12].to_owned(),
         attn,
@@ -177,7 +183,7 @@ fn steering_variant(key: Option<&SteeringKey>, ffn: f32) -> String {
 }
 
 /// The identity of a loaded directional-steering edit, for
-/// [`Engine::kv_variant`](crate::engine::Engine::kv_variant).
+/// [`Engine::kv_variant`](engine_api::engine::Engine::kv_variant).
 ///
 /// The vector is identified by a digest of its *bytes*, not its path: rebuilding
 /// a direction in place is a different edit under the same filename, and keying
@@ -363,13 +369,13 @@ unsafe extern "C" fn progress_cb(
 /// reached the mark or produced too little after it to mean anything.
 ///
 /// `mark` is the instant and token count at which the pass crossed
-/// [`crate::engine::STEADY_WARMUP_SECS`]; `generated` is the count now.
+/// [`engine_api::engine::STEADY_WARMUP_SECS`]; `generated` is the count now.
 fn steady_rate(mark: Option<(std::time::Instant, i32)>, generated: i32) -> f64 {
     // The span arithmetic is `rate_since`'s; what is specific to the steady rate
     // is the floor on how much has to have happened after the mark.
     match mark {
         Some((_, tokens_at)) if generated - tokens_at < STEADY_MIN_TOKENS => 0.0,
-        mark => crate::engine::rate_since(mark, generated),
+        mark => engine_api::engine::rate_since(mark, generated),
     }
 }
 
@@ -390,16 +396,16 @@ const STEADY_MIN_TOKENS: i32 = 8;
 /// run is text-only until a Qwen encoder is wired up (the C branch ships a
 /// separate `qwen38-vision` target). Either way the `view_image` tool refuses
 /// at call time instead of the open failing.
-fn model_supports_vision(family: crate::gguf::ModelFamily, path: &Path) -> bool {
+fn model_supports_vision(family: engine_api::gguf::ModelFamily, path: &Path) -> bool {
     // Gemma and Flint never open on this engine; listed so neither can ever
     // read as `DeepSeek` here.
     !matches!(
         family,
-        crate::gguf::ModelFamily::Qwen
-            | crate::gguf::ModelFamily::Gemma
-            | crate::gguf::ModelFamily::Flint
-            | crate::gguf::ModelFamily::Inkling
-    ) && crate::gguf::supports_vision(path)
+        engine_api::gguf::ModelFamily::Qwen
+            | engine_api::gguf::ModelFamily::Gemma
+            | engine_api::gguf::ModelFamily::Flint
+            | engine_api::gguf::ModelFamily::Inkling
+    ) && engine_api::gguf::supports_vision(path)
 }
 
 /// Says at open time why the run is text-only, instead of letting the first
@@ -411,7 +417,7 @@ fn model_supports_vision(family: crate::gguf::ModelFamily, path: &Path) -> bool 
 /// for a model plank deliberately never passed it to would report a failure to
 /// read a file that was never opened.
 fn report_text_only(
-    family: crate::gguf::ModelFamily,
+    family: engine_api::gguf::ModelFamily,
     model_supports_vision: bool,
     vision_path: Option<&Path>,
 ) {
@@ -420,13 +426,13 @@ fn report_text_only(
     // to tell.
     if matches!(
         family,
-        crate::gguf::ModelFamily::Gemma
-            | crate::gguf::ModelFamily::Flint
-            | crate::gguf::ModelFamily::Inkling
+        engine_api::gguf::ModelFamily::Gemma
+            | engine_api::gguf::ModelFamily::Flint
+            | engine_api::gguf::ModelFamily::Inkling
     ) {
         return;
     }
-    if family == crate::gguf::ModelFamily::Qwen {
+    if family == engine_api::gguf::ModelFamily::Qwen {
         eprintln!("note: Qwen3.8 runs text-only in plank; view_image will be refused");
     } else if !model_supports_vision {
         eprintln!(
@@ -449,7 +455,7 @@ fn report_text_only(
 
 /// The companion files an open passed, labelled for a failure message. Each is
 /// `None` when plank deliberately did not pass it, which
-/// [`crate::gguf::file_detail`] reports as nothing rather than as absent.
+/// plank's `gguf::file_detail` reports as nothing rather than as absent.
 fn companion_notes<'a>(
     mtp: Option<&'a Path>,
     vision: Option<&'a Path>,
@@ -464,8 +470,8 @@ fn companion_notes<'a>(
 /// untrusted remainder) cannot emit a second one.
 fn wants_empty_system(model_name: &str, trusted: &str) -> bool {
     !trusted.is_empty()
-        && crate::sysprompt::ToolSyntax::for_model_name(model_name)
-            == crate::sysprompt::ToolSyntax::Dsml41
+        && trace_stream::syntax::ToolSyntax::for_model_name(model_name)
+            == trace_stream::syntax::ToolSyntax::Dsml41
 }
 
 /// Opens the engine, through `ds4_engine_create_with_gpu_config` when
@@ -477,7 +483,7 @@ fn wants_empty_system(model_name: &str, trusted: &str) -> bool {
 fn open_engine(
     engine: &mut *mut ffi::Ds4Engine,
     opts: &ffi::Ds4EngineOptions,
-    tuning: &crate::config::EngineTuning,
+    tuning: &engine_api::tuning::EngineTuning,
 ) -> Result<i32, EngineError> {
     if tuning.gpu_placement_requested() {
         let placement =
@@ -509,7 +515,7 @@ impl Ds4Model {
         ctx_size: i32,
         n_threads: i32,
         power_percent: i32,
-        tuning: &crate::config::EngineTuning,
+        tuning: &engine_api::tuning::EngineTuning,
     ) -> Result<Self, EngineError> {
         ffi::check_backend(backend).map_err(EngineError::new)?;
         local_inference_engine::metal::set_source_env();
@@ -525,7 +531,7 @@ impl Ds4Model {
         };
         // Every family the probe can now report is one this build serves; the
         // refusal that used to sit here existed only for Qwen.
-        let family = crate::gguf::family_of(path);
+        let family = engine_api::gguf::family_of(path);
         let mtp_path = mtp_companion(family, tuning.mtp_path.as_deref());
         let c_mtp = c_opt_path(mtp_path, "mtp model")?;
         let c_steering = c_opt_path(tuning.dir_steering_file.as_deref(), "dir-steering file")?;
@@ -584,10 +590,10 @@ impl Ds4Model {
             // and a Qwen run has no `mtp_path` by construction — its companion
             // went to `ple_path`. Leaving both ungated meant Qwen could not
             // load at all with speculation at its default-on.
-            glm_mtp: tuning.mtp && family == crate::gguf::ModelFamily::Qwen,
+            glm_mtp: tuning.mtp && family == engine_api::gguf::ModelFamily::Qwen,
             glm_mtp_timing: false,
-            dspark: tuning.mtp && family == crate::gguf::ModelFamily::Ds4,
-            dspark_strict: tuning.mtp_strict && family == crate::gguf::ModelFamily::Ds4,
+            dspark: tuning.mtp && family == engine_api::gguf::ModelFamily::Ds4,
+            dspark_strict: tuning.mtp_strict && family == engine_api::gguf::ModelFamily::Ds4,
             // Keep the C's default: greedily verified draft commits, not exact
             // stochastic p/q acceptance.
             dspark_exact_sampling: false,
@@ -613,11 +619,12 @@ impl Ds4Model {
         let rc = open_engine(&mut engine, &opts, tuning)?;
         if rc != 0 || engine.is_null() {
             // Everything the message can establish without the engine lives in
-            // `gguf`, which is always compiled and so CI-tested; this side
-            // supplies only what is FFI-shaped.
+            // plank's `gguf` (reached through the hook), which is always
+            // compiled and so CI-tested; this side supplies only what is
+            // FFI-shaped.
             let vision = vision_path;
-            return Err(EngineError::new(crate::gguf::open_failure_detail(
-                &crate::gguf::OpenAttempt {
+            return Err(EngineError::new(engine_api::hooks::open_failure_detail(
+                &engine_api::gguf::OpenAttempt {
                     path,
                     rc,
                     engine_null: engine.is_null(),
@@ -664,7 +671,7 @@ impl Ds4Model {
         ctx_size: i32,
         n_threads: i32,
         power_percent: i32,
-        tuning: &crate::config::EngineTuning,
+        tuning: &engine_api::tuning::EngineTuning,
         system: &str,
     ) -> Result<Arc<Self>, EngineError> {
         let model = Arc::new(Self::open(
@@ -698,7 +705,7 @@ impl Ds4Model {
         // stderr on every session creation — startup, `/clear`, each aside and
         // sub-agent — which lands in the middle of the user's screen. Only that
         // line is dropped; anything else the call prints still comes through.
-        let rc = crate::stderrline::without_ds4_chatter(|| unsafe {
+        let rc = crate::ds4chatter::without_ds4_chatter(|| unsafe {
             ffi::ds4_session_create(&raw mut session, self.engine, ctx_size)
         });
         if rc != 0 || session.is_null() {
@@ -847,10 +854,10 @@ impl Ds4Model {
     /// V4 max-effort text, or V4.1's `Reasoning Effort: N` system line. It
     /// appends nothing for the modes that carry no preamble, which is why it is
     /// safe to call unconditionally. `Low`, which the C does not have, is
-    /// tokenized here from [`crate::engine::THINK_LOW_PREFIX`] through the same
+    /// tokenized here from [`engine_api::engine::THINK_LOW_PREFIX`] through the same
     /// rendered-chat tokenizer the C symbol uses internally — but only on a
     /// family without a native effort knob
-    /// ([`crate::engine::injects_low_preamble`]); on one with a knob the C's
+    /// ([`engine_api::engine::injects_low_preamble`]); on one with a knob the C's
     /// own `Reasoning Effort: 25` line is the whole of what `Low` emits.
     fn append_effort_prefix(&self, tokens: &mut Ds4TokensGuard, think: ThinkMode) {
         if think == ThinkMode::Low {
@@ -860,8 +867,8 @@ impl Ds4Model {
             // model's own trained vocabulary, and stacking plank prose on top
             // of it is exactly the prompt-mangling this avoids
             // (`engine::injects_low_preamble`).
-            if crate::engine::injects_low_preamble(think, &self.model_name()) {
-                tokens.push_all(&self.tokenize_rendered(crate::engine::THINK_LOW_PREFIX));
+            if engine_api::engine::injects_low_preamble(think, &self.model_name()) {
+                tokens.push_all(&self.tokenize_rendered(engine_api::engine::THINK_LOW_PREFIX));
             }
             // `Low` has no dedicated C think mode, so it is `HIGH` at the FFI
             // boundary (`ds4_think`) — and the C's own DeepSeek V4.1 effort
@@ -878,7 +885,7 @@ impl Ds4Model {
                 ffi::ds4_chat_append_think_prefix(
                     self.engine,
                     tokens.as_mut_ptr(),
-                    ds4_think(ThinkMode::Level(crate::engine::THINK_LOW_EFFORT_LEVEL)),
+                    ds4_think(ThinkMode::Level(engine_api::engine::THINK_LOW_EFFORT_LEVEL)),
                 );
             }
             return;
@@ -934,7 +941,7 @@ impl Ds4Model {
         &self,
         role: &str,
         text_parts: &[&str],
-        images: &[crate::engine::VisionEmbedding],
+        images: &[engine_api::engine::VisionEmbedding],
     ) -> Option<(Vec<i32>, Vec<ffi::Ds4VisionSpan>)> {
         assert_eq!(
             text_parts.len(),
@@ -1014,7 +1021,7 @@ impl Ds4Model {
                 return Some((delta, spans));
             }
         };
-        crate::errlog::log_error(
+        engine_api::hooks::log_error(
             "vision",
             &format!(
                 "multimodal append failed, image dropped: {}",
@@ -1224,7 +1231,7 @@ pub struct Ds4Session {
     /// section text it belongs to. Set by [`Engine::set_pending_images`] before
     /// `generate`; consumed by [`reconcile`](Self::reconcile) to append image
     /// tokens via `ds4_chat_append_multimodal_message`.
-    pending_images: Vec<(String, crate::engine::VisionImage)>,
+    pending_images: Vec<(String, engine_api::engine::VisionImage)>,
     /// Vision spans recording where image tokens sit in the token buffer, filled
     /// by `reconcile` and consumed by `generate` to call
     /// `ds4_session_sync_multimodal`.
@@ -1237,7 +1244,7 @@ pub struct Ds4Session {
     #[cfg(ds4_engine)]
     decide_session: Option<*mut ffi::Ds4Session>,
     /// The single token each answer letter tokenizes to, in
-    /// [`crate::decide::LETTERS`] order. Empty when the family does not give
+    /// [`engine_api::decide::LETTERS`] order. Empty when the family does not give
     /// every letter exactly one token, which switches the whole capability
     /// off. Populated eagerly at construction (`spawn`/`from_model`), not
     /// lazily from inside `decide`, so `supports_decide` — which only reads
@@ -1273,7 +1280,7 @@ impl Ds4Session {
         ctx_size: i32,
         n_threads: i32,
         power_percent: i32,
-        tuning: &crate::config::EngineTuning,
+        tuning: &engine_api::tuning::EngineTuning,
     ) -> Result<Self, EngineError> {
         let model = Ds4Model::open(
             model_path,
@@ -1319,7 +1326,7 @@ impl Ds4Session {
     /// independently (`docs/SESSION-CLONE-DESIGN.md` §5).
     ///
     /// This is the local form of the clone primitive. It needs no
-    /// [`EngineHost`](crate::host::EngineHost): a `Ds4Session` already holds an
+    /// `EngineHost` (in the root crate): a `Ds4Session` already holds an
     /// `Arc<Ds4Model>`, so the sibling shares the loaded weights and Metal
     /// queue and costs only its own KV. The interactive agent can therefore
     /// fork its live session directly, without being host-backed.
@@ -1346,7 +1353,7 @@ impl Ds4Session {
 
     /// Forks this session into a *sliceable* one: a [`HostSession`] carrying
     /// this session's KV and transcript, ready to hand to
-    /// [`SliceRunner`](crate::slice::SliceRunner).
+    /// `SliceRunner`.
     ///
     /// This is the bridge that lets a plain interactive `Ds4Session` fan out.
     /// [`fork`](Self::fork) gives a sibling that generates all-or-nothing;
@@ -1385,7 +1392,7 @@ impl Ds4Session {
     /// The transcript's span index, whose shape must mirror the rendered
     /// transcript's sections (`docs/DOUBLE-BTW.md`).
     #[must_use]
-    pub fn transcript_spans(&self) -> &[crate::ds4tokens::Span] {
+    pub fn transcript_spans(&self) -> &[engine_api::ds4tokens::Span] {
         self.transcript.spans()
     }
 
@@ -1542,7 +1549,7 @@ impl Ds4Session {
     /// rebuilding it, by design — so the live prefix keeps the activations the
     /// old scale produced and only the suffix gets the new one. That mixture is
     /// why the caller must not persist the result as a reusable checkpoint; see
-    /// [`Engine::kv_variant`](crate::engine::Engine::kv_variant) and the
+    /// [`Engine::kv_variant`](engine_api::engine::Engine::kv_variant) and the
     /// `/steer` handler, which drops the ladder for exactly this reason.
     ///
     /// # Errors
@@ -1814,7 +1821,7 @@ impl Ds4Session {
     fn take_images_for_section(
         &mut self,
         section_text: &str,
-    ) -> Option<(Vec<String>, Vec<crate::engine::VisionEmbedding>)> {
+    ) -> Option<(Vec<String>, Vec<engine_api::engine::VisionEmbedding>)> {
         if self.pending_images.is_empty() {
             return None;
         }
@@ -1836,7 +1843,7 @@ impl Ds4Session {
         // key carries the message text verbatim, so any message ending in
         // whitespace misses; log enough to tell that apart from a real absence.
         let Some(pos) = pos else {
-            crate::errlog::log_error(
+            engine_api::hooks::log_error(
                 "vision",
                 &format!(
                     "no pending image matched section (len={}, head={:?}); \
@@ -2036,9 +2043,9 @@ impl Ds4Session {
             return;
         }
         self.decide_letters_tried = true;
-        let mut ids = Vec::with_capacity(crate::decide::LETTERS.len());
-        for i in 0..crate::decide::LETTERS.len() {
-            let Some(text) = crate::decide::letter_token_text(i) else {
+        let mut ids = Vec::with_capacity(engine_api::decide::LETTERS.len());
+        for i in 0..engine_api::decide::LETTERS.len() {
+            let Some(text) = engine_api::decide::letter_token_text(i) else {
                 return;
             };
             let toks = self.model.tokenize_rendered(&text);
@@ -2107,14 +2114,14 @@ impl Ds4Session {
         &mut self,
         s: *mut ffi::Ds4Session,
         state: &str,
-        question: &crate::decide::Question,
+        question: &engine_api::decide::Question,
     ) -> Result<(), EngineError> {
         let mut tokens = Ds4TokensGuard::new();
         tokens.push_all(&self.model.tokenize_rendered(state));
         tokens.push_all(
             &self
                 .model
-                .tokenize_rendered(&crate::decide::render_question(question)),
+                .tokenize_rendered(&engine_api::decide::render_question(question)),
         );
         let mut err = [0_i8; 256];
         // SAFETY: session and tokens are valid for the call; err is sized.
@@ -2136,7 +2143,7 @@ impl Ds4Session {
 
 impl Engine for Ds4Session {
     /// This machine's own weights, which is what the status bar's blinking brain
-    /// reports (see [`crate::status::LocalPass`]).
+    /// reports (see the root crate's `status::LocalPass`).
     fn is_local(&self) -> bool {
         true
     }
@@ -2181,20 +2188,20 @@ impl Engine for Ds4Session {
         &mut self,
         transcript: &str,
         think: ThinkMode,
-    ) -> Option<crate::engine::KvReuse> {
+    ) -> Option<engine_api::engine::KvReuse> {
         let tokens = self.build_prompt(transcript, think, false);
         let session = self.ensure_session().ok()?;
         // SAFETY: session and tokens are valid.
         let common = unsafe { ffi::ds4_session_common_prefix(session, tokens.as_ptr()) };
         // SAFETY: session valid.
         let live = unsafe { ffi::ds4_session_pos(session) };
-        Some(crate::engine::KvReuse { live, common })
+        Some(engine_api::engine::KvReuse { live, common })
     }
 
     #[allow(clippy::too_many_lines)]
     fn generate(
         &mut self,
-        prompt: crate::engine::Prompt<'_>,
+        prompt: engine_api::engine::Prompt<'_>,
         opts: &GenerationOptions,
         interrupt: &dyn Fn() -> bool,
         greedy: &dyn Fn() -> bool,
@@ -2238,7 +2245,7 @@ impl Engine for Ds4Session {
         let common = unsafe { ffi::ds4_session_common_prefix(session, tokens.as_ptr()) };
         // SAFETY: session valid.
         let pos = unsafe { ffi::ds4_session_pos(session) };
-        let cached = crate::engine::reusable_prefix(pos, common);
+        let cached = engine_api::engine::reusable_prefix(pos, common);
         kv_debug(|| {
             let mut s = format!(
                 "generate: prompt={prompt_len} cached={cached} prefill={} ({:.1}% reused)",
@@ -2312,7 +2319,7 @@ impl Engine for Ds4Session {
         let ctx = unsafe { ffi::ds4_session_ctx(session) };
         let pos = unsafe { ffi::ds4_session_pos(session) };
         let (max_tokens, bound) =
-            crate::engine::pass_budget(opts.n_predict, ctx - pos, opts.ctx_reserve);
+            engine_api::engine::pass_budget(opts.n_predict, ctx - pos, opts.ctx_reserve);
 
         // SAFETY: engine valid.
         let eos = unsafe { ffi::ds4_token_eos(self.model.engine) };
@@ -2328,7 +2335,7 @@ impl Engine for Ds4Session {
         // so the token buffer mirrors the live KV (see `assistant_span_tokens`).
         let mut shadow_tokens: Vec<i32> = Vec::new();
         let mut reply_text = String::new();
-        let mut utf8 = crate::engine::Utf8Stream::default();
+        let mut utf8 = engine_api::engine::Utf8Stream::default();
         let start = std::time::Instant::now();
         // Token count and instant at which this pass crossed the warmup, used
         // to report a decode rate that excludes the unrepresentative opening.
@@ -2349,11 +2356,11 @@ impl Engine for Ds4Session {
             0
         };
         let speculative = draft_block > 1;
-        let mut spec = crate::engine::SpecStats::default();
+        let mut spec = engine_api::engine::SpecStats::default();
 
         while generated < max_tokens {
             if steady_mark.is_none()
-                && start.elapsed().as_secs_f64() >= crate::engine::STEADY_WARMUP_SECS
+                && start.elapsed().as_secs_f64() >= engine_api::engine::STEADY_WARMUP_SECS
             {
                 steady_mark = Some((std::time::Instant::now(), generated));
             }
@@ -2437,8 +2444,8 @@ impl Engine for Ds4Session {
                     let text = utf8.push(self.model.token_bytes(t));
                     reply_tokens.push(t);
                     kept += 1;
-                    // Feeds the status bar's expert-routing glyph; see `crate::experts`.
-                    crate::status::note_routed_token(t);
+                    // Feeds the status bar's expert-routing glyph, through the hook the agent registers.
+                    engine_api::hooks::note_routed_token(t);
                     if !text.is_empty() {
                         reply_text.push_str(&text);
                         on_event(EngineEvent::Text(text));
@@ -2482,8 +2489,8 @@ impl Engine for Ds4Session {
                 }
                 let text = utf8.push(self.model.token_bytes(token));
                 reply_tokens.push(token);
-                // Feeds the status bar's expert-routing glyph; see `crate::experts`.
-                crate::status::note_routed_token(token);
+                // Feeds the status bar's expert-routing glyph, through the hook the agent registers.
+                engine_api::hooks::note_routed_token(token);
                 if !text.is_empty() {
                     reply_text.push_str(&text);
                     on_event(EngineEvent::Text(text));
@@ -2527,7 +2534,7 @@ impl Engine for Ds4Session {
             steady_tps: steady_rate(steady_mark, generated),
             ctx_used,
             interrupted,
-            limit: crate::engine::pass_limit(generated, max_tokens, bound, interrupted),
+            limit: engine_api::engine::pass_limit(generated, max_tokens, bound, interrupted),
             usage: None,
             spec,
             prefill_tokens: 0,
@@ -2571,7 +2578,7 @@ impl Engine for Ds4Session {
         // `false` sampler mode) and tool-call denial is the caller's concern
         // (it drops `finished().calls`); the engine simply streams Text.
         let result = self.generate(
-            crate::engine::Prompt::Flat(prompt),
+            engine_api::engine::Prompt::Flat(prompt),
             opts,
             interrupt,
             &|| false,
@@ -2604,7 +2611,7 @@ impl Engine for Ds4Session {
         // The fork's KV is freed when it drops at the end of this call.
         let mut aside = self.fork()?;
         aside.generate(
-            crate::engine::Prompt::Flat(prompt),
+            engine_api::engine::Prompt::Flat(prompt),
             opts,
             interrupt,
             &|| false,
@@ -2622,11 +2629,11 @@ impl Engine for Ds4Session {
         aside_prompt: &str,
         opts: &GenerationOptions,
         interrupt: &dyn Fn() -> bool,
-        on_event: &mut dyn FnMut(crate::engine::AsideStream, EngineEvent),
-        on_stream_end: &mut dyn FnMut(crate::engine::AsideStream),
+        on_event: &mut dyn FnMut(engine_api::engine::AsideStream, EngineEvent),
+        on_stream_end: &mut dyn FnMut(engine_api::engine::AsideStream),
     ) -> Result<(GenerationStats, GenerationStats), EngineError> {
-        use crate::engine::AsideStream;
         use crate::slice::{JobId, SliceRunner};
+        use engine_api::engine::AsideStream;
 
         // Fork first: if the fork is refused there is nothing to undo, and the
         // caller can still fall back to the freeze/answer/resume path.
@@ -2643,7 +2650,7 @@ impl Engine for Ds4Session {
         // whole thing" here.
         let stop = Arc::new(AtomicBool::new(false));
         let outcomes = {
-            let mut runner = SliceRunner::new(crate::host::DEFAULT_SLICE_TOKENS);
+            let mut runner = SliceRunner::new(engine_api::host::DEFAULT_SLICE_TOKENS);
             runner.add(
                 &mut main,
                 main_prompt.to_owned(),
@@ -2723,7 +2730,7 @@ impl Engine for Ds4Session {
         // `Medium` lives entirely in the per-turn assistant prefix, which is
         // re-derived every turn and never cached. So a level change that keeps
         // the preamble where it is costs nothing.
-        let numeric = crate::engine::numeric_thinking_model(&self.model_name());
+        let numeric = engine_api::engine::numeric_thinking_model(&self.model_name());
         let prefix_changed = self.think.effort_prefix(numeric) != mode.effort_prefix(numeric);
         self.think = mode;
         if prefix_changed {
@@ -2842,7 +2849,7 @@ impl Engine for Ds4Session {
         self.model.model_name()
     }
 
-    fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+    fn get_kv(&mut self) -> Option<engine_api::kvcache::KVCache> {
         if self.session.is_null() {
             return None;
         }
@@ -2858,7 +2865,7 @@ impl Engine for Ds4Session {
         if unsafe { ffi::ds4_session_has_vision_state(self.session) } {
             return None;
         }
-        // Reuse the single snapshot primitive (src/snapshot.rs) rather than
+        // Reuse the single snapshot primitive (crates/ds4-engine/src/snapshot.rs) rather than
         // hand-rolling the FFI: capture owns an engine buffer and frees it on
         // drop; we copy the payload out for the caller to persist. The token
         // transcript rides in the value so a restore reconstructs the exact
@@ -2868,7 +2875,8 @@ impl Engine for Ds4Session {
         let captured = t0.elapsed();
         let bytes = snap.as_bytes().len();
         let t1 = std::time::Instant::now();
-        let out = crate::kvcache::KVCache::new(snap.as_bytes().to_vec(), self.transcript.clone());
+        let out =
+            engine_api::kvcache::KVCache::new(snap.as_bytes().to_vec(), self.transcript.clone());
         let copied = t1.elapsed();
         // Capture is a full copy of the KV prefix out of the backend, so its
         // cost scales with the conversation, not with the turn. Anything that
@@ -2877,7 +2885,7 @@ impl Engine for Ds4Session {
         kv_debug(|| {
             format!(
                 "get_kv: {:.1} MB captured in {:.0} ms (+{:.0} ms to copy out)",
-                crate::session::to_mb(bytes as u64),
+                to_mb(bytes as u64),
                 captured.as_secs_f64() * 1e3,
                 copied.as_secs_f64() * 1e3,
             )
@@ -2885,7 +2893,7 @@ impl Engine for Ds4Session {
         Some(out)
     }
 
-    fn set_kv(&mut self, cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
+    fn set_kv(&mut self, cache: &engine_api::kvcache::KVCache) -> Result<(), EngineError> {
         let session = self.ensure_session()?;
         // Persisted bytes go through the non-owning restore path: the engine
         // copies from a transient struct and never frees it (snapshot.rs,
@@ -2897,7 +2905,7 @@ impl Engine for Ds4Session {
         kv_debug(|| {
             format!(
                 "set_kv: {:.1} MB restored in {:.0} ms",
-                crate::session::to_mb(cache.kv().len() as u64),
+                to_mb(cache.kv().len() as u64),
                 t0.elapsed().as_secs_f64() * 1e3,
             )
         });
@@ -2964,7 +2972,7 @@ impl Engine for Ds4Session {
     fn vision_encode_file(
         &mut self,
         path: &str,
-    ) -> Result<crate::engine::VisionEmbedding, EngineError> {
+    ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
         let c_path =
             CString::new(path).map_err(|_| EngineError::new("image path contains a NUL byte"))?;
         let mut emb = ffi::Ds4VisionEmbedding::default();
@@ -3016,7 +3024,7 @@ impl Engine for Ds4Session {
             unsafe { ffi::ds4_vision_embedding_free(&raw mut emb) };
             Vec::new()
         };
-        Ok(crate::engine::VisionEmbedding {
+        Ok(engine_api::engine::VisionEmbedding {
             data,
             token_count,
             layout,
@@ -3030,7 +3038,7 @@ impl Engine for Ds4Session {
         })
     }
 
-    fn set_pending_images(&mut self, images: Vec<(String, crate::engine::VisionImage)>) {
+    fn set_pending_images(&mut self, images: Vec<(String, engine_api::engine::VisionImage)>) {
         self.pending_images = images;
     }
 
@@ -3043,8 +3051,8 @@ impl Engine for Ds4Session {
     fn decide(
         &mut self,
         state: &str,
-        question: &crate::decide::Question,
-    ) -> Result<crate::decide::RawVerdict, EngineError> {
+        question: &engine_api::decide::Question,
+    ) -> Result<engine_api::decide::RawVerdict, EngineError> {
         if self.decide_letters.is_empty() {
             return Err(EngineError::unsupported());
         }
@@ -3102,9 +3110,9 @@ impl Engine for Ds4Session {
             );
         }
 
-        Ok(crate::decide::score(
+        Ok(engine_api::decide::score(
             &logprobs,
-            crate::decide::DEFAULT_ABSTAIN_FLOOR,
+            engine_api::decide::DEFAULT_ABSTAIN_FLOOR,
             letter_mass,
         ))
     }
@@ -3138,11 +3146,11 @@ struct GenState {
     generated: i32,
     max_tokens: i32,
     /// Which bound set `max_tokens`, for [`GenerationStats::limit`].
-    bound: crate::engine::GenLimit,
+    bound: engine_api::engine::GenLimit,
     reply_tokens: Vec<i32>,
     reply_text: String,
     /// Cross-token UTF-8 carry — see [`Ds4Model::token_bytes`].
-    utf8: crate::engine::Utf8Stream,
+    utf8: engine_api::engine::Utf8Stream,
     start: std::time::Instant,
     /// Token count and instant at which this pass crossed the warmup, for the
     /// steady decode rate. `None` until it does.
@@ -3174,7 +3182,7 @@ impl Ds4HostSession {
 
     /// Unwraps the session, discarding any slicing state. Used to hand a live
     /// session back to its owner after it has been lent to a
-    /// [`SliceRunner`](crate::slice::SliceRunner).
+    /// `SliceRunner`.
     #[must_use]
     pub fn into_session(self) -> Ds4Session {
         self.inner
@@ -3244,7 +3252,7 @@ impl Ds4HostSession {
         let ctx = unsafe { ffi::ds4_session_ctx(session) };
         let pos = unsafe { ffi::ds4_session_pos(session) };
         let (max_tokens, bound) =
-            crate::engine::pass_budget(opts.n_predict, ctx - pos, opts.ctx_reserve);
+            engine_api::engine::pass_budget(opts.n_predict, ctx - pos, opts.ctx_reserve);
         // SAFETY: engine valid.
         let eos = unsafe { ffi::ds4_token_eos(self.inner.model.engine) };
         Ok(Ok(GenState {
@@ -3260,7 +3268,7 @@ impl Ds4HostSession {
             bound,
             reply_tokens: Vec::new(),
             reply_text: String::new(),
-            utf8: crate::engine::Utf8Stream::default(),
+            utf8: engine_api::engine::Utf8Stream::default(),
             start: std::time::Instant::now(),
             steady_mark: None,
         }))
@@ -3297,10 +3305,15 @@ impl Ds4HostSession {
             steady_tps: steady_rate(st.steady_mark, st.generated),
             ctx_used,
             interrupted,
-            limit: crate::engine::pass_limit(st.generated, st.max_tokens, st.bound, interrupted),
+            limit: engine_api::engine::pass_limit(
+                st.generated,
+                st.max_tokens,
+                st.bound,
+                interrupted,
+            ),
             usage: None,
             // The host-session path does not drive the speculative entry point.
-            spec: crate::engine::SpecStats::default(),
+            spec: engine_api::engine::SpecStats::default(),
             prefill_tokens: 0,
             prefill_secs: 0.0,
         }
@@ -3347,7 +3360,7 @@ impl HostSession for Ds4HostSession {
                 return Ok(None);
             }
             if st.steady_mark.is_none()
-                && st.start.elapsed().as_secs_f64() >= crate::engine::STEADY_WARMUP_SECS
+                && st.start.elapsed().as_secs_f64() >= engine_api::engine::STEADY_WARMUP_SECS
             {
                 st.steady_mark = Some((std::time::Instant::now(), st.generated));
             }
@@ -3377,8 +3390,8 @@ impl HostSession for Ds4HostSession {
             }
             let text = st.utf8.push(self.inner.model.token_bytes(token));
             st.reply_tokens.push(token);
-            // Feeds the status bar's expert-routing glyph; see `crate::experts`.
-            crate::status::note_routed_token(token);
+            // Feeds the status bar's expert-routing glyph, through the hook the agent registers.
+            engine_api::hooks::note_routed_token(token);
             if !text.is_empty() {
                 st.reply_text.push_str(&text);
                 sink(EngineEvent::Text(text));
@@ -3477,7 +3490,7 @@ impl Drop for Ds4TokensGuard {
 /// Upstream now ships those n-grams inside the Qwen GGUF itself and deleted the
 /// field from `ds4_engine_options`, so every family Qwen included fills the one
 /// drafter slot or none.
-fn mtp_companion(family: crate::gguf::ModelFamily, companion: Option<&Path>) -> Option<&Path> {
+fn mtp_companion(family: engine_api::gguf::ModelFamily, companion: Option<&Path>) -> Option<&Path> {
     if let Some(c) = companion {
         warn_on_companion_mismatch(family, c);
     }
@@ -3494,14 +3507,14 @@ fn mtp_companion(family: crate::gguf::ModelFamily, companion: Option<&Path>) -> 
 /// A warning rather than an error: the check is a heuristic on a metadata
 /// string, and the engine's own validation is the authority. It must never be
 /// what stops a load the engine would have accepted.
-fn warn_on_companion_mismatch(family: crate::gguf::ModelFamily, companion: &Path) {
-    let Some(arch) = crate::gguf::architecture(companion) else {
+fn warn_on_companion_mismatch(family: engine_api::gguf::ModelFamily, companion: &Path) {
+    let Some(arch) = engine_api::gguf::architecture(companion) else {
         return;
     };
     // DSpark, pipeline execution and non-Metal backends are not implemented
     // for V4.1 (`refs/ds4/docs/MODELS.md`, as of commit bd66c40) — there is no
     // V4.1 drafter architecture to name, real or invented.
-    if family == crate::gguf::ModelFamily::Ds41 {
+    if family == engine_api::gguf::ModelFamily::Ds41 {
         eprintln!(
             "warning: --mtp {} was given, but DSpark speculative decoding is not implemented for DeepSeek V4.1 Flash",
             companion.display()
@@ -3509,13 +3522,15 @@ fn warn_on_companion_mismatch(family: crate::gguf::ModelFamily, companion: &Path
         return;
     }
     let expected = match family {
-        crate::gguf::ModelFamily::Qwen => "qwen4-exp-ple",
-        crate::gguf::ModelFamily::Ds4 | crate::gguf::ModelFamily::Ds41 => "deepseek4-dspark",
+        engine_api::gguf::ModelFamily::Qwen => "qwen4-exp-ple",
+        engine_api::gguf::ModelFamily::Ds4 | engine_api::gguf::ModelFamily::Ds41 => {
+            "deepseek4-dspark"
+        }
         // Gemma and Flint never open on this engine and have no drafter to
         // compare to.
-        crate::gguf::ModelFamily::Gemma
-        | crate::gguf::ModelFamily::Flint
-        | crate::gguf::ModelFamily::Inkling => return,
+        engine_api::gguf::ModelFamily::Gemma
+        | engine_api::gguf::ModelFamily::Flint
+        | engine_api::gguf::ModelFamily::Inkling => return,
     };
     if arch != expected {
         eprintln!(
@@ -3602,6 +3617,237 @@ fn strip_legacy(bytes: &[u8]) -> &[u8] {
     }
 }
 
+/// Bodies of the three model-gated tests that need the root's system prompt
+/// (`sysprompt::build_system_prompt_parts`, which this crate cannot reach).
+/// Each runs from a same-named test in the root's `tests/ds4_engine_root.rs`,
+/// which builds the prompt and passes it in; the bodies stay here because they
+/// read this module's private state. Compiled only with the `test-support`
+/// feature, which the root turns on for its own tests.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod test_support {
+    /// The two fields of the root's `SystemPromptParts` the bodies read.
+    #[derive(Debug, Clone, Copy)]
+    pub struct PromptParts<'a> {
+        /// The whole system prompt text.
+        pub text: &'a str,
+        /// Byte length of its trusted prefix.
+        pub trusted_len: usize,
+    }
+
+    /// The backend the linked core was built for, which the bodies open on.
+    fn backend() -> local_inference_engine::ffi::Ds4Backend {
+        local_inference_engine::ffi::built_backend().expect("a ds4_engine build links a core")
+    }
+
+    // The trusted span of the system prompt must tokenize as *rendered chat*,
+    // so the literal `｜DSML｜` in its examples becomes the model's dedicated
+    // vocabulary token rather than a spelled-out BPE sequence. Asserted by
+    // detokenizing: exactly one token whose text is the whole marker.
+    //
+    // Requires a loaded model, so it is gated on `ds4_engine` and skips unless
+    // PLANK_TEST_MODEL points at a GGUF.
+    /// The body of the root integration test of the same name
+    /// (`tests/ds4_engine_root.rs`), which builds `parts` with the root's
+    /// `sysprompt::build_system_prompt_parts`. Returns at once unless
+    /// `PLANK_TEST_MODEL` names a GGUF.
+    ///
+    /// # Panics
+    ///
+    /// When an assertion fails or the model does not open.
+    pub fn trusted_system_prefix_emits_the_native_dsml_token(parts: &PromptParts<'_>) {
+        let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
+            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
+            return;
+        };
+        let tuning = engine_api::tuning::EngineTuning::default();
+        let engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
+
+        let marker = "｜DSML｜".as_bytes();
+        let count_marker_tokens = |toks: &[i32]| {
+            toks.iter()
+                .filter(|&&t| engine.model.token_bytes(t) == marker)
+                .count()
+        };
+
+        let split = engine.model.system_message_tokens(
+            None,
+            engine_api::engine::ThinkMode::Off,
+            parts.text,
+            parts.trusted_len,
+        );
+        let plain = engine.model.system_message_tokens(
+            None,
+            engine_api::engine::ThinkMode::Off,
+            parts.text,
+            0,
+        );
+
+        assert!(
+            count_marker_tokens(&split) > 0,
+            "the trusted span must yield native ｜DSML｜ tokens"
+        );
+        assert_eq!(
+            count_marker_tokens(&plain),
+            0,
+            "plain BPE spells the marker out; that is the bug this fixes"
+        );
+        eprintln!(
+            "system prompt: {} tokens split vs {} plain ({} native ｜DSML｜ tokens)",
+            split.len(),
+            plain.len(),
+            count_marker_tokens(&split)
+        );
+        // Collapsing each spelled-out marker into one token can only shorten it.
+        assert!(
+            split.len() < plain.len(),
+            "split={} plain={}",
+            split.len(),
+            plain.len()
+        );
+    }
+
+    // A session interrupted *mid-thinking* and resumed must reuse its whole KV.
+    //
+    // The interrupted assistant span is left with an unclosed `<think>` (the
+    // turn did not continue, so no `</think>` is appended), and on resume that
+    // span is retokenized from text rather than replayed from sampled ids. If
+    // the retokenization diverges by one token, the common-prefix probe stops
+    // there and the conversation silently re-prefills — the exact symptom
+    // reported against 2.7.9, where the exit path saved no payload at all.
+    //
+    // Requires a loaded model; skips unless PLANK_TEST_MODEL points at a GGUF.
+    /// The body of the root integration test of the same name
+    /// (`tests/ds4_engine_root.rs`), which builds `parts` with the root's
+    /// `sysprompt::build_system_prompt_parts`. Returns at once unless
+    /// `PLANK_TEST_MODEL` names a GGUF.
+    ///
+    /// # Panics
+    ///
+    /// When an assertion fails or the model does not open.
+    pub fn resume_mid_thinking_reuses_the_whole_kv(parts: &PromptParts<'_>) {
+        use engine_api::engine::{Engine, ThinkMode};
+        use local_inference_engine::ffi;
+
+        let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
+            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
+            return;
+        };
+        let tuning = engine_api::tuning::EngineTuning::default();
+        // The shape an interrupt mid-thinking leaves behind: the last assistant
+        // span opens `<think>` and never closes it.
+        let transcript = format!(
+            "[system]\n{}\n[user]\nrewrite the list\n[assistant]\n<think>Let me look at the \
+             current implementation before I change anything",
+            parts.text
+        );
+
+        // One model, two sessions: the second launch is modelled by a sibling
+        // session over the same weights, which is also what keeps this test from
+        // mmapping ~87 GB twice.
+        let weights = std::sync::Arc::new(
+            super::Ds4Model::open(&model, backend(), 8192, 0, 100, &tuning).unwrap(),
+        );
+        let mut a = super::Ds4Session::from_model(std::sync::Arc::clone(&weights));
+        a.set_trusted_system_prefix(parts.trusted_len);
+
+        // Prefill the transcript, then snapshot as the exit path does.
+        let toks = a.build_prompt(&transcript, ThinkMode::Medium, false);
+        let prompt_len = toks.len();
+        let session = a.ensure_session().unwrap();
+        let mut err = [0_i8; 512];
+        let rc =
+            unsafe { ffi::ds4_session_sync(session, toks.as_ptr(), err.as_mut_ptr(), err.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "prefill failed: {}",
+            super::cstr_message(&err, "sync")
+        );
+        let cache = a.get_kv().expect("KV snapshot");
+
+        // A fresh launch restores it and rebuilds the same prompt.
+        let mut b = super::Ds4Session::from_model(std::sync::Arc::clone(&weights));
+        b.set_trusted_system_prefix(parts.trusted_len);
+        b.set_kv(&cache).expect("KV restore");
+
+        let toks2 = b.build_prompt(&transcript, ThinkMode::Medium, false);
+        assert_eq!(
+            toks2.as_slice(),
+            toks.as_slice(),
+            "the resumed prompt must retokenize to the same ids"
+        );
+        let session_b = b.ensure_session().unwrap();
+        let common = unsafe { ffi::ds4_session_common_prefix(session_b, toks2.as_ptr()) };
+        eprintln!("restored: {common}/{prompt_len} tokens reused");
+        assert_eq!(
+            common, prompt_len,
+            "resume must reuse the whole KV: {common}/{prompt_len} tokens matched"
+        );
+
+        // Control: without the restore the same prompt reuses nothing, so the
+        // assertion above is measuring the payload and not something incidental.
+        let mut c = super::Ds4Session::from_model(std::sync::Arc::clone(&weights));
+        c.set_trusted_system_prefix(parts.trusted_len);
+        let toks3 = c.build_prompt(&transcript, ThinkMode::Medium, false);
+        let session_c = c.ensure_session().unwrap();
+        let cold = unsafe { ffi::ds4_session_common_prefix(session_c, toks3.as_ptr()) };
+        eprintln!("cold:     {cold}/{prompt_len} tokens reused");
+        assert_eq!(cold, 0, "a session with no payload starts cold");
+    }
+
+    // The warm walk and the per-turn reconcile both tokenize the system prompt.
+    // If they ever disagree the KV common-prefix probe stops right after it and
+    // every turn re-prefills the whole conversation, silently.
+    /// The body of the root integration test of the same name
+    /// (`tests/ds4_engine_root.rs`), which builds `parts` with the root's
+    /// `sysprompt::build_system_prompt_parts`. Returns at once unless
+    /// `PLANK_TEST_MODEL` names a GGUF.
+    ///
+    /// # Panics
+    ///
+    /// When an assertion fails or the model does not open.
+    pub fn warm_and_reconcile_tokenize_the_system_prompt_identically(parts: &PromptParts<'_>) {
+        let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
+            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
+            return;
+        };
+        // Streaming keeps a >RAM model (V4.1 Q2) openable; this test only tokenizes.
+        let tuning = engine_api::tuning::EngineTuning {
+            ssd_streaming: true,
+            ..engine_api::tuning::EngineTuning::default()
+        };
+        let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
+        let rendered = format!("[system]\n{}\n", parts.text);
+
+        for think in [
+            engine_api::engine::ThinkMode::Off,
+            engine_api::engine::ThinkMode::Medium,
+            engine_api::engine::ThinkMode::Low,
+        ] {
+            use engine_api::engine::Engine;
+            engine.set_trusted_system_prefix(parts.trusted_len);
+            engine.set_think_mode(think);
+            let warm = engine
+                .model
+                .build_system_tokens(parts.text, parts.trusted_len, think)
+                .to_vec();
+            // The split warm walk the tiers actually run: trusted half, then the
+            // tail as its own system message (`warm_append_system`).
+            let (trusted, tail) = parts.text.split_at(parts.trusted_len);
+            engine.warm_reset(trusted).unwrap();
+            engine.warm_append_system(tail).unwrap();
+            let split = engine.warm_tokens.to_vec();
+            // What `reconcile` builds for the first (system) section.
+            engine.transcript = super::TokenTranscript::new();
+            engine.reconcile(&rendered);
+            let turn = engine.transcript.tokens().to_vec();
+            assert_eq!(warm, turn, "{think:?}");
+            assert_eq!(split, turn, "{think:?} split");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3613,8 +3859,8 @@ mod tests {
     /// The backend the linked core was built for, which the model-gated
     /// tests below open on.
     #[cfg(ds4_engine)]
-    fn backend() -> crate::ffi::Ds4Backend {
-        crate::ffi::built_backend().expect("a ds4_engine build links a core")
+    fn backend() -> local_inference_engine::ffi::Ds4Backend {
+        local_inference_engine::ffi::built_backend().expect("a ds4_engine build links a core")
     }
 
     #[test]
@@ -3794,9 +4040,9 @@ mod tests {
     fn the_companion_always_fills_the_drafter_slot() {
         let c = std::path::Path::new("/models/dspark.gguf");
         for family in [
-            crate::gguf::ModelFamily::Ds4,
-            crate::gguf::ModelFamily::Ds41,
-            crate::gguf::ModelFamily::Qwen,
+            engine_api::gguf::ModelFamily::Ds4,
+            engine_api::gguf::ModelFamily::Ds41,
+            engine_api::gguf::ModelFamily::Qwen,
         ] {
             assert_eq!(super::mtp_companion(family, None), None);
             assert_eq!(super::mtp_companion(family, Some(c)), Some(c));
@@ -3854,7 +4100,7 @@ mod tests {
         // then one reply (think, ntok=2, 2×i32, text_len, text), then raw KV.
         let kv = b"raw-engine-kv-bytes";
         let mut legacy = Vec::new();
-        legacy.extend_from_slice(crate::ds4tokens::LEGACY_REPLIES_MAGIC);
+        legacy.extend_from_slice(engine_api::ds4tokens::LEGACY_REPLIES_MAGIC);
         legacy.extend_from_slice(&1u32.to_le_bytes()); // count
         legacy.push(1u8); // think
         legacy.extend_from_slice(&2u32.to_le_bytes()); // ntok
@@ -3878,7 +4124,7 @@ mod tests {
     /// key is what `parse_sections` will produce from the merged message.
     #[test]
     fn a_resumed_reply_extends_one_assistant_span() {
-        use crate::ds4tokens::{SectionKey, SpanRole, TokenTranscript};
+        use engine_api::ds4tokens::{SectionKey, SpanRole, TokenTranscript};
 
         // The suspended pass records its partial, raw (trailing newline and
         // all), then the resumed pass records the continuation.
@@ -3914,207 +4160,17 @@ mod tests {
     // Requires a loaded model, so it is gated on `ds4_engine` and skips unless
     // PLANK_TEST_MODEL points at a GGUF. It will only run on a Metal box with
     // the `refs/ds4` submodule built.
-    // The trusted span of the system prompt must tokenize as *rendered chat*,
-    // so the literal `｜DSML｜` in its examples becomes the model's dedicated
-    // vocabulary token rather than a spelled-out BPE sequence. Asserted by
-    // detokenizing: exactly one token whose text is the whole marker.
-    //
-    // Requires a loaded model, so it is gated on `ds4_engine` and skips unless
-    // PLANK_TEST_MODEL points at a GGUF.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn trusted_system_prefix_emits_the_native_dsml_token() {
-        let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
-        let parts = crate::sysprompt::build_system_prompt_parts("", &[]);
-
-        let marker = "｜DSML｜".as_bytes();
-        let count_marker_tokens = |toks: &[i32]| {
-            toks.iter()
-                .filter(|&&t| engine.model.token_bytes(t) == marker)
-                .count()
-        };
-
-        let split = engine.model.system_message_tokens(
-            None,
-            crate::engine::ThinkMode::Off,
-            &parts.text,
-            parts.trusted_len,
-        );
-        let plain =
-            engine
-                .model
-                .system_message_tokens(None, crate::engine::ThinkMode::Off, &parts.text, 0);
-
-        assert!(
-            count_marker_tokens(&split) > 0,
-            "the trusted span must yield native ｜DSML｜ tokens"
-        );
-        assert_eq!(
-            count_marker_tokens(&plain),
-            0,
-            "plain BPE spells the marker out; that is the bug this fixes"
-        );
-        eprintln!(
-            "system prompt: {} tokens split vs {} plain ({} native ｜DSML｜ tokens)",
-            split.len(),
-            plain.len(),
-            count_marker_tokens(&split)
-        );
-        // Collapsing each spelled-out marker into one token can only shorten it.
-        assert!(
-            split.len() < plain.len(),
-            "split={} plain={}",
-            split.len(),
-            plain.len()
-        );
-    }
-
-    // A session interrupted *mid-thinking* and resumed must reuse its whole KV.
-    //
-    // The interrupted assistant span is left with an unclosed `<think>` (the
-    // turn did not continue, so no `</think>` is appended), and on resume that
-    // span is retokenized from text rather than replayed from sampled ids. If
-    // the retokenization diverges by one token, the common-prefix probe stops
-    // there and the conversation silently re-prefills — the exact symptom
-    // reported against 2.7.9, where the exit path saved no payload at all.
-    //
-    // Requires a loaded model; skips unless PLANK_TEST_MODEL points at a GGUF.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn resume_mid_thinking_reuses_the_whole_kv() {
-        use crate::engine::{Engine, ThinkMode};
-        use crate::ffi;
-
-        let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let parts = crate::sysprompt::build_system_prompt_parts("", &[]);
-        // The shape an interrupt mid-thinking leaves behind: the last assistant
-        // span opens `<think>` and never closes it.
-        let transcript = format!(
-            "[system]\n{}\n[user]\nrewrite the list\n[assistant]\n<think>Let me look at the \
-             current implementation before I change anything",
-            parts.text
-        );
-
-        // One model, two sessions: the second launch is modelled by a sibling
-        // session over the same weights, which is also what keeps this test from
-        // mmapping ~87 GB twice.
-        let weights = std::sync::Arc::new(
-            super::Ds4Model::open(&model, backend(), 8192, 0, 100, &tuning).unwrap(),
-        );
-        let mut a = super::Ds4Session::from_model(std::sync::Arc::clone(&weights));
-        a.set_trusted_system_prefix(parts.trusted_len);
-
-        // Prefill the transcript, then snapshot as the exit path does.
-        let toks = a.build_prompt(&transcript, ThinkMode::Medium, false);
-        let prompt_len = toks.len();
-        let session = a.ensure_session().unwrap();
-        let mut err = [0_i8; 512];
-        let rc =
-            unsafe { ffi::ds4_session_sync(session, toks.as_ptr(), err.as_mut_ptr(), err.len()) };
-        assert_eq!(
-            rc,
-            0,
-            "prefill failed: {}",
-            super::cstr_message(&err, "sync")
-        );
-        let cache = a.get_kv().expect("KV snapshot");
-
-        // A fresh launch restores it and rebuilds the same prompt.
-        let mut b = super::Ds4Session::from_model(std::sync::Arc::clone(&weights));
-        b.set_trusted_system_prefix(parts.trusted_len);
-        b.set_kv(&cache).expect("KV restore");
-
-        let toks2 = b.build_prompt(&transcript, ThinkMode::Medium, false);
-        assert_eq!(
-            toks2.as_slice(),
-            toks.as_slice(),
-            "the resumed prompt must retokenize to the same ids"
-        );
-        let session_b = b.ensure_session().unwrap();
-        let common = unsafe { ffi::ds4_session_common_prefix(session_b, toks2.as_ptr()) };
-        eprintln!("restored: {common}/{prompt_len} tokens reused");
-        assert_eq!(
-            common, prompt_len,
-            "resume must reuse the whole KV: {common}/{prompt_len} tokens matched"
-        );
-
-        // Control: without the restore the same prompt reuses nothing, so the
-        // assertion above is measuring the payload and not something incidental.
-        let mut c = super::Ds4Session::from_model(std::sync::Arc::clone(&weights));
-        c.set_trusted_system_prefix(parts.trusted_len);
-        let toks3 = c.build_prompt(&transcript, ThinkMode::Medium, false);
-        let session_c = c.ensure_session().unwrap();
-        let cold = unsafe { ffi::ds4_session_common_prefix(session_c, toks3.as_ptr()) };
-        eprintln!("cold:     {cold}/{prompt_len} tokens reused");
-        assert_eq!(cold, 0, "a session with no payload starts cold");
-    }
-
-    // The warm walk and the per-turn reconcile both tokenize the system prompt.
-    // If they ever disagree the KV common-prefix probe stops right after it and
-    // every turn re-prefills the whole conversation, silently.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn warm_and_reconcile_tokenize_the_system_prompt_identically() {
-        let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        // Streaming keeps a >RAM model (V4.1 Q2) openable; this test only tokenizes.
-        let tuning = crate::config::EngineTuning {
-            ssd_streaming: true,
-            ..crate::config::EngineTuning::default()
-        };
-        let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
-        let parts = crate::sysprompt::build_system_prompt_parts("Be terse.", &[]);
-        let rendered = format!("[system]\n{}\n", parts.text);
-
-        for think in [
-            crate::engine::ThinkMode::Off,
-            crate::engine::ThinkMode::Medium,
-            crate::engine::ThinkMode::Low,
-        ] {
-            use crate::engine::Engine;
-            engine.set_trusted_system_prefix(parts.trusted_len);
-            engine.set_think_mode(think);
-            let warm = engine
-                .model
-                .build_system_tokens(&parts.text, parts.trusted_len, think)
-                .to_vec();
-            // The split warm walk the tiers actually run: trusted half, then the
-            // tail as its own system message (`warm_append_system`).
-            let (trusted, tail) = parts.text.split_at(parts.trusted_len);
-            engine.warm_reset(trusted).unwrap();
-            engine.warm_append_system(tail).unwrap();
-            let split = engine.warm_tokens.to_vec();
-            // What `reconcile` builds for the first (system) section.
-            engine.transcript = super::TokenTranscript::new();
-            engine.reconcile(&rendered);
-            let turn = engine.transcript.tokens().to_vec();
-            assert_eq!(warm, turn, "{think:?}");
-            assert_eq!(split, turn, "{think:?} split");
-        }
-    }
-
     #[cfg(ds4_engine)]
     #[test]
     fn aside_snapshot_roundtrip_lossless() {
-        use crate::engine::{Engine, EngineEvent, GenerationOptions};
         use crate::snapshot::SessionSnapshot;
+        use engine_api::engine::{Engine, EngineEvent, GenerationOptions};
 
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
 
         let opts = GenerationOptions {
@@ -4130,7 +4186,7 @@ mod tests {
         // prefill, so the session always has a committed KV to snapshot.
         engine
             .generate(
-                crate::engine::Prompt::Flat(transcript),
+                engine_api::engine::Prompt::Flat(transcript),
                 &opts,
                 &|| false,
                 &|| false,
@@ -4169,105 +4225,6 @@ mod tests {
         );
     }
 
-    // Shared-engine attach proofs (design §10). Gated on `ds4_engine` + a real
-    // model; inspection-only where no Metal box is available. Verify a freshly
-    // attached session generates over the warm prefix, and that two sessions
-    // generate independent conversations without KV/output leakage.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn attach_restores_warm_prefix() {
-        use crate::host::{EngineHost, HostConfig};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let model = super::Ds4Model::open_shared(
-            &model_path,
-            backend(),
-            4096,
-            0,
-            100,
-            &tuning,
-            "you are a helpful assistant",
-        )
-        .unwrap();
-        let host = EngineHost::new(model, HostConfig::default());
-        let s = host.attach().unwrap();
-        // A freshly attached session should generate normally over the warm
-        // prefix; the runtime proof (prefill count ≈ suffix only) requires
-        // instrumenting prefill token counts on a Metal box.
-        let stats = s
-            .generate(
-                "[user]\nSay hi.\n",
-                &crate::engine::GenerationOptions {
-                    n_predict: 8,
-                    ..Default::default()
-                },
-                Arc::new(AtomicBool::new(false)),
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(stats.generated > 0);
-    }
-
-    // Per-client ctx sizing over the real engine (design §7, v2). Inspection-
-    // only without a model: a smaller requested ctx_size must be honored by
-    // `ds4_session_create`, surface in host status, and still generate.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn attach_sized_honors_smaller_ctx() {
-        use crate::host::{EngineHost, HostConfig};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let model = super::Ds4Model::open_shared(
-            &model_path,
-            backend(),
-            4096,
-            0,
-            100,
-            &tuning,
-            "you are a helpful assistant",
-        )
-        .unwrap();
-        let host = EngineHost::new(model, HostConfig::default());
-        let s = host.attach_sized(Some(1024)).unwrap();
-        // The session's configured ctx is surfaced in status as requested.
-        let mut sized = false;
-        for _ in 0..200 {
-            if host.status().sessions.iter().any(|a| a.ctx_size == 1024) {
-                sized = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert!(
-            sized,
-            "requested per-session ctx_size is honored + reported"
-        );
-        let stats = s
-            .generate(
-                "[user]\nSay hi.\n",
-                &crate::engine::GenerationOptions {
-                    n_predict: 8,
-                    ..Default::default()
-                },
-                Arc::new(AtomicBool::new(false)),
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(stats.generated > 0);
-    }
-
     /// Opens a bare `Ds4Session` (not host-wrapped) over `PLANK_TEST_MODEL`,
     /// for tests that call `Engine` methods directly on it.
     #[cfg(ds4_engine)]
@@ -4284,7 +4241,7 @@ mod tests {
         // 128 GiB box V4.1 refuses with "needs 155.55 GiB before the expert
         // cache; safe budget 107.52 GiB". Off by default because a model that
         // fits should not pay for streaming.
-        let tuning = crate::config::EngineTuning {
+        let tuning = engine_api::tuning::EngineTuning {
             mtp: false,
             ssd_streaming: std::env::var_os("PLANK_TEST_SSD_STREAMING").is_some(),
             ..Default::default()
@@ -4305,7 +4262,7 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn decide_answers_a_boolean_and_leaves_the_live_session_untouched() {
-        use crate::engine::Engine;
+        use engine_api::engine::Engine;
 
         let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
@@ -4322,9 +4279,9 @@ mod tests {
         e.warm_append(Some("Hello there.")).unwrap();
         e.warm_sync(&mut |_| {}).unwrap();
         // SAFETY: session was just synced above.
-        let before_pos = unsafe { crate::ffi::ds4_session_pos(e.raw_session()) };
+        let before_pos = unsafe { local_inference_engine::ffi::ds4_session_pos(e.raw_session()) };
 
-        let q = crate::decide::Question::boolean(
+        let q = engine_api::decide::Question::boolean(
             "Does the text above state a person's name? Answer yes or no.",
         );
         let out = e
@@ -4344,7 +4301,7 @@ mod tests {
         assert_eq!(out.index, 0, "expected yes; p was {}", out.p);
 
         // SAFETY: session is still valid.
-        let after_pos = unsafe { crate::ffi::ds4_session_pos(e.raw_session()) };
+        let after_pos = unsafe { local_inference_engine::ffi::ds4_session_pos(e.raw_session()) };
         assert_eq!(
             before_pos, after_pos,
             "a decision must not move the live session"
@@ -4354,7 +4311,7 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn two_separate_decide_calls_both_succeed_and_leave_position_unchanged() {
-        use crate::engine::Engine;
+        use engine_api::engine::Engine;
 
         let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
@@ -4369,7 +4326,7 @@ mod tests {
         e.warm_append(Some("Hello there.")).unwrap();
         e.warm_sync(&mut |_| {}).unwrap();
         // SAFETY: session was just synced above.
-        let before_pos = unsafe { crate::ffi::ds4_session_pos(e.raw_session()) };
+        let before_pos = unsafe { local_inference_engine::ffi::ds4_session_pos(e.raw_session()) };
 
         // Two separate `decide` calls on the same session — the single-question
         // API's replacement for the old rewind-between-questions batching,
@@ -4378,13 +4335,13 @@ mod tests {
         let travel = e
             .decide(
                 "I flew to Rome last week.",
-                &crate::decide::Question::boolean("Is the text about travel?"),
+                &engine_api::decide::Question::boolean("Is the text about travel?"),
             )
             .unwrap();
         let food = e
             .decide(
                 "I flew to Rome last week.",
-                &crate::decide::Question::boolean("Is the text about food?"),
+                &engine_api::decide::Question::boolean("Is the text about food?"),
             )
             .unwrap();
         assert!(travel.p.is_finite());
@@ -4401,141 +4358,10 @@ mod tests {
         );
 
         // SAFETY: session is still valid.
-        let after_pos = unsafe { crate::ffi::ds4_session_pos(e.raw_session()) };
+        let after_pos = unsafe { local_inference_engine::ffi::ds4_session_pos(e.raw_session()) };
         assert_eq!(
             before_pos, after_pos,
             "two decide calls in a row must not move the live session"
-        );
-    }
-
-    #[cfg(ds4_engine)]
-    #[test]
-    fn two_sessions_no_cross_contamination() {
-        use crate::host::{EngineHost, HostConfig};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let model = super::Ds4Model::open_shared(
-            &model_path,
-            backend(),
-            4096,
-            0,
-            100,
-            &tuning,
-            "you are a helpful assistant",
-        )
-        .unwrap();
-        let host = EngineHost::new(model, HostConfig::default());
-        let a = host.attach().unwrap();
-        let b = host.attach().unwrap();
-        let opts = crate::engine::GenerationOptions {
-            seed: 1,
-            n_predict: 16,
-            ..Default::default()
-        };
-        let mut out_a = String::new();
-        a.generate(
-            "[user]\nName a color.\n",
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let crate::engine::EngineEvent::Text(t) = e {
-                    out_a.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-        let mut out_b = String::new();
-        b.generate(
-            "[user]\nName a country.\n",
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let crate::engine::EngineEvent::Text(t) = e {
-                    out_b.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-        assert!(!out_a.is_empty() && !out_b.is_empty());
-    }
-
-    // Idle reclamation on real Metal (design §7): a session generates, goes idle
-    // past the threshold so its KV is snapshotted to disk and reclaimed, then
-    // restores transparently on the next request and keeps its context.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn idle_reclaim_restores_on_metal() {
-        use crate::host::{EngineHost, HostConfig};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
-
-        let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let model = super::Ds4Model::open_shared(
-            &model_path,
-            backend(),
-            4096,
-            0,
-            100,
-            &tuning,
-            "you are a helpful assistant",
-        )
-        .unwrap();
-        let host = EngineHost::new(
-            model,
-            HostConfig {
-                max_sessions: 2,
-                slice_tokens: crate::host::DEFAULT_SLICE_TOKENS,
-                idle_reclaim: Some(Duration::from_millis(200)),
-                ..HostConfig::default()
-            },
-        );
-        let s = host.attach().unwrap();
-        let opts = crate::engine::GenerationOptions {
-            n_predict: 8,
-            ..Default::default()
-        };
-        s.generate(
-            "[user]\nSay hi.\n",
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |_| {},
-        )
-        .unwrap();
-
-        // Wait for the scheduler to reclaim the idle session to disk.
-        let reclaimed = (0..500).any(|_| {
-            if host.status().sessions.iter().any(|x| x.reclaimed) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            false
-        });
-        assert!(reclaimed, "idle session must be reclaimed to disk");
-
-        // Next request restores the persisted KV and generates normally.
-        let stats = s
-            .generate(
-                "[user]\nSay bye.\n",
-                &opts,
-                Arc::new(AtomicBool::new(false)),
-                &mut |_| {},
-            )
-            .unwrap();
-        assert!(stats.generated > 0, "restored session generates normally");
-        assert!(
-            host.status().sessions.iter().all(|x| !x.reclaimed),
-            "session is resident again after restore"
         );
     }
 
@@ -4553,7 +4379,7 @@ mod tests {
     fn gen_capture_prefill(
         engine: &mut super::Ds4Session,
         transcript: &str,
-        opts: &crate::engine::GenerationOptions,
+        opts: &engine_api::engine::GenerationOptions,
     ) -> i32 {
         gen_capture_reply(engine, transcript, opts).0
     }
@@ -4565,9 +4391,9 @@ mod tests {
     fn gen_capture_reply(
         engine: &mut super::Ds4Session,
         transcript: &str,
-        opts: &crate::engine::GenerationOptions,
+        opts: &engine_api::engine::GenerationOptions,
     ) -> (i32, String) {
-        use crate::engine::{Engine, EngineEvent, Prompt};
+        use engine_api::engine::{Engine, EngineEvent, Prompt};
         let mut remaining: Option<i32> = None;
         let mut reply = String::new();
         engine
@@ -4610,12 +4436,12 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn rollback_checkpoint_zero_reprefill() {
-        use crate::engine::{Engine, GenerationOptions};
+        use engine_api::engine::{Engine, GenerationOptions};
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 42,
@@ -4689,12 +4515,12 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn switch_payload_resume_suffix_only() {
-        use crate::engine::{Engine, GenerationOptions};
+        use engine_api::engine::{Engine, GenerationOptions};
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let opts = GenerationOptions {
             seed: 42,
             n_predict: 16,
@@ -4762,12 +4588,12 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn a_pressure_yield_resumes_to_the_same_continuation() {
-        use crate::engine::{Engine, GenerationOptions};
+        use engine_api::engine::{Engine, GenerationOptions};
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let opts = GenerationOptions {
             seed: 42,
             n_predict: 16,
@@ -4831,189 +4657,6 @@ mod tests {
         );
     }
 
-    // Session cloning on real Metal (docs/SESSION-CLONE-DESIGN.md §5.2). These
-    // are the tests that actually decide whether cloning is sound: everything
-    // below `EngineHost::attach_clone` is a no-op on `EchoEngine`, so the
-    // host-level tests in `host.rs` prove only the plumbing.
-    //
-    // None of this runs in CI. It compiles there behind `cfg(ds4_engine)` and
-    // skips without `PLANK_TEST_MODEL`, so a green CI run is not evidence.
-    // Run locally on macOS with a GGUF before trusting the primitive.
-
-    /// P1 + P2 — capture is non-destructive and the clone is faithful. The
-    /// source keeps generating normally after being cloned, and the clone
-    /// starts from the source's cursor rather than an empty one.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn clone_carries_source_transcript_and_spares_source() {
-        use crate::engine::{EngineEvent, GenerationOptions};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let Some(host) = clone_test_host(2) else {
-            return;
-        };
-        let a = host.attach().unwrap();
-        let opts = GenerationOptions {
-            seed: 3,
-            n_predict: 12,
-            ..GenerationOptions::default()
-        };
-        let mut reply = String::new();
-        a.generate(
-            "[user]\nName a fruit.\n",
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let EngineEvent::Text(t) = e {
-                    reply.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-        assert!(!reply.is_empty(), "the source generates before the clone");
-
-        let b = host.attach_clone(&a).unwrap();
-
-        // Read both cursors from the *same* status snapshot: the scheduler
-        // publishes after replying, so comparing across two reads races it.
-        let st = poll_host(&host, |s| (s.live_sessions == 2).then(|| s.clone()))
-            .expect("the clone attaches alongside A");
-        let (source, cloned) = (
-            st.sessions.first().expect("A has the older id"),
-            st.sessions.last().expect("the clone has the newer id"),
-        );
-        assert!(source.ctx_tokens > 0, "A holds a real cursor to clone from");
-        assert_eq!(
-            cloned.ctx_tokens, source.ctx_tokens,
-            "the clone holds A's cursor, not a fresh one"
-        );
-        assert_eq!(
-            cloned.ctx_size, source.ctx_size,
-            "the clone inherits A's context window"
-        );
-
-        // P1: A is undamaged by the capture and keeps generating.
-        let mut after = String::new();
-        a.generate(
-            &format!("[user]\nName a fruit.\n[assistant]\n{reply}\n[user]\nName a planet.\n"),
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let EngineEvent::Text(t) = e {
-                    after.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-        assert!(!after.is_empty(), "A survives being cloned");
-        drop(b);
-    }
-
-    /// P3 — the headline. A clone must continue from the source's KV, not
-    /// re-prefill it.
-    ///
-    /// The measurement is `PrefillProgress::total`: the tokens *this pass* has
-    /// to evaluate, cached prefix excluded. Reuse therefore shows up as a small
-    /// total, and the proof is a direct comparison — the clone and a cold
-    /// sibling are given the identical continuation, and the clone must
-    /// evaluate far fewer tokens. (`done` cannot serve here: it is rebased to
-    /// the cached prefix and starts at 0 by construction.)
-    ///
-    /// This test also records what the capture cost. Correctness is not enough:
-    /// §8 flags capture latency as the risk that decides whether cloning is
-    /// usable interactively, and `HostStatus::last_capture` is where that lands.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn clone_avoids_cold_reprefill() {
-        use crate::engine::{EngineEvent, GenerationOptions};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let Some(host) = clone_test_host(3) else {
-            return;
-        };
-        let a = host.attach().unwrap();
-        let opts = GenerationOptions {
-            seed: 5,
-            n_predict: 12,
-            ..GenerationOptions::default()
-        };
-
-        let mut reply = String::new();
-        a.generate(
-            "[user]\nName a fruit.\n",
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let EngineEvent::Text(t) = e {
-                    reply.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-        assert!(!reply.is_empty(), "the source generates before the clone");
-        let continuation =
-            format!("[user]\nName a fruit.\n[assistant]\n{reply}\n[user]\nName a planet.\n");
-
-        let b = host.attach_clone(&a).unwrap();
-        // `attach_clone` replies from the GPU thread before that thread
-        // republishes status, so poll rather than racing it.
-        let capture =
-            poll_host(&host, |s| s.last_capture).expect("cloning records what the capture cost");
-        eprintln!(
-            "clone capture: {} bytes in {:?}",
-            capture.bytes, capture.elapsed
-        );
-
-        let (stats, cloned_total) = prefill_total(&b, &continuation, &opts);
-        assert!(stats.generated > 0, "the clone generates normally");
-
-        // Control: a fresh session over the same warm system prompt, given the
-        // identical transcript. It has to evaluate the whole conversation.
-        let cold = host.attach().unwrap();
-        let (_, cold_total) = prefill_total(&cold, &continuation, &opts);
-
-        eprintln!("prefill totals: clone={cloned_total} cold={cold_total}");
-        assert!(
-            cold_total > 0,
-            "the control must prefill something for the comparison to mean anything"
-        );
-        assert!(
-            cloned_total < cold_total,
-            "the clone continued A's context instead of re-prefilling it \
-             (clone={cloned_total} < cold={cold_total})"
-        );
-    }
-
-    /// Runs one generation and reports its terminal stats plus the largest
-    /// prefill `total` seen — the tokens that pass had to evaluate.
-    #[cfg(ds4_engine)]
-    fn prefill_total(
-        session: &crate::host::SessionHandle,
-        transcript: &str,
-        opts: &crate::engine::GenerationOptions,
-    ) -> (crate::engine::GenerationStats, i32) {
-        use crate::engine::EngineEvent;
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let mut total = 0;
-        let stats = session
-            .generate(
-                transcript,
-                opts,
-                Arc::new(AtomicBool::new(false)),
-                &mut |e| {
-                    if let EngineEvent::Prefill(p) = e {
-                        total = total.max(p.total);
-                    }
-                },
-            )
-            .unwrap();
-        (stats, total)
-    }
-
     /// The local fork path, which is the one the interactive agent can actually
     /// use: no `EngineHost`, no scheduler thread, just a `Ds4Session` forking
     /// itself over its own `Arc<Ds4Model>`.
@@ -5025,12 +4668,12 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn fork_is_a_local_clone_without_a_host() {
-        use crate::engine::GenerationOptions;
+        use engine_api::engine::GenerationOptions;
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut a = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 21,
@@ -5100,14 +4743,14 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn forked_aside_reuses_the_main_prefix() {
-        use crate::engine::{Engine, EngineEvent, GenerationOptions};
+        use engine_api::engine::{Engine, EngineEvent, GenerationOptions};
         use std::fmt::Write as _;
 
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 41,
@@ -5159,12 +4802,12 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn multiplexed_aside_keeps_the_main_task_moving() {
-        use crate::engine::{AsideStream, Engine, EngineEvent, GenerationOptions};
+        use engine_api::engine::{AsideStream, Engine, EngineEvent, GenerationOptions};
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 81,
@@ -5239,8 +4882,8 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn forks_interleave_through_the_slice_runner() {
-        use crate::engine::{EngineEvent, GenerationOptions};
         use crate::slice::{JobId, SliceRunner};
+        use engine_api::engine::{EngineEvent, GenerationOptions};
         use std::collections::HashMap;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
@@ -5249,7 +4892,7 @@ mod tests {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 71,
@@ -5268,7 +4911,7 @@ mod tests {
             "What is the capital of Peru?",
         ];
         // The runner borrows, so the forks are owned here for its lifetime.
-        let mut forks: Vec<Box<dyn crate::host::HostSession>> = questions
+        let mut forks: Vec<Box<dyn engine_api::host::HostSession>> = questions
             .iter()
             .map(|_| engine.fork_sliceable().expect("a live session forks"))
             .collect();
@@ -5346,7 +4989,7 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn a_second_aside_still_reuses_the_prefix() {
-        use crate::engine::{Engine, EngineEvent, GenerationOptions};
+        use engine_api::engine::{Engine, EngineEvent, GenerationOptions};
         use std::cell::Cell;
         use std::fmt::Write as _;
 
@@ -5354,7 +4997,7 @@ mod tests {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 91,
@@ -5377,7 +5020,7 @@ mod tests {
             }
             engine
                 .generate(
-                    crate::engine::Prompt::Flat(&prompt),
+                    engine_api::engine::Prompt::Flat(&prompt),
                     &opts,
                     &|| seen.get() > 6,
                     &|| false,
@@ -5414,7 +5057,7 @@ mod tests {
         let assistant_spans = engine
             .transcript_spans()
             .iter()
-            .filter(|s| s.role == crate::ds4tokens::SpanRole::Assistant)
+            .filter(|s| s.role == engine_api::ds4tokens::SpanRole::Assistant)
             .count();
         assert_eq!(
             assistant_spans, 1,
@@ -5445,14 +5088,14 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn aside_during_a_frozen_pass_reuses_the_prefix() {
-        use crate::engine::{Engine, EngineEvent, GenerationOptions};
+        use engine_api::engine::{Engine, EngineEvent, GenerationOptions};
         use std::cell::Cell;
 
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let opts = GenerationOptions {
             seed: 61,
             n_predict: 64,
@@ -5476,7 +5119,7 @@ mod tests {
             let mut partial = String::new();
             engine
                 .generate(
-                    crate::engine::Prompt::Flat(base),
+                    engine_api::engine::Prompt::Flat(base),
                     &opts,
                     &|| freeze && seen.get() > 6,
                     &|| false,
@@ -5542,14 +5185,14 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn forked_aside_does_not_cost_the_resume_its_cache() {
-        use crate::engine::{Engine, EngineEvent, GenerationOptions};
+        use engine_api::engine::{Engine, EngineEvent, GenerationOptions};
         use std::cell::Cell;
 
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 51,
@@ -5566,7 +5209,7 @@ mod tests {
         let mut partial = String::new();
         engine
             .generate(
-                crate::engine::Prompt::Flat(base),
+                engine_api::engine::Prompt::Flat(base),
                 &opts,
                 &|| seen.get() > 6,
                 &|| false,
@@ -5626,12 +5269,12 @@ mod tests {
     #[cfg(ds4_engine)]
     #[test]
     fn forked_aside_leaves_the_main_session_clean() {
-        use crate::engine::{Engine, GenerationOptions};
+        use engine_api::engine::{Engine, GenerationOptions};
         let Some(model) = std::env::var_os("PLANK_TEST_MODEL") else {
             eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
             return;
         };
-        let tuning = crate::config::EngineTuning::default();
+        let tuning = engine_api::tuning::EngineTuning::default();
         let mut engine = super::Ds4Session::open(&model, backend(), 4096, 0, 100, &tuning).unwrap();
         let opts = GenerationOptions {
             seed: 31,
@@ -5651,7 +5294,7 @@ mod tests {
                 &opts,
                 &|| false,
                 &mut |e| {
-                    if let crate::engine::EngineEvent::Text(t) = e {
+                    if let engine_api::engine::EngineEvent::Text(t) = e {
                         aside_text.push_str(&t);
                     }
                 },
@@ -5685,219 +5328,6 @@ mod tests {
             remaining < cold,
             "the main session's KV survived the aside intact \
              (remaining={remaining} < cold={cold})"
-        );
-    }
-
-    /// P4 — the two sessions diverge without contaminating each other. B is
-    /// asked something A never saw; A's own continuation must not mention it,
-    /// and both must keep producing output.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn clone_diverges_independently() {
-        use crate::engine::{EngineEvent, GenerationOptions};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-
-        let Some(host) = clone_test_host(2) else {
-            return;
-        };
-        let a = host.attach().unwrap();
-        let opts = GenerationOptions {
-            seed: 11,
-            n_predict: 16,
-            ..GenerationOptions::default()
-        };
-        let shared = "[user]\nName a fruit.\n";
-        let mut reply = String::new();
-        a.generate(shared, &opts, Arc::new(AtomicBool::new(false)), &mut |e| {
-            if let EngineEvent::Text(t) = e {
-                reply.push_str(&t);
-            }
-        })
-        .unwrap();
-
-        let b = host.attach_clone(&a).unwrap();
-        let prefix = format!("{shared}[assistant]\n{reply}\n");
-
-        let mut out_b = String::new();
-        b.generate(
-            &format!("{prefix}[user]\nWhat is the capital of France?\n"),
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let EngineEvent::Text(t) = e {
-                    out_b.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-
-        let mut out_a = String::new();
-        a.generate(
-            &format!("{prefix}[user]\nName a planet.\n"),
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let EngineEvent::Text(t) = e {
-                    out_a.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-
-        assert!(!out_a.is_empty() && !out_b.is_empty());
-        assert!(
-            !out_a.to_lowercase().contains("paris"),
-            "B's aside must not leak into A's continuation: {out_a}"
-        );
-    }
-
-    /// Polls host status until `pick` yields a value, or the budget runs out.
-    /// Host commands reply from the GPU thread *before* it republishes status,
-    /// so a status read right after `attach_clone` races the publish.
-    #[cfg(ds4_engine)]
-    fn poll_host<T>(
-        host: &crate::host::EngineHost,
-        pick: impl Fn(&crate::host::HostStatus) -> Option<T>,
-    ) -> Option<T> {
-        for _ in 0..500 {
-            if let Some(v) = pick(&host.status()) {
-                return Some(v);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        None
-    }
-
-    /// Opens a shared model and host for the clone tests, or `None` when no
-    /// test model is configured. Metal-only; see the module note above.
-    #[cfg(ds4_engine)]
-    fn clone_test_host(max_sessions: usize) -> Option<crate::host::EngineHost> {
-        use crate::host::{EngineHost, HostConfig};
-
-        let model_path = std::env::var_os("PLANK_TEST_MODEL").or_else(|| {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            None
-        })?;
-        let tuning = crate::config::EngineTuning::default();
-        let model = super::Ds4Model::open_shared(
-            &model_path,
-            backend(),
-            4096,
-            0,
-            100,
-            &tuning,
-            "you are a helpful assistant",
-        )
-        .unwrap();
-        Some(EngineHost::new(
-            model,
-            HostConfig {
-                max_sessions,
-                slice_tokens: crate::host::DEFAULT_SLICE_TOKENS,
-                idle_reclaim: None,
-                ..HostConfig::default()
-            },
-        ))
-    }
-
-    // #28 — idle-reclaim restore keeps context without a cold re-prefill. Via
-    // the shared EngineHost: attach, generate (recording the system-prompt
-    // reuse baseline), force idle reclamation (KV snapshotted to disk + dropped)
-    // with a short idle window, then a follow-up *continuation* restores from
-    // disk. Proof: the first Prefill event's reused count exceeds the
-    // system-prompt baseline, i.e. the session's own context survived the
-    // reclaim and was not re-prefilled.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn idle_reclaim_restore_no_cold_reprefill() {
-        use crate::engine::{EngineEvent, GenerationOptions};
-        use crate::host::{EngineHost, HostConfig};
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
-
-        let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let tuning = crate::config::EngineTuning::default();
-        let model = super::Ds4Model::open_shared(
-            &model_path,
-            backend(),
-            4096,
-            0,
-            100,
-            &tuning,
-            "you are a helpful assistant",
-        )
-        .unwrap();
-        let host = EngineHost::new(
-            model,
-            HostConfig {
-                max_sessions: 2,
-                slice_tokens: crate::host::DEFAULT_SLICE_TOKENS,
-                idle_reclaim: Some(Duration::from_millis(150)),
-                ..HostConfig::default()
-            },
-        );
-        let s = host.attach().unwrap();
-        let opts = GenerationOptions {
-            seed: 7,
-            n_predict: 12,
-            ..GenerationOptions::default()
-        };
-
-        // First turn: just the reply. The reuse measurement comes later, from
-        // `total` — see the cold control below.
-        let mut reply1 = String::new();
-        s.generate(
-            "[user]\nName a fruit.\n",
-            &opts,
-            Arc::new(AtomicBool::new(false)),
-            &mut |e| {
-                if let EngineEvent::Text(t) = e {
-                    reply1.push_str(&t);
-                }
-            },
-        )
-        .unwrap();
-        assert!(!reply1.is_empty(), "first turn must produce a reply");
-
-        // Force reclamation to disk (short idle window; wait for the scheduler).
-        let reclaimed = (0..600).any(|_| {
-            if host.status().sessions.iter().any(|x| x.reclaimed) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-            false
-        });
-        assert!(reclaimed, "idle session must be reclaimed to disk");
-
-        // Follow-up continuation: after restore from disk, the reused prefix
-        // must reach past the system prompt into the prior turn + reply.
-        let transcript2 =
-            format!("[user]\nName a fruit.\n[assistant]\n{reply1}\n[user]\nName a planet.\n");
-        let (stats, restored_total) = prefill_total(&s, &transcript2, &opts);
-        assert!(stats.generated > 0, "restored session generates normally");
-
-        // Control: a fresh session over the same warm system prompt, given the
-        // identical transcript, has to evaluate the whole conversation.
-        let cold = host.attach().unwrap();
-        let (_, cold_total) = prefill_total(&cold, &transcript2, &opts);
-        assert!(
-            cold_total > 0,
-            "the control must prefill something for the comparison to mean anything"
-        );
-        assert!(
-            restored_total < cold_total,
-            "restore kept context beyond the system prompt: no cold re-prefill \
-             (restored={restored_total} < cold={cold_total})"
-        );
-        drop(cold);
-        assert!(
-            host.status().sessions.iter().all(|x| !x.reclaimed),
-            "session is resident again after restore"
         );
     }
 }
