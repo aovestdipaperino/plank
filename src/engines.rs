@@ -915,6 +915,60 @@ mod tests {
         assert_eq!(p.targets["aarch64-apple-darwin"].bytes, 10);
     }
 
+    /// The two entries one `ds4-plugin` binary is listed under, one per
+    /// dialect it serves, as the release job prints them. A fixture only: the
+    /// shipped `engines.json` gets them once a release exists.
+    fn ds4_plugins_json(targets: &str) -> String {
+        let entry = |id: &str| {
+            format!(
+                r#"{{"version":1,"binary":"ds4-plugin","syntax_id":"{id}","targets":{{{targets}}}}}"#
+            )
+        };
+        format!(
+            r#"{{"version":2,"plugins":{{"ds4-deepseek":{},"ds4-qwen":{}}}}}"#,
+            entry("dsml41"),
+            entry("qwen")
+        )
+    }
+
+    #[test]
+    fn the_two_ds4_plugin_entries_parse_and_share_one_binary() {
+        let target = format!(
+            r#""aarch64-apple-darwin":{{"url":"https://h/d","bytes":10,"sha256":"{}"}}"#,
+            sha('a')
+        );
+        let mut w = Vec::new();
+        let c = parse(&ds4_plugins_json(&target), Layer::Published, &mut w).unwrap();
+        assert!(w.is_empty(), "{w:?}");
+        for (name, id) in [("ds4-deepseek", "dsml41"), ("ds4-qwen", "qwen")] {
+            let p = &c.plugins[name];
+            assert_eq!((p.name.as_str(), p.version), (name, 1));
+            assert_eq!(
+                (p.binary.as_str(), p.syntax_id.as_str()),
+                ("ds4-plugin", id)
+            );
+            assert_eq!(p.targets["aarch64-apple-darwin"].sha256, sha('a'));
+            assert_eq!(p.targets.len(), 1, "{name}: one build, macOS arm64");
+        }
+        // A bad hash drops each entry, each with a warning naming it.
+        let bad = target.replace(&sha('a'), &"A".repeat(64));
+        let mut w = Vec::new();
+        let c = parse(&ds4_plugins_json(&bad), Layer::Published, &mut w).unwrap();
+        assert!(c.plugins.is_empty(), "{:?}", c.plugins);
+        for name in ["ds4-deepseek", "ds4-qwen"] {
+            assert!(w.iter().any(|m| m.contains(name)), "{name}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn the_shipped_catalog_lists_no_ds4_plugin_yet() {
+        let c = compiled();
+        assert!(
+            c.plugins.values().all(|p| p.binary != "ds4-plugin"),
+            "added with the real URL and hash once a release exists"
+        );
+    }
+
     #[test]
     fn a_plugin_with_a_bad_hash_is_dropped_with_a_warning() {
         for bad in ["A".repeat(64), "a".repeat(63)] {

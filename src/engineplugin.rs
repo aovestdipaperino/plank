@@ -750,6 +750,59 @@ mod tests {
         );
     }
 
+    /// The two catalog entries of the one `ds4-plugin` binary (a test
+    /// fixture; the shipped catalog has none until a release exists).
+    fn ds4_entry(name: &str, syntax_id: &str, data: &[u8]) -> PluginEntry {
+        PluginEntry {
+            name: name.to_string(),
+            syntax_id: syntax_id.to_string(),
+            binary: "ds4-plugin".to_string(),
+            ..entry(data, 1)
+        }
+    }
+
+    #[test]
+    fn the_two_ds4_entries_install_and_trust_apart_under_one_binary_name() {
+        assert!(valid_binary_name("ds4-plugin"));
+        let r = root("ds4-entries");
+        let data = b"ds4-plugin-bytes".to_vec();
+        let deepseek = ds4_entry("ds4-deepseek", "dsml41", &data);
+        let qwen = ds4_entry("ds4-qwen", "qwen", &data);
+        // Each entry has a build for this target, so either can be selected.
+        for e in [&deepseek, &qwen] {
+            assert!(e.targets.contains_key(current_target()), "{}", e.name);
+        }
+        for e in [&deepseek, &qwen] {
+            install_in(&r, e, &Fake(data.clone())).unwrap();
+        }
+        let leaf = if cfg!(windows) {
+            "ds4-plugin.exe"
+        } else {
+            "ds4-plugin"
+        };
+        assert_eq!(
+            binary_path_in(&r, &deepseek),
+            install_dir_in(&r, "ds4-deepseek").join(leaf)
+        );
+        assert_eq!(
+            binary_path_in(&r, &qwen),
+            install_dir_in(&r, "ds4-qwen").join(leaf)
+        );
+        // Trust is by entry name, even for identical bytes.
+        trust_in(&r, "ds4-deepseek", &sha(&data)).unwrap();
+        assert_eq!(
+            resolve_in(&r, &deepseek),
+            Launch::Ready(binary_path_in(&r, &deepseek))
+        );
+        assert_eq!(
+            resolve_in(&r, &qwen),
+            Launch::NeedsTrust {
+                sha256: sha(&data),
+                previously_trusted: None
+            }
+        );
+    }
+
     #[test]
     fn an_edited_binary_needs_install_not_ready() {
         let r = root("trustedit");
@@ -830,10 +883,7 @@ mod tests {
     fn the_question_names_plugin_hash_size_and_risk() {
         let e = entry(b"0123456789", 1);
         let q = trust_question(&e, &"ab".repeat(32), None);
-        assert!(
-            q.contains("flint") && q.contains("abababababab"),
-            "{q}"
-        );
+        assert!(q.contains("flint") && q.contains("abababababab"), "{q}");
         assert!(!q.contains("abababababab "), "{q}");
         assert!(q.contains("10 bytes") && q.contains("no sandbox"), "{q}");
         assert!(!q.contains("changed"));
