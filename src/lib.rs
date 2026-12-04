@@ -111,7 +111,8 @@ pub mod hooks;
 pub mod host;
 pub mod imagepaste;
 /// Inkling's memory budget, shared by the engine and the engine menu, so it
-/// is compiled in builds without the engine too.
+/// is compiled in builds without the engine too. The arithmetic is in
+/// `native-engine`; the compaction-dependent part stays here.
 pub(crate) mod inklingbudget;
 /// Inkling 2 behind [`engine::Engine`], over the native-Rust `inkling-engine`
 /// crate (Metal). On by default, like Gemma and Flint.

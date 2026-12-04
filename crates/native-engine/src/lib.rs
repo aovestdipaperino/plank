@@ -5,6 +5,9 @@
 //! two OS probes it needs ([`sys`]), outside the plank root crate so an
 //! engine plugin can link them without plank.
 
+/// Inkling's memory budget: pure arithmetic with no model or feature
+/// dependency, so the root's engine menu can use it in every build.
+pub mod inklingbudget;
 /// Flint behind [`engine_api::engine::Engine`], over the native-Rust
 /// `flint-engine` crate (candle on Metal).
 #[cfg(feature = "flint")]
