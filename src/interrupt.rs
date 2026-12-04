@@ -129,6 +129,10 @@ pub fn set_signal_keys(_on: bool) {}
 
 /// Installs the SIGINT handler; call once at startup.
 pub fn install() {
+    // Inkling's truncation replay polls the same flag, from inside the leaf
+    // crate that cannot name this module.
+    #[cfg(feature = "inkling")]
+    native_engine::inklingengine::set_interrupt_poll(pending);
     // SAFETY: handle_sigint only performs an atomic store, which is
     // async-signal-safe; libc::signal itself has no other preconditions.
     unsafe {

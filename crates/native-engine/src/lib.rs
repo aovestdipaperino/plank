@@ -16,6 +16,10 @@ pub mod flintengine;
 /// `gemma-engine` crate (candle on Metal).
 #[cfg(feature = "gemma")]
 pub mod gemmaengine;
+/// Inkling 2 behind [`engine_api::engine::Engine`], over the native-Rust
+/// `inkling-engine` crate (Metal).
+#[cfg(feature = "inkling")]
+pub mod inklingengine;
 /// A native-Rust model behind [`engine_api::engine::Engine`], generic over its
 /// family (Gemma, Flint and Inkling): the transcript reconcile, the KV and the
 /// warm walk.

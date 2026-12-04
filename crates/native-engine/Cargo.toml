@@ -15,7 +15,17 @@ default = []
 # With none, only `sys` builds, which the root's `platform` always needs.
 gemma = ["dep:gemma-engine", "gemma-engine/candle"]
 flint = ["dep:gemma-engine", "gemma-engine/candle", "dep:flint-engine", "flint-engine/candle"]
-inkling = ["dep:gemma-engine", "gemma-engine/candle"]
+inkling = [
+    "dep:gemma-engine",
+    "gemma-engine/candle",
+    "dep:flint-engine",
+    "flint-engine/candle",
+    "dep:inkling-engine",
+    "inkling-engine/candle",
+    "dep:trace-stream",
+    "dep:serde_json",
+    "dep:inkling-fast-engine",
+]
 # candle's CUDA backend: the adapter's device order offers CUDA when on.
 cuda = ["gemma", "gemma-engine/cuda"]
 # `NativeEngine::open_on_cpu` for the families' tests in the plank root,
@@ -26,12 +36,21 @@ test-support = []
 engine-api = { path = "../engine-api" }
 gemma-engine = { path = "../gemma-engine", optional = true }
 flint-engine = { path = "../flint-engine", optional = true }
+inkling-engine = { path = "../inkling-engine", optional = true }
+trace-stream = { path = "../trace-stream", optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 # The families' tests build tiny GGUFs and read the Flint template fixture.
 gemma-engine = { path = "../gemma-engine", features = ["testgguf"] }
 flint-engine = { path = "../flint-engine", features = ["testgguf"] }
+inkling-engine = { path = "../inkling-engine", features = ["testgguf"] }
+# Test runs must not append to the developer's real tool-call error log.
+trace-stream = { path = "../trace-stream", features = ["no-tool-error-log"] }
 serde_json = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+inkling-fast-engine = { path = "../inkling-fast-engine", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -1450,6 +1450,14 @@ pub fn flint_tools_prompt_for_tests(gpu_suspend: bool) -> String {
     build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Flint, gpu_suspend).0
 }
 
+/// The `PLANK_REGEN_FIXTURES` hook for `tests/inkling_engine_root.rs`: the
+/// Inkling tools prompt with no MCP, WASM or profile.
+#[doc(hidden)]
+#[must_use]
+pub fn inkling_tools_prompt_for_tests() -> String {
+    build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Inkling, false).0
+}
+
 /// One function as transformers' `tojson` filter writes it in Flint's chat
 /// template: `json.dumps(x, ensure_ascii=False)` with the default `", "` and
 /// `": "` separators, keys in the order `name`, `description`, `parameters`,
