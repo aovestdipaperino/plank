@@ -2102,7 +2102,7 @@ fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>>
     let managed = std::env::var("PLANK_ENGINE_PLUGINS")
         .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v));
     let env_plugin = std::env::var_os(DS4.env_var);
-    let explicit = env_plugin.as_ref().is_some_and(|v| !v.is_empty());
+    let explicit = explicit_plugin(env_plugin.as_deref());
     if !managed && !explicit {
         return None;
     }
@@ -2180,7 +2180,7 @@ fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>>
     };
     // The managed binary is re-verified before every start, the first
     // included; the one the user named is theirs.
-    let check = (!explicit).then(|| managed_check(home, entry));
+    let check = route_check(explicit, home, entry);
     Some(ds4_on_plugin(
         cfg,
         sel,
@@ -2338,9 +2338,11 @@ fn flint_engine_on_route(
     let resolved = entry
         .as_ref()
         .map(|e| plank::engineplugin::resolve_in(&home, e));
+    let env_plugin = std::env::var_os(FLINT.env_var);
+    let explicit = explicit_plugin(env_plugin.as_deref());
     match plank::pluginroute::route(
         &FLINT,
-        std::env::var_os(FLINT.env_var).as_deref(),
+        env_plugin.as_deref(),
         managed,
         ENGINE_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst),
         &std::env::args().skip(1).collect::<Vec<_>>(),
@@ -2348,10 +2350,18 @@ fn flint_engine_on_route(
         resolved,
         home_known,
     ) {
+        // The variable's binary is the user's; a plugin the managed
+        // resolver found ready is re-verified before every exec.
         Route::Plugin(plugin) => spawn_or_fall_back(
             &FLINT,
-            spawn_flint_plugin(cfg, sel, &model, &plugin, None),
-            std::env::var_os(FLINT.env_var).is_none_or(|v| v.is_empty()),
+            spawn_flint_plugin(
+                cfg,
+                sel,
+                &model,
+                &plugin,
+                route_check(explicit, home, entry),
+            ),
+            !explicit,
             || make_flint_engine(cfg, sel, model),
         ),
         Route::Ignored(plugin) => {
@@ -2533,6 +2543,25 @@ fn managed_check(
             |e| verify_managed_in(&home, e),
         )
     })
+}
+
+/// Whether `var` (a family's `PLANK_*_PLUGIN`) names a binary: set and not
+/// empty. Only then is a [`plank::pluginroute::Route::Plugin`] the user's own
+/// choice; otherwise it came from the managed resolver (`Launch::Ready`).
+fn explicit_plugin(var: Option<&std::ffi::OsStr>) -> bool {
+    var.is_some_and(|v| !v.is_empty())
+}
+
+/// The check a plugin start runs before every exec: none for the binary the
+/// user named (`explicit`), else the managed re-verification of `entry`
+/// under `home`, whether the plugin was installed just now or was already
+/// ready at launch.
+fn route_check(
+    explicit: bool,
+    home: std::path::PathBuf,
+    entry: Option<plank::engines::PluginEntry>,
+) -> Option<ManagedCheck> {
+    (!explicit).then(|| managed_check(home, entry))
 }
 
 /// [`ManagedCheck`]'s body: `Ok` only for an installed, intact, trusted
@@ -3355,6 +3384,27 @@ mod tests {
             std::fs::write(&path, b"plugin v2 bytes").unwrap();
             let err = verify_managed_in(&home, &entry).unwrap_err();
             assert!(err.contains("changed on disk"), "{err}");
+            let _ = std::fs::remove_dir_all(&home);
+        }
+
+        #[test]
+        fn a_ready_managed_plugin_is_checked_but_a_named_one_is_not() {
+            use std::ffi::OsStr;
+            assert!(!explicit_plugin(None));
+            assert!(!explicit_plugin(Some(OsStr::new(""))));
+            assert!(explicit_plugin(Some(OsStr::new("/x/flint-plugin"))));
+            let (home, entry) = trusted_home("route-check", b"plugin ready bytes");
+            // The managed resolver's `Launch::Ready`: re-verified before
+            // every exec, like a plugin installed at this launch.
+            let check = route_check(false, home.clone(), Some(entry.clone()))
+                .expect("a managed plugin gets the check");
+            assert!(check().is_ok());
+            let path = plank::engineplugin::binary_path_in(&home, &entry);
+            std::fs::write(&path, b"swapped bytes").unwrap();
+            let err = check().unwrap_err();
+            assert!(err.contains("changed on disk"), "{err}");
+            // `PLANK_FLINT_PLUGIN` named the binary: it is the user's.
+            assert!(route_check(true, home.clone(), Some(entry)).is_none());
             let _ = std::fs::remove_dir_all(&home);
         }
 
