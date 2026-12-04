@@ -3,7 +3,7 @@
 
 //! The ds4 C engine behind plank's [`Engine`](engine_api::engine::Engine) trait.
 //!
-//! [`ds4engine`] is present only under the `ds4_engine` cfg, which `build.rs`
+//! `ds4engine` is present only under the `ds4_engine` cfg, which `build.rs`
 //! sets when `local-inference-engine` compiled (or linked) the C core; without
 //! it (`PLANK_NO_DS4=1`, or no `refs/ds4`) the crate is an empty shell. plank
 //! re-exports the module as `plank::ds4engine`.

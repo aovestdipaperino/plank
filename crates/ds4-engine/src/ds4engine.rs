@@ -1353,7 +1353,7 @@ impl Ds4Session {
 
     /// Forks this session into a *sliceable* one: a [`HostSession`] carrying
     /// this session's KV and transcript, ready to hand to
-    /// [`SliceRunner`](crate::slice::SliceRunner).
+    /// `SliceRunner`.
     ///
     /// This is the bridge that lets a plain interactive `Ds4Session` fan out.
     /// [`fork`](Self::fork) gives a sibling that generates all-or-nothing;
@@ -3182,7 +3182,7 @@ impl Ds4HostSession {
 
     /// Unwraps the session, discarding any slicing state. Used to hand a live
     /// session back to its owner after it has been lent to a
-    /// [`SliceRunner`](crate::slice::SliceRunner).
+    /// `SliceRunner`.
     #[must_use]
     pub fn into_session(self) -> Ds4Session {
         self.inner
