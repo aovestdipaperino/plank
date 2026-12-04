@@ -57,6 +57,44 @@ fn the_echo_host_handshakes_and_counts_tokens() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The real host exits on `Shutdown` by itself: a respawning engine's drop
+/// returns well inside its kill bound with the process reaped, and so can
+/// release the GPU and be reopened.
+#[cfg(unix)]
+#[test]
+fn dropping_a_respawning_engine_lets_the_real_host_exit_and_reaps_it() {
+    let home = scratch_home("drop");
+    let pids = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (p, h) = (pids.clone(), home.clone());
+    let engine = PluginEngine::with_respawn(
+        Box::new(move || {
+            let mut cmd = Command::new(plank());
+            cmd.args(["--engine-host", "echo"])
+                .env("HOME", &h)
+                .env_remove("PLANK_ENGINE_HOST");
+            let link = plank::pluginengine::Link::from_command(cmd)?;
+            p.lock().unwrap().extend(link.pid());
+            Ok(link)
+        }),
+        ToolSyntax::Dsml41.id(),
+        Box::new(|_| {}),
+    )
+    .unwrap();
+    assert!(engine.can_release_gpu());
+    let pid = libc::pid_t::try_from(pids.lock().unwrap()[0]).unwrap();
+    let started = std::time::Instant::now();
+    drop(engine);
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "killed at the bound: {took:?}"
+    );
+    // SAFETY: signal 0 only checks that the pid exists.
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "host reaped");
+    assert_eq!(pids.lock().unwrap().len(), 1, "drop never respawns");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 /// Spawns `cmd`, failing after `limit` instead of hanging when the child
 /// never completes the handshake.
 fn spawn_within(cmd: Command, syntax: &'static str, limit: Duration) -> PluginEngine {
