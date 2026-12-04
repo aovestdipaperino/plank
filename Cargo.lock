@@ -1902,6 +1902,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ds4-plugin"
+version = "0.1.0"
+dependencies = [
+ "ds4-engine",
+ "engine-api",
+ "engine-host",
+ "local-inference-engine",
+ "serde_json",
+ "trace-stream",
+]
+
+[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
