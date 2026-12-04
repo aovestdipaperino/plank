@@ -1982,7 +1982,11 @@ fn route_native_with(
                     &launch_dir(),
                     resolved,
                 ) {
-                    FlintRoute::Plugin(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
+                    FlintRoute::Plugin(plugin) => flint_spawn_or_fall_back(
+                        spawn_flint_plugin(cfg, sel, &model, &plugin),
+                        !std::env::var_os("PLANK_FLINT_PLUGIN").is_some_and(|v| !v.is_empty()),
+                        || make_flint_engine(cfg, sel, model),
+                    ),
                     FlintRoute::Ignored(plugin) => {
                         eprintln!(
                             "plank: PLANK_FLINT_PLUGIN ignored: {} is not a file; running Flint in-process",
@@ -2009,13 +2013,10 @@ fn route_native_with(
                                     },
                                 )
                             });
-                        match ready {
-                            Ok(plugin) => spawn_flint_plugin(cfg, sel, &model, &plugin),
-                            Err(reason) => {
-                                eprintln!("{}", flint_plugin_fallback_line(&reason));
-                                make_flint_engine(cfg, sel, model)
-                            }
-                        }
+                        let spawned = ready.and_then(|p| spawn_flint_plugin(cfg, sel, &model, &p));
+                        flint_spawn_or_fall_back(spawned, true, || {
+                            make_flint_engine(cfg, sel, model)
+                        })
                     }
                     FlintRoute::Unavailable(reason) => {
                         eprintln!("{}", flint_plugin_fallback_line(&reason));
@@ -2230,6 +2231,24 @@ fn flint_route(
         Some(Launch::Ready(path)) => FlintRoute::Plugin(path),
         Some(Launch::NeedsInstall | Launch::NeedsTrust { .. }) => FlintRoute::Managed,
         None => FlintRoute::Unavailable("no flint plugin for this platform".to_owned()),
+    }
+}
+
+/// `spawned` as is for the explicit `PLANK_FLINT_PLUGIN` route (the user
+/// named that binary, so its failure is an error); on the managed route a
+/// failure prints the fallback line and runs `in_process` instead.
+#[cfg(feature = "flint")]
+fn flint_spawn_or_fall_back(
+    spawned: Result<LocalEngine, String>,
+    managed: bool,
+    in_process: impl FnOnce() -> Result<LocalEngine, String>,
+) -> Result<LocalEngine, String> {
+    match spawned {
+        Err(reason) if managed => {
+            eprintln!("{}", flint_plugin_fallback_line(&reason));
+            in_process()
+        }
+        other => other,
     }
 }
 
@@ -3094,6 +3113,23 @@ mod tests {
                 route(None, true, false, &serve, ready),
                 FlintRoute::InProcess
             );
+        }
+
+        #[test]
+        fn a_managed_spawn_failure_falls_back_but_an_explicit_one_errors() {
+            let engine = || Ok((Box::new(EchoEngine::new(64)) as Box<dyn Engine>, None));
+            let ran = std::cell::Cell::new(0);
+            let fallback = || {
+                ran.set(ran.get() + 1);
+                engine()
+            };
+            assert!(flint_spawn_or_fall_back(Err("boom".into()), true, fallback).is_ok());
+            assert_eq!(ran.get(), 1);
+            let err = flint_spawn_or_fall_back(Err("boom".into()), false, fallback).err();
+            assert_eq!(err.as_deref(), Some("boom"));
+            assert_eq!(ran.get(), 1, "the explicit route must not fall back");
+            assert!(flint_spawn_or_fall_back(engine(), true, fallback).is_ok());
+            assert_eq!(ran.get(), 1, "a success never falls back");
         }
 
         #[test]
