@@ -36,6 +36,12 @@ use crate::snapshot::{RestoreOnDrop, SessionSnapshot};
 /// is the ceiling the entry point itself is written against.
 const SPEC_ACCEPT_CAP: usize = 17;
 
+/// Bytes as mebibytes, for the KV-size debug lines.
+#[allow(clippy::cast_precision_loss)]
+fn to_mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
 /// The token span recorded for an assistant reply: the assistant prefix, the
 /// rendered reply, then any `shadow` tokens the engine committed but the pass
 /// never rendered, and finally EOS unless the shadow already ended on one.
@@ -155,7 +161,7 @@ fn from_c_scale(scale: f32) -> f32 {
 fn steering_key(path: Option<&std::path::Path>, attn: f32) -> Option<SteeringKey> {
     let path = path?;
     let bytes = std::fs::read(path).ok()?;
-    let digest = crate::session::sha1_hex(&bytes);
+    let digest = engine_api::util::sha1_hex(&bytes);
     Some(SteeringKey {
         digest: digest[..12].to_owned(),
         attn,
@@ -2877,7 +2883,7 @@ impl Engine for Ds4Session {
         kv_debug(|| {
             format!(
                 "get_kv: {:.1} MB captured in {:.0} ms (+{:.0} ms to copy out)",
-                crate::session::to_mb(bytes as u64),
+                to_mb(bytes as u64),
                 captured.as_secs_f64() * 1e3,
                 copied.as_secs_f64() * 1e3,
             )
@@ -2897,7 +2903,7 @@ impl Engine for Ds4Session {
         kv_debug(|| {
             format!(
                 "set_kv: {:.1} MB restored in {:.0} ms",
-                crate::session::to_mb(cache.kv().len() as u64),
+                to_mb(cache.kv().len() as u64),
                 t0.elapsed().as_secs_f64() * 1e3,
             )
         });
