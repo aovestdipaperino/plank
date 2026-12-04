@@ -20,6 +20,7 @@ trace-stream = { path = "../trace-stream" }
 
 [dev-dependencies]
 engine-client = { path = "../engine-client" }
+engine-conformance = { path = "../engine-conformance" }
 # The tiny Flint GGUF builder the native-engine Flint tests use.
 flint-engine = { path = "../flint-engine", features = ["testgguf"] }
 

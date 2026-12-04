@@ -1997,6 +1997,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-conformance"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-client",
+ "engine-host",
+ "trace-stream",
+]
+
+[[package]]
 name = "engine-host"
 version = "0.1.0"
 dependencies = [
@@ -2294,6 +2304,7 @@ version = "0.1.0"
 dependencies = [
  "engine-api",
  "engine-client",
+ "engine-conformance",
  "engine-host",
  "flint-engine",
  "libc",

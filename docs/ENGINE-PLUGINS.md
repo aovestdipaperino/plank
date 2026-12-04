@@ -137,6 +137,111 @@ this plank build cannot run the engine in-process either, the engine is
 dimmed as `no plugin for this platform`; when it can, the row is unchanged.
 `enginefit::annotate_plugins` does this on top of the ordinary rows.
 
+## The plugin contract
+
+A plugin is one executable that:
+
+- takes the model path first, then its own options (`flint-plugin <model.gguf>
+  [--ctx N] [--cpu]`), and opens the model before saying anything;
+- calls `engine_host::take_protocol_stdout` first, so stray prints go to
+  stderr, and then serves its engine with `engine_host::serve` on stdin and
+  stdout, speaking first with `Hello` then `Ready`;
+- exits with success when the client sends `Shutdown` or closes the pipe, and
+  with a failure status and a message on stderr (nothing on stdout) when the
+  model cannot be opened or a flag is refused;
+- reports a `syntax_id` that names the tool-call dialect its model speaks, the
+  protocol version and the trace-stream version it was built against;
+- keeps durable KV by path (`SaveKv`/`LoadKv`), treating a signature that does
+  not match as a miss (`false`), never as an error.
+
+It must not link the `plank` package or `local-inference-engine`;
+`crates/flint-plugin/tests/dependency_guard.rs` enforces that for Flint.
+
+## The conformance suite
+
+`crates/engine-conformance` is the check every plugin must pass, the same one
+for a bundled plugin and a downloaded one. `engine_conformance::run(engine,
+&Expect)` takes any `Engine`, normally a `PluginEngine` connected to the
+plugin under test so the wire is checked and not only the engine behind it,
+and returns a `Report` with the checks that passed, failed (with a reason) or
+were skipped. Each check runs on its own and a panic in one is reported as a
+failure of that check, so one bad answer never hides the rest.
+
+The checks are `caps` (the handshake capabilities equal what the engine
+answers in-process, `ExpectedCaps::of`), `count_tokens_stable`,
+`greedy_deterministic` (two greedy runs after `warm_reset` say the same),
+`kv_roundtrip` (`kv_save_to` then `kv_load_from` restores a session that
+continues identically), `kv_wrong_signature` (a different signature loads as
+`false`), `cancel_within_5s` (an interrupt ends a generation, reported as
+interrupted, within five seconds) and `release_session_idempotent` (two
+releases in a row leave the engine answering as before). `Expect::kv_by_path`
+false skips the two KV checks, for an engine with no durable KV.
+
+For Flint the command is
+
+    PLANK_NO_DS4=1 cargo test -p flint-plugin --test conformance
+
+which builds a tiny Flint GGUF, starts the real `flint-plugin` binary on the
+CPU and runs the suite over its stdio. A new plugin adds the same few lines as
+a test: spawn the binary with `PluginEngine::spawn_command`, build the
+expectation from an in-process engine on the same file, and assert
+`report.ok()`. The suite's own tests (`cargo test -p engine-conformance`) show
+it passing for a served `EchoEngine` and failing exactly the signature check
+for an engine whose `kv_load_from` always answers `true`.
+
+## Installing a plugin
+
+A plugin lives under `~/.plank/plugins/engines/<name>/`:
+
+- `<binary>` is the executable, named by the catalog entry's `binary`.
+- `installed.json` records the installed `version` and `sha256`. It is written last, so its presence means the whole install
+  landed.
+
+Trust is kept beside the plugin directories, in
+`~/.plank/plugins/engines/trust.json`, as the SHA-256 the user accepted for
+each plugin name.
+
+The trust flow is by exact hash. The first time a plugin is installed plank
+asks once, `[y/N]`, on a terminal stdin (a stdin that is not a terminal is
+refused without asking). The answer is stored against the binary's hash, so a
+release with a different hash asks again, and a declined or unanswered prompt
+falls back to the in-process engine. The installed binary is re-hashed at every
+launch, so a swapped or edited file reads as not installed and goes through
+download and trust again rather than running.
+
+## The managed route and crashes
+
+The route itself (`PLANK_ENGINE_PLUGINS=1`, its precedence over
+`PLANK_FLINT_PLUGIN`, and the one-line fallback to the in-process engine,
+`plank: flint plugin unavailable: <reason>; running Flint in-process`) is
+described above under "The managed route".
+
+A managed plugin that dies mid-session is replaced. The failed call is
+reported as a crash and nothing is replayed; plank prints one dim line
+(`engine plugin restarted`) and the next call runs on the fresh process, whose
+session is empty, so the core treats it as a cold session. A plugin is
+restarted at most three times in the life of the engine, and never twice in a
+row without a completed request between the restarts; after that every call
+reports the crash and nothing is spawned again.
+
+## Producing a catalog entry from a release
+
+Tagging `engine-plugin-vX.Y.Z` (or running the workflow by hand) runs
+`.github/workflows/engine-plugin.yml`. It tests `flint-plugin` on one runner,
+builds it for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin` (a cross build on the arm64
+runner, not run in CI) and `x86_64-pc-windows-msvc`, uploads each binary as
+`flint-plugin-<triple>[.exe]`, and for a tag attaches them to the release. Each
+build job also prints, in its summary, the target's entry:
+
+    scripts/plugin-catalog-entry.sh flint-plugin-<triple> <download url>
+    {"url":"...","bytes":123,"sha256":"..."}
+
+The catalog entry is added by hand once the release exists: copy each target's
+JSON under `plugins.flint.targets.<triple>` in `engines.json`, alongside the
+plugin's `version`, `binary` and `syntax_id`, and raise the catalog `version`
+so clients pick it up. No release URL is committed before the release exists.
+
 ## What keeps it honest
 
 `crates/flint-plugin/tests/dependency_guard.rs` runs `cargo tree` on
@@ -148,14 +253,5 @@ linking the root crate or the C engine.
 `FlintEngine` on the same file. `tests/plugin_engine.rs` does the same for a
 tiny Gemma engine hosted behind a pipe, including the KV files written and
 read by path.
-
-## What plan 3b adds
-
-Today a plugin is something a developer builds and points plank at. Plan 3b
-makes it a product: an `engines.json` entry for a plugin (URL, SHA-256,
-size, syntax id, binary name), installed under
-`~/.plank/plugins/engines/<name>/` by the existing downloader with its
-SHA-256 verification; a one-time trust prompt on that exact hash, asked
-again whenever the hash changes; the engine menu dimming a plugin engine
-that cannot launch on this machine; a crashed plugin respawned with one dim
-line; and a conformance suite every plugin must pass.
+`crates/flint-plugin/tests/conformance.rs` runs the conformance suite against
+the real binary.
