@@ -2865,7 +2865,7 @@ impl Engine for Ds4Session {
         if unsafe { ffi::ds4_session_has_vision_state(self.session) } {
             return None;
         }
-        // Reuse the single snapshot primitive (src/snapshot.rs) rather than
+        // Reuse the single snapshot primitive (crates/ds4-engine/src/snapshot.rs) rather than
         // hand-rolling the FFI: capture owns an engine buffer and frees it on
         // drop; we copy the payload out for the caller to persist. The token
         // transcript rides in the value so a restore reconstructs the exact

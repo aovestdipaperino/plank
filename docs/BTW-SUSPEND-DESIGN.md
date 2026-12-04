@@ -28,10 +28,10 @@ already available through the FFI and is cheap. This document specifies it.
 
 ## 2. Why this is possible — the engine facts
 
-Established by reading `src/ds4engine.rs` and `src/ffi.rs`:
+Established by reading `crates/ds4-engine/src/ds4engine.rs` and `src/ffi.rs`:
 
 - **Generation is a Rust-side token loop** (`Ds4Engine::generate`,
-  `src/ds4engine.rs:485`): `while generated < max_tokens { sample; eval; }`,
+  `crates/ds4-engine/src/ds4engine.rs:485`): `while generated < max_tokens { sample; eval; }`,
   checking `interrupt()` each iteration. Breaking the loop leaves the
   `Ds4Session` holding a **fully valid KV state** at its write cursor
   (`ds4_session_pos`). A halt at a token boundary *is* a pause — the state is

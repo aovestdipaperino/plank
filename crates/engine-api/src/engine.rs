@@ -2350,7 +2350,7 @@ mod tests {
 
     // On DeepSeek V4.1 the C maps `Medium` (its `HIGH`) to 75 and `Max` to 100
     // (`ds4_deepseek41_reasoning_effort_text`, `refs/ds4/ds4.c:41934-41935`);
-    // `append_effort_prefix` (`src/ds4engine.rs`) asks for
+    // `append_effort_prefix` (`crates/ds4-engine/src/ds4engine.rs`) asks for
     // `THINK_LOW_EFFORT_LEVEL` on `Low` for the same reason. Effort must
     // strictly increase off < low < medium < max, never leaving `low`
     // unspecified (which would make it indistinguishable from — or worse,

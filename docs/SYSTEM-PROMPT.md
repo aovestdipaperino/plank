@@ -87,7 +87,7 @@ snapshot at `~/.plank/kvcache/sysprompt.kv`:
 sha1(model_name \0 system_prompt_text) '\n' <engine KV snapshot bytes>
 ```
 
-Warm-up flow (`src/ds4engine.rs`):
+Warm-up flow (`crates/ds4-engine/src/ds4engine.rs`):
 
 1. Compute the fingerprint for the current model + composed system prompt.
 2. **Fast path** — if `sysprompt.kv` exists and its first line equals the
@@ -152,7 +152,7 @@ whenever the system prompt text or the engine snapshot format changes, and
 - Prompt text: `src/sysprompt.rs`, `src/resources/tools_prompt_after_edit.txt`
 - Session context: `src/context.rs` (`/context` shows the token breakdown)
 - Warm-up + checkpoint: `Ds4Engine::warm_system_prompt`,
-  `checkpoint_fingerprint`, `save_checkpoint` in `src/ds4engine.rs`
+  `checkpoint_fingerprint`, `save_checkpoint` in `crates/ds4-engine/src/ds4engine.rs`
 - Invalidation: `src/upgrade.rs`
 - Byte-parity enforcement: `tests/c_parity.rs`
   (`PLANK_REGEN_FIXTURES=1 cargo test` to regenerate fixtures)

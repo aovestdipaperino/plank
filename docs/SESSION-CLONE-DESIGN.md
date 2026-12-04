@@ -48,7 +48,7 @@ is that the main task keeps inching forward during the aside. That is not worth
 shipping on its own. It is worth building as a throwaway proof that the clone
 primitive is sound, because the clone primitive is what unblocks #19.
 
-Today's `generate_aside` (`src/ds4engine.rs:853`) is the counterexample that
+Today's `generate_aside` (`crates/ds4-engine/src/ds4engine.rs:853`) is the counterexample that
 defines the gap: it captures a snapshot, answers **destructively on the same
 session**, and unconditionally restores via `RestoreOnDrop`. One session, one
 cursor, strictly serial. The concurrent variant keeps A running and puts the
@@ -64,7 +64,7 @@ involvement at all; only P4 needs the feature.
   control run without the capture.
 - **P2 — Faithful clone.** B, spawned fresh and given A's bytes, holds A's token
   transcript and cursor. `snapshot_bytes` already prepends the encoded
-  `TokenTranscript` in front of the KV bytes (`src/ds4engine.rs:1249-1255`), and
+  `TokenTranscript` in front of the KV bytes (`crates/ds4-engine/src/ds4engine.rs:1249-1255`), and
   `restore_bytes` decodes it back and supersedes B's transcript
   (`:1263-1270`), so this should hold — but it has only ever been exercised
   restoring into the *same* session id after idle reclaim.
@@ -83,7 +83,7 @@ involvement at all; only P4 needs the feature.
   exercise any of it.
 - **Double-free discipline.** Snapshot bytes that have made a round trip through
   Rust-owned memory MUST restore through the non-owning `restore_bytes` FFI path,
-  never the owning one (FINDINGS; `src/snapshot.rs:171` and `src/ds4engine.rs:1258-1261`).
+  never the owning one (FINDINGS; `crates/ds4-engine/src/snapshot.rs:171` and `crates/ds4-engine/src/ds4engine.rs:1258-1261`).
   A clone path produces exactly such a buffer, so it uses `restore_bytes`.
 - **KV budget is real.** Each clone is a full `attach` under `max_sessions` and
   the KV-bytes budget. B approaches A's size, so memory roughly doubles for the
@@ -135,10 +135,10 @@ Note the bytes stay in memory here; the reclaim path writes them to disk
 
 ### 5.2 Tests
 
-All `#[cfg(ds4_engine)]`, in `src/ds4engine.rs` next to the existing
+All `#[cfg(ds4_engine)]`, in `crates/ds4-engine/src/ds4engine.rs` next to the existing
 snapshot/reclaim tests, reusing `two_sessions_no_cross_contamination` for the
 two-live-sessions harness and `idle_reclaim_restore_no_cold_reprefill`
-(`src/ds4engine.rs:2113`) for the prefill-accounting assertion pattern.
+(`crates/ds4-engine/src/ds4engine.rs:2113`) for the prefill-accounting assertion pattern.
 
 | Test | Proves | Shape |
 | --- | --- | --- |
@@ -249,4 +249,4 @@ whether it is worth writing.
   is time-slicing, and this document does not change that.
 - Cross-process or persisted clones. `snapshot_bytes` already backs per-session
   KV payloads and `/checkpoint`; those are separate features with their own
-  formats (`src/snapshot.rs:15`).
+  formats (`crates/ds4-engine/src/snapshot.rs:15`).

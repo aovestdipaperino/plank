@@ -24,7 +24,7 @@ Today each plank process owns exactly one `Ds4Engine` behind the `Engine` trait
 **model** (weights, tokenizer, the Metal command queue — immutable, ~82 GB
 resident for the default quant per `require_min_ram` in `src/main.rs`) and the
 **session** (a single `session: *mut ffi::Ds4Session`, the mutable KV cache and
-write cursor, `src/ds4engine.rs:26`). Running N plank sessions on one machine means
+write cursor, `crates/ds4-engine/src/ds4engine.rs:26`). Running N plank sessions on one machine means
 N model loads, N Metal contexts, and N cold prefills of the byte-identical DS4
 system prompt — the model weights dominate resident memory, so this is wasteful
 well before N is large.
@@ -45,8 +45,8 @@ without loading the model per client.
 
 ## 2. Engine facts, established from the code
 
-Everything below is read from `src/ds4engine.rs`, `src/ffi.rs`, and
-`src/snapshot.rs`; none of it is speculative.
+Everything below is read from `crates/ds4-engine/src/ds4engine.rs`, `src/ffi.rs`, and
+`crates/ds4-engine/src/snapshot.rs`; none of it is speculative.
 
 - **A session is already a distinct C object over shared weights.**
   `ds4_session_create(out, engine, ctx_size)` allocates a session that borrows the
@@ -54,8 +54,8 @@ Everything below is read from `src/ds4engine.rs`, `src/ffi.rs`, and
   engine, many sessions is the C-supported shape (`src/ffi.rs:157`, `:162`).
 - **plank currently allows exactly one.** `Ds4Engine` holds a single
   `session: *mut ffi::Ds4Session` created lazily by `ensure_session`
-  (`src/ds4engine.rs:259`) and kept alive across turns so `ds4_session_sync` reuses
-  the cached KV prefix and evaluates only the new suffix (`src/ds4engine.rs:18-22`).
+  (`crates/ds4-engine/src/ds4engine.rs:259`) and kept alive across turns so `ds4_session_sync` reuses
+  the cached KV prefix and evaluates only the new suffix (`crates/ds4-engine/src/ds4engine.rs:18-22`).
   `generate` conflates engine and session — it mutates the one owned session.
 - **Generation is a Rust-side token loop checking `interrupt()` per token.**
   A halt at a token boundary leaves the session's KV fully valid at its cursor
@@ -70,14 +70,14 @@ Everything below is read from `src/ds4engine.rs`, `src/ffi.rs`, and
   is almost certainly unsound as written; and even if made safe, one queue buys no
   parallel throughput (BTW-SUSPEND-DESIGN §2, §8.1 req 2). This is the single most
   important constraint shaping §5.
-- **The snapshot primitive already landed.** `src/snapshot.rs` wraps
+- **The snapshot primitive already landed.** `crates/ds4-engine/src/snapshot.rs` wraps
   `ds4_session_save_snapshot` / `load_snapshot` / `snapshot_free`
   (`src/ffi.rs:198`) as a safe, `Send` `SessionSnapshot` with `capture`, `restore`,
   `as_bytes`, and `restore_bytes` — and its doc comment already names #12
   (per-session KV payloads) and #29 (`/checkpoint`) as intended consumers. It is
   the cheap-bootstrap dependency this design needs (§6), not something to build.
 - **`Ds4Engine` is `unsafe impl Send` but single-threaded by contract.** The
-  comment at `src/ds4engine.rs:50-53` states the engine is used single-threaded by
+  comment at `crates/ds4-engine/src/ds4engine.rs:50-53` states the engine is used single-threaded by
   the agent turn loop. The shared design must uphold that contract — it does not
   weaken it (§5).
 
@@ -199,7 +199,7 @@ preference explicitly:
 **Decision: one dedicated GPU thread owning every `ds4_session_*` call, with
 sessions interleaved cooperatively at token granularity.** No `ds4_session_*` call
 ever happens off that thread; the `unsafe impl Send` single-threaded contract
-(`src/ds4engine.rs:50`) is preserved by construction rather than by a mutex the C
+(`crates/ds4-engine/src/ds4engine.rs:50`) is preserved by construction rather than by a mutex the C
 code was never audited against.
 
 Mechanics:
@@ -220,12 +220,12 @@ Mechanics:
   finishes (no more tokens, or a tool-call boundary) leaves the rotation; a new
   `attach`/`generate` joins it. This is precisely the token-granularity interleaving
   §8.1 calls for, and it reuses the existing per-token loop structure
-  (`src/ds4engine.rs`) unchanged — the loop just runs on the scheduler thread and
+  (`crates/ds4-engine/src/ds4engine.rs`) unchanged — the loop just runs on the scheduler thread and
   cedes after K tokens instead of running a whole pass.
 - **Prefill (`ds4_session_sync`) is a non-preemptible unit** in v1: a session being
   admitted prefills its suffix to completion before token rotation resumes for
   others. Prefill already streams progress and honors the cancel callback
-  (`progress_cb`, `src/ds4engine.rs:75`), so a long prefill remains interruptible by
+  (`progress_cb`, `crates/ds4-engine/src/ds4engine.rs:75`), so a long prefill remains interruptible by
   *its own* client, but it does not yield the GPU to other sessions mid-prefill.
   Fairer prefill chunking is a non-goal for v1 (§10); noted because a huge cold
   prefill can starve others.
@@ -268,11 +268,11 @@ The fix is already in the tree.
 At host startup, `warm_system_prompt` runs **once** on a bootstrap session against
 the shared `sysprompt.kv` checkpoint (unchanged from today's fast path,
 `Ds4Session::warm_system_prompt`), and the host captures that warmed KV as an
-immutable `SessionSnapshot` (`SessionSnapshot::capture`, `src/snapshot.rs:73`) — the
+immutable `SessionSnapshot` (`SessionSnapshot::capture`, `crates/ds4-engine/src/snapshot.rs:73`) — the
 "warm sysprompt prefix" the issue names. Then `EngineHost::attach()`:
 
 1. Creates a fresh FFI session (`ds4_session_create`) over the shared weights.
-2. `SessionSnapshot::restore`s the warm prefix into it (`src/snapshot.rs:93`),
+2. `SessionSnapshot::restore`s the warm prefix into it (`crates/ds4-engine/src/snapshot.rs:93`),
    giving the new session the system-prompt KV **without re-prefilling it** — the
    snapshot round-trip is lossless (BTW-SUSPEND-DESIGN §4.5).
 3. Returns a `Ds4Session` positioned exactly after the shared prefix, ready to
@@ -310,7 +310,7 @@ second KV allocation") generalized from two sessions to N.
   ctx_size, matching v1 behavior.
 - **Idle reclamation (v2, noted).** A detached session frees its KV immediately on
   drop. An *idle-but-attached* session could optionally be snapshotted to disk (the
-  same `SessionSnapshot::as_bytes` persistence path, `src/snapshot.rs:113`) and its
+  same `SessionSnapshot::as_bytes` persistence path, `crates/ds4-engine/src/snapshot.rs:113`) and its
   live context reclaimed, restored on next activity. Designed-for, not built in v1.
 - **The shared warm snapshot** costs one system-prompt-sized buffer held for the
   host's lifetime — negligible against the weights and amortized across all
@@ -431,7 +431,7 @@ last detach.
 ## 11. Constraints and invariants
 
 1. **One GPU thread, all `ds4_session_*` calls on it.** The single-threaded engine
-   contract (`src/ds4engine.rs:50`) is preserved by construction; no `ds4_session_*`
+   contract (`crates/ds4-engine/src/ds4engine.rs:50`) is preserved by construction; no `ds4_session_*`
    call ever runs off the scheduler thread (§5).
 2. **Weights are immutable and shared; only KV is per-session.** No session mutates
    `Ds4Model`; the `Arc` is read-only (§3, §4).
