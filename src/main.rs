@@ -3274,14 +3274,18 @@ mod tests {
             data: &[u8],
         ) -> (std::path::PathBuf, plank::engines::PluginEntry) {
             use sha2::Digest as _;
+            use std::fmt::Write as _;
             let home =
                 std::env::temp_dir().join(format!("plank-main-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&home);
             std::fs::create_dir_all(&home).unwrap();
-            let sha: String = sha2::Sha256::digest(data)
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let sha: String =
+                sha2::Sha256::digest(data)
+                    .iter()
+                    .fold(String::new(), |mut acc, b| {
+                        let _ = write!(acc, "{b:02x}");
+                        acc
+                    });
             let text = format!(
                 r#"{{"version":2,"plugins":{{"flint":{{"version":1,"binary":"flint-plugin","syntax_id":"flint","targets":{{"{}":{{"url":"https://h/f","bytes":{},"sha256":"{sha}"}}}}}}}}}}"#,
                 plank::engineplugin::current_target(),

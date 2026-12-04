@@ -18,6 +18,7 @@
 //! The `greedy` argument of `generate` is ignored: the host derives greedy
 //! sampling itself from the stream, so nothing about it crosses the pipe.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -25,9 +26,10 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
+use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
-    Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, Prompt,
-    ThinkMode,
+    AsideStream, Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse,
+    Prompt, ThinkMode, VisionEmbedding, VisionImage,
 };
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
@@ -36,6 +38,12 @@ use engine_protocol::msg::{Caps, Hello, KV_SIGNATURE, Request, Response};
 
 /// Respawns allowed over an engine's lifetime.
 const MAX_RESPAWNS: usize = 3;
+
+/// A handle core sees is `(epoch << HANDLE_EPOCH_SHIFT) | plugin_id`: the
+/// plugin numbers its handles from scratch in every process, so the epoch
+/// (bumped at each respawn) keeps a stale handle from matching a fresh one.
+const HANDLE_EPOCH_SHIFT: u32 = 48;
+const HANDLE_ID_MASK: u64 = (1 << HANDLE_EPOCH_SHIFT) - 1;
 
 /// How often `generate` polls `interrupt()` while no message arrives.
 const POLL: Duration = Duration::from_millis(25);
@@ -72,6 +80,35 @@ struct Conn {
     think: Option<ThinkMode>,
     /// The last trusted system prefix length sent, replayed likewise.
     trusted_prefix: Option<usize>,
+    /// The last steering direction set (file, FFN scale), replayed likewise.
+    steer_dir: Option<(String, f32)>,
+    /// The last FFN steering scale set, replayed after the direction.
+    steer_ffn: Option<f32>,
+    /// Handles the current process issued and has not been told to drop.
+    /// A respawn empties it: a handle names state in the dead process.
+    handles: HashSet<u64>,
+    /// How many times the process was replaced; the high bits of every
+    /// handle handed out.
+    epoch: u64,
+}
+
+impl Conn {
+    /// The handle core sees for a plugin-issued number.
+    fn wrap_handle(&self, id: u64) -> Result<u64, EngineError> {
+        if id > HANDLE_ID_MASK {
+            return Err(EngineError::new(
+                "the plugin issued a handle that does not fit 48 bits",
+            ));
+        }
+        Ok((self.epoch << HANDLE_EPOCH_SHIFT) | id)
+    }
+
+    /// The plugin-side number of a handle core holds, or `None` when it
+    /// belongs to an earlier process or is not live.
+    fn live_handle(&self, handle: u64) -> Option<u64> {
+        let id = handle & HANDLE_ID_MASK;
+        (handle >> HANDLE_EPOCH_SHIFT == self.epoch && self.handles.contains(&id)).then_some(id)
+    }
 }
 
 /// The two ends of a connection to a plugin process, as a spawn closure
@@ -173,6 +210,9 @@ fn same_caps(a: &Caps, b: &Caps) -> bool {
         && a.kv_truncates_exactly == b.kv_truncates_exactly
         && a.splits_system_tail == b.splits_system_tail
         && a.kv_variant == b.kv_variant
+        && a.has_vision == b.has_vision
+        && a.supports_handles == b.supports_handles
+        && a.steering_ffn.is_some() == b.steering_ffn.is_some()
 }
 
 fn kill_and_reap(child: &mut Option<Child>) {
@@ -258,6 +298,15 @@ impl Conn {
                     .chain(
                         self.trusted_prefix
                             .map(|len| Request::SetTrustedSystemPrefix { len }),
+                    )
+                    .chain(
+                        self.steer_dir
+                            .clone()
+                            .map(|(file, ffn)| Request::SetSteeringDirection { file, ffn }),
+                    )
+                    .chain(
+                        self.steer_ffn
+                            .map(|scale| Request::SetSteeringFfn { scale }),
                     );
                 for req in replay {
                     if !matches!(fresh.call(&req), Ok(Response::Ack)) {
@@ -272,6 +321,8 @@ impl Conn {
                 self.writer = fresh.writer;
                 self.rx = fresh.rx;
                 self.child = fresh.child;
+                self.handles.clear();
+                self.epoch += 1;
                 rs.unproven = true;
                 rs.done += 1;
                 self.unreported = true;
@@ -436,6 +487,9 @@ pub struct PluginEngine {
     conn: Mutex<Conn>,
     caps: Caps,
     plugin: String,
+    /// The FFN steering scale in force, kept outside `conn` so the `&self`
+    /// getter never waits behind a running generation.
+    steering: Mutex<Option<f32>>,
 }
 
 impl std::fmt::Debug for PluginEngine {
@@ -483,6 +537,10 @@ fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), 
         unreported: false,
         think: None,
         trusted_prefix: None,
+        steer_dir: None,
+        steer_ffn: None,
+        handles: HashSet::new(),
+        epoch: 0,
     };
     Ok((conn, caps, plugin))
 }
@@ -517,6 +575,7 @@ impl PluginEngine {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            steering: Mutex::new(caps.steering_ffn),
             caps,
             plugin,
         })
@@ -613,6 +672,78 @@ impl PluginEngine {
         }
     }
 
+    /// Sends the request `make(id)` builds and feeds each response to `on`
+    /// until it returns `Some`, sending a `Cancel` once `interrupt` fires. A
+    /// `Failed` for this id (or none) ends the call with its error. Shared by
+    /// every generation-shaped request: they all answer under the request's
+    /// own id and differ only in which responses they use.
+    fn drive<T>(
+        &self,
+        make: impl FnOnce(u64) -> Request,
+        interrupt: &dyn Fn() -> bool,
+        mut on: impl FnMut(u64, Response) -> Option<T>,
+    ) -> Result<T, EngineError> {
+        let mut conn = self.lock()?;
+        // A respawn that only an error-less call met is not worth failing a
+        // generation for: the request carries the whole prompt and the fresh
+        // process prefills it cold, so serve it and clear the mark.
+        conn.unreported = false;
+        let r = (|conn: &mut Conn| -> Result<T, EngineError> {
+            let id = conn.next_id;
+            conn.next_id += 1;
+            conn.send(&make(id))?;
+            let mut cancelled = false;
+            loop {
+                conn.check_alive()?;
+                match conn.rx.recv_timeout(POLL) {
+                    Ok(Msg::Resp(Response::Failed { id: x, error }))
+                        if x.is_none_or(|x| x == id) =>
+                    {
+                        return Err(error);
+                    }
+                    Ok(Msg::Resp(resp)) => {
+                        if let Some(v) = on(id, resp) {
+                            conn.mark_alive();
+                            return Ok(v);
+                        }
+                    }
+                    Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
+                    Ok(Msg::Kv(_)) => {
+                        return Err(conn.fail("a raw frame arrived without KvFollows".into()));
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(conn.fail("connection closed".into()));
+                    }
+                }
+                if !cancelled && interrupt() {
+                    cancelled = true;
+                    conn.send(&Request::Cancel { id })?;
+                }
+            }
+        })(&mut conn);
+        conn.reported(r)
+    }
+
+    /// Sends the request `make(id)` builds and relays its events until `Done`
+    /// or `Failed`. Shared by `generate` and the two aside tiers: all three
+    /// answer with `Event`/`Done`/`Failed` under the request's own id.
+    fn stream(
+        &self,
+        make: impl FnOnce(u64) -> Request,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        self.drive(make, interrupt, |id, resp| match resp {
+            Response::Event { id: x, event } if x == id => {
+                on_event(event);
+                None
+            }
+            Response::Done { id: x, stats } if x == id => Some(stats),
+            _ => None,
+        })
+    }
+
     /// A request answered with `Ack`.
     fn call_ack(&self, what: &str, req: &Request) -> Result<(), EngineError> {
         match self.call_fallible(req)? {
@@ -649,49 +780,151 @@ impl Engine for PluginEngine {
                 "structured prompts are not supported by plugin engines",
             ));
         };
-        let mut conn = self.lock()?;
-        // A respawn that only an error-less call met is not worth failing a
-        // generation for: `generate` carries the whole prompt and the fresh
-        // process prefills it cold, so serve it and clear the mark.
-        conn.unreported = false;
-        let r = (|conn: &mut Conn| -> Result<GenerationStats, EngineError> {
-            let id = conn.next_id;
-            conn.next_id += 1;
-            conn.send(&Request::Generate {
+        self.stream(
+            |id| Request::Generate {
                 id,
                 prompt: text.to_string(),
                 opts: opts.clone(),
-            })?;
-            let mut cancelled = false;
-            loop {
-                conn.check_alive()?;
-                match conn.rx.recv_timeout(POLL) {
-                    Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
-                    Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
-                        conn.mark_alive();
-                        return Ok(stats);
-                    }
-                    Ok(Msg::Resp(Response::Failed { id: x, error }))
-                        if x.is_none_or(|x| x == id) =>
-                    {
-                        return Err(error);
-                    }
-                    Ok(Msg::Closed(why)) => return Err(conn.fail(why)),
-                    Ok(Msg::Kv(_)) => {
-                        return Err(conn.fail("a raw frame arrived without KvFollows".into()));
-                    }
-                    Ok(Msg::Resp(_)) | Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => {
-                        return Err(conn.fail("connection closed".into()));
-                    }
+            },
+            interrupt,
+            on_event,
+        )
+    }
+
+    fn generate_aside(
+        &mut self,
+        prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        if !self.caps.supports_aside {
+            return Err(EngineError::unsupported());
+        }
+        self.stream(
+            |id| Request::GenerateAside {
+                id,
+                prompt: prompt.to_string(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            on_event,
+        )
+    }
+
+    fn generate_aside_forked(
+        &mut self,
+        prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        if !self.caps.supports_forked_aside {
+            return Err(EngineError::unsupported());
+        }
+        self.stream(
+            |id| Request::GenerateAsideForked {
+                id,
+                prompt: prompt.to_string(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            on_event,
+        )
+    }
+
+    fn generate_multiplexed(
+        &mut self,
+        main_prompt: &str,
+        aside_prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+        on_stream_end: &mut dyn FnMut(AsideStream),
+    ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+        if !self.caps.supports_multiplexing {
+            return Err(EngineError::unsupported());
+        }
+        self.drive(
+            |id| Request::GenerateMultiplexed {
+                id,
+                main_prompt: main_prompt.to_string(),
+                aside_prompt: aside_prompt.to_string(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            |id, resp| match resp {
+                Response::StreamEvent {
+                    id: x,
+                    stream,
+                    event,
+                } if x == id => {
+                    on_event(stream, event);
+                    None
                 }
-                if !cancelled && interrupt() {
-                    cancelled = true;
-                    conn.send(&Request::Cancel { id })?;
+                Response::StreamEnd { id: x, stream } if x == id => {
+                    on_stream_end(stream);
+                    None
                 }
-            }
-        })(&mut conn);
-        conn.reported(r)
+                Response::MultiDone {
+                    id: x, main, aside, ..
+                } if x == id => Some((main, aside)),
+                _ => None,
+            },
+        )
+    }
+
+    fn generate_batch(
+        &mut self,
+        prompts: &[&str],
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+        if !self.caps.supports_batch_fanout {
+            return None;
+        }
+        let r = self.drive(
+            |id| Request::GenerateBatch {
+                id,
+                prompts: prompts.iter().map(|p| (*p).to_string()).collect(),
+                opts: opts.clone(),
+            },
+            interrupt,
+            |id, resp| match resp {
+                Response::SlotEvent { id: x, slot, event } if x == id => {
+                    on_event(slot, event);
+                    None
+                }
+                Response::BatchDone { id: x, results } if x == id => Some(results),
+                _ => None,
+            },
+        );
+        match r {
+            Ok(results) => Some(results),
+            // The host cannot batch after all: the caller falls back.
+            Err(e) if e.is_unsupported() => None,
+            // A failed link or request fails every slot the same way.
+            Err(e) => Some(
+                prompts
+                    .iter()
+                    .map(|_| Err(EngineError::new(e.to_string())))
+                    .collect(),
+            ),
+        }
+    }
+
+    fn decide(&mut self, state: &str, question: &Question) -> Result<RawVerdict, EngineError> {
+        if !self.caps.supports_decide {
+            return Err(EngineError::unsupported());
+        }
+        match self.call_fallible(&Request::Decide {
+            state: state.to_string(),
+            question: question.clone(),
+        })? {
+            Response::Verdict(v) => Ok(v),
+            other => Err(unexpected("Decide", &other)),
+        }
     }
 
     fn count_tokens(&self, text: &str) -> i32 {
@@ -893,30 +1126,185 @@ impl Engine for PluginEngine {
         self.caps.is_local
     }
 
-    // The protocol carries neither `vision_encode_file` nor
-    // `set_pending_images`, so images could never reach the host: report no
-    // vision rather than accept attachments that would be dropped.
     fn has_vision(&self) -> bool {
-        false
+        self.caps.has_vision
     }
 
     fn spec_capable(&self) -> bool {
         self.caps.spec_capable
     }
 
-    // The protocol carries neither `generate_aside` nor `decide` yet, so the
-    // client cannot honour what the host advertises: callers gate on these
-    // and a true here would route `/btw` and the memory gate to a stub.
     fn supports_aside(&self) -> bool {
-        false
+        self.caps.supports_aside
     }
 
     fn supports_decide(&self) -> bool {
-        false
+        self.caps.supports_decide
+    }
+
+    fn supports_forked_aside(&self) -> bool {
+        self.caps.supports_forked_aside
+    }
+
+    fn supports_multiplexing(&self) -> bool {
+        self.caps.supports_multiplexing
+    }
+
+    fn supports_batch_fanout(&self) -> bool {
+        self.caps.supports_batch_fanout
     }
 
     fn kv_variant(&self) -> String {
         self.caps.kv_variant.clone()
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.steering.lock().map_or(self.caps.steering_ffn, |s| *s)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+        if self.caps.steering_ffn.is_none() {
+            return Err(EngineError::new(
+                "this engine has no directional steering to set",
+            ));
+        }
+        self.call_ack("SetSteeringFfn", &Request::SetSteeringFfn { scale })?;
+        if let Ok(mut conn) = self.lock() {
+            conn.steer_ffn = Some(scale);
+        }
+        if let Ok(mut s) = self.steering.lock() {
+            *s = Some(scale);
+        }
+        Ok(())
+    }
+
+    fn set_steering_direction(&mut self, file: &Path, ffn: f32) -> Result<(), EngineError> {
+        if self.caps.steering_ffn.is_none() {
+            return Err(EngineError::new(
+                "this engine cannot switch steering direction live",
+            ));
+        }
+        let file = utf8_kv_path(file)?;
+        self.call_ack(
+            "SetSteeringDirection",
+            &Request::SetSteeringDirection {
+                file: file.clone(),
+                ffn,
+            },
+        )?;
+        if let Ok(mut conn) = self.lock() {
+            conn.steer_dir = Some((file, ffn));
+            // The direction carries its own scale; an earlier scale-only
+            // retarget no longer applies.
+            conn.steer_ffn = None;
+        }
+        if let Ok(mut s) = self.steering.lock() {
+            *s = Some(ffn);
+        }
+        Ok(())
+    }
+
+    fn vision_encode_file(&mut self, path: &str) -> Result<VisionEmbedding, EngineError> {
+        if !self.caps.has_vision {
+            return Err(EngineError::unsupported());
+        }
+        match self.call_fallible(&Request::VisionEncodeFile {
+            path: path.to_string(),
+        })? {
+            Response::Vision { id, tokens } => Ok(VisionEmbedding::opaque(
+                id,
+                u32::try_from(tokens).unwrap_or(u32::MAX),
+            )),
+            other => Err(unexpected("VisionEncodeFile", &other)),
+        }
+    }
+
+    fn set_pending_images(&mut self, images: Vec<(String, VisionImage)>) {
+        if !self.caps.has_vision {
+            return;
+        }
+        // An embedding that did not come from this plugin has no id to send;
+        // it cannot be placed, so it is left out like a refused one.
+        let images: Vec<(String, u64)> = images
+            .into_iter()
+            .filter_map(|(section, img)| img.embedding.opaque_id().map(|id| (section, id)))
+            .collect();
+        let _ = self.call_ack_quiet("SetPendingImages", &Request::SetPendingImages { images });
+    }
+
+    fn supports_handles(&self) -> bool {
+        self.caps.supports_handles
+    }
+
+    fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+        if !self.caps.supports_handles {
+            return Err(EngineError::unsupported());
+        }
+        let mut conn = self.lock()?;
+        conn.take_unreported()?;
+        let r = match conn.call(&Request::SnapshotKv) {
+            Ok(Response::Handle(h)) => match conn.wrap_handle(h) {
+                Ok(wrapped) => {
+                    conn.handles.insert(h);
+                    Ok(wrapped)
+                }
+                Err(e) => {
+                    // Not storable on our side: free it on the plugin's.
+                    let _ = conn.call(&Request::DropKv { handle: h });
+                    Err(e)
+                }
+            },
+            Ok(other) => Err(unexpected("SnapshotKv", &other)),
+            Err(e) => Err(e),
+        };
+        conn.reported(r)
+    }
+
+    fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+        if !self.caps.supports_handles {
+            return Err(EngineError::unsupported());
+        }
+        let mut conn = self.lock()?;
+        let Some(handle) = conn.live_handle(handle) else {
+            // A respawn reports itself through this error: the caller falls
+            // back to its durable snapshot, so there is nothing left to tell.
+            conn.unreported = false;
+            return Err(EngineError::new("handle lost"));
+        };
+        let r = match conn.call(&Request::RestoreKv { handle }) {
+            Ok(Response::Ack) => Ok(()),
+            Ok(other) => Err(unexpected("RestoreKv", &other)),
+            Err(e) => Err(e),
+        };
+        conn.reported(r)
+    }
+
+    fn drop_handle(&mut self, handle: u64) {
+        let Ok(mut conn) = self.lock() else { return };
+        if let Some(id) = conn.live_handle(handle) {
+            conn.handles.remove(&id);
+            let _ = conn.call(&Request::DropKv { handle: id });
+        }
+    }
+
+    fn reset_and_load_handle(&mut self, system: &str, handle: u64) -> Result<(), EngineError> {
+        if !self.caps.supports_handles {
+            return Err(EngineError::unsupported());
+        }
+        let mut conn = self.lock()?;
+        let Some(handle) = conn.live_handle(handle) else {
+            conn.unreported = false;
+            return Err(EngineError::new("handle lost"));
+        };
+        let r = match conn.call(&Request::ResetAndLoad {
+            system: system.to_string(),
+            handle,
+        }) {
+            Ok(Response::Ack) => Ok(()),
+            Ok(other) => Err(unexpected("ResetAndLoad", &other)),
+            Err(e) => Err(e),
+        };
+        conn.reported(r)
     }
 
     fn max_parallel(&self) -> usize {
@@ -1469,6 +1857,11 @@ mod tests {
             spec_capable: true,
             supports_aside: true,
             supports_decide: true,
+            supports_forked_aside: true,
+            supports_multiplexing: true,
+            supports_batch_fanout: true,
+            supports_handles: true,
+            steering_ffn: Some(0.5),
             kv_variant: "fake-kv".into(),
             max_parallel: 5,
         }
@@ -1490,6 +1883,207 @@ mod tests {
         (e, FakeHost { resp_w, req_r })
     }
 
+    /// Both aside tiers and `decide`, scripted; `generate` answers "main".
+    #[derive(Debug)]
+    struct AsideEngine;
+    impl Engine for AsideEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn supports_aside(&self) -> bool {
+            true
+        }
+        fn supports_forked_aside(&self) -> bool {
+            true
+        }
+        fn supports_decide(&self) -> bool {
+            true
+        }
+        fn generate_aside(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            if prompt == "spin" {
+                while !interrupt() {
+                    on_event(EngineEvent::Text("x".into()));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                return Ok(GenerationStats {
+                    interrupted: true,
+                    ..GenerationStats::default()
+                });
+            }
+            on_event(EngineEvent::Text(format!("aside:{prompt}")));
+            Ok(GenerationStats {
+                generated: 2,
+                ..GenerationStats::default()
+            })
+        }
+        fn generate_aside_forked(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text(format!("forked:{prompt}")));
+            Ok(GenerationStats {
+                generated: 3,
+                ..GenerationStats::default()
+            })
+        }
+        fn decide(&mut self, state: &str, q: &Question) -> Result<RawVerdict, EngineError> {
+            if state == "bad" {
+                return Err(EngineError::new("decide refused"));
+            }
+            Ok(RawVerdict {
+                index: q.options.len() - 1,
+                p: 0.75,
+                runner_up: Some((0, 0.125)),
+                abstained: true,
+                letter_mass: 0.5,
+            })
+        }
+    }
+
+    fn connect_aside() -> PluginEngine {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "aside".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut AsideEngine, &info, req_r, resp_w);
+        });
+        PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap()
+    }
+
+    fn run_aside(
+        e: &mut PluginEngine,
+        prompt: &str,
+        forked: bool,
+    ) -> Result<(String, GenerationStats), EngineError> {
+        let mut text = String::new();
+        let mut on = |ev| {
+            if let EngineEvent::Text(t) = ev {
+                text.push_str(&t);
+            }
+        };
+        let o = GenerationOptions::default();
+        let r = if forked {
+            e.generate_aside_forked(prompt, &o, &|| false, &mut on)
+        } else {
+            e.generate_aside(prompt, &o, &|| false, &mut on)
+        };
+        r.map(|s| (text, s))
+    }
+
+    #[test]
+    fn an_aside_streams_its_text_and_returns_stats_on_both_tiers() {
+        let mut e = connect_aside();
+        assert!(e.supports_aside() && e.supports_forked_aside() && e.supports_decide());
+        let (t, s) = run_aside(&mut e, "hi", false).unwrap();
+        assert_eq!((t.as_str(), s.generated), ("aside:hi", 2));
+        let (t, s) = run_aside(&mut e, "hi", true).unwrap();
+        assert_eq!((t.as_str(), s.generated), ("forked:hi", 3));
+    }
+
+    #[test]
+    fn cancelling_an_aside_returns_and_the_next_generate_works() {
+        let mut e = connect_aside();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = 0usize;
+        let stats = e
+            .generate_aside(
+                "spin",
+                &GenerationOptions::default(),
+                &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+                &mut |_| {
+                    seen += 1;
+                    if seen == 3 {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(stats.interrupted && seen >= 3);
+        let mut text = String::new();
+        e.generate(
+            Prompt::Flat("p"),
+            &GenerationOptions::default(),
+            &|| false,
+            &|| false,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    text.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "main");
+    }
+
+    #[test]
+    fn an_unsupported_plugin_gets_unsupported_without_a_request_on_the_wire() {
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        let (mut req_r, req_w) = pipe().unwrap();
+        let mut caps = odd_caps();
+        caps.supports_aside = false;
+        caps.supports_forked_aside = false;
+        caps.supports_decide = false;
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(caps)).unwrap();
+        let mut e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert!(!e.supports_aside() && !e.supports_forked_aside() && !e.supports_decide());
+        assert!(run_aside(&mut e, "x", false).unwrap_err().is_unsupported());
+        assert!(run_aside(&mut e, "x", true).unwrap_err().is_unsupported());
+        let d = e.decide("s", &Question::boolean("q"));
+        assert!(d.unwrap_err().is_unsupported());
+        // Dropping sends Shutdown: it must be the first and only frame.
+        drop(e);
+        let first: Option<Request> = read_json(&mut req_r).unwrap();
+        assert!(matches!(first, Some(Request::Shutdown)), "{first:?}");
+    }
+
+    #[test]
+    fn decide_returns_the_verdict_and_maps_an_engine_error_back() {
+        let mut e = connect_aside();
+        let v = e
+            .decide("ok", &Question::choice("q", &["a", "b", "c"]))
+            .unwrap();
+        assert_eq!(
+            v,
+            RawVerdict {
+                index: 2,
+                p: 0.75,
+                runner_up: Some((0, 0.125)),
+                abstained: true,
+                letter_mass: 0.5,
+            }
+        );
+        let err = e.decide("bad", &Question::boolean("q")).unwrap_err();
+        assert!(err.to_string().contains("decide refused"), "{err}");
+        assert!(!err.is_unsupported());
+        // The link survives the error.
+        assert_eq!(e.count_tokens("x"), e.count_tokens("x"));
+    }
+
     #[test]
     fn every_capability_getter_reports_the_hosts_caps() {
         let (e, _host) = fake_host(hello());
@@ -1502,11 +2096,14 @@ mod tests {
         assert_eq!(e.model_name(), "fake");
         assert!(e.is_local());
         assert!(e.spec_capable());
-        // Advertised by the host (odd_caps sets all three) but not
-        // implemented by the client, so masked.
-        assert!(!e.has_vision());
-        assert!(!e.supports_aside());
-        assert!(!e.supports_decide());
+        assert!(e.has_vision());
+        assert!(e.supports_handles());
+        assert_eq!(e.steering_ffn(), Some(0.5));
+        assert!(e.supports_aside());
+        assert!(e.supports_decide());
+        assert!(e.supports_forked_aside());
+        assert!(e.supports_multiplexing());
+        assert!(e.supports_batch_fanout());
         assert_eq!(e.kv_variant(), "fake-kv");
         assert_eq!(e.max_parallel(), 5);
         assert!(!e.can_release_gpu());
@@ -1520,6 +2117,57 @@ mod tests {
             syntax_id: "dsml41".into(),
             trace_stream_version: trace_stream::VERSION.into(),
         }
+    }
+
+    #[test]
+    fn a_v2_hello_is_refused() {
+        let err = fake_host(Hello {
+            protocol: 2,
+            ..hello()
+        })
+        .0
+        .unwrap_err();
+        assert!(err.to_string().contains("speaks protocol 2"), "{err}");
+    }
+
+    /// Claims multiplexing only, so a swapped flag would show.
+    #[derive(Debug)]
+    struct MuxEngine;
+    impl Engine for MuxEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            64
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_hosted_engine_claiming_multiplexing_shows_through_the_client() {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "mux".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut MuxEngine, &info, req_r, resp_w);
+        });
+        let e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert!(e.supports_multiplexing());
+        assert!(!e.supports_forked_aside());
+        assert!(!e.supports_batch_fanout());
     }
 
     #[test]
@@ -2158,5 +2806,533 @@ mod tests {
         assert_eq!(e.ctx_size(), 1234);
         assert!(e.warm_reset("s").unwrap_err().is_crashed());
         assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+
+    /// Batch and multiplexed runs, scripted; `spin` as main prompt runs until
+    /// interrupted.
+    #[derive(Debug)]
+    struct MultiEngine;
+    impl Engine for MultiEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate_multiplexed(
+            &mut self,
+            main_prompt: &str,
+            _a: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+            on_stream_end: &mut dyn FnMut(AsideStream),
+        ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+            let s = |generated, interrupted| GenerationStats {
+                generated,
+                interrupted,
+                ..GenerationStats::default()
+            };
+            if main_prompt == "spin" {
+                while !interrupt() {
+                    on_event(AsideStream::Main, EngineEvent::Text("m".into()));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                return Ok((s(7, true), s(8, true)));
+            }
+            on_event(AsideStream::Main, EngineEvent::Text("m1".into()));
+            on_event(AsideStream::Aside, EngineEvent::Text("a1".into()));
+            on_stream_end(AsideStream::Aside);
+            on_event(AsideStream::Main, EngineEvent::Text("m2".into()));
+            on_stream_end(AsideStream::Main);
+            Ok((s(2, false), s(1, false)))
+        }
+        fn generate_batch(
+            &mut self,
+            prompts: &[&str],
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+            for (slot, p) in prompts.iter().enumerate().rev() {
+                on_event(slot, EngineEvent::Text((*p).into()));
+            }
+            Some(
+                prompts
+                    .iter()
+                    .map(|p| {
+                        if *p == "bad" {
+                            Err(EngineError::new("slot refused"))
+                        } else {
+                            Ok((format!("r:{p}"), GenerationStats::default()))
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    fn connect_multi() -> PluginEngine {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "multi".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let _ = serve(&mut MultiEngine, &info, req_r, resp_w);
+        });
+        PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap()
+    }
+
+    fn run_multi(
+        e: &mut PluginEngine,
+        main: &str,
+        interrupt: &dyn Fn() -> bool,
+    ) -> (Vec<String>, (GenerationStats, GenerationStats)) {
+        let log = std::cell::RefCell::new(Vec::new());
+        let stats = e
+            .generate_multiplexed(
+                main,
+                "side",
+                &GenerationOptions::default(),
+                interrupt,
+                &mut |s, ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        log.borrow_mut().push(format!("{s:?}:{t}"));
+                    }
+                },
+                &mut |s| log.borrow_mut().push(format!("end {s:?}")),
+            )
+            .unwrap();
+        (log.into_inner(), stats)
+    }
+
+    #[test]
+    fn multiplexed_events_reach_the_callbacks_tagged_and_in_order() {
+        let mut e = connect_multi();
+        assert!(e.supports_multiplexing() && e.supports_batch_fanout());
+        let (log, (main, aside)) = run_multi(&mut e, "go", &|| false);
+        assert_eq!(
+            log,
+            ["Main:m1", "Aside:a1", "end Aside", "Main:m2", "end Main"]
+        );
+        assert_eq!((main.generated, aside.generated), (2, 1));
+    }
+
+    #[test]
+    fn cancelling_a_multiplexed_run_returns_both_stats() {
+        let mut e = connect_multi();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = 0usize;
+        let stats = e
+            .generate_multiplexed(
+                "spin",
+                "side",
+                &GenerationOptions::default(),
+                &|| stop.load(std::sync::atomic::Ordering::Relaxed),
+                &mut |_, _| {
+                    seen += 1;
+                    if seen == 3 {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(stats.0.interrupted && stats.1.interrupted);
+        assert_eq!((stats.0.generated, stats.1.generated), (7, 8));
+        // The link survives.
+        let (log, _) = run_multi(&mut e, "go", &|| false);
+        assert_eq!(log.len(), 5);
+    }
+
+    #[test]
+    fn a_batch_gives_one_result_per_prompt_in_order_with_slot_events() {
+        let mut e = connect_multi();
+        let mut slots = Vec::new();
+        let r = e
+            .generate_batch(
+                &["x", "bad", "z"],
+                &GenerationOptions::default(),
+                &|| false,
+                &mut |slot, ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        slots.push((slot, t));
+                    }
+                },
+            )
+            .expect("supported");
+        assert_eq!(
+            slots,
+            [(2, "z".to_string()), (1, "bad".into()), (0, "x".into())]
+        );
+        assert_eq!(r.len(), 3);
+        assert!(matches!(&r[0], Ok((t, _)) if t == "r:x"));
+        assert!(matches!(&r[1], Err(err) if err.to_string().contains("slot refused")));
+        assert!(matches!(&r[2], Ok((t, _)) if t == "r:z"));
+    }
+
+    #[test]
+    fn a_plugin_without_batch_or_multiplexing_gets_none_and_unsupported_on_an_empty_wire() {
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        let (mut req_r, req_w) = pipe().unwrap();
+        let mut caps = odd_caps();
+        caps.supports_multiplexing = false;
+        caps.supports_batch_fanout = false;
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(caps)).unwrap();
+        let mut e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert!(!e.supports_multiplexing() && !e.supports_batch_fanout());
+        let o = GenerationOptions::default();
+        assert!(
+            e.generate_batch(&["x"], &o, &|| false, &mut |_, _| {})
+                .is_none()
+        );
+        let r = e.generate_multiplexed("m", "a", &o, &|| false, &mut |_, _| {}, &mut |_| {});
+        assert!(r.unwrap_err().is_unsupported());
+        drop(e);
+        let first: Option<Request> = read_json(&mut req_r).unwrap();
+        assert!(matches!(first, Some(Request::Shutdown)), "{first:?}");
+    }
+
+    /// A session that is a counter and a system prompt, with handles,
+    /// steering and vision. A panic in `count_tokens("die")` kills the host
+    /// thread, which the client sees as a crash.
+    #[derive(Debug, Default)]
+    struct HandleEngine {
+        n: u32,
+        system: String,
+        snaps: std::collections::HashMap<u64, (u32, String)>,
+        next: u64,
+        steering: Option<f32>,
+        pending: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Engine for HandleEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            4096
+        }
+        fn count_tokens(&self, text: &str) -> i32 {
+            assert!(text != "die", "scripted crash");
+            1
+        }
+        fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+            self.n = 0;
+            self.system = system.to_string();
+            Ok(())
+        }
+        fn warm_append(&mut self, _t: Option<&str>) -> Result<(), EngineError> {
+            self.n += 1;
+            Ok(())
+        }
+        fn kv_reuse_probe(&mut self, _t: &str, _k: ThinkMode) -> Option<KvReuse> {
+            Some(KvReuse {
+                live: i32::try_from(self.n).unwrap(),
+                common: i32::try_from(self.system.len()).unwrap(),
+            })
+        }
+        fn supports_handles(&self) -> bool {
+            true
+        }
+        fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+            self.next += 1;
+            self.snaps.insert(self.next, (self.n, self.system.clone()));
+            Ok(self.next)
+        }
+        fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+            let (n, system) = self
+                .snaps
+                .get(&handle)
+                .cloned()
+                .ok_or_else(|| EngineError::new("unknown handle"))?;
+            self.n = n;
+            self.system = system;
+            Ok(())
+        }
+        fn drop_handle(&mut self, handle: u64) {
+            self.snaps.remove(&handle);
+        }
+        fn steering_ffn(&self) -> Option<f32> {
+            self.steering
+        }
+        fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+            if scale < 0.0 {
+                return Err(EngineError::new("negative scale"));
+            }
+            self.steering = Some(scale);
+            Ok(())
+        }
+        fn set_steering_direction(&mut self, file: &Path, ffn: f32) -> Result<(), EngineError> {
+            if !file.to_string_lossy().ends_with(".vec") {
+                return Err(EngineError::new("not a vector file"));
+            }
+            self.steering = Some(ffn);
+            Ok(())
+        }
+        fn has_vision(&self) -> bool {
+            true
+        }
+        fn vision_encode_file(
+            &mut self,
+            path: &str,
+        ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+            if path.rsplit('.').next() == Some("bad") {
+                return Err(EngineError::new("cannot decode image"));
+            }
+            let mut e = VisionEmbedding::opaque(0, 9);
+            e.fingerprint = [u8::try_from(path.len()).unwrap(); 32];
+            Ok(e)
+        }
+        fn set_pending_images(&mut self, images: Vec<(String, VisionImage)>) {
+            let mut p = self.pending.lock().unwrap();
+            p.extend(images.into_iter().map(|(s, _)| s));
+        }
+    }
+
+    fn handle_host() -> std::io::Result<Link> {
+        let (req_r, req_w) = pipe()?;
+        let (resp_r, resp_w) = pipe()?;
+        let info = HostInfo {
+            plugin: "handles".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = HandleEngine {
+                steering: Some(1.0),
+                ..HandleEngine::default()
+            };
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        Ok(Link::from_streams(resp_r, req_w))
+    }
+
+    fn handle_engine() -> PluginEngine {
+        PluginEngine::with_respawn(
+            Box::new(|| handle_host().map_err(|e| EngineError::new(format!("cannot start: {e}")))),
+            "dsml41",
+            Box::new(|_| {}),
+        )
+        .unwrap()
+    }
+
+    fn state(e: &mut PluginEngine) -> (i32, i32) {
+        let k = e.kv_reuse_probe("", ThinkMode::default()).unwrap();
+        (k.live, k.common)
+    }
+
+    #[test]
+    fn steering_setters_round_trip_and_their_result_maps_back() {
+        let mut e = handle_engine();
+        assert_eq!(e.steering_ffn(), Some(1.0));
+        e.set_steering_ffn(2.5).unwrap();
+        assert_eq!(e.steering_ffn(), Some(2.5));
+        let err = e.set_steering_ffn(-1.0).unwrap_err();
+        assert!(err.to_string().contains("negative scale"), "{err}");
+        assert_eq!(e.steering_ffn(), Some(2.5), "a refusal changes nothing");
+        e.set_steering_direction(Path::new("/x/a.vec"), 3.0)
+            .unwrap();
+        assert_eq!(e.steering_ffn(), Some(3.0));
+        let err = e
+            .set_steering_direction(Path::new("/x/a.txt"), 4.0)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a vector"), "{err}");
+    }
+
+    #[test]
+    fn steering_on_a_plugin_without_it_sends_nothing() {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "echo".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = EchoEngine::new(4096);
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        let mut e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert_eq!(e.steering_ffn(), None);
+        assert!(e.set_steering_ffn(1.0).is_err());
+        assert!(e.set_steering_direction(Path::new("/a.vec"), 1.0).is_err());
+        assert!(!e.has_vision());
+        assert!(e.vision_encode_file("/a.png").unwrap_err().is_unsupported());
+        assert!(!e.supports_handles());
+        assert!(e.snapshot_handle().unwrap_err().is_unsupported());
+        assert!(e.restore_handle(1).unwrap_err().is_unsupported());
+        assert!(
+            e.reset_and_load_handle("s", 1)
+                .unwrap_err()
+                .is_unsupported()
+        );
+        // Still in step: nothing stray was sent.
+        assert!(e.count_tokens("abcd") >= 1);
+    }
+
+    #[test]
+    fn vision_encode_gives_an_opaque_embedding_and_pending_images_resolve_by_id() {
+        let mut e = handle_engine();
+        assert!(e.has_vision());
+        let emb = e.vision_encode_file("/a.png").unwrap();
+        assert_eq!(emb.token_count, 9);
+        assert!(emb.data.is_empty(), "embedding bytes never cross the pipe");
+        assert!(emb.opaque_id().is_some());
+        assert!(e.vision_encode_file("/a.bad").is_err());
+        let img = VisionImage {
+            path: "/a.png".into(),
+            embedding: emb,
+        };
+        e.set_pending_images(vec![("[user]\nhi\n".into(), img.clone())]);
+        // An embedding the plugin never issued is refused by the host, which
+        // leaves the earlier set in place (observed through the next call).
+        let stranger = VisionImage {
+            path: "/z.png".into(),
+            embedding: VisionEmbedding::opaque(12345, 1),
+        };
+        e.set_pending_images(vec![("[user]\nbye\n".into(), stranger)]);
+        // A non-opaque embedding has no id and is dropped client-side.
+        let local = VisionImage {
+            path: "/l.png".into(),
+            embedding: VisionEmbedding {
+                data: vec![0.0],
+                token_count: 1,
+                layout: 0,
+                grid_width: 0,
+                grid_height: 0,
+                width: 0,
+                height: 0,
+                content_width: 0,
+                content_height: 0,
+                fingerprint: [3; 32],
+            },
+        };
+        e.set_pending_images(vec![("[user]\nlocal\n".into(), local)]);
+        assert!(e.count_tokens("x") >= 1, "the link is still in step");
+    }
+
+    #[test]
+    fn snapshot_mutate_restore_returns_the_session_to_the_snapshot() {
+        let mut e = handle_engine();
+        assert!(e.supports_handles());
+        e.warm_reset("abc").unwrap();
+        e.warm_append(None).unwrap();
+        let h = e.snapshot_handle().unwrap();
+        for _ in 0..3 {
+            e.warm_append(None).unwrap();
+        }
+        assert_eq!(state(&mut e), (4, 3));
+        e.restore_handle(h).unwrap();
+        assert_eq!(state(&mut e), (1, 3));
+    }
+
+    #[test]
+    fn reset_and_load_is_one_request_and_leaves_the_restored_state() {
+        let mut e = handle_engine();
+        e.warm_reset("abc").unwrap();
+        e.warm_append(None).unwrap();
+        let h = e.snapshot_handle().unwrap();
+        e.warm_append(None).unwrap();
+        e.reset_and_load_handle("new-system", h).unwrap();
+        assert_eq!(state(&mut e), (1, 3));
+        // The host refuses an id it never issued with one Failed, not a hang.
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(odd_caps())).unwrap();
+        let mut e2 = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        // The handle was never issued here, so it is lost without a request.
+        assert_eq!(
+            e2.reset_and_load_handle("s", 77).unwrap_err().to_string(),
+            "handle lost"
+        );
+        let mut req_r = req_r;
+        drop(e2);
+        // Only the Shutdown from drop is on the wire: no ResetAndLoad was sent.
+        assert!(matches!(
+            read_json::<Request>(&mut req_r).unwrap(),
+            Some(Request::Shutdown) | None
+        ));
+    }
+
+    #[test]
+    fn a_dropped_handle_cannot_be_restored() {
+        let mut e = handle_engine();
+        let h = e.snapshot_handle().unwrap();
+        e.drop_handle(h);
+        let err = e.restore_handle(h).unwrap_err();
+        assert_eq!(err.to_string(), "handle lost");
+        // Dropping an unknown handle is harmless.
+        e.drop_handle(999);
+    }
+
+    #[test]
+    fn after_a_respawn_an_old_handle_is_lost_and_a_fresh_snapshot_works() {
+        let mut e = handle_engine();
+        e.warm_reset("abc").unwrap();
+        let old = e.snapshot_handle().unwrap();
+        // Kill the plugin: the panic ends its serving thread and the pipes.
+        let _ = e.count_tokens("die");
+        // The respawned process has an empty session; a call that can report
+        // an error learns of the crash (or the lost handle) first.
+        let err = e.restore_handle(old).unwrap_err();
+        assert_eq!(err.to_string(), "handle lost");
+        // The replacement issues a handle of its own, which works. Its
+        // numbering restarts, so the old number may even coincide; the old one
+        // stays lost because the client forgot it at the respawn.
+        e.warm_reset("xyz").unwrap();
+        e.warm_append(None).unwrap();
+        let fresh = e.snapshot_handle().unwrap();
+        e.warm_append(None).unwrap();
+        e.restore_handle(fresh).unwrap();
+        assert_eq!(state(&mut e), (1, 3));
+    }
+
+    #[test]
+    fn a_reissued_plugin_number_does_not_revive_a_stale_handle() {
+        let mut e = handle_engine();
+        e.warm_reset("abc").unwrap();
+        let h1 = e.snapshot_handle().unwrap();
+        let _ = e.count_tokens("die");
+        // The first fallible call reports the crash once.
+        assert!(e.warm_reset("xyz").unwrap_err().is_crashed());
+        // The replacement numbers from 1 again, so its first handle carries
+        // the same plugin-side number as h1 under a newer epoch.
+        e.warm_reset("xyz").unwrap();
+        let h2 = e.snapshot_handle().unwrap();
+        assert_ne!(h1, h2, "the epoch tells them apart");
+        assert_eq!(h1 & HANDLE_ID_MASK, h2 & HANDLE_ID_MASK);
+        assert_eq!(e.restore_handle(h1).unwrap_err().to_string(), "handle lost");
+        assert_eq!(
+            e.reset_and_load_handle("s", h1).unwrap_err().to_string(),
+            "handle lost"
+        );
+        e.drop_handle(h1);
+        e.restore_handle(h2).unwrap();
     }
 }

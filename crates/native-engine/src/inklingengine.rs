@@ -1034,6 +1034,7 @@ enum Body {
 /// (`write`, `edit`), so `StreamRenderer` sees `● Writing <path>` and live
 /// `… N lines` progress token-by-token instead of waiting for the closing `}`.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)] // flat parser state, one flag per mid-token condition
 struct JsonToolStreamer {
     /// Byte cursor into `InklingTranslator::tool`.
     cursor: usize,
@@ -1092,30 +1093,11 @@ impl JsonToolStreamer {
                     }
                 }
                 JsonStreamPhase::ExpectKeyOrEnd => {
-                    if b.is_ascii_whitespace() {
-                        self.cursor += 1;
-                    } else if b == b'}' {
-                        self.cursor += 1;
-                        if self.opened {
-                            out.push_str(CALL_CLOSE);
-                        }
-                        self.phase = JsonStreamPhase::Done;
-                    } else if b == b'"' {
-                        self.cursor += 1;
-                        self.key_buf.clear();
-                        self.in_escape = false;
-                        self.unicode_hex.clear();
-                        self.high_surrogate = None;
-                        self.phase = JsonStreamPhase::InKey;
-                    } else {
-                        self.aborted = true;
-                    }
+                    self.step_key_or_end(b, &mut out);
                 }
                 JsonStreamPhase::InKey => {
                     self.cursor += 1;
-                    if let Some(done) = self.feed_json_string_byte(b, true, &mut out)
-                        && done
-                    {
+                    if self.feed_json_string_byte(b, true, &mut out) {
                         if !self.opened && self.key_buf == "name" {
                             // Could be wrapped `{"name":..., "args":...}` — fall back cleanly.
                             self.aborted = true;
@@ -1125,20 +1107,7 @@ impl JsonToolStreamer {
                     }
                 }
                 JsonStreamPhase::ExpectColon => {
-                    if b.is_ascii_whitespace() {
-                        self.cursor += 1;
-                    } else if b == b':' {
-                        self.cursor += 1;
-                        if !self.opened {
-                            out.push_str(CALL_OPEN);
-                            out.push_str(tool_name);
-                            self.opened = true;
-                        }
-                        let _ = write!(out, "<arg_key>{}</arg_key><arg_value>", self.key_buf);
-                        self.phase = JsonStreamPhase::ExpectVal;
-                    } else {
-                        self.aborted = true;
-                    }
+                    self.step_colon(b, tool_name, &mut out);
                 }
                 JsonStreamPhase::ExpectVal => {
                     if b.is_ascii_whitespace() {
@@ -1159,40 +1128,14 @@ impl JsonToolStreamer {
                 }
                 JsonStreamPhase::InStringVal => {
                     self.cursor += 1;
-                    if let Some(done) = self.feed_json_string_byte(b, false, &mut out)
-                        && done
-                    {
+                    if self.feed_json_string_byte(b, false, &mut out) {
                         out.push_str(&self.utf8_buf.flush());
                         out.push_str("</arg_value>");
                         self.phase = JsonStreamPhase::ExpectCommaOrEnd;
                     }
                 }
                 JsonStreamPhase::InRawVal => {
-                    if !self.raw_in_str && self.raw_depth == 0 && (b == b',' || b == b'}') {
-                        let s = String::from_utf8_lossy(&self.raw_val);
-                        out.push_str(s.trim());
-                        out.push_str("</arg_value>");
-                        self.raw_val.clear();
-                        self.phase = JsonStreamPhase::ExpectCommaOrEnd;
-                    } else {
-                        self.cursor += 1;
-                        self.raw_val.push(b);
-                        if self.raw_in_str {
-                            if self.raw_esc {
-                                self.raw_esc = false;
-                            } else if b == b'\\' {
-                                self.raw_esc = true;
-                            } else if b == b'"' {
-                                self.raw_in_str = false;
-                            }
-                        } else if b == b'"' {
-                            self.raw_in_str = true;
-                        } else if b == b'{' || b == b'[' {
-                            self.raw_depth += 1;
-                        } else if b == b'}' || b == b']' {
-                            self.raw_depth = self.raw_depth.saturating_sub(1);
-                        }
-                    }
+                    self.step_raw_val(b, &mut out);
                 }
                 JsonStreamPhase::ExpectCommaOrEnd => {
                     if b.is_ascii_whitespace() {
@@ -1214,8 +1157,78 @@ impl JsonToolStreamer {
         out
     }
 
-    /// Consumes one byte inside a JSON string. Returns `Some(true)` on closing `"`.
-    fn feed_json_string_byte(&mut self, b: u8, into_key: bool, out: &mut String) -> Option<bool> {
+    /// One byte where an object key or the closing `}` is expected.
+    fn step_key_or_end(&mut self, b: u8, out: &mut String) {
+        if b.is_ascii_whitespace() {
+            self.cursor += 1;
+        } else if b == b'}' {
+            self.cursor += 1;
+            if self.opened {
+                out.push_str(CALL_CLOSE);
+            }
+            self.phase = JsonStreamPhase::Done;
+        } else if b == b'"' {
+            self.cursor += 1;
+            self.key_buf.clear();
+            self.in_escape = false;
+            self.unicode_hex.clear();
+            self.high_surrogate = None;
+            self.phase = JsonStreamPhase::InKey;
+        } else {
+            self.aborted = true;
+        }
+    }
+
+    /// One byte where the `:` after a key is expected; the first one opens
+    /// the call.
+    fn step_colon(&mut self, b: u8, tool_name: &str, out: &mut String) {
+        if b.is_ascii_whitespace() {
+            self.cursor += 1;
+        } else if b == b':' {
+            self.cursor += 1;
+            if !self.opened {
+                out.push_str(CALL_OPEN);
+                out.push_str(tool_name);
+                self.opened = true;
+            }
+            let _ = write!(out, "<arg_key>{}</arg_key><arg_value>", self.key_buf);
+            self.phase = JsonStreamPhase::ExpectVal;
+        } else {
+            self.aborted = true;
+        }
+    }
+
+    /// One byte of a non-string value, which is buffered whole.
+    fn step_raw_val(&mut self, b: u8, out: &mut String) {
+        if !self.raw_in_str && self.raw_depth == 0 && (b == b',' || b == b'}') {
+            let s = String::from_utf8_lossy(&self.raw_val);
+            out.push_str(s.trim());
+            out.push_str("</arg_value>");
+            self.raw_val.clear();
+            self.phase = JsonStreamPhase::ExpectCommaOrEnd;
+        } else {
+            self.cursor += 1;
+            self.raw_val.push(b);
+            if self.raw_in_str {
+                if self.raw_esc {
+                    self.raw_esc = false;
+                } else if b == b'\\' {
+                    self.raw_esc = true;
+                } else if b == b'"' {
+                    self.raw_in_str = false;
+                }
+            } else if b == b'"' {
+                self.raw_in_str = true;
+            } else if b == b'{' || b == b'[' {
+                self.raw_depth += 1;
+            } else if b == b'}' || b == b']' {
+                self.raw_depth = self.raw_depth.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Consumes one byte inside a JSON string. Returns true on closing `"`.
+    fn feed_json_string_byte(&mut self, b: u8, into_key: bool, out: &mut String) -> bool {
         let push_ch = |ch: char, into_key: bool, key_buf: &mut String, out: &mut String| {
             if into_key {
                 key_buf.push(ch);
@@ -1258,7 +1271,7 @@ impl JsonToolStreamer {
                 self.unicode_hex.clear();
                 self.high_surrogate = None;
             }
-            return Some(false);
+            return false;
         }
         if self.in_escape {
             self.in_escape = false;
@@ -1280,27 +1293,27 @@ impl JsonToolStreamer {
                 }
                 other => push_ch(other as char, into_key, &mut self.key_buf, out),
             }
-            return Some(false);
+            return false;
         }
         if b == b'\\' {
             if !into_key {
                 out.push_str(&self.utf8_buf.flush());
             }
             self.in_escape = true;
-            return Some(false);
+            return false;
         }
         if b == b'"' {
-            return Some(true);
+            return true;
         }
         if into_key {
             self.key_buf.push(b as char);
         } else {
-            let s = self.utf8_buf.push(&[b]);
+            let s = self.utf8_buf.push([b]);
             if !s.is_empty() {
                 out.push_str(&s);
             }
         }
-        Some(false)
+        false
     }
 
     fn finish_open(&mut self) -> String {

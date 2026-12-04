@@ -1,7 +1,8 @@
 //! Message types exchanged between plank core and an engine plugin.
 
+use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
-    EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, ThinkMode,
+    AsideStream, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, ThinkMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,18 @@ pub struct Caps {
     pub supports_aside: bool,
     /// The engine supports System-1 decisions.
     pub supports_decide: bool,
+    /// The engine supports forked aside generations.
+    pub supports_forked_aside: bool,
+    /// The engine can run a main and an aside generation at once.
+    pub supports_multiplexing: bool,
+    /// The engine can fan a batch of prompts out across slots.
+    pub supports_batch_fanout: bool,
+    /// The engine keeps KV snapshots behind plugin-side handles.
+    pub supports_handles: bool,
+    /// The FFN steering scale the engine starts with; `None` when it has no
+    /// steering vector, so steering requests are never sent.
+    #[serde(default)]
+    pub steering_ffn: Option<f32>,
     /// KV layout variant tag.
     pub kv_variant: String,
     /// Maximum concurrent sessions.
@@ -71,7 +84,57 @@ pub enum Request {
         /// Sampling and limit options.
         opts: GenerationOptions,
     },
-    /// Interrupt the generation with this id.
+    /// Start a destructive-with-restore aside on the live session; events and
+    /// a final `Done` carry the same `id`, like `Generate`.
+    GenerateAside {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// Prompt text.
+        prompt: String,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Start an aside on a forked session; events and a final `Done` carry
+    /// the same `id`.
+    GenerateAsideForked {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// Prompt text.
+        prompt: String,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Answer one System-1 `question` about `state`; answered with
+    /// `Response::Verdict`.
+    Decide {
+        /// The state the question is asked against.
+        state: String,
+        /// The question and its options.
+        question: Question,
+    },
+    /// Decode `prompts` in one batched pass; answered with tagged
+    /// `SlotEvent`s and a final `BatchDone`, all under `id`.
+    GenerateBatch {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// One prompt per slot.
+        prompts: Vec<String>,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Run the main task and an aside interleaved; answered with tagged
+    /// `StreamEvent`s, a `StreamEnd` per stream and a final `MultiDone`.
+    GenerateMultiplexed {
+        /// Caller-chosen generation id.
+        id: u64,
+        /// The main task's prompt.
+        main_prompt: String,
+        /// The aside's prompt.
+        aside_prompt: String,
+        /// Sampling and limit options.
+        opts: GenerationOptions,
+    },
+    /// Interrupt the generation (aside, batch or multiplexed run) with this id.
     Cancel {
         /// Generation id.
         id: u64,
@@ -144,6 +207,54 @@ pub enum Request {
         /// Signature the blob must carry.
         signature: String,
     },
+    /// Retarget FFN steering; answered with `Ack`, or `Failed` when refused.
+    SetSteeringFfn {
+        /// New FFN scale.
+        scale: f32,
+    },
+    /// Steer along the vector in `file` at FFN scale `ffn`; answered with
+    /// `Ack`, or `Failed` when refused.
+    SetSteeringDirection {
+        /// Vector file on the host's filesystem.
+        file: String,
+        /// FFN scale.
+        ffn: f32,
+    },
+    /// Encode the image at `path`; answered with `Response::Vision`. The
+    /// embedding stays in the plugin.
+    VisionEncodeFile {
+        /// Image file on the host's filesystem.
+        path: String,
+    },
+    /// Hand the engine the images the next generation carries, as (path,
+    /// plugin-issued embedding id) pairs; answered with `Ack`, or `Failed`
+    /// naming an id the plugin does not hold.
+    SetPendingImages {
+        /// Path and embedding id of each image.
+        images: Vec<(String, u64)>,
+    },
+    /// Capture the live session behind a new handle; answered with
+    /// `Response::Handle`, or `Failed`.
+    SnapshotKv,
+    /// Return the live session to the snapshot behind `handle`; answered with
+    /// `Ack`, or `Failed` for an unknown handle.
+    RestoreKv {
+        /// Handle from `SnapshotKv`.
+        handle: u64,
+    },
+    /// Release the snapshot behind `handle`; answered with `Ack`.
+    DropKv {
+        /// Handle from `SnapshotKv`.
+        handle: u64,
+    },
+    /// Reset the session to `system`, then restore `handle`, as one request;
+    /// answered with `Ack`, or `Failed` (the session is then unspecified).
+    ResetAndLoad {
+        /// System prompt.
+        system: String,
+        /// Handle from `SnapshotKv`.
+        handle: u64,
+    },
     /// Drop the live session.
     ReleaseSession,
     /// Exit the plugin.
@@ -195,6 +306,61 @@ pub enum Response {
     /// Answer to `LoadKv`: `true` when restored, `false` on a miss. No raw
     /// frame follows.
     Loaded(bool),
+    /// Answer to `Decide`.
+    Verdict(RawVerdict),
+    /// One event of batch slot `slot` of request `id`.
+    SlotEvent {
+        /// Generation id.
+        id: u64,
+        /// Index into the request's prompts.
+        slot: usize,
+        /// The event.
+        event: EngineEvent,
+    },
+    /// One event of a multiplexed request, tagged with its stream in the
+    /// frame, never inferred from order.
+    StreamEvent {
+        /// Generation id.
+        id: u64,
+        /// Which stream the event belongs to.
+        stream: AsideStream,
+        /// The event.
+        event: EngineEvent,
+    },
+    /// A stream of a multiplexed request finished; sent as soon as it does,
+    /// before `MultiDone`.
+    StreamEnd {
+        /// Generation id.
+        id: u64,
+        /// The stream that ended.
+        stream: AsideStream,
+    },
+    /// A batch finished: one result per prompt, in order.
+    BatchDone {
+        /// Generation id.
+        id: u64,
+        /// Each slot's text and statistics, or its error.
+        results: Vec<Result<(String, GenerationStats), EngineError>>,
+    },
+    /// A multiplexed run finished.
+    MultiDone {
+        /// Generation id.
+        id: u64,
+        /// The main stream's statistics.
+        main: GenerationStats,
+        /// The aside stream's statistics.
+        aside: GenerationStats,
+    },
+    /// Answer to `VisionEncodeFile`: the plugin-issued id of the embedding it
+    /// keeps, and its visual token count.
+    Vision {
+        /// Embedding id.
+        id: u64,
+        /// Number of visual tokens.
+        tokens: usize,
+    },
+    /// Answer to `SnapshotKv`.
+    Handle(u64),
     /// Request completed with nothing to return.
     Ack,
 }
@@ -259,6 +425,31 @@ mod tests {
                 prompt: "p".into(),
                 opts: opts(),
             },
+            Request::GenerateAside {
+                id: 2,
+                prompt: "btw".into(),
+                opts: opts(),
+            },
+            Request::GenerateAsideForked {
+                id: 3,
+                prompt: "fork".into(),
+                opts: opts(),
+            },
+            Request::Decide {
+                state: "st".into(),
+                question: Question::choice("q?", &["a", "b", "c"]),
+            },
+            Request::GenerateBatch {
+                id: 4,
+                prompts: vec!["a".into(), "b".into()],
+                opts: opts(),
+            },
+            Request::GenerateMultiplexed {
+                id: 5,
+                main_prompt: "m".into(),
+                aside_prompt: "s".into(),
+                opts: opts(),
+            },
             Request::Cancel { id: 9 },
             Request::CountTokens {
                 text: "count me".into(),
@@ -295,6 +486,24 @@ mod tests {
                 path: "/tmp/ké dir/a b.kv".into(),
                 signature: "sig é".into(),
             },
+            Request::SetSteeringFfn { scale: 0.5 },
+            Request::SetSteeringDirection {
+                file: "/tmp/v é.bin".into(),
+                ffn: 1.5,
+            },
+            Request::VisionEncodeFile {
+                path: "/tmp/i.png".into(),
+            },
+            Request::SetPendingImages {
+                images: vec![("/tmp/i.png".into(), 7), ("b".into(), 8)],
+            },
+            Request::SnapshotKv,
+            Request::RestoreKv { handle: 4 },
+            Request::DropKv { handle: 5 },
+            Request::ResetAndLoad {
+                system: "sys".into(),
+                handle: 6,
+            },
             Request::ReleaseSession,
             Request::Shutdown,
         ]
@@ -305,8 +514,8 @@ mod tests {
         let reqs = all_requests();
         assert_eq!(
             reqs.len(),
-            18,
-            "17 variants, WarmAppend covered with Some and None"
+            31,
+            "30 variants, WarmAppend covered with Some and None"
         );
         for r in &reqs {
             let back: Request = round(r);
@@ -431,6 +640,11 @@ mod tests {
             spec_capable: true,
             supports_aside: true,
             supports_decide: true,
+            supports_forked_aside: true,
+            supports_multiplexing: true,
+            supports_batch_fanout: true,
+            supports_handles: true,
+            steering_ffn: Some(0.75),
             kv_variant: "f16".into(),
             max_parallel: 3,
         }
@@ -446,7 +660,10 @@ mod tests {
         assert!(c.wants_structured && c.emits_think_tags && c.kv_truncates_exactly);
         assert!(c.splits_system_tail && c.is_local && c.has_vision);
         assert!(c.spec_capable && c.supports_aside && c.supports_decide);
+        assert!(c.supports_forked_aside && c.supports_multiplexing);
+        assert!(c.supports_batch_fanout && c.supports_handles);
         assert_eq!((c.ctx_size, c.max_parallel), (8192, 3));
+        assert_eq!(c.steering_ffn, Some(0.75));
     }
 
     fn all_responses() -> Vec<Response> {
@@ -502,8 +719,131 @@ mod tests {
             Response::Saved(false),
             Response::Loaded(true),
             Response::Loaded(false),
+            Response::Verdict(verdict()),
+            Response::SlotEvent {
+                id: 4,
+                slot: 1,
+                event: EngineEvent::Text("s".into()),
+            },
+            Response::StreamEvent {
+                id: 5,
+                stream: AsideStream::Aside,
+                event: EngineEvent::Text("a".into()),
+            },
+            Response::StreamEnd {
+                id: 5,
+                stream: AsideStream::Main,
+            },
+            Response::BatchDone {
+                id: 4,
+                results: vec![
+                    Ok(("t".into(), GenerationStats::default())),
+                    Err(EngineError::new("slot failed")),
+                ],
+            },
+            Response::MultiDone {
+                id: 5,
+                main: GenerationStats::default(),
+                aside: GenerationStats::default(),
+            },
+            Response::Vision { id: 7, tokens: 64 },
+            Response::Handle(9),
             Response::Ack,
         ]
+    }
+
+    fn verdict() -> RawVerdict {
+        RawVerdict {
+            index: 1,
+            p: 0.75,
+            runner_up: Some((0, 0.125)),
+            abstained: true,
+            letter_mass: 0.5,
+        }
+    }
+
+    #[test]
+    fn aside_and_decide_payloads_survive() {
+        match round(&Request::GenerateAside {
+            id: 2,
+            prompt: "btw".into(),
+            opts: opts(),
+        }) {
+            Request::GenerateAside {
+                id,
+                prompt,
+                opts: o,
+            } => {
+                assert_eq!((id, prompt.as_str(), o.seed), (2, "btw", 42));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match round(&Request::GenerateAsideForked {
+            id: 3,
+            prompt: "fork".into(),
+            opts: opts(),
+        }) {
+            Request::GenerateAsideForked {
+                id,
+                prompt,
+                opts: o,
+            } => {
+                assert_eq!((id, prompt.as_str(), o.n_predict), (3, "fork", 77));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        let q = Question::choice("q?", &["a", "b", "c"]);
+        match round(&Request::Decide {
+            state: "st".into(),
+            question: q.clone(),
+        }) {
+            Request::Decide { state, question } => {
+                assert_eq!(state, "st");
+                assert_eq!(question, q);
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        assert!(matches!(round(&Response::Verdict(verdict())),
+            Response::Verdict(v) if v == verdict()));
+    }
+
+    #[test]
+    fn batch_and_multiplexed_payloads_survive() {
+        match round(&Request::GenerateBatch {
+            id: 4,
+            prompts: vec!["a".into(), "b".into()],
+            opts: opts(),
+        }) {
+            Request::GenerateBatch { id, prompts, .. } => {
+                assert_eq!((id, prompts), (4, vec!["a".to_string(), "b".to_string()]));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match round(&Response::StreamEvent {
+            id: 5,
+            stream: AsideStream::Aside,
+            event: EngineEvent::Text("a".into()),
+        }) {
+            Response::StreamEvent { id, stream, event } => {
+                assert_eq!((id, stream), (5, AsideStream::Aside));
+                assert!(matches!(event, EngineEvent::Text(t) if t == "a"));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
+        match round(&Response::BatchDone {
+            id: 4,
+            results: vec![
+                Ok(("t".into(), GenerationStats::default())),
+                Err(EngineError::new("slot failed")),
+            ],
+        }) {
+            Response::BatchDone { results, .. } => {
+                assert_eq!(results.len(), 2);
+                assert!(matches!(&results[0], Ok((t, _)) if t == "t"));
+                assert!(matches!(&results[1], Err(e) if e.to_string().contains("slot failed")));
+            }
+            other => panic!("wrong variant {other:?}"),
+        }
     }
 
     #[test]
@@ -511,8 +851,8 @@ mod tests {
         let rs = all_responses();
         assert_eq!(
             rs.len(),
-            20,
-            "13 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
+            28,
+            "19 variants, with Event/Failed/Probe/Saved/Loaded in several shapes"
         );
         for r in &rs {
             let back: Response = round(r);
@@ -598,6 +938,48 @@ mod tests {
             Response::Loaded(false)
         ));
         assert!(matches!(rt(Response::Ack), Response::Ack));
+        assert!(matches!(
+            rt(Response::Vision { id: 7, tokens: 64 }),
+            Response::Vision { id: 7, tokens: 64 }
+        ));
+        assert!(matches!(rt(Response::Handle(9)), Response::Handle(9)));
+    }
+
+    #[test]
+    fn steering_vision_and_handle_requests_keep_their_payloads() {
+        let rt = |r: Request| round(&r);
+        assert!(matches!(
+            rt(Request::SetSteeringFfn { scale: 0.5 }),
+            Request::SetSteeringFfn { scale } if (scale - 0.5).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            rt(Request::SetSteeringDirection { file: "f é".into(), ffn: 1.5 }),
+            Request::SetSteeringDirection { file, ffn } if file == "f é" && (ffn - 1.5).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            rt(Request::SetPendingImages { images: vec![("p".into(), 3)] }),
+            Request::SetPendingImages { images } if images == vec![("p".to_string(), 3)]
+        ));
+        assert!(matches!(
+            rt(Request::ResetAndLoad { system: "s".into(), handle: 6 }),
+            Request::ResetAndLoad { system, handle: 6 } if system == "s"
+        ));
+        assert!(matches!(
+            rt(Request::RestoreKv { handle: 4 }),
+            Request::RestoreKv { handle: 4 }
+        ));
+        assert!(matches!(
+            rt(Request::DropKv { handle: 5 }),
+            Request::DropKv { handle: 5 }
+        ));
+    }
+
+    #[test]
+    fn a_caps_frame_without_steering_reads_as_none() {
+        let mut v = serde_json::to_value(caps()).unwrap();
+        v.as_object_mut().unwrap().remove("steering_ffn");
+        let c: Caps = serde_json::from_value(v).unwrap();
+        assert_eq!(c.steering_ffn, None);
     }
 
     #[test]

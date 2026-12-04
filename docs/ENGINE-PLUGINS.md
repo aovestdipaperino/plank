@@ -26,7 +26,7 @@ package, so a plugin binary links them alone.
   re-exports each of them at its old path.
 - `crates/engine-protocol` is the wire format: length-prefixed frames
   (`frame.rs`) and the `Request`/`Response` messages (`msg.rs`), with
-  `PROTOCOL_VERSION`.
+  `PROTOCOL_VERSION` (currently 3).
 - `crates/engine-host` serves any `Engine` over the protocol (`serve`), and
   owns `take_protocol_stdout`, the guard a host calls first so stray
   `println!` output goes to stderr and only the returned writer reaches the
@@ -67,14 +67,124 @@ protocol, syntax id or trace-stream version differs from what the caller
 expects, so a plugin for one model family cannot be mistaken for another:
 the Flint route expects `ToolSyntax::Flint.id()`.
 
-After the handshake plank sends requests (`Generate`, `Cancel`,
-`CountTokens`, the warm-walk requests, `GetKv`/`SetKv`, `SaveKv`/`LoadKv`,
-`Shutdown` and the rest) and reads responses; a generation streams `Event`s
-and ends with `Done` or `Failed`. Durable KV snapshots cross by path, not by
-value: `SaveKv` and `LoadKv` carry only the file path and the signature, and
-the engine reads or writes the file on its own side. The reasons and the
-by-value exceptions are in `docs/KV-CACHE.md`, section "Across the engine
-boundary".
+After the handshake plank sends requests and reads responses; a generation
+streams `Event`s and ends with `Done` or `Failed`. Durable KV snapshots cross
+by path, not by value: `SaveKv` and `LoadKv` carry only the file path and the
+signature, and the engine reads or writes the file on its own side. The
+reasons and the by-value exceptions are in `docs/KV-CACHE.md`, section
+"Across the engine boundary".
+
+## Protocol version 3
+
+The protocol is at version 3: version 2 carried generation, the warm walk and
+KV by path, and version 3 adds the rest of the `Engine` trait (asides,
+System-1 decisions, batch and multiplexed generation, steering, vision) and
+plugin-side KV handles, so a hosted engine can do everything an in-process one
+does. `PluginEngine` refuses a `Hello` whose `protocol` is not exactly 3 (a
+version 2 plugin is rejected at the handshake, not half-served). The catalog
+`version` in `engines.json` is a different number and stays at 2.
+
+Every request is answered with one response unless the table says it streams.
+
+| Request | Answer | Notes |
+| --- | --- | --- |
+| `Generate { id, prompt, opts }` | `Event { id, event }`..., then `Done { id, stats }` | `Failed { id: Some(id), .. }` ends it instead |
+| `GenerateAside { id, prompt, opts }` | `Event`..., `Done` | destructive aside on the live session, restored afterwards |
+| `GenerateAsideForked { id, prompt, opts }` | `Event`..., `Done` | aside on a forked session |
+| `GenerateBatch { id, prompts, opts }` | `SlotEvent { id, slot, event }`..., then `BatchDone { id, results }` | one result per prompt, in order, each text and stats or its own error |
+| `GenerateMultiplexed { id, main_prompt, aside_prompt, opts }` | `StreamEvent { id, stream, event }`..., a `StreamEnd { id, stream }` per stream, then `MultiDone { id, main, aside }` | the stream tag (`Main` or `Aside`) is in every frame, never inferred from order; the aside's `StreamEnd` arrives before `MultiDone` |
+| `Cancel { id }` | none | interrupts the generation, aside, batch or multiplexed run with that id |
+| `Decide { state, question }` | `Verdict(RawVerdict)` | System-1 decision, no tokens generated |
+| `CountTokens { text }` | `Count(i32)` | |
+| `WarmReset { system }`, `WarmAppend { text }`, `WarmAppendSystem { text }` | `Ack` or `Failed` | the warm walk |
+| `WarmSync`, `SyncToPrefix { transcript }` | `Event { id: 0, .. }`..., then `Bool` or `Failed` | prefill progress streams as events |
+| `KvReuseProbe { transcript, think }` | `Probe(Option<KvReuse>)` | |
+| `SetThinkMode { mode }`, `SetTrustedSystemPrefix { len }` | `Ack` | configuration, replayed after a respawn |
+| `GetKv` | `KvFollows` plus one `Raw` frame, or `NoKv` | by value, bounded by the host's `max_kv` |
+| `SetKv` | `Ack` or `Failed` | followed by one `Raw` frame holding `KVCache::encode(KV_SIGNATURE)` |
+| `SaveKv { path, signature }` | `Saved(bool)` or `Failed` | by path; `false` means no KV to save |
+| `LoadKv { path, signature }` | `Loaded(bool)` or `Failed` | by path; `false` is a miss, including a signature mismatch |
+| `SetSteeringFfn { scale }` | `Ack` or `Failed` | |
+| `SetSteeringDirection { file, ffn }` | `Ack` or `Failed` | `file` is on the host's filesystem |
+| `VisionEncodeFile { path }` | `Vision { id, tokens }` or `Failed` | the embedding stays in the plugin; `id` names it |
+| `SetPendingImages { images }` | `Ack` or `Failed` | `images` is `(section key, embedding id)` pairs |
+| `SnapshotKv` | `Handle(u64)` or `Failed` | |
+| `RestoreKv { handle }` | `Ack` or `Failed` | `Failed` for a handle the plugin does not hold |
+| `DropKv { handle }` | `Ack` | |
+| `ResetAndLoad { system, handle }` | `Ack` or `Failed` | reset to `system`, then restore `handle`, as one request |
+| `ReleaseSession` | `Bool` | drops the live session |
+| `Shutdown` | none | the plugin exits |
+
+The capability flags in `Ready(Caps)` decide what the client ever sends. A
+flag that is false (or `Caps.steering_ffn` that is `None`) means the client
+answers `unsupported` locally and sends nothing, so a plugin that implements
+none of version 3's additions, like `flint-plugin` today, is served exactly as
+before. The flags are `wants_structured`, `emits_think_tags`,
+`kv_truncates_exactly`, `splits_system_tail`, `has_vision`, `spec_capable`,
+`is_local`, `supports_aside`, `supports_decide`, `supports_forked_aside`,
+`supports_multiplexing`, `supports_batch_fanout` and `supports_handles`, plus
+the values `ctx_size`, `model_name`, `kv_variant` and `max_parallel`.
+`Caps.steering_ffn` is an `Option<f32>`: the FFN scale the engine starts with,
+and `None` when it has no steering vector at all. The conformance suite skips
+`aside`, `forked_aside`, `decide`, `batch`, `multiplexed`, `steering`, `vision`
+and `handles` when the engine does not advertise the matching capability, and
+the `caps` check compares every flag with what the engine answers in-process.
+
+### KV handles
+
+A handle (`SnapshotKv`, `RestoreKv`, `DropKv`, `ResetAndLoad`) names a
+snapshot the plugin keeps in its own memory, so a restore costs no pipe
+traffic and no disk. The rules are:
+
+- Handles are plugin-side and ephemeral. They die with the process, and core
+  never persists one. The durable record of a session stays the path snapshot
+  (`SaveKv`/`LoadKv`).
+- The plugin numbers its handles itself and restarts from scratch in each
+  process, so a replacement process may issue a number the dead one already
+  used. `PluginEngine` therefore keeps an epoch, bumped at every respawn, and
+  the handle value core sees is `(epoch << 48) | plugin_id`. A plugin id that
+  does not fit 48 bits is refused with an `EngineError` (and the snapshot is
+  dropped on the plugin's side). On every request that carries a handle the
+  client splits the value: when the epoch part is not the current epoch, or
+  the id is not one this process issued and has not dropped, the call returns
+  the `handle lost` error without sending anything; otherwise it sends the low
+  48 bits. A stale handle can never be mistaken for a fresh one, even when the
+  new process reissues the same number.
+- `handle lost` is what a respawn looks like to a caller holding a handle, and
+  it also consumes the pending crash report: the caller's answer to a refused
+  or lost handle is to fall back to the durable path snapshot, so there is
+  nothing more to tell it.
+- `ResetAndLoad` is one request so the caller never sees the half-way state
+  (the session reset but the snapshot not yet restored). If it fails the
+  session is unspecified and the caller reloads from the path snapshot.
+- The host refuses a handle it never issued with one `Failed`, never a hang.
+
+### Vision and pending images
+
+`VisionEncodeFile` returns an embedding id and a token count; the embedding
+itself never crosses the pipe, so the `VisionEmbedding` the client hands core
+has no data and carries the id (`opaque_id`). `SetPendingImages` carries one
+`(section key, embedding id)` pair per image: the key is the transcript
+section the image belongs to, which is how the engine places each image under
+the right turn. The host resolves the whole set or none of it, and an id it
+does not hold is a `Failed`. The `Engine::set_pending_images` trait method has
+no error channel, so the client cannot report that refusal: a host refusal is
+not surfaced to the caller, and the earlier set stays in place on the plugin.
+An embedding that did not come from this plugin has no id and is left out
+client-side.
+
+### GPU yield in a hosted engine
+
+Today a hosted engine has no reopen factory, so the GPU-yield cycle
+(`gpuyield.rs`) does not apply to it. The design for a hosted ds4 engine
+changes what the cycle means rather than what it does. Releasing the GPU
+becomes the end of the process: the core saves the session and the KV by path
+(`SaveKv`), sends `Shutdown`, and the exit is what frees Metal and the engine
+lock, replacing the in-process drop of the last `Arc` that runs
+`ds4_engine_close`. Reopening is a respawn followed by `LoadKv` of the saved
+file, so the plugin's lifetime is the GPU's lifetime. Because the process is
+replaced, every handle the old one issued is lost by the epoch rule above, and
+the path snapshot is the only thing that crosses the yield.
 
 ## Turning it on
 
@@ -100,7 +210,7 @@ the protocol pipe). The child's stderr is appended to
 `~/.plank/engine-host.log`, and it runs in its own process group, so a
 Ctrl-C at the terminal reaches only plank, which cancels over the protocol.
 A hosted engine has no reopen factory, so the GPU-yield cycle does not
-apply to it.
+apply to it (see "GPU yield in a hosted engine" for how it will).
 
 ## The managed route
 
@@ -176,8 +286,12 @@ answers in-process, `ExpectedCaps::of`), `count_tokens_stable`,
 continues identically), `kv_wrong_signature` (a different signature loads as
 `false`), `cancel_within_5s` (an interrupt ends a generation, reported as
 interrupted, within five seconds) and `release_session_idempotent` (two
-releases in a row leave the engine answering as before). `Expect::kv_by_path`
-false skips the two KV checks, for an engine with no durable KV.
+releases in a row leave the engine answering as before). Eight more checks
+cover version 3 and run only when the engine advertises the capability:
+`aside`, `forked_aside`, `decide`, `batch`, `multiplexed`, `steering`,
+`vision` and `handles` (a restore returns the session to its snapshot, and
+`reset_and_load_handle` reaches the same state). `Expect::kv_by_path` false
+skips the two KV checks, for an engine with no durable KV.
 
 For Flint the command is
 
@@ -190,6 +304,24 @@ expectation from an in-process engine on the same file, and assert
 `report.ok()`. The suite's own tests (`cargo test -p engine-conformance`) show
 it passing for a served `EchoEngine` and failing exactly the signature check
 for an engine whose `kv_load_from` always answers `true`.
+
+## Quick harness (`--chat`)
+
+An engine binary can also be a bare chat harness for quick tests, with no
+agent and no system prompt. `engine_host::chat::chat` reads one stdin line per
+user turn, grows a flat transcript that begins at the first user turn
+(`[user]\n{text}\n`, then `[assistant]\n{reply}\n`, the shape the native
+families parse), streams the reply to stdout, and appends it so the next turn
+reuses the KV prefix. A stats line (tokens, tok/s, prefilled tokens, context
+in use) goes to stderr after each turn, so stdout can be piped. A blank line
+is skipped; `/quit` or end of input ends it; the first Ctrl-C stops the reply
+in progress and returns to the prompt, a second exits. The turn shape is a
+`TurnFormat`, `Flat` by default, so an engine that needs another transcript
+plugs its own. `flint-plugin <model.gguf> --chat [--temp F] [--max-tokens N]`
+wires it to Flint (other flags as usual); with `--chat` the binary does not
+speak the protocol, and a `> ` prompt is written to stderr only on a terminal.
+The native adapter needs no `[system]` section: a transcript ending on a user
+turn starts the reply itself, which a `native-engine` test pins.
 
 ## Installing a plugin
 

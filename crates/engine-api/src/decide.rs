@@ -42,6 +42,7 @@ pub const MIN_LETTER_MASS: f32 = 0.10;
 
 /// One question and its answer options, in letter order.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Question {
     pub text: String,
     pub options: Vec<String>,
@@ -82,6 +83,7 @@ impl Question {
 /// An answer before it is mapped onto a caller's type: which option won, how
 /// confident the model was, and what came second.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RawVerdict {
     pub index: usize,
     pub p: f32,

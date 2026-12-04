@@ -4,11 +4,17 @@
 //! [`Response`]s written to `w`. Generation ids start at 1; 0 is reserved (a
 //! `WarmSync` tags its events with it, and 0 doubles as "no cancel yet").
 
+pub mod chat;
+
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine_api::engine::{Engine, EngineError, EngineEvent, GenerationOptions, Prompt};
+use engine_api::engine::{
+    Engine, EngineError, EngineEvent, GenerationOptions, Prompt, VisionEmbedding, VisionImage,
+};
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
 use engine_protocol::frame::{Kind, MAX_FRAME, read_frame, read_json, write_frame, write_json};
@@ -60,6 +66,11 @@ fn caps_of(engine: &dyn Engine) -> Caps {
         spec_capable: engine.spec_capable(),
         supports_aside: engine.supports_aside(),
         supports_decide: engine.supports_decide(),
+        supports_forked_aside: engine.supports_forked_aside(),
+        supports_multiplexing: engine.supports_multiplexing(),
+        supports_batch_fanout: engine.supports_batch_fanout(),
+        supports_handles: engine.supports_handles(),
+        steering_ffn: engine.steering_ffn(),
         kv_variant: engine.kv_variant(),
         max_parallel: engine.max_parallel(),
     }
@@ -73,6 +84,28 @@ fn ack(r: Result<(), EngineError>) -> Response {
     match r {
         Ok(()) => Response::Ack,
         Err(error) => Response::Failed { id: None, error },
+    }
+}
+
+/// What the serving thread keeps for the client between requests: encoded
+/// image embeddings, which never cross the pipe, only their ids do.
+struct HostState {
+    embeddings: HashMap<u64, VisionEmbedding>,
+    next_embedding: u64,
+}
+
+impl HostState {
+    fn new() -> Self {
+        // Seeded from the clock so a replacement process does not reissue the
+        // ids of the one it replaced, which would make a stale id name a
+        // different image instead of none.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self {
+            embeddings: HashMap::new(),
+            next_embedding: (u64::try_from(nanos).unwrap_or(0) & !0xFFFF) | 1,
+        }
     }
 }
 
@@ -169,6 +202,7 @@ where
         cancelled_id: AtomicU64::new(0),
         closed: AtomicBool::new(false),
     });
+    let mut state = HostState::new();
     let (tx, rx) = mpsc::channel();
     {
         let shared = Arc::clone(&shared);
@@ -189,7 +223,7 @@ where
                 };
                 send(&mut w, &reply)?;
             }
-            Incoming::Req(req) => handle(engine, syntax, &shared, req, &mut w, max_kv)?,
+            Incoming::Req(req) => handle(engine, syntax, &shared, &mut state, req, &mut w, max_kv)?,
         }
     }
     Ok(())
@@ -199,18 +233,44 @@ fn handle(
     engine: &mut dyn Engine,
     syntax: ToolSyntax,
     shared: &Shared,
+    state: &mut HostState,
     req: Request,
     w: &mut impl Write,
     max_kv: usize,
 ) -> io::Result<()> {
     let reply = match req {
-        Request::Generate { id: 0, .. } => Response::Failed {
+        Request::Generate { id: 0, .. }
+        | Request::GenerateAside { id: 0, .. }
+        | Request::GenerateAsideForked { id: 0, .. }
+        | Request::GenerateBatch { id: 0, .. }
+        | Request::GenerateMultiplexed { id: 0, .. } => Response::Failed {
             id: Some(0),
             error: EngineError::new("generation id 0 is reserved"),
         },
         Request::Generate { id, prompt, opts } => {
             return generate(engine, syntax, shared, id, &prompt, &opts, w);
         }
+        Request::GenerateAside { id, prompt, opts } => {
+            return aside(engine, shared, id, &prompt, &opts, false, w);
+        }
+        Request::GenerateAsideForked { id, prompt, opts } => {
+            return aside(engine, shared, id, &prompt, &opts, true, w);
+        }
+        Request::GenerateBatch { id, prompts, opts } => {
+            return batch(engine, shared, id, &prompts, &opts, w);
+        }
+        Request::GenerateMultiplexed {
+            id,
+            main_prompt,
+            aside_prompt,
+            opts,
+        } => {
+            return multiplexed(engine, shared, id, (&main_prompt, &aside_prompt), &opts, w);
+        }
+        Request::Decide { state, question } => match engine.decide(&state, &question) {
+            Ok(v) => Response::Verdict(v),
+            Err(error) => Response::Failed { id: None, error },
+        },
         Request::CountTokens { text } => Response::Count(engine.count_tokens(&text)),
         Request::WarmReset { system } => ack(engine.warm_reset(&system)),
         Request::WarmAppend { text } => ack(engine.warm_append(text.as_deref())),
@@ -264,7 +324,85 @@ fn handle(
                 None => send(w, &Response::NoKv),
             };
         }
+        req @ (Request::SetSteeringFfn { .. }
+        | Request::SetSteeringDirection { .. }
+        | Request::VisionEncodeFile { .. }
+        | Request::SetPendingImages { .. }
+        | Request::SnapshotKv
+        | Request::RestoreKv { .. }
+        | Request::DropKv { .. }
+        | Request::ResetAndLoad { .. }
+        | Request::SaveKv { .. }
+        | Request::LoadKv { .. }) => session_ext(engine, state, req),
         Request::ReleaseSession => Response::Bool(engine.release_session()),
+        // Consumed by the reader thread (Cancel, SetKv) or by `serve` (Shutdown).
+        Request::Cancel { .. } | Request::SetKv | Request::Shutdown => return Ok(()),
+    };
+    send(w, &reply)
+}
+
+/// The steering, vision, KV-handle and KV-by-path requests: short, one reply
+/// each, split out of `handle` to keep it readable.
+fn session_ext(engine: &mut dyn Engine, state: &mut HostState, req: Request) -> Response {
+    match req {
+        Request::SetSteeringFfn { scale } => ack(engine.set_steering_ffn(scale)),
+        Request::SetSteeringDirection { file, ffn } => {
+            ack(engine.set_steering_direction(std::path::Path::new(&file), ffn))
+        }
+        Request::VisionEncodeFile { path } => match engine.vision_encode_file(&path) {
+            Ok(embedding) => {
+                let id = state.next_embedding;
+                state.next_embedding = id.wrapping_add(1);
+                let tokens = usize::try_from(embedding.token_count).unwrap_or(usize::MAX);
+                state.embeddings.insert(id, embedding);
+                Response::Vision { id, tokens }
+            }
+            Err(error) => Response::Failed { id: None, error },
+        },
+        Request::SetPendingImages { images } => {
+            // All or nothing: a half-installed set would place the wrong
+            // images under the right sections.
+            let resolved: Result<Vec<_>, _> = images
+                .into_iter()
+                .map(|(section, id)| {
+                    state
+                        .embeddings
+                        .get(&id)
+                        .map(|e| {
+                            (
+                                section,
+                                VisionImage {
+                                    path: String::new(),
+                                    embedding: e.clone(),
+                                },
+                            )
+                        })
+                        .ok_or(id)
+                })
+                .collect();
+            match resolved {
+                Ok(list) => {
+                    engine.set_pending_images(list);
+                    Response::Ack
+                }
+                Err(id) => Response::Failed {
+                    id: None,
+                    error: EngineError::new(format!("unknown image embedding {id}")),
+                },
+            }
+        }
+        Request::SnapshotKv => match engine.snapshot_handle() {
+            Ok(h) => Response::Handle(h),
+            Err(error) => Response::Failed { id: None, error },
+        },
+        Request::RestoreKv { handle } => ack(engine.restore_handle(handle)),
+        Request::DropKv { handle } => {
+            engine.drop_handle(handle);
+            Response::Ack
+        }
+        Request::ResetAndLoad { system, handle } => {
+            ack(engine.reset_and_load_handle(&system, handle))
+        }
         // By path the bytes never cross the pipe, so `max_kv` does not apply.
         Request::SaveKv { path, signature } => {
             match engine.kv_save_to(std::path::Path::new(&path), &signature) {
@@ -278,10 +416,8 @@ fn handle(
                 Err(error) => Response::Failed { id: None, error },
             }
         }
-        // Consumed by the reader thread (Cancel, SetKv) or by `serve` (Shutdown).
-        Request::Cancel { .. } | Request::SetKv | Request::Shutdown => return Ok(()),
-    };
-    send(w, &reply)
+        other => unreachable!("not a session extension request: {other:?}"),
+    }
 }
 
 fn generate(
@@ -351,6 +487,148 @@ fn generate(
     }
 }
 
+/// Runs an aside (`forked` picks the non-destructive tier) on the serving
+/// thread, streaming its events and honouring `Cancel` like [`generate`]. An
+/// aside is tool-free, so there is no renderer and no greedy tracking.
+fn aside(
+    engine: &mut dyn Engine,
+    shared: &Shared,
+    id: u64,
+    prompt: &str,
+    opts: &GenerationOptions,
+    forked: bool,
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let write_failed = AtomicBool::new(false);
+    let mut write_err: Option<io::Error> = None;
+    let interrupt = || {
+        shared.cancelled_id.load(Ordering::Relaxed) == id
+            || shared.closed.load(Ordering::Relaxed)
+            || write_failed.load(Ordering::Relaxed)
+    };
+    let mut on_event = |event| {
+        if write_err.is_none()
+            && let Err(e) = send(w, &Response::Event { id, event })
+        {
+            write_failed.store(true, Ordering::Relaxed);
+            write_err = Some(e);
+        }
+    };
+    let result = if forked {
+        engine.generate_aside_forked(prompt, opts, &interrupt, &mut on_event)
+    } else {
+        engine.generate_aside(prompt, opts, &interrupt, &mut on_event)
+    };
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    match result {
+        Ok(stats) => send(w, &Response::Done { id, stats }),
+        Err(error) => send(
+            w,
+            &Response::Failed {
+                id: Some(id),
+                error,
+            },
+        ),
+    }
+}
+
+/// Runs a batch on the serving thread, tagging each event with its slot and
+/// honouring `Cancel`. The engine's `None` (no batch support) is answered with
+/// `unsupported` under the request's id.
+fn batch(
+    engine: &mut dyn Engine,
+    shared: &Shared,
+    id: u64,
+    prompts: &[String],
+    opts: &GenerationOptions,
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let write_failed = AtomicBool::new(false);
+    let mut write_err: Option<io::Error> = None;
+    let interrupt = || {
+        shared.cancelled_id.load(Ordering::Relaxed) == id
+            || shared.closed.load(Ordering::Relaxed)
+            || write_failed.load(Ordering::Relaxed)
+    };
+    let mut on_event = |slot, event| {
+        if write_err.is_none()
+            && let Err(e) = send(w, &Response::SlotEvent { id, slot, event })
+        {
+            write_failed.store(true, Ordering::Relaxed);
+            write_err = Some(e);
+        }
+    };
+    let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+    let result = engine.generate_batch(&refs, opts, &interrupt, &mut on_event);
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    match result {
+        Some(results) => send(w, &Response::BatchDone { id, results }),
+        None => send(
+            w,
+            &Response::Failed {
+                id: Some(id),
+                error: EngineError::unsupported(),
+            },
+        ),
+    }
+}
+
+/// Runs the main task and an aside interleaved on the serving thread. Each
+/// event is tagged with its stream in the frame, a `StreamEnd` goes out the
+/// moment a stream finishes (so before `MultiDone`), and `Cancel` interrupts
+/// both.
+fn multiplexed(
+    engine: &mut dyn Engine,
+    shared: &Shared,
+    id: u64,
+    (main_prompt, aside_prompt): (&str, &str),
+    opts: &GenerationOptions,
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let write_failed = AtomicBool::new(false);
+    let w = std::cell::RefCell::new(w);
+    let write_err: std::cell::RefCell<Option<io::Error>> = std::cell::RefCell::new(None);
+    let relay = |resp: Response| {
+        if write_err.borrow().is_none()
+            && let Err(e) = send(&mut **w.borrow_mut(), &resp)
+        {
+            write_failed.store(true, Ordering::Relaxed);
+            *write_err.borrow_mut() = Some(e);
+        }
+    };
+    let interrupt = || {
+        shared.cancelled_id.load(Ordering::Relaxed) == id
+            || shared.closed.load(Ordering::Relaxed)
+            || write_failed.load(Ordering::Relaxed)
+    };
+    let result = engine.generate_multiplexed(
+        main_prompt,
+        aside_prompt,
+        opts,
+        &interrupt,
+        &mut |stream, event| relay(Response::StreamEvent { id, stream, event }),
+        &mut |stream| relay(Response::StreamEnd { id, stream }),
+    );
+    if let Some(e) = write_err.into_inner() {
+        return Err(e);
+    }
+    let w = w.into_inner();
+    match result {
+        Ok((main, aside)) => send(w, &Response::MultiDone { id, main, aside }),
+        Err(error) => send(
+            w,
+            &Response::Failed {
+                id: Some(id),
+                error,
+            },
+        ),
+    }
+}
+
 /// Takes fd 1 for the engine protocol and points fd 1 at stderr, so anything
 /// the startup or the engine prints to stdout cannot corrupt a frame. The
 /// protocol descriptor is close-on-exec, so a child this host spawns (the
@@ -380,8 +658,8 @@ mod tests {
     use super::*;
     use engine_api::ds4tokens::TokenTranscript;
     use engine_api::engine::{
-        EchoEngine, Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse,
-        Prompt, ThinkMode,
+        AsideStream, EchoEngine, Engine, EngineError, EngineEvent, GenerationOptions,
+        GenerationStats, KvReuse, Prompt, ThinkMode,
     };
     use engine_api::kvcache::KVCache;
     use engine_protocol::frame::{Kind, read_frame, read_json, write_frame, write_json};
@@ -752,6 +1030,15 @@ mod tests {
         fn supports_decide(&self) -> bool {
             self.hot == 8
         }
+        fn supports_forked_aside(&self) -> bool {
+            self.hot == 9
+        }
+        fn supports_multiplexing(&self) -> bool {
+            self.hot == 10
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            self.hot == 11
+        }
         fn model_name(&self) -> String {
             "caps-model".into()
         }
@@ -765,7 +1052,7 @@ mod tests {
 
     #[test]
     fn caps_are_read_from_the_engine() {
-        for hot in 0..9 {
+        for hot in 0..12 {
             let c = start(Box::new(CapsEngine { hot }));
             let _ = c.resp();
             let Response::Ready(caps) = c.resp() else {
@@ -786,8 +1073,12 @@ mod tests {
                 caps.spec_capable,
                 caps.supports_aside,
                 caps.supports_decide,
+                caps.supports_forked_aside,
+                caps.supports_multiplexing,
+                caps.supports_batch_fanout,
             ];
-            let mut want = [false; 9];
+            assert!(!caps.supports_handles);
+            let mut want = [false; 12];
             want[hot] = true;
             assert_eq!(flags, want, "hot = {hot}");
             c.finish();
@@ -1511,5 +1802,676 @@ mod tests {
             greedy_trace(&chunks, ThinkMode::Max),
             [false, true, true, false, false, false]
         );
+    }
+
+    /// Aside tiers that spin until interrupted, and a decide that answers or
+    /// fails on the state; `generate` is a short fixed reply.
+    #[derive(Debug)]
+    struct AsideEngine;
+    impl Engine for AsideEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats {
+                generated: 1,
+                ..GenerationStats::default()
+            })
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn generate_aside(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            if prompt == "fail" {
+                return Err(EngineError::new("aside refused"));
+            }
+            if prompt == "spin" {
+                while !interrupt() {
+                    on_event(EngineEvent::Text("x".into()));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                return Ok(GenerationStats {
+                    interrupted: true,
+                    ..GenerationStats::default()
+                });
+            }
+            on_event(EngineEvent::Text("aside:".into()));
+            on_event(EngineEvent::Text(prompt.into()));
+            Ok(GenerationStats {
+                generated: 2,
+                ..GenerationStats::default()
+            })
+        }
+        fn generate_aside_forked(
+            &mut self,
+            prompt: &str,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text(format!("forked:{prompt}")));
+            Ok(GenerationStats {
+                generated: 3,
+                ..GenerationStats::default()
+            })
+        }
+        fn decide(
+            &mut self,
+            state: &str,
+            question: &engine_api::decide::Question,
+        ) -> Result<engine_api::decide::RawVerdict, EngineError> {
+            if state == "bad" {
+                return Err(EngineError::new("decide refused"));
+            }
+            Ok(engine_api::decide::RawVerdict {
+                index: question.options.len() - 1,
+                p: 0.75,
+                runner_up: Some((0, 0.125)),
+                abstained: false,
+                letter_mass: 0.5,
+            })
+        }
+    }
+
+    fn aside_req(id: u64, prompt: &str, forked: bool) -> Request {
+        let (prompt, opts) = (prompt.into(), GenerationOptions::default());
+        if forked {
+            Request::GenerateAsideForked { id, prompt, opts }
+        } else {
+            Request::GenerateAside { id, prompt, opts }
+        }
+    }
+
+    #[test]
+    fn both_aside_tiers_stream_their_events_and_finish_with_stats() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(4, "hi", false));
+        let (text, last) = c.drain();
+        assert_eq!(text, "aside:hi");
+        assert!(matches!(last, Response::Done { id: 4, ref stats } if stats.generated == 2));
+        c.send(&aside_req(5, "hi", true));
+        let (text, last) = c.drain();
+        assert_eq!(text, "forked:hi");
+        assert!(matches!(last, Response::Done { id: 5, ref stats } if stats.generated == 3));
+        c.finish();
+    }
+
+    #[test]
+    fn an_aside_error_carries_its_id_and_serving_continues() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(6, "fail", false));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(6), ref error } if error.to_string().contains("aside refused"))
+        );
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+    }
+
+    #[test]
+    fn an_unsupported_engine_answers_an_aside_with_unsupported_under_its_id() {
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&aside_req(2, "x", false));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(2), ref error } if error.is_unsupported())
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn a_cancel_stops_an_aside_and_the_next_generation_runs() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(8, "spin", false));
+        assert!(matches!(c.resp(), Response::Event { id: 8, .. }));
+        c.send(&Request::Cancel { id: 8 });
+        let (_, last) = c.drain();
+        assert!(matches!(last, Response::Done { id: 8, ref stats } if stats.interrupted));
+        c.send(&generate(9));
+        let (text, last) = c.drain();
+        assert_eq!(text, "main");
+        assert!(matches!(last, Response::Done { id: 9, .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn an_aside_with_the_reserved_id_is_refused() {
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&aside_req(0, "x", true));
+        assert!(matches!(c.resp(), Response::Failed { id: Some(0), .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn decide_answers_with_the_engines_verdict_or_its_error() {
+        use engine_api::decide::Question;
+        let mut c = start(Box::new(AsideEngine));
+        c.handshake();
+        c.send(&Request::Decide {
+            state: "ok".into(),
+            question: Question::choice("q", &["a", "b", "c"]),
+        });
+        assert!(matches!(c.resp(), Response::Verdict(v)
+            if v.index == 2 && (v.p - 0.75).abs() < f32::EPSILON && v.runner_up == Some((0, 0.125))));
+        c.send(&Request::Decide {
+            state: "bad".into(),
+            question: Question::boolean("q"),
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { id: None, ref error } if error.to_string().contains("decide refused"))
+        );
+        c.send(&Request::CountTokens { text: "x".into() });
+        assert!(matches!(c.resp(), Response::Count(_)));
+        c.finish();
+    }
+
+    /// Batch and multiplexed runs: interleaved tagged events, an aside that
+    /// ends first, a per-slot error, and a main prompt `spin` that runs until
+    /// interrupted.
+    #[derive(Debug)]
+    struct MultiEngine;
+    impl Engine for MultiEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("main".into()));
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate_multiplexed(
+            &mut self,
+            main_prompt: &str,
+            _aside_prompt: &str,
+            _o: &GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+            on_stream_end: &mut dyn FnMut(AsideStream),
+        ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+            if main_prompt == "spin" {
+                while !interrupt() {
+                    on_event(AsideStream::Main, EngineEvent::Text("m".into()));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let s = |generated| GenerationStats {
+                    generated,
+                    interrupted: true,
+                    ..GenerationStats::default()
+                };
+                return Ok((s(7), s(8)));
+            }
+            on_event(AsideStream::Main, EngineEvent::Text("m1".into()));
+            on_event(AsideStream::Aside, EngineEvent::Text("a1".into()));
+            on_stream_end(AsideStream::Aside);
+            on_event(AsideStream::Main, EngineEvent::Text("m2".into()));
+            on_stream_end(AsideStream::Main);
+            let s = |generated| GenerationStats {
+                generated,
+                ..GenerationStats::default()
+            };
+            Ok((s(2), s(1)))
+        }
+        fn generate_batch(
+            &mut self,
+            prompts: &[&str],
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+            for (slot, p) in prompts.iter().enumerate().rev() {
+                on_event(slot, EngineEvent::Text((*p).into()));
+            }
+            Some(
+                prompts
+                    .iter()
+                    .map(|p| {
+                        if *p == "bad" {
+                            Err(EngineError::new("slot refused"))
+                        } else {
+                            Ok((format!("r:{p}"), GenerationStats::default()))
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    fn multi_req(id: u64, main: &str) -> Request {
+        Request::GenerateMultiplexed {
+            id,
+            main_prompt: main.into(),
+            aside_prompt: "side".into(),
+            opts: GenerationOptions::default(),
+        }
+    }
+
+    #[test]
+    fn multiplexed_events_carry_their_stream_and_the_aside_ends_before_multidone() {
+        let mut c = start(Box::new(MultiEngine));
+        c.handshake();
+        c.send(&multi_req(3, "go"));
+        let mut seen = Vec::new();
+        loop {
+            match c.resp() {
+                Response::StreamEvent {
+                    id: 3,
+                    stream,
+                    event: EngineEvent::Text(t),
+                } => seen.push(format!("{stream:?}:{t}")),
+                Response::StreamEnd { id: 3, stream } => seen.push(format!("end {stream:?}")),
+                Response::MultiDone { id: 3, main, aside } => {
+                    assert_eq!((main.generated, aside.generated), (2, 1));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            seen,
+            ["Main:m1", "Aside:a1", "end Aside", "Main:m2", "end Main"]
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn a_cancel_stops_a_multiplexed_run_and_returns_both_stats() {
+        let mut c = start(Box::new(MultiEngine));
+        c.handshake();
+        c.send(&multi_req(6, "spin"));
+        assert!(matches!(c.resp(), Response::StreamEvent { id: 6, .. }));
+        c.send(&Request::Cancel { id: 6 });
+        loop {
+            match c.resp() {
+                Response::StreamEvent { .. } => {}
+                Response::MultiDone { id: 6, main, aside } => {
+                    assert!(main.interrupted && aside.interrupted);
+                    assert_eq!((main.generated, aside.generated), (7, 8));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        c.send(&generate(7));
+        let (text, last) = c.drain();
+        assert_eq!(text, "main");
+        assert!(matches!(last, Response::Done { id: 7, .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn a_batch_tags_slots_and_answers_one_result_per_prompt_in_order() {
+        let mut c = start(Box::new(MultiEngine));
+        c.handshake();
+        c.send(&Request::GenerateBatch {
+            id: 2,
+            prompts: vec!["x".into(), "bad".into(), "z".into()],
+            opts: GenerationOptions::default(),
+        });
+        let mut slots = Vec::new();
+        let results = loop {
+            match c.resp() {
+                Response::SlotEvent {
+                    id: 2,
+                    slot,
+                    event: EngineEvent::Text(t),
+                } => slots.push((slot, t)),
+                Response::BatchDone { id: 2, results } => break results,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        assert_eq!(
+            slots,
+            [(2, "z".to_string()), (1, "bad".into()), (0, "x".into())]
+        );
+        assert_eq!(results.len(), 3);
+        assert!(matches!(&results[0], Ok((t, _)) if t == "r:x"));
+        assert!(matches!(&results[1], Err(e) if e.to_string().contains("slot refused")));
+        assert!(matches!(&results[2], Ok((t, _)) if t == "r:z"));
+        c.finish();
+    }
+
+    #[test]
+    fn an_unsupported_engine_answers_batch_and_multiplexed_with_unsupported() {
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&Request::GenerateBatch {
+            id: 2,
+            prompts: vec!["x".into()],
+            opts: GenerationOptions::default(),
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(2), ref error } if error.is_unsupported())
+        );
+        c.send(&multi_req(3, "go"));
+        assert!(
+            matches!(c.resp(), Response::Failed { id: Some(3), ref error } if error.is_unsupported())
+        );
+        c.send(&Request::GenerateBatch {
+            id: 0,
+            prompts: vec![],
+            opts: GenerationOptions::default(),
+        });
+        assert!(matches!(c.resp(), Response::Failed { id: Some(0), .. }));
+        c.finish();
+    }
+
+    /// A session that is a counter and a system prompt, with handles, steering
+    /// and vision; `kv_reuse_probe` reads the state back (`live` is the
+    /// counter, `common` the system length).
+    #[derive(Debug, Default)]
+    struct StateEngine {
+        n: u64,
+        system: String,
+        snaps: std::collections::HashMap<u64, (u64, String)>,
+        next: u64,
+        steering: Option<f32>,
+        vision_log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Engine for StateEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+            self.n = 0;
+            self.system = system.to_string();
+            Ok(())
+        }
+        fn warm_append(&mut self, _text: Option<&str>) -> Result<(), EngineError> {
+            self.n += 1;
+            Ok(())
+        }
+        fn kv_reuse_probe(&mut self, _t: &str, _k: ThinkMode) -> Option<KvReuse> {
+            Some(KvReuse {
+                live: i32::try_from(self.n).unwrap(),
+                common: i32::try_from(self.system.len()).unwrap(),
+            })
+        }
+        fn supports_handles(&self) -> bool {
+            true
+        }
+        fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+            self.next += 1;
+            self.snaps.insert(self.next, (self.n, self.system.clone()));
+            Ok(self.next)
+        }
+        fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+            let (n, system) = self
+                .snaps
+                .get(&handle)
+                .cloned()
+                .ok_or_else(|| EngineError::new("unknown handle"))?;
+            self.n = n;
+            self.system = system;
+            Ok(())
+        }
+        fn drop_handle(&mut self, handle: u64) {
+            self.snaps.remove(&handle);
+        }
+        fn steering_ffn(&self) -> Option<f32> {
+            self.steering
+        }
+        fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+            if scale < 0.0 {
+                return Err(EngineError::new("negative scale"));
+            }
+            self.steering = Some(scale);
+            Ok(())
+        }
+        fn set_steering_direction(
+            &mut self,
+            file: &std::path::Path,
+            ffn: f32,
+        ) -> Result<(), EngineError> {
+            if !file.to_string_lossy().ends_with(".vec") {
+                return Err(EngineError::new("not a vector file"));
+            }
+            self.steering = Some(ffn);
+            Ok(())
+        }
+        fn has_vision(&self) -> bool {
+            true
+        }
+        fn vision_encode_file(
+            &mut self,
+            path: &str,
+        ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+            if path.rsplit('.').next() == Some("bad") {
+                return Err(EngineError::new("cannot decode image"));
+            }
+            let mut e = engine_api::engine::VisionEmbedding::opaque(0, 9);
+            e.fingerprint = [u8::try_from(path.len()).unwrap(); 32];
+            Ok(e)
+        }
+        fn set_pending_images(&mut self, images: Vec<(String, engine_api::engine::VisionImage)>) {
+            let mut log = self.vision_log.lock().unwrap();
+            for (section, img) in images {
+                log.push(format!("{section}:{}", img.embedding.token_count));
+            }
+        }
+    }
+
+    fn probe(c: &mut Client) -> (i32, i32) {
+        c.send(&Request::KvReuseProbe {
+            transcript: String::new(),
+            think: ThinkMode::default(),
+        });
+        match c.resp() {
+            Response::Probe(Some(k)) => (k.live, k.common),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn caps_report_handles_and_steering_from_the_engine() {
+        let e = StateEngine {
+            steering: Some(0.25),
+            ..StateEngine::default()
+        };
+        let c = start(Box::new(e));
+        assert!(matches!(c.resp(), Response::Hello(_)));
+        match c.resp() {
+            Response::Ready(caps) => {
+                assert!(caps.supports_handles);
+                assert_eq!(caps.steering_ffn, Some(0.25));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        c.finish();
+        let c = start(Box::new(EchoEngine::new(4096)));
+        assert!(matches!(c.resp(), Response::Hello(_)));
+        match c.resp() {
+            Response::Ready(caps) => {
+                assert!(!caps.supports_handles);
+                assert_eq!(caps.steering_ffn, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        c.finish();
+    }
+
+    #[test]
+    fn steering_setters_answer_ack_or_the_engines_refusal() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::SetSteeringFfn { scale: 1.5 });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::SetSteeringFfn { scale: -1.0 });
+        assert!(
+            matches!(c.resp(), Response::Failed { ref error, .. } if error.to_string().contains("negative"))
+        );
+        c.send(&Request::SetSteeringDirection {
+            file: "/x/a.vec".into(),
+            ffn: 2.0,
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::SetSteeringDirection {
+            file: "/x/a.txt".into(),
+            ffn: 2.0,
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { ref error, .. } if error.to_string().contains("not a vector"))
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn steering_on_an_engine_without_it_is_refused() {
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&Request::SetSteeringFfn { scale: 1.0 });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn vision_encode_returns_an_id_and_pending_images_accept_it_but_not_a_stranger() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut c = start(Box::new(StateEngine {
+            vision_log: log.clone(),
+            ..StateEngine::default()
+        }));
+        c.handshake();
+        c.send(&Request::VisionEncodeFile {
+            path: "/a.png".into(),
+        });
+        let Response::Vision { id, tokens } = c.resp() else {
+            panic!("expected Vision")
+        };
+        assert_eq!(tokens, 9);
+        c.send(&Request::VisionEncodeFile {
+            path: "/b.bad".into(),
+        });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.send(&Request::SetPendingImages {
+            images: vec![("sec".into(), id)],
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        assert_eq!(*log.lock().unwrap(), vec!["sec:9".to_string()]);
+        c.send(&Request::SetPendingImages {
+            images: vec![("sec".into(), id), ("other".into(), id ^ 0xFFFF_0000)],
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { ref error, .. } if error.to_string().contains("unknown image"))
+        );
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "a refused set installs nothing"
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn snapshot_mutate_restore_returns_the_session_to_the_snapshot() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::WarmReset {
+            system: "abc".into(),
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::WarmAppend { text: None });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::SnapshotKv);
+        let Response::Handle(h) = c.resp() else {
+            panic!("expected Handle")
+        };
+        for _ in 0..3 {
+            c.send(&Request::WarmAppend { text: None });
+            assert!(matches!(c.resp(), Response::Ack));
+        }
+        assert_eq!(probe(&mut c), (4, 3));
+        c.send(&Request::RestoreKv { handle: h });
+        assert!(matches!(c.resp(), Response::Ack));
+        assert_eq!(probe(&mut c), (1, 3));
+        c.finish();
+    }
+
+    #[test]
+    fn reset_and_load_leaves_exactly_the_restored_state_and_the_new_system() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::WarmReset {
+            system: "abc".into(),
+        });
+        c.resp();
+        c.send(&Request::WarmAppend { text: None });
+        c.resp();
+        c.send(&Request::SnapshotKv);
+        let Response::Handle(h) = c.resp() else {
+            panic!("expected Handle")
+        };
+        c.send(&Request::WarmAppend { text: None });
+        c.resp();
+        c.send(&Request::ResetAndLoad {
+            system: "new-system".into(),
+            handle: h,
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        // The restored snapshot carries its own counter and system.
+        assert_eq!(probe(&mut c), (1, 3));
+        c.send(&Request::ResetAndLoad {
+            system: "x".into(),
+            handle: 999,
+        });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn a_dropped_handle_cannot_be_restored_and_handles_are_unsupported_by_default() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::SnapshotKv);
+        let Response::Handle(h) = c.resp() else {
+            panic!("expected Handle")
+        };
+        c.send(&Request::DropKv { handle: h });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::RestoreKv { handle: h });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.finish();
+
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&Request::SnapshotKv);
+        assert!(matches!(c.resp(), Response::Failed { ref error, .. } if error.is_unsupported()));
+        c.finish();
     }
 }
