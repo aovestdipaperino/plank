@@ -40,6 +40,20 @@ pub const FLINT: PluginFamily = PluginFamily {
     catalog_syntax_ids: &["flint"],
 };
 
+/// The ds4 C engine's models, `DeepSeek` V4.1 Flash and Qwen (`ds4-plugin`,
+/// `PLANK_DS4_PLUGIN`). One binary speaks the dialect of whichever checkpoint
+/// it loads, so the catalog lists it once per dialect and the model's own
+/// syntax id selects the entry ([`route_by_syntax`]). `DeepSeek` V4 (`dsml`)
+/// is deliberately not among them: no entry serves it yet, so the managed
+/// route runs it in-process, while an explicit `PLANK_DS4_PLUGIN` still takes
+/// it (the handshake checks the dialect the plugin reports).
+pub const DS4: PluginFamily = PluginFamily {
+    name: "ds4",
+    display: "DeepSeek/Qwen",
+    env_var: "PLANK_DS4_PLUGIN",
+    catalog_syntax_ids: &["dsml41", "qwen"],
+};
+
 /// Where a launch of a [`PluginFamily`] runs its engine.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Route {
@@ -123,6 +137,49 @@ pub fn route(
         Some(Launch::Ready(path)) => Route::Plugin(path),
         Some(Launch::NeedsInstall | Launch::NeedsTrust { .. }) => Route::Managed,
         None => Route::Unavailable(format!("no {} plugin for this platform", family.name)),
+    }
+}
+
+/// [`route`] for a family whose catalog entry is chosen by the model's
+/// dialect: `syntax_id` is the model's tool-syntax id, `None` when its file
+/// is not on disk yet and the dialect cannot be read. When the managed route
+/// would have used the catalog, a dialect none of `family`'s entries serves
+/// (or an unknown one) is the reason it falls back, rather than the generic
+/// "no plugin for this platform". `resolved` is `None` in both cases, since
+/// [`entry_for`] selects nothing.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn route_by_syntax(
+    family: &PluginFamily,
+    syntax_id: Option<&str>,
+    env_plugin: Option<&OsStr>,
+    managed_enabled: bool,
+    host_mode: bool,
+    args: &[String],
+    launch_dir: &Path,
+    resolved: Option<Launch>,
+    home_known: bool,
+) -> Route {
+    let route = route(
+        family,
+        env_plugin,
+        managed_enabled,
+        host_mode,
+        args,
+        launch_dir,
+        resolved,
+        home_known,
+    );
+    match (route, syntax_id) {
+        (Route::Unavailable(_), None) if home_known => Route::Unavailable(
+            "the model is not downloaded yet, so its tool syntax is unknown".to_owned(),
+        ),
+        (Route::Unavailable(_), Some(id))
+            if home_known && !family.catalog_syntax_ids.contains(&id) =>
+        {
+            Route::Unavailable(format!("no {} plugin serves {id} models", family.name))
+        }
+        (route, _) => route,
     }
 }
 
@@ -470,6 +527,202 @@ mod tests {
             for v in ["", "0", "true", "yes", " 1"] {
                 assert!(!managed_plugins_enabled(v), "{v:?}");
             }
+        }
+    }
+
+    mod managed_ds4 {
+        use super::*;
+        use crate::engineplugin::Launch;
+
+        /// [`route_by_syntax`] for ds4 from the test directory, with a home.
+        fn route(
+            syntax: Option<&str>,
+            env: Option<&std::ffi::OsStr>,
+            managed: bool,
+            resolved: Option<Launch>,
+        ) -> Route {
+            route_by_syntax(
+                &DS4,
+                syntax,
+                env,
+                managed,
+                false,
+                &[],
+                &here(),
+                resolved,
+                true,
+            )
+        }
+
+        /// The two catalog entries one `ds4-plugin` binary is listed under.
+        fn catalog_with(target: &str) -> crate::engines::Catalog {
+            let sha = "a".repeat(64);
+            let entry = |id: &str| {
+                format!(
+                    r#"{{"version":1,"binary":"ds4-plugin","syntax_id":"{id}","targets":{{"{target}":{{"url":"https://h/d","bytes":10,"sha256":"{sha}"}}}}}}"#
+                )
+            };
+            let text = format!(
+                r#"{{"version":2,"plugins":{{"ds4-deepseek":{},"ds4-qwen":{}}}}}"#,
+                entry("dsml41"),
+                entry("qwen")
+            );
+            crate::engines::parse(&text, crate::engines::Layer::Published, &mut Vec::new())
+                .expect("parses")
+        }
+
+        #[test]
+        fn the_ds4_family_names_its_variable_and_dialects() {
+            assert_eq!(DS4.name, "ds4");
+            assert_eq!(DS4.env_var, "PLANK_DS4_PLUGIN");
+            assert_eq!(DS4.catalog_syntax_ids, ["dsml41", "qwen"]);
+        }
+
+        #[test]
+        fn the_model_s_dialect_selects_the_entry() {
+            let here = crate::engineplugin::current_target();
+            let catalog = catalog_with(here);
+            let name = |id: &str| entry_for(&DS4, id, &catalog, here).map(|e| e.name);
+            assert_eq!(name("dsml41").as_deref(), Some("ds4-deepseek"));
+            assert_eq!(name("qwen").as_deref(), Some("ds4-qwen"));
+            // DeepSeek V4 has no entry of its own, and Flint's is not ds4's.
+            assert_eq!(name("dsml"), None);
+            assert_eq!(name("flint"), None);
+            assert!(entry_for(&DS4, "qwen", &catalog_with("riscv64-unknown-none"), here).is_none());
+        }
+
+        #[test]
+        fn a_ready_entry_runs_and_a_pending_one_is_resolved_by_the_caller() {
+            assert_eq!(
+                route(
+                    Some("dsml41"),
+                    None,
+                    true,
+                    Some(Launch::Ready("/p/ds4".into()))
+                ),
+                Route::Plugin("/p/ds4".into())
+            );
+            assert_eq!(
+                route(Some("qwen"), None, true, Some(Launch::NeedsInstall)),
+                Route::Managed
+            );
+            assert_eq!(
+                route(Some("qwen"), None, true, None),
+                Route::Unavailable("no ds4 plugin for this platform".to_owned())
+            );
+        }
+
+        #[test]
+        fn a_dialect_no_entry_serves_says_so() {
+            assert_eq!(
+                route(Some("dsml"), None, true, None),
+                Route::Unavailable("no ds4 plugin serves dsml models".to_owned())
+            );
+            assert_eq!(
+                route(None, None, true, None),
+                Route::Unavailable(
+                    "the model is not downloaded yet, so its tool syntax is unknown".to_owned()
+                )
+            );
+            // Without a home that is still the reason given.
+            assert_eq!(
+                route_by_syntax(
+                    &DS4,
+                    Some("dsml"),
+                    None,
+                    true,
+                    false,
+                    &[],
+                    &here(),
+                    None,
+                    false
+                ),
+                Route::Unavailable("HOME is not set".to_owned())
+            );
+        }
+
+        #[test]
+        fn plank_ds4_plugin_wins_over_the_managed_route_whatever_the_dialect() {
+            let exe = std::env::current_exe().unwrap();
+            let ready = Some(Launch::Ready("/managed".into()));
+            for syntax in [Some("dsml41"), Some("dsml"), None] {
+                assert_eq!(
+                    route(syntax, Some(exe.as_os_str()), true, ready.clone()),
+                    Route::Plugin(exe.clone())
+                );
+                // And without the opt-in.
+                assert_eq!(
+                    route(syntax, Some(exe.as_os_str()), false, None),
+                    Route::Plugin(exe.clone())
+                );
+            }
+            let missing = std::env::temp_dir().join("plank-no-such-ds4-plugin");
+            assert_eq!(
+                route(Some("qwen"), Some(missing.as_os_str()), true, ready),
+                Route::Ignored(missing)
+            );
+        }
+
+        #[test]
+        fn without_the_opt_in_or_the_variable_it_runs_in_process() {
+            for syntax in [Some("dsml41"), Some("qwen"), Some("dsml"), None] {
+                assert_eq!(
+                    route(syntax, None, false, Some(Launch::Ready("/p".into()))),
+                    Route::InProcess
+                );
+                assert_eq!(
+                    route(syntax, Some("".as_ref()), false, None),
+                    Route::InProcess
+                );
+            }
+        }
+
+        #[test]
+        fn host_mode_and_serve_never_route() {
+            let ready = Some(Launch::Ready("/managed".into()));
+            let serve = ["serve".to_string()];
+            assert_eq!(
+                route_by_syntax(
+                    &DS4,
+                    Some("qwen"),
+                    None,
+                    true,
+                    true,
+                    &[],
+                    &here(),
+                    ready.clone(),
+                    true
+                ),
+                Route::InProcess
+            );
+            assert_eq!(
+                route_by_syntax(
+                    &DS4,
+                    Some("dsml"),
+                    None,
+                    true,
+                    false,
+                    &serve,
+                    &here(),
+                    ready,
+                    true
+                ),
+                Route::InProcess
+            );
+        }
+
+        #[test]
+        fn the_ds4_lines_name_the_family() {
+            assert_eq!(
+                fallback_line(&DS4, "no ds4 plugin serves dsml models"),
+                "plank: ds4 plugin unavailable: no ds4 plugin serves dsml models; \
+                 running DeepSeek/Qwen in-process"
+            );
+            assert_eq!(
+                ignored_line(&DS4, std::path::Path::new("/x/d")),
+                "plank: PLANK_DS4_PLUGIN ignored: /x/d is not a file; \
+                 running DeepSeek/Qwen in-process"
+            );
         }
     }
 }
