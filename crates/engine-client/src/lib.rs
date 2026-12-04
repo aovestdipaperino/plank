@@ -44,8 +44,109 @@ struct Conn {
     writer: Box<dyn Write + Send>,
     rx: Receiver<Msg>,
     next_id: u64,
+    /// Whether this connection was built with respawn, which stays true
+    /// after the engine gives up so its errors keep reporting a crash.
+    was_respawnable: bool,
     /// Why the connection is gone, once it is; every later call reports it.
     dead: Option<String>,
+    /// The process behind the streams, killed and reaped when replaced.
+    child: Option<Child>,
+    /// How to replace a crashed process; `None` without respawn, or once
+    /// the engine has failed for good.
+    respawn: Option<Respawn>,
+}
+
+/// The two ends of a connection to a plugin process, as a spawn closure
+/// hands them over.
+pub struct Link {
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Option<Child>,
+}
+
+impl std::fmt::Debug for Link {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Link")
+            .field("child", &self.child.as_ref().map(Child::id))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Link {
+    /// The child's process id, when the link owns a child.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    /// A link over `r` (the plugin's responses) and `w` (its requests), with
+    /// no child process to manage.
+    pub fn from_streams<R, W>(r: R, w: W) -> Self
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            child: None,
+        }
+    }
+
+    /// Starts `cmd` with piped stdin and stdout, as
+    /// [`PluginEngine::spawn_command`] does; the child is killed and reaped
+    /// with the link's connection.
+    ///
+    /// # Errors
+    /// The program cannot be started or its pipes were not created.
+    pub fn from_command(mut cmd: Command) -> Result<Self, EngineError> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                EngineError::new(format!(
+                    "cannot start engine plugin {}: {e}",
+                    Path::new(cmd.get_program()).display()
+                ))
+            })?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(EngineError::new("engine plugin pipes were not created"));
+        };
+        Ok(Self {
+            reader: Box::new(stdout),
+            writer: Box::new(stdin),
+            child: Some(child),
+        })
+    }
+}
+
+/// Yields a fresh [`Link`] each time it is called.
+pub type SpawnFn = Box<dyn Fn() -> Result<Link, EngineError> + Send + Sync>;
+
+/// Called with the one line to show when a crashed plugin was replaced.
+pub type CrashNote = Box<dyn Fn(&str) + Send + Sync>;
+
+/// The line [`CrashNote`] gets after a respawn.
+pub const RESTART_NOTE: &str = "engine plugin restarted";
+
+struct Respawn {
+    spawn: SpawnFn,
+    expect_syntax: String,
+    note: CrashNote,
+    /// The current process crashed or was started without having answered
+    /// anything yet; another crash in that state is a crash loop, so the
+    /// engine fails for good instead of respawning again.
+    unproven: bool,
+}
+
+fn kill_and_reap(child: &mut Option<Child>) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
 }
 
 fn exited(why: &str) -> EngineError {
@@ -70,14 +171,67 @@ fn utf8_kv_path(path: &Path) -> Result<String, EngineError> {
 }
 
 impl Conn {
+    /// The exit error: marked as a crash once the engine can respawn, and
+    /// also after it has given up (that is a crash that stayed fatal).
+    fn exit_err(&self, why: &str, extra: &str) -> EngineError {
+        let message = format!("engine plugin exited: {why}{extra}");
+        if self.was_respawnable {
+            EngineError::crashed(message)
+        } else {
+            EngineError::new(message)
+        }
+    }
+
     fn fail(&mut self, why: String) -> EngineError {
-        let err = exited(&why);
-        self.dead.get_or_insert(why);
+        if self.dead.is_some() {
+            return self.exit_err(&why, "");
+        }
+        // `None` is a respawn that worked: the connection is alive again.
+        let failed = self.try_respawn();
+        let err = self.exit_err(&why, failed.as_deref().unwrap_or_default());
+        if failed.is_some() {
+            self.dead = Some(why);
+        }
         err
     }
 
+    /// Replaces the dead process once, if allowed. `None` when it was; else
+    /// the text to append to the call's error.
+    fn try_respawn(&mut self) -> Option<String> {
+        let Some(mut rs) = self.respawn.take() else {
+            return Some(String::new());
+        };
+        kill_and_reap(&mut self.child);
+        if rs.unproven {
+            return Some("; not restarted again: the last restart crashed at once".into());
+        }
+        match (rs.spawn)().and_then(|link| connect(link, &rs.expect_syntax)) {
+            Ok((fresh, _, _)) => {
+                // Dropping the old receiver ends the old reader thread at
+                // its next send, so none of its frames reach the new link.
+                self.writer = fresh.writer;
+                self.rx = fresh.rx;
+                self.child = fresh.child;
+                rs.unproven = true;
+                (rs.note)(RESTART_NOTE);
+                self.respawn = Some(rs);
+                None
+            }
+            Err(e) => Some(format!("; restart failed: {e}")),
+        }
+    }
+
+    /// The current process completed a request: it is proven.
+    fn mark_alive(&mut self) {
+        if let Some(rs) = &mut self.respawn {
+            rs.unproven = false;
+        }
+    }
+
     fn check_alive(&self) -> Result<(), EngineError> {
-        self.dead.as_deref().map_or(Ok(()), |why| Err(exited(why)))
+        self.dead
+            .as_deref()
+            .map_or(Ok(()), |why| Err(self.exit_err(why, "")))
     }
 
     fn send(&mut self, req: &Request) -> Result<(), EngineError> {
@@ -101,7 +255,10 @@ impl Conn {
             match self.recv()? {
                 Msg::Resp(Response::Event { .. } | Response::Done { .. }) => {}
                 Msg::Resp(Response::Failed { error, .. }) => return Err(error),
-                Msg::Resp(r) => return Ok(r),
+                Msg::Resp(r) => {
+                    self.mark_alive();
+                    return Ok(r);
+                }
                 Msg::Kv(_) => {
                     return Err(self.fail("a raw frame arrived without KvFollows".into()));
                 }
@@ -199,7 +356,6 @@ pub struct PluginEngine {
     conn: Mutex<Conn>,
     caps: Caps,
     plugin: String,
-    child: Option<Child>,
 }
 
 impl std::fmt::Debug for PluginEngine {
@@ -211,6 +367,43 @@ impl std::fmt::Debug for PluginEngine {
     }
 }
 
+/// Reads the handshake from `link`, kills its child if that fails, and
+/// starts the reader thread.
+fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), EngineError> {
+    let shake = (|| {
+        let hello = match handshake_msg(&mut link.reader)? {
+            Response::Hello(h) => h,
+            other => return Err(unexpected("the handshake", &other)),
+        };
+        check_hello(&hello, expect_syntax)?;
+        let caps = match handshake_msg(&mut link.reader)? {
+            Response::Ready(c) => c,
+            other => return Err(unexpected("the handshake", &other)),
+        };
+        Ok((hello.plugin, caps))
+    })();
+    let (plugin, caps) = match shake {
+        Ok(v) => v,
+        Err(e) => {
+            kill_and_reap(&mut link.child);
+            return Err(e);
+        }
+    };
+    let (tx, rx) = mpsc::channel();
+    let reader = link.reader;
+    std::thread::spawn(move || reader_loop(reader, &tx));
+    let conn = Conn {
+        writer: link.writer,
+        rx,
+        next_id: 1,
+        was_respawnable: false,
+        dead: None,
+        child: link.child,
+        respawn: None,
+    };
+    Ok((conn, caps, plugin))
+}
+
 impl PluginEngine {
     /// Connects over `r` (the plugin's responses) and `w` (its requests):
     /// reads `Hello` and `Ready`, then hands `r` to a reader thread.
@@ -220,33 +413,59 @@ impl PluginEngine {
     /// other than `expect_syntax`, a `trace_stream_version` other than
     /// [`trace_stream::VERSION`], a plugin that fails or exits during the
     /// handshake, or one that sends anything but `Hello` then `Ready`.
-    pub fn from_streams<R, W>(mut r: R, w: W, expect_syntax: &str) -> Result<Self, EngineError>
+    pub fn from_streams<R, W>(r: R, w: W, expect_syntax: &str) -> Result<Self, EngineError>
     where
         R: Read + Send + 'static,
         W: Write + Send + 'static,
     {
-        let hello = match handshake_msg(&mut r)? {
-            Response::Hello(h) => h,
-            other => return Err(unexpected("the handshake", &other)),
-        };
-        check_hello(&hello, expect_syntax)?;
-        let caps = match handshake_msg(&mut r)? {
-            Response::Ready(c) => c,
-            other => return Err(unexpected("the handshake", &other)),
-        };
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || reader_loop(r, &tx));
+        Self::from_link(Link::from_streams(r, w), expect_syntax, None)
+    }
+
+    fn from_link(
+        link: Link,
+        expect_syntax: &str,
+        respawn: Option<Respawn>,
+    ) -> Result<Self, EngineError> {
+        let (mut conn, caps, plugin) = connect(link, expect_syntax)?;
+        conn.was_respawnable = respawn.is_some();
+        conn.respawn = respawn;
         Ok(Self {
-            conn: Mutex::new(Conn {
-                writer: Box::new(w),
-                rx,
-                next_id: 1,
-                dead: None,
-            }),
+            conn: Mutex::new(conn),
             caps,
-            plugin: hello.plugin,
-            child: None,
+            plugin,
         })
+    }
+
+    /// An engine that replaces its plugin process when it crashes. `spawn`
+    /// yields the first connection now and a fresh one after each crash;
+    /// every one is handshaken the same way (`expect_syntax`, the
+    /// trace-stream version).
+    ///
+    /// When a request meets a broken pipe or EOF, the dead process is
+    /// killed, `spawn` is called once and its handshake redone, `crash_note`
+    /// gets [`RESTART_NOTE`], and the failed call returns an error for which
+    /// [`EngineError::is_crashed`] is true; nothing is replayed. The next
+    /// call runs on the fresh process, whose session is empty (the core
+    /// treats that as a cold session). A crash before the fresh process has
+    /// answered anything, or a `spawn` or handshake that fails, leaves the
+    /// engine failed for good: every call reports a crash and nothing is
+    /// spawned again. A clean shutdown at drop never respawns.
+    ///
+    /// # Errors
+    /// As [`Self::from_streams`] for the first connection, or its `spawn`.
+    pub fn with_respawn(
+        spawn: SpawnFn,
+        expect_syntax: &str,
+        crash_note: CrashNote,
+    ) -> Result<Self, EngineError> {
+        let link = spawn()?;
+        let respawn = Respawn {
+            spawn,
+            expect_syntax: expect_syntax.to_string(),
+            note: crash_note,
+            unproven: false,
+        };
+        Self::from_link(link, expect_syntax, Some(respawn))
     }
 
     /// Starts `program` with piped stdin and stdout and connects to it. The
@@ -271,33 +490,8 @@ impl PluginEngine {
     ///
     /// # Errors
     /// As [`Self::spawn`].
-    pub fn spawn_command(mut cmd: Command, expect_syntax: &str) -> Result<Self, EngineError> {
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                EngineError::new(format!(
-                    "cannot start engine plugin {}: {e}",
-                    Path::new(cmd.get_program()).display()
-                ))
-            })?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(EngineError::new("engine plugin pipes were not created"));
-        };
-        match Self::from_streams(stdout, stdin, expect_syntax) {
-            Ok(mut engine) => {
-                engine.child = Some(child);
-                Ok(engine)
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                Err(e)
-            }
-        }
+    pub fn spawn_command(cmd: Command, expect_syntax: &str) -> Result<Self, EngineError> {
+        Self::from_link(Link::from_command(cmd)?, expect_syntax, None)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Conn>, EngineError> {
@@ -326,11 +520,10 @@ impl Drop for PluginEngine {
             Ok(c) => c,
             Err(poisoned) => poisoned.into_inner(),
         };
+        // A Shutdown that meets a dead plugin must not start another one.
+        conn.respawn = None;
         let _ = conn.send(&Request::Shutdown);
-        if let Some(child) = &mut self.child {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        kill_and_reap(&mut conn.child);
     }
 }
 
@@ -361,7 +554,10 @@ impl Engine for PluginEngine {
             conn.check_alive()?;
             match conn.rx.recv_timeout(POLL) {
                 Ok(Msg::Resp(Response::Event { id: x, event })) if x == id => on_event(event),
-                Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => return Ok(stats),
+                Ok(Msg::Resp(Response::Done { id: x, stats })) if x == id => {
+                    conn.mark_alive();
+                    return Ok(stats);
+                }
                 Ok(Msg::Resp(Response::Failed { id: x, error })) if x.is_none_or(|x| x == id) => {
                     return Err(error);
                 }
@@ -428,7 +624,10 @@ impl Engine for PluginEngine {
         loop {
             match conn.recv()? {
                 Msg::Resp(Response::Event { id: 0, event }) => on_event(event),
-                Msg::Resp(Response::Bool(b)) => return Ok(b),
+                Msg::Resp(Response::Bool(b)) => {
+                    conn.mark_alive();
+                    return Ok(b);
+                }
                 Msg::Resp(Response::Failed { error, .. }) => return Err(error),
                 Msg::Resp(Response::Event { .. } | Response::Done { .. }) => {}
                 Msg::Resp(other) => return Err(unexpected("WarmSync", &other)),
@@ -1316,7 +1515,8 @@ mod tests {
         let e = PluginEngine::spawn(Path::new("/bin/sh"), &args, "dsml41").unwrap();
         let _ = std::fs::remove_file(&file);
         assert_eq!(e.ctx_size(), 1234);
-        let pid = libc::pid_t::try_from(e.child.as_ref().unwrap().id()).unwrap();
+        let pid =
+            libc::pid_t::try_from(e.conn.lock().unwrap().child.as_ref().unwrap().id()).unwrap();
         // SAFETY: signal 0 only checks that the pid exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "child running");
         drop(e);
@@ -1371,5 +1571,254 @@ mod tests {
         let logged = std::fs::read_to_string(dir.join(ENGINE_HOST_LOG)).unwrap();
         assert_eq!(logged, "host noise\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- crash respawn ----
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// What the nth process behind a respawning engine does.
+    #[derive(Clone, Copy)]
+    enum Life {
+        /// Handshakes, then serves the echo engine until shut down.
+        Echo,
+        /// Handshakes, then serves the spin engine.
+        Spin,
+        /// Handshakes, answers `ok` requests, then dies on the next one
+        /// after streaming `partial` text for a `Generate`.
+        DiesAfter { ok: usize },
+        /// Handshakes, then dies without reading a request.
+        DiesIdle,
+        /// The spawn itself fails.
+        NoSpawn,
+    }
+
+    fn host_for(life: Life) -> std::io::Result<Link> {
+        let (req_r, req_w) = pipe()?;
+        let (resp_r, mut resp_w) = pipe()?;
+        let info = HostInfo {
+            plugin: "life".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        match life {
+            Life::NoSpawn => return Err(std::io::Error::other("no such plugin")),
+            Life::Echo => {
+                std::thread::spawn(move || {
+                    let mut e = EchoEngine::new(4096);
+                    let _ = serve(&mut e, &info, req_r, resp_w);
+                });
+            }
+            Life::Spin => {
+                std::thread::spawn(move || {
+                    let mut e = SpinEngine;
+                    let _ = serve(&mut e, &info, req_r, resp_w);
+                });
+            }
+            Life::DiesIdle | Life::DiesAfter { .. } => {
+                let ok = if let Life::DiesAfter { ok } = life {
+                    ok
+                } else {
+                    0
+                };
+                write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+                write_json(&mut resp_w, &Response::Ready(odd_caps())).unwrap();
+                std::thread::spawn(move || {
+                    let mut req_r = req_r;
+                    if matches!(life, Life::DiesIdle) {
+                        return;
+                    }
+                    for _ in 0..ok {
+                        let _: Option<Request> = read_json(&mut req_r).unwrap();
+                        write_json(&mut resp_w, &Response::Ack).unwrap();
+                    }
+                    if let Ok(Some(Request::Generate { id, .. })) = read_json(&mut req_r) {
+                        let event = EngineEvent::Text("partial".into());
+                        let _ = write_json(&mut resp_w, &Response::Event { id, event });
+                    }
+                });
+            }
+        }
+        Ok(Link::from_streams(resp_r, req_w))
+    }
+
+    struct Rig {
+        spawns: Arc<AtomicUsize>,
+        notes: Arc<std::sync::Mutex<Vec<String>>>,
+        engine: Option<PluginEngine>,
+    }
+
+    /// An engine whose nth process lives `lives[n]`; a spawn past the end of
+    /// the script is `Echo`.
+    fn rig(lives: Vec<Life>) -> Rig {
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let notes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (s, n) = (spawns.clone(), notes.clone());
+        let engine = PluginEngine::with_respawn(
+            Box::new(move || {
+                let i = s.fetch_add(1, Ordering::SeqCst);
+                let life = lives.get(i).copied().unwrap_or(Life::Echo);
+                host_for(life)
+                    .map_err(|e| EngineError::new(format!("cannot start engine plugin: {e}")))
+            }),
+            "dsml41",
+            Box::new(move |line| n.lock().unwrap().push(line.to_string())),
+        );
+        Rig {
+            spawns,
+            notes,
+            engine: Some(engine.unwrap()),
+        }
+    }
+
+    fn gen_text(e: &mut PluginEngine) -> Result<String, EngineError> {
+        let mut got = String::new();
+        e.generate(
+            Prompt::Flat("hello"),
+            &GenerationOptions::default(),
+            &|| false,
+            &|| false,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    got.push_str(&t);
+                }
+            },
+        )
+        .map(|_| got)
+    }
+
+    #[test]
+    fn a_crash_mid_generate_is_a_crashed_error_then_the_next_call_works() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Echo]);
+        let mut e = r.engine.take().unwrap();
+        let err = gen_text(&mut e).unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        assert!(err.to_string().contains("engine plugin exited"), "{err}");
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(*r.notes.lock().unwrap(), ["engine plugin restarted"]);
+        let mut direct = EchoEngine::new(4096);
+        let mut want = String::new();
+        direct
+            .generate(
+                Prompt::Flat("hello"),
+                &GenerationOptions::default(),
+                &|| false,
+                &|| false,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        want.push_str(&t);
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(gen_text(&mut e).unwrap(), want);
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(r.notes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_crash_in_a_plain_request_is_crashed_and_the_session_starts_empty() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Echo]);
+        let mut e = r.engine.take().unwrap();
+        let err = e.warm_reset("sys").unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        // The fresh process holds no KV and no live session.
+        assert!(e.get_kv().is_none());
+        assert_eq!(
+            e.kv_load_from(Path::new("/nonexistent/x.kv_raw"), "sig")
+                .ok(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_second_crash_before_any_success_is_permanent() {
+        let mut r = rig(vec![
+            Life::DiesAfter { ok: 0 },
+            Life::DiesAfter { ok: 0 },
+            Life::Echo,
+        ]);
+        let mut e = r.engine.take().unwrap();
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        assert!(e.warm_reset("s").unwrap_err().is_crashed());
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2, "no third spawn");
+        assert_eq!(r.notes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_crash_after_a_success_on_the_fresh_process_respawns_again() {
+        let mut r = rig(vec![
+            Life::DiesAfter { ok: 0 },
+            Life::DiesAfter { ok: 1 },
+            Life::Echo,
+        ]);
+        let mut e = r.engine.take().unwrap();
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        e.warm_reset("s").unwrap();
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 3);
+        assert_eq!(r.notes.lock().unwrap().len(), 2);
+        assert!(gen_text(&mut e).is_ok());
+    }
+
+    #[test]
+    fn a_failed_respawn_leaves_the_engine_failed_for_good() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::NoSpawn, Life::Echo]);
+        let mut e = r.engine.take().unwrap();
+        let err = gen_text(&mut e).unwrap_err();
+        assert!(err.is_crashed(), "{err}");
+        assert!(err.to_string().contains("restart failed"), "{err}");
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 2);
+        assert!(r.notes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropping_the_engine_never_respawns() {
+        let mut r = rig(vec![Life::DiesIdle, Life::Echo]);
+        let e = r.engine.take().unwrap();
+        // Let the dead host's EOF reach the reader so the Shutdown write
+        // at drop fails.
+        std::thread::sleep(Duration::from_millis(100));
+        drop(e);
+        assert_eq!(r.spawns.load(Ordering::SeqCst), 1);
+        assert!(r.notes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn interrupt_still_cancels_a_generation_on_the_respawned_process() {
+        let mut r = rig(vec![Life::DiesAfter { ok: 0 }, Life::Spin]);
+        let mut e = r.engine.take().unwrap();
+        assert!(gen_text(&mut e).unwrap_err().is_crashed());
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut seen = 0usize;
+        let stats = e
+            .generate(
+                Prompt::Flat("p"),
+                &GenerationOptions::default(),
+                &|| stop.load(Ordering::Relaxed),
+                &|| false,
+                &mut |_| {
+                    seen += 1;
+                    if seen == 3 {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(stats.interrupted);
+    }
+
+    #[test]
+    fn an_engine_without_respawn_reports_a_plain_error() {
+        let (e, FakeHost { resp_w, req_r }) = fake_host(hello());
+        let mut e = e.unwrap();
+        drop(resp_w);
+        drop(req_r);
+        let err = e.warm_reset("s").unwrap_err();
+        assert!(!err.is_crashed(), "{err}");
     }
 }

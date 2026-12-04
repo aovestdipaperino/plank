@@ -2340,7 +2340,8 @@ fn flint_plugin_command_in(
 /// as [`spawn_engine_host`] does, where a missing one can still be offered
 /// on the terminal. The plugin inherits this process's directory, so it
 /// opens the same `model` the in-process engine would. There is no reopen
-/// factory: the GPU-yield cycle does not apply to a hosted engine.
+/// factory: the GPU-yield cycle does not apply to a hosted engine. A plugin
+/// that crashes is replaced once per crash ([`plank::pluginengine::PluginEngine::with_respawn`]).
 ///
 /// # Errors
 /// The model is absent and cannot be fetched, the launch asks for CUDA,
@@ -2359,7 +2360,9 @@ fn spawn_flint_plugin(
     plank::download::ensure_model(sel)?;
     let home = plank::home::plank_home();
     let log_path = home.join(plank::pluginengine::ENGINE_HOST_LOG);
-    let cmd = flint_plugin_command_in(&home, plugin, args)
+    // Opened once up front so an unwritable log is refused by name before
+    // anything starts; each (re)spawn opens it again for its own stderr.
+    flint_plugin_command_in(&home, plugin, args.clone())
         .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
     eprintln!(
         "plank: loading model {} in {} (log: {})...",
@@ -2368,7 +2371,16 @@ fn spawn_flint_plugin(
         log_path.display()
     );
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
-    let engine = plank::pluginengine::PluginEngine::spawn_command(cmd, syntax.id())
+    let (spawn_home, spawn_plugin) = (home.clone(), plugin.to_path_buf());
+    let spawn: plank::pluginengine::SpawnFn = Box::new(move || {
+        let cmd =
+            flint_plugin_command_in(&spawn_home, &spawn_plugin, args.clone()).map_err(|e| {
+                plank::engine::EngineError::new(format!("cannot open the host log: {e}"))
+            })?;
+        plank::pluginengine::Link::from_command(cmd)
+    });
+    let note: plank::pluginengine::CrashNote = Box::new(|line| eprintln!("\x1b[2m{line}\x1b[0m"));
+    let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax.id(), note)
         .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
     eprintln!("plank: model ready: {} (flint plugin)", engine.model_name());
     Ok((Box::new(engine), None))

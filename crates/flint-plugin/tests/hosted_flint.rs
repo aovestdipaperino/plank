@@ -320,3 +320,51 @@ fn assert_reaped(child: &std::process::Child) {
 
 #[cfg(not(unix))]
 fn assert_reaped(_child: &std::process::Child) {}
+
+/// A plugin killed between calls costs the next call (a crash error), then
+/// one respawn, one note line, and the same answers on the fresh process.
+#[cfg(unix)]
+#[test]
+fn a_killed_plugin_is_respawned_once_and_answers_again() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    let s = Scratch::new("respawn");
+    let pid = Arc::new(AtomicU32::new(0));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let notes = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let (p, sp, n) = (pid.clone(), spawns.clone(), notes.clone());
+    let dir = s.dir.clone();
+    let model = s.model();
+    let spawn: engine_client::SpawnFn = Box::new(move || {
+        let mut cmd = Command::new(plugin());
+        cmd.arg(&model)
+            .args(["--ctx", &CTX.to_string(), "--cpu"])
+            .current_dir(&dir)
+            .env("HOME", dir.join("home"));
+        let link = engine_client::Link::from_command(cmd)?;
+        p.store(link.pid().unwrap(), Ordering::SeqCst);
+        sp.fetch_add(1, Ordering::SeqCst);
+        Ok(link)
+    });
+    let note: engine_client::CrashNote = Box::new(move |l| n.lock().unwrap().push(l.into()));
+    let mut e = PluginEngine::with_respawn(spawn, ToolSyntax::Flint.id(), note).unwrap();
+    let (first, _) = run(&mut e, T1);
+    let old = pid.load(Ordering::SeqCst);
+    // SAFETY: SIGKILL to the child this test spawned.
+    assert_eq!(
+        unsafe { libc::kill(libc::pid_t::try_from(old).unwrap(), libc::SIGKILL) },
+        0
+    );
+    let err = e
+        .generate(Prompt::Flat(T1), &opts(), &|| false, &|| false, &mut |_| {})
+        .unwrap_err();
+    assert!(err.is_crashed(), "{err}");
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    assert_ne!(pid.load(Ordering::SeqCst), old, "a new process");
+    assert_eq!(*notes.lock().unwrap(), ["engine plugin restarted"]);
+    let (again, _) = run(&mut e, T1);
+    assert_eq!(again, first);
+    assert_eq!(spawns.load(Ordering::SeqCst), 2);
+    assert_eq!(notes.lock().unwrap().len(), 1);
+}

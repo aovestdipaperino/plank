@@ -967,6 +967,14 @@ pub struct EngineError {
     /// True when the backend does not implement the requested operation, so
     /// the caller can fall back rather than treat it as a hard failure.
     unsupported: bool,
+    /// True when the engine's process died under the call and was replaced:
+    /// the call's work is lost and the live session is empty (a cold
+    /// session) on the next call.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    crashed: bool,
 }
 
 impl EngineError {
@@ -975,7 +983,27 @@ impl EngineError {
         Self {
             message: message.into(),
             unsupported: false,
+            crashed: false,
         }
+    }
+
+    /// An error for a call that lost its engine process (see
+    /// [`Self::is_crashed`]).
+    #[must_use]
+    pub fn crashed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported: false,
+            crashed: true,
+        }
+    }
+
+    /// Whether the engine process crashed under this call. A respawned
+    /// engine starts from an empty session, so the caller treats the next
+    /// call as one on a cold session.
+    #[must_use]
+    pub fn is_crashed(&self) -> bool {
+        self.crashed
     }
 
     /// Marks an operation the engine does not implement (e.g. an engine
@@ -986,6 +1014,7 @@ impl EngineError {
         Self {
             message: "operation not supported by this engine".to_string(),
             unsupported: true,
+            crashed: false,
         }
     }
 
