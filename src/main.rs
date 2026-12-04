@@ -2453,7 +2453,7 @@ fn spawn_flint_plugin(
     );
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
     let spawn = flint_spawn_fn(home.clone(), plugin.to_path_buf(), args, check);
-    let note: plank::pluginengine::CrashNote = Box::new(|line| eprintln!("\x1b[2m{line}\x1b[0m"));
+    let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
     let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax.id(), note)
         .map_err(|e| format!("flint plugin: {e} (see {})", log_path.display()))?;
     eprintln!("plank: model ready: {} (flint plugin)", engine.model_name());

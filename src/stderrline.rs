@@ -254,6 +254,12 @@ pub fn set_tui_active(active: bool) {
     TUI_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Whether the TUI currently owns the terminal. See [`TUI_ACTIVE`].
+#[must_use]
+pub fn tui_active() -> bool {
+    TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Disarms the exit-report hook: a `process::exit` right after this call is
 /// a deliberate plank exit, not the C engine dying mid-redirect, so no
 /// misleading "ended the process while reloading" report should print.
