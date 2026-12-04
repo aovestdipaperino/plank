@@ -186,24 +186,25 @@ client-side.
 
 ### GPU yield in a hosted engine
 
-Today a hosted engine has no reopen factory, so the GPU-yield cycle
-(`gpuyield.rs`) does not apply to it. The design for a hosted ds4 engine
-changes what the cycle means rather than what it does. Releasing the GPU
-becomes the end of the process: the core saves the session and the KV by path
-(`SaveKv`), sends `Shutdown`, and the exit is what frees Metal and the engine
-lock, replacing the in-process drop of the last `Arc` that runs
-`ds4_engine_close`. Reopening is a respawn followed by `LoadKv` of the saved
-file, so the plugin's lifetime is the GPU's lifetime. Because the process is
-replaced, every handle the old one issued is lost by the epoch rule above, and
-the path snapshot is the only thing that crosses the yield.
+For a hosted engine the GPU-yield cycle (`gpuyield.rs`) changes what it
+means rather than what it does. Releasing the GPU is the end of the process:
+the core saves the session and the KV by path (`SaveKv`), then drops the
+engine, which sends `Shutdown`, closes the plugin's stdin and waits for it to
+exit; the exit is what frees Metal and the engine lock, replacing the
+in-process drop of the last `Arc` that runs `ds4_engine_close`. Reopening is a
+respawn followed by `LoadKv` of the saved file, so the plugin's lifetime is the
+GPU's lifetime. Because the process is replaced, every handle the old one
+issued is lost by the epoch rule above, and the path snapshot is the only
+thing that crosses the yield. Only the ds4 route has a reopen factory today
+("The ds4 route", below); every other hosted engine still answers that it
+cannot release the GPU.
 
 ## The ds4 plugin
 
 `crates/ds4-plugin` serves `ds4-engine`'s `Ds4Engine` (DeepSeek V4 and V4.1
 Flash, Qwen; the C engine, Metal on macOS only) over the same protocol, on
-stdio, logging to stderr. It is built and tested, but **not yet routed by
-plank**: nothing in the launch path spawns it until plan 4d, so a default
-launch still runs the C engine in-process.
+stdio, logging to stderr. plank runs it only when asked to ("The ds4
+route", below); a default launch still runs the C engine in-process.
 
     ds4-plugin <model.gguf> [--ctx N] [--threads N] [--power P] [--mtp PATH]
         [--vision PATH] [--tuning-json JSON] [--chat [--max-tokens N] [--temp F]]
@@ -224,8 +225,8 @@ as plank's `make_local_engine` does.
 model file exceeds 80 percent of RAM less the context reserve, a heuristic that
 lives in the root crate. The plugin opens with whatever `ssd_streaming` the
 tuning says, so a hand run of a bare V4.1 checkpoint on a 128 GiB Mac needs
-`--tuning-json '{"ssd_streaming":true}'`, and the core's future route (plan
-4d) must pass its resolved tuning.
+`--tuning-json '{"ssd_streaming":true}'`. plank's route computes the tuning
+in the core and passes it whole.
 
 **The model lock.** The C engine allows one process per machine through
 `flock` on `/tmp/ds4.lock` (or `DS4_LOCK_FILE`). The plugin probes it before
@@ -258,14 +259,18 @@ alike. There is no system prompt and no tools; the first reply of a turn
 prefills only the new text. `--temp` and `--max-tokens` only apply with it.
 
 **Catalog entries, one per family.** `PluginEntry.syntax_id` is one string and
-the resolver matches on it (`flint_plugin_entry` in `src/main.rs` for Flint), but
+the resolver matches on it (`pluginroute::entry_for`), but
 one ds4 binary speaks the dialect of whichever checkpoint it loads, so the
 catalog lists the same binary twice: `ds4-deepseek` with `syntax_id` `dsml41`
 and `ds4-qwen` with `qwen`, both `binary: ds4-plugin`. The handshake reports
 the dialect from the loaded model's name, and the client refuses a mismatch, so
 a V4 (`dsml`) checkpoint is not served by either entry until it gets its own.
 `.github/scripts/plugin-catalog-entry.sh <binary> <url> ds4-deepseek|ds4-qwen`
-prints a family's whole entry (see "Producing a catalog entry").
+prints a family's whole entry (see "Producing a catalog entry"). Neither entry
+is in the shipped `engines.json` yet: they are added, with the real URL and
+hash, once a `ds4-plugin` release exists, and the catalog `version` stays 2.
+The two entries are exercised only in test fixtures (`engines.rs`,
+`engineplugin.rs`, `pluginroute.rs`).
 
 **Release.** Tagging `ds4-plugin-vX.Y.Z` (or running
 `.github/workflows/engine-plugin.yml` by hand) builds `ds4-plugin` on the
@@ -291,9 +296,8 @@ handle round trip, a clean shutdown and a respawn after a kill. Its tests are
 
 ## Turning it on
 
-Two variables route an engine to another process. Both are ignored by
-`plank serve`, and both are ignored inside a host, so a host never spawns
-another host.
+Three variables route an engine to another process. All are ignored by
+`plank serve` and inside a host, so a host never spawns another host.
 
 `PLANK_ENGINE_HOST=1` runs a Gemma model in a `plank --engine-host` child:
 the same plank binary, re-executed with this launch's own arguments, which
@@ -307,18 +311,22 @@ flag, and `--cuda` is refused in the parent as the in-process engine refuses
 it, since Flint has no CUDA kernels. A path that is not an existing file is
 ignored with one line on stderr, and Flint runs in-process as usual.
 
+`PLANK_DS4_PLUGIN=<path>` runs a DeepSeek or Qwen model in the `ds4-plugin`
+binary at that path, with the same "not a file is ignored" rule; what plank
+passes it and what it keeps for itself is under "The ds4 route".
+
 In both cases the model download still happens in plank before the spawn,
 where a missing model can be offered on the terminal (the child's stdin is
 the protocol pipe). The child's stderr is appended to
 `~/.plank/engine-host.log`, and it runs in its own process group, so a
 Ctrl-C at the terminal reaches only plank, which cancels over the protocol.
 A hosted engine has no reopen factory, so the GPU-yield cycle does not
-apply to it (see "GPU yield in a hosted engine" for how it will).
+apply to it, except on the ds4 route (see "GPU yield in a hosted engine").
 
 ## The managed route
 
-`PLANK_ENGINE_PLUGINS=1` (exactly `1`) routes Flint through the plugin the
-catalog's `plugins` section lists, installed under
+`PLANK_ENGINE_PLUGINS=1` (exactly `1`) routes Flint, and DeepSeek V4.1 and
+Qwen ("The ds4 route"), through the plugin the catalog's `plugins` section lists, installed under
 `~/.plank/plugins/engines/<name>/` and trusted by exact SHA-256. With the
 variable unset nothing changes, including the engine menu, which renders
 byte for byte as before.
@@ -340,9 +348,12 @@ in-process:
 
     plank: flint plugin unavailable: <reason>; running Flint in-process
 
-The managed route decides in `flint_route` (`src/main.rs`), a pure function
-over the environment value, the host flag, the arguments and the resolved
-`Launch`, so its precedence is tested without a network or a `~/.plank`.
+The managed route decides in `pluginroute::route` (`src/pluginroute.rs`;
+`route_by_syntax` for a family whose entry is picked by dialect), a pure
+function over the environment value, the host flag, the arguments and the
+resolved `Launch`, so its precedence is tested without a network or a
+`~/.plank`. A `PluginFamily` names each family's variable and catalog
+`syntax_id`s (`FLINT`, `DS4`).
 
 With `PLANK_ENGINE_PLUGINS=1` the engine menu adds a note to an engine whose
 family a catalog plugin serves: `plugin not installed (<n> MiB)` when it has
@@ -350,7 +361,89 @@ to be downloaded, `plugin needs trust` when it is installed but untrusted,
 nothing when it is ready. When the plugin has no build for this machine and
 this plank build cannot run the engine in-process either, the engine is
 dimmed as `no plugin for this platform`; when it can, the row is unchanged.
-`enginefit::annotate_plugins` does this on top of the ordinary rows.
+`enginefit::annotate_plugins` does this on top of the ordinary rows;
+`annotate_plugins_with` also places the engines without a `family` (the C
+engine's) under the ds4 entry of their dialect, read the way the launch reads
+it (`ds4plugin::route_syntax`).
+
+## The ds4 route
+
+DeepSeek V4.1 and Qwen reach `ds4-plugin` the way Flint reaches its plugin,
+and only when asked: `PLANK_DS4_PLUGIN=<path>` names the binary (it wins over
+the managed route, takes any dialect, and its failure is an error), or
+`PLANK_ENGINE_PLUGINS=1` uses the catalog's entry for the model's dialect. With
+neither set, `ds4_engine_on_route` (`src/main.rs`) returns before reading
+anything, the catalog included, and the launch is exactly the in-process one.
+
+**Which entry.** The dialect picks the entry (`dsml41` is `ds4-deepseek`,
+`qwen` is `ds4-qwen`). It is read from the model file when it is on disk, and
+otherwise from the catalog engine's `syntax` hint (`"dsml"` for `ds4vision`,
+`"dsml41"` for `ds41`, `"qwen"` for `qwen`), so an engine not downloaded yet
+still reaches its plugin on the first launch (`ds4plugin::route_syntax`). The
+file wins whenever it exists, and a mismatch with the hint is not an error:
+the handshake checks the dialect the file gives. The hint is a key of its own
+rather than a `family` value, because 7.0.x clients read any `family` other
+than `gemma` as DeepSeek and the new client's `family` also decides the
+transcript extension and the fit rules (`FINDINGS.md`, "The ds4 catalog
+engines gained a `syntax` hint without a version bump"); an unknown value is
+ignored and the engine behaves as if it had none. DeepSeek V4 (`dsml`) has no
+managed entry: on the managed route it runs in-process with `ds4 plugin
+unavailable: no ds4 plugin serves dsml models`, while `PLANK_DS4_PLUGIN` still
+takes it.
+
+**What the core still does.** In the in-process order: the backend refusal
+(the plugin opens only on Metal and never sees `--cpu`/`--cuda`, so the core
+refuses any other backend before spawning), the 96 GiB RAM floor
+(`require_min_ram`, before any plugin download or trust prompt), the manifest
+check and the model download (`ensure_model`), the window and the companion
+decisions with SSD-streaming auto-enable and their downloads
+(`ensure_side_artifacts`). The result is one finished `EngineTuning`, passed
+whole as `--tuning-json` (`ds4plugin::ds4_plugin_args`; companions travel only
+in the JSON, never as `--mtp`, which would mark a draft as user-named). The
+plugin copies none of that logic. The banner is `plank: model ready: <name>
+(ds4 plugin)`, with the weight-delta suffix when a `.ggd` was given.
+
+**The lock.** The core does not call `acquire_model_lock` on this route; the
+plugin probes `/tmp/ds4.lock` itself and exits 3 when another plank or plugin
+holds it. A failed start appends the last three non-blank lines the plugin
+wrote to `~/.plank/engine-host.log` to the error, so the holder's PID reaches
+the user.
+
+**Fallbacks.** On the managed route a failure (a non-Metal backend, a missing
+build, a declined trust, a failed spawn or handshake) prints one line and runs
+the model in-process: `plank: ds4 plugin unavailable: <reason>; running
+DeepSeek/Qwen in-process`. A failure after the core prepared the open reuses
+what it decided (no second download), probing the model lock first, which the
+C needs. On the explicit route the failure is the error. A build without the C
+engine has nothing in-process to fall back to, so there every failure once the
+plugin route is taken is the error, and the lines leave out their in-process
+clause. The managed binary is re-hashed and trust-checked before every exec
+(the first start, crash restarts and GPU-yield reopens); the binary
+`PLANK_DS4_PLUGIN` names is the user's and is not.
+
+**GPU yield.** The ds4 route returns a reopen factory, so the cycle of
+"GPU yield in a hosted engine" is live on it. Dropping a `PluginEngine` sends
+`Shutdown`, closes the plugin's stdin and waits up to 10 s
+(`engine_client::DROP_WAIT`) for it to exit before killing and reaping it, so
+Metal and the lock are free when the drop returns. `can_release_gpu` is true
+for every engine built with a respawn factory (Flint's included, whose route
+still has no reopen factory, so the cycle stays disarmed there).
+`Engine::saves_kv_by_path` makes the cycle save with `kv_save_to` into a
+one-time signed file and restore with `kv_load_from`, so the KV never crosses
+the pipe; a failed save leaves the reopened plugin to rebuild from the
+transcript, with no `get_kv` fallback, and the file is removed either way. The
+reopen re-checks the managed binary, checks that the model and the companions
+the tuning named are still readable files, and starts a fresh plugin with the
+same arguments; its stderr goes to `~/.plank/gpu-yield.log`. A reopen that
+fails does not fall back in-process (that would need the model lock this route
+leaves to the plugin): the engine slot keeps its placeholder, which answers
+`the model could not be reloaded after a command used the GPU (<error>); it
+will be retried at the next prompt`, and the next top-level turn retries.
+Because a reopen factory exists, the tools prompt also carries the
+`suspend_model` note (`sysprompt::GPU_SUSPEND_NOTE`), and a `bash` call with
+`suspend_model` runs the same cycle on the plugin.
+
+`docs/DS4-PLUGIN-SMOKE.md` is the by-hand check with a real model.
 
 ## The plugin contract
 
@@ -461,7 +554,7 @@ in-process`, and the rule that `PLANK_FLINT_PLUGIN` wins over it) is described
 above under "The managed route".
 
 A plugin that dies mid-session is replaced, on the managed route and on the
-`PLANK_FLINT_PLUGIN` route alike. The failed call is reported as a crash and
+`PLANK_FLINT_PLUGIN` and `PLANK_DS4_PLUGIN` routes alike. The failed call is reported as a crash and
 nothing is replayed; plank prints one dim line (`engine plugin restarted`).
 The fresh process has an empty session, so before it serves anything plank
 replays the last think mode and trusted system prefix the core set, which are
