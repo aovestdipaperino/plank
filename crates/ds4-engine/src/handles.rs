@@ -71,6 +71,73 @@ fn physical_memory() -> Option<u64> {
     }
 }
 
+/// The session settings a handle's transcript was tokenized under: the parts
+/// of the prompt prefix a snapshot's bytes do not record themselves.
+///
+/// Each field is the session's own notion of that setting, as its KV
+/// bookkeeping already keys on it: `kv_variant` is
+/// [`Engine::kv_variant`](engine_api::engine::Engine::kv_variant) (the
+/// steering digest and scales), `trusted_system_len` the trusted control-text
+/// prefix of the system prompt (`set_trusted_system_prefix`), and
+/// `effort_prefix` the think level's preamble (`ThinkMode::effort_prefix`,
+/// the identity `set_think_mode` compares). A change to any of them drops the
+/// live transcript, so a handle taken before it must not bring it back.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HandleSettings {
+    /// The session's `kv_variant()` at snapshot time.
+    pub(crate) kv_variant: String,
+    /// The trusted system-prefix length, in bytes, at snapshot time.
+    pub(crate) trusted_system_len: usize,
+    /// The effort preamble in force at snapshot time; `None` when the level
+    /// carries none.
+    pub(crate) effort_prefix: Option<String>,
+}
+
+impl HandleSettings {
+    /// The names of the settings that differ between `self` (taken) and
+    /// `live`, in a fixed order; empty when a restore is safe.
+    pub(crate) fn differences(&self, live: &Self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.kv_variant != live.kv_variant {
+            out.push("steering");
+        }
+        if self.trusted_system_len != live.trusted_system_len {
+            out.push("trusted system prefix");
+        }
+        if self.effort_prefix != live.effort_prefix {
+            out.push("think preamble");
+        }
+        out
+    }
+}
+
+/// Refuses restoring handle `id`, taken under `taken`, into a session whose
+/// settings are now `live`; `Ok` when they agree.
+///
+/// # Errors
+/// Returns [`EngineError`] naming every setting that changed.
+pub(crate) fn check_settings(
+    id: u64,
+    taken: &HandleSettings,
+    live: &HandleSettings,
+) -> Result<(), EngineError> {
+    let diff = taken.differences(live);
+    if diff.is_empty() {
+        return Ok(());
+    }
+    Err(EngineError::new(format!(
+        "KV handle {id} was taken under different settings: {}",
+        diff.join(", ")
+    )))
+}
+
+/// One live handle: its snapshot bytes and the settings they were taken under.
+#[derive(Debug)]
+struct Entry {
+    bytes: Vec<u8>,
+    settings: HandleSettings,
+}
+
 /// Live KV handles, capped by their total size.
 ///
 /// Ids start at 1 and are never reused by the table, even after a
@@ -84,7 +151,7 @@ pub(crate) struct HandleTable {
     /// The budget `bytes` may not exceed.
     cap: usize,
     /// Live snapshots by id.
-    map: HashMap<u64, Vec<u8>>,
+    map: HashMap<u64, Entry>,
 }
 
 impl HandleTable {
@@ -98,19 +165,29 @@ impl HandleTable {
         }
     }
 
-    /// Stores `snapshot` behind a new id.
+    /// Stores `snapshot`, taken under `settings`, behind a new id.
     ///
     /// # Errors
     /// Returns [`EngineError`] naming the budget when the snapshot would take
     /// the live total over it; the table is left unchanged.
-    pub(crate) fn insert(&mut self, snapshot: Vec<u8>) -> Result<u64, EngineError> {
+    pub(crate) fn insert(
+        &mut self,
+        snapshot: Vec<u8>,
+        settings: HandleSettings,
+    ) -> Result<u64, EngineError> {
         let total = self.fits(snapshot.len())?;
         let id = self.next;
         self.next = id
             .checked_add(1)
             .ok_or_else(|| EngineError::new("KV handle ids exhausted"))?;
         self.bytes = total;
-        self.map.insert(id, snapshot);
+        self.map.insert(
+            id,
+            Entry {
+                bytes: snapshot,
+                settings,
+            },
+        );
         Ok(id)
     }
 
@@ -135,14 +212,20 @@ impl HandleTable {
 
     /// The snapshot behind `id`, or `None` for an unknown or removed id.
     pub(crate) fn get(&self, id: u64) -> Option<&[u8]> {
-        self.map.get(&id).map(Vec::as_slice)
+        self.map.get(&id).map(|e| e.bytes.as_slice())
+    }
+
+    /// The settings the snapshot behind `id` was taken under, or `None` for
+    /// an unknown or removed id.
+    pub(crate) fn settings(&self, id: u64) -> Option<&HandleSettings> {
+        self.map.get(&id).map(|e| &e.settings)
     }
 
     /// Releases the snapshot behind `id`; `false` when it was not held.
     pub(crate) fn remove(&mut self, id: u64) -> bool {
         match self.map.remove(&id) {
-            Some(snap) => {
-                self.bytes -= snap.len();
+            Some(entry) => {
+                self.bytes -= entry.bytes.len();
                 true
             }
             None => false,
@@ -163,18 +246,18 @@ mod tests {
     #[test]
     fn ids_start_at_one_and_increase() {
         let mut t = HandleTable::new(1024);
-        let a = t.insert(vec![1; 4]).unwrap();
-        let b = t.insert(vec![2; 4]).unwrap();
-        let c = t.insert(vec![3; 4]).unwrap();
+        let a = t.insert(vec![1; 4], HandleSettings::default()).unwrap();
+        let b = t.insert(vec![2; 4], HandleSettings::default()).unwrap();
+        let c = t.insert(vec![3; 4], HandleSettings::default()).unwrap();
         assert_eq!((a, b, c), (1, 2, 3));
     }
 
     #[test]
     fn an_id_is_never_reused_after_remove() {
         let mut t = HandleTable::new(1024);
-        let a = t.insert(vec![0; 4]).unwrap();
+        let a = t.insert(vec![0; 4], HandleSettings::default()).unwrap();
         assert!(t.remove(a));
-        let b = t.insert(vec![0; 4]).unwrap();
+        let b = t.insert(vec![0; 4], HandleSettings::default()).unwrap();
         assert_ne!(a, b);
         assert!(b > a);
         assert!(t.get(a).is_none());
@@ -183,7 +266,7 @@ mod tests {
     #[test]
     fn get_returns_the_stored_bytes_and_none_for_unknown_ids() {
         let mut t = HandleTable::new(1024);
-        let a = t.insert(vec![7, 8, 9]).unwrap();
+        let a = t.insert(vec![7, 8, 9], HandleSettings::default()).unwrap();
         assert_eq!(t.get(a), Some(&[7_u8, 8, 9][..]));
         assert!(t.get(0).is_none());
         assert!(t.get(a + 1).is_none());
@@ -193,38 +276,44 @@ mod tests {
     #[test]
     fn the_cap_refuses_with_the_budget_in_the_message_and_changes_nothing() {
         let mut t = HandleTable::new(10);
-        let a = t.insert(vec![0; 6]).unwrap();
-        let err = t.insert(vec![0; 5]).unwrap_err().to_string();
+        let a = t.insert(vec![0; 6], HandleSettings::default()).unwrap();
+        let err = t
+            .insert(vec![0; 5], HandleSettings::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("10-byte budget"), "{err}");
         assert!(err.contains(HANDLE_BYTES_ENV), "{err}");
         assert_eq!(t.live_bytes(), 6);
         // The refused insert consumed no id.
-        assert_eq!(t.insert(vec![0; 4]).unwrap(), a + 1);
+        assert_eq!(
+            t.insert(vec![0; 4], HandleSettings::default()).unwrap(),
+            a + 1
+        );
         assert_eq!(t.live_bytes(), 10);
     }
 
     #[test]
     fn a_snapshot_exactly_at_the_cap_fits() {
         let mut t = HandleTable::new(8);
-        assert!(t.insert(vec![0; 8]).is_ok());
-        assert!(t.insert(Vec::new()).is_ok());
-        assert!(t.insert(vec![0; 1]).is_err());
+        assert!(t.insert(vec![0; 8], HandleSettings::default()).is_ok());
+        assert!(t.insert(Vec::new(), HandleSettings::default()).is_ok());
+        assert!(t.insert(vec![0; 1], HandleSettings::default()).is_err());
     }
 
     #[test]
     fn remove_frees_the_bytes_so_a_later_insert_fits() {
         let mut t = HandleTable::new(10);
-        let a = t.insert(vec![0; 8]).unwrap();
-        assert!(t.insert(vec![0; 8]).is_err());
+        let a = t.insert(vec![0; 8], HandleSettings::default()).unwrap();
+        assert!(t.insert(vec![0; 8], HandleSettings::default()).is_err());
         assert!(t.remove(a));
         assert_eq!(t.live_bytes(), 0);
-        assert!(t.insert(vec![0; 8]).is_ok());
+        assert!(t.insert(vec![0; 8], HandleSettings::default()).is_ok());
     }
 
     #[test]
     fn removing_an_unknown_id_is_false_and_harmless() {
         let mut t = HandleTable::new(10);
-        let a = t.insert(vec![0; 3]).unwrap();
+        let a = t.insert(vec![0; 3], HandleSettings::default()).unwrap();
         assert!(!t.remove(a + 1));
         assert!(t.remove(a));
         assert!(!t.remove(a));
@@ -235,7 +324,7 @@ mod tests {
     fn fits_agrees_with_insert_and_changes_nothing() {
         let mut t = HandleTable::new(10);
         assert_eq!(t.fits(10).unwrap(), 10);
-        t.insert(vec![0; 4]).unwrap();
+        t.insert(vec![0; 4], HandleSettings::default()).unwrap();
         assert_eq!(t.fits(6).unwrap(), 10);
         let err = t.fits(7).unwrap_err().to_string();
         assert!(err.contains("10-byte budget"), "{err}");
@@ -245,14 +334,14 @@ mod tests {
     #[test]
     fn a_zero_cap_refuses_every_non_empty_snapshot() {
         let mut t = HandleTable::new(0);
-        assert!(t.insert(vec![0; 1]).is_err());
+        assert!(t.insert(vec![0; 1], HandleSettings::default()).is_err());
     }
 
     #[test]
     fn the_cap_does_not_overflow() {
         let mut t = HandleTable::new(usize::MAX);
         t.bytes = usize::MAX;
-        assert!(t.insert(vec![0; 1]).is_err());
+        assert!(t.insert(vec![0; 1], HandleSettings::default()).is_err());
     }
 
     #[test]
@@ -277,6 +366,68 @@ mod tests {
     #[test]
     fn unknown_ram_falls_back_to_a_fixed_cap() {
         assert_eq!(handle_cap(None, None), FALLBACK_CAP);
+    }
+
+    fn settings(variant: &str, trusted: usize, effort: Option<&str>) -> HandleSettings {
+        HandleSettings {
+            kv_variant: variant.to_owned(),
+            trusted_system_len: trusted,
+            effort_prefix: effort.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn the_table_keeps_each_handles_settings() {
+        let mut t = HandleTable::new(1024);
+        let s = settings("steer:ab:ffn=1:attn=0", 12, Some("Reasoning Effort: 3"));
+        let a = t.insert(vec![1], s.clone()).unwrap();
+        assert_eq!(t.settings(a), Some(&s));
+        assert!(t.settings(a + 1).is_none());
+        t.remove(a);
+        assert!(t.settings(a).is_none());
+    }
+
+    #[test]
+    fn equal_settings_allow_a_restore() {
+        let s = settings("steer:ab:ffn=1:attn=0", 12, Some("max"));
+        assert!(s.differences(&s.clone()).is_empty());
+        assert!(check_settings(4, &s, &s.clone()).is_ok());
+        let none = HandleSettings::default();
+        assert!(check_settings(4, &none, &none.clone()).is_ok());
+    }
+
+    #[test]
+    fn each_changed_setting_is_named() {
+        let base = settings("", 0, None);
+        let err = |live: &HandleSettings| check_settings(7, &base, live).unwrap_err().to_string();
+        assert_eq!(
+            err(&settings("steer:ab:ffn=1:attn=0", 0, None)),
+            "KV handle 7 was taken under different settings: steering"
+        );
+        assert_eq!(
+            err(&settings("", 40, None)),
+            "KV handle 7 was taken under different settings: trusted system prefix"
+        );
+        assert_eq!(
+            err(&settings("", 0, Some("Reasoning Effort: 1"))),
+            "KV handle 7 was taken under different settings: think preamble"
+        );
+    }
+
+    #[test]
+    fn several_changed_settings_are_all_named_in_order() {
+        let taken = settings("steer:ab:ffn=1:attn=0", 12, Some("a"));
+        let live = settings("steer:ab:ffn=0.5:attn=0", 0, Some("b"));
+        assert_eq!(
+            check_settings(2, &taken, &live).unwrap_err().to_string(),
+            "KV handle 2 was taken under different settings: steering, \
+             trusted system prefix, think preamble"
+        );
+        // A preamble appearing or disappearing is a change too.
+        assert_eq!(
+            settings("", 0, Some("a")).differences(&settings("", 0, None)),
+            ["think preamble"]
+        );
     }
 
     #[cfg(all(unix, ds4_engine))]

@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 
-use crate::handles::HandleTable;
+use crate::handles::{HandleSettings, HandleTable};
 use crate::snapshot::{RestoreOnDrop, SessionSnapshot};
 use engine_api::ds4tokens::{self, SectionKey, SpanRole, TokenTranscript, parse_sections};
 use engine_api::engine::{
@@ -1478,7 +1478,28 @@ impl Ds4Session {
                 "cannot restore a KV handle while the live session holds vision state",
             ));
         }
+        if let Some(taken) = self.handles.as_ref().and_then(|t| t.settings(handle)) {
+            crate::handles::check_settings(handle, taken, &self.handle_settings())?;
+        }
         Ok(())
+    }
+
+    /// The settings a handle's transcript depends on, as this session holds
+    /// them now: [`Engine::kv_variant`](engine_api::engine::Engine::kv_variant), the trusted system-prefix length, and
+    /// the think level's effort preamble compared the way `set_think_mode`
+    /// compares it. A handle records them at `snapshot_handle` and
+    /// [`check_restorable`](Self::check_restorable) refuses a restore when
+    /// they moved since, because each such change drops the live transcript.
+    fn handle_settings(&self) -> HandleSettings {
+        let numeric = engine_api::engine::numeric_thinking_model(&self.model_name());
+        HandleSettings {
+            kv_variant: self.kv_variant(),
+            trusted_system_len: self.trusted_system_len,
+            effort_prefix: self
+                .think
+                .effort_prefix(numeric)
+                .map(std::borrow::Cow::into_owned),
+        }
     }
 
     /// Restores the snapshot behind `handle` after
@@ -3003,6 +3024,7 @@ impl Engine for Ds4Session {
                 "cannot snapshot a session that holds vision state",
             ));
         }
+        let settings = self.handle_settings();
         let table = self
             .handles
             .get_or_insert_with(|| HandleTable::new(crate::handles::default_handle_cap()));
@@ -3016,7 +3038,7 @@ impl Engine for Ds4Session {
         bytes.extend_from_slice(&head);
         bytes.extend_from_slice(snap.as_bytes());
         drop(snap);
-        let id = table.insert(bytes)?;
+        let id = table.insert(bytes, settings)?;
         kv_debug(|| format!("snapshot_handle {id}: {:.1} MB held", to_mb(size as u64)));
         Ok(id)
     }
@@ -4449,6 +4471,14 @@ mod tests {
         let err = e.reset_and_load_handle("Third.", h + 1).unwrap_err();
         assert!(err.to_string().contains("unknown KV handle"), "{err}");
         assert_eq!(e.ctx_tokens(), pos);
+        assert_eq!(e.transcript_tokens(), &tokens[..]);
+
+        // A handle taken under other settings is refused until they return.
+        e.set_trusted_system_prefix(7);
+        let err = e.restore_handle(h).unwrap_err();
+        assert!(err.to_string().contains("trusted system prefix"), "{err}");
+        e.set_trusted_system_prefix(0);
+        e.restore_handle(h).unwrap();
         assert_eq!(e.transcript_tokens(), &tokens[..]);
 
         e.drop_handle(h);
