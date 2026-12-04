@@ -1318,6 +1318,50 @@ pub trait Engine: Debug + Send {
         Err(EngineError::new("engine does not support KV snapshots"))
     }
 
+    /// Whether this engine keeps KV snapshots behind plugin-side handles
+    /// ([`snapshot_handle`](Self::snapshot_handle) and friends). Default `false`.
+    ///
+    /// A handle is an ephemeral `u64` the engine issues; it names a snapshot
+    /// that lives in the engine's own process and dies with it. Nothing about
+    /// a handle is ever persisted, so a caller always keeps a durable
+    /// fallback (`get_kv`, `kv_save_to`).
+    fn supports_handles(&self) -> bool {
+        false
+    }
+
+    /// Captures the live session behind a new handle.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the engine has no handles or no live
+    /// session to capture. The default is [`EngineError::unsupported`].
+    fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Returns the live session to the snapshot behind `handle`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] for an unknown, dropped or lost handle.
+    fn restore_handle(&mut self, _handle: u64) -> Result<(), EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Releases the snapshot behind `handle`; an unknown handle is ignored.
+    fn drop_handle(&mut self, _handle: u64) {}
+
+    /// Resets the session to `system`, then restores the snapshot behind
+    /// `handle`, as one operation. The default composes
+    /// [`warm_reset`](Self::warm_reset) and
+    /// [`restore_handle`](Self::restore_handle); a remote engine overrides it
+    /// to do both in one request, so the caller never sees the half-way state.
+    ///
+    /// # Errors
+    /// Returns the first error either step gives.
+    fn reset_and_load_handle(&mut self, system: &str, handle: u64) -> Result<(), EngineError> {
+        self.warm_reset(system)?;
+        self.restore_handle(handle)
+    }
+
     /// Writes the engine's KV to `path` signed with `signature`.
     ///
     /// `Ok(true)` means written; `Ok(false)` means the engine holds no KV to
@@ -1644,6 +1688,42 @@ pub struct VisionEmbedding {
     pub content_height: u32,
     /// 32-byte fingerprint of the decoded pixels (the C's identity key).
     pub fingerprint: [u8; 32],
+}
+
+impl VisionEmbedding {
+    /// Marker in `fingerprint[8..16]` of an opaque embedding.
+    const OPAQUE_MARK: [u8; 8] = *b"PLUGINVE";
+
+    /// An embedding that stays in an engine plugin: no data, only the id the
+    /// plugin issued and the number of visual tokens. Identity is by id.
+    #[must_use]
+    pub fn opaque(id: u64, token_count: u32) -> Self {
+        let mut fingerprint = [0u8; 32];
+        fingerprint[..8].copy_from_slice(&id.to_le_bytes());
+        fingerprint[8..16].copy_from_slice(&Self::OPAQUE_MARK);
+        Self {
+            data: Vec::new(),
+            token_count,
+            layout: 0,
+            grid_width: 0,
+            grid_height: 0,
+            width: 0,
+            height: 0,
+            content_width: 0,
+            content_height: 0,
+            fingerprint,
+        }
+    }
+
+    /// The plugin-issued id, when this is an [`opaque`](Self::opaque) embedding.
+    #[must_use]
+    pub fn opaque_id(&self) -> Option<u64> {
+        (self.fingerprint[8..16] == Self::OPAQUE_MARK).then(|| {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&self.fingerprint[..8]);
+            u64::from_le_bytes(id)
+        })
+    }
 }
 
 impl PartialEq for VisionEmbedding {
@@ -2781,6 +2861,27 @@ mod tests {
     fn echo_engine_has_no_vision_by_default() {
         let engine = EchoEngine::new(4096);
         assert!(!engine.has_vision());
+    }
+
+    #[test]
+    fn opaque_embedding_carries_id_and_tokens_and_a_real_one_has_no_id() {
+        let e = super::VisionEmbedding::opaque(77, 12);
+        assert_eq!(e.opaque_id(), Some(77));
+        assert_eq!(e.token_count, 12);
+        assert!(e.data.is_empty());
+        assert_eq!(e, super::VisionEmbedding::opaque(77, 12));
+        assert_ne!(e, super::VisionEmbedding::opaque(78, 12));
+        assert_eq!(dummy_embedding([1; 32]).opaque_id(), None);
+    }
+
+    #[test]
+    fn handles_are_unsupported_by_default() {
+        let mut engine = EchoEngine::new(4096);
+        assert!(!engine.supports_handles());
+        assert!(engine.snapshot_handle().is_err());
+        assert!(engine.restore_handle(1).is_err());
+        engine.drop_handle(1);
+        assert!(engine.reset_and_load_handle("sys", 1).is_err());
     }
 
     #[test]

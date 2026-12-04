@@ -18,6 +18,7 @@
 //! The `greedy` argument of `generate` is ignored: the host derives greedy
 //! sampling itself from the stream, so nothing about it crosses the pipe.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -28,7 +29,7 @@ use std::time::Duration;
 use engine_api::decide::{Question, RawVerdict};
 use engine_api::engine::{
     AsideStream, Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse,
-    Prompt, ThinkMode,
+    Prompt, ThinkMode, VisionEmbedding, VisionImage,
 };
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
@@ -73,6 +74,13 @@ struct Conn {
     think: Option<ThinkMode>,
     /// The last trusted system prefix length sent, replayed likewise.
     trusted_prefix: Option<usize>,
+    /// The last steering direction set (file, FFN scale), replayed likewise.
+    steer_dir: Option<(String, f32)>,
+    /// The last FFN steering scale set, replayed after the direction.
+    steer_ffn: Option<f32>,
+    /// Handles the current process issued and has not been told to drop.
+    /// A respawn empties it: a handle names state in the dead process.
+    handles: HashSet<u64>,
 }
 
 /// The two ends of a connection to a plugin process, as a spawn closure
@@ -174,6 +182,9 @@ fn same_caps(a: &Caps, b: &Caps) -> bool {
         && a.kv_truncates_exactly == b.kv_truncates_exactly
         && a.splits_system_tail == b.splits_system_tail
         && a.kv_variant == b.kv_variant
+        && a.has_vision == b.has_vision
+        && a.supports_handles == b.supports_handles
+        && a.steering_ffn.is_some() == b.steering_ffn.is_some()
 }
 
 fn kill_and_reap(child: &mut Option<Child>) {
@@ -259,6 +270,15 @@ impl Conn {
                     .chain(
                         self.trusted_prefix
                             .map(|len| Request::SetTrustedSystemPrefix { len }),
+                    )
+                    .chain(
+                        self.steer_dir
+                            .clone()
+                            .map(|(file, ffn)| Request::SetSteeringDirection { file, ffn }),
+                    )
+                    .chain(
+                        self.steer_ffn
+                            .map(|scale| Request::SetSteeringFfn { scale }),
                     );
                 for req in replay {
                     if !matches!(fresh.call(&req), Ok(Response::Ack)) {
@@ -273,6 +293,7 @@ impl Conn {
                 self.writer = fresh.writer;
                 self.rx = fresh.rx;
                 self.child = fresh.child;
+                self.handles.clear();
                 rs.unproven = true;
                 rs.done += 1;
                 self.unreported = true;
@@ -437,6 +458,9 @@ pub struct PluginEngine {
     conn: Mutex<Conn>,
     caps: Caps,
     plugin: String,
+    /// The FFN steering scale in force, kept outside `conn` so the `&self`
+    /// getter never waits behind a running generation.
+    steering: Mutex<Option<f32>>,
 }
 
 impl std::fmt::Debug for PluginEngine {
@@ -484,6 +508,9 @@ fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), 
         unreported: false,
         think: None,
         trusted_prefix: None,
+        steer_dir: None,
+        steer_ffn: None,
+        handles: HashSet::new(),
     };
     Ok((conn, caps, plugin))
 }
@@ -518,6 +545,7 @@ impl PluginEngine {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            steering: Mutex::new(caps.steering_ffn),
             caps,
             plugin,
         })
@@ -1068,11 +1096,8 @@ impl Engine for PluginEngine {
         self.caps.is_local
     }
 
-    // The protocol carries neither `vision_encode_file` nor
-    // `set_pending_images`, so images could never reach the host: report no
-    // vision rather than accept attachments that would be dropped.
     fn has_vision(&self) -> bool {
-        false
+        self.caps.has_vision
     }
 
     fn spec_capable(&self) -> bool {
@@ -1101,6 +1126,147 @@ impl Engine for PluginEngine {
 
     fn kv_variant(&self) -> String {
         self.caps.kv_variant.clone()
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.steering.lock().map_or(self.caps.steering_ffn, |s| *s)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+        if self.caps.steering_ffn.is_none() {
+            return Err(EngineError::new(
+                "this engine has no directional steering to set",
+            ));
+        }
+        self.call_ack("SetSteeringFfn", &Request::SetSteeringFfn { scale })?;
+        if let Ok(mut conn) = self.lock() {
+            conn.steer_ffn = Some(scale);
+        }
+        if let Ok(mut s) = self.steering.lock() {
+            *s = Some(scale);
+        }
+        Ok(())
+    }
+
+    fn set_steering_direction(&mut self, file: &Path, ffn: f32) -> Result<(), EngineError> {
+        if self.caps.steering_ffn.is_none() {
+            return Err(EngineError::new(
+                "this engine cannot switch steering direction live",
+            ));
+        }
+        let file = utf8_kv_path(file)?;
+        self.call_ack(
+            "SetSteeringDirection",
+            &Request::SetSteeringDirection {
+                file: file.clone(),
+                ffn,
+            },
+        )?;
+        if let Ok(mut conn) = self.lock() {
+            conn.steer_dir = Some((file, ffn));
+            // The direction carries its own scale; an earlier scale-only
+            // retarget no longer applies.
+            conn.steer_ffn = None;
+        }
+        if let Ok(mut s) = self.steering.lock() {
+            *s = Some(ffn);
+        }
+        Ok(())
+    }
+
+    fn vision_encode_file(&mut self, path: &str) -> Result<VisionEmbedding, EngineError> {
+        if !self.caps.has_vision {
+            return Err(EngineError::unsupported());
+        }
+        match self.call_fallible(&Request::VisionEncodeFile {
+            path: path.to_string(),
+        })? {
+            Response::Vision { id, tokens } => Ok(VisionEmbedding::opaque(
+                id,
+                u32::try_from(tokens).unwrap_or(u32::MAX),
+            )),
+            other => Err(unexpected("VisionEncodeFile", &other)),
+        }
+    }
+
+    fn set_pending_images(&mut self, images: Vec<(String, VisionImage)>) {
+        if !self.caps.has_vision {
+            return;
+        }
+        // An embedding that did not come from this plugin has no id to send;
+        // it cannot be placed, so it is left out like a refused one.
+        let images: Vec<(String, u64)> = images
+            .into_iter()
+            .filter_map(|(section, img)| img.embedding.opaque_id().map(|id| (section, id)))
+            .collect();
+        let _ = self.call_ack_quiet("SetPendingImages", &Request::SetPendingImages { images });
+    }
+
+    fn supports_handles(&self) -> bool {
+        self.caps.supports_handles
+    }
+
+    fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+        if !self.caps.supports_handles {
+            return Err(EngineError::unsupported());
+        }
+        let mut conn = self.lock()?;
+        conn.take_unreported()?;
+        let r = match conn.call(&Request::SnapshotKv) {
+            Ok(Response::Handle(h)) => {
+                conn.handles.insert(h);
+                Ok(h)
+            }
+            Ok(other) => Err(unexpected("SnapshotKv", &other)),
+            Err(e) => Err(e),
+        };
+        conn.reported(r)
+    }
+
+    fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+        if !self.caps.supports_handles {
+            return Err(EngineError::unsupported());
+        }
+        let mut conn = self.lock()?;
+        if !conn.handles.contains(&handle) {
+            // A respawn reports itself through this error: the caller falls
+            // back to its durable snapshot, so there is nothing left to tell.
+            conn.unreported = false;
+            return Err(EngineError::new("handle lost"));
+        }
+        let r = match conn.call(&Request::RestoreKv { handle }) {
+            Ok(Response::Ack) => Ok(()),
+            Ok(other) => Err(unexpected("RestoreKv", &other)),
+            Err(e) => Err(e),
+        };
+        conn.reported(r)
+    }
+
+    fn drop_handle(&mut self, handle: u64) {
+        let Ok(mut conn) = self.lock() else { return };
+        if conn.handles.remove(&handle) {
+            let _ = conn.call(&Request::DropKv { handle });
+        }
+    }
+
+    fn reset_and_load_handle(&mut self, system: &str, handle: u64) -> Result<(), EngineError> {
+        if !self.caps.supports_handles {
+            return Err(EngineError::unsupported());
+        }
+        let mut conn = self.lock()?;
+        if !conn.handles.contains(&handle) {
+            conn.unreported = false;
+            return Err(EngineError::new("handle lost"));
+        }
+        let r = match conn.call(&Request::ResetAndLoad {
+            system: system.to_string(),
+            handle,
+        }) {
+            Ok(Response::Ack) => Ok(()),
+            Ok(other) => Err(unexpected("ResetAndLoad", &other)),
+            Err(e) => Err(e),
+        };
+        conn.reported(r)
     }
 
     fn max_parallel(&self) -> usize {
@@ -1657,6 +1823,7 @@ mod tests {
             supports_multiplexing: true,
             supports_batch_fanout: true,
             supports_handles: true,
+            steering_ffn: Some(0.5),
             kv_variant: "fake-kv".into(),
             max_parallel: 5,
         }
@@ -1891,9 +2058,9 @@ mod tests {
         assert_eq!(e.model_name(), "fake");
         assert!(e.is_local());
         assert!(e.spec_capable());
-        // Advertised by the host (odd_caps sets it) but not implemented by
-        // the client, so masked.
-        assert!(!e.has_vision());
+        assert!(e.has_vision());
+        assert!(e.supports_handles());
+        assert_eq!(e.steering_ffn(), Some(0.5));
         assert!(e.supports_aside());
         assert!(e.supports_decide());
         assert!(e.supports_forked_aside());
@@ -2804,5 +2971,307 @@ mod tests {
         drop(e);
         let first: Option<Request> = read_json(&mut req_r).unwrap();
         assert!(matches!(first, Some(Request::Shutdown)), "{first:?}");
+    }
+
+    /// A session that is a counter and a system prompt, with handles,
+    /// steering and vision. A panic in `count_tokens("die")` kills the host
+    /// thread, which the client sees as a crash.
+    #[derive(Debug, Default)]
+    struct HandleEngine {
+        n: u32,
+        system: String,
+        snaps: std::collections::HashMap<u64, (u32, String)>,
+        next: u64,
+        steering: Option<f32>,
+        pending: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl Engine for HandleEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            4096
+        }
+        fn count_tokens(&self, text: &str) -> i32 {
+            assert!(text != "die", "scripted crash");
+            1
+        }
+        fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+            self.n = 0;
+            self.system = system.to_string();
+            Ok(())
+        }
+        fn warm_append(&mut self, _t: Option<&str>) -> Result<(), EngineError> {
+            self.n += 1;
+            Ok(())
+        }
+        fn kv_reuse_probe(&mut self, _t: &str, _k: ThinkMode) -> Option<KvReuse> {
+            Some(KvReuse {
+                live: i32::try_from(self.n).unwrap(),
+                common: i32::try_from(self.system.len()).unwrap(),
+            })
+        }
+        fn supports_handles(&self) -> bool {
+            true
+        }
+        fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+            self.next += 1;
+            self.snaps.insert(self.next, (self.n, self.system.clone()));
+            Ok(self.next)
+        }
+        fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+            let (n, system) = self
+                .snaps
+                .get(&handle)
+                .cloned()
+                .ok_or_else(|| EngineError::new("unknown handle"))?;
+            self.n = n;
+            self.system = system;
+            Ok(())
+        }
+        fn drop_handle(&mut self, handle: u64) {
+            self.snaps.remove(&handle);
+        }
+        fn steering_ffn(&self) -> Option<f32> {
+            self.steering
+        }
+        fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+            if scale < 0.0 {
+                return Err(EngineError::new("negative scale"));
+            }
+            self.steering = Some(scale);
+            Ok(())
+        }
+        fn set_steering_direction(&mut self, file: &Path, ffn: f32) -> Result<(), EngineError> {
+            if !file.to_string_lossy().ends_with(".vec") {
+                return Err(EngineError::new("not a vector file"));
+            }
+            self.steering = Some(ffn);
+            Ok(())
+        }
+        fn has_vision(&self) -> bool {
+            true
+        }
+        fn vision_encode_file(
+            &mut self,
+            path: &str,
+        ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+            if path.rsplit('.').next() == Some("bad") {
+                return Err(EngineError::new("cannot decode image"));
+            }
+            let mut e = VisionEmbedding::opaque(0, 9);
+            e.fingerprint = [u8::try_from(path.len()).unwrap(); 32];
+            Ok(e)
+        }
+        fn set_pending_images(&mut self, images: Vec<(String, VisionImage)>) {
+            let mut p = self.pending.lock().unwrap();
+            p.extend(images.into_iter().map(|(s, _)| s));
+        }
+    }
+
+    fn handle_host() -> std::io::Result<Link> {
+        let (req_r, req_w) = pipe()?;
+        let (resp_r, resp_w) = pipe()?;
+        let info = HostInfo {
+            plugin: "handles".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = HandleEngine {
+                steering: Some(1.0),
+                ..HandleEngine::default()
+            };
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        Ok(Link::from_streams(resp_r, req_w))
+    }
+
+    fn handle_engine() -> PluginEngine {
+        PluginEngine::with_respawn(
+            Box::new(|| handle_host().map_err(|e| EngineError::new(format!("cannot start: {e}")))),
+            "dsml41",
+            Box::new(|_| {}),
+        )
+        .unwrap()
+    }
+
+    fn state(e: &mut PluginEngine) -> (i32, i32) {
+        let k = e.kv_reuse_probe("", ThinkMode::default()).unwrap();
+        (k.live, k.common)
+    }
+
+    #[test]
+    fn steering_setters_round_trip_and_their_result_maps_back() {
+        let mut e = handle_engine();
+        assert_eq!(e.steering_ffn(), Some(1.0));
+        e.set_steering_ffn(2.5).unwrap();
+        assert_eq!(e.steering_ffn(), Some(2.5));
+        let err = e.set_steering_ffn(-1.0).unwrap_err();
+        assert!(err.to_string().contains("negative scale"), "{err}");
+        assert_eq!(e.steering_ffn(), Some(2.5), "a refusal changes nothing");
+        e.set_steering_direction(Path::new("/x/a.vec"), 3.0)
+            .unwrap();
+        assert_eq!(e.steering_ffn(), Some(3.0));
+        let err = e
+            .set_steering_direction(Path::new("/x/a.txt"), 4.0)
+            .unwrap_err();
+        assert!(err.to_string().contains("not a vector"), "{err}");
+    }
+
+    #[test]
+    fn steering_on_a_plugin_without_it_sends_nothing() {
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, resp_w) = pipe().unwrap();
+        let info = HostInfo {
+            plugin: "echo".into(),
+            version: "0".into(),
+            syntax_id: "dsml41".into(),
+        };
+        std::thread::spawn(move || {
+            let mut e = EchoEngine::new(4096);
+            let _ = serve(&mut e, &info, req_r, resp_w);
+        });
+        let mut e = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        assert_eq!(e.steering_ffn(), None);
+        assert!(e.set_steering_ffn(1.0).is_err());
+        assert!(e.set_steering_direction(Path::new("/a.vec"), 1.0).is_err());
+        assert!(!e.has_vision());
+        assert!(e.vision_encode_file("/a.png").unwrap_err().is_unsupported());
+        assert!(!e.supports_handles());
+        assert!(e.snapshot_handle().unwrap_err().is_unsupported());
+        assert!(e.restore_handle(1).unwrap_err().is_unsupported());
+        assert!(
+            e.reset_and_load_handle("s", 1)
+                .unwrap_err()
+                .is_unsupported()
+        );
+        // Still in step: nothing stray was sent.
+        assert!(e.count_tokens("abcd") >= 1);
+    }
+
+    #[test]
+    fn vision_encode_gives_an_opaque_embedding_and_pending_images_resolve_by_id() {
+        let mut e = handle_engine();
+        assert!(e.has_vision());
+        let emb = e.vision_encode_file("/a.png").unwrap();
+        assert_eq!(emb.token_count, 9);
+        assert!(emb.data.is_empty(), "embedding bytes never cross the pipe");
+        assert!(emb.opaque_id().is_some());
+        assert!(e.vision_encode_file("/a.bad").is_err());
+        let img = VisionImage {
+            path: "/a.png".into(),
+            embedding: emb,
+        };
+        e.set_pending_images(vec![("[user]\nhi\n".into(), img.clone())]);
+        // An embedding the plugin never issued is refused by the host, which
+        // leaves the earlier set in place (observed through the next call).
+        let stranger = VisionImage {
+            path: "/z.png".into(),
+            embedding: VisionEmbedding::opaque(12345, 1),
+        };
+        e.set_pending_images(vec![("[user]\nbye\n".into(), stranger)]);
+        // A non-opaque embedding has no id and is dropped client-side.
+        let local = VisionImage {
+            path: "/l.png".into(),
+            embedding: VisionEmbedding {
+                data: vec![0.0],
+                token_count: 1,
+                layout: 0,
+                grid_width: 0,
+                grid_height: 0,
+                width: 0,
+                height: 0,
+                content_width: 0,
+                content_height: 0,
+                fingerprint: [3; 32],
+            },
+        };
+        e.set_pending_images(vec![("[user]\nlocal\n".into(), local)]);
+        assert!(e.count_tokens("x") >= 1, "the link is still in step");
+    }
+
+    #[test]
+    fn snapshot_mutate_restore_returns_the_session_to_the_snapshot() {
+        let mut e = handle_engine();
+        assert!(e.supports_handles());
+        e.warm_reset("abc").unwrap();
+        e.warm_append(None).unwrap();
+        let h = e.snapshot_handle().unwrap();
+        for _ in 0..3 {
+            e.warm_append(None).unwrap();
+        }
+        assert_eq!(state(&mut e), (4, 3));
+        e.restore_handle(h).unwrap();
+        assert_eq!(state(&mut e), (1, 3));
+    }
+
+    #[test]
+    fn reset_and_load_is_one_request_and_leaves_the_restored_state() {
+        let mut e = handle_engine();
+        e.warm_reset("abc").unwrap();
+        e.warm_append(None).unwrap();
+        let h = e.snapshot_handle().unwrap();
+        e.warm_append(None).unwrap();
+        e.reset_and_load_handle("new-system", h).unwrap();
+        assert_eq!(state(&mut e), (1, 3));
+        // The host refuses an id it never issued with one Failed, not a hang.
+        let (req_r, req_w) = pipe().unwrap();
+        let (resp_r, mut resp_w) = pipe().unwrap();
+        write_json(&mut resp_w, &Response::Hello(hello())).unwrap();
+        write_json(&mut resp_w, &Response::Ready(odd_caps())).unwrap();
+        let mut e2 = PluginEngine::from_streams(resp_r, req_w, "dsml41").unwrap();
+        // The handle was never issued here, so it is lost without a request.
+        assert_eq!(
+            e2.reset_and_load_handle("s", 77).unwrap_err().to_string(),
+            "handle lost"
+        );
+        let mut req_r = req_r;
+        drop(e2);
+        // Only the Shutdown from drop is on the wire: no ResetAndLoad was sent.
+        assert!(matches!(
+            read_json::<Request>(&mut req_r).unwrap(),
+            Some(Request::Shutdown) | None
+        ));
+    }
+
+    #[test]
+    fn a_dropped_handle_cannot_be_restored() {
+        let mut e = handle_engine();
+        let h = e.snapshot_handle().unwrap();
+        e.drop_handle(h);
+        let err = e.restore_handle(h).unwrap_err();
+        assert_eq!(err.to_string(), "handle lost");
+        // Dropping an unknown handle is harmless.
+        e.drop_handle(999);
+    }
+
+    #[test]
+    fn after_a_respawn_an_old_handle_is_lost_and_a_fresh_snapshot_works() {
+        let mut e = handle_engine();
+        e.warm_reset("abc").unwrap();
+        let old = e.snapshot_handle().unwrap();
+        // Kill the plugin: the panic ends its serving thread and the pipes.
+        let _ = e.count_tokens("die");
+        // The respawned process has an empty session; a call that can report
+        // an error learns of the crash (or the lost handle) first.
+        let err = e.restore_handle(old).unwrap_err();
+        assert_eq!(err.to_string(), "handle lost");
+        // The replacement issues a handle of its own, which works. Its
+        // numbering restarts, so the old number may even coincide; the old one
+        // stays lost because the client forgot it at the respawn.
+        e.warm_reset("xyz").unwrap();
+        e.warm_append(None).unwrap();
+        let fresh = e.snapshot_handle().unwrap();
+        e.warm_append(None).unwrap();
+        e.restore_handle(fresh).unwrap();
+        assert_eq!(state(&mut e), (1, 3));
     }
 }

@@ -4,11 +4,15 @@
 //! [`Response`]s written to `w`. Generation ids start at 1; 0 is reserved (a
 //! `WarmSync` tags its events with it, and 0 doubles as "no cancel yet").
 
+use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use engine_api::engine::{Engine, EngineError, EngineEvent, GenerationOptions, Prompt};
+use engine_api::engine::{
+    Engine, EngineError, EngineEvent, GenerationOptions, Prompt, VisionEmbedding, VisionImage,
+};
 use engine_api::kvcache::KVCache;
 use engine_protocol::PROTOCOL_VERSION;
 use engine_protocol::frame::{Kind, MAX_FRAME, read_frame, read_json, write_frame, write_json};
@@ -63,8 +67,8 @@ fn caps_of(engine: &dyn Engine) -> Caps {
         supports_forked_aside: engine.supports_forked_aside(),
         supports_multiplexing: engine.supports_multiplexing(),
         supports_batch_fanout: engine.supports_batch_fanout(),
-        // Plugin-side KV handles arrive with the handle requests.
-        supports_handles: false,
+        supports_handles: engine.supports_handles(),
+        steering_ffn: engine.steering_ffn(),
         kv_variant: engine.kv_variant(),
         max_parallel: engine.max_parallel(),
     }
@@ -78,6 +82,28 @@ fn ack(r: Result<(), EngineError>) -> Response {
     match r {
         Ok(()) => Response::Ack,
         Err(error) => Response::Failed { id: None, error },
+    }
+}
+
+/// What the serving thread keeps for the client between requests: encoded
+/// image embeddings, which never cross the pipe, only their ids do.
+struct HostState {
+    embeddings: HashMap<u64, VisionEmbedding>,
+    next_embedding: u64,
+}
+
+impl HostState {
+    fn new() -> Self {
+        // Seeded from the clock so a replacement process does not reissue the
+        // ids of the one it replaced, which would make a stale id name a
+        // different image instead of none.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        Self {
+            embeddings: HashMap::new(),
+            next_embedding: (u64::try_from(nanos).unwrap_or(0) & !0xFFFF) | 1,
+        }
     }
 }
 
@@ -174,6 +200,7 @@ where
         cancelled_id: AtomicU64::new(0),
         closed: AtomicBool::new(false),
     });
+    let mut state = HostState::new();
     let (tx, rx) = mpsc::channel();
     {
         let shared = Arc::clone(&shared);
@@ -194,7 +221,7 @@ where
                 };
                 send(&mut w, &reply)?;
             }
-            Incoming::Req(req) => handle(engine, syntax, &shared, req, &mut w, max_kv)?,
+            Incoming::Req(req) => handle(engine, syntax, &shared, &mut state, req, &mut w, max_kv)?,
         }
     }
     Ok(())
@@ -204,6 +231,7 @@ fn handle(
     engine: &mut dyn Engine,
     syntax: ToolSyntax,
     shared: &Shared,
+    state: &mut HostState,
     req: Request,
     w: &mut impl Write,
     max_kv: usize,
@@ -294,7 +322,85 @@ fn handle(
                 None => send(w, &Response::NoKv),
             };
         }
+        req @ (Request::SetSteeringFfn { .. }
+        | Request::SetSteeringDirection { .. }
+        | Request::VisionEncodeFile { .. }
+        | Request::SetPendingImages { .. }
+        | Request::SnapshotKv
+        | Request::RestoreKv { .. }
+        | Request::DropKv { .. }
+        | Request::ResetAndLoad { .. }
+        | Request::SaveKv { .. }
+        | Request::LoadKv { .. }) => session_ext(engine, state, req),
         Request::ReleaseSession => Response::Bool(engine.release_session()),
+        // Consumed by the reader thread (Cancel, SetKv) or by `serve` (Shutdown).
+        Request::Cancel { .. } | Request::SetKv | Request::Shutdown => return Ok(()),
+    };
+    send(w, &reply)
+}
+
+/// The steering, vision, KV-handle and KV-by-path requests: short, one reply
+/// each, split out of `handle` to keep it readable.
+fn session_ext(engine: &mut dyn Engine, state: &mut HostState, req: Request) -> Response {
+    match req {
+        Request::SetSteeringFfn { scale } => ack(engine.set_steering_ffn(scale)),
+        Request::SetSteeringDirection { file, ffn } => {
+            ack(engine.set_steering_direction(std::path::Path::new(&file), ffn))
+        }
+        Request::VisionEncodeFile { path } => match engine.vision_encode_file(&path) {
+            Ok(embedding) => {
+                let id = state.next_embedding;
+                state.next_embedding = id.wrapping_add(1);
+                let tokens = usize::try_from(embedding.token_count).unwrap_or(usize::MAX);
+                state.embeddings.insert(id, embedding);
+                Response::Vision { id, tokens }
+            }
+            Err(error) => Response::Failed { id: None, error },
+        },
+        Request::SetPendingImages { images } => {
+            // All or nothing: a half-installed set would place the wrong
+            // images under the right sections.
+            let resolved: Result<Vec<_>, _> = images
+                .into_iter()
+                .map(|(section, id)| {
+                    state
+                        .embeddings
+                        .get(&id)
+                        .map(|e| {
+                            (
+                                section,
+                                VisionImage {
+                                    path: String::new(),
+                                    embedding: e.clone(),
+                                },
+                            )
+                        })
+                        .ok_or(id)
+                })
+                .collect();
+            match resolved {
+                Ok(list) => {
+                    engine.set_pending_images(list);
+                    Response::Ack
+                }
+                Err(id) => Response::Failed {
+                    id: None,
+                    error: EngineError::new(format!("unknown image embedding {id}")),
+                },
+            }
+        }
+        Request::SnapshotKv => match engine.snapshot_handle() {
+            Ok(h) => Response::Handle(h),
+            Err(error) => Response::Failed { id: None, error },
+        },
+        Request::RestoreKv { handle } => ack(engine.restore_handle(handle)),
+        Request::DropKv { handle } => {
+            engine.drop_handle(handle);
+            Response::Ack
+        }
+        Request::ResetAndLoad { system, handle } => {
+            ack(engine.reset_and_load_handle(&system, handle))
+        }
         // By path the bytes never cross the pipe, so `max_kv` does not apply.
         Request::SaveKv { path, signature } => {
             match engine.kv_save_to(std::path::Path::new(&path), &signature) {
@@ -308,10 +414,8 @@ fn handle(
                 Err(error) => Response::Failed { id: None, error },
             }
         }
-        // Consumed by the reader thread (Cancel, SetKv) or by `serve` (Shutdown).
-        Request::Cancel { .. } | Request::SetKv | Request::Shutdown => return Ok(()),
-    };
-    send(w, &reply)
+        other => unreachable!("not a session extension request: {other:?}"),
+    }
 }
 
 fn generate(
@@ -2073,6 +2177,299 @@ mod tests {
             opts: GenerationOptions::default(),
         });
         assert!(matches!(c.resp(), Response::Failed { id: Some(0), .. }));
+        c.finish();
+    }
+
+    /// A session that is a counter and a system prompt, with handles, steering
+    /// and vision; `kv_reuse_probe` reads the state back (`live` is the
+    /// counter, `common` the system length).
+    #[derive(Debug, Default)]
+    struct StateEngine {
+        n: u64,
+        system: String,
+        snaps: std::collections::HashMap<u64, (u64, String)>,
+        next: u64,
+        steering: Option<f32>,
+        vision_log: Arc<Mutex<Vec<String>>>,
+    }
+    impl Engine for StateEngine {
+        fn generate(
+            &mut self,
+            _p: Prompt<'_>,
+            _o: &GenerationOptions,
+            _i: &dyn Fn() -> bool,
+            _g: &dyn Fn() -> bool,
+            _e: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            1
+        }
+        fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+            self.n = 0;
+            self.system = system.to_string();
+            Ok(())
+        }
+        fn warm_append(&mut self, _text: Option<&str>) -> Result<(), EngineError> {
+            self.n += 1;
+            Ok(())
+        }
+        fn kv_reuse_probe(&mut self, _t: &str, _k: ThinkMode) -> Option<KvReuse> {
+            Some(KvReuse {
+                live: i32::try_from(self.n).unwrap(),
+                common: i32::try_from(self.system.len()).unwrap(),
+            })
+        }
+        fn supports_handles(&self) -> bool {
+            true
+        }
+        fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+            self.next += 1;
+            self.snaps.insert(self.next, (self.n, self.system.clone()));
+            Ok(self.next)
+        }
+        fn restore_handle(&mut self, handle: u64) -> Result<(), EngineError> {
+            let (n, system) = self
+                .snaps
+                .get(&handle)
+                .cloned()
+                .ok_or_else(|| EngineError::new("unknown handle"))?;
+            self.n = n;
+            self.system = system;
+            Ok(())
+        }
+        fn drop_handle(&mut self, handle: u64) {
+            self.snaps.remove(&handle);
+        }
+        fn steering_ffn(&self) -> Option<f32> {
+            self.steering
+        }
+        fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+            if scale < 0.0 {
+                return Err(EngineError::new("negative scale"));
+            }
+            self.steering = Some(scale);
+            Ok(())
+        }
+        fn set_steering_direction(
+            &mut self,
+            file: &std::path::Path,
+            ffn: f32,
+        ) -> Result<(), EngineError> {
+            if !file.to_string_lossy().ends_with(".vec") {
+                return Err(EngineError::new("not a vector file"));
+            }
+            self.steering = Some(ffn);
+            Ok(())
+        }
+        fn has_vision(&self) -> bool {
+            true
+        }
+        fn vision_encode_file(
+            &mut self,
+            path: &str,
+        ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+            if path.rsplit('.').next() == Some("bad") {
+                return Err(EngineError::new("cannot decode image"));
+            }
+            let mut e = engine_api::engine::VisionEmbedding::opaque(0, 9);
+            e.fingerprint = [u8::try_from(path.len()).unwrap(); 32];
+            Ok(e)
+        }
+        fn set_pending_images(&mut self, images: Vec<(String, engine_api::engine::VisionImage)>) {
+            let mut log = self.vision_log.lock().unwrap();
+            for (section, img) in images {
+                log.push(format!("{section}:{}", img.embedding.token_count));
+            }
+        }
+    }
+
+    fn probe(c: &mut Client) -> (i32, i32) {
+        c.send(&Request::KvReuseProbe {
+            transcript: String::new(),
+            think: ThinkMode::default(),
+        });
+        match c.resp() {
+            Response::Probe(Some(k)) => (k.live, k.common),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn caps_report_handles_and_steering_from_the_engine() {
+        let e = StateEngine {
+            steering: Some(0.25),
+            ..StateEngine::default()
+        };
+        let c = start(Box::new(e));
+        assert!(matches!(c.resp(), Response::Hello(_)));
+        match c.resp() {
+            Response::Ready(caps) => {
+                assert!(caps.supports_handles);
+                assert_eq!(caps.steering_ffn, Some(0.25));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        c.finish();
+        let c = start(Box::new(EchoEngine::new(4096)));
+        assert!(matches!(c.resp(), Response::Hello(_)));
+        match c.resp() {
+            Response::Ready(caps) => {
+                assert!(!caps.supports_handles);
+                assert_eq!(caps.steering_ffn, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        c.finish();
+    }
+
+    #[test]
+    fn steering_setters_answer_ack_or_the_engines_refusal() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::SetSteeringFfn { scale: 1.5 });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::SetSteeringFfn { scale: -1.0 });
+        assert!(
+            matches!(c.resp(), Response::Failed { ref error, .. } if error.to_string().contains("negative"))
+        );
+        c.send(&Request::SetSteeringDirection {
+            file: "/x/a.vec".into(),
+            ffn: 2.0,
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::SetSteeringDirection {
+            file: "/x/a.txt".into(),
+            ffn: 2.0,
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { ref error, .. } if error.to_string().contains("not a vector"))
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn steering_on_an_engine_without_it_is_refused() {
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&Request::SetSteeringFfn { scale: 1.0 });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn vision_encode_returns_an_id_and_pending_images_accept_it_but_not_a_stranger() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut c = start(Box::new(StateEngine {
+            vision_log: log.clone(),
+            ..StateEngine::default()
+        }));
+        c.handshake();
+        c.send(&Request::VisionEncodeFile {
+            path: "/a.png".into(),
+        });
+        let Response::Vision { id, tokens } = c.resp() else {
+            panic!("expected Vision")
+        };
+        assert_eq!(tokens, 9);
+        c.send(&Request::VisionEncodeFile {
+            path: "/b.bad".into(),
+        });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.send(&Request::SetPendingImages {
+            images: vec![("sec".into(), id)],
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        assert_eq!(*log.lock().unwrap(), vec!["sec:9".to_string()]);
+        c.send(&Request::SetPendingImages {
+            images: vec![("sec".into(), id), ("other".into(), id ^ 0xFFFF_0000)],
+        });
+        assert!(
+            matches!(c.resp(), Response::Failed { ref error, .. } if error.to_string().contains("unknown image"))
+        );
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "a refused set installs nothing"
+        );
+        c.finish();
+    }
+
+    #[test]
+    fn snapshot_mutate_restore_returns_the_session_to_the_snapshot() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::WarmReset {
+            system: "abc".into(),
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::WarmAppend { text: None });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::SnapshotKv);
+        let Response::Handle(h) = c.resp() else {
+            panic!("expected Handle")
+        };
+        for _ in 0..3 {
+            c.send(&Request::WarmAppend { text: None });
+            assert!(matches!(c.resp(), Response::Ack));
+        }
+        assert_eq!(probe(&mut c), (4, 3));
+        c.send(&Request::RestoreKv { handle: h });
+        assert!(matches!(c.resp(), Response::Ack));
+        assert_eq!(probe(&mut c), (1, 3));
+        c.finish();
+    }
+
+    #[test]
+    fn reset_and_load_leaves_exactly_the_restored_state_and_the_new_system() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::WarmReset {
+            system: "abc".into(),
+        });
+        c.resp();
+        c.send(&Request::WarmAppend { text: None });
+        c.resp();
+        c.send(&Request::SnapshotKv);
+        let Response::Handle(h) = c.resp() else {
+            panic!("expected Handle")
+        };
+        c.send(&Request::WarmAppend { text: None });
+        c.resp();
+        c.send(&Request::ResetAndLoad {
+            system: "new-system".into(),
+            handle: h,
+        });
+        assert!(matches!(c.resp(), Response::Ack));
+        // The restored snapshot carries its own counter and system.
+        assert_eq!(probe(&mut c), (1, 3));
+        c.send(&Request::ResetAndLoad {
+            system: "x".into(),
+            handle: 999,
+        });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.finish();
+    }
+
+    #[test]
+    fn a_dropped_handle_cannot_be_restored_and_handles_are_unsupported_by_default() {
+        let mut c = start(Box::new(StateEngine::default()));
+        c.handshake();
+        c.send(&Request::SnapshotKv);
+        let Response::Handle(h) = c.resp() else {
+            panic!("expected Handle")
+        };
+        c.send(&Request::DropKv { handle: h });
+        assert!(matches!(c.resp(), Response::Ack));
+        c.send(&Request::RestoreKv { handle: h });
+        assert!(matches!(c.resp(), Response::Failed { .. }));
+        c.finish();
+
+        let mut c = start(Box::new(EchoEngine::new(4096)));
+        c.handshake();
+        c.send(&Request::SnapshotKv);
+        assert!(matches!(c.resp(), Response::Failed { ref error, .. } if error.is_unsupported()));
         c.finish();
     }
 }
