@@ -470,8 +470,8 @@ fn companion_notes<'a>(
 /// untrusted remainder) cannot emit a second one.
 fn wants_empty_system(model_name: &str, trusted: &str) -> bool {
     !trusted.is_empty()
-        && crate::sysprompt::ToolSyntax::for_model_name(model_name)
-            == crate::sysprompt::ToolSyntax::Dsml41
+        && trace_stream::syntax::ToolSyntax::for_model_name(model_name)
+            == trace_stream::syntax::ToolSyntax::Dsml41
 }
 
 /// Opens the engine, through `ds4_engine_create_with_gpu_config` when
