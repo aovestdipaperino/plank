@@ -455,7 +455,7 @@ fn report_text_only(
 
 /// The companion files an open passed, labelled for a failure message. Each is
 /// `None` when plank deliberately did not pass it, which
-/// [`crate::gguf::file_detail`] reports as nothing rather than as absent.
+/// plank's `gguf::file_detail` reports as nothing rather than as absent.
 fn companion_notes<'a>(
     mtp: Option<&'a Path>,
     vision: Option<&'a Path>,
@@ -619,11 +619,12 @@ impl Ds4Model {
         let rc = open_engine(&mut engine, &opts, tuning)?;
         if rc != 0 || engine.is_null() {
             // Everything the message can establish without the engine lives in
-            // `gguf`, which is always compiled and so CI-tested; this side
-            // supplies only what is FFI-shaped.
+            // plank's `gguf` (reached through the hook), which is always
+            // compiled and so CI-tested; this side supplies only what is
+            // FFI-shaped.
             let vision = vision_path;
-            return Err(EngineError::new(crate::gguf::open_failure_detail(
-                &crate::gguf::OpenAttempt {
+            return Err(EngineError::new(engine_api::hooks::open_failure_detail(
+                &engine_api::gguf::OpenAttempt {
                     path,
                     rc,
                     engine_null: engine.is_null(),
