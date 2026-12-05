@@ -8,6 +8,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **DeepSeek V4.1 and Qwen run in their own process on Apple silicon.** The
+  C engine now lives in `ds4-plugin`, a separate binary the first launch
+  downloads (SHA-256 checked, one trust question naming the hash) from the
+  `ds4-plugin-v0.1.0` release, so the engine can be upgraded without a new
+  plank. Conversation state, the GPU yield for shell escapes and tool calls
+  and the single-instance lock behave as before; the KV crosses a yield by
+  file. If the plugin cannot be installed, trusted or opened, plank says so in
+  one line and runs the model in-process. `PLANK_ENGINE_PLUGINS=0` keeps the
+  in-process path, which is still what Linux and Intel Macs use. Tested on
+  DeepSeek V4.1 Flash and Qwen3.8; V4 (`dsml`) and vision still run
+  in-process.
+
 - **ESC ESC and `/rewind`: go back to before an earlier prompt.** Two Escapes
   within 800 ms on an empty prompt open a picker of the recent prompts, then
   ask what to restore: the conversation and the files, the conversation only,
