@@ -230,6 +230,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The Windows build compiles again.** v7.1.1 shipped without a Windows
+  binary: a note the app shows when an engine plugin restarts needed a call the
+  Windows build lacked. Nothing else changed.
+
 - **CI cached PDFium at the wrong place on macOS and Windows** (#89, step 6).
   The download lands in `~/Library/Caches/pdfium-rs` and
   `%LOCALAPPDATA%\pdfium-rs` there, not `~/.cache/pdfium-rs`, so those jobs
