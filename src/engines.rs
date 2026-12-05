@@ -13,7 +13,21 @@ use std::sync::OnceLock;
 use crate::manifest::{EngineId, FileEntry};
 
 /// The catalog shipped in this build, and the offline first-launch fallback.
+#[cfg(not(test))]
 pub const COMPILED_IN: &str = include_str!("../engines.json");
+
+/// The shipped catalog (`engines.json`), whatever the build: the tests below
+/// that check what actually ships read it through this name.
+#[cfg(test)]
+const SHIPPED: &str = include_str!("../engines.json");
+
+/// Under test the compiled-in catalog is a frozen fixture that still lists the
+/// ds4 engines (`ds4vision`, `ds41`, `qwen`), which the catalog no longer
+/// ships: the layering, download and migration tests need a managed engine
+/// with `mtp` and `vision` companions, and a real one is the best shape for
+/// that. `the_shipped_catalog_has_no_deepseek_or_qwen3_engines` guards the real file.
+#[cfg(test)]
+pub const COMPILED_IN: &str = include_str!("testdata/engines-fixture.json");
 
 /// The default engine when no layer names a valid one: derived from the
 /// compiled-in catalog's own `default` field.
@@ -1570,5 +1584,21 @@ mod tests {
             assert!(notes.is_empty());
         }
         assert!(choose_with_recommendation_in(&r, &c, None, None, Choice::Named("nope")).is_err());
+    }
+
+    #[test]
+    fn the_shipped_catalog_has_no_deepseek_or_qwen3_engines() {
+        let raw: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
+        let engines = raw["engines"].as_object().unwrap();
+        for gone in ["ds4vision", "ds41", "qwen"] {
+            assert!(!engines.contains_key(gone), "{gone} is no longer shipped");
+        }
+        let default = raw["default"].as_str().unwrap();
+        assert!(
+            engines.contains_key(default),
+            "the default {default} must exist"
+        );
+        let c = parse(SHIPPED, Layer::Published, &mut Vec::new()).unwrap();
+        assert!(c.engines.contains_key("gemma4-e4b"));
     }
 }

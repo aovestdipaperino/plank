@@ -1,0 +1,140 @@
+{
+  "version": 2,
+  "default": "ds4vision",
+  "engines": {
+    "ds4vision": {
+      "version": 1,
+      "released": "2026-09-04",
+      "notes": "DeepSeek V4 Flash Vision-Experimental",
+      "main": {
+        "name": "DeepSeek-V4-Flash-Vision-Exp-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8.gguf",
+        "url": "https://huggingface.co/antirez/deepseek-v4-gguf/resolve/main/DeepSeek-V4-Flash-Vision-Exp-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8.gguf",
+        "bytes": 86720111776,
+        "sha256": "8f2d42c0071ccf8a98f391cc2b835fd123f12330690b3059dbb7707920e5ad9e"
+      },
+      "mtp": {
+        "name": "DeepSeek-V4-Flash-Vision-Exp-DSpark-support.gguf",
+        "url": "https://huggingface.co/antirez/deepseek-v4-gguf/resolve/main/DeepSeek-V4-Flash-Vision-Exp-DSpark-support.gguf",
+        "bytes": 5989114528,
+        "sha256": "0807a67fd9ce5874bfc60d8d2461f50e11657e3dd94913d3473f85aa679bc877"
+      },
+      "vision": {
+        "name": "DeepSeek-V4-Flash-Vision-Encoder.gguf",
+        "url": "https://huggingface.co/antirez/deepseek-v4-gguf/resolve/main/DeepSeek-V4-Flash-Vision-Encoder.gguf",
+        "bytes": 932857760,
+        "sha256": "00cd4d81a435364967400a95c42703343e11da6b6f18c5143fe76e1d94d5035f"
+      }
+    },
+    "ds41": {
+      "version": 1,
+      "released": "2026-09-28",
+      "notes": "DeepSeek V4.1 Flash Q2",
+      "main": {
+        "name": "DeepSeek-V4.1-Flash-Q2.gguf",
+        "url": "https://huggingface.co/antirez/deepseek-v4.1-flash-gguf/resolve/main/DeepSeek-V4.1-Flash-Q2.gguf",
+        "bytes": 365713686528,
+        "sha256": "1ce6a8f8806205c13330d7ca287bd198331dc5ca35ccc5d8a9a92a188a6f6f42"
+      },
+      "vision": {
+        "name": "DeepSeek-V4.1-Flash-Vision.gguf",
+        "url": "https://huggingface.co/antirez/deepseek-v4.1-flash-gguf/resolve/main/DeepSeek-V4.1-Flash-Vision.gguf",
+        "bytes": 970555552,
+        "sha256": "cc283f032b3e8b8d78aeb5fccaa14e97b859b0c53aae3cd6bffa690ddf0e9e15"
+      }
+    },
+    "qwen": {
+      "version": 2,
+      "released": "2026-09-14",
+      "notes": "Qwen3.8-Flash-Next Q4; n-grams and MTP inside the main GGUF",
+      "main": {
+        "name": "Qwen3.8-Flash-Next-Q4.gguf",
+        "url": "https://huggingface.co/antirez/qwen3.8-flash-next-gguf/resolve/main/Qwen3.8-Flash-Next-Q4.gguf",
+        "bytes": 177280286720,
+        "sha256": "680944460a8cbe93ba8b6d7b6107213ffb7e22320bd913000e563ca0a0f25a8a"
+      },
+      "vision": {
+        "name": "mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen3.8-Flash-Next-GGUF/resolve/main/mmproj-Qwen3.8-Flash-Next-Q8_0.gguf",
+        "bytes": 616703104,
+        "sha256": "b2e9b5e4a44c107f8867e67dbf09b607fd99ae33c1a97a60a6720aeb252a9dad"
+      }
+    },
+    "gemma4-e4b": {
+      "version": 1,
+      "released": "2026-10-06",
+      "notes": "Gemma 4 E4B instruct Q4_K_M; runs on the native Rust engine",
+      "family": "gemma",
+      "kvBytesPerToken": 114688,
+      "main": {
+        "name": "gemma-4-E4B-it-Q4_K_M.gguf",
+        "url": "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf",
+        "bytes": 4977171584,
+        "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
+      }
+    },
+    "gemma4-12b": {
+      "version": 1,
+      "released": "2026-10-06",
+      "notes": "Gemma 4 12B instruct QAT Q4_0; runs on the native Rust engine",
+      "family": "gemma",
+      "kvBytesPerToken": 688128,
+      "main": {
+        "name": "gemma-4-12b-it-qat-q4_0.gguf",
+        "url": "https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf/resolve/main/gemma-4-12b-it-qat-q4_0.gguf",
+        "bytes": 6975879296,
+        "sha256": "93567e57a8fe10b23569b9d9ec38cd005deedf71e29477c421a4b83f418a538b"
+      }
+    },
+    "flint": {
+      "version": 1,
+      "released": "2026-10-23",
+      "notes": "Flint 40B MoE (NVFP4) by Recursive; runs on the native Rust engine",
+      "family": "flint",
+      "kvBytesPerToken": 100352,
+      "main": {
+        "name": "flint-nvfp4.gguf",
+        "url": "https://huggingface.co/RecursiveSI/flint-nvfp4-gguf/resolve/main/flint-nvfp4.gguf",
+        "bytes": 22863084160,
+        "sha256": "97cc8009ff9b132d5cf3c488e6767962bb5a5dc158a90ed661bbbddf876b8bde"
+      }
+    },
+    "inkling2": {
+      "version": 1,
+      "released": "2026-11-30",
+      "notes": "Inkling-2-Mini Q8_0 (full precision) + DSpark MTP; native Metal engine",
+      "family": "inkling",
+      "kvBytesPerToken": 55296,
+      "main": {
+        "name": "Inkling-2-Mini-Q8_0.gguf",
+        "url": "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-Q8_0.gguf",
+        "bytes": 27820099264,
+        "sha256": "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"
+      },
+      "mtp": {
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/45fd08764f2b0bf16b03a5483a80e5c7aaec8772/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "bytes": 402278560,
+        "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+      }
+    },
+    "inkling2-fast": {
+      "version": 1,
+      "released": "2026-11-30",
+      "notes": "Inkling-2-Mini IQ4_NL (4-bit MoE experts, Q8_0 attention/head) + DSpark MTP; native Metal engine",
+      "family": "inkling",
+      "kvBytesPerToken": 55296,
+      "main": {
+        "name": "Inkling-2-Mini-IQ4_NL.gguf",
+        "url": "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf",
+        "bytes": 17627940768,
+        "sha256": "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4"
+      },
+      "mtp": {
+        "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
+        "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/45fd08764f2b0bf16b03a5483a80e5c7aaec8772/dspark-Inkling-2-Mini-Q8_0.gguf",
+        "bytes": 402278560,
+        "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
+      }
+    }
+  }
+}
