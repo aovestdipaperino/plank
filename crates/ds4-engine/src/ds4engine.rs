@@ -1493,7 +1493,11 @@ impl Ds4Session {
     fn handle_settings(&self) -> HandleSettings {
         let numeric = engine_api::engine::numeric_thinking_model(&self.model_name());
         HandleSettings {
-            kv_variant: self.kv_variant(),
+            // The raw steering identity, not `kv_variant()`: that one is ""
+            // under `dir_steering_from_user` (tiers are prefilled unsteered),
+            // but a handle snapshots the live transcript, which a steering
+            // change still invalidates.
+            kv_variant: steering_variant(self.steering.as_ref(), self.steering_ffn),
             trusted_system_len: self.trusted_system_len,
             effort_prefix: self
                 .think

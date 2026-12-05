@@ -23,6 +23,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,16 @@ const MAX_RESPAWNS: usize = 3;
 /// (bumped at each respawn) keeps a stale handle from matching a fresh one.
 const HANDLE_EPOCH_SHIFT: u32 = 48;
 const HANDLE_ID_MASK: u64 = (1 << HANDLE_EPOCH_SHIFT) - 1;
+/// The epoch has the 16 bits above the id.
+const HANDLE_EPOCH_MASK: u64 = (1 << (64 - HANDLE_EPOCH_SHIFT)) - 1;
+
+/// The next epoch, unique across every `PluginEngine` in the process, so a
+/// handle from an engine that was dropped (a GPU-yield reopen builds a new
+/// one) can never name a fresh engine's state. Starts at 1.
+fn next_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) & HANDLE_EPOCH_MASK
+}
 
 /// How often `generate` polls `interrupt()` while no message arrives.
 const POLL: Duration = Duration::from_millis(25);
@@ -351,7 +362,7 @@ impl Conn {
                 self.rx = fresh.rx;
                 self.child = fresh.child;
                 self.handles.clear();
-                self.epoch += 1;
+                self.epoch = next_epoch();
                 rs.unproven = true;
                 rs.done += 1;
                 self.unreported = true;
@@ -575,7 +586,7 @@ fn connect(mut link: Link, expect_syntax: &str) -> Result<(Conn, Caps, String), 
         steer_dir: None,
         steer_ffn: None,
         handles: HashSet::new(),
-        epoch: 0,
+        epoch: next_epoch(),
     };
     Ok((conn, caps, plugin))
 }
@@ -3509,6 +3520,22 @@ mod tests {
         e.warm_append(None).unwrap();
         e.restore_handle(fresh).unwrap();
         assert_eq!(state(&mut e), (1, 3));
+    }
+
+    #[test]
+    fn a_second_engine_never_honours_the_first_ones_handle() {
+        // A GPU-yield reopen builds a fresh `PluginEngine`; its epoch must
+        // differ so the dropped engine's handle is lost, not aliased.
+        let mut a = handle_engine();
+        a.warm_reset("abc").unwrap();
+        let ha = a.snapshot_handle().unwrap();
+        let mut b = handle_engine();
+        b.warm_reset("abc").unwrap();
+        let hb = b.snapshot_handle().unwrap();
+        assert_eq!(ha & HANDLE_ID_MASK, hb & HANDLE_ID_MASK);
+        assert_ne!(ha, hb);
+        assert_eq!(b.restore_handle(ha).unwrap_err().to_string(), "handle lost");
+        b.restore_handle(hb).unwrap();
     }
 
     #[test]
