@@ -60,7 +60,7 @@ impl ToolSyntax {
             Self::Flint
         } else if name.starts_with("Gemma 4") {
             Self::Gemma
-        } else if name.starts_with("Qwen3.8") {
+        } else if name.starts_with("Qwen3.8") || name.starts_with("Qwen4") {
             Self::Qwen
         } else if name.starts_with("DeepSeek V4.1") {
             Self::Dsml41
@@ -132,6 +132,10 @@ mod tests {
         );
         assert_eq!(
             ToolSyntax::for_model_name("Qwen3.8 Flash Next mini"),
+            ToolSyntax::Qwen
+        );
+        assert_eq!(
+            ToolSyntax::for_model_name("Qwen4 35B A3B"),
             ToolSyntax::Qwen
         );
         assert_eq!(
