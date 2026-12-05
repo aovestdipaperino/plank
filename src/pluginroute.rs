@@ -230,9 +230,40 @@ pub fn managed_plugins_enabled(var: &str) -> bool {
     var == "1"
 }
 
+/// Whether the ds4 plugin route is on by default in this build: Apple
+/// silicon with the C engine linked, where a managed failure falls back
+/// in-process. Everywhere else (Linux, Intel Mac, a build without the C
+/// engine) it stays opt-in, so nothing there changes.
+pub const DS4_MANAGED_BY_DEFAULT: bool = cfg!(all(
+    target_os = "macos",
+    target_arch = "aarch64",
+    ds4_engine
+));
+
+/// The managed route for the ds4 family: `PLANK_ENGINE_PLUGINS` unset or
+/// empty takes `default_on`, `1` turns it on and any other value (`0`) off.
+#[must_use]
+pub fn ds4_managed_enabled(var: Option<&str>, default_on: bool) -> bool {
+    match var {
+        None | Some("") => default_on,
+        Some(v) => managed_plugins_enabled(v),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ds4_managed_is_default_on_only_where_the_build_says_so_and_zero_opts_out() {
+        assert!(ds4_managed_enabled(None, true));
+        assert!(ds4_managed_enabled(Some(""), true));
+        assert!(ds4_managed_enabled(Some("1"), true));
+        assert!(!ds4_managed_enabled(Some("0"), true));
+        assert!(!ds4_managed_enabled(Some("yes"), true));
+        assert!(!ds4_managed_enabled(None, false));
+        assert!(ds4_managed_enabled(Some("1"), false));
+    }
 
     /// The directory these tests run from, standing for the launch one.
     fn here() -> std::path::PathBuf {

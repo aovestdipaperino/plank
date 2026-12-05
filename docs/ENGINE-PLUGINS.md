@@ -1,9 +1,10 @@
 # Engine plugins
 
 Status: the protocol, the host, the client and a standalone Flint plugin
-binary are implemented, behind two opt-in environment variables. Nothing
-about the default launch changes: with neither variable set, every engine
-runs inside the plank process exactly as before.
+binary are implemented. Flint is behind opt-in environment variables. DeepSeek
+V4.1 and Qwen run through the ds4 plugin by default on Apple silicon builds
+that link the C engine (`PLANK_ENGINE_PLUGINS=0` turns that off), and
+in-process everywhere else, exactly as before.
 
 An engine plugin is a process that owns one `Engine` and serves it over a
 pair of byte streams, normally its own stdin and stdout. plank talks to it
@@ -330,8 +331,16 @@ apply to it, except on the ds4 route (see "GPU yield in a hosted engine").
 `PLANK_ENGINE_PLUGINS=1` (exactly `1`) routes Flint, and DeepSeek V4.1 and
 Qwen ("The ds4 route"), through the plugin the catalog's `plugins` section lists, installed under
 `~/.plank/plugins/engines/<name>/` and trusted by exact SHA-256. With the
-variable unset nothing changes, including the engine menu, which renders
-byte for byte as before.
+variable unset Flint and every other family are unchanged, including the
+engine menu, which renders byte for byte as before. DeepSeek V4.1 and Qwen
+are the exception: on Apple silicon with the C engine linked
+(`pluginroute::DS4_MANAGED_BY_DEFAULT`) they take the managed route unless
+`PLANK_ENGINE_PLUGINS=0`; the first launch downloads the plugin and asks the
+trust question, a non-terminal stdin declines it, and any managed failure runs
+the model in-process with a one-line note. The core hands the plugin
+`DS4_METAL_DIR` (`ds4plugin::metal_dir`, its own `share/plank/metal`), because
+the engine compiles its kernels from source and a bare installed plugin has
+none beside it.
 
 The order of precedence is fixed. `PLANK_FLINT_PLUGIN`, when set, wins and
 the managed route is not consulted. A host (`--engine-host`) and `plank
@@ -373,8 +382,10 @@ it (`ds4plugin::route_syntax`).
 DeepSeek V4.1 and Qwen reach `ds4-plugin` the way Flint reaches its plugin,
 and only when asked: `PLANK_DS4_PLUGIN=<path>` names the binary (it wins over
 the managed route, takes any dialect, and its failure is an error), or
-`PLANK_ENGINE_PLUGINS=1` uses the catalog's entry for the model's dialect. With
-neither set, `ds4_engine_on_route` (`src/main.rs`) returns before reading
+the managed route uses the catalog's entry for the model's dialect: on by
+default on Apple silicon with the C engine (`PLANK_ENGINE_PLUGINS=0` opts out),
+opt-in with `PLANK_ENGINE_PLUGINS=1` elsewhere. When it is off and no explicit
+variable is set, `ds4_engine_on_route` (`src/main.rs`) returns before reading
 anything, the catalog included, and the launch is exactly the in-process one.
 
 **Which entry.** The dialect picks the entry (`dsml41` is `ds4-deepseek`,

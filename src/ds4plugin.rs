@@ -134,6 +134,29 @@ pub fn stderr_tail(appended: &str, max_lines: usize) -> String {
     lines[lines.len().saturating_sub(max_lines)..].join("\n")
 }
 
+/// The directory of Metal kernel sources to hand a spawned ds4 plugin as
+/// `DS4_METAL_DIR`, or `None` when this build has none to offer.
+///
+/// The C engine compiles its kernels from source at model load and finds
+/// them through that variable, a path baked in at build time, or
+/// `../share/plank/metal` beside its own executable. A managed plugin is a
+/// bare file installed under the plank home, so none of the last two resolve
+/// for it: the CI runner's checkout is not on this machine and nothing sits
+/// beside it. The core links the same engine and ships the kernels beside
+/// itself (`share/plank/metal`), so it names its own copy.
+#[must_use]
+pub fn metal_dir() -> Option<std::path::PathBuf> {
+    #[cfg(ds4_engine)]
+    {
+        let dir = local_inference_engine::metal::source_dir();
+        dir.is_dir().then_some(dir)
+    }
+    #[cfg(not(ds4_engine))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

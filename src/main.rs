@@ -2098,9 +2098,11 @@ fn spawn_engine_host(
 /// route that ran no plugin still gets `None` (the echo stub, as before),
 /// but a failure once the plugin route was taken is the error.
 fn ds4_engine_on_route(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
-    use plank::pluginroute::{DS4, Route};
-    let managed = std::env::var("PLANK_ENGINE_PLUGINS")
-        .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v));
+    use plank::pluginroute::{DS4, DS4_MANAGED_BY_DEFAULT, Route};
+    let managed = plank::pluginroute::ds4_managed_enabled(
+        std::env::var("PLANK_ENGINE_PLUGINS").ok().as_deref(),
+        DS4_MANAGED_BY_DEFAULT,
+    );
     let env_plugin = std::env::var_os(DS4.env_var);
     let explicit = explicit_plugin(env_plugin.as_deref());
     if !managed && !explicit {
@@ -2475,9 +2477,10 @@ fn annotate_menu_plugins(
     caps: plank::enginefit::BuildCaps,
     root: &std::path::Path,
 ) {
-    if std::env::var("PLANK_ENGINE_PLUGINS")
-        .is_ok_and(|v| plank::pluginroute::managed_plugins_enabled(&v))
-    {
+    if plank::pluginroute::ds4_managed_enabled(
+        std::env::var("PLANK_ENGINE_PLUGINS").ok().as_deref(),
+        plank::pluginroute::DS4_MANAGED_BY_DEFAULT,
+    ) {
         plank::enginefit::annotate_plugins_with(
             rows,
             catalog,
@@ -2668,9 +2671,16 @@ fn plugin_spawn_fn(
                 family.name
             )));
         }
-        let cmd = plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
+        let mut cmd = plugin_command_in(&home, &plugin, args.clone()).map_err(|e| {
             plank::engine::EngineError::new(format!("cannot open the host log: {e}"))
         })?;
+        // The ds4 plugin compiles its Metal kernels from source and, installed
+        // bare under the plank home, cannot find them: name plank's own copy.
+        if family.name == plank::pluginroute::DS4.name
+            && let Some(dir) = plank::ds4plugin::metal_dir()
+        {
+            cmd.env("DS4_METAL_DIR", dir);
+        }
         plank::pluginengine::Link::from_command(cmd)
     })
 }

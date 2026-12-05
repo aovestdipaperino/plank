@@ -10,8 +10,11 @@ the command, a new plugin PID afterwards, `Restored` in `kv-debug.log`, no
 `rebuilding` line, and the conversation intact; quitting freed the lock.
 Qwen3.8 was run the same day (bare chat, hosted suite 4 of 4, plank with a
 tool call; it refuses SSD streaming, which the core never enables for it).
-Not covered: the managed route (the catalog entries now exist, in the next
-plank release), V4 (`dsml`) and vision. The text below was written before the run and is kept as the
+The managed route ran too, with the CI-built `ds4-plugin-v0.1.0` downloaded
+from its release (`model ready: DeepSeek V4.1 Flash (ds4 plugin)`). Its first
+run failed to open the model because the bare installed plugin could not find
+the Metal kernels; the core now passes `DS4_METAL_DIR`. Not covered: V4
+(`dsml`) and vision. The text below was written before the run and is kept as the
 procedure.
 
 **Before the run, none of this had been run by the assistant that wrote it.** Every step
