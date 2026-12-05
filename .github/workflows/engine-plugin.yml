@@ -44,6 +44,8 @@ jobs:
       PLANK_NO_DS4: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: cargo test -p flint-plugin
@@ -74,6 +76,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -149,11 +153,14 @@ jobs:
       TARGET: aarch64-apple-darwin
       # Link the published core instead of compiling the C engine. It is read
       # from the release of the ds4 commit the git index pins for refs/ds4, so
-      # no submodule checkout is needed, and the build refuses a core whose
+      # the engine is not compiled here (the checkout is recursive only because
+      # the workspace needs refs/edit), and the build refuses a core whose
       # target, backend or commit differs.
       PLANK_DS4_PREBUILT: github
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
         with:
