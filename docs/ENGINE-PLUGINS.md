@@ -266,9 +266,11 @@ and `ds4-qwen` with `qwen`, both `binary: ds4-plugin`. The handshake reports
 the dialect from the loaded model's name, and the client refuses a mismatch, so
 a V4 (`dsml`) checkpoint is not served by either entry until it gets its own.
 `.github/scripts/plugin-catalog-entry.sh <binary> <url> ds4-deepseek|ds4-qwen`
-prints a family's whole entry (see "Producing a catalog entry"). Neither entry
-is in the shipped `engines.json` yet: they are added, with the real URL and
-hash, once a `ds4-plugin` release exists, and the catalog `version` stays 2.
+prints a family's whole entry (see "Producing a catalog entry"). Both entries
+are in the shipped `engines.json`, pointing at the `ds4-plugin-v0.1.0`
+prerelease (one binary, one hash, 3,286,304 bytes), and the catalog `version`
+stays 2; they reach users in the next plank release's compiled-in catalog, and
+only the opt-in route reads them.
 The two entries are exercised only in test fixtures (`engines.rs`,
 `engineplugin.rs`, `pluginroute.rs`).
 

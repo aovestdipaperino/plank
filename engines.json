@@ -139,5 +139,31 @@
         "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
       }
     }
+  },
+  "plugins": {
+    "ds4-deepseek": {
+      "version": 1,
+      "binary": "ds4-plugin",
+      "syntax_id": "dsml41",
+      "targets": {
+        "aarch64-apple-darwin": {
+          "url": "https://github.com/aovestdipaperino/plank/releases/download/ds4-plugin-v0.1.0/ds4-plugin-aarch64-apple-darwin",
+          "bytes": 3286304,
+          "sha256": "31aeb43ee8d074b29b7782d6d09a13f9f1d556b7f174ebbc2e16ca4994c5203a"
+        }
+      }
+    },
+    "ds4-qwen": {
+      "version": 1,
+      "binary": "ds4-plugin",
+      "syntax_id": "qwen",
+      "targets": {
+        "aarch64-apple-darwin": {
+          "url": "https://github.com/aovestdipaperino/plank/releases/download/ds4-plugin-v0.1.0/ds4-plugin-aarch64-apple-darwin",
+          "bytes": 3286304,
+          "sha256": "31aeb43ee8d074b29b7782d6d09a13f9f1d556b7f174ebbc2e16ca4994c5203a"
+        }
+      }
+    }
   }
 }

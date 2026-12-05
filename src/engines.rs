@@ -961,12 +961,17 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_catalog_lists_no_ds4_plugin_yet() {
+    fn the_shipped_catalog_lists_the_two_ds4_plugin_entries() {
         let c = compiled();
-        assert!(
-            c.plugins.values().all(|p| p.binary != "ds4-plugin"),
-            "added with the real URL and hash once a release exists"
-        );
+        for (name, syntax) in [("ds4-deepseek", "dsml41"), ("ds4-qwen", "qwen")] {
+            let p = c
+                .plugins
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            assert_eq!(p.binary, "ds4-plugin");
+            assert_eq!(p.syntax_id, syntax);
+            assert!(p.targets.contains_key("aarch64-apple-darwin"), "{name}");
+        }
     }
 
     #[test]
@@ -989,10 +994,10 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_without_plugins_has_none_and_layering_merges_by_name() {
+    fn layering_plugins_merges_by_name_over_the_compiled_in_ones() {
         let mut warn = Vec::new();
         let base = parse(COMPILED_IN, Layer::Published, &mut warn).unwrap();
-        assert!(base.plugins.is_empty());
+        assert!(!base.plugins.contains_key("flint"));
         let first = parse(&plugin_json(&"a".repeat(64)), Layer::Published, &mut warn).unwrap();
         let second = parse(&plugin_json(&"b".repeat(64)), Layer::Published, &mut warn).unwrap();
         let m = layer(layer(base, first), second);
