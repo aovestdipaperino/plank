@@ -1,6 +1,18 @@
 # ds4 plugin smoke test
 
-**None of this has been run by the assistant that wrote it.** Every step
+**Result of the 2026-12-05 run (steps 1 to 9, DeepSeek V4.1 Flash Q2 with SSD
+streaming, M5 Max 128 GiB, `PLANK_DS4_PLUGIN` explicit route): every step
+passed.** Chat prefilled only the new turn (13 tokens on the second); the
+hosted suite passed 4 of 4; plank answered and ran a tool through the plugin;
+a second plank was refused with the plugin's lock message; the shell-escape,
+bash-tool and `suspend_model` yields each ran with no ds4 plugin alive during
+the command, a new plugin PID afterwards, `Restored` in `kv-debug.log`, no
+`rebuilding` line, and the conversation intact; quitting freed the lock.
+Not covered: the managed route (no catalog entry yet), Qwen, V4 (`dsml`) and
+vision. The text below was written before the run and is kept as the
+procedure.
+
+**Before the run, none of this had been run by the assistant that wrote it.** Every step
 needs a real DeepSeek or Qwen checkpoint and the machine's model lock, which
 the development sessions never take. The automated suites cover the routing,
 the argument building, the fallback decision, the drop-and-reap of a plugin
