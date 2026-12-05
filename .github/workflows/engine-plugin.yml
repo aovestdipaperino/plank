@@ -83,6 +83,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      # rust-toolchain.toml pins the toolchain, so cargo uses that one, not the
+      # `stable` the action installed with the target: add the target to the
+      # active toolchain (the cross build to x86_64-apple-darwin needs it).
+      - name: Add the target to the pinned toolchain
+        run: rustup target add ${{ matrix.target }}
+
       - name: Build
         run: cargo build --release -p flint-plugin --target ${{ matrix.target }}
 
