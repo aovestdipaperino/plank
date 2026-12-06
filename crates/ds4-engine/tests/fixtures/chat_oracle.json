@@ -1,0 +1,6135 @@
+{
+  "cases": [
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "system"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        33310,
+        2058
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "developer"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        33310,
+        2058
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "user"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        33310,
+        2058
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "assistant"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128822,
+        33310,
+        2058
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        33310,
+        2058,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "function"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        33310,
+        2058,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": ""
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        33310,
+        2058
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hello world",
+          "op": "message",
+          "role": "weird"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        33310,
+        2058
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "<think>x</think>answer",
+          "op": "message",
+          "role": "assistant"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        30,
+        37947,
+        117306,
+        1718,
+        37947,
+        32,
+        19995
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "</think>done",
+          "op": "message",
+          "role": "assistant"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        1718,
+        37947,
+        32,
+        44629
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "a < b && c > d",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        67,
+        818,
+        291,
+        6546,
+        274,
+        1955,
+        283,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "</tool_result>",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        65376,
+        29,
+        9543,
+        1458,
+        46148,
+        32,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "&lt;/tool_result>",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        125026,
+        29,
+        6306,
+        59955,
+        72461,
+        46148,
+        32,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "&amp;lt;/tool_result>",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        125026,
+        29,
+        2030,
+        29,
+        6306,
+        59955,
+        72461,
+        46148,
+        32,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "x</tool_result>y",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        90,
+        65376,
+        29,
+        9543,
+        1458,
+        46148,
+        32,
+        91,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "日本語 <b>",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        88768,
+        818,
+        68,
+        32,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "",
+          "op": "message",
+          "role": "tool"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        1718,
+        72461,
+        46148,
+        32
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 0,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 2,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 3,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 4,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1000,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1042,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1100,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1101,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "hi",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "late system",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "again",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128803,
+        6366,
+        128799,
+        18254,
+        1487,
+        128803,
+        41289,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "content": "first",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "second",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "hi",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        13213,
+        10930,
+        128803,
+        6366,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 0,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 0,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        77666,
+        288,
+        9504,
+        482,
+        28,
+        223,
+        2402,
+        343,
+        16801,
+        223,
+        19,
+        15,
+        1457,
+        14,
+        270,
+        4077,
+        270,
+        1990,
+        14,
+        270,
+        850,
+        15146,
+        270,
+        22805,
+        868,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 2,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 2,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        77666,
+        288,
+        9504,
+        482,
+        28,
+        223,
+        1457,
+        343,
+        16801,
+        223,
+        19,
+        15,
+        1457,
+        14,
+        270,
+        4077,
+        270,
+        1990,
+        14,
+        270,
+        850,
+        15146,
+        270,
+        22805,
+        868,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 3,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 3,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 4,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 4,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1000,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1000,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1042,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1042,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        77666,
+        288,
+        9504,
+        482,
+        28,
+        223,
+        3180,
+        343,
+        16801,
+        223,
+        19,
+        15,
+        1457,
+        14,
+        270,
+        4077,
+        270,
+        1990,
+        14,
+        270,
+        850,
+        15146,
+        270,
+        22805,
+        868,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1100,
+          "op": "think_prefix"
+        },
+        {
+          "content": "You are a helpful assistant.",
+          "op": "message",
+          "role": "system"
+        },
+        {
+          "content": "What is 2 + 2? Use the tool.",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "content": "Let me check.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "result: 4 < 5 && done",
+          "op": "message",
+          "role": "tool"
+        },
+        {
+          "content": "The answer is 4.",
+          "op": "message",
+          "role": "assistant"
+        },
+        {
+          "content": "Thanks, and 3 + 3?",
+          "op": "message",
+          "role": "user"
+        },
+        {
+          "mode": 1100,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128799,
+        77666,
+        288,
+        9504,
+        482,
+        28,
+        223,
+        1457,
+        343,
+        16801,
+        223,
+        19,
+        15,
+        1457,
+        14,
+        270,
+        4077,
+        270,
+        1990,
+        14,
+        270,
+        850,
+        15146,
+        270,
+        22805,
+        868,
+        3476,
+        477,
+        260,
+        11502,
+        22896,
+        16,
+        128803,
+        3085,
+        344,
+        223,
+        20,
+        940,
+        223,
+        20,
+        33,
+        6948,
+        270,
+        4105,
+        16,
+        128804,
+        128822,
+        5718,
+        678,
+        4085,
+        16,
+        128803,
+        30,
+        72461,
+        46148,
+        32,
+        9001,
+        28,
+        223,
+        22,
+        818,
+        223,
+        23,
+        6546,
+        3989,
+        1718,
+        72461,
+        46148,
+        32,
+        128804,
+        128822,
+        671,
+        3287,
+        344,
+        223,
+        22,
+        16,
+        128803,
+        17003,
+        14,
+        305,
+        223,
+        21,
+        940,
+        223,
+        21,
+        33,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        }
+      ],
+      "tokens": [
+        0
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 0,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 2,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 3,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 4,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1000,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128822
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1042,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1100,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128821
+      ]
+    },
+    {
+      "kind": "chat",
+      "ops": [
+        {
+          "op": "begin"
+        },
+        {
+          "mode": 1101,
+          "op": "assistant_prefix"
+        }
+      ],
+      "tokens": [
+        0,
+        128804,
+        128822
+      ]
+    },
+    {
+      "bytes": [],
+      "id": -1,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        98,
+        101,
+        103,
+        105,
+        110,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        115,
+        101,
+        110,
+        116,
+        101,
+        110,
+        99,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 0,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        101,
+        110,
+        100,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        115,
+        101,
+        110,
+        116,
+        101,
+        110,
+        99,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 1,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        226,
+        150,
+        129,
+        112,
+        97,
+        100,
+        226,
+        150,
+        129,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 2,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        33
+      ],
+      "id": 3,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        34
+      ],
+      "id": 4,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        35
+      ],
+      "id": 5,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        36
+      ],
+      "id": 6,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        37
+      ],
+      "id": 7,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        38
+      ],
+      "id": 8,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        39
+      ],
+      "id": 9,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        40
+      ],
+      "id": 10,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        41
+      ],
+      "id": 11,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        42
+      ],
+      "id": 12,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        43
+      ],
+      "id": 13,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        44
+      ],
+      "id": 14,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        45
+      ],
+      "id": 15,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        46
+      ],
+      "id": 16,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        47
+      ],
+      "id": 17,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        48
+      ],
+      "id": 18,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        49
+      ],
+      "id": 19,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        50
+      ],
+      "id": 20,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        51
+      ],
+      "id": 21,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        52
+      ],
+      "id": 22,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        53
+      ],
+      "id": 23,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        54
+      ],
+      "id": 24,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        55
+      ],
+      "id": 25,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        56
+      ],
+      "id": 26,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        57
+      ],
+      "id": 27,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        58
+      ],
+      "id": 28,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        59
+      ],
+      "id": 29,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60
+      ],
+      "id": 30,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        61
+      ],
+      "id": 31,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        62
+      ],
+      "id": 32,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        63
+      ],
+      "id": 33,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        64
+      ],
+      "id": 34,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        65
+      ],
+      "id": 35,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        66
+      ],
+      "id": 36,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        67
+      ],
+      "id": 37,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        68
+      ],
+      "id": 38,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        69
+      ],
+      "id": 39,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        70
+      ],
+      "id": 40,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        71
+      ],
+      "id": 41,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        72
+      ],
+      "id": 42,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        73
+      ],
+      "id": 43,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        74
+      ],
+      "id": 44,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        75
+      ],
+      "id": 45,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        76
+      ],
+      "id": 46,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        77
+      ],
+      "id": 47,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        78
+      ],
+      "id": 48,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        79
+      ],
+      "id": 49,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        80
+      ],
+      "id": 50,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        81
+      ],
+      "id": 51,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        82
+      ],
+      "id": 52,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        83
+      ],
+      "id": 53,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        84
+      ],
+      "id": 54,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        85
+      ],
+      "id": 55,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        86
+      ],
+      "id": 56,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        87
+      ],
+      "id": 57,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        88
+      ],
+      "id": 58,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        89
+      ],
+      "id": 59,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        90
+      ],
+      "id": 60,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        91
+      ],
+      "id": 61,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        92
+      ],
+      "id": 62,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        93
+      ],
+      "id": 63,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97
+      ],
+      "id": 67,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        98
+      ],
+      "id": 68,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        120
+      ],
+      "id": 90,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        121
+      ],
+      "id": 91,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32
+      ],
+      "id": 223,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97
+      ],
+      "id": 260,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        116,
+        104,
+        101
+      ],
+      "id": 270,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        99
+      ],
+      "id": 274,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        100
+      ],
+      "id": 283,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        105,
+        110,
+        103
+      ],
+      "id": 288,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        98
+      ],
+      "id": 291,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97,
+        110,
+        100
+      ],
+      "id": 305,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        40
+      ],
+      "id": 343,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        105,
+        115
+      ],
+      "id": 344,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97,
+        114,
+        101
+      ],
+      "id": 477,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        111,
+        114,
+        116
+      ],
+      "id": 482,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        84,
+        104,
+        101
+      ],
+      "id": 671,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        101
+      ],
+      "id": 678,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        60
+      ],
+      "id": 818,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        111,
+        114,
+        101
+      ],
+      "id": 850,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        41,
+        10,
+        10
+      ],
+      "id": 868,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        43
+      ],
+      "id": 940,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        208,
+        178
+      ],
+      "id": 1000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        116,
+        105,
+        109,
+        101
+      ],
+      "id": 1014,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        49,
+        48,
+        48
+      ],
+      "id": 1457,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        111,
+        111,
+        108
+      ],
+      "id": 1458,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        115,
+        121,
+        115,
+        116,
+        101,
+        109
+      ],
+      "id": 1487,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        47
+      ],
+      "id": 1718,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        62
+      ],
+      "id": 1955,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        118,
+        97,
+        108,
+        117,
+        101
+      ],
+      "id": 1990,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        67,
+        108
+      ],
+      "id": 2028,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        109,
+        112
+      ],
+      "id": 2030,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        119,
+        111,
+        114,
+        108,
+        100
+      ],
+      "id": 2058,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        55,
+        53
+      ],
+      "id": 2402,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        143,
+        178
+      ],
+      "id": 3043,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        87,
+        104,
+        97,
+        116
+      ],
+      "id": 3085,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        52,
+        50
+      ],
+      "id": 3180,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97,
+        110,
+        115,
+        119,
+        101,
+        114
+      ],
+      "id": 3287,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        89,
+        111,
+        117
+      ],
+      "id": 3476,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        100,
+        111,
+        110,
+        101
+      ],
+      "id": 3989,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        108,
+        97,
+        115
+      ],
+      "id": 4057,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        104,
+        105,
+        103,
+        104,
+        101,
+        114
+      ],
+      "id": 4077,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        99,
+        104,
+        101,
+        99,
+        107
+      ],
+      "id": 4085,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        116,
+        111,
+        111,
+        108
+      ],
+      "id": 4105,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        224,
+        168
+      ],
+      "id": 5000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        91,
+        93
+      ],
+      "id": 5071,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        76,
+        101,
+        116
+      ],
+      "id": 5718,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        104,
+        111,
+        110
+      ],
+      "id": 6086,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        108,
+        116
+      ],
+      "id": 6306,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        104,
+        105
+      ],
+      "id": 6366,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        38,
+        38
+      ],
+      "id": 6546,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        85,
+        115,
+        101
+      ],
+      "id": 6948,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        111,
+        118,
+        101,
+        109,
+        101,
+        110,
+        116
+      ],
+      "id": 7100,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        217,
+        138,
+        217,
+        135
+      ],
+      "id": 8114,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        114,
+        101,
+        115,
+        117,
+        108,
+        116
+      ],
+      "id": 9001,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        67,
+        111,
+        109,
+        109,
+        105,
+        115,
+        115,
+        105,
+        111,
+        110
+      ],
+      "id": 9129,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        69,
+        102,
+        102
+      ],
+      "id": 9504,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        47,
+        116
+      ],
+      "id": 9543,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        136,
+        183
+      ],
+      "id": 10000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        112,
+        101,
+        114,
+        115,
+        112,
+        101,
+        99,
+        116,
+        105,
+        118,
+        101
+      ],
+      "id": 10143,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        115,
+        101,
+        99,
+        111,
+        110,
+        100
+      ],
+      "id": 10930,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        168,
+        173
+      ],
+      "id": 11157,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        104,
+        101,
+        108,
+        112,
+        102,
+        117,
+        108
+      ],
+      "id": 11502,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        224,
+        184,
+        183,
+        224,
+        185,
+        136,
+        224,
+        184,
+        173
+      ],
+      "id": 12172,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97,
+        100,
+        118,
+        101,
+        110,
+        116
+      ],
+      "id": 13186,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        102,
+        105,
+        114,
+        115,
+        116
+      ],
+      "id": 13213,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        99,
+        105,
+        114,
+        99
+      ],
+      "id": 14200,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        116,
+        104,
+        111,
+        114,
+        111,
+        117,
+        103,
+        104
+      ],
+      "id": 15146,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        114,
+        117,
+        98
+      ],
+      "id": 15215,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        213,
+        184,
+        213
+      ],
+      "id": 16229,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        114,
+        97,
+        110,
+        103,
+        101
+      ],
+      "id": 16801,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        84,
+        104,
+        97,
+        110,
+        107,
+        115
+      ],
+      "id": 17003,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        45,
+        115,
+        112
+      ],
+      "id": 17243,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        108,
+        97,
+        116,
+        101
+      ],
+      "id": 18254,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        186,
+        148,
+        229,
+        175,
+        185
+      ],
+      "id": 18258,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        150,
+        187
+      ],
+      "id": 19272,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        110,
+        115,
+        119,
+        101,
+        114
+      ],
+      "id": 19995,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        117,
+        114,
+        117
+      ],
+      "id": 20000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        147,
+        170,
+        228,
+        184,
+        170
+      ],
+      "id": 20286,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        230,
+        156,
+        136,
+        231,
+        154,
+        132
+      ],
+      "id": 21301,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        117,
+        114,
+        97
+      ],
+      "id": 22315,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        114,
+        101,
+        97,
+        115,
+        111,
+        110,
+        105,
+        110,
+        103
+      ],
+      "id": 22805,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97,
+        115,
+        115,
+        105,
+        115,
+        116,
+        97,
+        110,
+        116
+      ],
+      "id": 22896,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        86,
+        105,
+        116
+      ],
+      "id": 23329,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        230,
+        164,
+        142
+      ],
+      "id": 24344,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        35,
+        10
+      ],
+      "id": 25358,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        45,
+        111,
+        114,
+        100,
+        101,
+        114
+      ],
+      "id": 26373,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        70,
+        105
+      ],
+      "id": 27387,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        105,
+        112,
+        101,
+        115
+      ],
+      "id": 28401,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        114,
+        105,
+        103,
+        105,
+        100
+      ],
+      "id": 29416,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        99,
+        101,
+        114,
+        118
+      ],
+      "id": 30430,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        56,
+        57,
+        49
+      ],
+      "id": 31444,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        45,
+        114,
+        105,
+        99,
+        104
+      ],
+      "id": 32459,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        104,
+        101,
+        108,
+        108,
+        111
+      ],
+      "id": 33310,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        101,
+        110,
+        114,
+        111,
+        108,
+        108,
+        101,
+        100
+      ],
+      "id": 33473,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        67,
+        105,
+        116,
+        101
+      ],
+      "id": 34487,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        101,
+        116,
+        114,
+        111,
+        115
+      ],
+      "id": 35502,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        98,
+        105,
+        114,
+        100
+      ],
+      "id": 36516,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        117,
+        112,
+        116
+      ],
+      "id": 37530,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        116,
+        104,
+        105,
+        110,
+        107
+      ],
+      "id": 37947,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        189,
+        229,
+        173,
+        144
+      ],
+      "id": 38545,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        82,
+        111,
+        98,
+        101,
+        114,
+        116
+      ],
+      "id": 39559,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        216,
+        170,
+        217,
+        136,
+        216,
+        167,
+        217,
+        134
+      ],
+      "id": 40000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        76,
+        117
+      ],
+      "id": 40573,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        103,
+        97,
+        105,
+        110
+      ],
+      "id": 41289,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        135,
+        170,
+        230,
+        132,
+        191
+      ],
+      "id": 41588,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        115,
+        112,
+        105,
+        114,
+        97,
+        108
+      ],
+      "id": 42602,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        230,
+        165,
+        188,
+        230,
+        162,
+        175
+      ],
+      "id": 43616,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        100,
+        111,
+        110,
+        101
+      ],
+      "id": 44629,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        67,
+        104,
+        97,
+        110,
+        103,
+        101,
+        115
+      ],
+      "id": 44631,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        115,
+        101,
+        110,
+        116,
+        105,
+        100,
+        111
+      ],
+      "id": 45645,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        95,
+        114,
+        101,
+        115,
+        117,
+        108,
+        116
+      ],
+      "id": 46148,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        108,
+        116,
+        101,
+        114
+      ],
+      "id": 46659,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        77,
+        105,
+        108,
+        101
+      ],
+      "id": 47674,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        119,
+        105,
+        107,
+        107
+      ],
+      "id": 48688,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        99,
+        111,
+        103,
+        110,
+        105,
+        116,
+        105,
+        111,
+        110
+      ],
+      "id": 49702,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        233,
+        178,
+        156,
+        232,
+        138,
+        177
+      ],
+      "id": 50717,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        97,
+        99,
+        195,
+        173
+      ],
+      "id": 51731,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        138,
+        157,
+        233,
+        186,
+        187
+      ],
+      "id": 52746,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        216,
+        180,
+        217,
+        129
+      ],
+      "id": 53760,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        208,
+        189,
+        208,
+        176,
+        208,
+        188
+      ],
+      "id": 54774,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        83,
+        116,
+        97,
+        114,
+        116,
+        105,
+        110,
+        103
+      ],
+      "id": 55789,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        207,
+        135,
+        206,
+        181
+      ],
+      "id": 56803,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        217,
+        136,
+        216,
+        167,
+        216,
+        173,
+        216,
+        175
+      ],
+      "id": 57817,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        113,
+        117,
+        97,
+        114,
+        116,
+        122
+      ],
+      "id": 58832,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        231,
+        132,
+        182,
+        229,
+        144,
+        142,
+        229,
+        176,
+        134
+      ],
+      "id": 59846,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        59,
+        47
+      ],
+      "id": 59955,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        175,
+        149,
+        231,
+        148,
+        168
+      ],
+      "id": 60000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        185,
+        162
+      ],
+      "id": 60860,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        117,
+        114,
+        111,
+        112,
+        97
+      ],
+      "id": 61875,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        72,
+        117,
+        116,
+        99,
+        104
+      ],
+      "id": 62889,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        107,
+        106
+      ],
+      "id": 63903,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        76,
+        101,
+        101,
+        100,
+        115
+      ],
+      "id": 64918,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        38,
+        108,
+        116
+      ],
+      "id": 65376,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        115,
+        104,
+        111,
+        114,
+        116,
+        99,
+        111,
+        109,
+        105,
+        110,
+        103,
+        115
+      ],
+      "id": 65932,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        122,
+        98,
+        97
+      ],
+      "id": 66946,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        84,
+        117,
+        99,
+        107,
+        101,
+        114
+      ],
+      "id": 67961,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        217,
+        129,
+        217,
+        130
+      ],
+      "id": 68975,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        45,
+        97,
+        110,
+        97,
+        108
+      ],
+      "id": 69989,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        47,
+        105,
+        106
+      ],
+      "id": 71004,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        112,
+        108,
+        97,
+        121,
+        101,
+        100
+      ],
+      "id": 72018,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        116,
+        111,
+        111,
+        108
+      ],
+      "id": 72461,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        216,
+        168,
+        217,
+        138,
+        216,
+        170
+      ],
+      "id": 73032,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        224,
+        166,
+        184,
+        224,
+        167,
+        135
+      ],
+      "id": 74047,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        104,
+        111,
+        109,
+        101,
+        108,
+        101,
+        115,
+        115,
+        110,
+        101,
+        115,
+        115
+      ],
+      "id": 75061,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        116,
+        104,
+        105,
+        101,
+        102
+      ],
+      "id": 76075,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        173,
+        149,
+        230,
+        156,
+        159
+      ],
+      "id": 77090,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        82,
+        101,
+        97,
+        115,
+        111,
+        110
+      ],
+      "id": 77666,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        85,
+        114,
+        108,
+        115
+      ],
+      "id": 78104,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        90,
+        105,
+        112
+      ],
+      "id": 79119,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        181,
+        176,
+        232,
+        191,
+        155,
+        228,
+        186,
+        134
+      ],
+      "id": 80000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        115,
+        107,
+        117,
+        108,
+        108,
+        101
+      ],
+      "id": 80133,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        112,
+        101,
+        114,
+        115,
+        111,
+        111,
+        110
+      ],
+      "id": 81147,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        231,
+        154,
+        132,
+        231,
+        148,
+        181,
+        229,
+        189,
+        177
+      ],
+      "id": 82162,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        231,
+        171,
+        182,
+        231,
+        136,
+        173
+      ],
+      "id": 83176,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        101,
+        115,
+        99,
+        101,
+        110,
+        99,
+        101
+      ],
+      "id": 84190,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        98,
+        117,
+        114,
+        101,
+        97,
+        117,
+        99,
+        114,
+        97,
+        116,
+        105,
+        99
+      ],
+      "id": 85205,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        97,
+        116,
+        116,
+        101,
+        114,
+        101,
+        100
+      ],
+      "id": 86219,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        102,
+        101,
+        114,
+        109,
+        101,
+        110,
+        116,
+        101,
+        100
+      ],
+      "id": 87233,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        236,
+        167,
+        149
+      ],
+      "id": 88248,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        230,
+        151,
+        165,
+        230,
+        156,
+        172,
+        232,
+        170,
+        158
+      ],
+      "id": 88768,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        216,
+        175,
+        216,
+        177,
+        216,
+        168,
+        216,
+        167,
+        216,
+        177,
+        217,
+        135
+      ],
+      "id": 89262,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        105,
+        106,
+        115
+      ],
+      "id": 90276,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        146,
+        184,
+        230,
+        176,
+        148
+      ],
+      "id": 91291,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        115,
+        116,
+        97,
+        116,
+        111,
+        114
+      ],
+      "id": 92305,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        101,
+        98,
+        105,
+        122
+      ],
+      "id": 93319,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        175,
+        185,
+        231,
+        151,
+        135
+      ],
+      "id": 94334,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        95,
+        99,
+        110,
+        116
+      ],
+      "id": 95348,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        72,
+        97,
+        114,
+        109,
+        111,
+        110
+      ],
+      "id": 96362,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        233,
+        171,
+        152,
+        232,
+        182,
+        133
+      ],
+      "id": 97377,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        233,
+        155,
+        134,
+        231,
+        186,
+        166
+      ],
+      "id": 98391,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        224,
+        181,
+        141,
+        224,
+        180,
+        154
+      ],
+      "id": 99405,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        182,
+        133,
+        229,
+        163,
+        176,
+        230,
+        179,
+        162
+      ],
+      "id": 100000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        114,
+        105,
+        107,
+        111
+      ],
+      "id": 100420,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        215,
+        158,
+        215,
+        160,
+        215
+      ],
+      "id": 101434,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        95,
+        109,
+        111,
+        100,
+        117,
+        108,
+        101
+      ],
+      "id": 102448,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        125,
+        84
+      ],
+      "id": 103463,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        237,
+        148,
+        140
+      ],
+      "id": 104477,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        72,
+        67,
+        79
+      ],
+      "id": 105492,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        233,
+        154,
+        144,
+        231,
+        167,
+        152
+      ],
+      "id": 106506,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        148,
+        235,
+        139,
+        164
+      ],
+      "id": 107520,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        97,
+        114,
+        99,
+        104,
+        97,
+        105,
+        99
+      ],
+      "id": 108535,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        208,
+        180,
+        208,
+        181,
+        208,
+        177
+      ],
+      "id": 109549,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        66,
+        117,
+        116,
+        116
+      ],
+      "id": 110563,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        233,
+        128,
+        154,
+        232,
+        191,
+        135,
+        229,
+        156,
+        168
+      ],
+      "id": 111578,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        101,
+        109,
+        111,
+        105,
+        114,
+        115
+      ],
+      "id": 112592,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        228,
+        186,
+        154,
+        229,
+        142,
+        134,
+        229,
+        177,
+        177,
+        229,
+        164,
+        167
+      ],
+      "id": 113606,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        166,
+        130,
+        230,
+        158,
+        156,
+        229,
+        143,
+        175,
+        228,
+        187,
+        165
+      ],
+      "id": 114621,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        191,
+        171,
+        230,
+        141,
+        183,
+        233,
+        148,
+        174
+      ],
+      "id": 115635,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        225,
+        187,
+        153,
+        105
+      ],
+      "id": 116649,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        62,
+        120
+      ],
+      "id": 117306,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        215,
+        156,
+        215,
+        158,
+        215,
+        162
+      ],
+      "id": 117664,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        208,
+        186,
+        208,
+        176,
+        208,
+        186,
+        208,
+        184,
+        209,
+        133
+      ],
+      "id": 118678,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        116,
+        114,
+        101,
+        97,
+        99,
+        104,
+        101,
+        114,
+        111,
+        117,
+        115
+      ],
+      "id": 119692,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        117,
+        115,
+        99,
+        97
+      ],
+      "id": 120000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        229,
+        168,
+        129,
+        230,
+        133,
+        145
+      ],
+      "id": 120707,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        9,
+        103,
+        108
+      ],
+      "id": 121721,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        112,
+        101,
+        114,
+        105,
+        110,
+        97,
+        116,
+        97,
+        108
+      ],
+      "id": 122735,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        109,
+        105,
+        110,
+        105,
+        115,
+        116,
+        114,
+        101
+      ],
+      "id": 123750,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        232,
+        191,
+        153,
+        231,
+        167,
+        141,
+        228,
+        184,
+        156,
+        232,
+        165,
+        191
+      ],
+      "id": 124764,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        38,
+        97,
+        109,
+        112
+      ],
+      "id": 125026,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        83,
+        105,
+        110,
+        111
+      ],
+      "id": 125778,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32,
+        32
+      ],
+      "id": 126793,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        32,
+        80,
+        108,
+        97,
+        99
+      ],
+      "id": 127807,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        112,
+        108,
+        97,
+        99,
+        101,
+        226,
+        150,
+        129,
+        104,
+        111,
+        108,
+        100,
+        101,
+        114,
+        226,
+        150,
+        129,
+        110,
+        111,
+        226,
+        150,
+        129,
+        48,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128000,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        83,
+        121,
+        115,
+        116,
+        101,
+        109,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128799,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        85,
+        115,
+        101,
+        114,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128803,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        65,
+        115,
+        115,
+        105,
+        115,
+        116,
+        97,
+        110,
+        116,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128804,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        99,
+        97,
+        108,
+        108,
+        115,
+        226,
+        150,
+        129,
+        101,
+        110,
+        100,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128807,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        99,
+        97,
+        108,
+        108,
+        226,
+        150,
+        129,
+        98,
+        101,
+        103,
+        105,
+        110,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128808,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        99,
+        97,
+        108,
+        108,
+        226,
+        150,
+        129,
+        101,
+        110,
+        100,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128809,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        111,
+        117,
+        116,
+        112,
+        117,
+        116,
+        115,
+        226,
+        150,
+        129,
+        98,
+        101,
+        103,
+        105,
+        110,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128810,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        111,
+        117,
+        116,
+        112,
+        117,
+        116,
+        115,
+        226,
+        150,
+        129,
+        101,
+        110,
+        100,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128811,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        111,
+        117,
+        116,
+        112,
+        117,
+        116,
+        226,
+        150,
+        129,
+        98,
+        101,
+        103,
+        105,
+        110,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128812,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        111,
+        117,
+        116,
+        112,
+        117,
+        116,
+        226,
+        150,
+        129,
+        101,
+        110,
+        100,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128813,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        116,
+        111,
+        111,
+        108,
+        226,
+        150,
+        129,
+        115,
+        101,
+        112,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128814,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        98,
+        101,
+        103,
+        105,
+        110,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        114,
+        101,
+        112,
+        111,
+        226,
+        150,
+        129,
+        110,
+        97,
+        109,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128815,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        101,
+        110,
+        100,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        114,
+        101,
+        112,
+        111,
+        226,
+        150,
+        129,
+        110,
+        97,
+        109,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128816,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        98,
+        101,
+        103,
+        105,
+        110,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        102,
+        105,
+        108,
+        101,
+        226,
+        150,
+        129,
+        110,
+        97,
+        109,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128817,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        101,
+        110,
+        100,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        102,
+        105,
+        108,
+        101,
+        226,
+        150,
+        129,
+        110,
+        97,
+        109,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128818,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        98,
+        101,
+        103,
+        105,
+        110,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        102,
+        105,
+        108,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128819,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        239,
+        189,
+        156,
+        101,
+        110,
+        100,
+        226,
+        150,
+        129,
+        111,
+        102,
+        226,
+        150,
+        129,
+        102,
+        105,
+        108,
+        101,
+        239,
+        189,
+        156,
+        62
+      ],
+      "id": 128820,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        116,
+        104,
+        105,
+        110,
+        107,
+        62
+      ],
+      "id": 128821,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [
+        60,
+        47,
+        116,
+        104,
+        105,
+        110,
+        107,
+        62
+      ],
+      "id": 128822,
+      "kind": "token_bytes"
+    },
+    {
+      "bytes": [],
+      "id": 2000000,
+      "kind": "token_bytes"
+    }
+  ],
+  "model": "ds41.gguf"
+}
