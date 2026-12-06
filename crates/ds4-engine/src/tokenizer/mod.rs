@@ -15,6 +15,7 @@ pub mod qwen_unicode;
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use bpe::Bpe;
+pub use qwen_chat::ChatFormat;
 
 /// Which checkpoint family the vocabulary belongs to. V4.1 adds the
 /// `<｜System｜>` role token; Qwen4 (`qwen4exp`) is `ChatML` without a BOS.
@@ -31,6 +32,7 @@ pub struct Vocab {
     tokens: Vec<Vec<u8>>,
     bpe: Bpe,
     family: Family,
+    chat_format: ChatFormat,
     pub bos: i32,
     pub eos: i32,
     /// `-1` for `DeepSeek4`, which has no system role token.
@@ -110,6 +112,7 @@ impl Vocab {
             tokens,
             bpe,
             family,
+            chat_format: ChatFormat::C,
             bos,
             eos,
             system,
@@ -150,6 +153,7 @@ impl Vocab {
             tokens,
             bpe,
             family: Family::Qwen4,
+            chat_format: ChatFormat::C,
             bos: -1,
             eos: im_end,
             system: -1,
@@ -178,6 +182,25 @@ impl Vocab {
     #[must_use]
     pub fn family(&self) -> Family {
         self.family
+    }
+
+    /// The same vocabulary building chats in `format`. Only Qwen4 has a
+    /// second format; other families ignore it.
+    #[must_use]
+    pub fn with_chat_format(mut self, format: ChatFormat) -> Self {
+        self.chat_format = format;
+        self
+    }
+
+    /// The chat framing in use.
+    #[must_use]
+    pub fn chat_format(&self) -> ChatFormat {
+        self.chat_format
+    }
+
+    /// Qwen4 with the GGUF template's framing.
+    fn qwen_template(&self) -> bool {
+        self.family == Family::Qwen4 && self.chat_format == ChatFormat::Template
     }
 
     /// Number of vocabulary entries.
@@ -433,8 +456,15 @@ impl Vocab {
 
     /// `ds4_chat_append_think_prefix` (`chat_push_think_prefix`): V4.1's
     /// effort line; for V4 and Qwen4 only `Max` renders anything, the fixed
-    /// [`MAX_EFFORT_PREFIX`].
+    /// [`MAX_EFFORT_PREFIX`]. With [`ChatFormat::Template`] Qwen4 renders
+    /// the template's effort-only system turn here instead, for every mode,
+    /// so a chat built in that format must call this right after
+    /// [`Vocab::chat_begin`].
     pub fn append_think_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        if self.qwen_template() {
+            self.template_effort_turn(out, think);
+            return;
+        }
         match self.family {
             Family::DeepSeek41 => {
                 if let Some(text) = reasoning_effort_text(self.family, think) {
@@ -457,6 +487,10 @@ impl Vocab {
     /// is a user turn. Role and content stop at the first NUL.
     pub fn append_message(&self, out: &mut Vec<i32>, role: &str, content: &str) {
         let content = cstr(content.as_bytes());
+        if self.qwen_template() {
+            self.template_append_message(out, cstr(role.as_bytes()), content);
+            return;
+        }
         if self.family == Family::Qwen4 {
             self.qwen_append_message(out, cstr(role.as_bytes()), content);
             return;
@@ -532,6 +566,10 @@ impl Vocab {
     /// think-start marker when thinking is on and the think-end marker when
     /// it is off.
     pub fn append_assistant_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        if self.qwen_template() {
+            self.template_assistant_prefix(out, think);
+            return;
+        }
         if self.family == Family::Qwen4 {
             self.qwen_assistant_prefix(out, think);
             return;
@@ -575,6 +613,13 @@ impl Vocab {
     /// [`Vocab::from_parts`]; the signature mirrors the C, which can abort
     /// when a marker is missing.
     pub fn encode_chat_prompt(&self, system: &str, prompt: &str, think: Think) -> Result<Vec<i32>> {
+        if self.qwen_template() {
+            return Ok(self.template_encode_chat_prompt(
+                system.as_bytes(),
+                prompt.as_bytes(),
+                think,
+            ));
+        }
         if self.family == Family::Qwen4 {
             return Ok(self.qwen_encode_chat_prompt(system.as_bytes(), prompt.as_bytes(), think));
         }

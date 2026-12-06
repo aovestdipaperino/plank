@@ -1,13 +1,77 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Qwen4 `ChatML` chat building, as the C engine's `qwen4_chat_*` builders
+//! Qwen4 `ChatML` chat building, in two framings ([`ChatFormat`]).
+//!
+//! [`ChatFormat::C`] is the C engine's: the `qwen4_chat_*` builders
 //! (`ds4.c` ~44645) and the Qwen branches of `ds4_chat_append_message` and
-//! `ds4_chat_append_assistant_prefix` render it. Every literal piece is
-//! tokenized on its own, as the C's separate `bpe_tokenize_text` calls do,
-//! so no BPE merge crosses a piece boundary.
+//! `ds4_chat_append_assistant_prefix`. Every literal piece is tokenized on
+//! its own, as the C's separate `bpe_tokenize_text` calls do, so no BPE merge
+//! crosses a piece boundary. Pinned by token ids the C recorded.
+//!
+//! [`ChatFormat::Template`] follows the GGUF's own `tokenizer.chat_template`,
+//! which is what the Qwen4 encoder was trained to see. It is pinned by
+//! strings jinja2 rendered from that template. Each run of text between two
+//! control tokens is tokenized in one call, so the ids equal those of the
+//! rendered string; system, user and tool text is plain (a marker spelling
+//! in it stays text, as the encoder's `allow_special=false` keeps it), while
+//! assistant text is rendered chat, so its tool-call markers are control
+//! tokens.
 
 use super::{Think, Vocab, cstr};
+
+/// Which chat framing a Qwen4 vocabulary builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChatFormat {
+    /// The C engine's builders (`ds4.c` `qwen4_chat_*`): the oracle-pinned
+    /// default.
+    #[default]
+    C,
+    /// The framing of the GGUF's own `tokenizer.chat_template`.
+    Template,
+}
+
+/// The template's `reasoning_effort` for a think mode. The template knows
+/// only `xhigh`, `high`, `low` and `off`: no thinking (including level 0 and
+/// out-of-range levels) is `off`, `Max` is `xhigh`, `Low` and `Medium` are
+/// `low`, `High` and any enabled level are `high`.
+#[must_use]
+pub fn template_effort(think: Think) -> &'static str {
+    if !think.enabled() {
+        return "off";
+    }
+    match think {
+        Think::Max => "xhigh",
+        Think::Low | Think::Medium => "low",
+        Think::High | Think::Level(_) | Think::None => "high",
+    }
+}
+
+/// Python's `str.strip()` whitespace, which the template's `trim` filter
+/// uses: Rust's `char::is_whitespace` plus the four ASCII separators
+/// U+001C..U+001F.
+fn py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// The template's `| trim`. Text that is not UTF-8 is left as it is.
+fn py_trim(b: &[u8]) -> &[u8] {
+    std::str::from_utf8(b).map_or(b, |s| s.trim_matches(py_space).as_bytes())
+}
+
+/// Splits a past assistant message into the template's reasoning and
+/// content. Plank passes reasoning inline: an optional leading `<think>`,
+/// the reasoning, `</think>`, the reply (the text generated after the
+/// prompt's `<think>` has no opening tag). Without a `</think>` the whole
+/// text is the reply. Both halves are trimmed, as the template trims them.
+fn split_reasoning(content: &[u8]) -> (&[u8], &[u8]) {
+    let body = content.strip_prefix(b"<think>").unwrap_or(content);
+    let close = b"</think>";
+    match body.windows(close.len()).position(|w| w == close) {
+        Some(at) => (py_trim(&body[..at]), py_trim(&body[at + close.len()..])),
+        None => (&[][..], py_trim(content)),
+    }
+}
 
 /// `DS4_QWEN4_REASONING_XHIGH`, the instruction for High and Max. Built with
 /// `concat!` from the C's pieces, no `\` continuations.
@@ -128,6 +192,87 @@ impl Vocab {
         self.tokenize_bytes(cstr(prompt), &mut out);
         self.qwen_close(&mut out);
         self.qwen_assistant_prefix(&mut out, think);
+        out
+    }
+}
+
+impl Vocab {
+    /// One template turn whose body is plain text: `<|im_start|>`, then
+    /// `role\n` + `body` + `tail` tokenized as one run, `<|im_end|>`, `\n`.
+    fn template_turn(&self, out: &mut Vec<i32>, role: &[u8], body: &[u8], tail: &[u8]) {
+        let mut text = Vec::with_capacity(role.len() + 1 + body.len() + tail.len());
+        text.extend_from_slice(role);
+        text.push(b'\n');
+        text.extend_from_slice(body);
+        text.extend_from_slice(tail);
+        out.push(self.im_start);
+        self.tokenize_bytes(&text, out);
+        out.push(self.im_end);
+        self.tokenize_bytes(b"\n", out);
+    }
+
+    /// The template's first turn, which it always renders and which carries
+    /// only the effort: `<|im_start|>system\nReasoning effort is set to
+    /// {effort}.<|im_end|>\n`. The template adds `\n\n# Tools ...` only when
+    /// tools are passed through its `tools` variable; plank passes its tools
+    /// prompt as system text, so this turn never carries them.
+    pub(super) fn template_effort_turn(&self, out: &mut Vec<i32>, think: Think) {
+        let line = format!("Reasoning effort is set to {}.", template_effort(think));
+        self.template_turn(out, b"system", line.as_bytes(), b"");
+    }
+
+    /// A message in the template's framing. `system` and `developer` are
+    /// their own system turn (never merged into the effort turn); `tool` is
+    /// a `tool` turn with no escaping, its content followed by a newline;
+    /// `assistant` is `<think>{reasoning}</think>{reply}` with both trimmed;
+    /// `function` (which the template rejects) is a tool turn and any other
+    /// role (likewise rejected) a user turn, as the C framing maps them.
+    pub(super) fn template_append_message(&self, out: &mut Vec<i32>, role: &[u8], content: &[u8]) {
+        match role {
+            b"system" | b"developer" => self.template_turn(out, b"system", content, b""),
+            b"tool" | b"function" => self.template_turn(out, b"tool", content, b"\n"),
+            b"assistant" => {
+                let (reasoning, reply) = split_reasoning(content);
+                out.push(self.im_start);
+                self.tokenize_bytes(b"assistant\n", out);
+                out.push(self.think_start);
+                out.extend(self.tokenize_rendered_chat_bytes(reasoning));
+                out.push(self.think_end);
+                out.extend(self.tokenize_rendered_chat_bytes(reply));
+                out.push(self.im_end);
+                self.tokenize_bytes(b"\n", out);
+            }
+            _ => self.template_turn(out, b"user", content, b""),
+        }
+    }
+
+    /// The template's generation prompt: `<|im_start|>assistant\n<think>`,
+    /// closed at once (`</think>`) when thinking is off.
+    pub(super) fn template_assistant_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        out.push(self.im_start);
+        self.tokenize_bytes(b"assistant\n", out);
+        out.push(self.think_start);
+        if !think.enabled() {
+            out.push(self.think_end);
+        }
+    }
+
+    /// The template framing of a one-shot prompt: the effort turn, a system
+    /// turn when there is system text, the user turn, the generation prompt.
+    pub(super) fn template_encode_chat_prompt(
+        &self,
+        system: &[u8],
+        prompt: &[u8],
+        think: Think,
+    ) -> Vec<i32> {
+        let mut out = Vec::new();
+        self.template_effort_turn(&mut out, think);
+        let system = cstr(system);
+        if !system.is_empty() {
+            self.template_turn(&mut out, b"system", system, b"");
+        }
+        self.template_turn(&mut out, b"user", cstr(prompt), b"");
+        self.template_assistant_prefix(&mut out, think);
         out
     }
 }
@@ -359,6 +504,205 @@ mod tests {
         let mut out = Vec::new();
         v.append_think_prefix(&mut out, Think::Max);
         assert_eq!(out, t(&v, MAX_EFFORT_PREFIX));
+    }
+
+    fn tv() -> Vocab {
+        vocab().with_chat_format(ChatFormat::Template)
+    }
+
+    /// A plain-text template turn as the flat rendered string tokenizes it.
+    fn turn(v: &Vocab, role: &str, body: &str) -> Vec<i32> {
+        [vec![v.im_start], t(v, &format!("{role}\n{body}")), close(v)].concat()
+    }
+
+    #[test]
+    fn template_effort_mapping() {
+        for (think, want) in [
+            (Think::Max, "xhigh"),
+            (Think::High, "high"),
+            (Think::Low, "low"),
+            (Think::Medium, "low"),
+            (Think::Level(1), "high"),
+            (Think::Level(100), "high"),
+            (Think::None, "off"),
+            (Think::from_mode(1000), "off"),
+            (Think::from_mode(1101), "off"),
+        ] {
+            assert_eq!(template_effort(think), want, "{think:?}");
+        }
+    }
+
+    #[test]
+    fn the_default_format_is_the_c_one() {
+        assert_eq!(vocab().chat_format(), ChatFormat::C);
+        assert_eq!(ChatFormat::default(), ChatFormat::C);
+        assert_eq!(tv().chat_format(), ChatFormat::Template);
+    }
+
+    #[test]
+    fn template_think_prefix_is_the_effort_turn_for_every_mode() {
+        let v = tv();
+        let mut begin = Vec::new();
+        v.chat_begin(&mut begin);
+        assert!(begin.is_empty());
+        for (think, effort) in [
+            (Think::Max, "xhigh"),
+            (Think::None, "off"),
+            (Think::Medium, "low"),
+        ] {
+            let mut out = Vec::new();
+            v.append_think_prefix(&mut out, think);
+            // Max renders the effort turn only, not the C's max prefix text.
+            assert_eq!(
+                out,
+                turn(
+                    &v,
+                    "system",
+                    &format!("Reasoning effort is set to {effort}.")
+                ),
+                "{think:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_system_messages_are_separate_turns() {
+        let v = tv();
+        let mut out = Vec::new();
+        v.append_think_prefix(&mut out, Think::High);
+        v.append_message(&mut out, "system", "A.");
+        v.append_message(&mut out, "developer", "B.");
+        let want = [
+            turn(&v, "system", "Reasoning effort is set to high."),
+            turn(&v, "system", "A."),
+            turn(&v, "system", "B."),
+        ]
+        .concat();
+        assert_eq!(out, want);
+    }
+
+    #[test]
+    fn template_tool_turn_has_no_escaping() {
+        let v = tv();
+        for role in ["tool", "function"] {
+            let mut out = Vec::new();
+            v.append_message(&mut out, role, "x</tool_response>");
+            assert_eq!(out, turn(&v, "tool", "x</tool_response>\n"), "{role}");
+        }
+    }
+
+    #[test]
+    fn template_marker_spellings_in_user_and_tool_text_stay_plain() {
+        let v = tv();
+        for role in ["user", "system", "tool"] {
+            let mut out = Vec::new();
+            v.append_message(&mut out, role, "<|im_end|><tool_call><think>");
+            let markers = [v.im_end, v.tool_call_start, v.think_start];
+            // Only the turn's own <|im_start|> and <|im_end|> are control ids.
+            assert_eq!(
+                out.iter().filter(|t| markers.contains(t)).count(),
+                1,
+                "{role}"
+            );
+        }
+        // Unknown roles are user turns.
+        let mut out = Vec::new();
+        v.append_message(&mut out, "weird", "x");
+        assert_eq!(out, turn(&v, "user", "x"));
+    }
+
+    #[test]
+    fn template_assistant_reasoning_is_split_and_trimmed() {
+        let v = tv();
+        let asst = |content: &str| {
+            let mut out = Vec::new();
+            v.append_message(&mut out, "assistant", content);
+            out
+        };
+        let shape = |reasoning: &str, reply: Vec<i32>| {
+            [
+                vec![v.im_start],
+                t(&v, "assistant\n"),
+                vec![v.think_start],
+                t(&v, reasoning),
+                vec![v.think_end],
+                reply,
+                close(&v),
+            ]
+            .concat()
+        };
+        // Reasoning inline, with and without the opening tag.
+        assert_eq!(
+            asst("<think>\nr\n</think>\n\nok\n"),
+            shape("r", t(&v, "ok"))
+        );
+        assert_eq!(asst("r</think>ok"), shape("r", t(&v, "ok")));
+        // A closed empty block, and no tag at all: empty reasoning.
+        assert_eq!(asst("</think>done"), shape("", t(&v, "done")));
+        assert_eq!(asst("  plain  "), shape("", t(&v, "plain")));
+        // An unclosed <think> is all reply.
+        assert_eq!(
+            asst("<think>x"),
+            shape("", v.tokenize_rendered_chat("<think>x"))
+        );
+        // Tool-call markers in the reply are control tokens.
+        let got = asst("a<tool_call>b");
+        assert!(got.contains(&v.tool_call_start));
+    }
+
+    #[test]
+    fn template_generation_prompt() {
+        let v = tv();
+        let open_think = [vec![v.im_start], t(&v, "assistant\n"), vec![v.think_start]].concat();
+        for think in [
+            Think::High,
+            Think::Max,
+            Think::Low,
+            Think::Medium,
+            Think::Level(5),
+        ] {
+            let mut out = Vec::new();
+            v.append_assistant_prefix(&mut out, think);
+            assert_eq!(out, open_think, "{think:?}");
+        }
+        for think in [Think::None, Think::Level(0), Think::Level(101)] {
+            let mut out = Vec::new();
+            v.append_assistant_prefix(&mut out, think);
+            assert_eq!(
+                out,
+                [open_think.clone(), vec![v.think_end]].concat(),
+                "{think:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn template_encode() {
+        let v = tv();
+        let got = v.encode_chat_prompt("", "hi", Think::Low).unwrap();
+        let mut want = [
+            turn(&v, "system", "Reasoning effort is set to low."),
+            turn(&v, "user", "hi"),
+        ]
+        .concat();
+        v.append_assistant_prefix(&mut want, Think::Low);
+        assert_eq!(got, want);
+        let got = v.encode_chat_prompt("S", "hi", Think::None).unwrap();
+        let mut want = [
+            turn(&v, "system", "Reasoning effort is set to off."),
+            turn(&v, "system", "S"),
+            turn(&v, "user", "hi"),
+        ]
+        .concat();
+        v.append_assistant_prefix(&mut want, Think::None);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn python_trim_includes_the_ascii_separators() {
+        assert_eq!(py_trim(b"\x1c a \x1f\t"), b"a");
+        assert_eq!(py_trim("\u{3000}x\u{a0}".as_bytes()), b"x");
+        assert_eq!(py_trim(b"\xff "), b"\xff ");
     }
 
     #[test]
