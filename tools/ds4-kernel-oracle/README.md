@@ -46,3 +46,7 @@ The Q8_0 dot's `xq`/`scales` are the quantizer's output over `x`, so the dot can
 hyper-connection sums are bit-exact; functions calling libm (`expf`, `cosf`, `sinf`, `powf`,
 `logf`) are compared with a few-ulp tolerance, RoPE with an absolute 5e-7 because the C fuses
 `cosf`/`sinf` into one sincos call.
+
+## Milestone 2c-2 families
+
+`f32_to_f16` (`f32_to_f16` 3877), `kv_quant` (`dsv4_fp8_kv_quantize_row_inplace_cpu` 3963, `dsv4_indexer_qat_row_inplace_cpu` 4044), `swa_decode` (the KV half of `layer_attention_raw_swa_one` 15455: rope, fp8, `kv_cache_push_raw`, then `layer_attention_rows_one`; a replicated loop because the real function needs a whole layer's tensors), `compressor_state` (`compressor_pool_decode_state` 14845, `compressor_finish_prefill_state_cpu` 14800), `compressor_decode` (`compressor_decode_one` 14900, real call, plus `kv_cache_push_comp`), `indexer_allowed` (`indexer_allowed_decode_one` 15329, real call) and `mixed_attention` (`layer_attention_mixed_one` 15086, real call). Bulk f32 arrays in these families are little-endian hex. Compressor and indexer cases use ratios 1, 2 and 4 (the C's overlapped two-lane path is `ratio == 4`; V4.1's own layout only has 0/2/1).

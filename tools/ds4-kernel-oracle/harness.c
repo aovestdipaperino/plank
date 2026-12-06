@@ -685,6 +685,484 @@ static void fam_swiglu_shared_ffn(void) {
     family_end();
 }
 
+/* ---- M2c-2: raw SWA cache, KV compressor, indexer top-k, mixed attention - *
+ * Same approach as above: the C's own functions on a fake ds4_model over a
+ * heap arena, with g_ds4_shape = a FLASH41 copy whose dimensions each case
+ * overrides. Bulk f32 arrays are printed as little-endian hex (8 chars a
+ * float) to keep the fixture small. layer_attention_raw_swa_one itself needs a
+ * whole layer's projections and hyper-connection tensors, so the "swa_decode"
+ * family replicates its KV half (rope, fp8 round trip, kv_cache_push_raw)
+ * followed by layer_attention_rows_one, all the real C helpers. */
+static void p_f32hex(const char *key, const float *x, size_t n) {
+    printf(",\"%s\":\"", key);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t b = fbits(x[i]);
+        printf("%02x%02x%02x%02x", b & 255u, (b >> 8) & 255u, (b >> 16) & 255u, b >> 24);
+    }
+    fputc('"', stdout);
+}
+
+typedef struct { uint8_t *buf; size_t len; } arena;
+/* Reserve n zeroed bytes at a 64-byte aligned offset; the buffer may move, so
+ * callers use offsets until the arena is complete. */
+static uint64_t arena_alloc(arena *a, size_t n) {
+    size_t off = (a->len + 63) & ~(size_t)63;
+    a->buf = realloc(a->buf, off + n);
+    memset(a->buf + a->len, 0, off + n - a->len);
+    a->len = off + n;
+    return off;
+}
+
+static size_t weight_bytes(uint32_t type, uint32_t in_dim, uint32_t rows) {
+    if (type == 0) return (size_t)rows * in_dim * 4;
+    if (type == 1) return (size_t)rows * in_dim * 2;
+    return (size_t)rows * ((in_dim + 31) / 32) * 34;
+}
+
+/* type 0 f32, 1 f16, 8 Q8_0 */
+static void fill_weight(uint8_t *p, uint32_t type, uint32_t in_dim, uint32_t rows) {
+    if (type == 8) {
+        rand_q8_rows(p, rows, (in_dim + 31) / 32, 5, 11);
+    } else if (type == 1) {
+        for (size_t i = 0; i < (size_t)rows * in_dim; i++) {
+            uint16_t h = rnd_f16(9, 13);
+            memcpy(p + 2 * i, &h, 2);
+        }
+    } else {
+        for (size_t i = 0; i < (size_t)rows * in_dim; i++) {
+            float f = (float)(rndn() * 0.2);
+            memcpy(p + 4 * i, &f, 4);
+        }
+    }
+}
+
+static void set_layers_compressed(uint32_t ratio) {
+    for (uint32_t il = 0; il < 40; il++) g_ds4_compress_ratios[il] = il < 2 ? 0u : ratio;
+}
+
+static void fam_f32_to_f16(void) {
+    family_begin("f32_to_f16", "f32_to_f16 (ds4.c:3877, scalar branch)",
+                 "x: f32 bits (random magnitudes 1e-9..1e5 plus zeros, infinities, NaN, subnormal-half "
+                 "and tie cases); result: hex of the u16 patterns, little endian");
+    enum { N = 4096 };
+    static float x[N];
+    static uint16_t r[N];
+    size_t n = 0;
+    static const float specials[] = {0.0f, -0.0f, 1.0f, 65504.0f, 65520.0f, 65519.99f, 1e-8f,
+                                     5.9604645e-8f, 2.9802322e-8f, 8.940697e-8f, 6.1035156e-5f,
+                                     6.0975552e-5f, 1.00048828125f, 1.0014648437f, 3.4e38f, -3.4e38f};
+    for (size_t i = 0; i < sizeof(specials) / sizeof(specials[0]); i++) x[n++] = specials[i];
+    uint32_t inf = 0x7f800000u, ninf = 0xff800000u, nan = 0x7fc01234u, nnan = 0xffc00001u;
+    memcpy(&x[n++], &inf, 4);
+    memcpy(&x[n++], &ninf, 4);
+    memcpy(&x[n++], &nan, 4);
+    memcpy(&x[n++], &nnan, 4);
+    while (n < N) {
+        double m = pow(10.0, -9.0 + 14.0 * rndu());
+        x[n++] = (float)(((rnd32() & 1) ? -1.0 : 1.0) * m * (0.5 + rndu()));
+    }
+    for (size_t i = 0; i < N; i++) r[i] = f32_to_f16(x[i]);
+    case_begin("random");
+    p_f32s("x", x, N);
+    p_hex("result", r, sizeof(r));
+    case_end();
+    family_end();
+}
+
+static void fam_kv_quant(void) {
+    family_begin("kv_quant", "dsv4_fp8_kv_quantize_row_inplace_cpu (ds4.c:3963), dsv4_indexer_qat_row_inplace_cpu (4044)",
+                 "mode 0 fp8: x: head_dim f32 bits, n_rot, result f32 bits (the first head_dim-n_rot values "
+                 "in 64-blocks through E4M3FN with a power-of-two scale; the tail untouched). mode 1 qat: "
+                 "x: 128 f32 bits, result: Hadamard then FP4 round trip. log2f is libm; compare bitwise");
+    static const uint32_t hds[] = {128, 192, 512};
+    for (int hi = 0; hi < 3; hi++) {
+        for (int k = 0; k < V_NKINDS; k++) {
+            for (int rep = 0; rep < 2; rep++) {
+                uint32_t hd = hds[hi];
+                float x[512], out[512];
+                fill_vec(x, hd, k);
+                memcpy(out, x, sizeof(x));
+                dsv4_fp8_kv_quantize_row_inplace_cpu(out, hd, 64);
+                case_begin(vkind_name[k]);
+                p_u32("mode", 0);
+                p_u32("n_rot", 64);
+                p_f32s("x", x, hd);
+                p_f32s("result", out, hd);
+                case_end();
+            }
+        }
+    }
+    {   /* E4M3 round-to-nearest-even ties at several exponents, scale 1 */
+        float x[128], out[128];
+        for (int i = 0; i < 128; i++) x[i] = 0.0f;
+        x[0] = 448.0f;
+        int n = 1;
+        for (int e = 1; e <= 8 && n < 64; e++) {
+            for (int m = 0; m < 7 && n < 64; m++) x[n++] = (1.0f + ((float)m + 0.5f) * 0.125f) * (float)(1 << (e - 1));
+        }
+        for (int i = 64; i < 128; i++) x[i] = (float)rndn();
+        memcpy(out, x, sizeof(x));
+        dsv4_fp8_kv_quantize_row_inplace_cpu(out, 128, 64);
+        case_begin("e4m3_ties");
+        p_u32("mode", 0);
+        p_u32("n_rot", 64);
+        p_f32s("x", x, 128);
+        p_f32s("result", out, 128);
+        case_end();
+    }
+    for (int k = 0; k < V_NKINDS; k++) {
+        for (int rep = 0; rep < 3; rep++) {
+            float x[128], out[128];
+            fill_vec(x, 128, k);
+            memcpy(out, x, sizeof(x));
+            dsv4_indexer_qat_row_inplace_cpu(out, 128);
+            case_begin(vkind_name[k]);
+            p_u32("mode", 1);
+            p_u32("n_rot", 0);
+            p_f32s("x", x, 128);
+            p_f32s("result", out, 128);
+            case_end();
+        }
+    }
+    {   /* FP4 ties after a Hadamard that is the identity on a basis vector scaled: use rows
+           whose Hadamard image has amax 6: a single nonzero element 6*sqrt(128) */
+        float x[128], out[128];
+        for (int i = 0; i < 128; i++) x[i] = 0.0f;
+        x[0] = 6.0f * 11.313708498984761f;
+        x[1] = 0.25f * 11.313708498984761f;
+        x[2] = 0.75f * 11.313708498984761f;
+        memcpy(out, x, sizeof(x));
+        dsv4_indexer_qat_row_inplace_cpu(out, 128);
+        case_begin("fp4_ties");
+        p_u32("mode", 1);
+        p_u32("n_rot", 0);
+        p_f32s("x", x, 128);
+        p_f32s("result", out, 128);
+        case_end();
+    }
+    family_end();
+}
+
+static void fam_swa_decode(void) {
+    family_begin("swa_decode",
+                 "rope_tail_layer_inplace + dsv4_fp8_kv_quantize_row_inplace_cpu + kv_cache_push_raw (14800 area, 14610) "
+                 "+ layer_attention_rows_one, the KV half of layer_attention_raw_swa_one (15455)",
+                 "REPLICATED LOOP, not a call of layer_attention_raw_swa_one (that needs a whole layer's "
+                 "projections): per token the harness ropes the kv row at pos0+t for layer il, applies the "
+                 "fp8 round trip, pushes it (f16 round trip, slide once full) and attends the roped q over "
+                 "the cache with the real layer_attention_rows_one. kv/q/sinks are inputs (hex f32), "
+                 "heads: n_tokens*n_head*head_dim per-token outputs, rows: the final cache rows. cap is "
+                 "the window (raw_cap); il 0 is an uncompressed layer, il 2 a compressed one (RoPE constants)");
+    struct { uint32_t nh, hd, cap, t, pos0, il; } cs[] = {
+        {2, 128, 6, 14, 0, 0},     {2, 128, 6, 14, 1000, 2}, {1, 128, 128, 131, 0, 0},
+        {4, 192, 3, 8, 70000, 2},  {1, 512, 4, 7, 5, 0},     {2, 128, 1, 4, 9, 2},
+        {3, 128, 9, 9, 3, 0},      {2, 128, 5, 5, 64, 2},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t nh = cs[c].nh, hd = cs[c].hd, cap = cs[c].cap, nt = cs[c].t;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_head = nh;
+        g_ds4_shape.n_head_dim = hd;
+        set_layers_compressed(2);
+        float *q = malloc((size_t)nt * nh * hd * 4), *kv = malloc((size_t)nt * hd * 4);
+        float *heads = malloc((size_t)nt * nh * hd * 4), sinks[4];
+        for (size_t i = 0; i < (size_t)nt * nh * hd; i++) q[i] = (float)(rndn() * 1.5);
+        for (size_t i = 0; i < (size_t)nt * hd; i++) kv[i] = (float)(rndn() * 2.0);
+        for (uint32_t h = 0; h < nh; h++) sinks[h] = (float)(rndn() * 2.0);
+        ds4_model m = fake_model((uint8_t *)sinks, sizeof(sinks));
+        ds4_tensor ts;
+        fake_tensor(&ts, 0, (uint64_t)nh * 4, 0, nh, 1);
+        ds4_layer_weights layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.attn_sinks = &ts;
+        ds4_layer_cache cache;
+        memset(&cache, 0, sizeof(cache));
+        cache.cap_raw = cap;
+        cache.raw_kv = calloc((size_t)cap * hd, 4);
+        for (uint32_t t = 0; t < nt; t++) {
+            uint32_t pos = cs[c].pos0 + t;
+            float row[512], qt[4 * 512];
+            memcpy(row, kv + (size_t)t * hd, (size_t)hd * 4);
+            memcpy(qt, q + (size_t)t * nh * hd, (size_t)nh * hd * 4);
+            rope_tail_layer_inplace(qt, nh, hd, DS4_N_ROT, pos, cs[c].il, false);
+            rope_tail_layer_inplace(row, 1, hd, DS4_N_ROT, pos, cs[c].il, false);
+            dsv4_fp8_kv_quantize_row_inplace_cpu(row, hd, DS4_N_ROT);
+            kv_cache_push_raw(&cache, row);
+            layer_attention_rows_one(heads + (size_t)t * nh * hd, &m, &layer, qt, cache.raw_kv, cache.n_raw);
+        }
+        case_begin("swa");
+        p_u32("n_head", nh);
+        p_u32("head_dim", hd);
+        p_u32("cap", cap);
+        p_u32("n_tokens", nt);
+        p_u32("pos0", cs[c].pos0);
+        p_u32("layer", cs[c].il);
+        p_f32hex("q", q, (size_t)nt * nh * hd);
+        p_f32hex("kv", kv, (size_t)nt * hd);
+        p_f32hex("sinks", sinks, nh);
+        p_f32hex("heads", heads, (size_t)nt * nh * hd);
+        p_f32hex("rows", cache.raw_kv, (size_t)cache.n_raw * hd);
+        case_end();
+        free(q); free(kv); free(heads); free(cache.raw_kv);
+    }
+    family_end();
+}
+
+static void rand_state(float *kv, float *sc, size_t rows, size_t width, int neg_rows) {
+    for (size_t r = 0; r < rows; r++) {
+        int neg = neg_rows && rnd32() % 4 == 0;
+        for (size_t j = 0; j < width; j++) {
+            kv[r * width + j] = (float)rndn();
+            sc[r * width + j] = (neg || (neg_rows && rnd32() % 16 == 0)) ? DS4_NEG_INF : (float)(rndn() * 3.0);
+        }
+    }
+}
+
+static void fam_compressor_state(void) {
+    family_begin("compressor_state",
+                 "compressor_pool_decode_state (ds4.c:14845), compressor_finish_prefill_state_cpu (14800)",
+                 "mode 0 pool: head_dim 8, ratio, state_kv/state_score hex f32 (coff*ratio rows of "
+                 "coff*head_dim), result: head_dim f32 bits (expf: tolerance). mode 1 finish_prefill: same "
+                 "state and n_tokens, result_kv/result_score: the cleared state, exact");
+    static const uint32_t ratios[] = {1, 2, 3, 4, 8};
+    for (int ri = 0; ri < 5; ri++) {
+        uint32_t ratio = ratios[ri], coff = ratio == 4 ? 2u : 1u, hd = 8, width = coff * hd;
+        size_t rows = (size_t)coff * ratio, n = rows * width;
+        for (int rep = 0; rep < 3; rep++) {
+            float kv[16 * 16], sc[16 * 16], out[8];
+            rand_state(kv, sc, rows, width, rep > 0);
+            if (rep == 2 && ratio != 1) for (size_t i = 0; i < n; i++) sc[i] = DS4_NEG_INF;
+            float kv0[16 * 16], sc0[16 * 16];
+            memcpy(kv0, kv, n * 4);
+            memcpy(sc0, sc, n * 4);
+            compressor_pool_decode_state(out, kv, sc, hd, ratio);
+            case_begin("pool");
+            p_u32("mode", 0);
+            p_u32("ratio", ratio);
+            p_u32("head_dim", hd);
+            p_f32hex("state_kv", kv0, n);
+            p_f32hex("state_score", sc0, n);
+            p_f32s("result", out, hd);
+            case_end();
+        }
+        for (uint32_t nt = 0; nt < 10; nt++) {
+            float kv[16 * 16], sc[16 * 16];
+            rand_state(kv, sc, rows, width, 1);
+            float kv0[16 * 16], sc0[16 * 16];
+            memcpy(kv0, kv, n * 4);
+            memcpy(sc0, sc, n * 4);
+            compressor_finish_prefill_state_cpu(kv, sc, hd, ratio, nt);
+            case_begin("finish_prefill");
+            p_u32("mode", 1);
+            p_u32("ratio", ratio);
+            p_u32("head_dim", hd);
+            p_u32("n_tokens", nt);
+            p_f32hex("state_kv", kv0, n);
+            p_f32hex("state_score", sc0, n);
+            p_f32hex("result_kv", kv, n);
+            p_f32hex("result_score", sc, n);
+            case_end();
+        }
+    }
+    family_end();
+}
+
+static void fam_compressor_decode(void) {
+    family_begin("compressor_decode", "compressor_decode_one (ds4.c:14900) driven token by token, rows pushed with kv_cache_push_comp (14625)",
+                 "ratio, head_dim (128), lane 0 attention (fp8 round trip) / 1 indexer (QAT), wkv_type/wgate_type "
+                 "(0 f32, 1 f16, 8 Q8_0; both 8 takes the C's paired prequant path, else matvec_any), in_dim, "
+                 "n_tokens from pos0 on fresh state, layer 2 (compressed RoPE constants). x: n_tokens*in_dim "
+                 "(hex f32); wkv/wgate: hex weight bytes, coff*head_dim rows of in_dim; ape: ratio rows of "
+                 "coff*head_dim f32; norm: head_dim f32. emitted: n_emit rows before the f16 push, cached: the "
+                 "same rows after kv_cache_push_comp; state_kv/state_score at the end. expf/sincosf/log2f are libm");
+    struct { uint32_t ratio, hd, lane, wt0, wt1, in, nt, pos0; } cs[] = {
+        {1, 128, 0, 8, 8, 64, 9, 0},     {2, 128, 0, 8, 8, 64, 12, 0},    {2, 128, 0, 1, 1, 96, 11, 1},
+        {2, 128, 1, 8, 1, 64, 9, 0},     {4, 128, 0, 8, 8, 64, 14, 0},    {4, 128, 1, 1, 1, 64, 13, 2},
+        {1, 128, 1, 0, 0, 32, 6, 5},     {4, 128, 0, 0, 8, 64, 10, 3},    {2, 128, 0, 8, 8, 64, 30, 7},
+        {4, 128, 1, 8, 8, 64, 12, 65530}, {4, 128, 0, 8, 8, 100, 9, 1},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t ratio = cs[c].ratio, hd = cs[c].hd, in = cs[c].in, nt = cs[c].nt;
+        uint32_t coff = ratio == 4 ? 2u : 1u, width = coff * hd;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_head_dim = cs[c].lane == 0 ? hd : 192;
+        set_layers_compressed(ratio);
+        size_t wb0 = weight_bytes(cs[c].wt0, in, width), wb1 = weight_bytes(cs[c].wt1, in, width);
+        arena a = {0};
+        uint64_t o0 = arena_alloc(&a, wb0), o1 = arena_alloc(&a, wb1);
+        uint64_t oa = arena_alloc(&a, (size_t)width * ratio * 4), on = arena_alloc(&a, (size_t)hd * 4);
+        fill_weight(a.buf + o0, cs[c].wt0, in, width);
+        fill_weight(a.buf + o1, cs[c].wt1, in, width);
+        float *ape = (float *)(a.buf + oa), *norm = (float *)(a.buf + on);
+        for (size_t i = 0; i < (size_t)width * ratio; i++) ape[i] = (float)(rndn() * 1.0);
+        for (uint32_t i = 0; i < hd; i++) norm[i] = (float)(0.5 + rndu());
+        ds4_model m = fake_model(a.buf, a.len);
+        ds4_tensor tk, tg, ta, tn;
+        fake_tensor(&tk, o0, wb0, cs[c].wt0, in, width);
+        fake_tensor(&tg, o1, wb1, cs[c].wt1, in, width);
+        fake_tensor(&ta, oa, (uint64_t)width * ratio * 4, 0, width, ratio);
+        fake_tensor(&tn, on, (uint64_t)hd * 4, 0, hd, 1);
+        size_t srows = (size_t)coff * ratio, sn = srows * width;
+        float *skv = calloc(sn, 4), *ssc = malloc(sn * 4);
+        for (size_t i = 0; i < sn; i++) ssc[i] = DS4_NEG_INF;
+        float *x = malloc((size_t)nt * in * 4), *emit = malloc((size_t)nt * hd * 4);
+        float *cached = calloc((size_t)nt * hd, 4);
+        for (size_t i = 0; i < (size_t)nt * in; i++) x[i] = (float)(rndn() * 1.5);
+        uint32_t n_emit = 0, n_cached = 0;
+        for (uint32_t t = 0; t < nt; t++) {
+            float out[512];
+            if (compressor_decode_one(out, &m, &tk, &tg, &ta, &tn, x + (size_t)t * in, skv, ssc, hd,
+                                      ratio, 2, cs[c].pos0 + t)) {
+                memcpy(emit + (size_t)n_emit * hd, out, (size_t)hd * 4);
+                n_emit++;
+                kv_cache_push_comp(cached, &n_cached, nt, hd, out);
+            }
+        }
+        case_begin("compressor");
+        p_u32("ratio", ratio);
+        p_u32("head_dim", hd);
+        p_u32("lane", cs[c].lane);
+        p_u32("wkv_type", cs[c].wt0);
+        p_u32("wgate_type", cs[c].wt1);
+        p_u32("in_dim", in);
+        p_u32("n_tokens", nt);
+        p_u32("pos0", cs[c].pos0);
+        p_u32("n_emit", n_emit);
+        p_f32hex("x", x, (size_t)nt * in);
+        p_hex("wkv", a.buf + o0, wb0);
+        p_hex("wgate", a.buf + o1, wb1);
+        p_f32hex("ape", ape, (size_t)width * ratio);
+        p_f32hex("norm", norm, hd);
+        p_f32hex("emitted", emit, (size_t)n_emit * hd);
+        p_f32hex("cached", cached, (size_t)n_cached * hd);
+        p_f32hex("state_kv", skv, sn);
+        p_f32hex("state_score", ssc, sn);
+        case_end();
+        free(a.buf); free(skv); free(ssc); free(x); free(emit); free(cached);
+    }
+    family_end();
+}
+
+static void fam_indexer(void) {
+    family_begin("indexer_allowed", "indexer_allowed_decode_one (ds4.c:15329)",
+                 "n_head, top_k (shape overrides; head_dim is 128), n_comp, q_type (indexer_attn_q_b: 0 f32, 1 f16, "
+                 "8 Q8_0), proj_type (indexer_proj), qr_dim/cur_dim (input widths), pos, layer 2. cur/qr_norm: f32 "
+                 "hex; q_b: hex bytes of n_head*128 rows of qr_dim; proj: hex bytes of n_head rows of cur_dim; "
+                 "index_comp: n_comp*128 f32 hex; result: n_comp bytes, 0 or 1 (empty with null 1 when n_comp is 0). "
+                 "Compared exactly");
+    struct { uint32_t nh, tk, nc, qt, pt, qd, cd, pos; int tie; } cs[] = {
+        {2, 3, 0, 8, 1, 64, 64, 10, 0},    {2, 8, 5, 8, 1, 64, 64, 10, 0},    {2, 3, 4, 8, 1, 64, 64, 10, 0},
+        {2, 4, 4, 8, 1, 64, 64, 10, 0},    {2, 5, 30, 8, 1, 64, 64, 77, 0},   {2, 16, 60, 1, 1, 64, 64, 300, 0},
+        {2, 7, 30, 8, 1, 64, 64, 5, 1},    {2, 10, 30, 8, 1, 64, 64, 90, 2},  {1, 1, 20, 8, 0, 64, 32, 1, 0},
+        {2, 39, 40, 8, 1, 64, 64, 12345, 0}, {4, 32, 70, 0, 1, 64, 64, 70001, 0}, {2, 6, 24, 1, 8, 96, 64, 31, 0},
+        {32, 512, 520, 8, 1, 32, 32, 40000, 0},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t nh = cs[c].nh, tk = cs[c].tk, nc = cs[c].nc, qd = cs[c].qd, cd = cs[c].cd;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_indexer_head = nh;
+        g_ds4_shape.n_indexer_top_k = tk;
+        set_layers_compressed(4);
+        size_t qb = weight_bytes(cs[c].qt, qd, nh * 128), pb = weight_bytes(cs[c].pt, cd, nh);
+        arena a = {0};
+        uint64_t oq = arena_alloc(&a, qb), op = arena_alloc(&a, pb);
+        fill_weight(a.buf + oq, cs[c].qt, qd, nh * 128);
+        fill_weight(a.buf + op, cs[c].pt, cd, nh);
+        ds4_model m = fake_model(a.buf, a.len);
+        ds4_tensor tq, tp;
+        fake_tensor(&tq, oq, qb, cs[c].qt, qd, (uint64_t)nh * 128);
+        fake_tensor(&tp, op, pb, cs[c].pt, cd, nh);
+        ds4_layer_weights layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.indexer_attn_q_b = &tq;
+        layer.indexer_proj = &tp;
+        float *cur = malloc((size_t)cd * 4), *qr = malloc((size_t)qd * 4);
+        float *comp = calloc((size_t)(nc ? nc : 1) * 128, 4);
+        for (uint32_t i = 0; i < cd; i++) cur[i] = (float)(rndn() * 1.5);
+        for (uint32_t i = 0; i < qd; i++) qr[i] = (float)(rndn() * 1.5);
+        for (size_t i = 0; i < (size_t)nc * 128; i++) comp[i] = (float)rndn();
+        if (cs[c].tie == 1) for (size_t i = 0; i < (size_t)nc * 128; i++) comp[i] = 0.0f;
+        if (cs[c].tie == 2) for (uint32_t r = 3; r < nc; r++) memcpy(comp + (size_t)r * 128, comp + (size_t)(r % 3) * 128, 128 * 4);
+        bool *allowed = indexer_allowed_decode_one(&m, &layer, cur, qr, comp, nc, 2, cs[c].pos);
+        uint8_t *mask = calloc(nc ? nc : 1, 1);
+        for (uint32_t i = 0; allowed && i < nc; i++) mask[i] = allowed[i] ? 1 : 0;
+        case_begin("indexer");
+        p_u32("n_head", nh);
+        p_u32("top_k", tk);
+        p_u32("n_comp", nc);
+        p_u32("q_type", cs[c].qt);
+        p_u32("proj_type", cs[c].pt);
+        p_u32("qr_dim", qd);
+        p_u32("cur_dim", cd);
+        p_u32("pos", cs[c].pos);
+        p_u32("null", allowed == NULL);
+        p_f32hex("cur", cur, cd);
+        p_f32hex("qr_norm", qr, qd);
+        p_hex("q_b", a.buf + oq, qb);
+        p_hex("proj", a.buf + op, pb);
+        p_f32hex("index_comp", comp, (size_t)nc * 128);
+        p_hex("result", mask, nc);
+        case_end();
+        free(allowed); free(mask); free(cur); free(qr); free(comp); free(a.buf);
+    }
+    family_end();
+}
+
+static void fam_mixed_attention(void) {
+    family_begin("mixed_attention", "layer_attention_mixed_one (ds4.c:15086)",
+                 "n_head, head_dim (shape overrides), n_raw raw rows then n_comp compressed rows, mask: "
+                 "0 none (NULL), 1 random, 2 all false, 3 all true, 4 one true. q: n_head*head_dim (NOT "
+                 "pre-scaled); raw/comp: f32 hex; sinks: n_head f32 hex; allowed: n_comp bytes; result: "
+                 "n_head*head_dim f32 bits (expf: tolerance). n_total over 512 takes the C's heap score path");
+    struct { uint32_t nh, hd, nr, nc; int mask; double sink; } cs[] = {
+        {4, 128, 1, 0, 0, 1.0},   {4, 128, 5, 3, 0, 1.0},  {2, 128, 128, 10, 1, 1.0},
+        {2, 192, 20, 7, 1, 1.0},  {2, 128, 9, 6, 2, 1.0},  {2, 128, 9, 6, 3, 1.0},
+        {3, 64, 33, 40, 1, 1.0},  {1, 16, 4, 600, 1, 1.0}, {2, 512, 4, 5, 4, 1.0},
+        {4, 128, 3, 12, 1, 40.0}, {4, 128, 6, 9, 1, -50.0}, {1, 128, 0, 4, 3, 1.0},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t nh = cs[c].nh, hd = cs[c].hd, nr = cs[c].nr, nc = cs[c].nc;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_head = nh;
+        g_ds4_shape.n_head_dim = hd;
+        float *q = malloc((size_t)nh * hd * 4), *raw = malloc((size_t)(nr ? nr : 1) * hd * 4);
+        float *comp = malloc((size_t)(nc ? nc : 1) * hd * 4), *out = malloc((size_t)nh * hd * 4), sinks[4];
+        bool *allowed = malloc(nc ? nc : 1);
+        uint8_t *mask = malloc(nc ? nc : 1);
+        for (size_t i = 0; i < (size_t)nh * hd; i++) q[i] = (float)(rndn() * 1.2);
+        for (size_t i = 0; i < (size_t)nr * hd; i++) raw[i] = (float)rndn();
+        for (size_t i = 0; i < (size_t)nc * hd; i++) comp[i] = (float)rndn();
+        for (uint32_t h = 0; h < nh; h++) sinks[h] = (float)(rndn() * cs[c].sink);
+        for (uint32_t i = 0; i < nc; i++) {
+            bool v = cs[c].mask == 1 ? (rnd32() % 2) == 0 : cs[c].mask == 3 ? true : cs[c].mask == 4 ? i == nc / 2 : false;
+            allowed[i] = v;
+            mask[i] = v ? 1 : 0;
+        }
+        ds4_model m = fake_model((uint8_t *)sinks, sizeof(sinks));
+        ds4_tensor ts;
+        fake_tensor(&ts, 0, (uint64_t)nh * 4, 0, nh, 1);
+        ds4_layer_weights layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.attn_sinks = &ts;
+        layer_attention_mixed_one(out, &m, &layer, q, raw, nr, comp, nc, cs[c].mask == 0 ? NULL : allowed);
+        case_begin("mixed");
+        p_u32("n_head", nh);
+        p_u32("head_dim", hd);
+        p_u32("n_raw", nr);
+        p_u32("n_comp", nc);
+        p_u32("mask", (uint32_t)cs[c].mask);
+        p_f32hex("q", q, (size_t)nh * hd);
+        p_f32hex("raw", raw, (size_t)nr * hd);
+        p_f32hex("comp", comp, (size_t)nc * hd);
+        p_f32hex("sinks", sinks, nh);
+        p_hex("allowed", mask, nc);
+        p_f32s("result", out, (size_t)nh * hd);
+        case_end();
+        free(q); free(raw); free(comp); free(out); free(allowed); free(mask);
+    }
+    family_end();
+}
+
 int main(void) {
     /* The engine runs this at startup (ds4.c:2190); the Q8_K variant of the
      * IQ2_XXS dot reads the table without initialising it. */
@@ -709,6 +1187,13 @@ int main(void) {
     fam_attention_rows();
     fam_grouped_out();
     fam_swiglu_shared_ffn();
+    fam_f32_to_f16();
+    fam_kv_quant();
+    fam_swa_decode();
+    fam_compressor_state();
+    fam_compressor_decode();
+    fam_indexer();
+    fam_mixed_attention();
     fputs("\n}}\n", stdout);
     return 0;
 }

@@ -12,7 +12,7 @@
 //! checked with a few-ulp tolerance.
 
 /// `DS4_NEG_INF`.
-const NEG_INF: f32 = -1.0e30;
+pub(crate) const NEG_INF: f32 = -1.0e30;
 
 #[expect(
     clippy::cast_precision_loss,
@@ -55,7 +55,7 @@ fn f64_to_f32(v: f64) -> f32 {
 }
 
 /// `1 / sqrtf((float)(sum(x^2) / n) + eps)` with the sum in f64, as the C.
-fn inv_rms(x: &[f32], eps: f32) -> f32 {
+pub(crate) fn inv_rms(x: &[f32], eps: f32) -> f32 {
     let mut ss = 0.0f64;
     for &v in x {
         ss += f64::from(v) * f64::from(v);

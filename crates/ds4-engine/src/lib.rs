@@ -6,11 +6,16 @@
 //! here is checked token for token against recorded fixtures from it.
 
 pub mod attn;
+pub mod compressor;
+pub mod dense;
 pub mod error;
 pub mod ffn;
 pub mod gguf;
+pub mod indexer;
+pub mod kvquant;
 pub mod ops;
 pub mod quant;
+pub mod swa;
 pub mod tokenizer;
 
 #[cfg(test)]
