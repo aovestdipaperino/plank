@@ -81,7 +81,7 @@ impl Model {
             dspark_exact_sampling: false,
             dspark_confidence_threshold_set: false,
             cuda_tensor_parallel: false,
-            ssd_streaming: false,
+            ssd_streaming: options.ssd_streaming,
             ssd_streaming_cold: false,
             ssd_streaming_full_layers_set: false,
             inspect_only: false,

@@ -119,6 +119,10 @@ impl std::error::Error for Error {}
 /// Every ds4 knob not listed here is left at the C's zero value, which is its
 /// default: single machine, no distributed split, no tensor parallelism.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a bag of independent engine switches, each mirrored from a ds4 option"
+)]
 pub struct Options {
     model: PathBuf,
     mtp: Option<PathBuf>,
@@ -134,6 +138,7 @@ pub struct Options {
     warm_weights: bool,
     quality: bool,
     cpu: bool,
+    ssd_streaming: bool,
 }
 
 impl Options {
@@ -157,6 +162,7 @@ impl Options {
             warm_weights: false,
             quality: false,
             cpu: false,
+            ssd_streaming: false,
         }
     }
 
@@ -248,6 +254,14 @@ impl Options {
     #[must_use]
     pub fn quality(mut self, on: bool) -> Self {
         self.quality = on;
+        self
+    }
+
+    /// Streams the ds4 experts from disk instead of holding them in RAM, so a
+    /// model larger than memory still opens. Slower; the ds4 `--ssd-streaming`.
+    #[must_use]
+    pub fn ssd_streaming(mut self, on: bool) -> Self {
+        self.ssd_streaming = on;
         self
     }
 }

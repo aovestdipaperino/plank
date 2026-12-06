@@ -61,7 +61,8 @@ fn main() {
         eprintln!("usage: record_tokenizer_oracle <model.gguf> <out.json>");
         std::process::exit(2);
     };
-    let model = Model::open(&Options::new(&model_path).ctx_size(512)).expect("open model");
+    let model = Model::open(&Options::new(&model_path).ctx_size(512).ssd_streaming(true))
+        .expect("open model");
 
     let mut cases: Vec<Value> = Vec::new();
     for t in TEXTS {
