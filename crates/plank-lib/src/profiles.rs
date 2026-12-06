@@ -30,7 +30,9 @@ pub fn root() -> PathBuf {
 }
 
 /// A steering direction and the scales to run it at: what a profile's
-/// `steering` block names.
+/// `steering` block names. plank itself no longer steers (only the removed
+/// ds4 C engine did, and plank now ignores the block with a warning); the
+/// format stays for `pt` and for older plank builds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Steering {
     /// The direction's name (`--dir-steering`), looked up for the model in

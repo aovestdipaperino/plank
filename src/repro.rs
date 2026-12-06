@@ -537,9 +537,6 @@ pub fn build_report(meta: &Meta, cfg: &AgentConfig, rendered_transcript: &str) -
     let _ = writeln!(out, "- min_p: {}", g.min_p);
     let _ = writeln!(out, "- seed: {}", g.seed);
     // Model path and backend used to be listed here; they moved to `## Model`.
-    if cfg.engine != crate::config::EngineTuning::default() {
-        let _ = writeln!(out, "- engine tuning: {:?}", cfg.engine);
-    }
     let _ = writeln!(
         out,
         "- loop guards: {}",

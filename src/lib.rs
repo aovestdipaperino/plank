@@ -138,7 +138,6 @@ pub mod stderrline;
 #[cfg(windows)]
 #[path = "stderrline_windows.rs"]
 pub mod stderrline;
-pub mod steervec;
 pub mod suggest;
 pub mod sysprompt;
 pub mod tasks;

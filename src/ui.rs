@@ -2920,10 +2920,6 @@ struct Agent<'a> {
     /// The GPU-yield cycle's reopen factory and any reopen still owed
     /// (`gpuyield`).
     gpu_yield: GpuYield,
-    /// The direction a `/steer` switched to on the live engine, which `cfg`
-    /// (fixed at launch) no longer names. A GPU-yield reopen comes back on
-    /// the launch direction and re-applies this one.
-    steer_switch: Option<SteerSwitched>,
 }
 
 /// A parent set aside by [`Agent::run_sidechain_on`]: its engine and the
@@ -4728,14 +4724,6 @@ impl Agent<'_> {
         )?;
         engine.set_trusted_system_prefix(self.trusted_system_len);
         engine.set_think_mode(self.think);
-        // The factory reopens on the launch direction. Before the snapshot is
-        // restored, so the KV it brings back keys under the direction it was
-        // built with.
-        if let Some(switched) = &self.steer_switch
-            && let Err(e) = engine.set_steering_direction(&switched.file, switched.ffn)
-        {
-            crate::engine::kv_debug(|| format!("gpu yield: steering not re-applied: {e}"));
-        }
         let current = self
             .slot_mut(slot)
             .ok_or_else(|| "the model's engine slot is gone".to_owned())?;
@@ -8481,13 +8469,6 @@ impl Agent<'_> {
             },
             "/mtp" => println!("{}", self.mtp_command(arg)),
             "/temp" => println!("{}", self.temp_command(arg)),
-            "/steer" => {
-                let steered = self.steer(arg);
-                println!("{}", steered.message);
-                if steered.restart {
-                    return Ok(false);
-                }
-            }
             "/loopguard" | "/lg" => println!("{}", loopguard_command(arg)),
             "/mc" => println!("{}", microcompact_command(arg)),
             "/hints" => println!("{}", hints_command(arg)),
@@ -10815,175 +10796,6 @@ the original is frozen and listed in /tree"
         }
     }
 
-    /// `/temp [0..100]` — set the sampling temperature, reporting it with no
-    /// argument.
-    ///
-    /// Refused while `/mtp` is on rather than silently disabling
-    /// speculation: any temperature above 0 turns the draft gate off, so the
-    /// obliging reading of `/temp 0.6` would be "quietly stop doing the thing
-    /// the footer still claims". The user is told which switch to throw first.
-    /// `/steer [name] [scale]` — report, retarget, or switch directional
-    /// steering. See [`plan_steer`] for how the arguments are read.
-    ///
-    /// The FFN scale and the direction both move at runtime; only the
-    /// attention scale is fixed when the engine loads. Choosing another
-    /// direction swaps the vector into the live engine
-    /// (`Engine::set_steering_direction`). An engine that cannot do that live
-    /// gets the old path instead: the session is saved and plank restarts on
-    /// the direction (`profileedit::SteerSwitch`), as `/engines` does, and
-    /// `restart` tells the front end to quit for that.
-    ///
-    /// A live scale change invalidates the cached KV in the one way the
-    /// fingerprint cannot express. The live prefix keeps the activations the
-    /// *old* scale produced, the suffix gets the new one, and `kv_variant` now
-    /// reports the new one for the whole thing — so the ladder's rungs, which
-    /// claim to describe a prefix at a single setting, are dropped here. The
-    /// live session is left alone: the C changes the scale without rebuilding
-    /// the KV on purpose, and re-prefilling a long transcript to make a slider
-    /// consistent would cost more than the inconsistency does. A live
-    /// direction switch drops the rungs for the same reason.
-    fn steer(&mut self, arg: &str) -> Steered {
-        let say = |message: String| Steered {
-            message,
-            restart: false,
-        };
-        let available = match self.steer_directions() {
-            Ok(names) => names,
-            Err(e) => return say(e),
-        };
-        let live = self.engine.steering_ffn();
-        let loaded = self.steer_name().filter(|_| live.is_some());
-        match plan_steer(arg, loaded, live, &available) {
-            SteerPlan::Say(message) => say(message),
-            SteerPlan::Live(scale) => say(self.set_live_steering(scale)),
-            SteerPlan::Switch { name, ffn } => match self.steer_file(&name) {
-                Ok(file) => self.switch_steering(name, file, ffn),
-                Err(e) => say(format!("/steer: {e}")),
-            },
-        }
-    }
-
-    /// Switches the live engine to direction `name`, decoded into `file`, at
-    /// FFN scale `ffn`; restarts on it when the engine cannot switch live.
-    fn switch_steering(&mut self, name: String, file: std::path::PathBuf, ffn: f32) -> Steered {
-        if let Err(e) = self.engine.set_steering_direction(&file, ffn) {
-            crate::engine::kv_debug(|| format!("/steer live switch refused: {e}"));
-            return self.restart_on_steering(&name, ffn);
-        }
-        let message =
-            format!("steering `{name}` at ffn {ffn} (applies to new tokens; rungs dropped)");
-        self.steer_switch = Some(SteerSwitched { name, file, ffn });
-        publish_steering(self.cfg, self.steer_name(), self.engine.steering_ffn());
-        self.discard_ladder();
-        Steered {
-            message,
-            restart: false,
-        }
-    }
-
-    /// The name of the direction the engine holds: the last live switch, else
-    /// the one plank launched on.
-    fn steer_name(&self) -> Option<&str> {
-        self.steer_switch.as_ref().map(|s| s.name.as_str()).or(self
-            .cfg
-            .engine
-            .dir_steering
-            .as_deref())
-    }
-
-    /// Decodes direction `name` for the loaded model into its vector file.
-    fn steer_file(&self, name: &str) -> Result<std::path::PathBuf, String> {
-        let model = self
-            .cfg
-            .model_path
-            .as_deref()
-            .ok_or_else(|| "no local model to steer".to_owned())?;
-        let engine = self
-            .cfg
-            .selection
-            .as_ref()
-            .and_then(|s| s.id)
-            .map(crate::manifest::EngineId::as_str);
-        crate::steervec::materialize(&crate::steervec::model_keys(engine, model), name)
-    }
-
-    /// Saves the session and asks the front end to restart plank steering
-    /// along `name`, for an engine that cannot switch direction live.
-    fn restart_on_steering(&mut self, name: &str, ffn: f32) -> Steered {
-        match self.save_session() {
-            Ok(id) => {
-                crate::profileedit::request_restart(crate::profileedit::Restart {
-                    session: id,
-                    cwd: self.tool_ctx.cwd.clone(),
-                    pick_engine: false,
-                    steering: Some(crate::profileedit::SteerSwitch {
-                        name: name.to_owned(),
-                        ffn,
-                    }),
-                });
-                Steered {
-                    message: format!(
-                        "steering: restarting on direction `{name}` (ffn {ffn}); \
-                             the session resumes once the model has reloaded"
-                    ),
-                    restart: true,
-                }
-            }
-            Err(e) => Steered {
-                message: format!(
-                    "/steer: switching direction needs a restart, and the session \
-                     could not be saved: {e}"
-                ),
-                restart: false,
-            },
-        }
-    }
-
-    /// [`Self::steer`]'s message alone, for tests that never switch.
-    #[cfg(test)]
-    fn steer_command(&mut self, arg: &str) -> String {
-        self.steer(arg).message
-    }
-
-    /// The directions `vectors.json` holds for the loaded model; none for a
-    /// remote or provider run, which has no local model to steer.
-    fn steer_directions(&self) -> Result<Vec<String>, String> {
-        if self.cfg.remote_url.is_some() || self.cfg.provider.is_some() {
-            return Ok(Vec::new());
-        }
-        let Some(model) = self.cfg.model_path.as_deref() else {
-            return Ok(Vec::new());
-        };
-        let engine = self
-            .cfg
-            .selection
-            .as_ref()
-            .and_then(|s| s.id)
-            .map(crate::manifest::EngineId::as_str);
-        crate::steervec::directions(&crate::steervec::model_keys(engine, model))
-    }
-
-    /// Retargets the loaded direction's FFN scale on the live session.
-    fn set_live_steering(&mut self, scale: f32) -> String {
-        let Some(current) = self.engine.steering_ffn() else {
-            return "steering: no direction is loaded".to_owned();
-        };
-        // Exact identity on purpose — see `ds4engine::same_scale`: this value
-        // keys the KV, so a tolerance here would call two different caches one.
-        if scale.to_bits() == current.to_bits() {
-            return format!("steering ffn already {scale}");
-        }
-        if let Err(e) = self.engine.set_steering_ffn(scale) {
-            return format!("/steer: {e}");
-        }
-        if let Some(switched) = &mut self.steer_switch {
-            switched.ffn = scale;
-        }
-        publish_steering(self.cfg, self.steer_name(), self.engine.steering_ffn());
-        self.discard_ladder();
-        format!("steering ffn {scale} (applies to new tokens; rungs dropped)")
-    }
-
     /// Applies what a mid-turn `/temp`, `/power` or `/debug` left in
     /// `PENDING_LIVE`. Called where each pass starts, so the change lands on
     /// the next generation, and ahead of every slash command, so an idle
@@ -11005,6 +10817,13 @@ the original is frozen and listed in /tree"
         }
     }
 
+    /// `/temp [0..100]` — set the sampling temperature, reporting it with no
+    /// argument.
+    ///
+    /// Refused while `/mtp` is on rather than silently disabling
+    /// speculation: any temperature above 0 turns the draft gate off, so the
+    /// obliging reading of `/temp 0.6` would be "quietly stop doing the thing
+    /// the footer still claims". The user is told which switch to throw first.
     fn temp_command(&mut self, arg: &str) -> String {
         let arg = arg.trim();
         if arg.is_empty() {
@@ -15816,22 +15635,14 @@ impl Agent<'_> {
     }
 
     fn kv_tiers_for(&self, model: &str) -> Vec<crate::kvtier::TierSpec> {
-        // Asked of the engine per plan, not cached: `/steer` changes it
-        // mid-session, and the next walk must key on the edit in force now.
-        let variant = self.engine.kv_variant();
         // Trimmed as the turn sees it: a turn rebuilds its tokens from the
         // rendered transcript, whose `parse_sections` trims every section, so a
         // prompt ending in a newline (a profile's, whose last paragraph is the
         // commit-trailer note) would warm one token the turn does not have and
         // throw the whole restored prefix away on the first prompt.
         let system = self.system.trim_end();
-        let fp1 = crate::kvtier::system_fingerprint(
-            model,
-            system,
-            self.think,
-            self.trusted_system_len,
-            &variant,
-        );
+        let fp1 =
+            crate::kvtier::system_fingerprint(model, system, self.think, self.trusted_system_len);
         let local_names = crate::tools::mcp::local_server_names(None);
         let local_defs = crate::tools::mcp::local_tool_defs(&self.tool_ctx.mcp, &local_names);
         let local_material = crate::kvtier::tool_defs_material(&local_defs);
@@ -15840,13 +15651,7 @@ impl Agent<'_> {
         // alone so a changed tool set re-prefills the tail and nothing above it.
         let base_fp = self.engine.splits_system_tail().then(|| {
             let trusted = &system[..crate::kvtier::trusted_cut(system, self.trusted_system_len)];
-            crate::kvtier::system_fingerprint(
-                model,
-                trusted,
-                self.think,
-                self.trusted_system_len,
-                &variant,
-            )
+            crate::kvtier::system_fingerprint(model, trusted, self.think, self.trusted_system_len)
         });
         crate::kvtier::plan_with_hooks(
             &fp1,
@@ -19402,13 +19207,6 @@ impl Agent<'_> {
             },
             "/mtp" => log.push_plain(self.mtp_command(arg)),
             "/temp" => log.push_plain(self.temp_command(arg)),
-            "/steer" => {
-                let steered = self.steer(arg);
-                log.push_plain(steered.message);
-                if steered.restart {
-                    return false;
-                }
-            }
             "/loopguard" | "/lg" => log.push_plain(loopguard_command(arg)),
             "/mc" => log.push_plain(microcompact_command(arg)),
             "/hints" => log.push_plain(hints_command(arg)),
@@ -19554,7 +19352,6 @@ impl Agent<'_> {
                         session: id,
                         cwd: self.tool_ctx.cwd.clone(),
                         pick_engine: true,
-                        steering: None,
                     });
                     return false;
                 }
@@ -20026,7 +19823,6 @@ impl Agent<'_> {
                     session: id,
                     cwd: self.tool_ctx.cwd.clone(),
                     pick_engine: false,
-                    steering: None,
                 });
                 false
             }
@@ -20734,190 +20530,6 @@ fn await_yes_default() -> Result<bool, String> {
     }
 }
 
-/// `/mc [on|off]` changes only the live micro-compaction setting, not disk
-/// preferences or full summarization. All micro-compaction gates read it live.
-/// What `/steer` printed, and whether it asked the front end to quit so plank
-/// can restart on another direction.
-#[derive(Debug)]
-struct Steered {
-    message: String,
-    restart: bool,
-}
-
-/// A direction `/steer` swapped into the live engine ([`Agent::steer_switch`]).
-struct SteerSwitched {
-    /// Its name in `vectors.json`.
-    name: String,
-    /// The vector file it was decoded into.
-    file: std::path::PathBuf,
-    /// Its FFN scale, kept current by later `/steer` scale changes.
-    ffn: f32,
-}
-
-/// What a `/steer` argument asks for.
-#[derive(Debug, PartialEq)]
-enum SteerPlan {
-    /// Only report or refuse.
-    Say(String),
-    /// Retarget the loaded direction's FFN scale on the live session.
-    Live(f32),
-    /// Steer along `name` at FFN scale `ffn` instead of the loaded direction.
-    Switch { name: String, ffn: f32 },
-}
-
-/// Reads a `/steer` argument against the steering in force.
-///
-/// `loaded` is the name of the direction the engine holds (`None` when it
-/// holds none), `live` its FFN scale (`None` when no vector is loaded), and
-/// `available` the names `vectors.json` lists for this model.
-///
-/// - no argument reports the steering in force and what else is available;
-/// - `<scale>` retargets the loaded direction, or loads the model's only
-///   direction at that scale. When the model has more than one direction the
-///   scale alone is ambiguous, so a name is required;
-/// - `<name> [scale]` retargets that direction when it is the loaded one, and
-///   otherwise switches to it (at `scale`, or 1 when omitted).
-fn plan_steer(
-    arg: &str,
-    loaded: Option<&str>,
-    live: Option<f32>,
-    available: &[String],
-) -> SteerPlan {
-    let words: Vec<&str> = arg.split_whitespace().collect();
-    // The bare `/steer` listing: what is in force, then every direction the
-    // model has, the loaded one starred, so the names to type are on screen.
-    let listing = || {
-        let mut out = match (loaded, live) {
-            (Some(name), Some(0.0)) => format!("steering: off (`{name}` loaded)"),
-            (Some(name), Some(ffn)) => format!("steering: `{name}` at ffn {ffn}"),
-            (None, Some(ffn)) => format!("steering: ffn {ffn}"),
-            _ => "steering: off".to_owned(),
-        };
-        out.push_str("\ndirections for this model:");
-        for name in available {
-            let here = loaded == Some(name.as_str()) && live.is_some();
-            out.push_str(if here { "\n  * " } else { "\n    " });
-            out.push_str(name);
-        }
-        if let (Some(name), Some(_)) = (loaded, live)
-            && !available.iter().any(|a| a == name)
-        {
-            out.push_str("\n  * ");
-            out.push_str(name);
-            out.push_str(" (no longer in vectors.json)");
-        }
-        out.push_str("\n/steer <name> [scale] switches; /steer [name] <scale> retargets");
-        out
-    };
-    let none_stored = || {
-        format!(
-            "steering: unavailable — no directions for this model in {} \
-             (build one with `pt vectorize … -n NAME`)",
-            crate::steervec::store_path().display()
-        )
-    };
-    let unknown = |name: &str| {
-        SteerPlan::Say(if available.is_empty() {
-            format!("/steer: no direction `{name}`; {}", none_stored())
-        } else {
-            format!(
-                "/steer: no direction `{name}` for this model; it has: {}",
-                available.join(", ")
-            )
-        })
-    };
-    let is_known = |name: &str| available.iter().any(|a| a == name) || loaded == Some(name);
-    let to = |name: &str, scale: f32| {
-        if loaded == Some(name) && live.is_some() {
-            SteerPlan::Live(scale)
-        } else if scale == 0.0 {
-            // An inert scale loads nothing, so there is nothing to restart for.
-            SteerPlan::Say(format!(
-                "steering `{name}` at 0 is no steering; nothing to do"
-            ))
-        } else {
-            SteerPlan::Switch {
-                name: name.to_owned(),
-                ffn: scale,
-            }
-        }
-    };
-    match words.as_slice() {
-        [] if !available.is_empty() => SteerPlan::Say(listing()),
-        [] => SteerPlan::Say(match (loaded, live) {
-            (Some(name), Some(ffn)) => format!("steering `{name}` ffn: {ffn}"),
-            (None, Some(ffn)) => format!("steering ffn: {ffn}"),
-            _ => none_stored(),
-        }),
-        [word] if looks_numeric(word) => match parse_steer_scale(word) {
-            Err(e) => SteerPlan::Say(e),
-            Ok(_) if available.len() > 1 => SteerPlan::Say(format!(
-                "/steer: this model has {} directions ({}); name one: /steer <name> <scale>",
-                available.len(),
-                available.join(", ")
-            )),
-            Ok(scale) if live.is_some() => SteerPlan::Live(scale),
-            Ok(scale) => available
-                .first()
-                .map_or_else(|| SteerPlan::Say(none_stored()), |only| to(only, scale)),
-        },
-        [name] | [name, _] if !is_known(name) => unknown(name),
-        // Loaded at zero (preloaded at launch, or turned down): naming it is
-        // asking for it, at the scale a fresh switch would use.
-        [name] if loaded == Some(*name) && live == Some(0.0) => SteerPlan::Live(1.0),
-        [name] if loaded == Some(*name) && live.is_some() => SteerPlan::Say(format!(
-            "steering `{name}` is already loaded; /steer {name} <scale> retargets it"
-        )),
-        [name] => to(name, 1.0),
-        [name, word] => match parse_steer_scale(word) {
-            Ok(scale) => to(name, scale),
-            Err(e) => SteerPlan::Say(e),
-        },
-        _ => SteerPlan::Say("usage: /steer [name] [-100..100]".to_owned()),
-    }
-}
-
-/// Publishes the steering in force to the footer: the loaded direction's
-/// `emoji` from `vectors.json` (else its name) and `ffn`, or nothing when the
-/// engine has no vector.
-fn publish_steering(cfg: &AgentConfig, name: Option<&str>, ffn: Option<f32>) {
-    let steering = ffn.zip(name).map(|(ffn, name)| {
-        let engine = cfg
-            .selection
-            .as_ref()
-            .and_then(|s| s.id)
-            .map(crate::manifest::EngineId::as_str);
-        let mark = cfg
-            .model_path
-            .as_deref()
-            .and_then(|model| {
-                crate::steervec::emoji(&crate::steervec::model_keys(engine, model), name)
-            })
-            .unwrap_or_else(|| name.to_owned());
-        (mark, ffn)
-    });
-    crate::status::set_steering(steering);
-}
-
-/// Whether a `/steer` word is meant as a scale rather than a direction name:
-/// it starts like a number.
-fn looks_numeric(word: &str) -> bool {
-    word.strip_prefix(['-', '+'])
-        .unwrap_or(word)
-        .starts_with(|c: char| c.is_ascii_digit() || c == '.')
-}
-
-/// Parses a steering scale in -100..100. `-0` collapses to `0`, so one
-/// spelling reaches the KV key and the echoed message.
-fn parse_steer_scale(word: &str) -> Result<f32, String> {
-    match word.parse::<f32>() {
-        Ok(scale) if scale.is_finite() && (-100.0..=100.0).contains(&scale) => {
-            Ok(if scale == 0.0 { 0.0 } else { scale })
-        }
-        _ => Err(format!("/steer: expected a number -100..100, got `{word}`")),
-    }
-}
-
 /// `/hints [on|off]`: shows or records the run's programming-hints wish
 /// ([`crate::hints`]), which reaches the model at the next turn boundary.
 fn hints_command(arg: &str) -> String {
@@ -20945,6 +20557,8 @@ fn microcompact_note(cleared: usize, bytes: usize) -> String {
     )
 }
 
+/// `/mc [on|off]` changes only the live micro-compaction setting, not disk
+/// preferences or full summarization. All micro-compaction gates read it live.
 fn microcompact_command(arg: &str) -> String {
     let (want, reply) = microcompact_reply(arg, crate::settings::active().context.microcompact);
     if let Some(want) = want {
@@ -23052,11 +22666,6 @@ fn new_agent(
     // between the key and the tokens rather than between two keys.
     engine.set_think_mode(cfg.generation.think_mode);
     crate::status::set_local_power(cfg.power_percent);
-    publish_steering(
-        cfg,
-        cfg.engine.dir_steering.as_deref(),
-        engine.steering_ffn(),
-    );
     // Which model this local engine is, for the footer's origin label. Taken
     // from the dialect already resolved above, so the tag can never disagree
     // with the syntax the parser is using.
@@ -23194,7 +22803,6 @@ fn new_agent(
         warm_note: None,
         parked_engines: Vec::new(),
         gpu_yield: GpuYield::new(reopen),
-        steer_switch: None,
     };
     // Speculation may have fallen away since the flags were parsed, and the 0
     // `config::finalize` pinned for it then has nothing left to serve.
@@ -26877,12 +26485,6 @@ mod tests {
         /// Scripted answer for `kv_reuse_probe`, so a test can stage the
         /// "prompt diverges behind the live KV end" shape without a model.
         kv_probe: Option<crate::engine::KvReuse>,
-        /// FFN steering scale when a vector is "loaded"; `None` is an engine
-        /// that has none, which is what `/steer` must refuse against.
-        steering: Option<f32>,
-        /// Makes `set_steering_ffn` fail, as the C does on a distributed
-        /// session.
-        steering_refuses: bool,
         /// Overrides the reported context size, so tests can stand on either
         /// side of `THINK_MAX_MIN_CONTEXT`. `None` reports the usual `100_000`.
         ctx_override: Option<i32>,
@@ -26999,34 +26601,6 @@ mod tests {
         }
         fn spec_capable(&self) -> bool {
             self.spec
-        }
-        fn steering_ffn(&self) -> Option<f32> {
-            self.steering
-        }
-        fn set_steering_ffn(&mut self, scale: f32) -> Result<(), crate::engine::EngineError> {
-            if self.steering.is_none() {
-                return Err(crate::engine::EngineError::new("no steering vector"));
-            }
-            if self.steering_refuses {
-                return Err(crate::engine::EngineError::new(
-                    "distributed sessions cannot retarget live",
-                ));
-            }
-            self.steering = Some(scale);
-            Ok(())
-        }
-        fn set_steering_direction(
-            &mut self,
-            _file: &std::path::Path,
-            ffn: f32,
-        ) -> Result<(), crate::engine::EngineError> {
-            if self.steering_refuses {
-                return Err(crate::engine::EngineError::new(
-                    "distributed sessions cannot switch live",
-                ));
-            }
-            self.steering = Some(ffn);
-            Ok(())
         }
         fn generate(
             &mut self,
@@ -27265,7 +26839,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         // The same settling the real constructor does, so a test agent over an
@@ -28084,278 +27657,6 @@ mod tests {
         )
     }
 
-    fn names(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn steer_with_several_directions_needs_a_name() {
-        let two = names(&["heretic", "terse"]);
-        let SteerPlan::Say(msg) = plan_steer("2", Some("heretic"), Some(1.0), &two) else {
-            panic!("a bare scale must not act when two directions exist");
-        };
-        assert!(
-            msg.contains("heretic, terse") && msg.contains("<name>"),
-            "{msg}"
-        );
-        // Naming the loaded one retargets it live.
-        assert_eq!(
-            plan_steer("heretic 2", Some("heretic"), Some(1.0), &two),
-            SteerPlan::Live(2.0)
-        );
-        // Naming another one switches to it, at 1 unless told otherwise.
-        assert_eq!(
-            plan_steer("terse", Some("heretic"), Some(1.0), &two),
-            SteerPlan::Switch {
-                name: "terse".into(),
-                ffn: 1.0
-            }
-        );
-        assert_eq!(
-            plan_steer("terse -0.5", Some("heretic"), Some(1.0), &two),
-            SteerPlan::Switch {
-                name: "terse".into(),
-                ffn: -0.5
-            }
-        );
-    }
-
-    #[test]
-    fn steer_with_one_direction_takes_a_bare_scale() {
-        let one = names(&["heretic"]);
-        assert_eq!(
-            plan_steer("3", Some("heretic"), Some(1.0), &one),
-            SteerPlan::Live(3.0)
-        );
-        // Nothing loaded yet: the only direction is loaded at that scale.
-        assert_eq!(
-            plan_steer("3", None, None, &one),
-            SteerPlan::Switch {
-                name: "heretic".into(),
-                ffn: 3.0
-            }
-        );
-        // ...but an inert scale has nothing to load.
-        assert!(matches!(
-            plan_steer("0", None, None, &one),
-            SteerPlan::Say(_)
-        ));
-    }
-
-    #[test]
-    fn a_direction_preloaded_at_zero_steers_live() {
-        let one = names(&["heretic"]);
-        let two = names(&["heretic", "terse"]);
-        assert_eq!(
-            plan_steer("2", Some("heretic"), Some(0.0), &one),
-            SteerPlan::Live(2.0)
-        );
-        assert_eq!(
-            plan_steer("heretic", Some("heretic"), Some(0.0), &two),
-            SteerPlan::Live(1.0)
-        );
-        // Another direction is a switch.
-        assert!(matches!(
-            plan_steer("terse 2", Some("heretic"), Some(0.0), &two),
-            SteerPlan::Switch { .. }
-        ));
-        let SteerPlan::Say(msg) = plan_steer("", Some("heretic"), Some(0.0), &two) else {
-            panic!("a report");
-        };
-        assert!(msg.starts_with("steering: off (`heretic` loaded)"), "{msg}");
-    }
-
-    #[test]
-    fn steer_reports_the_direction_and_what_else_there_is() {
-        let two = names(&["heretic", "terse"]);
-        let SteerPlan::Say(msg) = plan_steer("", Some("heretic"), Some(5.0), &two) else {
-            panic!("a report");
-        };
-        assert_eq!(
-            msg,
-            "steering: `heretic` at ffn 5\n\
-             directions for this model:\n  * heretic\n    terse\n\
-             /steer <name> [scale] switches; /steer [name] <scale> retargets"
-        );
-        let SteerPlan::Say(msg) = plan_steer("", None, None, &two) else {
-            panic!("a report");
-        };
-        assert!(
-            msg.starts_with("steering: off\ndirections for this model:"),
-            "{msg}"
-        );
-        assert!(
-            msg.contains("\n    heretic\n    terse"),
-            "nothing starred: {msg}"
-        );
-        let SteerPlan::Say(msg) = plan_steer("bogus 2", None, None, &two) else {
-            panic!("a refusal");
-        };
-        assert!(
-            msg.contains("no direction `bogus`") && msg.contains("terse"),
-            "{msg}"
-        );
-        let SteerPlan::Say(msg) = plan_steer("heretic", Some("heretic"), Some(5.0), &two) else {
-            panic!("already loaded");
-        };
-        assert!(msg.contains("already loaded"), "{msg}");
-    }
-
-    fn steering_agent<'a>(
-        dir: &std::path::Path,
-        cfg: &'a crate::config::AgentConfig,
-        loaded: Option<f32>,
-    ) -> Agent<'a> {
-        test_agent(
-            dir,
-            ScriptedEngine {
-                steering: loaded,
-                ..ScriptedEngine::default()
-            },
-            cfg,
-        )
-    }
-
-    #[test]
-    fn switching_direction_goes_live_and_drops_the_ladder() {
-        // The C swaps the vector into the running engine, so a switch is a
-        // scale change's sibling: no restart, and the rungs go because the
-        // prefix they describe was built along the old direction.
-        let dir = scratch_dir("steer-switch");
-        let mut cfg = test_cfg();
-        cfg.engine.dir_steering = Some("heretic".into());
-        let mut agent = steering_agent(&dir, &cfg, Some(1.0));
-        seed_ladder(&mut agent, 2);
-
-        let steered = agent.switch_steering("terse".into(), dir.join("terse.f32"), 2.0);
-        assert!(!steered.restart, "{}", steered.message);
-        assert_eq!(
-            steered.message,
-            "steering `terse` at ffn 2 (applies to new tokens; rungs dropped)"
-        );
-        assert_eq!(agent.steer_name(), Some("terse"));
-        assert_eq!(agent.engine.steering_ffn(), Some(2.0));
-        assert_eq!(
-            agent.ladder.rungs().len(),
-            0,
-            "a switch must not leave rungs behind"
-        );
-
-        // A later scale change is remembered with the switch, which is what a
-        // GPU-yield reopen re-applies.
-        agent.steer_command("terse 3");
-        assert_eq!(agent.steer_switch.as_ref().map(|s| s.ffn), Some(3.0));
-    }
-
-    #[test]
-    fn steer_reports_and_sets_the_scale() {
-        let dir = scratch_dir("steer-set");
-        let cfg = test_cfg();
-        let mut agent = steering_agent(&dir, &cfg, Some(1.0));
-
-        assert_eq!(agent.steer_command(""), "steering ffn: 1");
-        let msg = agent.steer_command("2");
-        assert!(msg.starts_with("steering ffn 2"), "{msg}");
-        assert_eq!(agent.steer_command(""), "steering ffn: 2");
-        // A no-op change says so rather than dropping the ladder for nothing.
-        assert_eq!(agent.steer_command("2"), "steering ffn already 2");
-        // Negative scales are the amplifying half of the range and must pass.
-        assert!(agent.steer_command("-1.5").starts_with("steering ffn -1.5"));
-    }
-
-    #[test]
-    fn steer_without_a_vector_says_so_instead_of_pretending() {
-        let dir = scratch_dir("steer-none");
-        let cfg = test_cfg();
-        let mut agent = steering_agent(&dir, &cfg, None);
-        // The scale alone means nothing without a direction to scale, so this
-        // must not report a number — a `0` here would read as "loaded, inert".
-        let msg = agent.steer_command("1");
-        assert!(msg.contains("unavailable"), "{msg}");
-        assert!(msg.contains("pt vectorize"), "says how to get one: {msg}");
-        assert!(agent.steer_command("").contains("unavailable"));
-    }
-
-    #[test]
-    fn steer_rejects_junk_and_out_of_range_scales() {
-        let dir = scratch_dir("steer-range");
-        let cfg = test_cfg();
-        let mut agent = steering_agent(&dir, &cfg, Some(1.0));
-        for bad in ["101", "-101", "1e3", ".", "-"] {
-            let msg = agent.steer_command(bad);
-            assert!(
-                msg.contains("expected a number") || msg.contains("no direction"),
-                "{bad} should be refused, got {msg}"
-            );
-        }
-        // A word that is not a number is a direction name, and this model has
-        // none of that name.
-        for name in ["hot", "nan", "inf"] {
-            let msg = agent.steer_command(name);
-            assert!(msg.contains("no direction"), "{name}: {msg}");
-        }
-        // Refused input leaves the setting alone.
-        assert_eq!(agent.steer_command(""), "steering ffn: 1");
-    }
-
-    #[test]
-    fn a_refused_steering_change_keeps_the_old_scale() {
-        let dir = scratch_dir("steer-refused");
-        let cfg = test_cfg();
-        let mut agent = test_agent(
-            &dir,
-            ScriptedEngine {
-                steering: Some(1.0),
-                steering_refuses: true,
-                ..ScriptedEngine::default()
-            },
-            &cfg,
-        );
-        let msg = agent.steer_command("2");
-        assert!(msg.starts_with("/steer:"), "{msg}");
-        // The engine kept 1.0, so the KV key must keep describing 1.0 too.
-        assert_eq!(agent.steer_command(""), "steering ffn: 1");
-    }
-
-    #[test]
-    fn changing_the_steering_scale_drops_the_ladder() {
-        // The rungs claim to describe a prefix prefilled at one setting. After
-        // a change they describe activations no current setting produces, and
-        // `kv_variant` now reports the new scale for all of it — so they have
-        // to go, exactly as a rollback's do.
-        let dir = scratch_dir("steer-ladder");
-        let cfg = test_cfg();
-        let mut agent = steering_agent(&dir, &cfg, Some(1.0));
-        seed_ladder(&mut agent, 2);
-        assert_eq!(agent.ladder.rungs().len(), 2, "ladder seeded");
-
-        agent.steer_command("2");
-        assert_eq!(
-            agent.ladder.rungs().len(),
-            0,
-            "a steering change must not leave rungs behind"
-        );
-    }
-
-    #[test]
-    fn a_refused_or_noop_steer_keeps_the_ladder() {
-        // The flip side: dropping rungs is the expensive part, so only a change
-        // that actually took effect pays it.
-        let dir = scratch_dir("steer-ladder-keep");
-        let cfg = test_cfg();
-        let mut agent = steering_agent(&dir, &cfg, Some(1.0));
-        seed_ladder(&mut agent, 2);
-
-        agent.steer_command("1"); // no-op
-        assert_eq!(agent.ladder.rungs().len(), 2, "a no-op kept the rungs");
-        agent.steer_command("nonsense"); // rejected
-        assert_eq!(
-            agent.ladder.rungs().len(),
-            2,
-            "a rejected scale kept the rungs"
-        );
-    }
-
     #[test]
     fn mtp_off_restores_the_temperature_it_was_turned_on_at() {
         // `/mtp` and `/temp` publish to the footer's process-global slots,
@@ -29047,7 +28348,6 @@ mod tests {
             folder_context: false,
             agents_md: false,
             recommended_model: None,
-            steering: None,
             grids: std::collections::BTreeMap::new(),
             verbs: None,
             prefix: None,
@@ -34413,7 +33713,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
 
@@ -34553,7 +33852,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
 
@@ -34685,7 +33983,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
 
@@ -36279,7 +35576,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("go"));
@@ -36644,7 +35940,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("go"));
@@ -36766,7 +36061,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("go"));
@@ -36877,7 +36171,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("go"));
@@ -37009,7 +36302,6 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("kv payload flow"));
@@ -39730,7 +39022,6 @@ or the user's next message aborts before its first token"
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("please count the tests"));
@@ -41306,7 +40597,6 @@ or the user's next message aborts before its first token"
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
-            steer_switch: None,
             warm_note: None,
         };
         agent.session.push(Message::user("run echo"));

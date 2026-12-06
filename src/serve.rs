@@ -381,7 +381,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-
     fn parse(raw: &str, token: Option<&str>) -> std::io::Result<Parsed> {
         read_request(
             &mut BufReader::new(Cursor::new(raw.as_bytes().to_vec())),

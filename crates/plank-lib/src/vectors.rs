@@ -11,8 +11,9 @@
 //! ]
 //! ```
 //!
-//! A vector may also carry an `emoji` (`"emoji": "📖"`), which plank shows
-//! in its status bar while that direction is steering.
+//! A vector may also carry an `emoji` (`"emoji": "📖"`), which plank showed
+//! in its status bar while a direction was steering, back when the ds4 C
+//! engine could steer.
 //!
 //! An entry's `model` is the plank engine name (`ds4vision`); a GGUF that no
 //! engine uses is listed under its file name. [`model_keys`] gives the keys a

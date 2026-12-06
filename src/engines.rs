@@ -171,6 +171,14 @@ pub fn parse(text: &str, layer: Layer, warn: &mut Vec<String>) -> Result<Catalog
     let mut engines = BTreeMap::new();
     if let Some(list) = obj.get("engines").and_then(serde_json::Value::as_object) {
         for (name, value) in list {
+            // Directional steering ran only on the removed C engine. An
+            // entry that still carries a block loads without it, with a note.
+            if value.get("steering").is_some() {
+                warn.push(format!(
+                    "engines: `{name}`: `steering` is ignored; directional steering \
+                     ran only on the removed C engine"
+                ));
+            }
             match parse_entry(name, value, layer) {
                 Ok(e) => {
                     engines.insert(name.clone(), e);
@@ -237,13 +245,6 @@ fn parse_entry(name: &str, value: &serde_json::Value, layer: Layer) -> Result<En
     }
     if !files.is_empty() && version == 0 {
         return Err("downloadable entries need a nonzero version".to_string());
-    }
-    if obj.contains_key("steering") {
-        return Err(
-            "steering moved to profiles: give the profile that recommends this engine \
-             `\"steering\": {\"direction\": NAME, \"ffn\": F}` instead"
-                .to_string(),
-        );
     }
     let e = EngineEntry {
         name: name.to_string(),
@@ -601,10 +602,6 @@ pub struct Recommendation<'a> {
     pub profile: &'a str,
     /// The engine name it recommends.
     pub engine: &'a str,
-    /// The steering the profile pairs with that engine, applied only when
-    /// the engine is the one selected (a stored direction belongs to one
-    /// model).
-    pub steering: Option<&'a crate::steervec::Steering>,
 }
 
 /// Resolves the model a run loads when a profile may recommend one, and the
@@ -1116,14 +1113,14 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_steering_block_points_at_profiles() {
+    fn an_engine_steering_block_is_ignored_with_a_note() {
         let mut w = Vec::new();
         let text = r#"{"engines":{"x":{"main":{"path":"/m"},
             "steering":{"direction":"heretic","ffn":3}}}}"#;
         let c = parse(text, Layer::Local, &mut w).unwrap();
-        assert!(c.get("x").is_none());
+        assert!(c.get("x").is_some(), "the engine itself still loads");
         assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].contains("moved to profiles"), "{}", w[0]);
+        assert!(w[0].contains("`steering` is ignored"), "{}", w[0]);
     }
 
     #[test]
@@ -1417,7 +1414,6 @@ mod tests {
     const HAL: Option<Recommendation<'static>> = Some(Recommendation {
         profile: "HAL",
         engine: "qwen",
-        steering: None,
     });
 
     fn compiled() -> Catalog {
@@ -1526,7 +1522,6 @@ mod tests {
         let rec = Some(Recommendation {
             profile: "EAP",
             engine: "mine",
-            steering: None,
         });
         let (s, notes) = choose_with_recommendation_in(&r, &c, None, rec, Choice::Default).unwrap();
         assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
@@ -1558,7 +1553,6 @@ mod tests {
         let rec = Some(Recommendation {
             profile: "HAL",
             engine: "foo",
-            steering: None,
         });
         let (s, notes) =
             choose_with_recommendation_in(&r, &compiled(), None, rec, Choice::Spec("qwen"))

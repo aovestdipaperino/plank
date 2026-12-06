@@ -2,7 +2,8 @@
 //!
 //! - [`vectors`]: named directional-steering vectors in
 //!   `~/.plank/models/vectors.json`, keyed by engine (or file) name, with the
-//!   decoding the C engine needs and the merge `pt install` performs.
+//!   decoding the removed ds4 C engine needed and the merge `pt install`
+//!   performs. plank no longer reads it; `pt` still does.
 //! - [`profiles`]: profile manifests (name, version, steering) and installing
 //!   a profile folder into `~/.plank/profiles`.
 //! - [`source`]: `repo:path` references and fetching them from a local

@@ -1339,7 +1339,7 @@ impl OutputLog {
 
     /// Pushes `text` as one log line per line. A `Line` holding a `\n` renders
     /// it as nothing — wrapping breaks only on width — so a multi-line message
-    /// pushed whole runs together (`/steer`'s listing did). One trailing
+    /// pushed whole runs together (a command's listing would). One trailing
     /// newline is dropped rather than turned into a blank line.
     fn push_split(&mut self, text: &str, style: Style) {
         let text = text.strip_suffix('\n').unwrap_or(text);
@@ -6831,24 +6831,15 @@ mod tests {
     }
 
     /// A `Line` renders an embedded `\n` as nothing, so a multi-line system
-    /// message (the bare `/steer` listing) must become one log line per line.
+    /// message (a command's listing) must become one log line per line.
     #[test]
     fn a_multi_line_system_message_keeps_its_line_breaks() {
         use super::{Line, OutputLog};
         let mut log = OutputLog::new();
-        log.push_plain("steering: off\ndirections for this model:\n    abliterated\n");
+        log.push_plain("memory: on\nentries:\n    first\n");
         log.push_dim("a\nb");
         let rows: Vec<String> = log.to_text().lines.iter().map(Line::to_string).collect();
-        assert_eq!(
-            rows,
-            vec![
-                "steering: off",
-                "directions for this model:",
-                "    abliterated",
-                "a",
-                "b"
-            ]
-        );
+        assert_eq!(rows, vec!["memory: on", "entries:", "    first", "a", "b"]);
     }
 
     /// A failed turn's error is the one log line that must not read as
