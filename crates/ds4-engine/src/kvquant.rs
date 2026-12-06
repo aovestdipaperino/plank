@@ -39,7 +39,7 @@ fn e4m3fn_value(i: u32) -> f32 {
 }
 
 /// `dsv4_e4m3fn_dequant_cpu`: the nearest E4M3FN value, ties to even.
-fn e4m3fn_dequant(x: f32) -> f32 {
+pub(crate) fn e4m3fn_dequant(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0f32 } else { 1.0 };
     let ax = x.abs().min(448.0);
     let (mut lo, mut hi) = (0u32, 126u32);
@@ -86,7 +86,7 @@ pub fn fp8_kv_quantize_row(x: &mut [f32], n_rot: usize) {
 }
 
 /// `dsv4_e2m1fn_dequant_cpu`: the nearest FP4 value, ties to even.
-fn e2m1fn_dequant(x: f32) -> f32 {
+pub(crate) fn e2m1fn_dequant(x: f32) -> f32 {
     const VALUES: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
     let sign = if x < 0.0 { -1.0f32 } else { 1.0 };
     let ax = x.abs().min(6.0);

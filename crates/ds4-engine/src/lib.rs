@@ -11,6 +11,7 @@ pub mod dense;
 pub mod engram;
 pub mod error;
 pub mod ffn;
+pub mod forward;
 pub mod gguf;
 pub mod indexer;
 pub mod kvquant;
@@ -21,6 +22,7 @@ pub mod quant;
 pub mod router;
 pub mod swa;
 pub mod tokenizer;
+pub mod v41;
 
 #[cfg(test)]
 mod testgguf;
