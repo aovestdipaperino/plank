@@ -11,12 +11,13 @@ mod qwen4_common;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use ds4_engine::qwen4::attn::{self, AttnCache};
 use ds4_engine::qwen4::gdn::{self, GdnState};
 use ds4_engine::qwen4::hc;
-use ds4_engine::qwen4::model::Mixer;
-use ds4_engine::qwen4::model::Model;
+use ds4_engine::qwen4::model::{Mixer, Model};
 use ds4_engine::qwen4::ple::{self, PleHash, PleState};
 use ds4_engine::qwen4::pool::Pool;
+use ds4_engine::qwen4::rope::{Rope, text_pos3};
 use qwen4_common::{
     Class, Rng, bits, compare, fixture, fnv1a64, q4k_path, q8_path, seeded, shared_model,
 };
@@ -263,4 +264,180 @@ fn gdn_threads_do_not_change_the_result() {
     compare("gdn state 1 vs N threads", &s1.s, &sn.s, Class::Exact);
     compare("gdn hist 1 vs N threads", &s1.hist, &sn.hist, Class::Exact);
     println!("gdn: 1 and {} threads bit-identical", pool().threads());
+}
+
+/// `pos3[t] = [t, t, t]` for `t <= pos`.
+fn text_positions(pos: usize) -> Vec<[u32; 3]> {
+    (0..=pos)
+        .map(|t| text_pos3(u32::try_from(t).expect("position fits u32")))
+        .collect()
+}
+
+fn sel_of(v: &Value, pos: usize) -> Vec<u32> {
+    if v.as_str() == Some("dense") {
+        (0..=u32::try_from(pos).expect("u32")).collect()
+    } else {
+        u32s(v)
+    }
+}
+
+#[test]
+fn select_matches_the_c() {
+    // Runs without a model: every input is in the fixture or regenerated.
+    const DI: usize = 128;
+    let rope = Rope::new(64, 1e7, 1_048_576, None);
+    for c in cases("select") {
+        let pos = usize_of(&c["pos"]);
+        let tie = c["tie"].as_str().expect("tie");
+        let mut idx_k = vec![0.0f32; (pos + 1) * DI];
+        if !c["k_seed"].is_null() {
+            let keys = seeded(u64_of(&c["k_seed"]), pos * DI, f32_of(&c["k_scale"]));
+            idx_k[..pos * DI].copy_from_slice(&keys);
+        }
+        let mut pos3 = text_positions(pos);
+        if !c["dup"].is_null() {
+            let (src, first, end) = (
+                usize_of(&c["dup"]["src"]),
+                usize_of(&c["dup"]["first"]),
+                usize_of(&c["dup"]["end"]),
+            );
+            for b in first..end {
+                idx_k.copy_within(src * 4 * DI..(src + 1) * 4 * DI, b * 4 * DI);
+            }
+        }
+        for o in c["pos3_override"].as_array().expect("pos3_override") {
+            let o = u32s(o);
+            pos3[o[0] as usize] = [o[1], o[2], o[3]];
+        }
+        idx_k[pos * DI..].copy_from_slice(&bits(&c["k_pos"]));
+        let gap = f32_of(&c["gap"]);
+        let sel = attn::select_blocks(
+            &bits(&c["qi"]),
+            &bits(&c["q_norm"]),
+            &bits(&c["k_norm"]),
+            &idx_k,
+            &pos3,
+            pos,
+            &rope,
+            1.0e-6,
+            2048,
+        );
+        let want = u32s(&c["sel"]);
+        if !cfg!(target_os = "macos") && gap == 0.0 {
+            // A 1-ulp rope difference off macOS could reorder a near-tie.
+            println!("select pos {pos} {tie}: gap 0, not asserted off macOS");
+            continue;
+        }
+        assert_eq!(sel, want, "select pos {pos} tie {tie}");
+        println!(
+            "select pos {pos} {tie}: {} indices exact, gap {gap:e}",
+            sel.len()
+        );
+    }
+}
+
+/// An attention case's cache before the step, regenerated from its seed.
+fn attn_cache(cfg: &ds4_engine::qwen4::Config, c: &Value) -> AttnCache {
+    let pos = usize_of(&c["pos"]);
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let scale = f32_of(&c["hist_scale"]);
+    let mut r = Rng::new(u64_of(&c["hist_seed"]));
+    let k = r.fill(pos * kv_dim, scale);
+    let v = r.fill(pos * kv_dim, scale);
+    let idx_k = r.fill(pos * cfg.idx_head_dim, scale);
+    AttnCache { k, v, idx_k }
+}
+
+/// One attention step of case `c` on `pool`: the output and the cache.
+fn attn_run(m: &Model, pool: &Pool, c: &Value) -> (Vec<f32>, AttnCache) {
+    let cfg = m.config();
+    let il = usize_of(&c["layer"]);
+    let Mixer::Attn(w) = &m.layer(il).mixer else {
+        panic!("layer {il} is not attention");
+    };
+    let pos = usize_of(&c["pos"]);
+    let rope = Rope::from_config(cfg, None);
+    let mut cache = attn_cache(cfg, c);
+    assert_eq!(cache.len(), pos);
+    let x = seeded(u64_of(&c["x_seed"]), cfg.n_embd, f32_of(&c["x_scale"]));
+    let mut out = vec![0.0f32; cfg.n_embd];
+    attn::step(
+        m,
+        pool,
+        w,
+        cfg,
+        &rope,
+        &mut cache,
+        &text_positions(pos),
+        &x,
+        &mut out,
+    )
+    .expect("attention");
+    assert_eq!(cache.len(), pos + 1);
+    (out, cache)
+}
+
+#[test]
+fn attention_matches_the_c() {
+    for c in cases("attn") {
+        let Some(m) = model_for(c, "attention_matches_the_c") else {
+            continue;
+        };
+        let cfg = m.config();
+        let (il, pos) = (usize_of(&c["layer"]), usize_of(&c["pos"]));
+        let Mixer::Attn(w) = &m.layer(il).mixer else {
+            panic!("layer {il} is not attention");
+        };
+        let name = format!("attention layer {il} pos {pos}");
+        let x = seeded(u64_of(&c["x_seed"]), cfg.n_embd, f32_of(&c["x_scale"]));
+        let idx_q = m.rows(&w.idx_q).expect("indexer q");
+        let qi: Vec<f32> = (0..idx_q.rows).map(|r| idx_q.dot(r, &x)).collect();
+        compare(&format!("{name} qi"), &qi, &bits(&c["qi"]), Class::Exact);
+        let (out, cache) = attn_run(m, pool(), c);
+        let sel = attn::select_blocks(
+            &qi,
+            &m.f32s(&w.idx_q_norm).expect("q norm"),
+            &m.f32s(&w.idx_k_norm).expect("k norm"),
+            &cache.idx_k,
+            &text_positions(pos),
+            pos,
+            &Rope::from_config(cfg, None),
+            cfg.rms_eps,
+            cfg.idx_top_k,
+        );
+        assert_eq!(sel, sel_of(&c["sel"], pos), "{name}: selection");
+        let rep = compare(&format!("{name} out"), &out, &bits(&c["out"]), Class::Libm);
+        println!(
+            "{name}: qi exact, {} selected, out {:.4} bit-identical",
+            sel.len(),
+            rep.fraction()
+        );
+    }
+}
+
+#[test]
+fn attention_threads_do_not_change_the_result() {
+    let one = Pool::new(1);
+    for c in cases("attn") {
+        let pos = usize_of(&c["pos"]);
+        if c["layer"] != 3 || (pos != 2051 && pos != 2054) {
+            continue;
+        }
+        let Some(m) = model_for(c, "attention_threads_do_not_change_the_result") else {
+            return;
+        };
+        let (o1, c1) = attn_run(m, &one, c);
+        let (on, cn) = attn_run(m, pool(), c);
+        compare(
+            &format!("attention pos {pos} 1 vs N threads"),
+            &o1,
+            &on,
+            Class::Exact,
+        );
+        assert_eq!(c1, cn, "attention pos {pos}: cache 1 vs N threads");
+        println!(
+            "attention pos {pos}: 1 and {} threads bit-identical",
+            pool().threads()
+        );
+    }
 }
