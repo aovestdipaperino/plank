@@ -2,8 +2,29 @@
 // SPDX-License-Identifier: MIT
 
 //! The Qwen4 session (M3): a backend seam ([`Stepper`]), the CPU backend
-//! ([`CpuStepper`]) over M2's forward pass with the f16 cache, and the
-//! checkpoint retention rule ([`evict_index`]).
+//! ([`CpuStepper`]) over M2's forward pass with the f16 cache, the
+//! checkpoint retention rule ([`evict_index`]), and [`Session`]: the span
+//! log, recurrent checkpoints, exact truncation by replay, and snapshots in
+//! the C payload layout ([`payload`]).
+//!
+//! plank's `Qwen4Session: NativeSession` (M5, `src/qwen4engine.rs`) wraps a
+//! `Session` one for one; `native_engine_call_sequence` checks the calls
+//! `NativeEngine::generate` makes against it:
+//!
+//! | `NativeSession` | `Session` | note |
+//! |---|---|---|
+//! | `tokens()` | `tokens()` | |
+//! | `ctx()` | `ctx()` | |
+//! | `reusable(n)` | `reusable(n)` | `min(n, len)` |
+//! | `truncate(n) -> usize` | `truncate(n)` | on `Err`: log through `kv_debug`, return `tokens().len()` (0: the session emptied itself) |
+//! | `prefill(toks, interrupt)` | `prefill(toks, interrupt)` | errors mapped with `EngineError::new(format!("qwen4: {e}"))` |
+//! | `step(tok)` | `step(tok)` | |
+//! | `step_greedy(tok)` | `step_greedy(tok).map(Some)` | |
+//! | `snapshot()` / `restore(b)` | `snapshot()` / `restore(b)` | |
+//! | `supports_spec`, `spec_*` | defaults | M7 |
+//! | family `truncates_exactly()` | `exact_truncation_from_env()` | |
+//! | family `prefill_chunk(keys)` | `2048` on the CPU; M4b decides the Metal value | |
+//! | family `kv_bytes_per_token` | `KvF16::BYTES_PER_POS * 10` = 26,240 | |
 
 use std::sync::Arc;
 
@@ -1298,5 +1319,91 @@ pub(crate) mod tests {
             f.prefill(&toks(a, b), &never).unwrap();
         }
         assert_eq!(s.stepper().h, f.stepper().h);
+    }
+    /// The calls `NativeEngine::generate` makes over two turns, as a trace
+    /// of the session after each call (FNV-1a over its `Debug` text).
+    fn native_engine_turns() -> u64 {
+        use std::fmt::Write as _;
+        let mut trace = String::new();
+        let mut s = fake_session(64);
+        let mut transcript: Vec<u32> = Vec::new();
+        let check = |s: &Session<FakeStepper>, t: &[u32], what: &str, trace: &mut String| {
+            assert_eq!(s.tokens(), t, "{what}");
+            write!(
+                trace,
+                "{what}: {:?} {:?} {:?} {} {};",
+                s.tokens(),
+                s.spans(),
+                s.checkpoint_depths(),
+                s.last_replay(),
+                s.stepper().h
+            )
+            .expect("write to a String");
+        };
+        // Turn 1: nothing to reuse, a 9-token prompt in chunks of 4, then
+        // 5 greedy decode steps.
+        assert_eq!(s.reusable(0), 0);
+        assert_eq!(s.truncate(0).unwrap(), 0);
+        let prompt = toks(0, 9);
+        for chunk in prompt.chunks(4) {
+            assert!(s.prefill(chunk, &never).unwrap().is_some());
+            transcript.extend_from_slice(chunk);
+            check(&s, &transcript, "prefill", &mut trace);
+        }
+        let mut next = 5;
+        for _ in 0..5 {
+            next = s.step_greedy(next).unwrap();
+            transcript.push(*s.tokens().last().unwrap());
+            check(&s, &transcript, "step_greedy", &mut trace);
+        }
+        assert_eq!(s.tokens().len(), 14);
+        assert_eq!(s.checkpoint_depths(), [4, 9, 13]);
+        // Turn 2: the transcript re-renders and its first 11 tokens match.
+        assert_eq!(s.reusable(11), 11, "kv_reuse_probe");
+        assert_eq!(s.truncate(11).unwrap(), 11);
+        assert_eq!(s.last_replay(), 2, "13 dropped, replayed 9..11");
+        transcript.truncate(11);
+        check(&s, &transcript, "truncate", &mut trace);
+        let new = toks(30, 36);
+        s.prefill(&new, &never).unwrap();
+        transcript.extend_from_slice(&new);
+        check(&s, &transcript, "prefill", &mut trace);
+        let blob = s.snapshot().unwrap();
+        let mut r = fake_session(64);
+        r.restore(&blob).unwrap();
+        check(&r, &transcript, "restore", &mut trace);
+        assert_eq!(r.stepper().h, s.stepper().h);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in trace.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Run by `native_engine_call_sequence` with `PLANK_QWEN4_EXACT=0`.
+    #[test]
+    #[ignore = "a child of native_engine_call_sequence"]
+    fn native_engine_call_sequence_child() {
+        let want = std::env::var("QWEN4_TRACE").expect("run by the parent test");
+        assert!(!exact_truncation_from_env(), "the family answer flips");
+        assert_eq!(format!("{:016x}", native_engine_turns()), want);
+    }
+
+    #[test]
+    fn native_engine_call_sequence() {
+        let trace = format!("{:016x}", native_engine_turns());
+        // The variable changes only the family answer, not the session.
+        let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--ignored",
+                "--exact",
+                "qwen4::session::tests::native_engine_call_sequence_child",
+            ])
+            .env("PLANK_QWEN4_EXACT", "0")
+            .env("QWEN4_TRACE", &trace)
+            .output()
+            .expect("run the child");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 }
