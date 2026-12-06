@@ -228,7 +228,8 @@ pub enum Think {
     Low,
     /// Qwen-oriented; other models render it as ordinary thinking.
     Medium,
-    /// An explicit effort level, `0..=100` (0 means off).
+    /// An explicit effort level, `0..=100` (0 means off); larger values count as
+    /// off, as in the C.
     Level(u8),
 }
 
@@ -239,14 +240,14 @@ impl Think {
         match self {
             Self::None => false,
             Self::High | Self::Max | Self::Low | Self::Medium => true,
-            Self::Level(n) => n > 0,
+            Self::Level(n) => (1..=100).contains(&n),
         }
     }
 
     /// `ds4_think_mode_level`: the numeric level, `None` for a named mode.
     fn level(self) -> Option<u8> {
         match self {
-            Self::Level(n) => Some(n.min(100)),
+            Self::Level(n) if n <= 100 => Some(n),
             _ => None,
         }
     }
@@ -543,6 +544,27 @@ mod tests {
         );
         want.extend([a, v.user, v.assistant, v.think_start]);
         assert_eq!(on, want);
+    }
+
+    #[test]
+    fn out_of_range_levels_count_as_off() {
+        assert!(!Think::Level(101).enabled());
+        assert!(Think::Level(100).enabled());
+        assert_eq!(
+            reasoning_effort_text(Family::DeepSeek41, Think::Level(100)).map(|t| t.contains("100")),
+            Some(true)
+        );
+        assert_eq!(
+            reasoning_effort_text(Family::DeepSeek41, Think::Level(200)),
+            None
+        );
+        for family in [Family::DeepSeek4, Family::DeepSeek41] {
+            let v = tiny(family);
+            assert_eq!(
+                v.encode_chat_prompt("", "a", Think::Level(200)).unwrap(),
+                v.encode_chat_prompt("", "a", Think::None).unwrap()
+            );
+        }
     }
 
     #[test]
