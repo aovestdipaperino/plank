@@ -1,0 +1,596 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! The V4.1 decode step on Metal, with ds4's own kernels.
+//!
+//! The library is ds4's `.metal` sources assembled exactly as
+//! `ds4_gpu_full_source` does (see `build.rs`), compiled with the C's default
+//! options and its two default-on drift macros. Only the host side is ported:
+//! [`ops`] mirrors the `ds4_gpu_*` functions of `refs/ds4/ds4_metal.m` the
+//! V4.1 graph calls, binding the same argument structs and launching the same
+//! grids, so the numbers come from the C's kernels.
+//!
+//! This is the one module of the crate with `unsafe` code: Objective-C
+//! message sends to Metal and raw access to shared-storage buffer contents.
+
+pub mod ops;
+
+use crate::{Error, Result};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSDictionary, NSObject, NSString};
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
+    MTLResourceOptions, MTLSize,
+};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex};
+
+/// The assembled library source, when the build found ds4's sources.
+#[cfg(ds4_metal_src)]
+const SOURCE: Option<&str> = Some(include_str!(concat!(
+    env!("OUT_DIR"),
+    "/ds4_metal_source.metal"
+)));
+#[cfg(not(ds4_metal_src))]
+const SOURCE: Option<&str> = None;
+
+/// `FC_MUL_MV`: the function-constant index of `FC_mul_mv_nsg`.
+const FC_MUL_MV: usize = 600;
+
+fn metal_err(what: &str, e: impl std::fmt::Display) -> Error {
+    Error::Unsupported(format!("Metal {what}: {e}"))
+}
+
+type Pipe = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// One Metal device with ds4's compiled library and a pipeline cache.
+#[derive(Debug)]
+pub struct Context {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    pipes: Mutex<HashMap<(String, i16), Pipe>>,
+}
+
+impl Context {
+    /// The system default device with ds4's library compiled.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] without a Metal device, without the kernel
+    /// sources (built without `refs/ds4`), or when the library fails to
+    /// compile.
+    pub fn new() -> Result<Arc<Self>> {
+        let source = SOURCE.ok_or_else(|| {
+            Error::Unsupported("built without ds4's Metal sources (refs/ds4)".into())
+        })?;
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or_else(|| Error::Unsupported("no Metal device".into()))?;
+        let queue = device
+            .newCommandQueue()
+            .ok_or_else(|| Error::Unsupported("no Metal command queue".into()))?;
+        let options = MTLCompileOptions::new();
+        // ds4_gpu_init: DS4_METAL_HC_STABLE and DS4_METAL_NORM_RSQRT_DISABLE
+        // default on; fast math stays at the default (on); no tensor API.
+        let one = NSString::from_str("1");
+        let keys = [
+            &*NSString::from_str("DS4_METAL_HC_STABLE"),
+            &*NSString::from_str("DS4_METAL_NORM_RSQRT_DISABLE"),
+        ];
+        let values: [&NSObject; 2] = [&one, &one];
+        let macros = NSDictionary::from_slices(&keys, &values);
+        // SAFETY: the dictionary maps NSString keys to NSString values, the
+        // types Metal documents for preprocessor macros.
+        unsafe { options.setPreprocessorMacros(Some(&macros)) };
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+            .map_err(|e| metal_err("library compile", e))?;
+        Ok(Arc::new(Self {
+            device,
+            queue,
+            library,
+            pipes: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// `name`'s pipeline; `nsg` > 0 specialises `FC_mul_mv_nsg` like
+    /// `ds4_gpu_get_mul_mv_pipeline`, 0 builds it without constants.
+    fn pipeline(&self, name: &str, nsg: i16) -> Result<Pipe> {
+        let mut pipes = self
+            .pipes
+            .lock()
+            .map_err(|e| metal_err("pipeline cache", e))?;
+        if let Some(p) = pipes.get(&(name.to_owned(), nsg)) {
+            return Ok(p.clone());
+        }
+        let fname = NSString::from_str(name);
+        let function = if nsg > 0 {
+            let constants = MTLFunctionConstantValues::new();
+            // SAFETY: the value is a live i16 and the type says Short; Metal
+            // copies it before returning.
+            unsafe {
+                constants.setConstantValue_type_atIndex(
+                    NonNull::from(&nsg).cast(),
+                    MTLDataType::Short,
+                    FC_MUL_MV,
+                );
+            }
+            self.library
+                .newFunctionWithName_constantValues_error(&fname, &constants)
+                .map_err(|e| metal_err(name, e))?
+        } else {
+            self.library
+                .newFunctionWithName(&fname)
+                .ok_or_else(|| metal_err(name, "function not found"))?
+        };
+        let pipe = self
+            .device
+            .newComputePipelineStateWithFunction_error(&function)
+            .map_err(|e| metal_err(name, e))?;
+        pipes.insert((name.to_owned(), nsg), pipe.clone());
+        Ok(pipe)
+    }
+
+    /// A zeroed shared-storage buffer of at least `bytes` (16 minimum).
+    ///
+    /// # Errors
+    /// When Metal cannot allocate it.
+    pub fn buffer(&self, bytes: usize) -> Result<Buffer> {
+        let len = bytes.max(16);
+        let raw = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| metal_err("buffer", format!("cannot allocate {len} bytes")))?;
+        let b = Buffer { raw, len };
+        b.zero();
+        Ok(b)
+    }
+
+    /// A buffer holding a copy of `data`.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate it.
+    pub fn buffer_from(&self, data: &[u8]) -> Result<Buffer> {
+        let b = self.buffer(data.len())?;
+        b.put(0, data);
+        Ok(b)
+    }
+
+    /// A buffer holding `data` as little-endian f32.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate it.
+    pub fn buffer_f32(&self, data: &[f32]) -> Result<Buffer> {
+        let b = self.buffer(data.len() * 4)?;
+        b.write_f32(0, data);
+        Ok(b)
+    }
+
+    /// The largest single buffer the device allows.
+    #[must_use]
+    pub fn max_buffer_len(&self) -> usize {
+        self.device.maxBufferLength()
+    }
+
+    /// A new command batch: one command buffer whose compute work shares one
+    /// serial encoder, like the C's `ds4_gpu_begin_commands`.
+    ///
+    /// # Errors
+    /// When the queue cannot make a command buffer.
+    pub fn batch(&self) -> Result<Batch<'_>> {
+        let cb = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| metal_err("command buffer", "none"))?;
+        Ok(Batch {
+            ctx: self,
+            cb,
+            enc: None,
+        })
+    }
+}
+
+/// A shared-storage Metal buffer.
+#[derive(Debug)]
+pub struct Buffer {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    len: usize,
+}
+
+// SAFETY: an MTLBuffer is a thread-safe Metal object; its contents are only
+// touched through `&self`/`&mut self` methods whose callers serialise CPU
+// access with GPU work (a batch is finished before results are read).
+unsafe impl Send for Buffer {}
+// SAFETY: as above.
+unsafe impl Sync for Buffer {}
+
+impl Buffer {
+    /// Length in bytes.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether the buffer is empty (never, buffers hold at least 16 bytes).
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The whole buffer as a view.
+    #[must_use]
+    pub fn all(&self) -> View<'_> {
+        View {
+            buf: self,
+            off: 0,
+            bytes: self.len,
+        }
+    }
+
+    /// `bytes` bytes from byte `off`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    #[must_use]
+    pub fn view(&self, off: usize, bytes: usize) -> View<'_> {
+        assert!(off + bytes <= self.len, "view outside the buffer");
+        View {
+            buf: self,
+            off,
+            bytes,
+        }
+    }
+
+    /// `n` f32 values from f32 index `first`.
+    #[must_use]
+    pub fn f32s(&self, first: usize, n: usize) -> View<'_> {
+        self.view(first * 4, n * 4)
+    }
+
+    /// Copies `data` into the contents at byte `off`.
+    fn put(&self, off: usize, data: &[u8]) {
+        assert!(off + data.len() <= self.len, "write outside the buffer");
+        // SAFETY: a shared-storage buffer's contents are `len` CPU-visible
+        // bytes living as long as the buffer; the range is checked above and
+        // `data` cannot alias them (it is a separate borrow). Callers only
+        // write between batches, when no command buffer uses the buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.raw.contents().as_ptr().cast::<u8>().add(off),
+                data.len(),
+            );
+        }
+    }
+
+    /// Copies the contents at byte `off` into `out`.
+    fn get(&self, off: usize, out: &mut [u8]) {
+        assert!(off + out.len() <= self.len, "read outside the buffer");
+        // SAFETY: as in `put`; the range is checked and `out` is a separate
+        // borrow. Callers read only after the batch writing it finished.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                self.raw.contents().as_ptr().cast::<u8>().add(off),
+                out.as_mut_ptr(),
+                out.len(),
+            );
+        }
+    }
+
+    /// Fills the whole buffer with zeros.
+    pub fn zero(&self) {
+        // SAFETY: `len` bytes of live CPU-visible contents, written between
+        // batches.
+        unsafe { std::ptr::write_bytes(self.raw.contents().as_ptr().cast::<u8>(), 0, self.len) };
+    }
+
+    /// Writes `data` as f32 from f32 index `first`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    pub fn write_f32(&self, first: usize, data: &[f32]) {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.put(first * 4, &bytes);
+    }
+
+    /// Writes raw bytes at byte `off`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    pub fn write(&self, off: usize, data: &[u8]) {
+        self.put(off, data);
+    }
+
+    /// The bytes `off..off + n`, writable: for reading a file straight in.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    pub fn slice_mut(&mut self, off: usize, n: usize) -> &mut [u8] {
+        assert!(off + n <= self.len, "slice outside the buffer");
+        // SAFETY: the range is inside the live contents and `&mut self`
+        // makes this the only CPU access while the slice lives; callers do
+        // this between batches.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.raw.contents().as_ptr().cast::<u8>().add(off), n)
+        }
+    }
+
+    /// Writes `data` as i32 from i32 index `first`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    pub fn write_i32(&self, first: usize, data: &[i32]) {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.put(first * 4, &bytes);
+    }
+
+    /// Reads `n` f32 values from f32 index `first`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    #[must_use]
+    pub fn read_f32(&self, first: usize, n: usize) -> Vec<f32> {
+        let mut raw = vec![0u8; n * 4];
+        self.get(first * 4, &mut raw);
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    /// Reads `n` i32 values from i32 index `first`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    #[must_use]
+    pub fn read_i32(&self, first: usize, n: usize) -> Vec<i32> {
+        let mut raw = vec![0u8; n * 4];
+        self.get(first * 4, &mut raw);
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
+            .collect()
+    }
+}
+
+/// A byte range of a [`Buffer`]: what the C calls a `ds4_gpu_tensor` view.
+#[derive(Debug, Clone, Copy)]
+pub struct View<'a> {
+    buf: &'a Buffer,
+    off: usize,
+    bytes: usize,
+}
+
+impl<'a> View<'a> {
+    /// Size in bytes.
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The sub-range `bytes` bytes from byte `off` of this view.
+    ///
+    /// # Panics
+    /// If the range is outside the view.
+    #[must_use]
+    pub fn sub(&self, off: usize, bytes: usize) -> View<'a> {
+        assert!(off + bytes <= self.bytes, "sub-view outside the view");
+        View {
+            buf: self.buf,
+            off: self.off + off,
+            bytes,
+        }
+    }
+
+    /// Whether it holds at least `n` f32 values.
+    #[must_use]
+    pub fn holds_f32(&self, n: usize) -> bool {
+        self.bytes >= n * 4
+    }
+}
+
+/// One command buffer being recorded. Compute work shares one serial
+/// encoder; a copy closes it and runs a blit, as `ds4_gpu_tensor_copy` does.
+#[derive(Debug)]
+pub struct Batch<'c> {
+    ctx: &'c Context,
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+}
+
+/// The buffers, inline bytes and threadgroup memory of one dispatch.
+#[derive(Debug, Default)]
+pub struct Args<'a> {
+    bufs: Vec<(usize, View<'a>)>,
+    bytes: Vec<(usize, Vec<u8>)>,
+    tg_mem: Option<usize>,
+}
+
+impl<'a> Args<'a> {
+    /// Empty arguments.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Binds `v` at buffer `index`.
+    #[must_use]
+    pub fn buf(mut self, index: usize, v: View<'a>) -> Self {
+        self.bufs.push((index, v));
+        self
+    }
+
+    /// Inline `value` (a `#[repr(C)]` plain-data struct mirroring the
+    /// kernel's) at buffer `index`, like `setBytes`.
+    #[must_use]
+    pub fn val<T: Pod>(mut self, index: usize, value: &T) -> Self {
+        self.bytes.push((index, value.as_bytes().to_vec()));
+        self
+    }
+
+    /// Threadgroup memory of `len` bytes at index 0.
+    #[must_use]
+    pub fn tg_mem(mut self, len: usize) -> Self {
+        self.tg_mem = Some(len);
+        self
+    }
+}
+
+/// Plain data that can be passed to a kernel by value.
+pub trait Pod: Copy {
+    /// The value's bytes.
+    fn as_bytes(&self) -> &[u8];
+}
+
+macro_rules! pod {
+    ($($t:ty),*) => {$(
+        impl $crate::metal::Pod for $t {
+            fn as_bytes(&self) -> &[u8] {
+                // SAFETY: `$t` is a `#[repr(C)]` (or primitive) type made of
+                // integers and floats whose padding is explicit fields, so
+                // every byte is initialised; the slice borrows `self`.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        std::ptr::from_ref(self).cast::<u8>(),
+                        size_of::<$t>(),
+                    )
+                }
+            }
+        }
+    )*};
+}
+pub(crate) use pod;
+
+pod!(u32, i32, u64, [u32; 3], [u32; 4], [u32; 5]);
+
+/// The grid of a dispatch.
+#[derive(Debug, Clone, Copy)]
+pub enum Grid {
+    /// `dispatchThreadgroups:threadsPerThreadgroup:`.
+    Groups([usize; 3], [usize; 3]),
+    /// `dispatchThreads:threadsPerThreadgroup:`.
+    Threads([usize; 3], [usize; 3]),
+}
+
+fn size(v: [usize; 3]) -> MTLSize {
+    MTLSize {
+        width: v[0],
+        height: v[1],
+        depth: v[2],
+    }
+}
+
+impl Batch<'_> {
+    fn encoder(&mut self) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>> {
+        if let Some(enc) = &self.enc {
+            return Ok(enc.clone());
+        }
+        let enc = self
+            .cb
+            .computeCommandEncoder()
+            .ok_or_else(|| metal_err("encoder", "none"))?;
+        self.enc = Some(enc.clone());
+        Ok(enc)
+    }
+
+    /// Encodes kernel `name` (specialised with `nsg` when > 0).
+    ///
+    /// # Errors
+    /// A missing kernel or a failed pipeline build.
+    pub fn dispatch(&mut self, name: &str, nsg: i16, args: &Args<'_>, grid: Grid) -> Result<()> {
+        let pipe = self.ctx.pipeline(name, nsg)?;
+        let threads = match grid {
+            Grid::Groups(_, t) | Grid::Threads(_, t) => t[0] * t[1] * t[2],
+        };
+        if threads > pipe.maxTotalThreadsPerThreadgroup() {
+            return Err(metal_err(name, format!("{threads} threads per group")));
+        }
+        let enc = self.encoder()?;
+        enc.setComputePipelineState(&pipe);
+        for (index, bytes) in &args.bytes {
+            // SAFETY: Metal copies `bytes.len()` bytes from the live vector
+            // before returning.
+            unsafe {
+                enc.setBytes_length_atIndex(
+                    NonNull::from(bytes.as_slice()).cast(),
+                    bytes.len(),
+                    *index,
+                );
+            }
+        }
+        for (index, v) in &args.bufs {
+            // SAFETY: the view lies inside its buffer, which the caller keeps
+            // alive until the batch has finished (views borrow it).
+            unsafe { enc.setBuffer_offset_atIndex(Some(&v.buf.raw), v.off, *index) };
+        }
+        if let Some(len) = args.tg_mem {
+            // SAFETY: a plain size; Metal checks it against the device limit.
+            unsafe { enc.setThreadgroupMemoryLength_atIndex(len, 0) };
+        }
+        match grid {
+            Grid::Groups(g, t) => enc.dispatchThreadgroups_threadsPerThreadgroup(size(g), size(t)),
+            Grid::Threads(g, t) => enc.dispatchThreads_threadsPerThreadgroup(size(g), size(t)),
+        }
+        Ok(())
+    }
+
+    /// Copies `src` into `dst` (equal sizes) on the GPU, ordered after
+    /// everything encoded so far.
+    ///
+    /// # Errors
+    /// Mismatched sizes or no blit encoder.
+    ///
+    /// # Panics
+    /// Never: the encoder is ended before it is dropped.
+    pub fn copy(&mut self, dst: View<'_>, src: View<'_>) -> Result<()> {
+        if dst.bytes != src.bytes {
+            return Err(metal_err("copy", "size mismatch"));
+        }
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let blit = self
+            .cb
+            .blitCommandEncoder()
+            .ok_or_else(|| metal_err("blit encoder", "none"))?;
+        // SAFETY: both ranges lie inside their live buffers.
+        unsafe {
+            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &src.buf.raw,
+                src.off,
+                &dst.buf.raw,
+                dst.off,
+                src.bytes,
+            );
+        }
+        blit.endEncoding();
+        Ok(())
+    }
+
+    /// Commits and waits.
+    ///
+    /// # Errors
+    /// When the command buffer did not complete.
+    pub fn finish(mut self) -> Result<()> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        self.cb.commit();
+        self.cb.waitUntilCompleted();
+        if self.cb.status() == MTLCommandBufferStatus::Completed {
+            Ok(())
+        } else {
+            Err(metal_err(
+                "command buffer",
+                self.cb
+                    .error()
+                    .map_or_else(|| "failed".to_owned(), |e| e.to_string()),
+            ))
+        }
+    }
+}

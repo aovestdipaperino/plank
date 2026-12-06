@@ -84,7 +84,7 @@ pub fn quantize(x: &mut [f32], width: usize, format: Format) {
 /// The 32 `RoPE` frequencies of `ds4_gpu_dsv41_rope_stride`: base 10000 for
 /// uncompressed layers, base 160000 with the `YaRN` ramp (factor 16, original
 /// context 65536, beta 32 / 1) for compressed ones.
-fn frequencies(compressed: bool) -> &'static [f32; 32] {
+pub(crate) fn frequencies(compressed: bool) -> &'static [f32; 32] {
     static TABLES: OnceLock<[[f32; 32]; 2]> = OnceLock::new();
     let tables = TABLES.get_or_init(|| {
         let mut t = [[0.0f32; 32]; 2];

@@ -1895,6 +1895,9 @@ dependencies = [
 name = "ds4-engine"
 version = "0.1.0"
 dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
  "serde_json",
 ]
 

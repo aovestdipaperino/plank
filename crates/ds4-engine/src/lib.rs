@@ -5,6 +5,8 @@
 //! and the tokenizer. The C engine in `refs/ds4` is the oracle: every result
 //! here is checked token for token against recorded fixtures from it.
 
+#![deny(unsafe_code)]
+
 pub mod attn;
 pub mod compressor;
 pub mod dense;
@@ -15,6 +17,12 @@ pub mod forward;
 pub mod gguf;
 pub mod indexer;
 pub mod kvquant;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[expect(
+    unsafe_code,
+    reason = "Metal FFI: Objective-C calls and shared buffer contents"
+)]
+pub mod metal;
 pub mod model;
 pub mod moe;
 pub mod ops;

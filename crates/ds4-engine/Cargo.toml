@@ -8,6 +8,18 @@ authors.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# The V4.1 decode step on Metal (`metal` module, macOS only). It embeds ds4's
+# own `.metal` sources from `refs/ds4` (or `DS4_SRC`) at build time; without
+# them the feature still builds and opening a Metal context fails.
+metal = ["dep:objc2", "dep:objc2-metal", "dep:objc2-foundation"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-metal = { version = "0.3", optional = true }
+objc2-foundation = { version = "0.3", optional = true }
+
 [dev-dependencies]
 serde_json = "1"
 
