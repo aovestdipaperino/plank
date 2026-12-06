@@ -162,6 +162,27 @@ impl History {
     pub fn from_tail(tail: [i32; NGRAM - 1]) -> Self {
         Self { tail }
     }
+
+    /// The history after hashing `tokens` unmasked from an empty history:
+    /// the compressed ids of the last three tokens, newest first. This is how
+    /// `ds41_load_payload` rebuilds it, since a session payload does not
+    /// carry it.
+    ///
+    /// # Errors
+    /// [`Error::Format`] for a token outside the map.
+    pub fn after(layout: &Layout, tokens: &[u32]) -> Result<Self> {
+        let mut tail = [DEAD; NGRAM - 1];
+        for (slot, &t) in tail.iter_mut().zip(tokens.iter().rev()) {
+            *slot = usize::try_from(t)
+                .ok()
+                .and_then(|i| layout.token_map.get(i))
+                .and_then(|&id| i32::try_from(id).ok())
+                .ok_or_else(|| {
+                    Error::Format(format!("Engram history: token {t} outside the map"))
+                })?;
+        }
+        Ok(Self { tail })
+    }
 }
 
 /// `ds4_engram_hash`: the table rows to read for each token, laid out
@@ -596,5 +617,39 @@ mod tests {
     #[test]
     fn history_default_is_dead() {
         assert_eq!(History::default().tail(), [DEAD; 3]);
+    }
+
+    fn small_layout() -> Layout {
+        let primes = [[2u32; COLS]; LAYERS];
+        let total = u32::try_from(COLS * 2).expect("fits");
+        Layout::new(
+            vec![5, 3, 9, 1, 7, 2],
+            10,
+            0,
+            [total; LAYERS],
+            [[1, 3, 5, 7]; LAYERS],
+            primes,
+        )
+        .expect("layout")
+    }
+
+    #[test]
+    fn history_after_matches_hashing_the_tokens() {
+        let layout = small_layout();
+        for n in 0..=5 {
+            let tokens: Vec<u32> = (0..n).map(|i| (i * 2 + 1) % 6).collect();
+            let mut hashed = History::default();
+            let as_i32: Vec<i32> = tokens
+                .iter()
+                .map(|&t| i32::try_from(t).expect("t"))
+                .collect();
+            hash(&layout, &mut hashed, &as_i32, None).expect("hash");
+            assert_eq!(
+                History::after(&layout, &tokens).expect("after"),
+                hashed,
+                "n={n}"
+            );
+        }
+        assert!(History::after(&layout, &[6]).is_err());
     }
 }

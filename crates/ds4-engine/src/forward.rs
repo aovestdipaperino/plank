@@ -33,27 +33,27 @@ use crate::{Error, Result};
 
 /// The per-session state of the graph: everything `ds41_gpu_graph` keeps
 /// between tokens.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct State {
     /// Tokens consumed so far.
-    pos: u32,
+    pub(crate) pos: u32,
     /// Context size (`ctx` of the graph): positions past it are refused.
-    ctx: u32,
-    history: History,
+    pub(crate) ctx: u32,
+    pub(crate) history: History,
     /// Per layer, the raw K=V ring of [`N_SWA`] rows (`g->window[il]`).
-    window: Vec<Vec<f32>>,
+    pub(crate) window: Vec<Vec<f32>>,
     /// Per owner group, the compressed rows (`g->compressed[owner]`).
-    compressed: [Vec<f32>; 4],
+    pub(crate) compressed: [Vec<f32>; 4],
     /// Per owner group, the indexer keys (`g->index_cache[owner]`).
-    index_cache: [Vec<f32>; 4],
+    pub(crate) index_cache: [Vec<f32>; 4],
     /// Per owner group, the last even position's pooling input
     /// (`g->previous_kv`, `g->previous_score`).
-    previous_kv: [Vec<f32>; 4],
-    previous_score: [Vec<f32>; 4],
+    pub(crate) previous_kv: [Vec<f32>; 4],
+    pub(crate) previous_score: [Vec<f32>; 4],
     /// `g->selected_comp`: set by index-source layers, reused by the rest.
-    selected: Vec<usize>,
+    pub(crate) selected: Vec<usize>,
     /// `g->block_mask` of the layer-20 candidate blocks.
-    block_mask: Vec<f32>,
+    pub(crate) block_mask: Vec<f32>,
 }
 
 impl State {

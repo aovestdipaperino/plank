@@ -20,6 +20,7 @@ pub mod moe;
 pub mod ops;
 pub mod quant;
 pub mod router;
+pub mod session;
 pub mod swa;
 pub mod tokenizer;
 pub mod v41;
