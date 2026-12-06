@@ -1,0 +1,712 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! One V4.1 layer on Metal up to the routed experts: `ds41_graph_before_moe`
+//! (ds4.c ~41931-41958) with the attention of `ds41_attention` (~41768),
+//! for one token.
+//!
+//! The graph's buffers ([`Work`]) and its per-session caches ([`Caches`],
+//! the GPU side of [`State`]) are allocated once. The only host step is the
+//! compressed-row selection on index-source layers: the scores are read back
+//! and ranked with the CPU path's top-k (the C ranks on the GPU without a
+//! sync), so the selection order is the CPU's by construction.
+
+use super::ops::{self, AttnScratch};
+use super::{Batch, Buffer, Context, View};
+use crate::forward::State;
+use crate::model::shape::{
+    HC_EPS, HC_MIX, HEAD_DIM, N_EMBD, N_HC, N_HC_SINKHORN_ITER, N_HEAD, N_INDEXER_HEAD,
+    N_INDEXER_HEAD_DIM, N_INDEXER_TOP_K, N_LAYER, N_LORA_O, N_LORA_Q, N_OUT_GROUP, N_SWA, RMS_EPS,
+};
+use crate::model::{self, Model, Tensor, compress_ratio};
+use crate::v41::Format;
+use crate::{Error, Result};
+
+/// A tensor resident in a GPU buffer, with its type and matrix shape.
+#[derive(Debug)]
+pub struct Dense {
+    buf: Buffer,
+    ggml_type: u32,
+    in_dim: usize,
+    out_dim: usize,
+}
+
+impl Dense {
+    /// Uploads `t`'s bytes.
+    ///
+    /// # Errors
+    /// A failed read or allocation.
+    pub fn load(ctx: &Context, m: &Model, t: &Tensor) -> Result<Self> {
+        let dim = |i: usize| {
+            usize::try_from(t.dims.get(i).copied().unwrap_or(1))
+                .map_err(|_| Error::Format(format!("{} dims", t.name)))
+        };
+        Ok(Self {
+            buf: ctx.buffer_from(&m.data(t)?)?,
+            ggml_type: t.ggml_type,
+            in_dim: dim(0)?,
+            out_dim: dim(1)?,
+        })
+    }
+
+    /// The whole tensor.
+    #[must_use]
+    pub fn view(&self) -> View<'_> {
+        self.buf.all()
+    }
+
+    /// `ds41_matmul`: `out = self . x`, BF16-rounded when `round`.
+    ///
+    /// # Errors
+    /// As [`ops::matmul`].
+    pub fn matmul(&self, b: &mut Batch<'_>, out: View<'_>, x: View<'_>, round: bool) -> Result<()> {
+        ops::matmul_round(
+            b,
+            out,
+            self.view(),
+            self.ggml_type,
+            self.in_dim,
+            self.out_dim,
+            x,
+            round,
+        )
+    }
+}
+
+/// The compressor of a KV-source layer.
+#[derive(Debug)]
+pub struct Compressor {
+    kv: Dense,
+    norm: Dense,
+    gate: Option<Dense>,
+    indexer_k: Dense,
+    indexer_k_norm: Dense,
+}
+
+/// The indexer of an index-source layer.
+#[derive(Debug)]
+pub struct Indexer {
+    q_b: Dense,
+    proj: Dense,
+}
+
+/// The dense weights of one layer that [`Runner::before_moe`] reads.
+#[derive(Debug)]
+pub struct AttnLayer {
+    il: usize,
+    hc_attn_fn: Dense,
+    hc_attn_scale: Dense,
+    hc_attn_base: Dense,
+    attn_norm: Dense,
+    q_a: Dense,
+    q_a_norm: Dense,
+    q_b: Dense,
+    kv: Dense,
+    kv_a_norm: Dense,
+    sinks: Dense,
+    out_a: Dense,
+    out_b: Dense,
+    compressor: Option<Compressor>,
+    indexer: Option<Indexer>,
+    hc_ffn_fn: Dense,
+    hc_ffn_scale: Dense,
+    hc_ffn_base: Dense,
+    ffn_norm: Dense,
+}
+
+impl AttnLayer {
+    /// Uploads layer `il`'s attention and FFN-mix weights.
+    ///
+    /// # Errors
+    /// A failed read or allocation, or a layer outside the model.
+    pub fn load(ctx: &Context, m: &Model, il: usize) -> Result<Self> {
+        let l = m
+            .layers
+            .get(il)
+            .ok_or_else(|| Error::Format(format!("no layer {il}")))?;
+        let d = |t: &Tensor| Dense::load(ctx, m, t);
+        let compressor = match &l.compressor {
+            Some(c) => Some(Compressor {
+                kv: d(&c.kv)?,
+                norm: d(&c.norm)?,
+                gate: c.gate.as_ref().map(d).transpose()?,
+                indexer_k: d(&c.indexer_k)?,
+                indexer_k_norm: d(&c.indexer_k_norm)?,
+            }),
+            None => None,
+        };
+        let indexer = match &l.indexer {
+            Some(ix) => Some(Indexer {
+                q_b: d(&ix.q_b)?,
+                proj: d(&ix.proj)?,
+            }),
+            None => None,
+        };
+        Ok(Self {
+            il,
+            hc_attn_fn: d(&l.hc_attn_fn)?,
+            hc_attn_scale: d(&l.hc_attn_scale)?,
+            hc_attn_base: d(&l.hc_attn_base)?,
+            attn_norm: d(&l.attn_norm)?,
+            q_a: d(&l.attn_q_a)?,
+            q_a_norm: d(&l.attn_q_a_norm)?,
+            q_b: d(&l.attn_q_b)?,
+            kv: d(&l.attn_kv)?,
+            kv_a_norm: d(&l.attn_kv_a_norm)?,
+            sinks: d(&l.attn_sinks)?,
+            out_a: d(&l.attn_output_a)?,
+            out_b: d(&l.attn_output_b)?,
+            compressor,
+            indexer,
+            hc_ffn_fn: d(&l.hc_ffn_fn)?,
+            hc_ffn_scale: d(&l.hc_ffn_scale)?,
+            hc_ffn_base: d(&l.hc_ffn_base)?,
+            ffn_norm: d(&l.ffn_norm)?,
+        })
+    }
+
+    /// The layer index.
+    #[must_use]
+    pub fn index(&self) -> usize {
+        self.il
+    }
+}
+
+/// The graph's per-token buffers (`ds41_gpu_graph`'s activations).
+#[derive(Debug)]
+pub struct Work {
+    /// `g->residual`: the four streams entering the layer.
+    pub residual: Buffer,
+    /// `g->pre`: the collapse weights of the attention input.
+    pub pre: Buffer,
+    flat: Buffer,
+    mix: Buffer,
+    /// `g->attn_split` and `g->ffn_split`.
+    pub attn_split: Buffer,
+    pub ffn_split: Buffer,
+    x: Buffer,
+    /// `g->norm` of the attention input.
+    pub norm: Buffer,
+    /// `g->qr`, `g->q`, `g->kv`.
+    pub qr: Buffer,
+    q: Buffer,
+    pub kv: Buffer,
+    pool_kv: Buffer,
+    pool_score: Buffer,
+    /// `g->latent`: the compressed row a KV-source layer published.
+    pub latent: Buffer,
+    index_k: Buffer,
+    index_q: Buffer,
+    index_w: Buffer,
+    scores: Buffer,
+    selected: Buffer,
+    selected_kv: Buffer,
+    /// `g->heads` after the inverse `RoPE`, and the grouped low projection.
+    pub heads: Buffer,
+    pub low: Buffer,
+    /// `g->block` of the attention.
+    pub block: Buffer,
+    /// `g->after_attn`.
+    pub after_attn: Buffer,
+    ffn_x: Buffer,
+    /// The FFN input (`g->norm` before the experts).
+    pub ffn_norm: Buffer,
+}
+
+impl Work {
+    /// Buffers for a context of `ctx` tokens.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate them.
+    pub fn new(c: &Context, ctx: usize) -> Result<Self> {
+        let f = |n: usize| c.buffer(n * 4);
+        Ok(Self {
+            residual: f(N_HC * N_EMBD)?,
+            pre: f(N_HC)?,
+            flat: f(N_HC * N_EMBD)?,
+            mix: f(HC_MIX)?,
+            attn_split: f(HC_MIX)?,
+            ffn_split: f(HC_MIX)?,
+            x: f(N_EMBD)?,
+            norm: f(N_EMBD)?,
+            qr: f(N_LORA_Q)?,
+            q: f(N_HEAD * HEAD_DIM)?,
+            kv: f(HEAD_DIM)?,
+            pool_kv: f(HEAD_DIM)?,
+            pool_score: f(HEAD_DIM)?,
+            latent: f(HEAD_DIM)?,
+            index_k: f(N_INDEXER_HEAD_DIM)?,
+            index_q: f(N_INDEXER_HEAD * N_INDEXER_HEAD_DIM)?,
+            index_w: f(N_INDEXER_HEAD)?,
+            scores: f(ctx.max(1))?,
+            selected: f(N_INDEXER_TOP_K)?,
+            selected_kv: f(N_INDEXER_TOP_K * HEAD_DIM)?,
+            heads: f(N_HEAD * HEAD_DIM)?,
+            low: f(N_OUT_GROUP * N_LORA_O)?,
+            block: f(N_EMBD)?,
+            after_attn: f(N_HC * N_EMBD)?,
+            ffn_x: f(N_EMBD)?,
+            ffn_norm: f(N_EMBD)?,
+        })
+    }
+}
+
+/// The compression ratio of owner group `o`'s KV-source layer.
+fn owner_ratio(o: usize) -> usize {
+    compress_ratio([2, 8, 14, 20][o])
+}
+
+/// The GPU side of [`State`]: the raw rings and the compressed caches. The
+/// selection and the candidate-block mask stay on the host.
+#[derive(Debug)]
+pub struct Caches {
+    window: Vec<Buffer>,
+    compressed: [Buffer; 4],
+    index_cache: [Buffer; 4],
+    previous_kv: [Buffer; 4],
+    previous_score: [Buffer; 4],
+    /// `g->selected_comp` as row indices (also uploaded to [`Work`]).
+    selected: Vec<usize>,
+    block_mask: Vec<f32>,
+    ctx: usize,
+}
+
+impl Caches {
+    /// Empty caches for `ctx` tokens.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate them.
+    pub fn new(c: &Context, ctx: usize) -> Result<Self> {
+        let rows = |o: usize| ctx / owner_ratio(o) + 1;
+        let window = (0..N_LAYER)
+            .map(|_| c.buffer(N_SWA * HEAD_DIM * 4))
+            .collect::<Result<_>>()?;
+        let per = |n: usize| -> Result<[Buffer; 4]> {
+            Ok([
+                c.buffer(rows(0) * n * 4)?,
+                c.buffer(rows(1) * n * 4)?,
+                c.buffer(rows(2) * n * 4)?,
+                c.buffer(rows(3) * n * 4)?,
+            ])
+        };
+        let row = || -> Result<[Buffer; 4]> {
+            Ok([
+                c.buffer(HEAD_DIM * 4)?,
+                c.buffer(HEAD_DIM * 4)?,
+                c.buffer(HEAD_DIM * 4)?,
+                c.buffer(HEAD_DIM * 4)?,
+            ])
+        };
+        Ok(Self {
+            window,
+            compressed: per(HEAD_DIM)?,
+            index_cache: per(N_INDEXER_HEAD_DIM)?,
+            previous_kv: row()?,
+            previous_score: row()?,
+            selected: Vec::new(),
+            block_mask: Vec::new(),
+            ctx,
+        })
+    }
+
+    /// Copies all of `st` in.
+    ///
+    /// # Errors
+    /// A state whose context exceeds the caches'.
+    pub fn upload(&mut self, st: &State) -> Result<()> {
+        if st.ctx as usize > self.ctx {
+            return Err(Error::Format("state context exceeds the GPU caches".into()));
+        }
+        for (b, w) in self.window.iter().zip(&st.window) {
+            b.write_f32(0, w);
+        }
+        for o in 0..4 {
+            self.compressed[o].write_f32(0, &st.compressed[o]);
+            self.index_cache[o].write_f32(0, &st.index_cache[o]);
+            self.previous_kv[o].write_f32(0, &st.previous_kv[o]);
+            self.previous_score[o].write_f32(0, &st.previous_score[o]);
+        }
+        self.selected.clone_from(&st.selected);
+        self.block_mask.clone_from(&st.block_mask);
+        Ok(())
+    }
+
+    /// Copies everything back into `st`, whose `pos` says how many
+    /// compressed rows exist (`pos` tokens consumed, the current one
+    /// included when `with_current`).
+    pub fn download(&self, st: &mut State, with_current: bool) {
+        let seen = st.pos as usize + usize::from(with_current);
+        for (b, w) in self.window.iter().zip(st.window.iter_mut()) {
+            *w = b.read_f32(0, N_SWA * HEAD_DIM);
+        }
+        for o in 0..4 {
+            let n = seen / owner_ratio(o);
+            st.compressed[o] = self.compressed[o].read_f32(0, n * HEAD_DIM);
+            st.index_cache[o] = self.index_cache[o].read_f32(0, n * N_INDEXER_HEAD_DIM);
+            st.previous_kv[o] = self.previous_kv[o].read_f32(0, HEAD_DIM);
+            st.previous_score[o] = self.previous_score[o].read_f32(0, HEAD_DIM);
+        }
+        st.selected.clone_from(&self.selected);
+        st.block_mask.clone_from(&self.block_mask);
+    }
+}
+
+/// The best `k` of `scores`, best first, ties to the lower index (the CPU
+/// path's ranking).
+fn topk(scores: &[f32], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..scores.len()).collect();
+    idx.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    idx.truncate(k);
+    idx
+}
+
+/// Runs layers on one context with one set of buffers.
+#[derive(Debug)]
+pub struct Runner {
+    /// The activations.
+    pub work: Work,
+    /// The session caches.
+    pub caches: Caches,
+    /// Keep the cache rows the current position would write (the raw K=V
+    /// row, the compressed row and its indexer key) as they are instead of
+    /// writing the layer's own: with caches uploaded from another engine
+    /// after the same layer, the attention then reads that engine's FP8/FP4
+    /// rows, which isolates the continuous math in a parity test (like
+    /// `forward::Hooks::kv` and `latent` on the CPU side).
+    pub pin_cache_rows: bool,
+    scratch: AttnScratch,
+}
+
+impl Runner {
+    /// Buffers and caches for `ctx` tokens.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate them.
+    pub fn new(c: &Context, ctx: usize) -> Result<Self> {
+        Ok(Self {
+            work: Work::new(c, ctx)?,
+            caches: Caches::new(c, ctx)?,
+            pin_cache_rows: false,
+            scratch: AttnScratch::new(c, N_SWA + N_INDEXER_TOP_K, N_HEAD)?,
+        })
+    }
+
+    /// `ds41_graph_before_moe` at position `pos`: from [`Work::residual`]
+    /// and [`Work::pre`] to [`Work::after_attn`], [`Work::ffn_split`] and
+    /// [`Work::ffn_norm`], updating the caches.
+    ///
+    /// # Errors
+    /// A Metal failure or a missing selection.
+    pub fn before_moe(&mut self, c: &Context, l: &AttnLayer, pos: u32) -> Result<()> {
+        let il = l.il;
+        let ratio = compress_ratio(il);
+        let n_comp = (pos as usize + 1).checked_div(ratio).unwrap_or(0);
+        let select = n_comp > 0 && l.indexer.is_some();
+        let mut b = c.batch()?;
+        self.project(&mut b, l, pos, n_comp)?;
+        if select {
+            b.finish()?;
+            self.pick(il, pos, n_comp);
+            b = c.batch()?;
+        }
+        self.attend(&mut b, l, pos, n_comp)?;
+        b.finish()
+    }
+
+    /// Everything up to the indexer scores.
+    fn project(&self, b: &mut Batch<'_>, l: &AttnLayer, pos: u32, n_comp: usize) -> Result<()> {
+        let w = &self.work;
+        let il = l.il;
+        let compressed = compress_ratio(il) != 0;
+        // ds41_graph_before_attention.
+        ops::rms_norm_plain(b, w.flat.all(), w.residual.all(), N_HC * N_EMBD, 1, RMS_EPS)?;
+        l.hc_attn_fn.matmul(b, w.mix.all(), w.flat.all(), false)?;
+        ops::hc_split_sinkhorn(
+            b,
+            w.attn_split.all(),
+            w.mix.all(),
+            l.hc_attn_scale.view(),
+            l.hc_attn_base.view(),
+            N_HC,
+            N_HC_SINKHORN_ITER,
+            HC_EPS,
+        )?;
+        ops::hc_sum(
+            b,
+            w.x.all(),
+            w.residual.all(),
+            w.pre.all(),
+            N_EMBD,
+            N_HC,
+            false,
+        )?;
+        ops::norm_bf16(
+            b,
+            w.norm.all(),
+            w.x.all(),
+            l.attn_norm.view(),
+            N_EMBD,
+            RMS_EPS,
+        )?;
+        // ds41_attention_project.
+        l.q_a.matmul(b, w.qr.all(), w.norm.all(), true)?;
+        ops::norm_bf16(
+            b,
+            w.qr.all(),
+            w.qr.all(),
+            l.q_a_norm.view(),
+            N_LORA_Q,
+            RMS_EPS,
+        )?;
+        l.q_b.matmul(b, w.q.all(), w.qr.all(), true)?;
+        l.kv.matmul(b, w.kv.all(), w.norm.all(), true)?;
+        ops::norm_bf16(
+            b,
+            w.kv.all(),
+            w.kv.all(),
+            l.kv_a_norm.view(),
+            HEAD_DIM,
+            RMS_EPS,
+        )?;
+        // ds41_attention.
+        ops::rope(b, w.q.all(), HEAD_DIM, N_HEAD, pos, compressed, false)?;
+        ops::rope(b, w.kv.all(), HEAD_DIM, 1, pos, compressed, false)?;
+        ops::quantize(b, w.kv.all(), HEAD_DIM, 1, Format::Fp8E8m0)?;
+        let slot = pos as usize % N_SWA;
+        let row = HEAD_DIM * 4;
+        if !self.pin_cache_rows {
+            b.copy(
+                self.caches.window[il].view(slot * row, row),
+                w.kv.view(0, row),
+            )?;
+        }
+        if let Some(cw) = &l.compressor {
+            self.publish(b, cw, il, pos, n_comp)?;
+        }
+        if n_comp > 0
+            && let Some(ix) = &l.indexer
+        {
+            // ds41_attention_select_published.
+            let owner = model::owner(il);
+            ix.q_b.matmul(b, w.index_q.all(), w.qr.all(), true)?;
+            ops::rope(
+                b,
+                w.index_q.all(),
+                N_INDEXER_HEAD_DIM,
+                N_INDEXER_HEAD,
+                pos,
+                true,
+                false,
+            )?;
+            ops::quantize(
+                b,
+                w.index_q.all(),
+                N_INDEXER_HEAD_DIM,
+                N_INDEXER_HEAD,
+                Format::Fp4E8m0,
+            )?;
+            ix.proj.matmul(b, w.index_w.all(), w.norm.all(), true)?;
+            ops::indexer_scores(
+                b,
+                w.scores.f32s(0, n_comp),
+                w.index_q.all(),
+                w.index_w.all(),
+                self.caches.index_cache[owner].f32s(0, n_comp * N_INDEXER_HEAD_DIM),
+                n_comp,
+                1.0 / 64.0,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `ds41_attention_publish` on a KV-source layer.
+    fn publish(
+        &self,
+        b: &mut Batch<'_>,
+        cw: &Compressor,
+        il: usize,
+        pos: u32,
+        n_comp: usize,
+    ) -> Result<()> {
+        let w = &self.work;
+        let ratio = compress_ratio(il);
+        let owner = model::owner(il);
+        cw.kv.matmul(b, w.pool_kv.all(), w.norm.all(), ratio == 1)?;
+        if ratio == 2 {
+            let gate = cw
+                .gate
+                .as_ref()
+                .ok_or_else(|| Error::Format(format!("layer {il} has no compressor gate")))?;
+            gate.matmul(b, w.pool_score.all(), w.norm.all(), false)?;
+            ops::pool2(
+                b,
+                w.latent.all(),
+                w.pool_kv.all(),
+                w.pool_score.all(),
+                self.caches.previous_kv[owner].all(),
+                self.caches.previous_score[owner].all(),
+                HEAD_DIM,
+                pos,
+            )?;
+        } else {
+            b.copy(w.latent.all(), w.pool_kv.all())?;
+        }
+        if (pos as usize + 1).is_multiple_of(ratio) {
+            let rope_pos = pos + 1 - u32::try_from(ratio).expect("small");
+            let latent = w.latent.all();
+            ops::norm_bf16(b, latent, latent, cw.norm.view(), HEAD_DIM, RMS_EPS)?;
+            cw.indexer_k.matmul(b, w.index_k.all(), latent, true)?;
+            let ik = w.index_k.all();
+            ops::norm_bf16(
+                b,
+                ik,
+                ik,
+                cw.indexer_k_norm.view(),
+                N_INDEXER_HEAD_DIM,
+                RMS_EPS,
+            )?;
+            ops::rope(b, ik, N_INDEXER_HEAD_DIM, 1, rope_pos, true, false)?;
+            ops::quantize(b, ik, N_INDEXER_HEAD_DIM, 1, Format::Fp4E8m0)?;
+            if !self.pin_cache_rows {
+                b.copy(
+                    self.caches.index_cache[owner]
+                        .f32s((n_comp - 1) * N_INDEXER_HEAD_DIM, N_INDEXER_HEAD_DIM),
+                    ik,
+                )?;
+            }
+            ops::rope(b, latent, HEAD_DIM, 1, rope_pos, true, false)?;
+            ops::quantize(b, latent, HEAD_DIM, 1, Format::Fp4E4m3)?;
+            if !self.pin_cache_rows {
+                b.copy(
+                    self.caches.compressed[owner].f32s((n_comp - 1) * HEAD_DIM, HEAD_DIM),
+                    latent,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `ds41_attention_pick` on the host: the candidate-block mask of layer
+    /// 20 and later, then the top rows.
+    fn pick(&mut self, il: usize, _pos: u32, n_comp: usize) {
+        let mut scores = self.work.scores.read_f32(0, n_comp);
+        if il == 20 {
+            // Below the 2048-block cap every block survives (the CPU path
+            // refuses longer contexts the same way).
+            self.caches.block_mask = vec![0.0; n_comp.div_ceil(8)];
+        } else if il > 20 {
+            for (x, sc) in scores.iter_mut().enumerate() {
+                if self.caches.block_mask.get(x / 8).is_none_or(|&m| m != 0.0) {
+                    *sc = f32::NEG_INFINITY;
+                }
+            }
+        }
+        self.caches.selected = topk(&scores, n_comp.min(N_INDEXER_TOP_K));
+    }
+
+    /// From the selection to the FFN input.
+    fn attend(&self, b: &mut Batch<'_>, l: &AttnLayer, pos: u32, n_comp: usize) -> Result<()> {
+        let w = &self.work;
+        let il = l.il;
+        let owner = model::owner(il);
+        let compressed = compress_ratio(il) != 0;
+        let attended = n_comp.min(N_INDEXER_TOP_K);
+        if attended > 0 {
+            let sel = &self.caches.selected;
+            if sel.len() < attended {
+                return Err(Error::Format(format!(
+                    "layer {il} has no compressed-row selection"
+                )));
+            }
+            let ids: Vec<i32> = sel[..attended]
+                .iter()
+                .map(|&r| i32::try_from(r).expect("row fits i32"))
+                .collect();
+            w.selected.write_i32(0, &ids);
+            ops::gather_rows(
+                b,
+                w.selected_kv.all(),
+                self.caches.compressed[owner].f32s(0, n_comp * HEAD_DIM),
+                w.selected.all(),
+                n_comp,
+                attended,
+            )?;
+        }
+        let n_raw = (pos as usize + 1).min(N_SWA);
+        let raw_start = (pos as usize + 1 - n_raw) % N_SWA;
+        ops::attention_heads(
+            b,
+            &self.scratch,
+            w.heads.all(),
+            l.sinks.view(),
+            w.q.all(),
+            self.caches.window[il].all(),
+            n_raw,
+            N_SWA,
+            raw_start,
+            (attended > 0).then(|| (w.selected_kv.all(), attended)),
+            N_HEAD,
+        )?;
+        ops::bf16(b, w.heads.all(), N_HEAD * HEAD_DIM)?;
+        ops::rope(b, w.heads.all(), HEAD_DIM, N_HEAD, pos, compressed, true)?;
+        // ds41_attention_output.
+        ops::attention_output_low(
+            b,
+            w.low.all(),
+            l.out_a.view(),
+            w.heads.all(),
+            HEAD_DIM * (N_HEAD / N_OUT_GROUP),
+            N_LORA_O,
+            N_OUT_GROUP,
+        )?;
+        ops::bf16(b, w.low.all(), N_OUT_GROUP * N_LORA_O)?;
+        l.out_b.matmul(b, w.block.all(), w.low.all(), false)?;
+        ops::bf16(b, w.block.all(), N_EMBD)?;
+        // ds41_graph_after_attention.
+        ops::hc_expand_bf16(
+            b,
+            w.after_attn.all(),
+            w.block.all(),
+            w.residual.all(),
+            w.attn_split.all(),
+            N_EMBD,
+            N_HC,
+        )?;
+        ops::rms_norm_plain(
+            b,
+            w.flat.all(),
+            w.after_attn.all(),
+            N_HC * N_EMBD,
+            1,
+            RMS_EPS,
+        )?;
+        l.hc_ffn_fn.matmul(b, w.mix.all(), w.flat.all(), false)?;
+        ops::hc_split_sinkhorn(
+            b,
+            w.ffn_split.all(),
+            w.mix.all(),
+            l.hc_ffn_scale.view(),
+            l.hc_ffn_base.view(),
+            N_HC,
+            N_HC_SINKHORN_ITER,
+            HC_EPS,
+        )?;
+        ops::hc_sum(
+            b,
+            w.ffn_x.all(),
+            w.after_attn.all(),
+            w.attn_split.all(),
+            N_EMBD,
+            N_HC,
+            true,
+        )?;
+        ops::norm_bf16(
+            b,
+            w.ffn_norm.all(),
+            w.ffn_x.all(),
+            l.ffn_norm.view(),
+            N_EMBD,
+            RMS_EPS,
+        )
+    }
+}

@@ -452,3 +452,114 @@ fn pool2_and_engram_match_cpu() {
     eprintln!("engram add: {d:?}");
     assert!(d.same > 0.99 && d.rel < 1e-2, "{d:?}");
 }
+
+#[test]
+fn attention_heads_match_cpu_over_a_wrapped_ring() {
+    let Some(gpu) = ctx() else { return };
+    let (n_head, dim, cap) = (64, 512, 128);
+    let scratch = ops::AttnScratch::new(&gpu, cap + 512, n_head).expect("scratch");
+    let q = noise(n_head * dim, 21, 1.0);
+    let ring = noise(cap * dim, 22, 1.0);
+    let comp = noise(512 * dim, 23, 1.0);
+    let sinks = noise(n_head, 24, 2.0);
+    let (qb, rb, cb, sb) = (
+        gpu.buffer_f32(&q).expect("b"),
+        gpu.buffer_f32(&ring).expect("b"),
+        gpu.buffer_f32(&comp).expect("b"),
+        gpu.buffer_f32(&sinks).expect("b"),
+    );
+    let heads = gpu.buffer(n_head * dim * 4).expect("b");
+    // (n_raw, raw_start, n_comp): a full wrapped ring with a padded and an
+    // unpadded key count, a partial ring, and the most keys decode uses.
+    for (n_raw, start, n_comp) in [(128, 37, 100), (128, 5, 32), (17, 0, 0), (128, 127, 512)] {
+        run(&gpu, |b| {
+            ops::attention_heads(
+                b,
+                &scratch,
+                heads.all(),
+                sb.all(),
+                qb.all(),
+                rb.all(),
+                n_raw,
+                cap,
+                start,
+                (n_comp > 0).then(|| (cb.f32s(0, n_comp * dim), n_comp)),
+                n_head,
+            )
+        });
+        let mut rows = Vec::with_capacity((n_raw + n_comp) * dim);
+        for i in 0..n_raw {
+            let slot = (start + i) % cap;
+            rows.extend_from_slice(&ring[slot * dim..(slot + 1) * dim]);
+        }
+        rows.extend_from_slice(&comp[..n_comp * dim]);
+        let cpu = v41::attention(&q, &rows, &sinks, dim);
+        let d = diff(&heads.read_f32(0, n_head * dim), &cpu);
+        eprintln!("attention {n_raw} raw from {start} + {n_comp}: {d:?}");
+        assert!(d.rel < 1e-5, "{d:?}");
+    }
+}
+
+#[test]
+fn indexer_scores_and_gather_match_cpu() {
+    let Some(gpu) = ctx() else { return };
+    let n_rows = 300;
+    let q = noise(32 * 128, 31, 1.0);
+    let w = noise(32, 32, 1.0);
+    let keys = noise(n_rows * 128, 33, 1.0);
+    let (qb, wb, kb) = (
+        gpu.buffer_f32(&q).expect("b"),
+        gpu.buffer_f32(&w).expect("b"),
+        gpu.buffer_f32(&keys).expect("b"),
+    );
+    let scores = gpu.buffer(n_rows * 4).expect("b");
+    run(&gpu, |b| {
+        ops::indexer_scores(
+            b,
+            scores.all(),
+            qb.all(),
+            wb.all(),
+            kb.all(),
+            n_rows,
+            1.0 / 64.0,
+        )
+    });
+    let cpu: Vec<f32> = (0..n_rows)
+        .map(|r| {
+            let k = &keys[r * 128..(r + 1) * 128];
+            (0..32)
+                .map(|h| {
+                    let dot: f32 = q[h * 128..(h + 1) * 128]
+                        .iter()
+                        .zip(k)
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    (dot / 64.0).max(0.0) * w[h]
+                })
+                .sum()
+        })
+        .collect();
+    let d = diff(&scores.read_f32(0, n_rows), &cpu);
+    eprintln!("indexer scores: {d:?}");
+    assert!(d.rel < 1e-5, "{d:?}");
+
+    let source = noise(40 * 512, 34, 1.0);
+    let ids = [7i32, 0, 39, 7, 21];
+    let (src, idb) = (
+        gpu.buffer_f32(&source).expect("b"),
+        gpu.buffer(20).expect("b"),
+    );
+    idb.write_i32(0, &ids);
+    let out = gpu.buffer(ids.len() * 512 * 4).expect("b");
+    run(&gpu, |b| {
+        ops::gather_rows(b, out.all(), src.all(), idb.all(), 40, ids.len())
+    });
+    let want: Vec<f32> = ids
+        .iter()
+        .flat_map(|&i| {
+            let i = usize::try_from(i).expect("row");
+            source[i * 512..(i + 1) * 512].to_vec()
+        })
+        .collect();
+    assert_eq!(out.read_f32(0, ids.len() * 512), want);
+}

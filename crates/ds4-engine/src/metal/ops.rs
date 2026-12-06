@@ -6,7 +6,7 @@
 //! rank). Each encodes into a [`Batch`] with the C's kernel, argument struct
 //! and grid; the line in `ds4_metal.m` is given per function.
 
-use super::{Args, Batch, Grid, View, pod};
+use super::{Args, Batch, Buffer, Context, Fc, Grid, View, pod};
 use crate::model::ggml;
 use crate::v41::{Format, frequencies};
 use crate::{Error, Result};
@@ -158,7 +158,143 @@ struct EngramArgs {
     masked: u32,
 }
 
+/// `ds4_metal_args_flash_attn_ext_pad` (`metal/flash_attn.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FaPadArgs {
+    ne11: i32,
+    ne_12_2: i32,
+    ne_12_3: i32,
+    _pad0: i32,
+    nb11: u64,
+    nb12: u64,
+    nb13: u64,
+    nb21: u64,
+    nb22: u64,
+    nb23: u64,
+    ne31: i32,
+    ne32: i32,
+    ne33: i32,
+    _pad1: i32,
+    nb31: u64,
+    nb32: u64,
+    nb33: u64,
+}
+const _: () = assert!(size_of::<FaPadArgs>() == 104);
+
+/// `ds4_metal_args_flash_attn_ext_vec` (`metal/flash_attn.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FaVecArgs {
+    ne01: i32,
+    ne02: i32,
+    ne03: i32,
+    _pad0: i32,
+    nb01: u64,
+    nb02: u64,
+    nb03: u64,
+    ne11: i32,
+    ne_12_2: i32,
+    ne_12_3: i32,
+    ns10: i32,
+    nb11: u64,
+    nb12: u64,
+    nb13: u64,
+    ns20: i32,
+    _pad1: i32,
+    nb21: u64,
+    nb22: u64,
+    nb23: u64,
+    ne31: i32,
+    ne32: i32,
+    ne33: i32,
+    _pad2: i32,
+    nb31: u64,
+    nb32: u64,
+    nb33: u64,
+    ne1: i32,
+    ne2: i32,
+    ne3: i32,
+    scale: f32,
+    max_bias: f32,
+    m0: f32,
+    m1: f32,
+    n_head_log2: i32,
+    logit_softcap: f32,
+    _pad3: i32,
+}
+const _: () = assert!(size_of::<FaVecArgs>() == 192);
+
+/// `ds4_metal_args_mul_mv_id` (metal/moe.metal).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct MulMvIdArgs {
+    nei0: i32,
+    nei1: i32,
+    nbi1: u64,
+    ne00: i32,
+    ne01: i32,
+    ne02: i32,
+    _pad0: i32,
+    nb00: u64,
+    nb01: u64,
+    nb02: u64,
+    ne10: i32,
+    ne11: i32,
+    ne12: i32,
+    ne13: i32,
+    nb10: u64,
+    nb11: u64,
+    nb12: u64,
+    ne0: i32,
+    ne1: i32,
+    nb1: u64,
+    nr0: i32,
+    tp_rank: i32,
+    tp_world: i32,
+    tp_addend: i32,
+    tp_expert_base: i32,
+    _pad1: i32,
+}
+const _: () = assert!(size_of::<MulMvIdArgs>() == 136);
+
+/// `ds4_metal_args_glm_indexer_score_one` (`metal/dsv4_misc.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct IndexerScoreArgs {
+    n_rows: u32,
+    n_head: u32,
+    head_dim: u32,
+    cache_f16: u32,
+    scale: f32,
+}
+
+/// `ds4_metal_args_get_rows` (`metal/get_rows.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct GetRowsArgs {
+    ne00t: i32,
+    ne00: i32,
+    nb01: u64,
+    nb02: u64,
+    nb03: u64,
+    ne10: i32,
+    _pad0: i32,
+    nb10: u64,
+    nb11: u64,
+    nb12: u64,
+    nb1: u64,
+    nb2: u64,
+    nb3: u64,
+}
+const _: () = assert!(size_of::<GetRowsArgs>() == 88);
+
 pod!(
+    FaPadArgs,
+    FaVecArgs,
+    MulMvIdArgs,
+    IndexerScoreArgs,
+    GetRowsArgs,
     NormArgs,
     MulMvArgs,
     HcSplitArgs,
@@ -811,4 +947,442 @@ pub fn pool2(
         b.copy(previous_kv.sub(0, width * 4), kv.sub(0, width * 4))?;
         b.copy(previous_scores.sub(0, width * 4), scores.sub(0, width * 4))
     }
+}
+
+/// `ds4_gpu_cpy_threads`.
+fn cpy_threads(n: usize, max_threads: usize) -> usize {
+    let mut nth = 32;
+    while nth < n && nth < max_threads {
+        nth *= 2;
+    }
+    nth.min(max_threads).min(n).max(1)
+}
+
+/// `ds4_gpu_encode_cpy_f32_f16_1d` (27258), contiguous variant: `n` floats
+/// of `src` converted to halves in `dst`.
+///
+/// # Errors
+/// Bad sizes, or a Metal failure.
+pub fn copy_f32_f16(b: &mut Batch<'_>, dst: View<'_>, src: View<'_>, n: usize) -> Result<()> {
+    if n == 0 || !src.holds_f32(n) || dst.bytes() < n * 2 {
+        return Err(bad("f32 to f16 copy"));
+    }
+    let name = "kernel_cpy_contig_f32_f16_4";
+    let work = n.div_ceil(4);
+    let nth = cpy_threads(work, b.context().max_threads(name, &[])?);
+    b.dispatch(
+        name,
+        0,
+        &Args::new().val(0, &u32_of(n)).buf(1, src).buf(2, dst),
+        Grid::Groups([work.div_ceil(nth), 1, 1], [nth, 1, 1]),
+    )
+}
+
+/// Keys per split-K block of the vector flash attention (`ncpsg`).
+const FA_NCPSG: usize = 32;
+/// Split-K work groups per head (`nwg`, always 32 in the C).
+const FA_NWG: usize = 32;
+/// The attention head width the kernels are built for.
+const FA_DIM: usize = 512;
+
+/// `ds4_gpu_flash_attn_vec_nsg`.
+fn fa_nsg(n_keys: usize) -> usize {
+    let mut nsg = 1;
+    while 2 * FA_NWG * nsg * FA_NCPSG < n_keys && nsg < 4 {
+        nsg *= 2;
+    }
+    nsg
+}
+
+/// The scratch buffers of [`attention_heads`] (`g_flash_attn_*_buffer`),
+/// sized once for up to `max_keys` keys and `n_head` heads.
+#[derive(Debug)]
+pub struct AttnScratch {
+    kv: Buffer,
+    /// All zeros: the decode attention never masks a key.
+    mask: Buffer,
+    pad: Buffer,
+    tmp: Buffer,
+    max_keys: usize,
+    n_head: usize,
+}
+
+impl AttnScratch {
+    /// Scratch for up to `max_keys` keys over `n_head` heads.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate the buffers.
+    pub fn new(ctx: &Context, max_keys: usize, n_head: usize) -> Result<Self> {
+        let row_f16 = FA_DIM * 2;
+        Ok(Self {
+            kv: ctx.buffer(max_keys * row_f16)?,
+            mask: ctx.buffer(max_keys * 2)?,
+            pad: ctx.buffer(2 * FA_NCPSG * row_f16 + FA_NCPSG * 2)?,
+            tmp: ctx.buffer(n_head * FA_DIM * FA_NWG * 4 + n_head * 2 * FA_NWG * 4)?,
+            max_keys,
+            n_head,
+        })
+    }
+}
+
+/// `ds4_gpu_encode_copy_raw_ring_to_f16` (27522) then the compressed rows:
+/// the keys as halves in `s.kv`, the ring's oldest row first.
+fn stage_keys(
+    b: &mut Batch<'_>,
+    s: &AttnScratch,
+    raw: View<'_>,
+    n_raw: usize,
+    raw_cap: usize,
+    raw_start: usize,
+    comp: Option<(View<'_>, usize)>,
+) -> Result<()> {
+    let row = FA_DIM * 4;
+    let row_f16 = FA_DIM * 2;
+    let tail = (raw_cap - raw_start).min(n_raw);
+    let head = n_raw - tail;
+    let kv = s.kv.all();
+    copy_f32_f16(
+        b,
+        kv.sub(0, tail * row_f16),
+        raw.sub(raw_start * row, tail * row),
+        tail * FA_DIM,
+    )?;
+    if head > 0 {
+        copy_f32_f16(
+            b,
+            kv.sub(tail * row_f16, head * row_f16),
+            raw.sub(0, head * row),
+            head * FA_DIM,
+        )?;
+    }
+    if let Some((c, n)) = comp {
+        copy_f32_f16(
+            b,
+            kv.sub(n_raw * row_f16, n * row_f16),
+            c.sub(0, n * row),
+            n * FA_DIM,
+        )?;
+    }
+    Ok(())
+}
+
+/// `kernel_flash_attn_ext_pad`: the partial last block of `n_keys` keys
+/// copied to the pad buffer.
+fn pad_keys(b: &mut Batch<'_>, s: &AttnScratch, n_keys: usize) -> Result<()> {
+    let row_f16 = FA_DIM * 2;
+    let mask_bytes = u64_of(n_keys * 2);
+    let rows = u64_of(n_keys * row_f16);
+    let args = FaPadArgs {
+        ne11: i32_of(n_keys),
+        ne_12_2: 1,
+        ne_12_3: 1,
+        nb11: u64_of(row_f16),
+        nb12: rows,
+        nb13: rows,
+        nb21: u64_of(row_f16),
+        nb22: rows,
+        nb23: rows,
+        ne31: 1,
+        ne32: 1,
+        ne33: 1,
+        nb31: mask_bytes,
+        nb32: mask_bytes,
+        nb33: mask_bytes,
+        ..FaPadArgs::default()
+    };
+    let kv = s.kv.all();
+    b.dispatch_fc(
+        "kernel_flash_attn_ext_pad",
+        &[(100, Fc::Bool(true)), (125, Fc::Int(32))],
+        &Args::new()
+            .val(0, &args)
+            .buf(1, kv)
+            .buf(2, kv)
+            .buf(3, s.mask.all())
+            .buf(4, s.pad.all()),
+        Grid::Groups([FA_NCPSG, 1, 1], [32, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_attention_decode_heads_tensor` (31040) without a compressed-row
+/// mask: sink attention of `n_head` heads of `q` over the `n_raw` newest
+/// rows of the raw ring `raw` (`raw_cap` rows, oldest at `raw_start`)
+/// followed by the `n_comp` rows of `comp`. Both encoders it picks from
+/// (`ds4_gpu_encode_flash_attention_raw_heads`, 27805, and `_gathered_heads`,
+/// 29383) stage the keys as halves and run `kernel_flash_attn_ext_vec_f16_
+/// dk512_dv512` with its reduce; this follows their portable branch (the
+/// M3/M5 fused staging and packed reduce compute the same values).
+///
+/// # Errors
+/// Bad shapes, or a Metal failure.
+#[expect(clippy::too_many_arguments, reason = "mirrors the C call")]
+pub fn attention_heads(
+    b: &mut Batch<'_>,
+    s: &AttnScratch,
+    heads: View<'_>,
+    sinks: View<'_>,
+    q: View<'_>,
+    raw: View<'_>,
+    n_raw: usize,
+    raw_cap: usize,
+    raw_start: usize,
+    comp: Option<(View<'_>, usize)>,
+    n_head: usize,
+) -> Result<()> {
+    let n_comp = comp.map_or(0, |(_, n)| n);
+    let n_keys = n_raw + n_comp;
+    if n_raw == 0
+        || raw_cap < n_raw
+        || raw_start >= raw_cap
+        || n_keys > s.max_keys
+        || n_head == 0
+        || n_head > s.n_head
+        || !q.holds_f32(n_head * FA_DIM)
+        || !heads.holds_f32(n_head * FA_DIM)
+        || !raw.holds_f32(raw_cap * FA_DIM)
+        || !sinks.holds_f32(n_head)
+        || comp.is_some_and(|(c, n)| n == 0 || !c.holds_f32(n * FA_DIM))
+    {
+        return Err(bad("attention heads"));
+    }
+    stage_keys(b, s, raw, n_raw, raw_cap, raw_start, comp)?;
+    let row = FA_DIM * 4;
+    let row_f16 = FA_DIM * 2;
+    let mask_bytes = u64_of(n_keys * 2);
+    let rows = u64_of(n_keys * row_f16);
+    let has_kvpad = !n_keys.is_multiple_of(FA_NCPSG);
+    if has_kvpad {
+        pad_keys(b, s, n_keys)?;
+    }
+    let kv = s.kv.all();
+    let nsg = fa_nsg(n_keys);
+    let q_row = u64_of(row);
+    let args = FaVecArgs {
+        ne01: 1,
+        ne02: i32_of(n_head),
+        ne03: 1,
+        nb01: u64_of(n_head) * q_row,
+        nb02: q_row,
+        nb03: u64_of(n_head) * q_row,
+        ne11: i32_of(n_keys),
+        ne_12_2: 1,
+        ne_12_3: 1,
+        ns10: i32_of(FA_DIM),
+        nb11: u64_of(row_f16),
+        nb12: rows,
+        nb13: rows,
+        ns20: i32_of(FA_DIM),
+        nb21: u64_of(row_f16),
+        nb22: rows,
+        nb23: rows,
+        ne31: 1,
+        ne32: 1,
+        ne33: 1,
+        nb31: mask_bytes,
+        nb32: mask_bytes,
+        nb33: mask_bytes,
+        ne1: i32_of(n_head),
+        ne2: 1,
+        ne3: 1,
+        scale: 1.0 / 512.0f32.sqrt(),
+        ..FaVecArgs::default()
+    };
+    let dim = i32_of(FA_DIM);
+    let consts = [
+        (400, Fc::Bool(true)),
+        (401, Fc::Bool(true)),
+        (402, Fc::Bool(false)),
+        (403, Fc::Bool(false)),
+        (404, Fc::Bool(has_kvpad)),
+        (405, Fc::Bool(false)),
+        (420, Fc::Int(dim)),
+        (421, Fc::Int(dim)),
+        (422, Fc::Int(i32_of(nsg))),
+        (423, Fc::Int(i32_of(FA_NWG))),
+    ];
+    // (align128(dk) + 4 ncpsg + 2 align128(dv)) halves per simdgroup.
+    let shared = ((FA_DIM + 4 * FA_NCPSG + 2 * FA_DIM) * nsg * 2).next_multiple_of(16);
+    b.dispatch_fc(
+        "kernel_flash_attn_ext_vec_f16_dk512_dv512",
+        &consts,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, q)
+            .buf(2, kv)
+            .buf(3, kv)
+            .buf(4, s.mask.all())
+            .buf(5, sinks)
+            .buf(6, s.pad.all())
+            .buf(7, s.tmp.all())
+            .tg_mem(shared),
+        Grid::Groups([1, n_head, FA_NWG], [32, nsg, 1]),
+    )?;
+    b.dispatch_fc(
+        "kernel_flash_attn_ext_vec_reduce",
+        &[(500, Fc::Int(dim)), (501, Fc::Int(i32_of(FA_NWG)))],
+        &Args::new()
+            .val(0, &i32_of(n_head))
+            .buf(1, s.tmp.all())
+            .buf(2, heads),
+        Grid::Groups([n_head, 1, 1], [32 * FA_NWG, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_attention_output_low_q8_tensor` (26939): each of `n_groups`
+/// groups of `group_dim` head values projected to `rank` values by its own
+/// `Q8_0` rows of `out_a` (`kernel_dsv4_attn_out_low_q8_0_f32`).
+///
+/// # Errors
+/// Bad shapes, or a Metal failure.
+pub fn attention_output_low(
+    b: &mut Batch<'_>,
+    low: View<'_>,
+    out_a: View<'_>,
+    heads: View<'_>,
+    group_dim: usize,
+    rank: usize,
+    n_groups: usize,
+) -> Result<()> {
+    let row = group_dim / 32 * 34;
+    if group_dim == 0
+        || !group_dim.is_multiple_of(32)
+        || rank == 0
+        || n_groups == 0
+        || out_a.bytes() < n_groups * rank * row
+        || !heads.holds_f32(n_groups * group_dim)
+        || !low.holds_f32(n_groups * rank)
+    {
+        return Err(bad("attention output low"));
+    }
+    let nr0 = 2;
+    let args = MulMvIdArgs {
+        nei0: i32_of(n_groups),
+        nei1: 1,
+        nbi1: 0,
+        ne00: i32_of(group_dim),
+        ne01: i32_of(rank),
+        ne02: i32_of(n_groups),
+        nb00: 34,
+        nb01: u64_of(row),
+        nb02: u64_of(rank * row),
+        ne10: i32_of(group_dim),
+        ne11: i32_of(n_groups),
+        ne12: 1,
+        ne13: 1,
+        nb10: 4,
+        nb11: u64_of(group_dim * 4),
+        nb12: u64_of(n_groups * group_dim * 4),
+        ne0: i32_of(rank),
+        ne1: i32_of(n_groups),
+        nb1: u64_of(rank * 4),
+        nr0: i32_of(nr0),
+        ..MulMvIdArgs::default()
+    };
+    b.dispatch(
+        "kernel_dsv4_attn_out_low_q8_0_f32",
+        4,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, out_a)
+            .buf(2, heads)
+            .buf(3, low)
+            .tg_mem(32 * 2 * 4),
+        Grid::Groups([rank.div_ceil(nr0), 1, n_groups], [32, 4, 1]),
+    )
+}
+
+/// `ds4_gpu_glm_indexer_score_one_tensor` (36025) for 32 heads of 128 with
+/// an f32 key cache: `scores[r] = sum_h max(q_h . k_r * scale, 0) * w_h`.
+///
+/// # Errors
+/// Bad shapes, or a Metal failure.
+pub fn indexer_scores(
+    b: &mut Batch<'_>,
+    scores: View<'_>,
+    q: View<'_>,
+    weights: View<'_>,
+    keys: View<'_>,
+    n_rows: usize,
+    scale: f32,
+) -> Result<()> {
+    let (n_head, head_dim) = (32, 128);
+    if n_rows == 0
+        || !scores.holds_f32(n_rows)
+        || !q.holds_f32(n_head * head_dim)
+        || !weights.holds_f32(n_head)
+        || !keys.holds_f32(n_rows * head_dim)
+    {
+        return Err(bad("indexer scores"));
+    }
+    let args = IndexerScoreArgs {
+        n_rows: u32_of(n_rows),
+        n_head: u32_of(n_head),
+        head_dim: u32_of(head_dim),
+        cache_f16: 0,
+        scale,
+    };
+    b.dispatch(
+        "kernel_glm_indexer_score_one_direct",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, q)
+            .buf(2, weights)
+            .buf(3, keys)
+            .buf(4, scores)
+            .tg_mem((128 + 4) * 4),
+        Grid::Groups([n_rows, 1, 1], [32, 4, 1]),
+    )
+}
+
+/// `ds4_gpu_dsv41_gather_kv` (48082): `out[i] = source[ids[i]]` for
+/// `selected` rows of 512 floats (`kernel_get_rows_f32`).
+///
+/// # Errors
+/// Bad shapes, or a Metal failure.
+pub fn gather_rows(
+    b: &mut Batch<'_>,
+    out: View<'_>,
+    source: View<'_>,
+    ids: View<'_>,
+    source_rows: usize,
+    selected: usize,
+) -> Result<()> {
+    if source_rows == 0
+        || selected == 0
+        || selected > 512
+        || selected > source_rows
+        || !source.holds_f32(source_rows * FA_DIM)
+        || !out.holds_f32(selected * FA_DIM)
+        || ids.bytes() < selected * 4
+    {
+        return Err(bad("KV gather"));
+    }
+    let row = u64_of(FA_DIM * 4);
+    let ids_row = u64_of(selected * 4);
+    let args = GetRowsArgs {
+        ne00t: i32_of(FA_DIM),
+        ne00: i32_of(FA_DIM),
+        nb01: row,
+        nb02: u64_of(source_rows) * row,
+        nb03: u64_of(source_rows) * row,
+        ne10: i32_of(selected),
+        _pad0: 0,
+        nb10: 4,
+        nb11: ids_row,
+        nb12: ids_row,
+        nb1: row,
+        nb2: u64_of(selected) * row,
+        nb3: u64_of(selected) * row,
+    };
+    b.dispatch(
+        "kernel_get_rows_f32",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, source)
+            .buf(2, ids)
+            .buf(3, out),
+        Grid::Groups([2 * selected, 1, 1], [256, 1, 1]),
+    )
 }

@@ -79,6 +79,30 @@ impl State {
     pub fn pos(&self) -> u32 {
         self.pos
     }
+
+    /// Layer `il`'s raw K=V ring.
+    #[must_use]
+    pub fn window(&self, il: usize) -> &[f32] {
+        &self.window[il]
+    }
+
+    /// Owner group `o`'s compressed rows, indexer keys, and pooling input
+    /// (previous K=V row and score).
+    #[must_use]
+    pub fn owner_caches(&self, o: usize) -> (&[f32], &[f32], &[f32], &[f32]) {
+        (
+            &self.compressed[o],
+            &self.index_cache[o],
+            &self.previous_kv[o],
+            &self.previous_score[o],
+        )
+    }
+
+    /// The current compressed-row selection.
+    #[must_use]
+    pub fn selected(&self) -> &[usize] {
+        &self.selected
+    }
 }
 
 /// The working buffers of one decode step.
@@ -236,6 +260,10 @@ pub fn step(m: &Model, state: &mut State, token: u32) -> Result<Vec<f32>> {
 /// decisions (expert choices, FP8/FP4 cache rows) with another run's, so the
 /// remaining difference isolates the continuous math.
 pub trait Hooks {
+    /// Called before layer `il` (after its Engram injection) with the
+    /// session state, the four streams and the collapse weights its
+    /// attention input uses: everything the layer reads besides weights.
+    fn enter(&mut self, _il: usize, _state: &State, _residual: &[f32], _pre: &[f32]) {}
     /// The raw K=V row of layer `il` after FP8 rounding, before it is cached.
     fn kv(&mut self, _il: usize, _kv: &mut [f32]) {}
     /// A compressed row of layer `il` after FP4 rounding, before it is cached.
@@ -301,6 +329,7 @@ pub fn step_hooked(
                 RMS_EPS,
             );
         }
+        hooks.enter(il, state, &s.residual, &s.pre);
         layer(&mut s, state, l, il, hooks)?;
     }
     let x = hc_sum(&s.residual, &s.pre);

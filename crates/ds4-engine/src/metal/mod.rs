@@ -13,6 +13,7 @@
 //! This is the one module of the crate with `unsafe` code: Objective-C
 //! message sends to Metal and raw access to shared-storage buffer contents.
 
+pub mod layer;
 pub mod ops;
 
 use crate::{Error, Result};
@@ -41,6 +42,20 @@ const SOURCE: Option<&str> = None;
 /// `FC_MUL_MV`: the function-constant index of `FC_mul_mv_nsg`.
 const FC_MUL_MV: usize = 600;
 
+/// One function-constant value of a specialised pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fc {
+    /// `MTLDataTypeBool`.
+    Bool(bool),
+    /// `MTLDataTypeShort`.
+    Short(i16),
+    /// `MTLDataTypeInt`.
+    Int(i32),
+}
+
+/// A pipeline cache key: the function name and its constants.
+type PipeKey = (String, Vec<(usize, Fc)>);
+
 fn metal_err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("Metal {what}: {e}"))
 }
@@ -53,7 +68,7 @@ pub struct Context {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
-    pipes: Mutex<HashMap<(String, i16), Pipe>>,
+    pipes: Mutex<HashMap<PipeKey, Pipe>>,
 }
 
 impl Context {
@@ -96,42 +111,72 @@ impl Context {
         }))
     }
 
-    /// `name`'s pipeline; `nsg` > 0 specialises `FC_mul_mv_nsg` like
-    /// `ds4_gpu_get_mul_mv_pipeline`, 0 builds it without constants.
-    fn pipeline(&self, name: &str, nsg: i16) -> Result<Pipe> {
+    /// `name`'s pipeline specialised with `consts` (index, value), like the
+    /// C's `ds4_gpu_get_*_pipeline` getters; no constants builds it plain.
+    fn pipeline(&self, name: &str, consts: &[(usize, Fc)]) -> Result<Pipe> {
         let mut pipes = self
             .pipes
             .lock()
             .map_err(|e| metal_err("pipeline cache", e))?;
-        if let Some(p) = pipes.get(&(name.to_owned(), nsg)) {
+        let key = (name.to_owned(), consts.to_vec());
+        if let Some(p) = pipes.get(&key) {
             return Ok(p.clone());
         }
         let fname = NSString::from_str(name);
-        let function = if nsg > 0 {
-            let constants = MTLFunctionConstantValues::new();
-            // SAFETY: the value is a live i16 and the type says Short; Metal
-            // copies it before returning.
-            unsafe {
-                constants.setConstantValue_type_atIndex(
-                    NonNull::from(&nsg).cast(),
-                    MTLDataType::Short,
-                    FC_MUL_MV,
-                );
-            }
-            self.library
-                .newFunctionWithName_constantValues_error(&fname, &constants)
-                .map_err(|e| metal_err(name, e))?
-        } else {
+        let function = if consts.is_empty() {
             self.library
                 .newFunctionWithName(&fname)
                 .ok_or_else(|| metal_err(name, "function not found"))?
+        } else {
+            let values = MTLFunctionConstantValues::new();
+            for &(index, fc) in consts {
+                let (b, s, i);
+                let (ptr, ty) = match fc {
+                    Fc::Bool(v) => {
+                        b = v;
+                        (NonNull::from(&b).cast(), MTLDataType::Bool)
+                    }
+                    Fc::Short(v) => {
+                        s = v;
+                        (NonNull::from(&s).cast(), MTLDataType::Short)
+                    }
+                    Fc::Int(v) => {
+                        i = v;
+                        (NonNull::from(&i).cast(), MTLDataType::Int)
+                    }
+                };
+                // SAFETY: `ptr` points at a live local of the Rust type
+                // matching `ty` (bool is one byte like Metal's bool); Metal
+                // copies the value before returning.
+                unsafe { values.setConstantValue_type_atIndex(ptr, ty, index) };
+            }
+            self.library
+                .newFunctionWithName_constantValues_error(&fname, &values)
+                .map_err(|e| metal_err(name, e))?
         };
         let pipe = self
             .device
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| metal_err(name, e))?;
-        pipes.insert((name.to_owned(), nsg), pipe.clone());
+        pipes.insert(key, pipe.clone());
         Ok(pipe)
+    }
+
+    /// The constants of a `FC_mul_mv_nsg` specialisation (none for 0).
+    fn nsg_consts(nsg: i16) -> Vec<(usize, Fc)> {
+        if nsg > 0 {
+            vec![(FC_MUL_MV, Fc::Short(nsg))]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `maxTotalThreadsPerThreadgroup` of `name` specialised with `consts`.
+    ///
+    /// # Errors
+    /// A missing kernel or a failed pipeline build.
+    pub fn max_threads(&self, name: &str, consts: &[(usize, Fc)]) -> Result<usize> {
+        Ok(self.pipeline(name, consts)?.maxTotalThreadsPerThreadgroup())
     }
 
     /// A zeroed shared-storage buffer of at least `bytes` (16 minimum).
@@ -498,12 +543,34 @@ impl Batch<'_> {
         Ok(enc)
     }
 
-    /// Encodes kernel `name` (specialised with `nsg` when > 0).
+    /// Encodes kernel `name` (specialised with `FC_mul_mv_nsg = nsg` when
+    /// `nsg` > 0).
     ///
     /// # Errors
     /// A missing kernel or a failed pipeline build.
     pub fn dispatch(&mut self, name: &str, nsg: i16, args: &Args<'_>, grid: Grid) -> Result<()> {
-        let pipe = self.ctx.pipeline(name, nsg)?;
+        self.dispatch_fc(name, &Context::nsg_consts(nsg), args, grid)
+    }
+
+    /// The context the batch records for.
+    #[must_use]
+    pub fn context(&self) -> &Context {
+        self.ctx
+    }
+
+    /// Encodes kernel `name` specialised with the function constants
+    /// `consts`.
+    ///
+    /// # Errors
+    /// A missing kernel or a failed pipeline build.
+    pub fn dispatch_fc(
+        &mut self,
+        name: &str,
+        consts: &[(usize, Fc)],
+        args: &Args<'_>,
+        grid: Grid,
+    ) -> Result<()> {
+        let pipe = self.ctx.pipeline(name, consts)?;
         let threads = match grid {
             Grid::Groups(_, t) | Grid::Threads(_, t) => t[0] * t[1] * t[2],
         };
