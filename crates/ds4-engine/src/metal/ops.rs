@@ -289,7 +289,44 @@ struct GetRowsArgs {
 }
 const _: () = assert!(size_of::<GetRowsArgs>() == 88);
 
+/// `ds4_metal_args_glu` (`metal/glu.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct GluArgs {
+    ne00: i32,
+    _pad0: i32,
+    nb01: u64,
+    ne10: i32,
+    _pad1: i32,
+    nb11: u64,
+    ne0: i32,
+    _pad2: i32,
+    nb1: u64,
+    i00: i32,
+    i10: i32,
+    alpha: f32,
+    limit: f32,
+}
+const _: () = assert!(size_of::<GluArgs>() == 64);
+
+/// `ds4_metal_dsv4_moe_swiglu_weight_args` (`metal/moe.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SwigluWeightArgs {
+    width: u32,
+    rows: u32,
+    gate_row_stride: u64,
+    up_row_stride: u64,
+    mid_row_stride: u64,
+    weight_stride: u64,
+    write_clamped: u32,
+    clamp_value: f32,
+}
+const _: () = assert!(size_of::<SwigluWeightArgs>() == 48);
+
 pod!(
+    GluArgs,
+    SwigluWeightArgs,
     FaPadArgs,
     FaVecArgs,
     MulMvIdArgs,
@@ -1384,5 +1421,248 @@ pub fn gather_rows(
             .buf(2, ids)
             .buf(3, out),
         Grid::Groups([2 * selected, 1, 1], [256, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_swiglu_tensor` (31162): `out = silu(min(gate, c)) *
+/// clamp(up, -c, c) * weight` over `n` values (`kernel_swiglu_flat_f32`).
+///
+/// # Errors
+/// Bad sizes, or a Metal failure.
+pub fn swiglu(
+    b: &mut Batch<'_>,
+    out: View<'_>,
+    gate: View<'_>,
+    up: View<'_>,
+    n: usize,
+    clamp: f32,
+    weight: f32,
+) -> Result<()> {
+    if n == 0 || !out.holds_f32(n) || !gate.holds_f32(n) || !up.holds_f32(n) {
+        return Err(bad("SwiGLU"));
+    }
+    let row = u64_of(n * 4);
+    let args = GluArgs {
+        ne00: i32_of(n),
+        nb01: row,
+        ne10: i32_of(n),
+        nb11: row,
+        ne0: i32_of(n),
+        nb1: row,
+        alpha: weight,
+        limit: clamp,
+        ..GluArgs::default()
+    };
+    let name = "kernel_swiglu_flat_f32";
+    let nth = b.context().max_threads(name, &[])?.min(256).min(n).max(1);
+    b.dispatch(
+        name,
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, gate)
+            .buf(2, up)
+            .buf(3, out),
+        Grid::Groups([n.div_ceil(nth), 1, 1], [nth, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_add_tensor` (31224): `out = a + b` over `n` values
+/// (`kernel_add2_f32`).
+///
+/// # Errors
+/// Bad sizes, or a Metal failure.
+pub fn add(b: &mut Batch<'_>, out: View<'_>, x: View<'_>, y: View<'_>, n: usize) -> Result<()> {
+    if n == 0 || !out.holds_f32(n) || !x.holds_f32(n) || !y.holds_f32(n) {
+        return Err(bad("add"));
+    }
+    let name = "kernel_add2_f32";
+    let nth = b.context().max_threads(name, &[])?.min(256).min(n);
+    b.dispatch(
+        name,
+        0,
+        &Args::new()
+            .val(0, &u32_of(n))
+            .buf(1, x)
+            .buf(2, y)
+            .buf(3, out),
+        Grid::Groups([n.div_ceil(nth), 1, 1], [nth, 1, 1]),
+    )
+}
+
+/// The routed-expert geometry of one call: `slots` experts of
+/// `slot_bytes` each in the bound buffers, `ids` naming the slot of each of
+/// the `n_used` selected experts.
+#[derive(Debug, Clone, Copy)]
+pub struct Routed {
+    pub n_embd: usize,
+    pub n_ff: usize,
+    pub n_used: usize,
+    pub slots: usize,
+    pub slot_bytes: usize,
+}
+
+/// `ds4_gpu_make_mul_mv_id_args`.
+#[expect(clippy::too_many_arguments, reason = "mirrors the C helper")]
+fn mv_id_args(
+    cols: usize,
+    rows: usize,
+    experts: usize,
+    row_bytes: usize,
+    expert_bytes: usize,
+    src1_rows: usize,
+    selected: usize,
+    nr0: usize,
+) -> MulMvIdArgs {
+    let src1_row = u64_of(cols * 4);
+    let blocks = cols / 256;
+    MulMvIdArgs {
+        nei0: i32_of(selected),
+        nei1: 1,
+        nbi1: u64_of(selected * 4),
+        ne00: i32_of(cols),
+        ne01: i32_of(rows),
+        ne02: i32_of(experts),
+        nb00: u64_of(row_bytes.checked_div(blocks).unwrap_or(1)),
+        nb01: u64_of(row_bytes),
+        nb02: u64_of(expert_bytes),
+        ne10: i32_of(cols),
+        ne11: i32_of(src1_rows),
+        ne12: 1,
+        ne13: 1,
+        nb10: 4,
+        nb11: src1_row,
+        nb12: u64_of(src1_rows) * src1_row,
+        ne0: i32_of(rows),
+        ne1: i32_of(selected),
+        nb1: u64_of(rows * 4),
+        nr0: i32_of(nr0),
+        ..MulMvIdArgs::default()
+    }
+}
+
+/// `nr0` and `nsg` of the `IQ2_XXS` / `Q2_K` routed matvecs
+/// (`ds4_gpu_routed_mv_nr0`, and the nsg of `moe_mv_id_constants`).
+const ROUTED_NR0: usize = 4;
+const ROUTED_NSG: usize = 2;
+
+/// `ds4_gpu_routed_moe_one_tensor` (40437) on its resident fused branch for
+/// `IQ2_XXS` gate/up and `Q2_K` down experts: the IQ2 pair-SwiGLU kernel
+/// (`kernel_mul_mv_id_iq2_xxs_pair_swiglu_f32`) writes each selected
+/// expert's weighted `SwiGLU` row, then
+/// `kernel_mul_mv_id_q2_K_sum6_f32` projects and sums all of them into
+/// `out`. `gate`, `up` and `down` view the same slots at their role's
+/// offset, so an id is a slot index rather than an expert number.
+///
+/// # Errors
+/// Bad shapes, or a Metal failure.
+///
+/// # Panics
+/// If a dimension does not fit the kernels' 32-bit fields.
+#[expect(clippy::too_many_arguments, reason = "mirrors the C call")]
+pub fn routed_experts(
+    b: &mut Batch<'_>,
+    r: Routed,
+    out: View<'_>,
+    gate_out: View<'_>,
+    up_out: View<'_>,
+    mid: View<'_>,
+    gate: View<'_>,
+    up: View<'_>,
+    down: View<'_>,
+    x: View<'_>,
+    ids: View<'_>,
+    weights: View<'_>,
+    clamp: f32,
+) -> Result<()> {
+    let gate_row = r.n_embd / 256 * 66;
+    let down_row = r.n_ff / 256 * 84;
+    let pairs = r.n_used * r.n_ff;
+    let span = (r.slots - 1) * r.slot_bytes;
+    if r.n_used == 0
+        || r.n_used > 8
+        || r.slots == 0
+        || !r.n_embd.is_multiple_of(256)
+        || !r.n_ff.is_multiple_of(256)
+        || gate.bytes() < span + r.n_ff * gate_row
+        || up.bytes() < span + r.n_ff * gate_row
+        || down.bytes() < span + r.n_embd * down_row
+        || !x.holds_f32(r.n_embd)
+        || !out.holds_f32(r.n_embd)
+        || !gate_out.holds_f32(pairs)
+        || !up_out.holds_f32(pairs)
+        || !mid.holds_f32(pairs)
+        || ids.bytes() < r.n_used * 4
+        || !weights.holds_f32(r.n_used)
+    {
+        return Err(bad("routed experts"));
+    }
+    let gate_args = mv_id_args(
+        r.n_embd,
+        r.n_ff,
+        r.slots,
+        gate_row,
+        r.slot_bytes,
+        1,
+        r.n_used,
+        ROUTED_NR0,
+    );
+    let ff_row = u64_of(r.n_ff * 4);
+    let act = SwigluWeightArgs {
+        width: u32_of(r.n_ff),
+        rows: u32_of(r.n_used),
+        gate_row_stride: ff_row,
+        up_row_stride: ff_row,
+        mid_row_stride: ff_row,
+        weight_stride: 4,
+        write_clamped: 0,
+        clamp_value: clamp,
+    };
+    let nsg = i16::try_from(ROUTED_NSG).expect("small");
+    let rows_per_group = ROUTED_NR0 * ROUTED_NSG;
+    b.dispatch(
+        "kernel_mul_mv_id_iq2_xxs_pair_swiglu_f32",
+        nsg,
+        &Args::new()
+            .val(0, &gate_args)
+            .val(1, &act)
+            .buf(2, gate)
+            .buf(3, up)
+            .buf(4, x)
+            .buf(5, gate_out)
+            .buf(6, up_out)
+            .buf(7, mid)
+            .buf(8, ids)
+            .buf(9, weights)
+            .tg_mem(256 * 8 + 128),
+        Grid::Groups(
+            [r.n_ff.div_ceil(rows_per_group), 1, r.n_used],
+            [32, ROUTED_NSG, 1],
+        ),
+    )?;
+    let down_args = mv_id_args(
+        r.n_ff,
+        r.n_embd,
+        r.slots,
+        down_row,
+        r.slot_bytes,
+        r.n_used,
+        r.n_used,
+        ROUTED_NR0,
+    );
+    b.dispatch(
+        "kernel_mul_mv_id_q2_K_sum6_f32",
+        nsg,
+        &Args::new()
+            .val(0, &down_args)
+            .buf(1, down)
+            .buf(2, mid)
+            .buf(3, out)
+            .buf(4, ids)
+            .buf(5, out),
+        Grid::Groups(
+            [r.n_embd.div_ceil(rows_per_group), 1, 1],
+            [32, ROUTED_NSG, 1],
+        ),
     )
 }

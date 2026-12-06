@@ -11,14 +11,18 @@
 //! and ranked with the CPU path's top-k (the C ranks on the GPU without a
 //! sync), so the selection order is the CPU's by construction.
 
-use super::ops::{self, AttnScratch};
+use super::moe::ExpertCache;
+use super::ops::{self, AttnScratch, Routed};
 use super::{Batch, Buffer, Context, View};
+use crate::engram;
 use crate::forward::State;
 use crate::model::shape::{
-    HC_EPS, HC_MIX, HEAD_DIM, N_EMBD, N_HC, N_HC_SINKHORN_ITER, N_HEAD, N_INDEXER_HEAD,
-    N_INDEXER_HEAD_DIM, N_INDEXER_TOP_K, N_LAYER, N_LORA_O, N_LORA_Q, N_OUT_GROUP, N_SWA, RMS_EPS,
+    EXPERT_WEIGHT_SCALE, HC_EPS, HC_MIX, HEAD_DIM, N_EMBD, N_EXPERT, N_EXPERT_USED, N_FF_EXP, N_HC,
+    N_HC_SINKHORN_ITER, N_HEAD, N_INDEXER_HEAD, N_INDEXER_HEAD_DIM, N_INDEXER_TOP_K, N_LAYER,
+    N_LORA_O, N_LORA_Q, N_OUT_GROUP, N_SWA, RMS_EPS, SWIGLU_CLAMP,
 };
 use crate::model::{self, Model, Tensor, compress_ratio};
+use crate::router::softplus_stable;
 use crate::v41::Format;
 use crate::{Error, Result};
 
@@ -172,6 +176,77 @@ impl AttnLayer {
     }
 }
 
+/// The dense weights of one layer's experts block (`ds41_moe`): the router
+/// and the shared expert. The routed experts come from [`ExpertCache`].
+#[derive(Debug)]
+pub struct MoeLayer {
+    il: usize,
+    gate_inp: Dense,
+    bias: Vec<f32>,
+    gate_shexp: Dense,
+    up_shexp: Dense,
+    down_shexp: Dense,
+}
+
+impl MoeLayer {
+    /// Uploads layer `il`'s router and shared expert.
+    ///
+    /// # Errors
+    /// A failed read or allocation, or a layer outside the model.
+    pub fn load(ctx: &Context, m: &Model, il: usize) -> Result<Self> {
+        let l = m
+            .layers
+            .get(il)
+            .ok_or_else(|| Error::Format(format!("no layer {il}")))?;
+        Ok(Self {
+            il,
+            gate_inp: Dense::load(ctx, m, &l.ffn_gate_inp)?,
+            bias: m.f32s(&l.exp_probs_b)?,
+            gate_shexp: Dense::load(ctx, m, &l.ffn_gate_shexp)?,
+            up_shexp: Dense::load(ctx, m, &l.ffn_up_shexp)?,
+            down_shexp: Dense::load(ctx, m, &l.ffn_down_shexp)?,
+        })
+    }
+}
+
+/// The Engram injection weights of layers 1 and 14.
+#[derive(Debug)]
+pub struct EngramLayer {
+    kv: Dense,
+    q_norm: Dense,
+    k_norm: Dense,
+}
+
+impl EngramLayer {
+    /// Uploads layer `il`'s Engram weights, `None` on a layer without.
+    ///
+    /// # Errors
+    /// A failed read or allocation, or a layer outside the model.
+    pub fn load(ctx: &Context, m: &Model, il: usize) -> Result<Option<Self>> {
+        let l = m
+            .layers
+            .get(il)
+            .ok_or_else(|| Error::Format(format!("no layer {il}")))?;
+        l.engram
+            .as_ref()
+            .map(|e| {
+                Ok(Self {
+                    kv: Dense::load(ctx, m, &e.kv)?,
+                    q_norm: Dense::load(ctx, m, &e.q_norm)?,
+                    k_norm: Dense::load(ctx, m, &e.k_norm)?,
+                })
+            })
+            .transpose()
+    }
+}
+
+/// The routed experts a layer ran, in selection order, and their weights.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub selected: Vec<usize>,
+    pub weights: Vec<f32>,
+}
+
 /// The graph's per-token buffers (`ds41_gpu_graph`'s activations).
 #[derive(Debug)]
 pub struct Work {
@@ -211,6 +286,21 @@ pub struct Work {
     ffn_x: Buffer,
     /// The FFN input (`g->norm` before the experts).
     pub ffn_norm: Buffer,
+    route_logits: Buffer,
+    shared_gate: Buffer,
+    shared_up: Buffer,
+    shared_mid: Buffer,
+    shared: Buffer,
+    routed: Buffer,
+    moe_gate: Buffer,
+    moe_up: Buffer,
+    moe_mid: Buffer,
+    expert_slots: Buffer,
+    expert_weights: Buffer,
+    /// `g->block` after the experts.
+    pub block_moe: Buffer,
+    engram_rows: Buffer,
+    engram_kv: Buffer,
 }
 
 impl Work {
@@ -247,6 +337,20 @@ impl Work {
             after_attn: f(N_HC * N_EMBD)?,
             ffn_x: f(N_EMBD)?,
             ffn_norm: f(N_EMBD)?,
+            route_logits: f(N_EXPERT)?,
+            shared_gate: f(N_FF_EXP)?,
+            shared_up: f(N_FF_EXP)?,
+            shared_mid: f(N_FF_EXP)?,
+            shared: f(N_EMBD)?,
+            routed: f(N_EMBD)?,
+            moe_gate: f(N_EXPERT_USED * N_FF_EXP)?,
+            moe_up: f(N_EXPERT_USED * N_FF_EXP)?,
+            moe_mid: f(N_EXPERT_USED * N_FF_EXP)?,
+            expert_slots: f(N_EXPERT_USED)?,
+            expert_weights: f(N_EXPERT_USED)?,
+            block_moe: f(N_EMBD)?,
+            engram_rows: f(engram::COLS * engram::DIM)?,
+            engram_kv: f((N_HC + 1) * N_EMBD)?,
         })
     }
 }
@@ -708,5 +812,158 @@ impl Runner {
             N_EMBD,
             RMS_EPS,
         )
+    }
+}
+
+impl Runner {
+    /// The Engram injection before layers 1 and 14
+    /// (`ds41_graph_before_attention`): `rows` are the token's table rows
+    /// (`engram::read_token_rows`), added into [`Work::residual`].
+    ///
+    /// # Errors
+    /// Bad sizes, or a Metal failure.
+    pub fn engram(&self, c: &Context, e: &EngramLayer, rows: &[f32]) -> Result<()> {
+        let w = &self.work;
+        if rows.len() != engram::COLS * engram::DIM {
+            return Err(Error::Format("Engram rows".into()));
+        }
+        w.engram_rows.write_f32(0, rows);
+        let mut b = c.batch()?;
+        e.kv.matmul(&mut b, w.engram_kv.all(), w.engram_rows.all(), true)?;
+        ops::engram_add(
+            &mut b,
+            w.residual.all(),
+            w.engram_kv.all(),
+            e.q_norm.view(),
+            e.k_norm.view(),
+            N_EMBD,
+            RMS_EPS,
+        )?;
+        b.finish()
+    }
+
+    /// `ds41_moe` and `ds41_graph_after_moe` after [`Runner::before_moe`]:
+    /// the router and the shared expert, then (after one sync to pick the
+    /// experts on the host and load the missing ones) the routed experts,
+    /// the block, the expansion back into [`Work::residual`] and the next
+    /// collapse weights into [`Work::pre`]. `pin` replaces the router's
+    /// choice (weights still come from this pass's probabilities), like
+    /// `forward::Hooks::experts`.
+    ///
+    /// # Errors
+    /// A Metal failure, a bad selection, or a failed expert read.
+    ///
+    /// # Panics
+    /// Never: slot indices fit `i32` (a slot is ~10 MB).
+    pub fn moe(
+        &self,
+        ctx: &Context,
+        m: &Model,
+        layer: &MoeLayer,
+        cache: &mut ExpertCache,
+        pin: Option<&[usize]>,
+    ) -> Result<Route> {
+        let w = &self.work;
+        let mut b = ctx.batch()?;
+        layer
+            .gate_inp
+            .matmul(&mut b, w.route_logits.all(), w.ffn_norm.all(), false)?;
+        layer
+            .gate_shexp
+            .matmul(&mut b, w.shared_gate.all(), w.ffn_norm.all(), true)?;
+        layer
+            .up_shexp
+            .matmul(&mut b, w.shared_up.all(), w.ffn_norm.all(), true)?;
+        ops::swiglu(
+            &mut b,
+            w.shared_mid.all(),
+            w.shared_gate.all(),
+            w.shared_up.all(),
+            N_FF_EXP,
+            SWIGLU_CLAMP,
+            1.0,
+        )?;
+        ops::bf16(&mut b, w.shared_mid.all(), N_FF_EXP)?;
+        layer
+            .down_shexp
+            .matmul(&mut b, w.shared.all(), w.shared_mid.all(), true)?;
+        b.finish()?;
+
+        // ds4_gpu_router_select_tensor's generic branch (V4.1 has 384
+        // experts, outside the C's fused 256-expert router), on the host.
+        let logits = w.route_logits.read_f32(0, N_EXPERT);
+        let probs: Vec<f32> = logits.iter().map(|&x| softplus_stable(x).sqrt()).collect();
+        let biased: Vec<f32> = probs
+            .iter()
+            .zip(&layer.bias)
+            .map(|(&p, &b)| p + b)
+            .collect();
+        let selected = pin.map_or_else(|| topk(&biased, N_EXPERT_USED), <[usize]>::to_vec);
+        if selected.len() != N_EXPERT_USED || selected.iter().any(|&e| e >= N_EXPERT) {
+            return Err(Error::Format(format!(
+                "layer {}: bad expert selection {selected:?}",
+                layer.il
+            )));
+        }
+        let sum = selected
+            .iter()
+            .map(|&e| probs[e])
+            .sum::<f32>()
+            .max(6.103_515_6e-5);
+        let weights: Vec<f32> = selected
+            .iter()
+            .map(|&e| probs[e] / sum * EXPERT_WEIGHT_SCALE)
+            .collect();
+        let slots = cache.ensure(m, layer.il, &selected)?;
+        let ids: Vec<i32> = slots
+            .iter()
+            .map(|&s| i32::try_from(s).expect("slot fits i32"))
+            .collect();
+        w.expert_slots.write_i32(0, &ids);
+        w.expert_weights.write_f32(0, &weights);
+
+        let mut b = ctx.batch()?;
+        let (gate, up, down) = cache.views();
+        ops::routed_experts(
+            &mut b,
+            Routed {
+                n_embd: N_EMBD,
+                n_ff: N_FF_EXP,
+                n_used: N_EXPERT_USED,
+                slots: cache.slots(),
+                slot_bytes: cache.slot_bytes(),
+            },
+            w.routed.all(),
+            w.moe_gate.all(),
+            w.moe_up.all(),
+            w.moe_mid.all(),
+            gate,
+            up,
+            down,
+            w.ffn_norm.all(),
+            w.expert_slots.all(),
+            w.expert_weights.all(),
+            SWIGLU_CLAMP,
+        )?;
+        ops::add(
+            &mut b,
+            w.block_moe.all(),
+            w.routed.all(),
+            w.shared.all(),
+            N_EMBD,
+        )?;
+        ops::bf16(&mut b, w.block_moe.all(), N_EMBD)?;
+        ops::hc_expand_bf16(
+            &mut b,
+            w.residual.all(),
+            w.block_moe.all(),
+            w.after_attn.all(),
+            w.ffn_split.all(),
+            N_EMBD,
+            N_HC,
+        )?;
+        b.copy(w.pre.all(), w.ffn_split.f32s(0, N_HC))?;
+        b.finish()?;
+        Ok(Route { selected, weights })
     }
 }

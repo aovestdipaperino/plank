@@ -260,6 +260,9 @@ pub fn step(m: &Model, state: &mut State, token: u32) -> Result<Vec<f32>> {
 /// decisions (expert choices, FP8/FP4 cache rows) with another run's, so the
 /// remaining difference isolates the continuous math.
 pub trait Hooks {
+    /// Called on an Engram layer before the injection, with the four
+    /// streams it is added to and the token's table rows it reads.
+    fn engram(&mut self, _il: usize, _residual: &[f32], _rows: &[f32]) {}
     /// Called before layer `il` (after its Engram injection) with the
     /// session state, the four streams and the collapse weights its
     /// attention input uses: everything the layer reads besides weights.
@@ -319,6 +322,7 @@ pub fn step_hooked(
             let i = engram::table_index(il).ok_or_else(|| {
                 Error::Format(format!("layer {il} has Engram weights but no Engram table"))
             })?;
+            hooks.engram(il, &s.residual, &rows[i]);
             let kv = s.matmul(&e.kv, &rows[i], true)?;
             engram::engram_add(
                 &mut s.residual,

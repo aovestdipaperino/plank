@@ -14,6 +14,7 @@
 //! message sends to Metal and raw access to shared-storage buffer contents.
 
 pub mod layer;
+pub mod moe;
 pub mod ops;
 
 use crate::{Error, Result};
@@ -192,6 +193,21 @@ impl Context {
         let b = Buffer { raw, len };
         b.zero();
         Ok(b)
+    }
+
+    /// A shared-storage buffer of at least `bytes` (16 minimum) whose
+    /// contents are not touched here: for large caches filled later, so the
+    /// pages are committed as they are written rather than up front.
+    ///
+    /// # Errors
+    /// When Metal cannot allocate it.
+    pub fn buffer_lazy(&self, bytes: usize) -> Result<Buffer> {
+        let len = bytes.max(16);
+        let raw = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| metal_err("buffer", format!("cannot allocate {len} bytes")))?;
+        Ok(Buffer { raw, len })
     }
 
     /// A buffer holding a copy of `data`.
