@@ -330,6 +330,11 @@ impl Gguf {
         }
     }
 
+    /// Every metadata key, in no particular order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.metadata.keys().map(String::as_str)
+    }
+
     /// Any metadata value.
     #[must_use]
     pub fn value(&self, key: &str) -> Option<&Value> {
