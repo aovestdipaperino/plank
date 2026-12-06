@@ -143,8 +143,8 @@ malformed field. Without `--profile` the field has no effect.
 ### Steering
 
 A `steering` block, which once paired a named direction from
-`~/.plank/models/vectors.json` with the recommended model, is ignored with one
-warning at launch: directional steering ran only on the removed C engine, and
+`~/.plank/models/vectors.json` with the recommended model, is ignored like any
+other unknown key: directional steering ran only on the removed C engine, and
 no engine plank runs today applies a steering vector. A `steering` block in
 `engines.local.json` is ignored the same way, and the engine still loads.
 

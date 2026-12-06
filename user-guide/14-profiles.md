@@ -120,7 +120,7 @@ A malformed optional field warns and falls back to its default rather than stopp
 
 `recommendedModel` lets a profile suggest the engine it works best with, and plank takes the suggestion only if that engine is locally available: its main model file and every companion it declares must already exist on disk. It outranks `engine.model` in your settings but never a `--model` you typed, and it never starts a download: when the engine is not installed (main or a companion missing), or is not an engine at all, plank prints one line saying so and picks the model the usual way.
 
-A `steering` block, which paired a named direction with that engine, is ignored with one warning at launch: directional steering ran only on the removed C engine.
+A `steering` block, which paired a named direction with that engine, is ignored like any other unknown key: directional steering ran only on the removed C engine.
 
 `verbs` and `additionalVerbs` give a profile its own voice in the status bar, the word that says what the agent is doing while you wait. `verbs` swaps plank's vocabulary out and `additionalVerbs` mixes more into it; declare one or the other, since a manifest with both gets a warning and plank's own verbs. Either can be a plain list, used whatever the agent is doing, or an object that sorts the words by moment: `thinking`, `generating`, `tool` (a tool is running), `prefill` (reading the context) and `fun` (the rare one-in-twenty surprise). A moment the object leaves out keeps plank's words for it. The three published profiles each replace the lot: d3v1l schemes and smites, EAP muses and versifies, HAL computes and actuates.
 

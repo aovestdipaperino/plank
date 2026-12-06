@@ -417,8 +417,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--dir-steering-from` flags (and the older `--dir-steering-file`) are refused
   as unknown options, and `/steer` and the footer's steering segment are gone.
   A `steering` block in a profile or in an `engines.local.json` entry is
-  ignored with one warning, and an engine entry that carries one now loads
-  instead of being dropped. KV checkpoints
+  ignored like any other unknown key, and an engine entry that carries one
+  now loads instead of being dropped. KV checkpoints
   keep their keys. `~/.plank/models/vectors.json` is untouched and `pt` still
   reads and writes it.
 

@@ -171,14 +171,6 @@ pub fn parse(text: &str, layer: Layer, warn: &mut Vec<String>) -> Result<Catalog
     let mut engines = BTreeMap::new();
     if let Some(list) = obj.get("engines").and_then(serde_json::Value::as_object) {
         for (name, value) in list {
-            // Directional steering ran only on the removed C engine. An
-            // entry that still carries a block loads without it, with a note.
-            if value.get("steering").is_some() {
-                warn.push(format!(
-                    "engines: `{name}`: `steering` is ignored; directional steering \
-                     ran only on the removed C engine"
-                ));
-            }
             match parse_entry(name, value, layer) {
                 Ok(e) => {
                     engines.insert(name.clone(), e);
@@ -1113,14 +1105,13 @@ mod tests {
     }
 
     #[test]
-    fn an_engine_steering_block_is_ignored_with_a_note() {
+    fn a_leftover_steering_block_does_not_drop_the_engine() {
         let mut w = Vec::new();
         let text = r#"{"engines":{"x":{"main":{"path":"/m"},
             "steering":{"direction":"heretic","ffn":3}}}}"#;
         let c = parse(text, Layer::Local, &mut w).unwrap();
         assert!(c.get("x").is_some(), "the engine itself still loads");
-        assert_eq!(w.len(), 1, "{w:?}");
-        assert!(w[0].contains("`steering` is ignored"), "{}", w[0]);
+        assert!(w.is_empty(), "{w:?}");
     }
 
     #[test]

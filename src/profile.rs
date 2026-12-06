@@ -329,12 +329,6 @@ pub fn parse(manifest_text: &str, root: &Path) -> Option<ProfileSpec> {
     let agents_md = bool_field(block, "agentsMd", &mut warnings);
 
     let recommended_model = recommended_model_field(block, &mut warnings);
-    if block.get("steering").is_some() {
-        warnings.push(
-            "profile: steering is ignored; directional steering ran only on the removed C engine"
-                .to_string(),
-        );
-    }
 
     let grids = grids_field(block, &mut warnings);
 
@@ -1055,18 +1049,17 @@ mod tests {
         format!(r#"{{"profile":{{"systemPrompt":"p.md",{extra}}}}}"#)
     }
 
-    /// Directional steering ran only on the removed C engine, so a profile
-    /// that still declares it loads with one warning and nothing else.
+    /// Directional steering ran only on the removed C engine; a profile
+    /// that still declares it loads as if the key were absent.
     #[test]
-    fn a_steering_block_is_ignored_with_a_warning() {
+    fn a_leftover_steering_block_loads_silently() {
         let root = Path::new("/p");
         for extra in [
             r#""recommendedModel":"gemma4-e4b","steering":{"direction":"heretic"}"#,
             r#""steering":"heretic""#,
         ] {
             let spec = parse(&manifest(extra), root).unwrap();
-            assert_eq!(spec.warnings.len(), 1, "{extra}: {:?}", spec.warnings);
-            assert!(spec.warnings[0].contains("steering is ignored"), "{extra}");
+            assert!(spec.warnings.is_empty(), "{extra}: {:?}", spec.warnings);
         }
     }
 
