@@ -4368,3 +4368,21 @@ otherwise maps each character back through the GPT-2 byte table, dropping
 characters with no mapping; out-of-range ids (including -1) give no bytes.
 Think-mode integers outside 0-4 and 1000-1100 count as off, so 1101 renders
 like 0.
+
+## Qwen4 (`qwen4exp`) tokenizer and chat fixtures: where they came from
+
+`crates/ds4-engine/tests/fixtures/qwen4/tokenizer.json` and `chat.json` were
+recorded from the C engine at 68ba9aa5 by a small C recorder that drives its
+public API (`ds4_tokenize_text`, `ds4_tokenize_rendered_chat`,
+`ds4_chat_begin`, `ds4_chat_append_*`, `ds4_encode_chat_prompt`,
+`ds4_token_text`) against `Qwen4-35B-A3B-qwen4exp-Q4K.gguf`. The recorder is
+deliberately not in this repository, which carries no C: it and its build
+script live outside it (on the recording machine under `~/.plank/oracle/qwen4/`).
+The C was exported with `git -C <clone>/refs/ds4 archive 68ba9aa5 | tar -x`
+(the saved clone is checked out at 75ab1aa, a later merge, so its working tree
+is not the oracle) and built with the strict-FP flags M2's logits oracle
+needs (`make cpu CFLAGS="-O2 -ffp-contract=off -g -mcpu=native -std=c99"`); a
+default fast-math `make cpu` build recorded byte-identical files, as expected
+of integer and byte work. Like the DeepSeek fixtures these are
+regression pins that cannot be regenerated from the repository: a case that
+has to change is a deliberate, hand-checked edit.
