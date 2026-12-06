@@ -224,6 +224,121 @@
       ]
     },
     {
+      "kind": "text",
+      "text": "ab日本語cd",
+      "tokens": [
+        425,
+        88768,
+        6621
+      ]
+    },
+    {
+      "kind": "text",
+      "text": " 日本語",
+      "tokens": [
+        223,
+        88768
+      ]
+    },
+    {
+      "kind": "text",
+      "text": "(é",
+      "tokens": [
+        10,
+        619
+      ]
+    },
+    {
+      "kind": "text",
+      "text": "\u0001abc",
+      "tokens": [
+        192,
+        32372
+      ]
+    },
+    {
+      "kind": "text",
+      "text": "x　y",
+      "tokens": [
+        90,
+        18524,
+        91
+      ]
+    },
+    {
+      "kind": "text",
+      "text": "<｜System｜>",
+      "tokens": [
+        128799
+      ]
+    },
+    {
+      "kind": "text",
+      "text": "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij",
+      "tokens": [
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047,
+        119232,
+        772,
+        2047
+      ]
+    },
+    {
       "kind": "rendered",
       "text": "<｜begin▁of▁sentence｜><｜User｜>Hi<｜Assistant｜></think>",
       "tokens": [
