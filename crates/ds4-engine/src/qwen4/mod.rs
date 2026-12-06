@@ -7,6 +7,7 @@
 //! same architecture at width 2560 and Qwen4-35B-A3B is it at width 2048,
 //! told apart by `embedding_length` alone. Only the 2048 shape runs here.
 
+pub mod hc;
 pub mod model;
 pub mod ops;
 pub mod pool;
