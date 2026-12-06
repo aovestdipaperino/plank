@@ -92,16 +92,36 @@ impl<'a> Cursor<'a> {
         Ok(s)
     }
 
-    fn u8(&mut self) -> Result<u8, String> { Ok(self.read_bytes(1)?[0]) }
-    fn i8(&mut self) -> Result<i8, String> { Ok(self.read_bytes(1)?[0] as i8) }
-    fn u16(&mut self) -> Result<u16, String> { Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap())) }
-    fn i16(&mut self) -> Result<i16, String> { Ok(i16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap())) }
-    fn u32(&mut self) -> Result<u32, String> { Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
-    fn i32(&mut self) -> Result<i32, String> { Ok(i32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
-    fn f32(&mut self) -> Result<f32, String> { Ok(f32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap())) }
-    fn u64(&mut self) -> Result<u64, String> { Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
-    fn i64(&mut self) -> Result<i64, String> { Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
-    fn f64(&mut self) -> Result<f64, String> { Ok(f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap())) }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.read_bytes(1)?[0])
+    }
+    fn i8(&mut self) -> Result<i8, String> {
+        Ok(self.read_bytes(1)?[0] as i8)
+    }
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+    fn i16(&mut self) -> Result<i16, String> {
+        Ok(i16::from_le_bytes(self.read_bytes(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> Result<i32, String> {
+        Ok(i32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+    fn f32(&mut self) -> Result<f32, String> {
+        Ok(f32::from_le_bytes(self.read_bytes(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+    fn i64(&mut self) -> Result<i64, String> {
+        Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
+    fn f64(&mut self) -> Result<f64, String> {
+        Ok(f64::from_le_bytes(self.read_bytes(8)?.try_into().unwrap()))
+    }
 
     fn string(&mut self) -> Result<String, String> {
         let len = self.u64()? as usize;
@@ -111,20 +131,43 @@ impl<'a> Cursor<'a> {
 
     fn skip_value(&mut self, vtype: u32) -> Result<(), String> {
         match vtype {
-            0 | 1 | 7 => { self.read_bytes(1)?; }
-            2 | 3 => { self.read_bytes(2)?; }
-            4 | 5 | 6 => { self.read_bytes(4)?; }
-            10 | 11 | 12 => { self.read_bytes(8)?; }
-            8 => { let len = self.u64()? as usize; self.read_bytes(len)?; }
+            0 | 1 | 7 => {
+                self.read_bytes(1)?;
+            }
+            2 | 3 => {
+                self.read_bytes(2)?;
+            }
+            4 | 5 | 6 => {
+                self.read_bytes(4)?;
+            }
+            10 | 11 | 12 => {
+                self.read_bytes(8)?;
+            }
+            8 => {
+                let len = self.u64()? as usize;
+                self.read_bytes(len)?;
+            }
             9 => {
                 let etype = self.u32()?;
                 let count = self.u64()? as usize;
                 match etype {
-                    0 | 1 | 7 => { self.read_bytes(count)?; }
-                    2 | 3 => { self.read_bytes(count * 2)?; }
-                    4 | 5 | 6 => { self.read_bytes(count * 4)?; }
-                    10 | 11 | 12 => { self.read_bytes(count * 8)?; }
-                    _ => { for _ in 0..count { self.skip_value(etype)?; } }
+                    0 | 1 | 7 => {
+                        self.read_bytes(count)?;
+                    }
+                    2 | 3 => {
+                        self.read_bytes(count * 2)?;
+                    }
+                    4 | 5 | 6 => {
+                        self.read_bytes(count * 4)?;
+                    }
+                    10 | 11 | 12 => {
+                        self.read_bytes(count * 8)?;
+                    }
+                    _ => {
+                        for _ in 0..count {
+                            self.skip_value(etype)?;
+                        }
+                    }
                 }
             }
             _ => return Err(format!("Unknown GGUF metadata type {}", vtype)),
@@ -181,7 +224,8 @@ impl GgufFile {
     }
 
     fn open_ex<P: AsRef<Path>>(path: P, skip_tokenizer: bool) -> Result<Self, String> {
-        let file = File::open(&path).map_err(|e| format!("Failed to open {:?}: {}", path.as_ref(), e))?;
+        let file =
+            File::open(&path).map_err(|e| format!("Failed to open {:?}: {}", path.as_ref(), e))?;
         let file_len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
         let mmap_len = (file_len + page_size - 1) & !(page_size - 1);

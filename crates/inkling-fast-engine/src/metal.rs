@@ -72,7 +72,10 @@ impl MetalDevice {
             )
         };
         if raw.is_null() {
-            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+            let end = err_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(err_buf.len());
             return Err(String::from_utf8_lossy(&err_buf[..end]).into_owned());
         }
         Ok(Arc::new(Self { raw }))
@@ -102,7 +105,10 @@ impl MetalDevice {
             )
         };
         if raw.is_null() {
-            let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
+            let end = err_buf
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(err_buf.len());
             return Err(String::from_utf8_lossy(&err_buf[..end]).into_owned());
         }
         Ok(Pipeline { raw })
@@ -111,15 +117,29 @@ impl MetalDevice {
     pub fn new_shared_buffer(&self, len: usize) -> Buffer {
         let alloc_len = len.max(16);
         let raw = unsafe { metal_buffer_new_shared(self.raw, alloc_len) };
-        assert!(!raw.is_null(), "Failed to allocate shared Metal buffer of {} bytes", alloc_len);
-        Buffer { raw, len: alloc_len }
+        assert!(
+            !raw.is_null(),
+            "Failed to allocate shared Metal buffer of {} bytes",
+            alloc_len
+        );
+        Buffer {
+            raw,
+            len: alloc_len,
+        }
     }
 
     pub fn new_private_buffer(&self, len: usize) -> Buffer {
         let alloc_len = len.max(16);
         let raw = unsafe { metal_buffer_new_private(self.raw, alloc_len) };
-        assert!(!raw.is_null(), "Failed to allocate private Metal buffer of {} bytes", alloc_len);
-        Buffer { raw, len: alloc_len }
+        assert!(
+            !raw.is_null(),
+            "Failed to allocate private Metal buffer of {} bytes",
+            alloc_len
+        );
+        Buffer {
+            raw,
+            len: alloc_len,
+        }
     }
 
     /// Safety: `ptr` must be page-aligned and remain valid for the lifetime of the returned Buffer.
