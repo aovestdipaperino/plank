@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use ds4_engine::ops;
 use ds4_engine::quant::{f16, iq2_xxs, q2_k, q8_0, q8_k};
 use serde_json::Value;
 
@@ -257,4 +258,156 @@ fn iq2_xxs_dot_f32_matches_c_bitwise() {
         }
     }
     report("iq2_xxs_dot_f32", ok, cs.len());
+}
+
+/// Largest distance in units in the last place between two finite f32s.
+fn ulps(a: f32, b: f32) -> u64 {
+    if a.to_bits() == b.to_bits() {
+        return 0;
+    }
+    if a.is_nan() || b.is_nan() || a.is_infinite() != b.is_infinite() {
+        return u64::MAX;
+    }
+    // Map the sign-magnitude bit pattern onto a monotonic integer line.
+    let key = |f: f32| {
+        let i = i64::from(f.to_bits().cast_signed());
+        if i < 0 { i64::from(i32::MIN) - i } else { i }
+    };
+    key(a).abs_diff(key(b))
+}
+
+/// Every element of `got` within `tol` ulps of `want`, or both tiny (below
+/// `1e-30`, where an ulp is meaningless against libm differences).
+fn close(got: &[f32], want: &[f32], tol: u64) -> bool {
+    got.len() == want.len()
+        && got
+            .iter()
+            .zip(want)
+            .all(|(&g, &w)| ulps(g, w) <= tol || (g.abs() < 1.0e-30 && w.abs() < 1.0e-30))
+}
+
+#[test]
+fn rms_norms_match_c_bitwise() {
+    let cs = cases("rms_norm");
+    let mut ok = 0;
+    for c in cs {
+        let x = f32s(&c["x"]);
+        let eps = f32::from_bits(bits(&c["eps"]));
+        let mut out = vec![0.0f32; x.len()];
+        match int(&c["mode"]) {
+            0 => ops::rms_norm_no_weight(&mut out, &x, eps),
+            1 => ops::rms_norm_weight(&mut out, &x, &f32s(&c["weight"]), eps),
+            _ => {
+                out.copy_from_slice(&x);
+                ops::head_rms_norm(&mut out, int(&c["head_dim"]), eps);
+            }
+        }
+        let want = f32s(&c["result"]);
+        if out
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(want.iter().map(|v| v.to_bits()))
+        {
+            ok += 1;
+        }
+    }
+    report("rms_norm", ok, cs.len());
+}
+
+#[test]
+fn sigmoid_matches_c_within_2_ulps() {
+    let c = &cases("sigmoid_stable")[0];
+    let x = f32s(&c["x"]);
+    let want = f32s(&c["result"]);
+    let got: Vec<f32> = x.iter().map(|&v| ops::sigmoid_stable(v)).collect();
+    assert!(close(&got, &want, 2), "sigmoid_stable diverges from the C");
+}
+
+#[test]
+fn hc_sinkhorn_matches_c_within_4_ulps() {
+    let cs = cases("hc_split_sinkhorn");
+    let mut ok = 0;
+    for c in cs {
+        let got = ops::hc_split_sinkhorn(
+            &f32s(&c["mix"]),
+            &f32s(&c["scale"]),
+            &f32s(&c["base"]),
+            4,
+            20,
+            1.0e-6,
+        );
+        if close(&got, &f32s(&c["result"]), 4) {
+            ok += 1;
+        }
+    }
+    report("hc_split_sinkhorn", ok, cs.len());
+}
+
+#[test]
+fn hc_sum_post_and_head_weights_match_c() {
+    let cs = cases("hc_sum_post");
+    let mut ok = 0;
+    for c in cs {
+        let want = f32s(&c["result"]);
+        let good = match int(&c["mode"]) {
+            0 => {
+                let ne = int(&c["n_embd"]);
+                let mut out = vec![0.0f32; ne];
+                ops::hc_weighted_sum(&mut out, &f32s(&c["x"]), &f32s(&c["weights"]), ne);
+                out.iter()
+                    .map(|v| v.to_bits())
+                    .eq(want.iter().map(|v| v.to_bits()))
+            }
+            1 => {
+                let ne = int(&c["n_embd"]);
+                let mut out = vec![0.0f32; 4 * ne];
+                ops::hc_post(
+                    &mut out,
+                    &f32s(&c["block"]),
+                    &f32s(&c["residual"]),
+                    &f32s(&c["post"]),
+                    &f32s(&c["comb"]),
+                    ne,
+                );
+                out.iter()
+                    .map(|v| v.to_bits())
+                    .eq(want.iter().map(|v| v.to_bits()))
+            }
+            _ => {
+                let got = ops::output_hc_weights(
+                    &f32s(&c["pre"]),
+                    f32s(&c["scale0"])[0],
+                    &f32s(&c["base"]),
+                    f32s(&c["eps"])[0],
+                );
+                close(&got, &want, 2)
+            }
+        };
+        if good {
+            ok += 1;
+        }
+    }
+    report("hc_sum_post", ok, cs.len());
+}
+
+#[test]
+fn rope_tail_matches_c_within_absolute_tolerance() {
+    // The rotation subtracts operands of magnitude ~|x|, so a 1-ulp libm
+    // difference in cosf/sinf (the C fuses them into one sincos call, Rust
+    // calls each) shows as several ulps of a cancelled result. Compare
+    // against an absolute 5e-7 instead: real bugs are orders larger.
+    let cs = cases("rope_tail");
+    let mut ok = 0;
+    for c in cs {
+        let params =
+            ops::RopeParams::for_layer(&ops::RopeShape::FLASH41, int(&c["compress_ratio"]) != 0);
+        let mut x = f32s(&c["x"]);
+        let pos = u32::try_from(int(&c["pos"])).expect("pos");
+        ops::rope_tail(&mut x, 512, 64, pos, &params, int(&c["inverse"]) != 0);
+        let want = f32s(&c["result"]);
+        if x.iter().zip(&want).all(|(g, w)| (g - w).abs() <= 5.0e-7) {
+            ok += 1;
+        }
+    }
+    report("rope_tail", ok, cs.len());
 }

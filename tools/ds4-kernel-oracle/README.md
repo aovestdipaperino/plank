@@ -37,3 +37,12 @@ Top level: `{"seed", "generator", "policy", "families": {<name>: {"c_function", 
 | `f16_dot` | 99 | `dot_f16_row` (9183), n in 1/7/32/64/5120 | `n`, `row` (hex f16), `x`, `result` |
 
 The Q8_0 dot's `xq`/`scales` are the quantizer's output over `x`, so the dot can be replayed from `xq`/`scales` alone, or end to end from `x`.
+
+## Milestone 2b families
+
+`rms_norm` (ds4.c:9147/9156/9165), `sigmoid_stable` (12812), `hc_split_sinkhorn` (12111),
+`hc_sum_post` (`hc_weighted_sum_one` 12192, `hc_post_one` 12291, output-head weights 16395),
+`rope_tail` (`rope_tail_layer_inplace` 12685, run under the V4.1 shape). Norms and the
+hyper-connection sums are bit-exact; functions calling libm (`expf`, `cosf`, `sinf`, `powf`,
+`logf`) are compared with a few-ulp tolerance, RoPE with an absolute 5e-7 because the C fuses
+`cosf`/`sinf` into one sincos call.

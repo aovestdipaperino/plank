@@ -336,6 +336,164 @@ static void fam_f16_dot(void) {
     family_end();
 }
 
+
+/* ---- milestone 2b: norms, hyper-connections, RoPE ---------------------- */
+static void fam_rms_norm(void) {
+    family_begin("rms_norm", "rms_norm_no_weight (ds4.c:9147), rms_norm_weight (9156), head_rms_norm_inplace (9165)",
+                 "x, weight: f32 bits; eps: f32 bits; mode: 0 no weight, 1 weight, 2 per-head "
+                 "(n_head heads of head_dim, no weight); result: f32 bits. Bitwise: f64 sum, "
+                 "f32 sqrt, same order as the C");
+    static const int ns[] = {7, 512, 5120, 20480};
+    static const float epss[] = {1.0e-20f, 1.0e-6f};
+    for (int si = 0; si < 4; si++) {
+        for (int c = 0; c < (ns[si] >= 20480 ? 3 : ns[si] >= 5120 ? 6 : 12); c++) {
+            size_t n = (size_t)ns[si];
+            static float x[20480], w[20480], out[20480];
+            int kind = c < 6 ? V_RANDOM : (c - 6) % 5 + 1; /* 1..5 are the edge kinds */
+            fill_vec(x, n, kind);
+            for (size_t i = 0; i < n; i++) w[i] = (float)(0.5 + rndu());
+            float eps = epss[c & 1];
+            int mode = c % 3;
+            if (mode == 0) rms_norm_no_weight(out, x, n, eps);
+            else if (mode == 1) rms_norm_weight(out, x, w, n, eps);
+            else {
+                uint32_t hd = n >= 512 ? 512 : 7;
+                uint32_t nh = (uint32_t)(n / hd);
+                memcpy(out, x, n * sizeof(float));
+                head_rms_norm_inplace(out, nh, hd, eps);
+            }
+            case_begin(vkind_name[kind]);
+            p_u32("n", (uint32_t)n);
+            p_u32("mode", (uint32_t)mode);
+            p_u32("head_dim", mode == 2 ? (n >= 512 ? 512u : 7u) : 0u);
+            p_u32("eps", fbits(eps));
+            p_f32s("x", x, n);
+            p_f32s("weight", w, mode == 1 ? n : 0);
+            p_f32s("result", out, n);
+            case_end();
+        }
+    }
+    family_end();
+}
+
+static void fam_sigmoid_stable(void) {
+    family_begin("sigmoid_stable", "sigmoid_stable (ds4.c:12812)",
+                 "x: f32 bits; result: f32 bits. expf is libm, so compared with a 2 ulp tolerance");
+    static float x[4096], out[4096];
+    for (size_t i = 0; i < 4096; i++) {
+        x[i] = i < 64 ? (float)((int)i - 32) * 4.0f : (float)(rndn() * 30.0);
+        out[i] = sigmoid_stable(x[i]);
+    }
+    case_begin("sweep");
+    p_f32s("x", x, 4096);
+    p_f32s("result", out, 4096);
+    case_end();
+    family_end();
+}
+
+static void fam_hc_split(void) {
+    family_begin("hc_split_sinkhorn", "hc_split_sinkhorn_one (ds4.c:12111)",
+                 "mix[24], scale[3], base[24]: f32 bits; n_hc 4, iters 20, eps 1e-6; result[24] f32 bits "
+                 "(pre 4, post 4, comb 16). expf is libm: 4 ulp tolerance");
+    for (int c = 0; c < 48; c++) {
+        float mix[24], scale[3], base[24], out[24];
+        double mag = c < 24 ? 1.0 : 6.0;
+        for (int i = 0; i < 24; i++) { mix[i] = (float)(rndn() * mag); base[i] = (float)(rndn() * mag); }
+        for (int i = 0; i < 3; i++) scale[i] = (float)(0.1 + rndu() * 2.0);
+        hc_split_sinkhorn_one(out, mix, scale, base, 4, 20, 1.0e-6f);
+        case_begin("random");
+        p_f32s("mix", mix, 24);
+        p_f32s("scale", scale, 3);
+        p_f32s("base", base, 24);
+        p_f32s("result", out, 24);
+        case_end();
+    }
+    family_end();
+}
+
+static void fam_hc_sum_post(void) {
+    family_begin("hc_sum_post", "hc_weighted_sum_one (ds4.c:12192), hc_post_one (12291), output head weights (16395)",
+                 "mode 0 weighted sum: x[n_hc*n_embd], weights[n_hc] -> result[n_embd]; "
+                 "mode 1 post: block[n_embd], residual[n_hc*n_embd], post[n_hc], comb[n_hc*n_hc] -> "
+                 "result[n_hc*n_embd]; mode 2 output head weights: pre[4], scale0, base[4], eps -> w[4]. "
+                 "Bitwise (modes 0, 1); mode 2 uses expf: 2 ulp tolerance");
+    static const uint32_t nes[] = {1, 64, 5120};
+    for (int si = 0; si < 3; si++) {
+        for (int c = 0; c < (nes[si] >= 5120 ? 2 : 8); c++) {
+            uint32_t ne = nes[si];
+            static float x[4 * 5120], w[4], blk[5120], post[4], comb[16], out[4 * 5120];
+            for (uint32_t i = 0; i < 4 * ne; i++) x[i] = (float)(rndn());
+            for (int i = 0; i < 4; i++) { w[i] = (float)rndn(); post[i] = (float)(rndu() * 2.0); }
+            for (uint32_t i = 0; i < ne; i++) blk[i] = (float)rndn();
+            for (int i = 0; i < 16; i++) comb[i] = (float)(rndu() * 0.6);
+            hc_weighted_sum_one(out, x, w, ne, 4);
+            case_begin("sum");
+            p_u32("mode", 0);
+            p_u32("n_embd", ne);
+            p_f32s("x", x, 4 * ne);
+            p_f32s("weights", w, 4);
+            p_f32s("result", out, ne);
+            case_end();
+            hc_post_one(out, blk, x, post, comb, ne, 4);
+            case_begin("post");
+            p_u32("mode", 1);
+            p_u32("n_embd", ne);
+            p_f32s("block", blk, ne);
+            p_f32s("residual", x, 4 * ne);
+            p_f32s("post", post, 4);
+            p_f32s("comb", comb, 16);
+            p_f32s("result", out, 4 * ne);
+            case_end();
+        }
+    }
+    for (int c = 0; c < 32; c++) {
+        float pre[4], base[4], w[4], scale0 = (float)(0.1 + rndu() * 2.0);
+        for (int i = 0; i < 4; i++) { pre[i] = (float)(rndn() * 4.0); base[i] = (float)rndn(); }
+        for (uint32_t i = 0; i < 4; i++) w[i] = sigmoid_stable(pre[i] * scale0 + base[i]) + DS4_HC_EPS;
+        case_begin("head_weights");
+        p_u32("mode", 2);
+        p_f32s("pre", pre, 4);
+        p_f32s("scale0", &scale0, 1);
+        p_f32s("base", base, 4);
+        p_f32s("eps", &(float){DS4_HC_EPS}, 1);
+        p_f32s("result", w, 4);
+        case_end();
+    }
+    family_end();
+}
+
+static void fam_rope(void) {
+    family_begin("rope_tail", "rope_tail_layer_inplace (ds4.c:12685) under the V4.1 shape",
+                 "layer: il; compress ratio taken from the V4.1 layout (0 for il<2, 2 for il<20, else 1); "
+                 "x: n_head*head_dim f32 bits; n_rot 64, head_dim 512; inverse 0/1; result f32 bits. "
+                 "cosf/sinf/powf/logf are libm: 4 ulp tolerance");
+    g_ds4_shape = DS4_SHAPE_FLASH41;
+    for (uint32_t il = 0; il < 40; il++) {
+        g_ds4_compress_ratios[il] = il < 2 ? 0u : il < 20 ? 2u : 1u;
+    }
+    static const uint32_t layers[] = {0, 1, 2, 19, 20, 39};
+    static const uint32_t poss[] = {0, 1, 7, 127, 4095, 70000};
+    for (int li = 0; li < 6; li++) {
+        for (int pi = 0; pi < 6; pi++) {
+            for (int inv = 0; inv < 2; inv++) {
+                static float x[2 * 512], out[2 * 512];
+                for (int i = 0; i < 2 * 512; i++) x[i] = (float)rndn();
+                memcpy(out, x, sizeof(out));
+                rope_tail_layer_inplace(out, 2, 512, 64, poss[pi], layers[li], inv != 0);
+                case_begin("rope");
+                p_u32("layer", layers[li]);
+                p_u32("compress_ratio", layers[li] < 2 ? 0u : layers[li] < 20 ? 2u : 1u);
+                p_u32("pos", poss[pi]);
+                p_u32("inverse", (uint32_t)inv);
+                p_f32s("x", x, 2 * 512);
+                p_f32s("result", out, 2 * 512);
+                case_end();
+            }
+        }
+    }
+    family_end();
+}
+
 int main(void) {
     /* The engine runs this at startup (ds4.c:2190); the Q8_K variant of the
      * IQ2_XXS dot reads the table without initialising it. */
@@ -352,6 +510,11 @@ int main(void) {
     fam_iq2_xxs_q8k();
     fam_iq2_xxs_f32();
     fam_f16_dot();
+    fam_rms_norm();
+    fam_sigmoid_stable();
+    fam_hc_split();
+    fam_hc_sum_post();
+    fam_rope();
     fputs("\n}}\n", stdout);
     return 0;
 }
