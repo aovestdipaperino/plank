@@ -324,9 +324,13 @@ fn select_matches_the_c() {
             2048,
         );
         let want = u32s(&c["sel"]);
-        if !cfg!(target_os = "macos") && gap == 0.0 {
+        // The 512th best score: the scale of the near-tie rule below.
+        let score512 = f32_of(&c["score512"]);
+        if !cfg!(target_os = "macos") && gap < 1e-5 * score512.abs() {
             // A 1-ulp rope difference off macOS could reorder a near-tie.
-            println!("select pos {pos} {tie}: gap 0, not asserted off macOS");
+            println!(
+                "select pos {pos} {tie}: gap {gap:e} below 1e-5 * |{score512:e}|, not asserted off macOS"
+            );
             continue;
         }
         assert_eq!(sel, want, "select pos {pos} tie {tie}");
