@@ -24,6 +24,14 @@ fn u32_to_f32(v: u32) -> f32 {
 
 #[expect(
     clippy::cast_precision_loss,
+    reason = "mirrors the C's (float)uint32 of a head dimension"
+)]
+pub(crate) fn usize_to_f32(v: usize) -> f32 {
+    v as f32
+}
+
+#[expect(
+    clippy::cast_precision_loss,
     reason = "mirrors the C's (double)/(float) conversion of an element count"
 )]
 fn usize_to_f64(v: usize) -> f64 {

@@ -494,6 +494,197 @@ static void fam_rope(void) {
     family_end();
 }
 
+/* ---- M2c-1: sink attention, grouped output projection, shared FFN ------ *
+ * These call the C's own layer functions on a fake ds4_model whose "mapped
+ * file" is a heap buffer, so tensor_data() and the matvec drivers run
+ * unchanged. The shape is a copy of FLASH41 with the dimensions the case
+ * needs (the real tensors would not fit a fixture). */
+static ds4_model fake_model(uint8_t *map, uint64_t size) {
+    ds4_model m;
+    memset(&m, 0, sizeof(m));
+    m.map = map;
+    m.size = size;
+    m.file_size = size;
+    return m;
+}
+
+static void fake_tensor(ds4_tensor *t, uint64_t off, uint64_t bytes, uint32_t type,
+                        uint64_t d0, uint64_t d1) {
+    memset(t, 0, sizeof(*t));
+    t->ndim = 2;
+    t->dim[0] = d0;
+    t->dim[1] = d1;
+    t->type = type;
+    t->abs_offset = off;
+    t->bytes = bytes;
+    t->elements = d0 * d1;
+}
+
+static void rand_q8_rows(uint8_t *p, size_t rows, size_t blocks, int elo, int ehi) {
+    for (size_t r = 0; r < rows; r++) {
+        for (size_t b = 0; b < blocks; b++) {
+            uint16_t d = rnd_f16(elo, ehi);
+            if (rnd32() % 16 == 0) d = 0;
+            memcpy(p, &d, 2);
+            for (int i = 0; i < 32; i++) p[2 + i] = (uint8_t)rnd32();
+            p += 34;
+        }
+    }
+}
+
+static void fam_attention_rows(void) {
+    family_begin("attention_rows", "layer_attention_rows_one (ds4.c:12822)",
+                 "q: n_head*head_dim f32 bits (NOT pre-scaled: the C multiplies each dot by "
+                 "1/sqrtf(head_dim)); kv: n_kv*head_dim f32 bits; sinks: n_head f32 bits; "
+                 "result: n_head*head_dim f32 bits. The shape is FLASH41 with n_head/head_dim "
+                 "overridden per case. expf is libm: ulp/abs tolerance");
+    struct { uint32_t nh, hd, nkv; double qmag, smag; } cs[] = {
+        {4, 64, 1, 1.0, 1.0},   {4, 64, 2, 1.0, 1.0},   {4, 64, 5, 3.0, 1.0},
+        {4, 64, 33, 1.0, 1.0},  {4, 64, 200, 2.0, 1.0}, {1, 16, 513, 1.0, 1.0},
+        {1, 16, 513, 8.0, 1.0}, {2, 32, 9, 1.0, 40.0},  {2, 32, 9, 4.0, -60.0},
+        {3, 8, 7, 0.0, 1.0},    {16, 512, 4, 1.0, 1.0}, {16, 512, 40, 0.5, 2.0},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t nh = cs[c].nh, hd = cs[c].hd, nkv = cs[c].nkv;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_head = nh;
+        g_ds4_shape.n_head_dim = hd;
+        float *q = malloc((size_t)nh * hd * 4), *kv = malloc((size_t)nkv * hd * 4);
+        float *out = malloc((size_t)nh * hd * 4), sinks[16];
+        for (size_t i = 0; i < (size_t)nh * hd; i++) q[i] = (float)(rndn() * cs[c].qmag);
+        for (size_t i = 0; i < (size_t)nkv * hd; i++) kv[i] = (float)rndn();
+        for (uint32_t h = 0; h < nh; h++) sinks[h] = (float)(rndn() * cs[c].smag);
+        if (cs[c].smag == -60.0 || cs[c].smag == 40.0) for (uint32_t h = 0; h < nh; h++) sinks[h] = (float)cs[c].smag + (float)h;
+        ds4_model m = fake_model((uint8_t *)sinks, sizeof(sinks));
+        ds4_tensor ts;
+        fake_tensor(&ts, 0, (uint64_t)nh * 4, 0, nh, 1);
+        ds4_layer_weights layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.attn_sinks = &ts;
+        layer_attention_rows_one(out, &m, &layer, q, kv, nkv);
+        case_begin("random");
+        p_u32("n_head", nh);
+        p_u32("head_dim", hd);
+        p_u32("n_kv", nkv);
+        p_f32s("q", q, (size_t)nh * hd);
+        p_f32s("kv", kv, (size_t)nkv * hd);
+        p_f32s("sinks", sinks, nh);
+        p_f32s("result", out, (size_t)nh * hd);
+        case_end();
+        free(q); free(kv); free(out);
+    }
+    family_end();
+}
+
+static void fam_grouped_out(void) {
+    family_begin("grouped_out", "matvec_q8_0_grouped_rows + matvec_q8_0 (ds4.c:10097, 9989), as layer_grouped_out_one (12875) calls them",
+                 "layer_grouped_out_one hardcodes n_groups 8 and rank 1024 (a 35 MB tensor), so the "
+                 "harness makes the same two calls it makes with the case's own n_groups/group_dim/rank "
+                 "on a fake model. heads: n_groups*group_dim f32 bits; wa: hex of n_groups*rank Q8_0 rows "
+                 "of group_dim values; wb: hex of out_dim Q8_0 rows of n_groups*rank values; "
+                 "result: out_dim f32 bits. Pure integer dots and in-order f32 sums: bitwise");
+    struct { uint32_t ng, gd, rank, out; } cs[] = {
+        {2, 64, 16, 8}, {2, 64, 16, 8}, {3, 48, 8, 5}, {1, 32, 32, 4},
+        {4, 96, 8, 7},  {8, 512, 16, 32}, {2, 40, 12, 6},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t ng = cs[c].ng, gd = cs[c].gd, rank = cs[c].rank, od = cs[c].out;
+        uint32_t ba = (gd + 31) / 32, bb = (ng * rank + 31) / 32;
+        size_t a_bytes = (size_t)ng * rank * ba * 34, b_bytes = (size_t)od * bb * 34;
+        uint8_t *map = malloc(a_bytes + b_bytes);
+        rand_q8_rows(map, (size_t)ng * rank, ba, 5, 12);
+        rand_q8_rows(map + a_bytes, od, bb, 5, 12);
+        float *heads = malloc((size_t)ng * gd * 4), *low = calloc((size_t)ng * rank, 4);
+        float *out = malloc((size_t)od * 4);
+        for (size_t i = 0; i < (size_t)ng * gd; i++) heads[i] = (float)(rndn() * 1.5);
+        ds4_model m = fake_model(map, a_bytes + b_bytes);
+        ds4_tensor ta, tb;
+        fake_tensor(&ta, 0, a_bytes, 8, gd, (uint64_t)ng * rank);
+        fake_tensor(&tb, a_bytes, b_bytes, 8, (uint64_t)ng * rank, od);
+        matvec_q8_0_grouped_rows(low, &m, &ta, heads, ng, gd, rank);
+        matvec_q8_0(out, &m, &tb, low);
+        case_begin("random");
+        p_u32("n_groups", ng);
+        p_u32("group_dim", gd);
+        p_u32("rank", rank);
+        p_u32("out_dim", od);
+        p_f32s("heads", heads, (size_t)ng * gd);
+        p_hex("wa", map, a_bytes);
+        p_hex("wb", map + a_bytes, b_bytes);
+        p_f32s("result", out, od);
+        case_end();
+        free(map); free(heads); free(low); free(out);
+    }
+    family_end();
+}
+
+static void fam_swiglu_shared_ffn(void) {
+    family_begin("shared_ffn", "layer_shared_ffn_one (ds4.c:12963), swiglu (12950), silu (12940)",
+                 "mode 0 swiglu: gate/up f32 bits, clamp f32 bits, result f32 bits (expf: ulp tolerance). "
+                 "mode 1 shared ffn on a fake model: x: in_dim f32 bits; wg/wu: hex of hidden Q8_0 rows "
+                 "of in_dim values; wd: hex of out_dim=in_dim Q8_0 rows of hidden values; clamp is "
+                 "shape.swiglu_clamp_exp (0 disables); result: in_dim f32 bits (expf: tolerance)");
+    for (int c = 0; c < 12; c++) {
+        static const float clamps[] = {10.0f, 0.0f, 0.5f};
+        float clamp = clamps[c % 3];
+        float g[256], u[256], out[256];
+        for (int i = 0; i < 256; i++) {
+            g[i] = (float)(rndn() * (c < 6 ? 2.0 : 12.0));
+            u[i] = (float)(rndn() * (c < 6 ? 2.0 : 12.0));
+        }
+        swiglu(out, g, u, 256, clamp);
+        case_begin("swiglu");
+        p_u32("mode", 0);
+        p_f32s("gate", g, 256);
+        p_f32s("up", u, 256);
+        p_f32s("clamp", &clamp, 1);
+        p_f32s("result", out, 256);
+        case_end();
+    }
+    struct { uint32_t in, hid; float clamp; } cs[] = {
+        {64, 64, 10.0f}, {64, 96, 10.0f}, {32, 32, 0.0f}, {96, 64, 0.5f},
+        {128, 256, 10.0f}, {64, 40, 10.0f}, {40, 64, 10.0f},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t in = cs[c].in, hid = cs[c].hid;
+        uint32_t bi = (in + 31) / 32, bh = (hid + 31) / 32;
+        size_t g_bytes = (size_t)hid * bi * 34, d_bytes = (size_t)in * bh * 34;
+        uint8_t *map = malloc(2 * g_bytes + d_bytes);
+        rand_q8_rows(map, hid, bi, 6, 11);
+        rand_q8_rows(map + g_bytes, hid, bi, 6, 11);
+        rand_q8_rows(map + 2 * g_bytes, in, bh, 6, 11);
+        float *x = malloc((size_t)in * 4), *out = malloc((size_t)in * 4);
+        for (size_t i = 0; i < in; i++) x[i] = (float)(rndn() * 2.0);
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_ff_exp = hid;
+        g_ds4_shape.swiglu_clamp_exp = cs[c].clamp;
+        ds4_model m = fake_model(map, 2 * g_bytes + d_bytes);
+        ds4_tensor tg, tu, td;
+        fake_tensor(&tg, 0, g_bytes, 8, in, hid);
+        fake_tensor(&tu, g_bytes, g_bytes, 8, in, hid);
+        fake_tensor(&td, 2 * g_bytes, d_bytes, 8, hid, in);
+        ds4_layer_weights layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.ffn_gate_shexp = &tg;
+        layer.ffn_up_shexp = &tu;
+        layer.ffn_down_shexp = &td;
+        layer_shared_ffn_one(out, &m, &layer, x);
+        case_begin("shared");
+        p_u32("mode", 1);
+        p_u32("in_dim", in);
+        p_u32("hidden", hid);
+        p_f32s("clamp", &cs[c].clamp, 1);
+        p_f32s("x", x, in);
+        p_hex("wg", map, g_bytes);
+        p_hex("wu", map + g_bytes, g_bytes);
+        p_hex("wd", map + 2 * g_bytes, d_bytes);
+        p_f32s("result", out, in);
+        case_end();
+        free(map); free(x); free(out);
+    }
+    family_end();
+}
+
 int main(void) {
     /* The engine runs this at startup (ds4.c:2190); the Q8_K variant of the
      * IQ2_XXS dot reads the table without initialising it. */
@@ -515,6 +706,9 @@ int main(void) {
     fam_hc_split();
     fam_hc_sum_post();
     fam_rope();
+    fam_attention_rows();
+    fam_grouped_out();
+    fam_swiglu_shared_ffn();
     fputs("\n}}\n", stdout);
     return 0;
 }

@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use ds4_engine::ops;
 use ds4_engine::quant::{f16, iq2_xxs, q2_k, q8_0, q8_k};
+use ds4_engine::{attn, ffn, ops};
 use serde_json::Value;
 
 fn fixtures() -> &'static Value {
@@ -410,4 +410,111 @@ fn rope_tail_matches_c_within_absolute_tolerance() {
         }
     }
     report("rope_tail", ok, cs.len());
+}
+
+#[test]
+fn attention_rows_match_c() {
+    // Same scalar loop order as the C; only expf is libm, which can differ by
+    // an ulp per weight. Outputs are weighted sums of N(0,1)-ish rows and can
+    // cancel, so compare against the row magnitude: 1e-5 of the largest |want|
+    // per case (a real bug, e.g. a missing scale, is orders larger).
+    let cs = cases("attention_rows");
+    let mut ok = 0;
+    let mut exact = 0;
+    for c in cs {
+        let got = attn::attention_rows(
+            &f32s(&c["q"]),
+            &f32s(&c["kv"]),
+            &f32s(&c["sinks"]),
+            int(&c["head_dim"]),
+        );
+        let want = f32s(&c["result"]);
+        let scale = want.iter().fold(1.0e-30f32, |m, v| m.max(v.abs()));
+        if got.len() == want.len()
+            && got
+                .iter()
+                .zip(&want)
+                .all(|(g, w)| (g - w).abs() <= 1.0e-5 * scale)
+        {
+            ok += 1;
+        }
+        if got
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(want.iter().map(|v| v.to_bits()))
+        {
+            exact += 1;
+        }
+    }
+    eprintln!(
+        "attention_rows: {exact}/{} bit-exact on this libm",
+        cs.len()
+    );
+    report("attention_rows", ok, cs.len());
+}
+
+#[test]
+fn grouped_out_matches_c_bitwise() {
+    let cs = cases("grouped_out");
+    let mut ok = 0;
+    for c in cs {
+        let shape = attn::GroupedOut {
+            n_groups: int(&c["n_groups"]),
+            group_dim: int(&c["group_dim"]),
+            rank: int(&c["rank"]),
+            out_dim: int(&c["out_dim"]),
+        };
+        let got = attn::grouped_out(&f32s(&c["heads"]), &hex(&c["wa"]), &hex(&c["wb"]), shape);
+        let want = f32s(&c["result"]);
+        if got
+            .iter()
+            .map(|v| v.to_bits())
+            .eq(want.iter().map(|v| v.to_bits()))
+        {
+            ok += 1;
+        }
+    }
+    report("grouped_out", ok, cs.len());
+}
+
+#[test]
+fn swiglu_and_shared_ffn_match_c() {
+    // The Q8_0 dots are exact; silu goes through expf, so the f32 results are
+    // compared within 4 ulps (swiglu) and 1e-5 of the output magnitude (the
+    // FFN, whose down projection re-quantizes the swiglu output: a 1-ulp
+    // libm difference can flip a quant step, hence the looser bound).
+    let cs = cases("shared_ffn");
+    let mut ok = 0;
+    for c in cs {
+        let want = f32s(&c["result"]);
+        let good = if int(&c["mode"]) == 0 {
+            let gate = f32s(&c["gate"]);
+            let mut got = vec![0.0f32; gate.len()];
+            ffn::swiglu(&mut got, &gate, &f32s(&c["up"]), f32s(&c["clamp"])[0]);
+            close(&got, &want, 4)
+        } else {
+            let shape = ffn::SharedFfn {
+                in_dim: int(&c["in_dim"]),
+                hidden: int(&c["hidden"]),
+                clamp: f32s(&c["clamp"])[0],
+            };
+            let got = ffn::shared_ffn(
+                &f32s(&c["x"]),
+                &hex(&c["wg"]),
+                &hex(&c["wu"]),
+                &hex(&c["wd"]),
+                shape,
+            );
+            let scale = want.iter().fold(1.0e-30f32, |m, v| m.max(v.abs()));
+            got.len() == want.len()
+                && got
+                    .iter()
+                    .zip(&want)
+                    .all(|(g, w)| (g - w).abs() <= 1.0e-5 * scale)
+        };
+        if good {
+            ok += 1;
+        }
+    }
+    report("shared_ffn", ok, cs.len());
 }

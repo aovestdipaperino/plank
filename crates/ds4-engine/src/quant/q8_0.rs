@@ -106,6 +106,25 @@ pub fn dot_row(row: &[u8], x: &Activation, n: usize) -> f32 {
     acc
 }
 
+/// Bytes of one weight row of `in_dim` values.
+#[must_use]
+pub fn row_bytes(in_dim: usize) -> usize {
+    in_dim.div_ceil(BLOCK_VALUES) * BLOCK_BYTES
+}
+
+/// `matvec_q8_0_rows_prequant`: `out[r] = dot_row(row r, x)` over consecutive
+/// rows of `in_dim` values held back to back in `w`.
+///
+/// # Panics
+/// If `w` holds fewer than `out.len()` rows.
+pub fn matvec(w: &[u8], x: &Activation, in_dim: usize, out: &mut [f32]) {
+    let stride = row_bytes(in_dim);
+    for (row, o) in w.chunks_exact(stride).zip(out.iter_mut()) {
+        *o = dot_row(row, x, in_dim);
+    }
+    assert!(w.len() >= out.len() * stride, "weight rows");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
