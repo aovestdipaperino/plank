@@ -1,0 +1,39 @@
+# ds4-kernel-oracle
+
+A tiny C harness that `#include`s `refs/ds4/ds4.c`, so its `static` CPU kernels are reachable, runs them on seeded random inputs and prints the results as JSON. `ds4-engine`'s Rust quant kernels are replayed against that JSON (`crates/ds4-engine/tests/fixtures/kernels.json`) with no C needed at test time.
+
+## Regenerate
+
+```sh
+tools/ds4-kernel-oracle/gen.sh
+```
+
+Needs `cc` and the `refs/ds4` submodule. Everything is built in a temp directory (never inside `refs/ds4`); only `kernels.json` is written. Output is deterministic (fixed xorshift64* seed), so a rerun must leave the file unchanged.
+
+## How it links
+
+`ds4.c` has no `main` but references symbols from its sibling CPU-core sources. `gen.sh` compiles exactly the Makefile's `CPU_CORE_OBJS` siblings (`ds4_image`, `ds4_distributed`, `ds4_tp`, `ds4_ssd`, `ds4_layer_pack`) with `-DDS4_NO_GPU` into the temp dir and links them with the harness (`-lm -pthread`).
+
+## Numeric policy
+
+Compiled `-O2 -ffp-contract=off`, no `-ffast-math`. `-U__ARM_NEON -U__ARM_FEATURE_DOTPROD` select the portable scalar branch of every kernel, so the oracle is identical on arm64 and x86 and has a well defined float reduction order. The production C builds `-O3 -ffast-math` (and NEON/dotprod on Apple silicon), which may reassociate float sums: compare integer results exactly, final f32 results by bit pattern only where the Rust reproduces the scalar order, otherwise within relative `1e-5`.
+
+Floats are stored as u32 bit patterns, raw bytes as lowercase hex (little-endian struct layouts). Denormal-only activation vectors are deliberately not generated: the C computes `1/scale` which overflows to inf and `lrintf(inf)` is implementation-defined. `tiny_magnitude` (about 1e-36) and `denormal_mix` cover the small end instead.
+
+## Fixture families
+
+Top level: `{"seed", "generator", "policy", "families": {<name>: {"c_function", "notes", "cases": [...]}}}`. Line numbers refer to `refs/ds4/ds4.c` at the pinned commit.
+
+| family | cases | C function wrapped | fields per case |
+|---|---|---|---|
+| `f16_to_f32` | 1 | `f16_to_f32` (3842) | `result[65536]`: f32 bits for every f16 pattern |
+| `q8_0_quantize` | 84 | `quantize_q8_0_activation` (9570), the activation quantizer behind `matvec_q8_0_*` and `cpu_decode_quantize_q8_0` (10054) | `kind`, `n`, `x`, `xq` (hex int8), `scales` (f32 bits per 32-block). The C keeps `qs` and scales in separate arrays |
+| `q8_k_quantize` | 79 | `ds4_quantize_row_q8_K` (4058) | `kind`, `n`, `x`, `blocks` (hex `block_q8_K`, 292 B: f32 d, 256 i8, 16 i16 bsums) |
+| `q8_0_dot` | 99 | `dot_q8_0_row` (9333; calls `dot_i8_32`, 9319), n in 32/64/160/512/5120 | `n`, `row` (hex `block_q8_0`, 34 B), `x`, `xq`, `scales`, `result` |
+| `q2_k_dot_q8_k` | 71 | `ds4_vec_dot_q2_K_q8_K` (4098), n in 256/512/1024/2304/5120 | `n`, `row` (hex `block_q2_K`, 84 B), `x`, `xq` (hex `block_q8_K`), `result` |
+| `q2_k_value` | 8 | `q2_k_value_f32` (4218) | `row` (2 blocks hex), `values[512]` f32 bits |
+| `iq2_xxs_dot_q8_k` | 71 | `ds4_vec_dot_iq2_xxs_q8_K` (4655), what `matvec_iq2_xxs_*` call (directly, or twice through `ds4_vec_dot_iq2_xxs_pair_q8_K`, 4744) | `n`, `row` (hex `block_iq2_xxs`, 66 B), `x`, `xq`, `result` |
+| `iq2_xxs_dot_f32` | 71 | `ds4_vec_dot_iq2_xxs_f32` (4560) | `n`, `row`, `x`, `result` |
+| `f16_dot` | 99 | `dot_f16_row` (9183), n in 1/7/32/64/5120 | `n`, `row` (hex f16), `x`, `result` |
+
+The Q8_0 dot's `xq`/`scales` are the quantizer's output over `x`, so the dot can be replayed from `xq`/`scales` alone, or end to end from `x`.

@@ -1,0 +1,354 @@
+/*
+ * C kernel oracle for ds4-engine.  Includes ds4.c in one translation unit so
+ * its static CPU kernels are reachable, runs them on seeded random inputs and
+ * prints one JSON document (fixtures/kernels.json) to stdout.
+ *
+ * Build: see gen.sh.  Compiled with DS4_NO_GPU and with NEON undefined, so the
+ * portable scalar branch of every kernel is the oracle, under strict FP.
+ */
+#include "../../refs/ds4/ds4.c"
+
+/* ---- seeded PRNG ------------------------------------------------------ */
+static uint64_t rng_state = 0x9E3779B97F4A7C15ull;
+
+static uint64_t rnd64(void) {
+    uint64_t x = rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng_state = x;
+    return x * 0x2545F4914F6CDD1Dull;
+}
+static uint32_t rnd32(void) { return (uint32_t)(rnd64() >> 32); }
+/* uniform in [0,1) */
+static double rndu(void) { return (double)(rnd64() >> 11) * (1.0 / 9007199254740992.0); }
+/* bell-shaped, roughly in [-2,2] */
+static double rndn(void) { return rndu() + rndu() + rndu() + rndu() - 2.0; }
+
+/* A finite f16 with exponent field in [elo, ehi], random sign/mantissa. */
+static uint16_t rnd_f16(int elo, int ehi) {
+    uint32_t sign = rnd32() & 1u;
+    uint32_t e = (uint32_t)elo + rnd32() % (uint32_t)(ehi - elo + 1);
+    uint32_t m = rnd32() & 0x3ffu;
+    return (uint16_t)((sign << 15) | (e << 10) | m);
+}
+
+/* ---- JSON helpers ----------------------------------------------------- */
+static int first_item;
+static void sep(void) {
+    if (!first_item) fputc(',', stdout);
+    first_item = 0;
+}
+static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static void p_hex(const char *key, const void *p, size_t n) {
+    const uint8_t *b = p;
+    printf(",\"%s\":\"", key);
+    for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+    fputc('"', stdout);
+}
+static void p_f32s(const char *key, const float *x, size_t n) {
+    printf(",\"%s\":[", key);
+    for (size_t i = 0; i < n; i++) printf(i ? ",%u" : "%u", fbits(x[i]));
+    fputc(']', stdout);
+}
+static void p_u32(const char *key, uint32_t v) { printf(",\"%s\":%u", key, v); }
+static void p_str(const char *key, const char *v) { printf(",\"%s\":\"%s\"", key, v); }
+static void family_begin(const char *name, const char *cfn, const char *notes) {
+    static int first_family = 1;
+    if (!first_family) fputc(',', stdout);
+    first_family = 0;
+    printf("\n\"%s\":{\"c_function\":\"%s\",\"notes\":\"%s\",\"cases\":[", name, cfn, notes);
+    first_item = 1;
+}
+static void family_end(void) { fputs("]}", stdout); }
+static void case_begin(const char *kind) {
+    sep();
+    printf("\n{\"kind\":\"%s\"", kind);
+}
+static void case_end(void) { fputc('}', stdout); }
+
+/* ---- random / edge vectors -------------------------------------------- */
+enum { V_RANDOM, V_ZERO, V_EQUAL, V_OUTLIER, V_TINY, V_DENORMAL_MIX, V_NKINDS };
+static const char *vkind_name[] = {"random", "zeros", "all_equal", "one_huge_outlier",
+                                   "tiny_magnitude", "denormal_mix"};
+
+/* tiny_magnitude is ~1e-36: smallest scale for which 1/scale stays finite
+ * (denormal-only vectors overflow the C's 1/scale to inf, and lrintf(inf) is
+ * implementation-defined, so they are deliberately not generated). */
+static void fill_vec(float *x, size_t n, int kind) {
+    double mag = pow(10.0, -2.0 + 4.0 * rndu());
+    for (size_t i = 0; i < n; i++) {
+        switch (kind) {
+        case V_RANDOM: x[i] = (float)(rndn() * mag); break;
+        case V_ZERO: x[i] = 0.0f; break;
+        case V_EQUAL: x[i] = (rnd32() & 1) ? 1.5f : -1.5f; break;
+        case V_OUTLIER: x[i] = (float)(rndn() * 0.5); break;
+        case V_TINY: x[i] = (float)(rndn() * 1e-36); break;
+        case V_DENORMAL_MIX:
+            x[i] = (rnd32() % 4 == 0) ? (float)(rndn() * 1e-39) : (float)(rndn() * mag);
+            break;
+        }
+    }
+    if (kind == V_EQUAL) {
+        float v = (rnd32() & 1) ? 3.25f : -3.25f;
+        for (size_t i = 0; i < n; i++) x[i] = v;
+    }
+    if (kind == V_OUTLIER) x[rnd32() % n] = (rnd32() & 1) ? 1e30f : -1e30f;
+}
+
+/* Edge vector kinds for the quantizer families. */
+static int quant_kind(int c) { return c < 64 ? V_RANDOM : (c - 64) % (V_NKINDS - 1) + 1; }
+
+/* Case count per length, keeping the JSON small: long rows are big. */
+static int cases_for(int n) { return n >= 5120 ? 3 : n >= 2304 ? 8 : n >= 1024 ? 12 : 24; }
+
+/* ---- families --------------------------------------------------------- */
+static void fam_f16_to_f32(void) {
+    family_begin("f16_to_f32", "f16_to_f32 (ds4.c:3842)",
+                 "result[i] is the f32 bit pattern of f16_to_f32(i), i = 0..65535");
+    printf("{\"result\":[");
+    for (uint32_t h = 0; h < 65536; h++) printf(h ? ",%u" : "%u", fbits(f16_to_f32((uint16_t)h)));
+    printf("]}");
+    family_end();
+}
+
+static void fam_q8_0_quantize(void) {
+    family_begin("q8_0_quantize", "quantize_q8_0_activation (ds4.c:9570)",
+                 "x: f32 bits; xq: hex of int8 qs (n bytes); scales: f32 bits, one per 32-block. "
+                 "The C keeps scales and qs in separate arrays");
+    static const int ks[] = {1, 2, 5, 16};
+    for (int c = 0; c < 64 + 5 * 4; c++) {
+        int kind = quant_kind(c);
+        int k = ks[c % 4];
+        size_t n = 32u * k;
+        float x[512], scale[16];
+        int8_t xq[512];
+        fill_vec(x, n, kind);
+        quantize_q8_0_activation(x, xq, scale, n);
+        case_begin(vkind_name[kind]);
+        p_u32("n", (uint32_t)n);
+        p_f32s("x", x, n);
+        p_hex("xq", xq, n);
+        p_f32s("scales", scale, k);
+        case_end();
+    }
+    family_end();
+}
+
+static void fam_q8_k_quantize(void) {
+    family_begin("q8_k_quantize", "ds4_quantize_row_q8_K (ds4.c:4058)",
+                 "x: f32 bits; blocks: hex of block_q8_K[n/256], 292 bytes each "
+                 "(f32 d, 256 i8 qs, 16 i16 bsums), little-endian");
+    static const int ks[] = {1, 2, 4};
+    for (int c = 0; c < 64 + 5 * 3; c++) {
+        int kind = quant_kind(c);
+        int k = ks[c % 3];
+        size_t n = 256u * k;
+        float x[1024];
+        block_q8_K y[4];
+        memset(y, 0, sizeof(y));
+        fill_vec(x, n, kind);
+        ds4_quantize_row_q8_K(x, y, (int64_t)n);
+        case_begin(vkind_name[kind]);
+        p_u32("n", (uint32_t)n);
+        p_f32s("x", x, n);
+        p_hex("blocks", y, sizeof(block_q8_K) * k);
+        case_end();
+    }
+    family_end();
+}
+
+/* Random f32 activation of length n, quantized both ways. */
+static void rand_act(float *x, size_t n) { fill_vec(x, n, V_RANDOM); }
+
+static void fam_q8_0_dot(void) {
+    family_begin("q8_0_dot", "dot_q8_0_row (ds4.c:9333)",
+                 "row: hex of n/32 block_q8_0 (f16 scale + 32 i8, 34 bytes); xq/scales from "
+                 "quantize_q8_0_activation over x; result: f32 bits of "
+                 "sum_b f16(scale_b)*xscale_b*(float)int_dot_b, accumulated in order");
+    static const int ns[] = {32, 64, 160, 512, 5120};
+    for (int si = 0; si < 5; si++) {
+        int cases = cases_for(ns[si]);
+        for (int c = 0; c < cases; c++) {
+            size_t n = (size_t)ns[si], blocks = n / 32;
+            static uint8_t row[160 * 34];
+            static float x[5120], scale[160];
+            static int8_t xq[5120];
+            for (size_t b = 0; b < blocks; b++) {
+                uint16_t d = rnd_f16(5, 20);
+                if (rnd32() % 16 == 0) d = 0;
+                memcpy(row + b * 34, &d, 2);
+                for (int i = 0; i < 32; i++) row[b * 34 + 2 + i] = (uint8_t)rnd32();
+            }
+            rand_act(x, n);
+            quantize_q8_0_activation(x, xq, scale, n);
+            float out = dot_q8_0_row(row, xq, scale, n, blocks);
+            case_begin("random");
+            p_u32("n", (uint32_t)n);
+            p_hex("row", row, blocks * 34);
+            p_f32s("x", x, n);
+            p_hex("xq", xq, n);
+            p_f32s("scales", scale, blocks);
+            p_u32("result", fbits(out));
+            case_end();
+        }
+    }
+    family_end();
+}
+
+static void rand_q2k(block_q2_K *b, size_t nb) {
+    for (size_t i = 0; i < nb; i++) {
+        for (int j = 0; j < 16; j++) b[i].scales[j] = (uint8_t)rnd32();
+        for (int j = 0; j < 64; j++) b[i].qs[j] = (uint8_t)rnd32();
+        b[i].d = rnd_f16(8, 18);
+        b[i].dmin = rnd_f16(8, 18);
+    }
+}
+
+static void fam_q2_k_dot(void) {
+    family_begin("q2_k_dot_q8_k", "ds4_vec_dot_q2_K_q8_K (ds4.c:4098)",
+                 "row: hex of n/256 block_q2_K (u8 scales[16], u8 qs[64], f16 d, f16 dmin: 84 bytes); "
+                 "xq: hex of block_q8_K[n/256] from ds4_quantize_row_q8_K over x; result: f32 bits");
+    static const int ns[] = {256, 512, 1024, 2304, 5120};
+    for (int si = 0; si < 5; si++) {
+        int cases = cases_for(ns[si]);
+        for (int c = 0; c < cases; c++) {
+            size_t n = (size_t)ns[si], nb = n / 256;
+            static block_q2_K row[20];
+            static block_q8_K y[20];
+            static float x[5120];
+            rand_q2k(row, nb);
+            rand_act(x, n);
+            ds4_quantize_row_q8_K(x, y, (int64_t)n);
+            float out;
+            ds4_vec_dot_q2_K_q8_K((int)n, &out, row, y);
+            case_begin("random");
+            p_u32("n", (uint32_t)n);
+            p_hex("row", row, nb * sizeof(block_q2_K));
+            p_f32s("x", x, n);
+            p_hex("xq", y, nb * sizeof(block_q8_K));
+            p_u32("result", fbits(out));
+            case_end();
+        }
+    }
+    family_end();
+}
+
+static void fam_q2_k_value(void) {
+    family_begin("q2_k_value", "q2_k_value_f32 (ds4.c:4218)",
+                 "row: hex of 2 block_q2_K; values[k] is the f32 bit pattern of q2_k_value_f32(row, k), k = 0..511");
+    for (int c = 0; c < 8; c++) {
+        block_q2_K row[2];
+        float vals[512];
+        rand_q2k(row, 2);
+        for (uint32_t k = 0; k < 512; k++) vals[k] = q2_k_value_f32(row, k);
+        case_begin("random");
+        p_hex("row", row, sizeof(row));
+        p_f32s("values", vals, 512);
+        case_end();
+    }
+    family_end();
+}
+
+static void rand_iq2(block_iq2_xxs *b, size_t nb) {
+    for (size_t i = 0; i < nb; i++) {
+        b[i].d = rnd_f16(8, 18);
+        for (int j = 0; j < 32; j++) b[i].qs[j] = (uint16_t)rnd32();
+    }
+}
+
+static void fam_iq2_xxs_q8k(void) {
+    family_begin("iq2_xxs_dot_q8_k", "ds4_vec_dot_iq2_xxs_q8_K (ds4.c:4655)",
+                 "row: hex of n/256 block_iq2_xxs (f16 d, u16 qs[32]: 66 bytes); "
+                 "xq: hex of block_q8_K[n/256] from ds4_quantize_row_q8_K over x; result: f32 bits. "
+                 "This is the dot matvec_iq2_xxs_* uses (via the pair variant at ds4.c:4744, which calls it twice)");
+    static const int ns[] = {256, 512, 1024, 2304, 5120};
+    for (int si = 0; si < 5; si++) {
+        int cases = cases_for(ns[si]);
+        for (int c = 0; c < cases; c++) {
+            size_t n = (size_t)ns[si], nb = n / 256;
+            static block_iq2_xxs row[20];
+            static block_q8_K y[20];
+            static float x[5120];
+            rand_iq2(row, nb);
+            rand_act(x, n);
+            ds4_quantize_row_q8_K(x, y, (int64_t)n);
+            float out;
+            ds4_vec_dot_iq2_xxs_q8_K((int)n, &out, row, y);
+            case_begin("random");
+            p_u32("n", (uint32_t)n);
+            p_hex("row", row, nb * sizeof(block_iq2_xxs));
+            p_f32s("x", x, n);
+            p_hex("xq", y, nb * sizeof(block_q8_K));
+            p_u32("result", fbits(out));
+            case_end();
+        }
+    }
+    family_end();
+}
+
+static void fam_iq2_xxs_f32(void) {
+    family_begin("iq2_xxs_dot_f32", "ds4_vec_dot_iq2_xxs_f32 (ds4.c:4560)",
+                 "row: hex of n/256 block_iq2_xxs; x: f32 bits of the activation; result: f32 bits");
+    static const int ns[] = {256, 512, 1024, 2304, 5120};
+    for (int si = 0; si < 5; si++) {
+        int cases = cases_for(ns[si]);
+        for (int c = 0; c < cases; c++) {
+            size_t n = (size_t)ns[si], nb = n / 256;
+            static block_iq2_xxs row[20];
+            static float x[5120];
+            rand_iq2(row, nb);
+            rand_act(x, n);
+            float out = ds4_vec_dot_iq2_xxs_f32((int)n, row, x);
+            case_begin("random");
+            p_u32("n", (uint32_t)n);
+            p_hex("row", row, nb * sizeof(block_iq2_xxs));
+            p_f32s("x", x, n);
+            p_u32("result", fbits(out));
+            case_end();
+        }
+    }
+    family_end();
+}
+
+static void fam_f16_dot(void) {
+    family_begin("f16_dot", "dot_f16_row (ds4.c:9183)",
+                 "row: hex of n little-endian f16; x: f32 bits; result: f32 bits "
+                 "(sequential f32 accumulation, acc += f16_to_f32(row[i]) * x[i])");
+    static const int ns[] = {1, 7, 32, 64, 5120};
+    for (int si = 0; si < 5; si++) {
+        int cases = cases_for(ns[si]);
+        for (int c = 0; c < cases; c++) {
+            size_t n = (size_t)ns[si];
+            static uint16_t row[5120];
+            static float x[5120];
+            for (size_t i = 0; i < n; i++) row[i] = rnd_f16(0, 30);
+            rand_act(x, n);
+            float out = dot_f16_row(row, x, n);
+            case_begin("random");
+            p_u32("n", (uint32_t)n);
+            p_hex("row", row, n * 2);
+            p_f32s("x", x, n);
+            p_u32("result", fbits(out));
+            case_end();
+        }
+    }
+    family_end();
+}
+
+int main(void) {
+    fputs("{\"seed\":\"0x9E3779B97F4A7C15\",\"generator\":\"tools/ds4-kernel-oracle\","
+          "\"policy\":\"scalar C branches (NEON undefined), -O2 -ffp-contract=off\","
+          "\"families\":{", stdout);
+    fam_f16_to_f32();
+    fam_q8_0_quantize();
+    fam_q8_k_quantize();
+    fam_q8_0_dot();
+    fam_q2_k_dot();
+    fam_q2_k_value();
+    fam_iq2_xxs_q8k();
+    fam_iq2_xxs_f32();
+    fam_f16_dot();
+    fputs("\n}}\n", stdout);
+    return 0;
+}
