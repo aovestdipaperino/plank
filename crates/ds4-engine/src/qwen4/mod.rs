@@ -10,6 +10,7 @@
 pub mod hc;
 pub mod model;
 pub mod ops;
+pub mod ple;
 pub mod pool;
 pub mod rope;
 

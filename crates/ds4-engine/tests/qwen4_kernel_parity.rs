@@ -11,6 +11,7 @@ mod qwen4_common;
 
 use ds4_engine::quant::{bf16, f16, f32 as qf32, q4_k, q8_0};
 use ds4_engine::qwen4::ops;
+use ds4_engine::qwen4::ple::{PleHash, step_rows};
 use ds4_engine::qwen4::rope::Rope;
 use qwen4_common::{Class, bits, compare, fixture, seeded};
 use serde_json::Value;
@@ -180,4 +181,47 @@ fn rope_matches_the_c() {
         total += rep.n;
     }
     println!("rope: {identical}/{total} values bit-identical");
+}
+
+fn u32s(v: &Value) -> Vec<u32> {
+    v.as_array()
+        .expect("array")
+        .iter()
+        .map(|x| u32::try_from(x.as_u64().expect("int")).expect("u32"))
+        .collect()
+}
+
+#[test]
+fn ple_step_matches_the_c() {
+    let k = fixture("kernels.json");
+    let p = &k["ple_step"];
+    let h = PleHash {
+        multipliers: p["multipliers"]
+            .as_array()
+            .expect("multipliers")
+            .iter()
+            .map(|m| m.as_str().expect("u64 string").parse().expect("u64"))
+            .collect(),
+        head_offsets: u32s(&p["head_offsets"])
+            .into_iter()
+            .map(u64::from)
+            .collect(),
+        head_vocab: u32s(&p["head_vocab"]).into_iter().map(u64::from).collect(),
+        eos: u32::try_from(p["eos"].as_u64().expect("eos")).expect("u32"),
+        ngram: 3,
+        heads_per_ngram: 8,
+    };
+    let cases = p["cases"].as_array().expect("cases");
+    assert_eq!(cases.len(), 6);
+    for c in cases {
+        let tokens = u32s(&c["tokens"]);
+        let want = c["rows"].as_array().expect("rows");
+        let mut prev = vec![h.eos; h.ngram - 1];
+        for (i, &t) in tokens.iter().enumerate() {
+            let mut rows = [0u32; 16];
+            step_rows(&h, t, &mut prev, &mut rows);
+            assert_eq!(rows.to_vec(), u32s(&want[i]), "tokens {tokens:?} step {i}");
+        }
+    }
+    println!("{} ple_step sequences exact", cases.len());
 }

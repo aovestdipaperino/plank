@@ -13,8 +13,11 @@ use std::sync::OnceLock;
 
 use ds4_engine::qwen4::hc;
 use ds4_engine::qwen4::model::Model;
+use ds4_engine::qwen4::ple::{self, PleHash, PleState};
 use ds4_engine::qwen4::pool::Pool;
-use qwen4_common::{Class, bits, compare, fixture, q4k_path, q8_path, seeded, shared_model};
+use qwen4_common::{
+    Class, bits, compare, fixture, fnv1a64, q4k_path, q8_path, seeded, shared_model,
+};
 use serde_json::Value;
 
 /// One pool per test binary, at the machine's thread count.
@@ -110,5 +113,55 @@ fn hc_mix_matches_the_c() {
             let rep = compare(&format!("{name} inj"), &inj, &want, Class::Libm);
             println!("{name}: inj {:.4} bit-identical", rep.fraction());
         }
+    }
+}
+
+fn u32s(v: &Value) -> Vec<u32> {
+    v.as_array()
+        .expect("array")
+        .iter()
+        .map(|x| u32::try_from(u64_of(x)).expect("u32"))
+        .collect()
+}
+
+#[test]
+fn ple_matches_the_c() {
+    for run in cases("ple") {
+        let Some(m) = model_for(run, "ple_matches_the_c") else {
+            return;
+        };
+        let cfg = m.config();
+        let w = m.layer(cfg.ple_layer).ple.as_ref().expect("PLE layer");
+        let h = PleHash::from_config(cfg);
+        let mut st = PleState::new(cfg);
+        let (mut identical, mut total) = (0, 0);
+        for (i, step) in run["steps"].as_array().expect("steps").iter().enumerate() {
+            let token = u32::try_from(u64_of(&step["token"])).expect("token");
+            let mut prev = st.prev.clone();
+            let mut rows = vec![0u32; cfg.ple_heads()];
+            ple::step_rows(&h, token, &mut prev, &mut rows);
+            assert_eq!(rows, u32s(&step["rows"]), "step {i} token {token} rows");
+            let mut r = seeded(
+                u64_of(&step["r_seed"]),
+                cfg.hc_dim(),
+                f32_of(&step["r_scale"]),
+            );
+            ple::apply(m, pool(), w, &mut st, token, &mut r).expect("ple");
+            let rep = compare(
+                &format!("ple step {i} token {token}"),
+                &r,
+                &bits(&step["r_out"]),
+                Class::Libm,
+            );
+            identical += rep.identical;
+            total += rep.n;
+        }
+        assert_eq!(
+            format!("{:016x}", fnv1a64(&st.hist)),
+            run["hist_hash"].as_str().expect("hash"),
+            "ple hist hash"
+        );
+        assert_eq!(st.prev, u32s(&run["prev"]), "ple prev");
+        println!("ple run: R {identical}/{total} bit-identical, hist hash and prev exact");
     }
 }
