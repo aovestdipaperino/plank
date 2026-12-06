@@ -28,7 +28,7 @@ use crate::syntax::{DsmlTags, ToolSyntax};
 ///
 /// Lives here rather than in plank's system prompt module because the stream
 /// renderer is what detects the violation. `plank::sysprompt` re-exports it,
-/// and `tests/c_parity.rs` locks its text against `refs/ds4`.
+/// and `tests/wire_parity.rs` locks its text against fixtures recorded from the C reference.
 pub const IN_THINK_PROHIBITION: &str =
     "Tool calls are not allowed inside <think></think>; finish thinking before emitting DSML.";
 

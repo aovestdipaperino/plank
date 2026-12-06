@@ -31,45 +31,12 @@ pub mod decide;
 pub mod doc;
 pub mod download;
 pub mod downloader;
-#[cfg(ds4_engine)]
-pub mod ds4engine;
-/// The no-engine stand-in for the cancel-flag entry points `ui.rs` calls
-/// unconditionally. Without the native engine no generation reads the flag,
-/// but the flag itself keeps the real one's per-thread semantics, so the
-/// front end's pressure-stop bookkeeping behaves the same either way.
-#[cfg(not(ds4_engine))]
-pub mod ds4engine {
-    use std::cell::Cell;
-
-    thread_local! {
-        /// Whether a memory-pressure cancel is raised on this thread.
-        static PRESSURE: Cell<bool> = const { Cell::new(false) };
-    }
-
-    /// Raises a memory-pressure cancel on the calling thread.
-    pub fn request_pressure_cancel() {
-        PRESSURE.with(|f| f.set(true));
-    }
-
-    /// True when the last stop was a memory-pressure yield.
-    #[must_use]
-    pub fn cancelled_by_pressure() -> bool {
-        PRESSURE.with(Cell::get)
-    }
-
-    /// Clears the cancel flag.
-    pub fn clear_cancel() {
-        PRESSURE.with(|f| f.set(false));
-    }
-}
 #[cfg(feature = "ds4-rust")]
 pub mod ds4rustengine;
 /// Token-primary transcript core for the ds4 backend (issue #58). FFI-free and
 /// always compiled so its reconciliation/persistence logic is CI-tested; the
 /// gated `ds4engine` drives it.
 pub mod ds4tokens;
-#[cfg(ds4_engine)]
-pub mod ds4web;
 pub mod dump;
 pub use trace_stream::dsml;
 pub mod editor;
@@ -83,9 +50,6 @@ pub mod experts;
 pub mod export;
 pub mod fakegpu;
 pub mod feedback;
-/// The ds4 C API, re-exported from `crates/local-inference-engine` so `crate::ffi` paths
-/// keep working.
-pub use local_inference_engine::ffi;
 /// Flint behind [`engine::Engine`], over the native-Rust `flint-engine`
 /// crate (candle on Metal). On by default, like Gemma.
 #[cfg(feature = "flint")]

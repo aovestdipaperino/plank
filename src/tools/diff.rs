@@ -492,7 +492,6 @@ pub fn first_change_snippet(old: &str, new: &str, max_lines: usize) -> Option<St
 /// new line is longer than `width`, the window slides to keep that span on-screen
 /// (elided head/tail marked with `…`). The caret row underlines the changed
 /// characters beneath the rendered `+ ` line.
-#[cfg_attr(not(ds4_engine), allow(dead_code))]
 fn windowed_change_pair(old: &str, new: &str, width: usize) -> (String, String, String) {
     let o: Vec<char> = old.chars().filter(|c| !c.is_control()).collect();
     let n: Vec<char> = new.chars().filter(|c| !c.is_control()).collect();
@@ -540,7 +539,6 @@ fn windowed_change_pair(old: &str, new: &str, width: usize) -> (String, String, 
 /// Slices `width` characters of `chars` starting at `start`, marking an elided
 /// head and/or tail with `…`. `start` is a character index shared with the
 /// paired line so their common prefix stays column-aligned.
-#[cfg_attr(not(ds4_engine), allow(dead_code))]
 fn window(chars: &[char], start: usize, width: usize) -> String {
     if start >= chars.len() {
         return if start > 0 {
@@ -564,7 +562,6 @@ fn window(chars: &[char], start: usize, width: usize) -> String {
 /// One diff line made safe for a single terminal row: control characters
 /// (CR, NL, tab, …) removed so nothing reflows or garbles the display, then
 /// truncated to `width` characters with a trailing `…` when trimmed.
-#[cfg_attr(not(ds4_engine), allow(dead_code))]
 fn sanitize_line(s: &str, width: usize) -> String {
     let clean: String = s.chars().filter(|c| !c.is_control()).collect();
     let mut out: String = clean.chars().take(width).collect();

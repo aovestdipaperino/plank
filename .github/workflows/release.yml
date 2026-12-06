@@ -10,8 +10,7 @@ name: Release
 # Homebrew (aovestdipaperino/homebrew-tap) is the macOS distribution
 # channel. Every release also carries plain archives for macOS, Linux
 # (x86_64, aarch64) and Windows (x86_64), with a SHA256SUMS over them; the
-# Linux and Windows builds have no ds4 engine (Gemma and Flint on the CPU,
-# see #89). plank is not published to crates.io.
+# Linux and Windows builds run every engine on the CPU (see #89). plank is not published to crates.io.
 
 on:
   release:
@@ -26,9 +25,8 @@ env:
 jobs:
   channel:
     name: Determine channel
-    # Plank versions only: the `ds4core-*` releases of pre-built engine cores
-    # (ds4core.yml) are created with GITHUB_TOKEN, which raises no event, but
-    # one published by hand must not build and tap a plank release either.
+    # Plank versions only: a release whose tag is not a plank version (the
+    # old `ds4core-*` engine-core releases) must not build and tap one.
     # Every other job needs this one, so they skip with it.
     if: startsWith(github.event.release.tag_name, 'v')
     runs-on: ubuntu-latest
@@ -62,9 +60,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # macos-15 runners: the ds4 Metal backend needs the macOS 15 SDK
-          # (MTLResidencySet). cpu_flag overrides the ds4 Makefile's
-          # `-mcpu=native` default with a portable baseline for bottles.
+          # macos-15 runners: the macOS 15 SDK.
           #
           # arm64 only. Real inference wants Metal and enough unified memory to
           # hold an ~87 GB model, which no Intel Mac has, so an x86_64 build
@@ -74,23 +70,18 @@ jobs:
             runner: macos-15
             target: aarch64-apple-darwin
             bottle_tag: arm64_sequoia
-            cpu_flag: "-mcpu=apple-m1"
-          # Linux and Windows: default features, no ds4 engine (its build is
-          # macOS/Metal only here), so Gemma and Flint run on the CPU. CUDA
+          # Linux and Windows: default features, every engine on the CPU. CUDA
           # variants can follow separately, where licensing allows. Each runner
           # is native to its target so the smoke test below can run the binary.
           - name: x86_64-linux
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            no_ds4: "1"
           - name: aarch64-linux
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            no_ds4: "1"
           - name: x86_64-windows
             runner: windows-latest
             target: x86_64-pc-windows-msvc
-            no_ds4: "1"
     defaults:
       run:
         shell: bash
@@ -104,9 +95,6 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Build release binary
-        env:
-          NATIVE_CPU_FLAG: ${{ matrix.cpu_flag }}
-          PLANK_NO_DS4: ${{ matrix.no_ds4 }}
         run: cargo build --release --target ${{ matrix.target }}
 
       # Each OS gets its usual archive format: a .zip holding plank.exe on
@@ -203,16 +191,12 @@ jobs:
           VERSION="${{ needs.channel.outputs.version }}"
           BOTTLE_TAG="${{ matrix.bottle_tag }}"
           NAME=$([ "${{ needs.channel.outputs.channel }}" = "beta" ] && echo plank-agent-beta || echo plank-agent)
-          mkdir -p "$NAME/$VERSION/bin" "$NAME/$VERSION/lib" "$NAME/$VERSION/share/plank/metal"
+          mkdir -p "$NAME/$VERSION/bin" "$NAME/$VERSION/lib"
           cp target/${{ matrix.target }}/release/plank "$NAME/$VERSION/bin/plank"
           chmod +x "$NAME/$VERSION/bin/plank"
           # In lib/, not beside the binary, so Homebrew does not link it into
           # the prefix's bin/; plank looks in ../lib relative to its real path.
           cp target/${{ matrix.target }}/release/deps/libpdfium.dylib "$NAME/$VERSION/lib/"
-          # The engine compiles its Metal kernels from source at model load;
-          # the binary falls back to ../share/plank/metal relative to itself
-          # when the compile-time path (the CI checkout) is gone.
-          cp refs/ds4/metal/*.metal "$NAME/$VERSION/share/plank/metal/"
           tar czf "$NAME-$VERSION.$BOTTLE_TAG.bottle.tar.gz" "$NAME/"
 
       - name: Upload bottle artifacts
@@ -318,9 +302,8 @@ jobs:
             license "MIT"
 
             depends_on :macos
-            # arm64 only: the ds4 Metal backend cannot run on Intel, so a source
-            # build there would spend twenty minutes producing a binary with no
-            # inference engine. Refuse up front instead of shipping that.
+            # arm64 only: the Metal engines need Apple silicon, so a source
+            # build on Intel would ship no usable GPU engine. Refuse up front.
             depends_on arch: :arm64
             depends_on "rust" => :build
 
@@ -331,10 +314,6 @@ jobs:
           ${EXTRA}
             def install
               system "cargo", "install", *std_cargo_args
-              # Metal kernel sources are only present when building from a
-              # checkout with the refs/ds4 submodule; the GitHub source tarball
-              # lacks them (EchoEngine-only build).
-              (pkgshare/"metal").install Dir["refs/ds4/metal/*.metal"] unless Dir["refs/ds4/metal/*.metal"].empty?
             end
 
             test do

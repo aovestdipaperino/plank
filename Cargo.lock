@@ -3818,9 +3818,6 @@ version = "0.1.0"
 dependencies = [
  "flint-engine",
  "gemma-engine",
- "libc",
- "serde_json",
- "sha2 0.11.0",
 ]
 
 [[package]]
@@ -4952,7 +4949,6 @@ dependencies = [
  "inkling-fast-engine",
  "libc",
  "liteparse",
- "local-inference-engine",
  "logo-art 0.3.0",
  "nano-cursor",
  "notify-rust",

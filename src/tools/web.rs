@@ -21,11 +21,6 @@
 //! for pages), the `[Content truncated by browser extractor.]` caption, the
 //! `visit_page` head-plus-temp-file framing, and the `Tool error:` texts.
 //!
-//! On `ds4_engine` builds the tools instead drive the C engine's real browser
-//! (`ds4_web.c`, Chrome over CDP) via [`crate::ds4web`], so results come from a
-//! genuine browser that dodges the bot challenges plain curl trips; the curl
-//! path above is the fallback for non-`ds4` builds (CI/dev).
-//!
 //! With the `use_obscura` feature (default) both of those transports are
 //! replaced by the embedded obscura headless browser ([`crate::obscura_web`],
 //! statically linked from the `refs/obscura` submodule): pages are fetched and
@@ -52,10 +47,8 @@ const WEB_HEAD_BYTES: usize = 8 * 1024;
 const WEB_HEAD_LINES: usize = 100;
 /// `curl --max-time` in seconds (the C's CDP timeout is 20 s).
 #[cfg(not(feature = "use_obscura"))]
-#[cfg_attr(ds4_engine, allow(dead_code))]
 const CURL_TIMEOUT_SEC: u32 = 20;
 /// Cap on fetched HTML, mirroring the C's 4 MiB websocket message cap.
-#[cfg_attr(all(ds4_engine, not(feature = "use_obscura")), allow(dead_code))]
 const MAX_HTML_BYTES: usize = 4 * 1024 * 1024;
 /// Cap on a fetched document, enforced by `curl --max-filesize`. Unlike HTML a
 /// document cannot be truncated on arrival — half a PDF is not a PDF — so an
@@ -75,14 +68,9 @@ pub struct WebState {
 
 /// Executes the `google_search` tool.
 ///
-/// On `ds4_engine` builds this drives the ds4 C engine's real browser (Chrome
-/// over CDP) after the approval gate, returning the C extractor's Markdown. On
-/// other builds it falls back to a client-side `DuckDuckGo` HTML scrape (curl,
-/// no browser) with optional `allowed_domains`/`blocked_domains` filtering.
-#[cfg_attr(
-    all(ds4_engine, not(feature = "use_obscura")),
-    allow(clippy::needless_return)
-)]
+/// A client-side `DuckDuckGo` HTML scrape (obscura or curl, no browser of the
+/// C engine's kind) with optional `allowed_domains`/`blocked_domains`
+/// filtering.
 pub fn tool_google_search(ctx: &mut ToolContext, call: &ToolCall) -> String {
     let query = call.arg_value("query").unwrap_or("").trim();
     if query.is_empty() {
@@ -91,24 +79,7 @@ pub fn tool_google_search(ctx: &mut ToolContext, call: &ToolCall) -> String {
     // Announced before the fetch, not after: the notice is only useful while
     // the search is still running (`agent_tool_google_search`).
     ctx.publish_status(&format!("Searching Google for {query}..."));
-    #[cfg(all(ds4_engine, not(feature = "use_obscura")))]
     {
-        let _ = call;
-        if let Err(e) = ensure_allowed(ctx) {
-            return format!("Tool error: google_search failed: {e}\n");
-        }
-        let query = query.to_string();
-        return match browser(ctx).and_then(|b| b.google_search(&query)) {
-            Ok(md) => md,
-            Err(e) => {
-                crate::errlog::log_error("google_search", &format!("query \"{query}\": {e}"));
-                format!("Tool error: google_search failed: {e}\n")
-            }
-        };
-    }
-    #[cfg(any(not(ds4_engine), feature = "use_obscura"))]
-    {
-        let _ = ctx;
         let allowed = parse_domain_list(call.arg_value("allowed_domains").unwrap_or(""));
         let blocked = parse_domain_list(call.arg_value("blocked_domains").unwrap_or(""));
         if !allowed.is_empty() && !blocked.is_empty() {
@@ -157,21 +128,6 @@ pub fn tool_visit_page(ctx: &mut ToolContext, call: &ToolCall) -> String {
             }
         };
     }
-    // On ds4_engine builds (without obscura) render the page in the C
-    // engine's real browser; elsewhere fetch the HTML (obscura or curl) and
-    // extract Markdown in Rust.
-    #[cfg(all(ds4_engine, not(feature = "use_obscura")))]
-    let md = {
-        let url = url.clone();
-        match browser(ctx).and_then(|b| b.visit_page(&url)) {
-            Ok(md) => md,
-            Err(e) => {
-                crate::errlog::log_error("visit_page", &format!("{url}: {e}"));
-                return format!("Tool error: visit_page failed: {e}\n");
-            }
-        }
-    };
-    #[cfg(any(not(ds4_engine), feature = "use_obscura"))]
     let md = {
         let html = match fetch_html(&url) {
             Ok(html) => html,
@@ -203,28 +159,11 @@ pub fn tool_visit_page(ctx: &mut ToolContext, call: &ToolCall) -> String {
 }
 
 /// Splits a comma-separated domain list arg into lowercased, non-empty hosts.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn parse_domain_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect()
-}
-
-/// Lazily creates and returns the session's C-engine browser, rooted at `$HOME`
-/// (falling back to the working directory). Reused across turns.
-///
-/// # Errors
-/// Returns a message if the browser subsystem could not be created.
-#[cfg(all(ds4_engine, not(feature = "use_obscura")))]
-fn browser(ctx: &mut ToolContext) -> Result<&mut crate::ds4web::WebBrowser, String> {
-    if ctx.web_browser.is_none() {
-        let home = std::env::var_os("HOME")
-            .filter(|h| !h.is_empty())
-            .map_or_else(|| ctx.cwd.clone(), std::path::PathBuf::from);
-        ctx.web_browser = Some(crate::ds4web::WebBrowser::new(&home)?);
-    }
-    Ok(ctx.web_browser.as_mut().expect("web_browser was just set"))
 }
 
 /// Runs the session approval gate, mirroring `web_ensure_browser`.
@@ -410,7 +349,6 @@ fn write_temp_bytes(prefix: &str, ext: &str, bytes: &[u8]) -> Result<String, Str
 /// # Errors
 ///
 /// Returns a message when the fetch fails.
-#[cfg_attr(all(ds4_engine, not(feature = "use_obscura")), allow(dead_code))]
 fn fetch_html(url: &str) -> Result<String, String> {
     #[cfg(feature = "use_obscura")]
     let mut body = crate::obscura_web::fetch(url)?;
@@ -435,7 +373,6 @@ fn fetch_html(url: &str) -> Result<String, String> {
 ///
 /// Returns a message when curl cannot be spawned or exits nonzero.
 #[cfg(not(feature = "use_obscura"))]
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn curl_fetch(url: &str) -> Result<String, String> {
     let out = Command::new("curl")
         .args([
@@ -507,15 +444,12 @@ pub fn url_encode(s: impl AsRef<str>) -> String {
 // ============================================================================
 
 /// Max result links rendered by `web_search` (mirrors the search extractor cap).
-#[cfg_attr(ds4_engine, allow(dead_code))]
 const SEARCH_MAX_LINKS: usize = 20;
 /// Max title characters rendered per link.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 const SEARCH_TITLE_CAP: usize = 180;
 
 /// One parsed `DuckDuckGo` result.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(ds4_engine, allow(dead_code))]
 struct SearchHit {
     title: String,
     url: String,
@@ -523,7 +457,6 @@ struct SearchHit {
 }
 
 /// True when the page is `DuckDuckGo`'s anti-bot challenge, not results.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn is_ddg_challenge(html: &str) -> bool {
     html.contains("anomaly-modal") || html.contains("challenge-form")
 }
@@ -532,7 +465,6 @@ fn is_ddg_challenge(html: &str) -> bool {
 ///
 /// DDG wraps hits as `//duckduckgo.com/l/?uddg=<encoded url>&...`; this decodes
 /// the `uddg` param. Scheme-relative `//host/...` becomes `https://host/...`.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn decode_ddg_href(href: &str) -> String {
     if let Some(pos) = href.find("uddg=") {
         let rest = &href[pos + "uddg=".len()..];
@@ -549,13 +481,11 @@ fn decode_ddg_href(href: &str) -> String {
 }
 
 /// True if a raw tag's `class` attribute contains `needle` as a token.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn class_contains(attrs: &str, needle: &str) -> bool {
     attr_value(attrs, "class").is_some_and(|c| c.split_whitespace().any(|t| t == needle))
 }
 
 /// Concatenates text tokens from `start` until the matching close tag `name`.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn collect_text_until_close(toks: &[Tok<'_>], start: usize, name: &str) -> String {
     let mut out = String::new();
     for tok in &toks[start..] {
@@ -578,7 +508,6 @@ fn collect_text_until_close(toks: &[Tok<'_>], start: usize, name: &str) -> Strin
 /// [`decode_ddg_href`], inner text → title); a following
 /// `<a class="result__snippet">` before the next result attaches the snippet.
 /// Hits with an empty title or URL are dropped.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn parse_ddg_results(html: &str) -> Vec<SearchHit> {
     let toks = tokenize(html);
     let mut hits: Vec<SearchHit> = Vec::new();
@@ -622,7 +551,6 @@ fn parse_ddg_results(html: &str) -> Vec<SearchHit> {
 }
 
 /// Lowercased host of an `http(s)` URL, or `None` if not parseable.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn host_of(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("https://")
@@ -638,14 +566,12 @@ fn host_of(url: &str) -> Option<String> {
 }
 
 /// True if `host` equals `domain` or is a subdomain of it.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn host_in_domain(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
 /// Keeps hits per allow/block lists. `allowed` (if non-empty) is a whitelist;
 /// `blocked` is a blacklist. Callers guarantee at most one is non-empty.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn filter_by_domains(
     hits: Vec<SearchHit>,
     allowed: &[String],
@@ -665,7 +591,6 @@ fn filter_by_domains(
 }
 
 /// Renders hits as a plank-style link map with a query header.
-#[cfg_attr(ds4_engine, allow(dead_code))]
 fn render_search_results(query: &str, hits: &[SearchHit]) -> String {
     let mut out = format!("Web search results for query: \"{query}\"\n\n");
     if hits.is_empty() {
@@ -1680,10 +1605,6 @@ let y = 2;</pre>
         assert!(!is_ddg_challenge(DDG_FIXTURE));
     }
 
-    // Domain filtering is a property of the Rust fetch path (obscura or
-    // curl); on ds4_engine builds without obscura google_search goes through
-    // the C browser instead.
-    #[cfg(any(not(ds4_engine), feature = "use_obscura"))]
     #[test]
     fn google_search_rejects_both_domain_lists() {
         let (mut ctx, dir) = test_ctx();

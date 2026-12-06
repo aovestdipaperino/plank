@@ -72,10 +72,10 @@ those.
 These are the mistakes this codebase actually makes. Check every one the diff
 touches, and say explicitly which ones you checked.
 
-**C parity.** Wire formats and prompt text answer to `refs/ds4`, not to what
-reads better: the framing around tool output, the DSML call syntax and the
+**C parity.** Wire formats and prompt text answer to the fixtures recorded
+from the C reference (`tests/fixtures/`), not to what reads better: the framing around tool output, the DSML call syntax and the
 system prompt have to come out as the exact bytes the model was trained on, so
-`tests/c_parity.rs` still has to be green. Watch for `\`-continued Rust string
+`tests/wire_parity.rs` still has to be green. Watch for `\`-continued Rust string
 literals anywhere the model will read the result - the continuation eats the
 next line's indentation, so the bytes change without the diff looking like it
 changed them.

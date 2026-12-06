@@ -30,7 +30,7 @@ esac
 label=${2:-run}
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin="$root/target/release/plank"
-[ -x "$bin" ] || { echo "build first: PLANK_NO_DS4=1 cargo build --release -p plank" >&2; exit 2; }
+[ -x "$bin" ] || { echo "build first: cargo build --release -p plank" >&2; exit 2; }
 out="${INKLING_LOGS:-${XDG_CACHE_HOME:-$HOME/.cache}/inkling-logs}/smoke-$label"
 mkdir -p "$out"
 # A scratch home WITH .plank inside: without it a development build falls

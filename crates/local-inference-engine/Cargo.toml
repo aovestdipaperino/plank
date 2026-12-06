@@ -1,16 +1,12 @@
 [package]
 name = "local-inference-engine"
 version = "0.1.0"
-description = "Local GGUF inference behind one API: the ds4 C engine (DeepSeek V4/V4.1 Flash, Qwen3.8, GLM on Metal, CUDA, ROCm or the CPU) built from source or linked pre-built, Gemma 4 and Flint on candle"
+description = "Local GGUF inference behind one API: Gemma 4 and Flint on candle"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-# Exposes `DEP_DS4CORE_ENGINE` and `DEP_DS4CORE_METAL_DIR` to the build script
-# of every direct dependent, which is how plank learns whether the C engine was
-# compiled in (its own `ds4_engine` cfg) without building it a second time.
-links = "ds4core"
 
 [features]
 default = ["gemma", "flint"]
@@ -22,20 +18,12 @@ gemma = ["dep:gemma-engine", "gemma-engine/candle"]
 flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
 
 [dependencies]
-libc = "0.2"
 gemma-engine = { path = "../gemma-engine", optional = true }
 flint-engine = { path = "../flint-engine", optional = true }
-
-# `build_support/prebuilt.rs`: the pre-built core's manifest and checksums.
-[build-dependencies]
-serde_json = "1"
-sha2 = "0.11"
 
 [dev-dependencies]
 gemma-engine = { path = "../gemma-engine", features = ["testgguf"] }
 flint-engine = { path = "../flint-engine", features = ["testgguf"] }
-serde_json = "1"
-sha2 = "0.11"
 
 [lints]
 workspace = true

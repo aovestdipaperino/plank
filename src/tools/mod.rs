@@ -207,11 +207,6 @@ pub struct ToolContext {
     /// Set by the agent before each dispatch when an editor must not open for
     /// a reason only the agent knows (a sidechain, a remote-driven turn).
     pub editor_refusal: Option<String>,
-    /// Live browser session for the web tools, created lazily on first web use
-    /// and reused across turns (like the C agent keeping Chrome alive). Only on
-    /// `ds4_engine` builds; the curl path needs no handle.
-    #[cfg(ds4_engine)]
-    pub web_browser: Option<crate::ds4web::WebBrowser>,
     /// Set by `remember`/`forget` (Task 7) after a successful write, for Task
     /// 9's mutual exclusion with a background extraction pass — memory is a
     /// KV-cached tier, so a model write and a background rewrite must never
@@ -412,8 +407,6 @@ impl ToolContext {
             ask_bridge: None,
             frame_bridge: None,
             editor_refusal: None,
-            #[cfg(ds4_engine)]
-            web_browser: None,
             wrote_memory: false,
             memory_log_path: None,
             error_log_path: None,
@@ -1241,7 +1234,7 @@ pub fn parse_bool_default(s: Option<&str>, def: bool) -> bool {
 /// that reads the C's wording dutifully shells out to `ds4-agent --vision`,
 /// fails, and concludes vision is broken — so this string is deliberately
 /// *not* byte-for-byte with the C. Nothing in the frozen prompt depends on it;
-/// tool error text is not part of the wire format `tests/c_parity.rs` pins.
+/// tool error text is not part of the wire format `tests/wire_parity.rs` pins.
 pub const VIEW_IMAGE_NO_ENCODER: &str = "Tool error: view_image is unavailable: this plank build has no vision encoder loaded. Vision is in-process; there is no command-line vision mode, so do not shell out to retry.\n";
 
 /// `view_image` — stub for the C's visual-observation tool.

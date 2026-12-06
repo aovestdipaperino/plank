@@ -45,7 +45,7 @@ for run in unsloth_a_call_written_as_answer_text unsloth_two_turns_reuse_the_fir
     echo "== $run"
     why=
     # a filter that matches nothing also exits 0, so the log must say one passed
-    if ! PLANK_NO_DS4=1 PLANK_INKLING_EXACT=$exact cargo test --release --lib -- --ignored \
+    if ! PLANK_INKLING_EXACT=$exact cargo test --release --lib -- --ignored \
         --nocapture --test-threads 1 --exact "inklingengine::real_tests::$t" >"$log" 2>&1; then
         why="the test failed"
     elif ! grep -q "test result: ok. 1 passed" "$log"; then

@@ -72,19 +72,18 @@ fn a_flint_gguf_is_routed_to_the_flint_backend() {
     assert_eq!(Family::of(&path), Family::Flint);
     let model = Model::open(&Options::new(&path).ctx_size(256).cpu(true)).unwrap();
     assert_eq!(model.family(), Family::Flint);
-    assert!(model.as_ds4().is_none());
     assert!(model.as_flint().is_some());
     assert_eq!(model.name(), "Flint");
     assert_eq!(model.ctx_size(), 256);
 }
 
 #[test]
-fn a_non_gguf_file_falls_through_to_ds4() {
+fn a_non_gguf_file_is_no_family_of_this_crate() {
     let dir = std::env::temp_dir().join(format!("lie-flint-not-gguf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("not.gguf");
     std::fs::write(&path, b"not a gguf").unwrap();
-    assert_eq!(Family::of(&path), Family::Ds4);
+    assert_eq!(Family::of(&path), Family::Other);
 }
 
 #[test]

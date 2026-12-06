@@ -1,0 +1,8 @@
+Tool-call syntax reminder:
+<tool_call>
+<function=$TOOL_NAME>
+<parameter=$PARAMETER_NAME>
+$PARAMETER_VALUE
+</parameter>
+</function>
+</tool_call>

@@ -40,8 +40,8 @@ tools and take screenshots, then leave with Ctrl+D before the terminal itself
 goes away - killing the window strands the session and keeps the model lock
 held.
 
-**No model available:** a `cargo build` with `refs/ds4` absent still produces
-a plank you can run, backed by the EchoEngine. Command wiring, rendering and
+**No model available:** `cargo test --lib` drives the front ends on the
+EchoEngine stub, and `--fake-gpu` runs plank with no model loaded. Command wiring, rendering and
 tool dispatch are all testable that way; nothing about generation is.
 
 ## Report

@@ -1,6 +1,8 @@
 //! Inkling 2 is routed by its architecture, and refused by name here: this
 //! crate has no Inkling session (plank runs it through its own engine).
 
+#![cfg(any(feature = "gemma", feature = "flint"))]
+
 use local_inference_engine::{Family, Model, Options};
 
 /// A GGUF header carrying only `general.architecture`.

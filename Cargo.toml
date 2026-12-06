@@ -1,6 +1,6 @@
 [workspace]
 members = ["crates/*"]
-exclude = ["refs/edit", "refs/obscura", "refs/ds4"]
+exclude = ["refs/edit", "refs/obscura"]
 
 [workspace.package]
 edition = "2024"
@@ -30,7 +30,7 @@ license = "MIT"
 keywords = ["agent", "llm", "tui", "coding-agent", "cli"]
 categories = ["command-line-utilities"]
 rust-version = "1.93"
-exclude = ["assets/*", "refs/ds4/*", "refs/obscura/*", "refs/edit/*", "*.gguf", "ds4flash.gguf", "spike/*", "guests/*"]
+exclude = ["assets/*", "refs/obscura/*", "refs/edit/*", "*.gguf", "ds4flash.gguf", "spike/*", "guests/*"]
 
 [features]
 default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling", "ds4-rust"]
@@ -76,12 +76,12 @@ plugins = ["dep:extism"]
 # Gemma 4 in native Rust (`crates/gemma-engine`, candle on Metal): the
 # `GemmaEngine` behind `Engine`. On by default; it needs no submodule and no C,
 # so it builds wherever plank does. `--no-default-features` drops candle.
-gemma = ["dep:gemma-engine", "gemma-engine/candle", "local-inference-engine/gemma"]
+gemma = ["dep:gemma-engine", "gemma-engine/candle"]
 # Flint in native Rust (`crates/flint-engine`, candle on Metal): the
 # `FlintEngine` behind `Engine`. On by default, like `gemma`. It runs on
 # `nativeengine`, whose session and sampler are gemma-engine's, so it pulls
-# gemma-engine in too (without the `local-inference-engine` Gemma half).
-flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle", "local-inference-engine/flint"]
+# gemma-engine in too.
+flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
 # Inkling 2 in native Rust (`crates/inkling-engine`): the `InklingEngine`
 # behind `Engine`. On by default, like `gemma` and `flint`. It runs on Metal
 # only: off macOS the crate still compiles (its pure modules, the candle
@@ -119,12 +119,6 @@ trace-stream = { path = "crates/trace-stream" }
 # plank's user files, shared with `pt` (../plank-replay): named steering
 # vectors in ~/.plank/models/vectors.json and installed profiles.
 plank-lib = { path = "crates/plank-lib" }
-# Local inference behind one API (ds4 C engine + Gemma). plank uses its ds4
-# half directly: it builds `libds4core.a` from `refs/ds4`, carries the raw FFI
-# and the Metal kernel lookup, and its build script reports through `links`
-# metadata whether the engine was compiled, which sets plank's `ds4_engine`
-# cfg. Its Gemma half rides plank's own `gemma` feature.
-local-inference-engine = { path = "crates/local-inference-engine", default-features = false }
 gguf-delta = { path = "crates/gguf-delta", version = "0.1.0" }
 libc = "0.2"
 gemma-engine = { path = "crates/gemma-engine", optional = true }

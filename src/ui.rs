@@ -1241,7 +1241,7 @@ fn pressure_tick(
     stopping: bool,
 ) -> bool {
     if should_raise_pressure_cancel(sensor.level(), crate::interrupt::pending(), gate) {
-        crate::ds4engine::request_pressure_cancel();
+        crate::mempressure::request_pressure_cancel();
     }
     stopping
 }
@@ -1857,7 +1857,7 @@ fn remote_wait_notice_due(gate: RemoteLines, queued: bool, noticed: &mut bool) -
 /// The split is a cache boundary, not a content change: the concatenation is
 /// exactly the old `combined()` block, in the same stable-then-volatile order
 /// #60 already established, and it stays out of the system prompt (so
-/// `tests/c_parity.rs`, which pins the system prompt and the tool wire formats,
+/// `tests/wire_parity.rs`, which pins the system prompt and the tool wire formats,
 /// is untouched). Splitting at a message boundary is what makes the Tier 2
 /// snapshot a reproducible token prefix — a mid-message boundary could shift
 /// under BPE merges across the seam. An empty half is skipped, so a project
@@ -7636,7 +7636,7 @@ impl Agent<'_> {
                 println!("{}", status::system_line(&line, self.color));
             }
             crate::interrupt::clear();
-            crate::ds4engine::clear_cancel();
+            crate::mempressure::clear_cancel();
             return Ok(Compacted::Interrupted);
         }
         self.pressure_stop = false;
@@ -10328,7 +10328,7 @@ the original is frozen and listed in /tree"
     /// re-enters the engine: `clear_cancel` runs on entry to every generate and
     /// warm pass, so the reason is gone the moment the next one starts.
     fn note_pressure_stop(&mut self) {
-        self.pressure_stop = crate::ds4engine::cancelled_by_pressure();
+        self.pressure_stop = crate::mempressure::cancelled_by_pressure();
     }
 
     /// Samples the mid-pass yield gate for the pass about to run.
@@ -10462,7 +10462,7 @@ the original is frozen and listed in /tree"
             if self.yield_is_phantom() {
                 self.hysteresis.note_yield_declined();
             }
-            crate::ds4engine::clear_cancel();
+            crate::mempressure::clear_cancel();
             return None;
         }
         let mut line = None;
@@ -10497,7 +10497,7 @@ the original is frozen and listed in /tree"
         }
         // Free first, clear second. Reversed, a racing turn can start a
         // generation against a session about to be freed underneath it.
-        crate::ds4engine::clear_cancel();
+        crate::mempressure::clear_cancel();
         line
     }
 
@@ -18962,7 +18962,7 @@ impl Agent<'_> {
                 sink.note(line);
             }
             crate::interrupt::clear();
-            crate::ds4engine::clear_cancel();
+            crate::mempressure::clear_cancel();
             return Ok(Compacted::Interrupted);
         }
         self.pressure_stop = false;
@@ -25311,11 +25311,11 @@ mod tests {
         ));
         // And the engine agrees at its own level: the reason a pressure stop
         // records is not the reason a user stop records.
-        crate::ds4engine::clear_cancel();
-        crate::ds4engine::request_pressure_cancel();
-        assert!(crate::ds4engine::cancelled_by_pressure());
-        crate::ds4engine::clear_cancel();
-        assert!(!crate::ds4engine::cancelled_by_pressure());
+        crate::mempressure::clear_cancel();
+        crate::mempressure::request_pressure_cancel();
+        assert!(crate::mempressure::cancelled_by_pressure());
+        crate::mempressure::clear_cancel();
+        assert!(!crate::mempressure::cancelled_by_pressure());
     }
 
     /// A gate with nothing suppressing the yield: past the guard window, past
@@ -40631,96 +40631,6 @@ or the user's next message aborts before its first token"
                 .pending_memory_notice
                 .take()
                 .is_some_and(|n| n.starts_with("memory completed in ")),
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A prompt suggestion is ghost text, not a turn: nothing about it may
-    /// reach the front end. It has no `extract_state` flag to make
-    /// `sub_sink_render_sink` fall back to a `NullSink`, so the pass must
-    /// leave `sub_sink` at `Null` itself — install a live sink here and the
-    /// suggestion streams into the sub-agent pane while `pass_status_ctx`
-    /// paints a throbber and a "generating…" footer at an idle prompt.
-    /// The check no scripted test can make: does a REAL model, given a real
-    /// conversation, produce something a user would plausibly type — and does
-    /// the sanitizer let it through?
-    ///
-    /// `ScriptedEngine` supplies the reply, so every other suggestion test is
-    /// blind to the two failure modes that matter: the model answering as
-    /// itself, and the sanitizer rejecting everything. Either would leave the
-    /// feature fully wired, fully green and producing nothing. That exact
-    /// shape shipped once on the System-1 branch before a real-model run
-    /// caught it.
-    ///
-    /// Run with `PLANK_TEST_MODEL=<gguf> cargo test --lib a_real_model_suggests -- --nocapture`.
-    #[cfg(ds4_engine)]
-    #[test]
-    fn a_real_model_suggests_something_a_user_would_type() {
-        let Some(model_path) = std::env::var_os("PLANK_TEST_MODEL") else {
-            eprintln!("skipping: set PLANK_TEST_MODEL to a GGUF to run");
-            return;
-        };
-        let _s = enable_suggestions_for_test();
-        let dir = scratch_dir("sugg-realmodel");
-        let cfg = test_cfg();
-
-        let tuning = crate::config::EngineTuning {
-            mtp: false,
-            ssd_streaming: std::env::var_os("PLANK_TEST_SSD_STREAMING").is_some(),
-            ..Default::default()
-        };
-        let model = crate::ds4engine::Ds4Model::open_shared(
-            &model_path,
-            crate::ffi::built_backend().unwrap(),
-            8192,
-            0,
-            100,
-            &tuning,
-            "you are a helpful coding assistant",
-        )
-        .expect("open the model");
-        let engine = crate::ds4engine::Ds4Session::from_model(model);
-        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
-        // `test_cfg` sets `ThinkMode::Off`, which makes the assistant *prefix*
-        // open with `</think>` so the model never emits one. A live session
-        // runs the default, where the model reasons first and its reply
-        // arrives with `</think>` glued to the front of the answer — which is
-        // exactly the bug this test failed to reproduce until it stopped
-        // opting out of thinking.
-        agent.think = crate::engine::ThinkMode::Medium;
-
-        // A conversation with an obvious next move, so a good suggestion is
-        // recognisable and a bad one is too.
-        agent
-            .session
-            .push(Message::user("add a parse_port function to src/net.rs"));
-        agent.session.push(Message::assistant(
-            "Added `parse_port` to src/net.rs. It takes a &str,              returns Result<u16, ParseError>, and rejects 0.",
-        ));
-        agent.suggestion_pending = true;
-
-        let stored = agent.generate_suggestion();
-        match agent.suggestion.as_ref() {
-            Some(s) => eprintln!("[suggest] ACCEPTED {:?}", s.text),
-            None => eprintln!(
-                "[suggest] REJECTED or empty (set PLANK_SUGGEST_DEBUG=1 for the raw reply)"
-            ),
-        }
-        assert!(
-            stored,
-            "a real model on a clear conversation should produce a usable \
-             suggestion; if this fails, read the raw reply under \
-             PLANK_SUGGEST_DEBUG=1 and fix the PROMPT, not the sanitizer"
-        );
-        let text = agent.suggestion.as_ref().unwrap().text.clone();
-        assert_ne!(text, "");
-        assert!(
-            !text.starts_with('/') && !text.starts_with('!'),
-            "a command must never reach the input line: {text:?}"
-        );
-        assert!(
-            !text.contains("</think>") && !text.contains("<think>"),
-            "the model's reasoning must not reach the input line: {text:?}"
         );
         std::fs::remove_dir_all(&dir).ok();
     }

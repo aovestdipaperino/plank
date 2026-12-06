@@ -290,7 +290,6 @@ mod tests {
                 inkling: false,
             },
             metal_max_buffer: Some(48 << 30),
-            gpu_memory: None,
             backend: None,
             ctx: None,
         };

@@ -26,7 +26,6 @@ use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
 
 use plank::config::{AgentConfig, usage};
-#[cfg(not(ds4_engine))]
 use plank::engine::EchoEngine;
 use plank::engine::Engine;
 use plank::status;
@@ -1324,95 +1323,6 @@ fn enter_startup_worktree(
     Ok(())
 }
 
-/// Fails fast when another plank/ds4 instance is already running, with a clear
-/// message — instead of the engine's own guard, which calls `exit(2)` deep in
-/// `ds4_engine_open` (`ds4_acquire_instance_lock` in `ds4.c`) and kills the
-/// process before plank can report anything useful.
-///
-/// It probes the *same* lock file the engine uses (`$DS4_LOCK_FILE`, default
-/// `/tmp/ds4.lock`) but only **checks** it — the lock is released immediately
-/// so the engine can acquire it itself moments later. (Holding it here would
-/// make the engine's own in-process acquire fail, since `flock` is keyed to
-/// the open file description, not the process.)
-///
-/// Any inability to probe (unwritable path, non-contention error) is treated
-/// as "no guard" — the engine's own check still backstops it.
-///
-/// # Errors
-/// Returns a clear message when another instance already holds the lock.
-#[cfg(ds4_engine)]
-fn acquire_model_lock() -> Result<(), String> {
-    use plank::singleton::{LockProbe, lock_holder_pid, probe_lock};
-
-    let path = std::env::var_os("DS4_LOCK_FILE")
-        .filter(|p| !p.is_empty())
-        .map_or_else(|| std::path::PathBuf::from("/tmp/ds4.lock"), Into::into);
-    if probe_lock(&path) == LockProbe::Contended {
-        let who = lock_holder_pid(&path).map_or_else(String::new, |pid| format!(" (PID {pid})"));
-        return Err(format!(
-            "another plank (ds4) instance is already running{who}. Only one instance can load the \
-             ~82 GB DeepSeek V4 Flash model at a time — close the other instance and try again."
-        ));
-    }
-    Ok(())
-}
-
-/// Refuses to run when neither RAM nor, on a CUDA or `ROCm` core, the GPUs'
-/// summed VRAM reaches [`plank::enginefit::MIN_RAM_BYTES`]. Returns `true` when
-/// RAM is short but the GPUs hold the model, so the open places its layers
-/// on them (`--gpu-vram auto`); `--gpu-vram`/`--gpu-devices` skip the check,
-/// leaving the layout to the C, which refuses one that does not fit.
-///
-/// # Errors
-/// Returns an explanatory message when the machine cannot hold the model.
-#[cfg(ds4_engine)]
-fn require_min_ram(
-    backend: plank::ffi::Ds4Backend,
-    tuning: &plank::config::EngineTuning,
-) -> Result<bool, String> {
-    use plank::enginefit::{Ds4Memory, ds4_memory_verdict, gpu_memory_total};
-    let gpus = (backend == plank::ffi::Ds4Backend::Cuda)
-        .then(gpu_memory_total)
-        .flatten();
-    match ds4_memory_verdict(
-        plank::download::total_ram_bytes(),
-        gpus,
-        tuning.gpu_placement_requested(),
-    ) {
-        Ds4Memory::Open => Ok(false),
-        Ds4Memory::PlaceOnGpus => {
-            eprintln!(
-                "plank: RAM is below 96 GB but the GPUs hold the model; placing layers across them (--gpu-vram auto)"
-            );
-            Ok(true)
-        }
-        Ds4Memory::Refuse(msg) => Err(msg),
-    }
-}
-
-/// The ds4 backend `--metal`/`--cuda`/`--cpu` ask for (or `--gpu-vram`/
-/// `--gpu-devices` imply), else the one the core was compiled for (Metal on
-/// macOS, the CPU, CUDA or `ROCm` on Linux).
-///
-/// # Errors
-/// When the core cannot run the backend asked for ([`plank::ffi::check_backend`]).
-#[cfg(ds4_engine)]
-fn ds4_backend(
-    choice: Option<plank::config::Backend>,
-    tuning: &plank::config::EngineTuning,
-) -> Result<plank::ffi::Ds4Backend, String> {
-    use plank::config::Backend;
-    use plank::ffi::Ds4Backend;
-    let backend = match tuning.placement_backend(choice)? {
-        Some(Backend::Cuda) => Ds4Backend::Cuda,
-        Some(Backend::Cpu) => Ds4Backend::Cpu,
-        Some(Backend::Metal) => Ds4Backend::Metal,
-        None => plank::ffi::built_backend().unwrap_or(Ds4Backend::Metal),
-    };
-    plank::ffi::check_backend(backend)?;
-    Ok(backend)
-}
-
 /// Builds the inference engine: the real ds4 engine on macOS (the engine or
 /// path chosen by `-m`, else `engine.model` in settings.json, else the catalog
 /// `default` engine, downloading a managed engine's files if missing), else
@@ -1608,22 +1518,6 @@ fn make_fake_engine(cfg: &AgentConfig) -> Box<dyn Engine> {
     ))
 }
 
-/// The C engine's context window: `-c` (or a settings `ctx`) when the user
-/// gave one, else the configured default capped at the window the model file
-/// declares ([`plank::gguf::default_ctx_size`]), so Qwen3.8 opens at its
-/// native 262144 tokens rather than past it without `YaRN`.
-#[cfg(ds4_engine)]
-fn ds4_ctx_size(cfg: &AgentConfig, model: &std::path::Path) -> i32 {
-    if cfg.ctx_size_explicit {
-        return cfg.generation.ctx_size;
-    }
-    let ctx = plank::gguf::default_ctx_size(model, cfg.generation.ctx_size);
-    if ctx != cfg.generation.ctx_size {
-        eprintln!("plank: context {ctx} tokens (the model's declared window; -c to change)");
-    }
-    ctx
-}
-
 /// The engines decided ahead of the C path and every DeepSeek-sized gate in
 /// [`make_local_engine`] (the RAM floor and the single-instance model lock):
 /// the native families, then the opt-in pure-Rust V4.1 engine. `None` leaves
@@ -1658,150 +1552,15 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(engine) = route_before_ds4(cfg) {
         return engine;
     }
-    #[cfg(ds4_engine)]
-    {
-        use plank::ds4engine::Ds4Engine;
-
-        // A backend the core was not built for is refused before anything
-        // else, downloads included.
-        let backend = ds4_backend(cfg.backend, &cfg.engine)?;
-        // The default quant needs ~82 GB resident; refuse on machines that
-        // cannot hold it, before downloading or loading anything.
-        let place_on_gpus = require_min_ram(backend, &cfg.engine)?;
-
-        // Only one instance can hold the ~82 GB model at a time — a second
-        // would fail deep in the engine while mapping model views, with a
-        // cryptic "insufficient memory / accelerator VM budget" abort. Fail
-        // fast here with a clear message instead.
-        acquire_model_lock()?;
-
-        // `parse_config` resolved the catalog choice; offer to download the
-        // model when it is not present.
-        let model = cfg.model_path.clone().expect("resolved by parse_config");
-        let sel = cfg.selection.as_ref().expect("resolved by parse_config");
-        // Install anything a previous run downloaded and verified, then decide
-        // whether to start a new background download. Must precede
-        // `ensure_model`, so a staged upgrade is in place before the engine
-        // maps the file. Never fatal.
-        plank::download::check_manifest_at_startup(sel);
-        // Mirrors the background downloader's state into the status bar. Cheap
-        // and idempotent: it does nothing at all when no download is running.
-        plank::downloader::spawn_watcher();
-        plank::download::ensure_model(sel)?;
-        // The vision encoder sits beside the main model and is fetched on
-        // demand when the model can use it (the pinned Vision-Exp checkpoint);
-        // any other DeepSeek checkpoint runs text-only.
-        // Speculation is on by default; without `--mtp-model` a DeepSeek run
-        // takes its companion from the selected engine's `mtp` role and
-        // fetches it on demand (`--mtp-off` skips that). A run with no such
-        // companion — a bare `--model PATH` or a `.ggd` on no managed base,
-        // or an engine that declares none — has speculation turned off
-        // instead of failing to open. Kept local rather than written back
-        // into `cfg`: only the engine open needs it. A Qwen model skips both side artifacts, since it opens
-        // neither.
-        let mut tuning = cfg.engine.clone();
-        let ctx_size = ds4_ctx_size(cfg, &model);
-        if place_on_gpus {
-            tuning.gpu_vram = Some("auto".to_string());
-        }
-        plank::download::ensure_side_artifacts(sel, ctx_size, backend, &mut tuning)?;
-        eprintln!("plank: loading model {}...", model.display());
-        // Render the C engine's noisy startup log in place on one row.
-        let replacer = plank::stderrline::StderrLineReplacer::start();
-        let opened = (|| {
-            let first = match Ds4Engine::open(
-                &model,
-                backend,
-                ctx_size,
-                cfg.n_threads,
-                cfg.power_percent,
-                &tuning,
-            ) {
-                Ok(engine) => return Ok((engine, tuning.clone())),
-                Err(e) => e.to_string(),
-            };
-            // The C refuses to open a checkpoint at all when the DSpark draft
-            // model does not match it. When plank picked that companion itself,
-            // retry once (never in a loop) rather than making the user discover
-            // `--mtp-off`; a companion the user named is never dropped (see
-            // `EngineTuning::without_auto_companion`).
-            let Some(solo) = tuning.without_auto_companion() else {
-                return Err(first);
-            };
-            eprintln!(
-                "note: speculative decoding disabled (the DSpark draft model is not compatible with this checkpoint)"
-            );
-            Ds4Engine::open(
-                &model,
-                backend,
-                ctx_size,
-                cfg.n_threads,
-                cfg.power_percent,
-                &solo,
-            )
-            .map(|engine| (engine, solo))
-            // Report the original failure, with the retry's as context: the
-            // retry only rules the companion out, it does not diagnose a
-            // corrupt model.
-            .map_err(|second| {
-                format!(
-                    "{first}\n(retried without the DSpark draft model, which also failed: {second})"
-                )
-            })
-        })();
-        drop(replacer);
-        let (engine, opened_with) = opened?;
-        eprintln!(
-            "plank: model ready: {} ({}){}",
-            engine.model_name(),
-            backend.label(),
-            cfg.model_delta
-                .as_ref()
-                .map_or_else(String::new, |d| format!(" ({})", d.describe()))
-        );
-        let reopen_path = model;
-        let (n_threads, power) = (cfg.n_threads, cfg.power_percent);
-        let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
-            // Everything the C would `exit` on, checked here first so it is an
-            // error instead: a file gone or unreadable since startup is an
-            // `exit(1)` inside `model_open`, and a contended lock inside
-            // `ds4_engine_open` is an `exit(2)` (another plank may have
-            // started while this one had the model unloaded).
-            let mut files = vec![("model", reopen_path.as_path())];
-            if let Some(p) = &opened_with.mtp_path {
-                files.push(("DSpark draft model", p.as_path()));
-            }
-            if let Some(p) = &opened_with.vision_path {
-                files.push(("vision encoder", p.as_path()));
-            }
-            plank::gpuyield::check_model_files(files)?;
-            acquire_model_lock()?;
-            Ds4Engine::open(
-                &reopen_path,
-                backend,
-                ctx_size,
-                n_threads,
-                power,
-                &opened_with,
-            )
-            .map(|engine| Box::new(engine) as Box<dyn Engine>)
-            .map_err(|e| e.to_string())
-        });
-        Ok((Box::new(engine), Some(reopen)))
-    }
-    #[cfg(not(ds4_engine))]
     make_echo_engine(cfg)
 }
 
-/// The echo stub, on a build without the ds4 engine. A named model is refused
-/// rather than silently answered by the stub; a Gemma, Flint or Inkling model
-/// never gets here (see `route_native`).
-#[cfg(not(ds4_engine))]
+/// The echo stub, when no engine claimed the model. A named model is refused
+/// rather than silently answered by the stub; a Gemma, Flint, Inkling or
+/// `DeepSeek` model never gets here (see `route_native`, `route_ds4_rust`).
 fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(model) = &cfg.model_spec {
-        return Err(format!(
-            "-m {model} requires the ds4 engine, which is not built on this platform"
-        ));
+        return Err(format!("-m {model}: no engine in this build can run it"));
     }
     Ok((Box::new(EchoEngine::new(cfg.generation.ctx_size)), None))
 }
@@ -2305,68 +2064,15 @@ fn make_host(cfg: &AgentConfig) -> Result<plank::host::EngineHost, String> {
     if let Some(refusal) = shared_engine_refusal(cfg) {
         return Err(refusal);
     }
-    #[cfg(ds4_engine)]
-    {
-        use plank::ds4engine::Ds4Model;
-
-        let backend = ds4_backend(cfg.backend, &cfg.engine)?;
-        let place_on_gpus = require_min_ram(backend, &cfg.engine)?;
-        acquire_model_lock()?;
-        let model_path = cfg.model_path.clone().expect("resolved by parse_config");
-        let sel = cfg.selection.as_ref().expect("resolved by parse_config");
-        // Install anything a previous run downloaded and verified, then decide
-        // whether to start a new background download. Must precede
-        // `ensure_model`, so a staged upgrade is in place before the engine
-        // maps the file. Never fatal.
-        plank::download::check_manifest_at_startup(sel);
-        // Mirrors the background downloader's state into the status bar. Cheap
-        // and idempotent: it does nothing at all when no download is running.
-        plank::downloader::spawn_watcher();
-        plank::download::ensure_model(sel)?;
-        // The vision encoder sits beside the main model and is fetched on
-        // demand when the model can use it (the pinned Vision-Exp checkpoint);
-        // any other DeepSeek checkpoint runs text-only.
-        // See the local-engine path: resolved into a local copy, not `cfg`.
-        let mut tuning = cfg.engine.clone();
-        let ctx_size = ds4_ctx_size(cfg, &model_path);
-        if place_on_gpus {
-            tuning.gpu_vram = Some("auto".to_string());
-        }
-        plank::download::ensure_side_artifacts(sel, ctx_size, backend, &mut tuning)?;
-        eprintln!("plank: loading shared model {}...", model_path.display());
-        let replacer = plank::stderrline::StderrLineReplacer::start();
-        let model = Ds4Model::open_shared(
-            &model_path,
-            backend,
-            ctx_size,
-            cfg.n_threads,
-            cfg.power_percent,
-            &tuning,
-            &cfg.system,
-        )
-        .map_err(|e| e.to_string())?;
-        drop(replacer);
-        eprintln!(
-            "plank: shared model ready: {} ({}){}",
-            model.model_name(),
-            backend.label(),
-            cfg.model_delta
-                .as_ref()
-                .map_or_else(String::new, |d| format!(" ({})", d.describe()))
-        );
-        Ok(EngineHost::new(model, host_cfg))
+    // The shared host ran on the C engine's shared model, which is gone; only
+    // the echo stub can host sessions now.
+    if let Some(model) = &cfg.model_spec {
+        return Err(format!(
+            "-m {model}: --shared-engine has no engine to host it (the C engine it ran on was removed)"
+        ));
     }
-    #[cfg(not(ds4_engine))]
-    {
-        use std::sync::Arc;
-        if let Some(model) = &cfg.model_spec {
-            return Err(format!(
-                "-m {model} requires the ds4 engine, which is not built on this platform"
-            ));
-        }
-        let model = Arc::new(plank::host::EchoSharedModel::new(cfg.generation.ctx_size));
-        Ok(EngineHost::new(model, host_cfg))
-    }
+    let model = std::sync::Arc::new(plank::host::EchoSharedModel::new(cfg.generation.ctx_size));
+    Ok(EngineHost::new(model, host_cfg))
 }
 
 fn run(

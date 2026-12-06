@@ -1,9 +1,14 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! `DeepSeek` V4 / V4.1 inference in native Rust. Milestone 1: the GGUF reader
-//! and the tokenizer. The C engine in `refs/ds4` is the oracle: every result
-//! here is checked token for token against recorded fixtures from it.
+//! `DeepSeek` V4.1 inference in native Rust: the GGUF reader, the tokenizer
+//! and chat templates, the CPU forward pass, the session with its undo
+//! journal, and the Metal stepper. The ds4 C engine was the oracle: every
+//! result here is checked against fixtures recorded from it (`tests/fixtures/`).
+//! The C engine, its submodule (`refs/ds4`) and the recorders were removed
+//! from plank after commit 323ea7d7, so the fixtures are regression pins now
+//! and can no longer be regenerated; source paths such as `refs/ds4/ds4.c`
+//! in this crate's comments name the C at `refs/ds4` commit 68ba9aa5.
 
 #![deny(unsafe_code)]
 

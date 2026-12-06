@@ -1,26 +1,13 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Sets the `ds4_engine` cfg when `crates/local-inference-engine` compiled the C engine,
-//! and stamps the git commit for `--version`.
-//!
-//! The engine itself (the `make` of `refs/ds4`, `libds4core.a`, the framework
-//! links) is built by that crate's own build script; it reports the outcome
-//! through its `links = "ds4core"` metadata as `DEP_DS4CORE_ENGINE`, so the
-//! C is compiled once and plank's cfg can never disagree with what was linked.
+//! Stamps the git commit for `--version`.
 
 use std::path::Path;
 use std::process::Command;
 
 fn main() {
-    println!("cargo:rustc-check-cfg=cfg(ds4_engine)");
     emit_git_commit();
-    // Read by the engine crate's build script; listed here as well so plank's
-    // cfg is re-derived in the same build that toggles it.
-    println!("cargo:rerun-if-env-changed=PLANK_NO_DS4");
-    if std::env::var_os("DEP_DS4CORE_ENGINE").is_some() {
-        println!("cargo:rustc-cfg=ds4_engine");
-    }
 }
 
 /// Emits `PLANK_GIT_COMMIT` for `--version`: the short HEAD hash, with a `-dirty`

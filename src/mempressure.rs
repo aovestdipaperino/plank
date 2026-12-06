@@ -494,6 +494,37 @@ mod macos {
     }
 }
 
+/// The memory-pressure cancel flag `ui.rs` raises before a yield and reads
+/// after the stop. No engine reads it today (the C engine that did is gone),
+/// but the flag keeps its per-thread semantics, so the front end's
+/// pressure-stop bookkeeping behaves the same either way.
+mod cancel {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Whether a memory-pressure cancel is raised on this thread.
+        static PRESSURE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Raises a memory-pressure cancel on the calling thread.
+    pub fn request_pressure_cancel() {
+        PRESSURE.with(|f| f.set(true));
+    }
+
+    /// True when the last stop was a memory-pressure yield.
+    #[must_use]
+    pub fn cancelled_by_pressure() -> bool {
+        PRESSURE.with(Cell::get)
+    }
+
+    /// Clears the cancel flag.
+    pub fn clear_cancel() {
+        PRESSURE.with(|f| f.set(false));
+    }
+}
+
+pub use cancel::{cancelled_by_pressure, clear_cancel, request_pressure_cancel};
+
 #[cfg(test)]
 mod tests {
     use super::*;
