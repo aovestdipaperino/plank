@@ -8,6 +8,7 @@
 //! told apart by `embedding_length` alone. Only the 2048 shape runs here.
 
 pub mod attn;
+pub mod forward;
 pub mod gdn;
 pub mod hc;
 pub mod model;

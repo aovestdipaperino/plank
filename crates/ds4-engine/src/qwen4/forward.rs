@@ -1,0 +1,212 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! One token through the Qwen4 f32 reference trunk (ds4.c 68ba9aa5):
+//! `qwen4_ref_layer` (~68888), `qwen4_ref_output` (~68903) and
+//! `qwen4_ref_forward_token` (~68909), with the state of `qwen4_ref_state`
+//! (~68492).
+
+use crate::error::Result;
+use crate::qwen4::Config;
+use crate::qwen4::attn::{self, AttnCache};
+use crate::qwen4::gdn::{self, GdnState};
+use crate::qwen4::hc;
+use crate::qwen4::model::{Mixer, Model};
+use crate::qwen4::moe;
+use crate::qwen4::ple::{self, PleState};
+use crate::qwen4::pool::Pool;
+use crate::qwen4::rope::{Rope, text_pos3};
+
+/// The reference's state (`qwen4_ref_state`), f32 throughout. M3 builds
+/// `state::State` (checkpoints, f16 K/V on Metal) on top of it; M2 keeps it
+/// here.
+///
+/// `gdn` and `attn` have one entry per trunk layer, as the C's `[layer]`
+/// arrays do; an entry is used only by a layer of its kind, and the other
+/// kind's entries stay empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefState {
+    pub gdn: Vec<GdnState>,
+    pub attn: Vec<AttnCache>,
+    pub ple: PleState,
+    pub pos3: Vec<[u32; 3]>,
+    pub mrope_delta: i32,
+}
+
+impl RefState {
+    /// The state before the first token (`qwen4_ref_state_init`).
+    #[must_use]
+    pub fn new(cfg: &Config) -> Self {
+        let n = cfg.n_trunk();
+        Self {
+            gdn: (0..n)
+                .map(|il| {
+                    if cfg.is_linear(il) {
+                        GdnState::new(cfg)
+                    } else {
+                        GdnState {
+                            s: Vec::new(),
+                            hist: Vec::new(),
+                        }
+                    }
+                })
+                .collect(),
+            attn: vec![AttnCache::default(); n],
+            ple: PleState::new(cfg),
+            pos3: Vec::new(),
+            mrope_delta: 0,
+        }
+    }
+
+    /// Tokens consumed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pos3.len()
+    }
+
+    /// No token consumed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pos3.is_empty()
+    }
+}
+
+/// Optional overrides for diagnostics; the default does nothing.
+pub trait Hooks {
+    /// Experts to use at trunk layer `il` instead of the router's choice.
+    fn experts(&mut self, _il: usize) -> Option<Vec<usize>> {
+        None
+    }
+}
+
+/// The no-op [`Hooks`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoHooks;
+
+impl Hooks for NoHooks {}
+
+/// The CPU forward pass over one open model.
+#[derive(Debug)]
+pub struct Forward<'m> {
+    pub model: &'m Model,
+    pub pool: &'m Pool,
+    pub rope: Rope,
+}
+
+impl<'m> Forward<'m> {
+    /// `yarn_factor` is the open `YaRN` option (`None`: off).
+    #[must_use]
+    pub fn new(model: &'m Model, pool: &'m Pool, yarn_factor: Option<f64>) -> Self {
+        Self {
+            model,
+            pool,
+            rope: Rope::from_config(model.config(), yarn_factor),
+        }
+    }
+
+    /// `qwen4_ref_forward_token` at `pos = st.len()`: the embedding row
+    /// copied to the `n_hc` streams, the text M-RoPE position
+    /// (`qwen4_mrope_pos` with no vision span: `pos + mrope_delta` on all
+    /// three axes), trunk layers `0..n_trunk` (the MTP block excluded), then,
+    /// when `logits` is given, the output hyper-connection mix (no inject)
+    /// and the output matvec. `streams` (`n_trunk * hc_dim` values) receives
+    /// the stream after every trunk layer.
+    ///
+    /// Each layer is `qwen4_ref_layer`: PLE on the PLE layer, the attention
+    /// mix, GDN or attention, combine, the FFN mix, the `MoE` (whose experts
+    /// `hooks` may pin), combine.
+    ///
+    /// # Errors
+    /// `Error::Io` when a weight or n-gram row cannot be read;
+    /// `Error::Format` for a token outside the vocabulary.
+    ///
+    /// # Panics
+    /// If `logits` or `streams` is shorter than its shape, the position does
+    /// not fit u32, or a pool worker panics.
+    pub fn token(
+        &self,
+        st: &mut RefState,
+        token: u32,
+        logits: Option<&mut [f32]>,
+        mut streams: Option<&mut [f32]>,
+        hooks: &mut dyn Hooks,
+    ) -> Result<()> {
+        let (m, pool) = (self.model, self.pool);
+        let cfg = m.config();
+        let (embd, hc_dim) = (cfg.n_embd, cfg.hc_dim());
+        let mut res = vec![0.0f32; hc_dim];
+        m.embedding(token, &mut res[..embd])?;
+        for s in 1..cfg.n_hc {
+            res.copy_within(..embd, s * embd);
+        }
+        // `(uint32_t)((int64_t)p + delta)`; text never moves below zero.
+        let pos = i64::try_from(st.len()).expect("position fits i64");
+        let text_pos =
+            u32::try_from(pos + i64::from(st.mrope_delta)).expect("text position fits u32");
+        st.pos3.push(text_pos3(text_pos));
+
+        let mut mixed = vec![0.0f32; embd];
+        let mut blk = vec![0.0f32; embd];
+        let mut inj = vec![0.0f32; cfg.n_hc];
+        for il in 0..cfg.n_trunk() {
+            let l = m.layer(il);
+            if let Some(w) = &l.ple {
+                ple::apply(m, pool, w, &mut st.ple, token, &mut res)?;
+            }
+            hc::mix(m, pool, &l.hc_attn, &res, &mut mixed, Some(&mut inj))?;
+            match &l.mixer {
+                Mixer::Gdn(w) => gdn::step(m, pool, w, cfg, &mut st.gdn[il], &mixed, &mut blk)?,
+                Mixer::Attn(w) => attn::step(
+                    m,
+                    pool,
+                    w,
+                    cfg,
+                    &self.rope,
+                    &mut st.attn[il],
+                    &st.pos3,
+                    &mixed,
+                    &mut blk,
+                )?,
+            }
+            hc::combine(&mut res, &blk, &inj);
+            hc::mix(m, pool, &l.hc_ffn, &res, &mut mixed, Some(&mut inj))?;
+            let pin = hooks.experts(il);
+            moe::step(m, pool, &l.ffn, cfg, &mixed, &mut blk, pin.as_deref())?;
+            hc::combine(&mut res, &blk, &inj);
+            if let Some(s) = streams.as_deref_mut() {
+                s[il * hc_dim..(il + 1) * hc_dim].copy_from_slice(&res);
+            }
+        }
+        if let Some(logits) = logits {
+            hc::mix(m, pool, m.output_hc(), &res, &mut mixed, None)?;
+            pool.matvec(&m.rows(m.output())?, &mixed, logits);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::tests::a3b_config;
+
+    #[test]
+    fn ref_state_starts_empty_with_one_entry_per_trunk_layer() {
+        let cfg = a3b_config();
+        let st = RefState::new(&cfg);
+        assert!(st.is_empty());
+        assert_eq!(st.len(), 0);
+        assert_eq!(st.mrope_delta, 0);
+        assert_eq!(st.gdn.len(), cfg.n_trunk());
+        assert_eq!(st.attn.len(), cfg.n_trunk());
+        assert_eq!(st.ple, PleState::new(&cfg));
+        for il in 0..cfg.n_trunk() {
+            assert!(st.attn[il].is_empty());
+            if cfg.is_linear(il) {
+                assert_eq!(st.gdn[il], GdnState::new(&cfg));
+            } else {
+                assert!(st.gdn[il].s.is_empty() && st.gdn[il].hist.is_empty());
+            }
+        }
+    }
+}
