@@ -6,6 +6,17 @@
 //! `ds4.c` does. The C calls the graph "Qwen3.8": Qwen3.8-Flash-Next is the
 //! same architecture at width 2560 and Qwen4-35B-A3B is it at width 2048,
 //! told apart by `embedding_length` alone. Only the 2048 shape runs here.
+//!
+//! Milestone 2 added the CPU forward pass, a function-by-function port of
+//! the C's f32 reference (`qwen4_ref_forward_token`): [`model`] (tensor
+//! roles, lazily resident weights, n-gram rows by `pread`), [`pool`] (a
+//! std-only worker pool for row-threaded matvecs and per-head maps), the
+//! kernels in [`ops`] and [`rope`], and the blocks [`hc`] (hyper-connection
+//! mix and combine), [`ple`] (hashed n-gram PLE), [`gdn`] (Gated
+//! `DeltaNet`), [`attn`] (gated GQA with QSA block selection) and [`moe`],
+//! tied together by [`forward`]. Every value is bit-identical to the
+//! strict-FP C on macOS, at any thread count. Session state, checkpoints and
+//! Metal come in later milestones.
 
 pub mod attn;
 pub mod forward;

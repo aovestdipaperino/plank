@@ -4450,3 +4450,96 @@ is passed inline in the assistant content, with or without the opening
 first `</think>`; `function` is a tool turn and unknown roles are user turns,
 as in the C framing, where the template would raise. Which framing plank uses
 is decided in M5, after an A/B; `ChatFormat::C` is the default.
+
+## Qwen4 CPU forward pass (milestone 2): what the strict-FP oracle pinned
+
+The CPU path in `crates/ds4-engine/src/qwen4/` is a function-by-function
+port of the C's f32 reference (`qwen4_ref_forward_token`, ds4.c ~68909 at
+68ba9aa5). Its fixtures (`tests/fixtures/qwen4/{kernels,layers,logits,streams,logits_long}.json`)
+come from two out-of-repo programs in `~/.plank/oracle/qwen4/`: a unit harness
+(`harness.c`, `harness.sh`) that `#include`s `ds4.c` and calls the static
+reference functions on seeded inputs, and `ft.sh` plus `reduce.py`, which
+run `ds4 --cpu --first-token-test` (`DS4_QWEN4_FT_TOKENS`, `FT_OUT`,
+`FT_HIDDEN`) and reduce the raw dumps. Like every other parity fixture, they
+cannot be regenerated from the repository.
+
+**The harness must be compiled strict on its own command line.** An
+included `ds4.c` takes its floating-point semantics from the harness's
+compile, not from the strict objects in the export, so `harness.sh` passes
+`-O2 -ffp-contract=off -g -mcpu=native -std=c99` itself (M1's `gen.sh` did
+not, which was harmless for integer tokenizer work only). Without the flag
+clang may contract expressions such as `ds * q - dm` (the Q4_K dequant) into
+FMAs, which Rust never does; with it, every fixture matched bit for bit (no
+non-strict harness was built to compare). The `ds4` binary that records the whole-model
+cases is the export's `make cpu` build with the same `CFLAGS`. Two runs of
+the C cannot overlap: `ds4` refuses to start while another `ds4` process
+holds its lock, so the harness and the long recording are sequenced.
+
+**The rope uses `p3[i % 3]`, not `rope.dimension_sections`.**
+`qwen4_ref_rope` rotates dimension pair `i` by `p3[i % 3] * freq[i]`, an
+interleaved M-RoPE, while the file declares sections `[11, 11, 10, 0]`.
+Text cannot tell the two apart (all three positions are equal), so only the
+two distinct-triple kernel cases (`[5, 3, 9]` and `[100000, 17, 4096]`) pin
+the interleaving; vision (later) is where it matters.
+
+**`qwen4_rope_configure` receives `context_length` (1048576), not 262144.**
+The C passes `qwen4exp.context_length` as the native context, so YaRN's
+low/high correction band is computed over 1M positions. YaRN stays off
+unless a caller passes a factor (it is never read from the environment);
+the tables with and without factor 4 are pinned.
+
+**The Q4K file's `general.file_type` says Q8_0.** Only the 123 routed-expert
+tensors (`ffn_{gate,up,down}_exps` of all 41 blocks) are Q4_K; there is no
+Q6_K or any other K-quant. Both files hold exactly F32, F16, BF16, Q8_0 and
+(Q4K file only) Q4_K, which is all M2 implements.
+
+**`q8_k.rs` has no Qwen user.** The reference dequantizes each weight row to
+f32 and accumulates `(double)w * (double)x` in order; quantizing activations
+to Q8_K for the Q4_K dot would break parity, so the M2 CPU path does not, and
+the fast path is Metal (M4). M6 may delete `q8_k.rs`.
+
+**Everything is bit-identical on macOS.** Rust's `f32::exp`, `f64::cos` and
+the rest call the same `libsystem_m` the oracle linked, so even the
+libm-dependent kernels match bit for bit here: 27/27 dequant rows and their
+f64 dots, every norm, activation and rope case; all hc, PLE, GDN, attention,
+QSA selection and MoE layer cases; 5,320/5,320 layer-stream rows and every
+logit row of the four short Q4K cases (133 positions) and the Q8 chat case
+(53 positions), worst difference 0; and on the 2,200-token case 199/199
+recorded logit rows and 280/280 stream rows, across the switch to sparse QSA
+at position 2051. Off macOS the libm class is checked to 1e-6 relative,
+which has never run on another platform.
+
+**The QSA near-tie rule.** `select_matches_the_c` asserts every case on
+macOS. Off macOS it skips a case whose gap between the 512th and 513th best
+block score is below `1e-5 * |512th score|` (the harness records both), since
+there a 1-ulp rope difference could reorder blocks; only the
+`duplicate_blocks` case falls under it. The two `none` cases at 2051 and 2052
+have a gap of 0 with a 512th score of exactly 0 (relu-zero blocks), so they
+are asserted everywhere.
+
+**Speed.** The strict C reference runs 2.04 s a token single-threaded
+(chat, eos, code and edges together, on an otherwise idle machine; the long
+case took 4,872 s for 2,200 tokens, 2.21 s a token, while Rust benches ran
+beside it, so that figure is contended). The Rust port on this Mac (6
+performance plus 12 efficiency cores), after `preload` (19.54 GiB resident in
+about 4.5 s), decodes at 64 context in 1.90 s a token on one thread and 0.19
+to 0.20 s (about 5 tok/s) on 18, a 9.5x to 10x speedup; 12 threads give 0.25 s
+and 6 give 0.41 s, so the efficiency cores pay off. At 2,048 context it is 0.28 s a token (the attention cost grows
+with the cache; the K/V cache moves into the per-head map and back rather
+than being copied per step). Matvec
+ranges come from one shared queue, so the faster cores take more of them,
+but each range costs a dispatch: a fixed 4 or 8 ranges per worker on every
+matvec was slower (0.25 s and 0.33 s) than one per worker (0.22 s), and the
+kept rule (one range per 65,536 weights, at most 4 per worker) gave 0.19 to
+0.20 s against 0.21 to 0.22 s for the earlier per-worker channels. Each f64
+row sum is a serial dependency chain, which bounds a core; rows interleaved
+per core (several independent chains, same per-row order) would be the next
+exact step, not taken in M2. Threading never changes a bit: the pool splits
+only rows and independent heads, and the chat case's logits are
+bit-identical at 1 and 18 threads.
+
+**f32 K/V here, f16 on the GPU.** The reference keeps attention K and V (and
+the raw indexer keys) in f32. The Metal path (M4) stores f16 K/V, so its
+streams and logits will differ from these fixtures by more than the
+arithmetic order; M4's tolerance must account for that, not borrow M2's
+bit-exactness.

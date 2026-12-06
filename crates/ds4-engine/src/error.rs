@@ -15,7 +15,9 @@ pub enum Error {
     Format(String),
     /// A token the chat format requires is absent from the vocabulary.
     MissingToken(String),
-    /// A model family this milestone does not cover (Qwen4, GLM).
+    /// A model family, shape or tensor layout this crate does not run: GLM,
+    /// or a Qwen4 file outside the A3B shape, with fused tensors, or with
+    /// expert or n-gram types other than the two M2 files carry.
     Unsupported(String),
 }
 
