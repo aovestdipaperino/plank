@@ -14,16 +14,23 @@
 //! only what the step changed is read back.
 
 use super::Context;
-use super::layer::{AttnLayer, EngramLayer, Head, MoeLayer, Route, Runner};
+use super::layer::{Route, Runner, TokenIn, Weights};
 use super::moe::ExpertCache;
+use super::profile::{self, Phase};
 use crate::engram::{self, History};
 use crate::forward::State;
 use crate::model::Model;
-use crate::model::shape::{N_HC, N_VOCAB};
-use crate::session::Stepper;
+use crate::model::shape::{N_SWA, N_VOCAB};
+use crate::session::{Carry, Stepper};
 use crate::{Error, Result};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Tokens per batched prefill chunk unless told otherwise.
+pub const DEFAULT_CHUNK: usize = 64;
+
+/// Threads reading a chunk's embeddings and Engram rows.
+const READ_THREADS: usize = 8;
 
 /// Everything a step mutates.
 #[derive(Debug)]
@@ -41,34 +48,34 @@ struct Inner {
 pub struct GpuStepper<M: Deref<Target = Model>> {
     m: M,
     ctx: Arc<Context>,
-    attn: Vec<AttnLayer>,
-    moe: Vec<MoeLayer>,
-    engram: Vec<Option<EngramLayer>>,
-    head: Head,
+    wts: Weights,
     max_ctx: u32,
+    chunk: usize,
     inner: Mutex<Inner>,
+}
+
+/// What [`GpuStepper::prefill_with`] returns: the logits after the last
+/// token, every token's routes, and the carry after every token but the
+/// last.
+#[derive(Debug, Clone)]
+pub struct Prefilled {
+    pub logits: Vec<f32>,
+    pub routes: Vec<Vec<Route>>,
+    pub carries: Vec<Carry>,
 }
 
 impl<M: Deref<Target = Model>> GpuStepper<M> {
     /// Uploads `m`'s dense weights and allocates caches for states of up to
     /// `max_ctx` tokens and an expert cache of up to `expert_slots` experts.
+    /// Batched prefill takes [`DEFAULT_CHUNK`] tokens at a time (see
+    /// [`GpuStepper::with_chunk`]).
     ///
     /// # Errors
     /// No Metal device, a failed read or allocation.
     pub fn new(m: M, max_ctx: u32, expert_slots: usize) -> Result<Self> {
         let ctx = Context::new()?;
         let model: &Model = &m;
-        let n = model.layers.len();
-        let attn = (0..n)
-            .map(|il| AttnLayer::load(&ctx, model, il))
-            .collect::<Result<_>>()?;
-        let moe = (0..n)
-            .map(|il| MoeLayer::load(&ctx, model, il))
-            .collect::<Result<_>>()?;
-        let engram = (0..n)
-            .map(|il| EngramLayer::load(&ctx, model, il))
-            .collect::<Result<_>>()?;
-        let head = Head::load(&ctx, model)?;
+        let wts = Weights::load(&ctx, model)?;
         let inner = Inner {
             runner: Runner::new(&ctx, max_ctx as usize)?,
             experts: ExpertCache::new(&ctx, model, expert_slots)?,
@@ -76,13 +83,19 @@ impl<M: Deref<Target = Model>> GpuStepper<M> {
         Ok(Self {
             m,
             ctx,
-            attn,
-            moe,
-            engram,
-            head,
+            wts,
             max_ctx,
+            chunk: DEFAULT_CHUNK,
             inner: Mutex::new(inner),
         })
+    }
+
+    /// Batched prefill in chunks of up to `n` tokens (clamped to 1..=128;
+    /// 1 turns it off).
+    #[must_use]
+    pub fn with_chunk(mut self, n: usize) -> Self {
+        self.chunk = n.clamp(1, N_SWA);
+        self
     }
 
     /// The model the stepper runs.
@@ -126,20 +139,104 @@ impl<M: Deref<Target = Model>> GpuStepper<M> {
         if state.ctx > self.max_ctx {
             return Err(Error::Format("state context exceeds the GPU caches".into()));
         }
-        let (rows, next_history) = self.engram_rows(state, token)?;
+        let t_step = profile::start();
+        let t = profile::start();
+        let (rows, next_history) = self.engram_rows(state.history, token)?;
         let embd = self.m.embedding(token)?;
+        profile::end(Phase::Engram, t);
         let mut inner = self.lock();
         let Inner { runner, experts } = &mut *inner;
+        let t = profile::start();
         if !runner.caches.holds(state) {
             runner.caches.upload(state)?;
         }
+        profile::end(Phase::Holds, t);
         let pos = state.pos;
-        match self.layers(runner, experts, &rows, &embd, pos, pin) {
+        match runner.decode(
+            &self.ctx, &self.m, &self.wts, experts, &embd, &rows, pos, pin,
+        ) {
             Ok(out) => {
+                let t = profile::start();
                 runner.caches.download_step(state, pos);
+                profile::end(Phase::Download, t);
                 state.history = next_history;
                 state.pos += 1;
+                profile::end(Phase::Step, t_step);
                 Ok(out)
+            }
+            Err(e) => {
+                runner.caches.invalidate();
+                Err(e)
+            }
+        }
+    }
+
+    /// The batched prefill of `tokens` (at most 128) from `state.pos`,
+    /// with every token's routing per layer given by `pin` when set. The
+    /// state, the logits and the routes are bit for bit those of as many
+    /// [`GpuStepper::step_with`] calls (see `Runner::prefill`). On error
+    /// the state is unchanged.
+    ///
+    /// # Errors
+    /// As [`GpuStepper::step_with`], or an empty or oversized chunk.
+    ///
+    /// # Panics
+    /// Never: a chunk has at least one token and fits `u32`.
+    pub fn prefill_with(
+        &self,
+        state: &mut State,
+        tokens: &[u32],
+        pin: Option<&[Vec<Vec<usize>>]>,
+    ) -> Result<Prefilled> {
+        let n = tokens.len();
+        if n == 0 || n > N_SWA {
+            return Err(Error::Format(format!("prefill chunk of {n} tokens")));
+        }
+        if state.pos as usize + n > state.ctx as usize {
+            return Err(Error::Format("context is full".into()));
+        }
+        if state.ctx > self.max_ctx {
+            return Err(Error::Format("state context exceeds the GPU caches".into()));
+        }
+        let t_step = profile::start();
+        let t = profile::start();
+        let (toks, histories) = self.chunk_inputs(state.history, tokens)?;
+        let history = *histories.last().expect("a token");
+        profile::end(Phase::Engram, t);
+        let mut inner = self.lock();
+        let Inner { runner, experts } = &mut *inner;
+        let t = profile::start();
+        if !runner.caches.holds(state) {
+            runner.caches.upload(state)?;
+        }
+        profile::end(Phase::Holds, t);
+        runner.reserve_chunk(&self.ctx, self.chunk.max(n))?;
+        let pos0 = state.pos;
+        match runner.prefill(&self.ctx, &self.m, &self.wts, experts, &toks, pos0, pin) {
+            Ok(out) => {
+                let t = profile::start();
+                runner.caches.download_chunk(state, pos0, n);
+                profile::end(Phase::Download, t);
+                state.history = history;
+                state.pos += u32::try_from(n).expect("chunk fits u32");
+                let carries = (0..n - 1)
+                    .map(|i| {
+                        let [p0, p1, p2] = &out.pools[i];
+                        Carry {
+                            previous_kv: [p0.0.clone(), p1.0.clone(), p2.0.clone()],
+                            previous_score: [p0.1.clone(), p1.1.clone(), p2.1.clone()],
+                            selected: out.selected[i].clone(),
+                            block_mask: out.block_mask[i].clone(),
+                            history: histories[i],
+                        }
+                    })
+                    .collect();
+                profile::end(Phase::Step, t_step);
+                Ok(Prefilled {
+                    logits: out.logits,
+                    routes: out.routes,
+                    carries,
+                })
             }
             Err(e) => {
                 runner.caches.invalidate();
@@ -167,27 +264,91 @@ impl<M: Deref<Target = Model>> GpuStepper<M> {
         if after.pos != before.pos + 1 || after.ctx > self.max_ctx {
             return Err(Error::Format("states are not one step apart".into()));
         }
-        let (rows, _) = self.engram_rows(before, token)?;
+        let (rows, _) = self.engram_rows(before.history, token)?;
         let embd = self.m.embedding(token)?;
         let mut inner = self.lock();
         let Inner { runner, experts } = &mut *inner;
         runner.caches.upload(after)?;
         runner.caches.invalidate();
         runner.pin_cache_rows = true;
-        let out = self.layers(runner, experts, &rows, &embd, before.pos, Some(routes));
+        let out = runner.decode(
+            &self.ctx,
+            &self.m,
+            &self.wts,
+            experts,
+            &embd,
+            &rows,
+            before.pos,
+            Some(routes),
+        );
         runner.pin_cache_rows = false;
         out.map(|(logits, _)| logits)
     }
 
-    /// The token's Engram table rows and the history after it.
-    fn engram_rows(&self, state: &State, token: u32) -> Result<([Vec<f32>; 2], History)> {
+    /// Every token's embedding and Engram rows, and the history after each:
+    /// the hashes in order on this thread, the reads (one embedding row and
+    /// 48 table rows a token) spread over a few threads.
+    fn chunk_inputs(
+        &self,
+        history: History,
+        tokens: &[u32],
+    ) -> Result<(Vec<TokenIn>, Vec<History>)> {
+        let m: &Model = &self.m;
+        let mut h = history;
+        let mut ids = Vec::with_capacity(tokens.len());
+        let mut histories = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            if token as usize >= N_VOCAB {
+                return Err(Error::Format(format!(
+                    "token {token} outside the vocabulary"
+                )));
+            }
+            let tok = i32::try_from(token).map_err(|_| Error::Format("token".into()))?;
+            ids.push(engram::hash(&m.engram_layout, &mut h, &[tok], None)?);
+            histories.push(h);
+        }
+        let read = |token: u32, ids: &[u32]| -> Result<TokenIn> {
+            let [ids0, ids1] = engram::split_layers(ids);
+            Ok(TokenIn {
+                embd: m.embedding(token)?,
+                rows: [
+                    engram::read_token_rows(&m.engram_tables[0], ids0)?,
+                    engram::read_token_rows(&m.engram_tables[1], ids1)?,
+                ],
+            })
+        };
+        let per = tokens.len().div_ceil(READ_THREADS).max(1);
+        let toks = std::thread::scope(|scope| {
+            let handles: Vec<_> = tokens
+                .chunks(per)
+                .zip(ids.chunks(per))
+                .map(|(ts, is)| {
+                    scope.spawn(move || {
+                        ts.iter()
+                            .zip(is)
+                            .map(|(&t, i)| read(t, i))
+                            .collect::<Result<Vec<_>>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("Engram read thread"))
+                .collect::<Result<Vec<_>>>()
+        })?;
+        Ok((toks.into_iter().flatten().collect(), histories))
+    }
+
+    /// The token's Engram table rows after `history`, and the history
+    /// after it.
+    fn engram_rows(&self, history: History, token: u32) -> Result<([Vec<f32>; 2], History)> {
         if token as usize >= N_VOCAB {
             return Err(Error::Format(format!(
                 "token {token} outside the vocabulary"
             )));
         }
         let m: &Model = &self.m;
-        let mut next_history = state.history;
+        let mut next_history = history;
         let tok = i32::try_from(token).map_err(|_| Error::Format("token".into()))?;
         let ids = engram::hash(&m.engram_layout, &mut next_history, &[tok], None)?;
         let [ids0, ids1] = engram::split_layers(&ids);
@@ -199,33 +360,6 @@ impl<M: Deref<Target = Model>> GpuStepper<M> {
             next_history,
         ))
     }
-
-    /// Every layer and the head at position `pos`, from the embedding.
-    fn layers(
-        &self,
-        runner: &mut Runner,
-        experts: &mut ExpertCache,
-        rows: &[Vec<f32>; 2],
-        embd: &[f32],
-        pos: u32,
-        pin: Option<&[Vec<usize>]>,
-    ) -> Result<(Vec<f32>, Vec<Route>)> {
-        runner.work.residual.write_f32(0, &embd.repeat(N_HC));
-        runner.work.pre.write_f32(0, &[1.0, 0.0, 0.0, 0.0]);
-        let mut routes = Vec::with_capacity(self.attn.len());
-        for (il, (attn, moe)) in self.attn.iter().zip(&self.moe).enumerate() {
-            if let Some(e) = &self.engram[il] {
-                let i = engram::table_index(il).ok_or_else(|| {
-                    Error::Format(format!("layer {il} has Engram weights but no Engram table"))
-                })?;
-                runner.engram(&self.ctx, e, &rows[i])?;
-            }
-            runner.before_moe(&self.ctx, attn, pos)?;
-            let p = pin.and_then(|p| p.get(il)).map(Vec::as_slice);
-            routes.push(runner.moe(&self.ctx, &self.m, moe, experts, p)?);
-        }
-        Ok((runner.logits(&self.ctx, &self.head)?, routes))
-    }
 }
 
 impl<M: Deref<Target = Model>> Stepper for GpuStepper<M> {
@@ -235,6 +369,15 @@ impl<M: Deref<Target = Model>> Stepper for GpuStepper<M> {
 
     fn history(&self, tokens: &[u32]) -> Result<History> {
         History::after(&self.m.engram_layout, tokens)
+    }
+
+    fn chunk(&self) -> usize {
+        self.chunk
+    }
+
+    fn step_many(&self, state: &mut State, tokens: &[u32]) -> Result<(Vec<f32>, Vec<Carry>)> {
+        self.prefill_with(state, tokens, None)
+            .map(|p| (p.logits, p.carries))
     }
 }
 

@@ -209,6 +209,7 @@ impl ExpertCache {
         if loads.is_empty() {
             return Ok(());
         }
+        let t = super::profile::start();
         let (stride, g) = (self.slot_bytes, self.gate_bytes);
         let file = &self.file;
         let len = self.slab.len();
@@ -239,6 +240,7 @@ impl ExpertCache {
                 .into_iter()
                 .try_for_each(|h| h.join().expect("expert read thread"))
         })?;
+        super::profile::end(super::profile::Phase::ExpertRead, t);
         Ok(())
     }
 }

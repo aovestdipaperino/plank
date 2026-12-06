@@ -40,6 +40,17 @@
 //! default, about 92 KiB each), it re-prefills from zero. Both paths give
 //! the state a fresh prefill would, because a step is a deterministic
 //! function of the state and the token.
+//!
+//! # Batched steps
+//!
+//! A stepper with a batched path ([`Stepper::chunk`] above 1, the Metal
+//! one) takes [`Session::append`]'s tokens a chunk at a time through
+//! [`Stepper::step_many`], which must leave exactly the state the same
+//! tokens stepped one by one would. The journal still gets one entry per
+//! token: the ring rows a chunk of at most one raw window overwrites are the
+//! state's before the chunk, and the stepper reports the rest of each
+//! token's state ([`Carry`]). So a rewind into or across a batched chunk
+//! is as exact as after single steps.
 
 use std::collections::VecDeque;
 
@@ -68,7 +79,7 @@ pub const DEFAULT_UNDO_STEPS: usize = 128;
 /// Owner groups of the compressed caches.
 const GROUPS: usize = 4;
 /// Groups whose ratio-2 pooling keeps a pending even-position input.
-const POOLED_GROUPS: usize = 3;
+pub const POOLED_GROUPS: usize = 3;
 
 /// The compression ratio of owner group `g`.
 fn group_ratio(g: usize) -> usize {
@@ -90,6 +101,40 @@ pub trait Stepper {
     /// # Errors
     /// A token the model cannot map.
     fn history(&self, tokens: &[u32]) -> Result<History>;
+
+    /// The most tokens one [`Stepper::step_many`] call takes. 1, the
+    /// default, means the stepper has no batched path and the session
+    /// steps token by token.
+    fn chunk(&self) -> usize {
+        1
+    }
+
+    /// Decodes `tokens` (2 to [`Stepper::chunk`] of them, never more than
+    /// one raw window) from `state.pos()` exactly as that many
+    /// [`Stepper::step`] calls would, returning the logits after the last
+    /// token and, for every token but the last, the [`Carry`] it left, so
+    /// the session can journal each token. On error the state must be
+    /// unchanged.
+    ///
+    /// # Errors
+    /// Whatever the steps report; the default has no batched path.
+    fn step_many(&self, _state: &mut State, _tokens: &[u32]) -> Result<(Vec<f32>, Vec<Carry>)> {
+        Err(Error::Unsupported("batched steps".into()))
+    }
+}
+
+/// The state a token of a [`Stepper::step_many`] call left that the undo
+/// journal needs and the session cannot see from the state at the chunk's
+/// ends: the pending pool inputs of the ratio-2 groups, the selection, the
+/// block mask and the Engram history after the token. (The ring rows a
+/// chunk of at most one raw window overwrites are the state's before it.)
+#[derive(Debug, Clone, PartialEq)]
+pub struct Carry {
+    pub previous_kv: [Vec<f32>; POOLED_GROUPS],
+    pub previous_score: [Vec<f32>; POOLED_GROUPS],
+    pub selected: Vec<usize>,
+    pub block_mask: Vec<f32>,
+    pub history: History,
 }
 
 impl Stepper for Model {
@@ -225,8 +270,68 @@ impl Session {
     /// A full context, or whatever a step reports. A failed step is undone,
     /// so the session stays at the last token that went in.
     pub fn append(&mut self, model: &dyn Stepper, tokens: &[u32]) -> Result<()> {
-        for &t in tokens {
-            self.step(model, t)?;
+        let chunk = model.chunk().min(N_SWA);
+        if chunk <= 1 {
+            for &t in tokens {
+                self.step(model, t)?;
+            }
+            return Ok(());
+        }
+        for part in tokens.chunks(chunk) {
+            self.step_chunk(model, part)?;
+        }
+        Ok(())
+    }
+
+    /// Decodes `part` (at most one raw window) through
+    /// [`Stepper::step_many`], journaling every token as [`Session::step`]
+    /// would. A single token, or a chunk that does not fit the context,
+    /// goes token by token.
+    fn step_chunk(&mut self, model: &dyn Stepper, part: &[u32]) -> Result<()> {
+        let pos = self.pos();
+        if part.len() < 2 || pos + part.len() > self.state.ctx as usize {
+            for &t in part {
+                self.step(model, t)?;
+            }
+            return Ok(());
+        }
+        let first = self.capture_undo();
+        // The ring rows each token overwrites are the state's before the
+        // chunk: a chunk of at most N_SWA tokens writes distinct slots.
+        let rows: Vec<Vec<f32>> = (1..part.len())
+            .map(|i| {
+                let slot = (pos + i) % N_SWA;
+                let mut rows = Vec::with_capacity(N_LAYER * HEAD_DIM);
+                for w in &self.state.window {
+                    rows.extend_from_slice(&w[slot * HEAD_DIM..(slot + 1) * HEAD_DIM]);
+                }
+                rows
+            })
+            .collect();
+        let (logits, carries) = model.step_many(&mut self.state, part)?;
+        if carries.len() + 1 != part.len() {
+            return Err(Error::Format(
+                "a batched step left the wrong carries".into(),
+            ));
+        }
+        self.tokens.extend_from_slice(part);
+        self.logits = logits;
+        if self.undo_steps > 0 {
+            let entries =
+                std::iter::once(first).chain(rows.into_iter().zip(carries).map(|(rows, c)| Undo {
+                    rows,
+                    previous_kv: c.previous_kv,
+                    previous_score: c.previous_score,
+                    selected: c.selected,
+                    block_mask: c.block_mask,
+                    history: c.history,
+                }));
+            for entry in entries {
+                if self.undo.len() == self.undo_steps {
+                    self.undo.pop_front();
+                }
+                self.undo.push_back(entry);
+            }
         }
         Ok(())
     }
@@ -822,6 +927,93 @@ mod tests {
             f.append(&m, &[11, 12, 13]).expect("append");
             assert_eq!(s.state(), f.state(), "n={n} after append");
         }
+    }
+
+    /// [`Fake`] with a batched path that steps token by token underneath
+    /// and reports each token's carry, restoring the state on failure.
+    struct Batched<'a>(&'a Fake, usize);
+
+    impl Stepper for Batched<'_> {
+        fn step(&self, s: &mut State, token: u32) -> Result<Vec<f32>> {
+            self.0.step(s, token)
+        }
+
+        fn history(&self, tokens: &[u32]) -> Result<History> {
+            self.0.history(tokens)
+        }
+
+        fn chunk(&self) -> usize {
+            self.1
+        }
+
+        fn step_many(&self, s: &mut State, tokens: &[u32]) -> Result<(Vec<f32>, Vec<Carry>)> {
+            let saved = s.clone();
+            let mut carries = Vec::new();
+            let mut logits = Vec::new();
+            for (i, &t) in tokens.iter().enumerate() {
+                match self.0.step(s, t) {
+                    Ok(l) => logits = l,
+                    Err(e) => {
+                        *s = saved;
+                        return Err(e);
+                    }
+                }
+                if i + 1 < tokens.len() {
+                    carries.push(Carry {
+                        previous_kv: std::array::from_fn(|g| s.previous_kv[g].clone()),
+                        previous_score: std::array::from_fn(|g| s.previous_score[g].clone()),
+                        selected: s.selected.clone(),
+                        block_mask: s.block_mask.clone(),
+                        history: s.history,
+                    });
+                }
+            }
+            Ok((logits, carries))
+        }
+    }
+
+    #[test]
+    fn batched_appends_journal_every_token() {
+        let m = Fake::new();
+        let all = tokens(300, 3);
+        for chunk in [2, 7, 64, 128] {
+            let b = Batched(&m, chunk);
+            let mut s = Session::new(1024);
+            s.append(&b, &all[..1]).expect("one");
+            s.append(&b, &all[1..140]).expect("chunked");
+            s.append(&b, &all[140..]).expect("chunked");
+            let fresh = prefilled(&m, &all);
+            assert_eq!(s.state(), fresh.state(), "chunk {chunk}");
+            assert_eq!(s.logits(), fresh.logits(), "chunk {chunk}");
+            assert_eq!(s.undo_depth(), DEFAULT_UNDO_STEPS);
+            for n in [299, 250, 200, 173] {
+                let how = s.truncate(&b, n).expect("truncate");
+                assert!(matches!(how, Rewind::Undone { .. }), "{how:?}");
+                let fresh = prefilled(&m, &all[..n]);
+                assert_eq!(s.state(), fresh.state(), "chunk {chunk} n={n}");
+                assert_eq!(s.logits(), fresh.logits(), "chunk {chunk} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_batched_chunk_leaves_the_session_alone() {
+        let m = Fake::new();
+        let all = tokens(40, 9);
+        let b = Batched(&m, 16);
+        let mut s = Session::new(1024);
+        s.append(&b, &all[..10]).expect("append");
+        let before = (
+            s.state().clone(),
+            s.logits().map(<[f32]>::to_vec),
+            s.undo_depth(),
+        );
+        m.fail_at.set(m.steps.get() + 5);
+        assert!(s.append(&b, &all[10..30]).is_err());
+        assert_eq!(s.pos(), 10);
+        assert_eq!(s.state(), &before.0);
+        assert_eq!(s.logits().map(<[f32]>::to_vec), before.1);
+        assert_eq!(s.undo_depth(), before.2);
     }
 
     #[test]

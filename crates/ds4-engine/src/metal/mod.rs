@@ -16,6 +16,7 @@
 pub mod layer;
 pub mod moe;
 pub mod ops;
+pub mod profile;
 pub mod stepper;
 
 use crate::{Error, Result};
@@ -479,6 +480,52 @@ impl<'a> View<'a> {
     pub fn holds_f32(&self, n: usize) -> bool {
         self.bytes >= n * 4
     }
+
+    /// `n` f32 values from f32 index `first` of this view.
+    ///
+    /// # Panics
+    /// If the range is outside the view.
+    #[must_use]
+    pub fn f32s(&self, first: usize, n: usize) -> View<'a> {
+        self.sub(first * 4, n * 4)
+    }
+
+    /// Writes `data` at the view's start (between batches only).
+    ///
+    /// # Panics
+    /// If `data` does not fit the view.
+    pub fn write_f32(&self, data: &[f32]) {
+        assert!(data.len() * 4 <= self.bytes, "write outside the view");
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.buf.put(self.off, &bytes);
+    }
+
+    /// Writes `data` at the view's start (between batches only).
+    ///
+    /// # Panics
+    /// If `data` does not fit the view.
+    pub fn write_i32(&self, data: &[i32]) {
+        assert!(data.len() * 4 <= self.bytes, "write outside the view");
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        self.buf.put(self.off, &bytes);
+    }
+
+    /// Reads `n` f32 values from the view's start (after the batch that
+    /// wrote them finished).
+    ///
+    /// # Panics
+    /// If the range is outside the view.
+    #[must_use]
+    pub fn read_f32(&self, n: usize) -> Vec<f32> {
+        assert!(n * 4 <= self.bytes, "read outside the view");
+        let mut raw = vec![0u8; n * 4];
+        self.buf.get(self.off, &mut raw);
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
 }
 
 /// One command buffer being recorded. Compute work shares one serial
@@ -689,8 +736,19 @@ impl Batch<'_> {
         if let Some(enc) = self.enc.take() {
             enc.endEncoding();
         }
+        let t = profile::start();
         self.cb.commit();
         self.cb.waitUntilCompleted();
+        if t.is_some() {
+            profile::end(profile::Phase::Wait, t);
+            let gpu = self.cb.GPUEndTime() - self.cb.GPUStartTime();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a command buffer's GPU seconds as nanoseconds"
+            )]
+            profile::add(profile::Phase::Gpu, (gpu.max(0.0) * 1e9) as u64);
+        }
         if self.cb.status() == MTLCommandBufferStatus::Completed {
             Ok(())
         } else {
