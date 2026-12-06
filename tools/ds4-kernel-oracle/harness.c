@@ -337,6 +337,9 @@ static void fam_f16_dot(void) {
 }
 
 int main(void) {
+    /* The engine runs this at startup (ds4.c:2190); the Q8_K variant of the
+     * IQ2_XXS dot reads the table without initialising it. */
+    pthread_once(&iq2xxs_signed_grid_once, iq2xxs_signed_grid_init);
     fputs("{\"seed\":\"0x9E3779B97F4A7C15\",\"generator\":\"tools/ds4-kernel-oracle\","
           "\"policy\":\"scalar C branches (NEON undefined), -O2 -ffp-contract=off\","
           "\"families\":{", stdout);

@@ -227,7 +227,6 @@ fn q2_k_value_matches_c_bitwise() {
 // Rust kernel was checked 71/71 bit-exact against the C with the table
 // initialised, in a throwaway oracle outside the repo.
 #[test]
-#[ignore = "kernels.json iq2_xxs_dot_q8_k results are all 0 (C table uninitialised in the harness); regenerate after fixing harness.c"]
 fn iq2_xxs_dot_q8_k_matches_c_bitwise() {
     // Integer dot per block exact; `d * (float)bsum` summed in block order and
     // scaled by 0.125 as in the scalar C, reproduced.
