@@ -93,7 +93,7 @@ Without a model (or in a build with no usable engine) plank still runs against a
 
 ### Speculative decoding (MTP)
 
-Speculative decoding — multi-token prediction, `--mtp` — is **on by default**, with a different mechanism per model family. DeepSeek decodes target-only: V4.1 Flash ships no drafter, and the DSpark drafter for V4 Flash ran only on the removed C engine. `--mtp-off` turns it off for target-only decode.
+Speculative decoding (multi-token prediction, `--mtp`) is **on by default** on an engine that ships a drafter: the Inkling engines carry a DSpark draft checkpoint as their `mtp` companion. Every other engine decodes target-only: DeepSeek V4.1 Flash ships no drafter, and the DSpark drafter for V4 Flash ran only on the removed C engine. `--mtp-off` turns it off for target-only decode.
 
 
 ```sh
@@ -101,11 +101,9 @@ plank --temp 0
 ```
 
 - `--mtp-off` — disable speculative decoding (target-only decode).
-- `--mtp-confidence F` — pruning threshold, `0..1`. `0` forces fixed five-token blocks (diagnostics). The default is the engine's own and depends on the backend.
-- `--mtp-strict` — load the drafter but keep target-only decode, for comparisons and correctness checks.
 - `/mtp on|off` — the same switch mid-session, between turns.
 
-Verification is argmax, so proposals are only used at `--temp 0`; sampled decoding ignores them. Whether it actually pays depends on the engine build, the quant, and the machine — on an M5 Max it was a 0.71× *slowdown* until upstream pipelined the Metal verifier, after which the same measurement read 1.19×. Plank's exit message reports, per model, how long the session spent prefilling and generating with the average rate for each (and how long it spent in tools), which is the quickest way to check on your own hardware.
+Verification is argmax, so proposals are only used at `--temp 0`; sampled decoding ignores them. Whether it actually pays depends on the engine, the quant, and the machine. Plank's exit message reports, per model, how long the session spent prefilling and generating with the average rate for each (and how long it spent in tools), which is the quickest way to check on your own hardware.
 
 ### Plank-only features
 
@@ -299,9 +297,8 @@ Tools are exposed to the model as `mcp__<server>__<tool>`. The optional `primary
 
 The v2 beta channel extends plank past a single local process. All of it is off by default; a plain `plank` still runs the local Metal engine exactly as before.
 
-- **Serve and connect** — `plank serve` hosts the local ds4 engine over HTTP+SSE so another machine can use it; `plank --remote <url>` points a thin client at that host (drive from a laptop, infer on the Metal box). The transport is synchronous, adds no async runtime, and streams tokens as they generate. Token auth via `--remote-token` / `$PLANK_REMOTE_TOKEN`; keep it behind an SSH tunnel or a TLS reverse proxy. A server bound off loopback without a `--token` refuses to start unless you pass `plank serve --insecure` (distinct from the client's `--insecure`, which allows plaintext `http://` to a non-loopback host); request bodies are capped at 16 MiB and idle connections time out after 30 s.
+- **Serve and connect** — `plank serve` hosts the local engine over HTTP+SSE, one client at a time, so another machine can use it; `plank --remote <url>` points a thin client at that host (drive from a laptop, infer on the Metal box). The transport is synchronous, adds no async runtime, and streams tokens as they generate. Token auth via `--remote-token` / `$PLANK_REMOTE_TOKEN`; keep it behind an SSH tunnel or a TLS reverse proxy. A server bound off loopback without a `--token` refuses to start unless you pass `plank serve --insecure` (distinct from the client's `--insecure`, which allows plaintext `http://` to a non-loopback host); request bodies are capped at 16 MiB and idle connections time out after 30 s.
 - **Hosted providers** — behind the same `Engine` trait, `--provider openai --model <name>` targets any OpenAI-compatible endpoint (`--base-url`, `--api-key` / `$OPENAI_API_KEY`; covers vLLM, Ollama, OpenRouter, Together) and `--provider anthropic` targets the Anthropic Messages API (`$ANTHROPIC_API_KEY`). Native provider tool calls are synthesized back into plank's DSML tool syntax, so tools dispatch identically regardless of backend, and multi-turn tool-call ids are threaded through. Anthropic prompt caching (`cache_control`) is on by default (`--provider-cache`).
-- **Shared engine** — `plank serve --shared-engine` loads the weights once and serves many concurrent sessions from a single cooperative GPU thread (round-robin at token granularity; the one Metal queue means time-sliced, not parallel). A freshly attached session restores the warm system-prompt prefix instead of cold-prefilling it. `--max-sessions` and `--kv-budget-bytes` cap admission, `--session-ctx-size` sizes each session's context, and `--idle-reclaim-secs` snapshots idle sessions to disk and restores them on demand; `/info` reports live-session and KV accounting. Sessions are keyed per client (the client sends `X-Plank-Client-Id`), so many turns from one client share one session, and a session idle for 30 minutes is swept; older clients without the header are keyed per turn as before.
 - **Remote control** — `/remote-control` (alias `/rc`) inside a running TUI session opens a loopback WebSocket and prints a one-click link: `http://127.0.0.1:PORT/?t=TOKEN`, plus an `ssh -L` hint for reaching it from another machine. Opening that link auto-connects a self-contained web client and claims control, with nothing to paste and no button to press. Bare `/rc` toggles; `/rc on` and `/rc off` are explicit and case-insensitive. Off tells connected clients, shuts the listener down, and kills the token, so a stale link is refused; the next `/rc` mints a new port and token. The `plank remote <ws-url>` terminal client attaches to the same server. One controller at a time, many mirrors, with a reconnect grace window.
 
   The page mirrors the session: assistant replies render as markdown, the header carries the same directory, branch, engine origin and reasoning level the TUI footer shows, and the end of a turn raises a browser notification, a banner, and a tab-title flash — the local desktop notification only reaches whoever is at the machine plank is running on. `send` lights up when there is something to send, `stop` only while a turn is running; ↑/↓ walk prompt history. A `/clear` clears the page too.
@@ -412,16 +409,6 @@ The [Profiles chapter](user-guide/14-profiles.md) of the user guide (also at
 [plank-agent.dev/guide/14-profiles](https://plank-agent.dev/guide/14-profiles))
 covers launching, installing, updating and writing one; the full manifest
 reference is in [`docs/PROFILES.md`](docs/PROFILES.md).
-
-## Steering
-
-plank can steer the model along a named direction: a per-layer vector that nudges its activations towards one kind of answer, terser, more cautious, less likely to refuse. Every direction you have lives in `~/.plank/models/vectors.json`, filed under the model it was built for, and you pick one by name:
-
-```sh
-plank --dir-steering succinct --dir-steering-ffn 0.8
-```
-
-`/steer` lists the model's directions, changes the scale mid-session, or switches to another direction and resumes where you were. [`pt vectorize`](https://github.com/aovestdipaperino/plank-replay) builds a direction from two prompt sets and stores it by name, `pt install <repo>:<path>` merges someone else's vectors file into yours, and a profile can pair a direction with the engine it recommends. Steering works on the native DeepSeek and Qwen engine. The file format, the flags and how the cached prompt stays unsteered are in the [Steering section](user-guide/08-configuration.md#steering) of the configuration guide.
 
 ## The arcade
 

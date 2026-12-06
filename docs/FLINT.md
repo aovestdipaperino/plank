@@ -381,8 +381,7 @@ Flint has no `decide`, so the System-1 gate cannot run and `memory.gate`
 stays off; the `memory.gateBias.flint` key exists so a settings file
 round-trips. There is no vision (`view_image` is declared and refused when
 called, as on a DeepSeek engine without vision) and no MTP or companion of
-any kind. `serve --shared-engine` refuses Flint, because the shared host is
-built on the ds4 engine's shared model. The Metal lock is per model, as
+any kind. The Metal lock is per model, as
 described above, and a Mac whose GPU buffer limit is smaller than the file
 cannot run Flint at all. Finally, nothing has been tested beyond about 21K
 tokens: the longest prompt in any check is llama.cpp's 20,861-token `long`

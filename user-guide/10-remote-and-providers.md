@@ -78,24 +78,7 @@ Plain `http://` is allowed to localhost and refused elsewhere unless you pass `-
 
 The server side has its own guard, and its own `--insecure`, which means something different. `plank serve --listen ADDR` on a non-loopback address with no `--token` refuses to start, because that hands the model to anyone who can reach the port; bind to `127.0.0.1`, pass a token, or pass `plank serve --insecure` to serve unauthenticated anyway. So the client flag waives TLS, the server flag waives authentication, and each is checked only by the side it belongs to. The server also caps a request body at 16 MiB and drops a connection that sits silent for 30 s mid-request.
 
-## Shared engine
-
-```sh
-plank serve --shared-engine
-```
-
-loads the weights once and serves many concurrent sessions from a single cooperative GPU thread. The scheduler round-robins at token granularity, so sessions are **time-sliced, not parallel** — there is one Metal queue. A freshly attached session restores the warm system-prompt prefix instead of cold-prefilling it.
-
-| Flag | What |
-|---|---|
-| `--max-sessions N` | admission cap (default 8) |
-| `--kv-budget-bytes B` | aggregate KV-bytes budget; reject an attach past it rather than OOM |
-| `--session-ctx-size N` | per-session context window (0 = model max; a client's own request overrides) |
-| `--idle-reclaim-secs S` | snapshot an idle session's KV to disk and restore it on the next request |
-
-`/info` reports live-session and KV accounting.
-
-A host session belongs to a client, not to a turn. The client sends a stable `X-Plank-Client-Id` header, so many turns from one laptop reuse one warm session instead of attaching a new one each time; a session idle for 30 minutes is swept. An older client that does not send the header still works and is keyed per turn as before.
+`plank serve` hosts one engine for one client at a time: generations are serialized behind it, and a client's cancel ids are namespaced by the stable `X-Plank-Client-Id` header it sends. The old `--shared-engine` mode, with `--max-sessions`, `--kv-budget-bytes`, `--session-ctx-size` and `--idle-reclaim-secs`, ran only on the removed C engine; those flags are now refused as unknown options.
 
 ## Remote control
 

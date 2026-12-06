@@ -37,9 +37,9 @@ The ds4 C engine, which ran DeepSeek V4 Flash/Pro and V4.1, Qwen and GLM on
 Metal, the CPU, CUDA and ROCm, was removed after commit 323ea7d7 (FINDINGS.md,
 "The C engine is gone"). With it went multi-GPU placement (`--gpu-vram`,
 `--gpu-devices`), the DeepSeek vision encoder, MTP/DSpark speculation, SSD
-streaming, steering on DeepSeek, distributed runs, `--shared-engine` hosting of
-a real model, the pre-built `ds4core` packages and every `PLANK_DS4_*` build
-variable. DeepSeek V4.1 runs on the pure-Rust engine instead; the other
+streaming, directional steering, distributed runs, `--shared-engine` hosting,
+the pre-built `ds4core` packages and every `PLANK_DS4_*` build variable. Their
+flags are now refused as unknown options. DeepSeek V4.1 runs on the pure-Rust engine instead; the other
 families have no engine.
 
 ## Building

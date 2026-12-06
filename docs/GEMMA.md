@@ -293,5 +293,3 @@ agent rendered back, and only the 18-token suffix was prefilled.
 - **No MTP** speculative decoding, and no companions of any kind.
 - **No `decide`.** The System-1 gate cannot run, so `memory.gate` stays off.
   The `memory.gateBias.gemma` key exists so that a settings file round-trips.
-- **`serve --shared-engine` refuses Gemma**, because the shared host is built
-  on the ds4 engine's shared model.

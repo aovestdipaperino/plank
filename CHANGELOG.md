@@ -396,9 +396,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Removed
 
-- `--dir-steering-file PATH` and the engine `steering` block. Both are refused
-  with a pointer to their replacement (a named direction; a profile's
-  `steering`).
+- **The settings that only the ds4 C engine read.** The C engine is gone
+  (DeepSeek V4.1 runs on the pure-Rust engine), and since then these parsed
+  and did nothing. They are now refused as unknown options: `--mtp-model`,
+  `--mtp-draft`, `--mtp-margin`, `--mtp-confidence`, `--mtp-strict`,
+  `--quality`, `--warm-weights`, `--ssd-streaming` and the
+  `--ssd-streaming-*` options, `--simulate-used-memory`, `--gpu-vram` and
+  `--gpu-devices`. `--mtp` and `--mtp-off` stay: they switch the Inkling
+  engines' DSpark drafter. The SSD-streaming footer marker went with them.
+
+- **`--shared-engine`.** The shared host ran on the C engine's shared model and
+  could host only the echo stub without it. The flag and its companions
+  (`--max-sessions`, `--idle-reclaim-secs`, `--session-ctx-size`,
+  `--kv-budget-bytes`) are refused as unknown options, and `plank serve`
+  always serves one engine to one client at a time. `/info` no longer carries
+  a shared-status block; a client still accepts one from an older server.
+
+- **Directional steering.** Only the C engine applied steering vectors, so the
+  `--dir-steering`, `--dir-steering-ffn`, `--dir-steering-attn` and
+  `--dir-steering-from` flags (and the older `--dir-steering-file`) are refused
+  as unknown options, and `/steer` and the footer's steering segment are gone.
+  A `steering` block in a profile or in an `engines.local.json` entry is
+  ignored with one warning, and an engine entry that carries one now loads
+  instead of being dropped. KV checkpoints
+  keep their keys. `~/.plank/models/vectors.json` is untouched and `pt` still
+  reads and writes it.
 
 ## [7.0.0] - 2026-10-07
 

@@ -38,7 +38,7 @@ plank checks GitHub Releases once a day at startup and mentions a newer version 
 
 ## Building from source
 
-Requires macOS with the Xcode command line tools. Clone **with the submodule** — that is where the inference engine lives:
+Requires a Rust toolchain; on macOS, the Xcode command line tools as well. Clone with the submodules:
 
 ```sh
 git clone --recurse-submodules https://github.com/aovestdipaperino/plank
@@ -46,29 +46,27 @@ cd plank
 cargo build --release
 ```
 
-- **With `refs/ds4` present** — `build.rs` compiles `libds4core.a` from the Metal-backend objects, links Foundation and Metal, and enables real inference.
-- **Without it** — plank still builds and runs Gemma 4 and Flint for real, on plank's own Rust engine, which compiles no C. DeepSeek and Qwen are unavailable; a build with neither falls back to the echo stub, which is fine for working on the UI and tools. `PLANK_NO_DS4=1 cargo build --release` gives you this build even with the submodule checked out.
+No engine compiles any C. Every engine plank runs is Rust: Gemma 4, Flint and DeepSeek V4.1 on any platform (Metal on a Mac, the CPU elsewhere), and Inkling on Metal. With no model selected, plank runs on an echo stub, which is fine for working on the UI and tools.
 
 ## Getting the model
 
-plank knows its models as named *engines*: a main model plus the companions it runs with, a drafter for speculative decoding (`mtp`) and a vision encoder (`vision`). They are listed in `engines.json`, a small catalog that ships inside plank and is refreshed from the repository at most once a day. Five are built in:
+plank knows its models as named *engines*: a main model plus the companions it runs with, a drafter for speculative decoding (`mtp`) and a vision encoder (`vision`). They are listed in `engines.json`, a small catalog that ships inside plank and is refreshed from the repository at most once a day. These are built in:
 
-| Engine | What | Download |
-|---|---|---|
-| `ds4vision` | DeepSeek V4 Flash with its DSpark drafter and vision encoder. The default. | ~87 GB, needs 96 GB of RAM |
-| `ds41` | DeepSeek V4.1 Flash with its vision encoder. | ~366 GB, streams from SSD |
-| `qwen` | Qwen3.8-Flash-Next. | ~177 GB |
-| `gemma4-e4b` | Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine. | ~5 GB |
-| `gemma4-12b` | Gemma 4 12B instruct (QAT Q4_0), on the same engine. | ~7 GB |
-| `flint` | Flint, Recursive's 40B mixture-of-experts (NVFP4), on plank's own Rust engine. | ~23 GB |
+| Engine | What |
+|---|---|
+| `gemma4-e4b` | Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine. The default. |
+| `gemma4-12b` | Gemma 4 12B instruct (QAT Q4_0), on the same engine. |
+| `flint` | Flint, Recursive's 40B mixture-of-experts (NVFP4), on plank's own Rust engine. |
+| `inkling2` | Inkling-2-Mini (Q8_0) with its DSpark drafter, on Metal. |
+| `inkling2-fast` | Inkling-2-Mini (IQ4_NL experts) with its DSpark drafter, on Metal. |
 
-Pick one with `--model <name>`, for example `plank --model gemma4-e4b`. Real inference with no choice at all runs the default engine. On first run, with nothing at its path (`~/.plank/ds4vision.gguf`), plank opens an engine menu on a terminal: every engine is listed, the ones this machine cannot run are dimmed with the reason beside them (not enough RAM, not enough free disk, not in this build), and the one you pick downloads in the background while a wait screen shows its progress. When it finishes, plank installs it and records it as your `engine.model`. Esc leaves the download running; a later launch tells you once it has finished, and picking it then installs it. With `--model` on the command line plank offers just that engine, and with no terminal it exits with instructions. `--pick-engine` opens the menu even when the selected engine is installed, and `/engines` restarts into it from a running session.
+Pick one with `--model <name>`, for example `plank --model gemma4-12b`. Real inference with no choice at all runs the default engine. On first run, with nothing at its path (`~/.plank/gemma4-e4b.gguf`), plank opens an engine menu on a terminal: every engine is listed, the ones this machine cannot run are dimmed with the reason beside them (not enough RAM, not enough free disk, not in this build), and the one you pick downloads in the background while a wait screen shows its progress. When it finishes, plank installs it and records it as your `engine.model`. Esc leaves the download running; a later launch tells you once it has finished, and picking it then installs it. With `--model` on the command line plank offers just that engine, and with no terminal it exits with instructions. `--pick-engine` opens the menu even when the selected engine is installed, and `/engines` restarts into it from a running session.
 
 Downloads come from Hugging Face. With `HF_API_KEY` set, plank authenticates to Hugging Face (and only to Hugging Face) and fetches four ranges of a file in parallel, resuming a partial range rather than starting over and checking the whole file again at the end.
 
 ### Gemma 4
 
-Gemma is the small, portable choice. It runs on Metal on a Mac and on the CPU elsewhere, on a Rust engine that needs neither the `refs/ds4` submodule nor macOS, so a plain `cargo build` does real inference with it. Tool calls, thinking, sessions, sub-agents, memory and KV reuse all work as they do on DeepSeek; vision, speculative decoding and the System-1 memory gate do not exist for it yet.
+Gemma is the small, portable choice. It runs on Metal on a Mac and on the CPU elsewhere, on a Rust engine that needs no macOS, so a plain `cargo build` does real inference with it. Tool calls, thinking, sessions, sub-agents, memory and KV reuse all work as they do on DeepSeek; vision, speculative decoding and the System-1 memory gate do not exist for it yet.
 
 With no `-c`, Gemma opens the model's whole trained window when its KV fits in half of memory; otherwise it takes the largest window whose KV fits a third of memory, never below 8,192 tokens. On a 128 GB Mac that is the full 131,072 tokens for E4B and about 66,000 for 12B; a 16 GB machine gives 12B the 8,192 floor. plank prints the size it chose and what it costs at startup.
 
@@ -76,18 +74,18 @@ Its sessions are a family of their own (`.gemma.kv`), so switching between Gemma
 
 ### Flint
 
-Flint is Recursive's 40B mixture-of-experts model, quantised to NVFP4. It runs on the same Rust engine as Gemma, with NVFP4 kernels of its own, so it needs neither the submodule nor any C; on a Mac it decodes on Metal at speeds close to Ollama's on the same machine. `plank --model flint` fetches the 23 GB file. With no `-c` it opens its whole 262,144-token window when the KV (about 100 KB a token) fits in half of memory, as Gemma does. Its sessions are their own family (`.flint.kv`), and it has no vision or speculative decoding. A Flint GGUF also works by path, recognised from its architecture field. The details are in `docs/FLINT.md`.
+Flint is Recursive's 40B mixture-of-experts model, quantised to NVFP4. It runs on the same Rust engine as Gemma, with NVFP4 kernels of its own; on a Mac it decodes on Metal at speeds close to Ollama's on the same machine. `plank --model flint` fetches the 23 GB file. With no `-c` it opens its whole 262,144-token window when the KV (about 100 KB a token) fits in half of memory, as Gemma does. Its sessions are their own family (`.flint.kv`), and it has no vision or speculative decoding. A Flint GGUF also works by path, recognised from its architecture field. The details are in `docs/FLINT.md`.
 
-DeepSeek V4.1 Flash is a family of its own, with its own tool-call dialect and its own `.ds41.kv` transcripts. `--model ds41` fetches and runs it; pointing `--model` at a V4.1 GGUF path works too, and the family and dialect follow from the file's own architecture field. It is large enough that plank will usually turn on SSD streaming for you.
+DeepSeek V4.1 Flash is a family of its own, with its own tool-call dialect and its own `.ds41.kv` transcripts. It runs on plank's pure-Rust ds4 engine (Metal on a Mac, the CPU elsewhere) with no speculative decoding, vision or steering. The catalog does not list it, so point `--model` at a V4.1 GGUF path, or describe it in `~/.plank/engines.local.json` with `"family": "ds41"`; the family and dialect follow from the file's own architecture field. DeepSeek V4 Flash and Pro, Qwen and GLM ran only on the C engine, which is gone, and plank refuses them as not supported by the Rust engine.
 
-Things worth knowing before you start an 87 GB transfer:
+Things worth knowing before you start a large transfer:
 
 - **It resumes.** The download streams to a `.part` file beside the destination. Ctrl-C it, lose your network, close the laptop — the next launch picks up where it stopped.
-- **It is guarded.** The default quant needs roughly 82 GB resident, so plank refuses to download or load DeepSeek and Qwen on machines with less than 96 GB of RAM. You find out before the transfer, not after; the engine menu says so up front and offers Gemma instead.
+- **It is guarded.** The engine menu dims an engine this machine cannot run, with the reason beside it (not enough RAM, not enough free disk, not in this build), so you find out before the transfer, not after.
 - **It is honest about the wait.** Size and rate counters, plus a rotation of two hundred status messages.
 - **It is headless-safe.** With stdin not on a terminal there is nobody to answer the prompt, so plank exits with instructions rather than hanging your script.
 
-The DSpark draft checkpoint (~5.6 GB) follows the same path. Speculative decoding is on by default, so for `ds4vision` it resolves to `~/.plank/ds4vision.mtp.gguf` and is offered for download with the same prompt, resume and progress (`--mtp-off` skips it). See [Configuration](08-configuration.md#speculative-decoding).
+An Inkling engine's DSpark draft checkpoint follows the same path. Speculative decoding is on by default, so the drafter is offered for download with the same prompt, resume and progress (`--mtp-off` skips it). See [Configuration](08-configuration.md#speculative-decoding).
 
 ## Staying on the current model
 
@@ -100,10 +98,10 @@ New artifacts are verified by SHA-256 as they stream in, but they are not instal
 To use a model you already have somewhere else, give `--model` (or `-m`) a path instead of a name:
 
 ```sh
-plank --model ~/models/my-ds4.gguf
+plank --model ~/models/my-model.gguf
 ```
 
-A bare path loads that file and nothing else. plank never downloads or upgrades it, and looks for no drafter or encoder beside it, so a DeepSeek model loaded this way runs without speculative decoding unless you name a drafter with `--mtp-model`. There are two exceptions: a path to a managed engine's main file under any other name (a symlink or hard link included) selects that engine with all its companions, and a `.ggd` delta built on a managed engine's main inherits that engine's companions while the patched clone itself is never upgraded. `--model:<name>` is the strict form: it must name an engine and never falls back to a path, which is what a script wants. Set either permanently with `engine.model` in `settings.json`.
+A bare path loads that file and nothing else. plank never downloads or upgrades it, and looks for no drafter or encoder beside it, so a model loaded this way runs without speculative decoding. There are two exceptions: a path to a managed engine's main file under any other name (a symlink or hard link included) selects that engine with all its companions, and a `.ggd` delta built on a managed engine's main inherits that engine's companions while the patched clone itself is never upgraded. `--model:<name>` is the strict form: it must name an engine and never falls back to a path, which is what a script wants. Set either permanently with `engine.model` in `settings.json`.
 
 To keep a model of your own together with its companions, describe it as a local engine in `~/.plank/engines.local.json`. That file is layered over the catalog, is the only place a role may name a `path`, and can also change the default:
 
@@ -132,9 +130,9 @@ Without a model file, or in a build with no engine that can load it, plank runs 
 
 | Path | What |
 |---|---|
-| `~/.plank/<engine>.gguf` | an engine's main model, for example `ds4vision.gguf` (the default), `ds41.gguf`, `qwen.gguf`, `gemma4-e4b.gguf` or `flint.gguf` |
-| `~/.plank/<engine>.mtp.gguf` | an engine's drafter, for speculation (`--mtp`): `ds4vision.mtp.gguf` is DeepSeek V4's DSpark model |
-| `~/.plank/<engine>.vision.gguf` | an engine's vision encoder. `qwen.vision.gguf` is installed with the engine, but plank does not load one for Qwen yet |
+| `~/.plank/<engine>.gguf` | an engine's main model, for example `gemma4-e4b.gguf` (the default), `flint.gguf` or `inkling2.gguf` |
+| `~/.plank/<engine>.mtp.gguf` | an engine's drafter, for speculation (`--mtp`): `inkling2.mtp.gguf` is Inkling's DSpark model |
+| `~/.plank/<engine>.vision.gguf` | an engine's vision encoder, for an engine that declares one (none in the catalog does today) |
 | `~/.plank/engines/` | one `<engine>.installed.json` per installed engine, recording which version is on disk |
 | `~/.plank/engines.local.json` | your own engines and default, layered over the catalog |
 | `~/.plank/staging/<engine>/` | background downloads in progress, installed at the next launch |

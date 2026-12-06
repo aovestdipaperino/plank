@@ -454,8 +454,8 @@ Options:
       --show-memory-stats  float the memory pass's prefill/generation figures on
                            the rule below the prompt (default: the rule stays
                            plain while notes are taken)
-  -m, --model NAME|PATH    run an engine from engines.json (ds4vision, ds41,
-                           qwen; default ds4vision, or `default` in
+  -m, --model NAME|PATH    run an engine from engines.json (--dump-engines lists
+                           them; default gemma4-e4b, or `default` in
                            ~/.plank/engines.local.json) or load a GGUF/.ggd
                            file directly. --model:NAME must name an engine.
                            A .ggd weight delta loads as the model it derives,

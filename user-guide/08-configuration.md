@@ -47,7 +47,7 @@ Changes write `./.plank/settings.json` and apply immediately. The one-key form b
 
 | Key | Default | What |
 |---|---|---|
-| `model` | the catalog default, `ds4vision` | an engine name from `engines.json`, or a model file path (`~` expanded). Same as `-m`. |
+| `model` | the catalog default, `gemma4-e4b` | an engine name from `engines.json`, or a model file path (`~` expanded). Same as `-m`. |
 | `threads` | engine default | worker threads. Same as `-t`. |
 | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. |
 | `power` | unset | GPU power cap percent. Same as `--power`. |
@@ -167,7 +167,7 @@ One limitation: settings come from the directory plank launches in, so project s
 
 | Flag | What |
 |---|---|
-| `-m, --model NAME\|PATH` | run a named engine (`ds4vision`, `ds41`, `qwen`, `gemma4-e4b`, `gemma4-12b`, `flint`, or one of yours from `~/.plank/engines.local.json`) with its companions, or load a GGUF file on its own |
+| `-m, --model NAME\|PATH` | run a named engine (`gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`, or one of yours from `~/.plank/engines.local.json`) with its companions, or load a GGUF file on its own |
 | `--model:NAME` | run a named engine, and fail rather than read `NAME` as a path |
 | `--pick-engine` | open the engine menu at launch even when the selected engine is installed |
 | `-t, --threads N` | worker thread count |
@@ -176,8 +176,6 @@ One limitation: settings come from the directory plank launches in, so project s
 | `--power N` | GPU power cap percent (1..100) |
 | `-c, --ctx N` | context window in tokens, or with a `k`/`m` suffix: `-c 128k`, `-c 1m`. Without it, Gemma and Flint open the model's own window when its KV fits in half of RAM, else the window a third of RAM holds |
 | `-n, --tokens N` | maximum tokens to generate (default 50000) |
-| `--quality` | quality mode |
-| `--warm-weights` | touch all weights at load |
 
 ### Sampling and reasoning
 
@@ -221,63 +219,16 @@ One limitation: settings come from the directory plank launches in, so project s
 |---|---|
 | `--mtp` | speculative decoding (multi-token prediction), on by default |
 | `--mtp-off` | disable speculative decoding (target-only decode) |
-| `--mtp-model PATH` | the loaded model's companion GGUF: the DSpark drafter for DeepSeek V4 |
-| `--mtp-confidence F` | pruning threshold, `0..1` (`0` forces fixed five-token blocks) |
-| `--mtp-strict` | load the drafter but keep target-only decode, for comparisons |
 
-Speculative decoding is **on by default** under one name, `--mtp`. DeepSeek V4 Flash uses its auxiliary DSpark draft checkpoint: it proposes up to five tokens ahead and the main model verifies them, committing only the prefix it agrees with, so one verification pass can advance the stream by several tokens. DeepSeek V4.1 Flash has no drafter upstream, so plank never pairs one with it and decodes target-only there. `--mtp-off` turns speculation off explicitly.
+Speculative decoding is **on by default** under one name, `--mtp`. It runs only on an engine that ships a drafter: the Inkling engines declare a DSpark draft checkpoint as their `mtp` companion, which proposes tokens ahead for the main model to verify, committing only the prefix it agrees with. The companion is offered for download through the same resumable path as the main model. Every other engine, and a model loaded by a bare path, decodes target-only. `--mtp-off` turns speculation off explicitly. When speculation turns out not to run, the temperature you would have been sampling at is restored rather than left pinned at 0.
 
-On V4 the support model (~5.6 GB) needs no flag of its own: it is the `ds4vision` engine's `mtp` companion, resolves to `~/.plank/ds4vision.mtp.gguf`, and is offered for download through the same resumable path as the main model, unless `--mtp-model` names one. A model loaded by a bare path has no companions, so speculation there needs `--mtp-model`.
+Verification is argmax, so proposals are only used at `--temp 0`; sampled decoding ignores them. The peak rates in the exit message are the way to check whether it pays on your own hardware.
 
-A drafter plank paired for you is no longer able to stop a model from loading. The engine refuses to open a model at all when the draft checkpoint does not match it, so a checkpoint the default drafter does not fit used to fail until you found `--mtp-off`; plank now retries the open once without the companion it chose and reports the original error only if that fails too. A companion you named with `--mtp-model` is never dropped. When speculation turns out not to run, the temperature you would have been sampling at is restored rather than left pinned at 0.
+### Removed engine flags
 
-Verification is argmax, so proposals are only used at `--temp 0`; sampled decoding ignores them. Whether it pays depends on the engine build, the quant and the machine: on an M5 Max it was a 0.71× *slowdown* until the Metal verifier was pipelined upstream, after which the same measurement read 1.19×. The peak rates in the exit message are the way to check on your own hardware.
+The ds4 C engine took a set of tuning flags that no engine plank runs today understands. They were removed with it and are now refused as unknown options: `--mtp-model`, `--mtp-draft`, `--mtp-margin`, `--mtp-confidence`, `--mtp-strict`, `--quality`, `--warm-weights`, `--ssd-streaming` and its `--ssd-streaming-*` companions, `--simulate-used-memory`, `--gpu-vram`, `--gpu-devices`, and the directional-steering flags `--dir-steering`, `--dir-steering-ffn`, `--dir-steering-attn` and `--dir-steering-from`. The `/steer` command went with them. A `steering` block left in a profile or in an `engines.local.json` entry is ignored with a one-line warning, and the rest of the file loads as before. The `~/.plank/models/vectors.json` file itself is untouched; `pt` still reads and writes it.
 
-### Advanced engine tuning
-
-`--mtp PATH`, `--mtp-draft N`, `--mtp-margin F` configure multi-token prediction with a draft model. `--ssd-streaming` and its companions (`--ssd-streaming-cold`, `--ssd-streaming-cache-experts`, `--ssd-streaming-preload-experts`) stream experts from SSD instead of loading them resident, which is how you run a model that does not fit. You rarely need to reach for `--ssd-streaming` yourself any more: plank measures the model file at startup and turns streaming on when it exceeds 80% of installed RAM less the engine's context buffers, printing the calculation it used. Passing the flag yourself skips that decision. `--simulate-used-memory <N>GB` pretends memory is already used, for testing those paths. Directional steering has a section of its own, [Steering](#steering), below.
-
-
-### Steering
-
-Directional steering nudges the model's activations along a direction, layer by layer, so it leans towards one kind of answer: terser, more cautious, less likely to refuse. plank keeps every direction you have in one file, `~/.plank/models/vectors.json`, and you choose one by name:
-
-```sh
-plank --dir-steering succinct
-```
-
-The file is a JSON array with one entry per model, each listing its named directions. A direction's `value` is base64 of the raw little-endian `f32` matrix the engine loads, one unit vector per layer:
-
-```json
-[
-  { "model": "ds4vision",
-    "vectors": [
-      { "name": "succinct", "value": "Pq3vPLnF...", "emoji": "📖" },
-      { "name": "heretic", "value": "u0Kz/D2p..." }
-    ] }
-]
-```
-
-An entry's `model` is the engine name, so a direction built for `ds4vision` follows that engine whatever its file is called. A model loaded by a path that is no engine is looked up by its file name instead, and plank tries the engine name first and the file name second. A direction belongs to the model it was built on: the same name under another model is a different vector.
-
-You rarely write the file by hand. `pt vectorize`, from [plank-replay](https://github.com/aovestdipaperino/plank-replay), builds a direction from two prompt sets (or from the difference between a model and a modified copy of it) and stores it under the name you give with `-n`, and `pt install <repo>:<path>` merges a vectors file someone else published into yours, asking before it replaces a direction of the same name. Both write the file in place through a temporary copy, and keep any fields they do not recognise. One such field is yours to add: a direction's optional `emoji` is how the status bar marks it while it steers, as `📖 ffn 2`, with the direction's name standing in when it has none.
-
-| Flag | What it does |
-|---|---|
-| `--dir-steering NAME` | steer along direction `NAME`, stored for this model; a name the file does not hold stops the launch and lists the ones it does |
-| `--dir-steering-ffn F` | the scale on the feed-forward edit, `-100..100`, 1 by default; a positive scale pushes towards the prompts the direction was built `--to` |
-| `--dir-steering-attn F` | the scale on the attention edit, `-100..100`, 0 by default |
-| `--dir-steering-from user\|all` | `user`, the default, holds the edit off while the system prompt and session context prefill and arms it for your first message; `all` steers every token |
-
-Holding the edit until your first message keeps the cached prompt unsteered, so a steered run reuses the same prompt checkpoint as an unsteered one. An attention edit cannot be held back that way, so a non-zero `--dir-steering-attn` means `all`.
-
-Inside a session, `/steer` lists the model's directions with the loaded one starred, `/steer <scale>` changes the feed-forward scale on the spot (name the direction as well when the model has more than one), and `/steer <name> [scale]` switches to another direction. When you launch without `--dir-steering`, plank loads the model's first direction at scale 0, which changes nothing until a `/steer` turns it up. Switching to another direction swaps its vector into the running model, so it applies to the tokens generated next without a reload; the conversation so far keeps the activations the old direction produced. On an engine that cannot swap a vector live, plank restarts into the new direction instead and resumes the session where you were.
-
-A profile can carry a direction too: a `steering` block pairs one with the profile's `recommendedModel` (see [Profiles](14-profiles.md)), and a `--dir-steering` on the command line overrides it, scales included.
-
-Steering is a feature of the native DeepSeek and Qwen engine. The Gemma engine, `--remote` hosts and `--provider` models ignore it. The direction plank loads is decoded once into `~/.plank/cache/steering/`, named by a hash of its contents, so two names for the same vector share one file. The old `--dir-steering-file PATH`, and a `steering` block on an engine in `engines.local.json`, are refused with a pointer to their replacements.
-
-Remote, shared-engine, control, and provider flags are covered in [Remote and hosted engines](10-remote-and-providers.md).
+Remote, control, and provider flags are covered in [Remote and hosted engines](10-remote-and-providers.md).
 
 ## Environment variables
 

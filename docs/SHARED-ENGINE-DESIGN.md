@@ -6,7 +6,13 @@ plank sessions attach to concurrently — amortizing the model weights, the Meta
 context, and the warm system-prompt prefix across every attached client instead of
 paying them N times.
 
-Status: **implemented behind the `--shared-engine` flag (default off).** The
+Status (2026-12): **removed.** The shared host ran on the ds4 C engine's shared
+model; when the C engine went, `--shared-engine` could host only the echo stub,
+so the flag, its companions, `host.rs` and `slice.rs` were deleted. `plank serve`
+now always runs its single-owner path. The rest of this document is the
+historical design.
+
+Former status: **implemented behind the `--shared-engine` flag (default off).** The
 session/model split (§3) is always present and behavior-preserving; the
 `EngineHost`, refcount, cooperative scheduler (§4–§6), and multi-tenant
 `plank serve` wiring (§8) are gated on `--shared-engine`. Steps 1–4 of §9 have

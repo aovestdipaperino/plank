@@ -88,7 +88,6 @@ See [Extending plank](09-extending.md).
 | `/mtp [on\|off]` | turn speculative decoding (multi-token prediction) on or off for this session; bare `/mtp` reports the state |
 | `/temp [0..100]` | set the sampling temperature; refused while `/mtp` is on, which pins it at 0 |
 | `/engines` | open the engine menu, download the one you pick if it is missing, and restart into it, resuming this session when the new engine's family has its transcript |
-| `/steer [name] [-100..100]` | alone, list the steering directions stored for this model in `~/.plank/models/vectors.json`, the loaded one starred; with a scale, retarget the loaded direction (a name is required when the model has more than one); with another direction's name, switch the running model to it. See [Steering](08-configuration.md#steering) |
 | `/loopguard [on\|off]`, `/lg` | arm or silence the loop guards. Works mid-turn |
 | `/mc [on\|off]` | turn micro-compaction on or off for this session; bare `/mc` reports the state. Works mid-turn |
 | `/hints [on\|off]` | ask the model for occasional one- or two-sentence `> **Hint:**` asides on the concepts behind its work (a design choice, why something failed, a trade-off, how to check it). Takes effect at the next turn boundary without rewriting cached context; off in every new or resumed session. Works mid-turn |
@@ -99,7 +98,7 @@ See [Extending plank](09-extending.md).
 
 The model can also ask for a compaction itself, with the `compact` tool, and carries on from the summary. It is told not to reach for it unprompted: only you know whether the detail a summary drops still matters, and plank compacts on its own when the window gets tight.
 
-Speculative decoding verifies its drafts by argmax, so it only runs at temperature 0: `/mtp on` pins the temperature there and `/mtp off` gives you back the one you were sampling at. `/mtp on` is refused without loaded draft support — that is chosen at startup (`--mtp`, `--mtp-model`) and cannot be loaded into a running engine. The status bar shows `✨` while speculation is on, with its per-step figures beside it, and `🌡 0.60` while it is off.
+Speculative decoding verifies its drafts by argmax, so it only runs at temperature 0: `/mtp on` pins the temperature there and `/mtp off` gives you back the one you were sampling at. `/mtp on` is refused without loaded draft support — that comes from the engine's `mtp` companion at startup and cannot be loaded into a running engine. The status bar shows `✨` while speculation is on, with its per-step figures beside it, and `🌡 0.60` while it is off.
 
 `/loopguard off` silences every rung of every guard: the repetition guard with its draft rung and think budget, the repeated-tool-call guard and its no-progress budget, and the repeat advisory. Unlike other settings commands it takes effect on a turn that is already generating, because the moment you want the guards out of the way is usually while they are firing. `🔁` in the status bar means they are armed; `♻ looping` means one has actually seen a cycle. The switch is session-only and is never written to disk (the underlying setting is `tools.loopGuards`).
 

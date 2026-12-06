@@ -542,11 +542,6 @@ command, not start an unload-run-reload cycle for it.
 - `remote/ds4_client.rs` — `RemoteDs4Engine`, a client `Engine` that speaks to a
   `plank serve` host; `serve.rs` is that HTTP+SSE host, generic over any
   `Engine`.
-- `host.rs`: `EngineHost`, one shared model serving many sessions from one
-  cooperative GPU thread (round-robin, admission caps, warm-prefix bootstrap,
-  idle KV reclamation). The concurrency layer under `plank serve
-  --shared-engine`. Its real model was the C engine's shared `Ds4Model`; with
-  the C engine gone only the echo stub (`EchoSharedModel`) can be hosted.
 - `remote/control.rs`, `remote/client.rs` — the remote-control WebSocket server
   (mirrors the live turn loop via a `BroadcastBus`, token auth, Origin
   allow-list, bounded queues, a served web client) and the `plank remote <url>`
