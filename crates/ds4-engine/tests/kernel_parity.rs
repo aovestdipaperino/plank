@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use ds4_engine::quant::{f16, q8_0};
+use ds4_engine::quant::{f16, iq2_xxs, q2_k, q8_0, q8_k};
 use serde_json::Value;
 
 fn fixtures() -> &'static Value {
@@ -154,4 +154,108 @@ fn q8_0_dot_matches_c_bitwise() {
         }
     }
     report("q8_0_dot", ok, cs.len());
+}
+
+#[test]
+fn q8_k_quantize_matches_c_exactly() {
+    // The whole 292-byte block (f32 scale bits, quants, bsums) byte for byte.
+    let cs = cases("q8_k_quantize");
+    let mut ok = 0;
+    for c in cs {
+        let got = q8_k::quantize_row(&f32s(&c["x"]));
+        if got == hex(&c["blocks"]) {
+            ok += 1;
+        } else {
+            eprintln!("mismatch kind={} n={}", c["kind"], c["n"]);
+        }
+    }
+    report("q8_k_quantize", ok, cs.len());
+}
+
+#[test]
+fn q8_k_end_to_end_blocks_replay_through_accessors() {
+    let c = &cases("q8_k_quantize")[0];
+    let blocks = hex(&c["blocks"]);
+    let b = q8_k::quantize_row(&f32s(&c["x"]));
+    assert_eq!(
+        q8_k::scale(&b, 0).to_bits(),
+        q8_k::scale(&blocks, 0).to_bits()
+    );
+    assert_eq!(q8_k::qs(&b, 0), q8_k::qs(&blocks, 0));
+    assert_eq!(q8_k::bsums(&b, 0), q8_k::bsums(&blocks, 0));
+}
+
+#[test]
+fn q2_k_dot_matches_c_bitwise() {
+    // Integer partials are exact; the float tail `dall * isum - dmin * summs`
+    // summed per block is the scalar C's order, reproduced. Checked both from
+    // the fixture's `xq` and end to end from `x`.
+    let cs = cases("q2_k_dot_q8_k");
+    let mut ok = 0;
+    for c in cs {
+        let n = int(&c["n"]);
+        let row = hex(&c["row"]);
+        let want = bits(&c["result"]);
+        let a = q2_k::dot_q8_k(&row, &hex(&c["xq"]), n).to_bits();
+        let b = q2_k::dot_q8_k(&row, &q8_k::quantize_row(&f32s(&c["x"])), n).to_bits();
+        if a == want && b == want {
+            ok += 1;
+        }
+    }
+    report("q2_k_dot_q8_k", ok, cs.len());
+}
+
+#[test]
+fn q2_k_value_matches_c_bitwise() {
+    let cs = cases("q2_k_value");
+    let mut ok = 0;
+    for c in cs {
+        let row = hex(&c["row"]);
+        let want = f32s(&c["values"]);
+        if (0..want.len()).all(|k| q2_k::value(&row, k).to_bits() == want[k].to_bits()) {
+            ok += 1;
+        }
+    }
+    report("q2_k_value", ok, cs.len());
+}
+
+// The recorded `iq2_xxs_dot_q8_k` results are all 0: `ds4_vec_dot_iq2_xxs_q8_K`
+// reads `iq2xxs_signed_grid` without calling its `pthread_once` initialiser
+// (the engine does that at open, ds4.c:2190; the f32 variant does it itself),
+// and the harness never did before this family. The fixture is therefore
+// invalid until `harness.c` initialises the table and `gen.sh` is rerun. The
+// Rust kernel was checked 71/71 bit-exact against the C with the table
+// initialised, in a throwaway oracle outside the repo.
+#[test]
+#[ignore = "kernels.json iq2_xxs_dot_q8_k results are all 0 (C table uninitialised in the harness); regenerate after fixing harness.c"]
+fn iq2_xxs_dot_q8_k_matches_c_bitwise() {
+    // Integer dot per block exact; `d * (float)bsum` summed in block order and
+    // scaled by 0.125 as in the scalar C, reproduced.
+    let cs = cases("iq2_xxs_dot_q8_k");
+    let mut ok = 0;
+    for c in cs {
+        let n = int(&c["n"]);
+        let row = hex(&c["row"]);
+        let want = bits(&c["result"]);
+        let a = iq2_xxs::dot_q8_k(&row, &hex(&c["xq"]), n).to_bits();
+        let b = iq2_xxs::dot_q8_k(&row, &q8_k::quantize_row(&f32s(&c["x"])), n).to_bits();
+        if a == want && b == want {
+            ok += 1;
+        }
+    }
+    report("iq2_xxs_dot_q8_k", ok, cs.len());
+}
+
+#[test]
+fn iq2_xxs_dot_f32_matches_c_bitwise() {
+    // Per element `sumf += scale * (float)grid * y`, left to right as the C.
+    let cs = cases("iq2_xxs_dot_f32");
+    let mut ok = 0;
+    for c in cs {
+        let n = int(&c["n"]);
+        if iq2_xxs::dot_f32(&hex(&c["row"]), &f32s(&c["x"]), n).to_bits() == bits(&c["result"]) {
+            ok += 1;
+        }
+    }
+    report("iq2_xxs_dot_f32", ok, cs.len());
 }
