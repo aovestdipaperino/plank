@@ -31,6 +31,20 @@ pub fn byte_chars() -> [char; 256] {
     table
 }
 
+/// The inverse of [`byte_chars`]: the byte a code point stands for, `None`
+/// for a code point outside the map (`gpt2_codepoint_to_byte`).
+#[must_use]
+pub fn char_byte(cp: u32) -> Option<u8> {
+    if is_direct(cp) {
+        return u8::try_from(cp).ok();
+    }
+    let n = cp.checked_sub(256)?;
+    (0u32..256)
+        .filter(|&b| !is_direct(b))
+        .nth(usize::try_from(n).ok()?)
+        .and_then(|b| u8::try_from(b).ok())
+}
+
 /// A vocabulary with merge ranks, ready to turn one pre-tokenized piece into
 /// token ids.
 #[derive(Debug)]
@@ -140,6 +154,17 @@ mod tests {
         // 0x7f..=0xa0 follow, then 0xad.
         assert_eq!(m[0x7f], '\u{121}');
         assert_eq!(m[0xad], '\u{143}');
+    }
+
+    #[test]
+    fn char_byte_inverts_byte_chars() {
+        for (b, c) in byte_chars().into_iter().enumerate() {
+            assert_eq!(char_byte(u32::from(c)), u8::try_from(b).ok());
+        }
+        assert_eq!(char_byte(0x144), None);
+        assert_eq!(char_byte(0x20), None);
+        assert_eq!(char_byte(0x65e5), None);
+        assert_eq!(char_byte(u32::MAX), None);
     }
 
     #[test]

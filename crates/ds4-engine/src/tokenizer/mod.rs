@@ -204,6 +204,49 @@ impl Vocab {
     }
 }
 
+/// `utf8_decode_one`, quirks included: a lead byte at the last position, or
+/// a sequence cut short, is returned as the single byte, and continuation
+/// bytes are not validated.
+fn utf8_decode_one(s: &[u8], pos: &mut usize) -> u32 {
+    let c = s[*pos];
+    let rest = s.len() - *pos;
+    let cont = |i: usize| u32::from(s[*pos + i] & 0x3f);
+    let (cp, len) = if c < 0x80 || rest <= 1 {
+        (u32::from(c), 1)
+    } else if c & 0xe0 == 0xc0 {
+        ((u32::from(c & 0x1f) << 6) | cont(1), 2)
+    } else if c & 0xf0 == 0xe0 && rest > 2 {
+        ((u32::from(c & 0x0f) << 12) | (cont(1) << 6) | cont(2), 3)
+    } else if c & 0xf8 == 0xf0 && rest > 3 {
+        (
+            (u32::from(c & 0x07) << 18) | (cont(1) << 12) | (cont(2) << 6) | cont(3),
+            4,
+        )
+    } else {
+        (u32::from(c), 1)
+    };
+    *pos += len;
+    cp
+}
+
+/// `ds4_tool_text_escaped_close`: `&`, any number of `amp;`, then `lt;` and
+/// the sentinel's tail.
+fn tool_text_escaped_close(s: &[u8], end: &[u8]) -> bool {
+    let Some(mut s) = s.strip_prefix(b"&") else {
+        return false;
+    };
+    while let Some(rest) = s.strip_prefix(b"amp;") {
+        s = rest;
+    }
+    s.strip_prefix(b"lt;")
+        .is_some_and(|tail| tail.starts_with(&end[1..]))
+}
+
+/// `ds4_tool_text_needs_escape`.
+fn tool_text_needs_escape(s: &[u8], end: &[u8]) -> bool {
+    s.starts_with(end) || tool_text_escaped_close(s, end)
+}
+
 /// The bytes before the first NUL.
 fn cstr(b: &[u8]) -> &[u8] {
     b.split(|&c| c == 0).next().unwrap_or(&[])
@@ -244,6 +287,20 @@ impl Think {
         }
     }
 
+    /// The C's `ds4_think_mode` integers: 0 none, 1 high, 2 max, 3 low,
+    /// 4 medium, `1000 + n` level `n` (`0..=100`); anything else counts as off.
+    #[must_use]
+    pub fn from_mode(mode: i32) -> Self {
+        match mode {
+            1 => Self::High,
+            2 => Self::Max,
+            3 => Self::Low,
+            4 => Self::Medium,
+            1000..=1100 => u8::try_from(mode - 1000).map_or(Self::None, Self::Level),
+            _ => Self::None,
+        }
+    }
+
     /// `ds4_think_mode_level`: the numeric level, `None` for a named mode.
     fn level(self) -> Option<u8> {
         match self {
@@ -278,8 +335,9 @@ impl Vocab {
         }
     }
 
-    /// `chat_push_think_prefix` for the `DeepSeek` families.
-    fn push_think_prefix(&self, think: Think, out: &mut Vec<i32>) {
+    /// `ds4_chat_append_think_prefix` (`chat_push_think_prefix`) for the
+    /// `DeepSeek` families.
+    pub fn append_think_prefix(&self, out: &mut Vec<i32>, think: Think) {
         match self.family {
             Family::DeepSeek41 => {
                 if let Some(text) = reasoning_effort_text(self.family, think) {
@@ -295,6 +353,113 @@ impl Vocab {
         }
     }
 
+    /// `ds4_chat_append_message` for the `DeepSeek` families. `system` and
+    /// `developer` open with V4.1's role marker (see `system_marker`),
+    /// `assistant` closes thinking unless the content starts with a think
+    /// tag, `tool` and `function` wrap an escaped payload, and any other role
+    /// is a user turn. Role and content stop at the first NUL.
+    pub fn append_message(&self, out: &mut Vec<i32>, role: &str, content: &str) {
+        let content = cstr(content.as_bytes());
+        match cstr(role.as_bytes()) {
+            b"system" | b"developer" => {
+                if self.family == Family::DeepSeek41 {
+                    self.system_marker(out);
+                }
+                self.tokenize_bytes(content, out);
+            }
+            b"assistant" => {
+                out.push(self.assistant);
+                if !content.starts_with(b"<think>") && !content.starts_with(b"</think>") {
+                    out.push(self.think_end);
+                }
+                self.tokenize_bytes(content, out);
+            }
+            b"tool" | b"function" => {
+                out.push(self.user);
+                self.tokenize_bytes(b"<tool_result>", out);
+                self.tokenize_wrapped_payload(content, b"</tool_result>", out);
+                self.tokenize_bytes(b"</tool_result>", out);
+            }
+            _ => {
+                out.push(self.user);
+                self.tokenize_bytes(content, out);
+            }
+        }
+    }
+
+    /// `ds41_chat_system_marker`: the first user or assistant token already
+    /// built means a later system message needs its own role token;
+    /// otherwise one is pushed only when no system token is present yet.
+    fn system_marker(&self, out: &mut Vec<i32>) {
+        let mut has_system = false;
+        for &t in out.iter() {
+            if t == self.user || t == self.assistant {
+                out.push(self.system);
+                return;
+            }
+            if t == self.system {
+                has_system = true;
+            }
+        }
+        if !has_system {
+            out.push(self.system);
+        }
+    }
+
+    /// `bpe_tokenize_wrapped_payload_text`: tool output is plain data, but
+    /// the wrapper's closing sentinel (and spellings that would collide with
+    /// its escape) get `&lt;` / `&amp;` escapes. The walk is bytewise.
+    fn tokenize_wrapped_payload(&self, content: &[u8], end: &[u8], out: &mut Vec<i32>) {
+        let mut span = 0;
+        for p in 0..content.len() {
+            if tool_text_needs_escape(&content[p..], end) {
+                self.tokenize_bytes(&content[span..p], out);
+                let escape: &[u8] = if content[p] == b'<' {
+                    b"&lt;"
+                } else {
+                    b"&amp;"
+                };
+                self.tokenize_bytes(escape, out);
+                span = p + 1;
+            }
+        }
+        self.tokenize_bytes(&content[span..], out);
+    }
+
+    /// `ds4_chat_append_assistant_prefix`: the assistant token, then the
+    /// think-start marker when thinking is on and the think-end marker when
+    /// it is off.
+    pub fn append_assistant_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        out.push(self.assistant);
+        out.push(if think.enabled() {
+            self.think_start
+        } else {
+            self.think_end
+        });
+    }
+
+    /// `ds4_token_text`: the raw bytes a token stands for. A token holding
+    /// the fullwidth bar `｜` is returned verbatim; otherwise each character
+    /// is mapped back through the GPT-2 byte table and unmapped ones are
+    /// dropped. Out-of-range ids give no bytes.
+    #[must_use]
+    pub fn token_bytes(&self, id: i32) -> Vec<u8> {
+        let Some(s) = self.token_text(id) else {
+            return Vec::new();
+        };
+        if s.windows(3).any(|w| w == [0xef, 0xbd, 0x9c]) {
+            return s.to_vec();
+        }
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < s.len() {
+            if let Some(b) = bpe::char_byte(utf8_decode_one(s, &mut pos)) {
+                out.push(b);
+            }
+        }
+        out
+    }
+
     /// `encode_chat_prompt`: BOS, the reasoning prefix, optional system text,
     /// the user prompt, the assistant marker and the think marker.
     ///
@@ -305,7 +470,7 @@ impl Vocab {
     pub fn encode_chat_prompt(&self, system: &str, prompt: &str, think: Think) -> Result<Vec<i32>> {
         let mut out = Vec::new();
         self.chat_begin(&mut out);
-        self.push_think_prefix(think, &mut out);
+        self.append_think_prefix(&mut out, think);
         if !cstr(system.as_bytes()).is_empty() {
             if self.family == Family::DeepSeek41 && !think.enabled() {
                 out.push(self.system);
@@ -573,5 +738,326 @@ mod tests {
         let mut out = vec![9];
         v.chat_begin(&mut out);
         assert_eq!(out, vec![9, v.bos]);
+    }
+
+    /// Markers plus every printable ASCII character, the space character,
+    /// and a few raw tokens for `token_bytes` (including a literal `｜` token
+    /// and a truncated multi-byte sequence). No merges.
+    fn chat_vocab(family: Family) -> Vocab {
+        let mut toks: Vec<Vec<u8>> = vec![
+            "<｜begin▁of▁sentence｜>".into(),
+            "<｜end▁of▁sentence｜>".into(),
+            "<｜User｜>".into(),
+            "<｜Assistant｜>".into(),
+            "<think>".into(),
+            "</think>".into(),
+            "｜DSML｜".into(),
+        ];
+        if family == Family::DeepSeek41 {
+            toks.push("<｜System｜>".into());
+        }
+        for c in (33u8..=126).map(char::from) {
+            toks.push(c.to_string().into_bytes());
+        }
+        toks.push("\u{120}".into());
+        toks.push("a｜b".into());
+        toks.push("\u{120}\u{121}".into());
+        toks.push("日".into());
+        toks.push(vec![b'a', 0xc4]);
+        Vocab::from_parts(toks, &[], family).unwrap()
+    }
+
+    fn msg(v: &Vocab, history: &[i32], role: &str, content: &str) -> Vec<i32> {
+        let mut out = history.to_vec();
+        v.append_message(&mut out, role, content);
+        out
+    }
+
+    fn t(v: &Vocab, s: &str) -> Vec<i32> {
+        v.tokenize_text(s)
+    }
+
+    #[test]
+    fn user_like_roles_push_user_then_content() {
+        for family in [Family::DeepSeek4, Family::DeepSeek41] {
+            let v = chat_vocab(family);
+            let mut want = vec![v.user];
+            want.extend(t(&v, "ab"));
+            for role in ["user", "", "weird", "User", "systemx"] {
+                assert_eq!(msg(&v, &[], role, "ab"), want, "role {role:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn system_and_developer_on_v4_have_no_marker() {
+        let v = chat_vocab(Family::DeepSeek4);
+        for role in ["system", "developer"] {
+            assert_eq!(
+                msg(&v, &[v.bos], role, "ab"),
+                [vec![v.bos], t(&v, "ab")].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn v41_system_marker_cases() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let ab = t(&v, "ab");
+        for role in ["system", "developer"] {
+            // Empty history and BOS only: no system token seen, push one.
+            assert_eq!(
+                msg(&v, &[], role, "ab"),
+                [vec![v.system], ab.clone()].concat()
+            );
+            assert_eq!(
+                msg(&v, &[v.bos], role, "ab"),
+                [vec![v.bos, v.system], ab.clone()].concat()
+            );
+            // A system token already present and no user/assistant: none added.
+            assert_eq!(
+                msg(&v, &[v.bos, v.system], role, "ab"),
+                [vec![v.bos, v.system], ab.clone()].concat()
+            );
+            // A user token: a role token is pushed.
+            assert_eq!(
+                msg(&v, &[v.bos, v.user], role, "ab"),
+                [vec![v.bos, v.user, v.system], ab.clone()].concat()
+            );
+            // An assistant token likewise.
+            assert_eq!(
+                msg(&v, &[v.bos, v.assistant], role, "ab"),
+                [vec![v.bos, v.assistant, v.system], ab.clone()].concat()
+            );
+            // The first user/assistant hit wins even after a system token.
+            assert_eq!(
+                msg(&v, &[v.bos, v.system, v.user], role, "ab"),
+                [vec![v.bos, v.system, v.user, v.system], ab.clone()].concat()
+            );
+            // A system token after the user token does not suppress it.
+            assert_eq!(
+                msg(&v, &[v.user, v.system], role, "ab"),
+                [vec![v.user, v.system, v.system], ab.clone()].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn two_system_messages_in_a_row_share_one_marker() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let first = msg(&v, &[v.bos], "system", "a");
+        let second = msg(&v, &first, "system", "b");
+        assert_eq!(
+            second,
+            [vec![v.bos, v.system], t(&v, "a"), t(&v, "b")].concat()
+        );
+    }
+
+    #[test]
+    fn assistant_pushes_think_end_unless_content_starts_with_a_think_tag() {
+        for family in [Family::DeepSeek4, Family::DeepSeek41] {
+            let v = chat_vocab(family);
+            let plain = msg(&v, &[], "assistant", "ab");
+            assert_eq!(
+                plain,
+                [vec![v.assistant, v.think_end], t(&v, "ab")].concat()
+            );
+            // Startswith, not substring.
+            let inner = msg(&v, &[], "assistant", "a<think>");
+            assert_eq!(
+                inner,
+                [vec![v.assistant, v.think_end], t(&v, "a<think>")].concat()
+            );
+            let open = msg(&v, &[], "assistant", "<think>ab");
+            assert_eq!(open[0], v.assistant);
+            assert_ne!(open[1], v.think_end);
+            assert_eq!(open[1..], t(&v, "<think>ab")[..]);
+            let close = msg(&v, &[], "assistant", "</think>ab");
+            assert_eq!(close[0], v.assistant);
+            assert_eq!(close[1..], t(&v, "</think>ab")[..]);
+            // Prefix of the tag is not the tag.
+            let partial = msg(&v, &[], "assistant", "<thin");
+            assert_eq!(partial[1], v.think_end);
+            // Empty content: just the markers.
+            assert_eq!(
+                msg(&v, &[], "assistant", ""),
+                vec![v.assistant, v.think_end]
+            );
+        }
+    }
+
+    fn tool_msg(v: &Vocab, parts: &[Vec<i32>]) -> Vec<i32> {
+        let mut want = vec![v.user];
+        want.extend(t(v, "<tool_result>"));
+        for p in parts {
+            want.extend(p);
+        }
+        want.extend(t(v, "</tool_result>"));
+        want
+    }
+
+    #[test]
+    fn tool_and_function_wrap_the_payload() {
+        for family in [Family::DeepSeek4, Family::DeepSeek41] {
+            let v = chat_vocab(family);
+            for role in ["tool", "function"] {
+                assert_eq!(msg(&v, &[], role, "ab"), tool_msg(&v, &[t(&v, "ab")]));
+                assert_eq!(msg(&v, &[], role, ""), tool_msg(&v, &[]));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_payload_keeps_lt_and_amp_unless_they_start_an_escape() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let got = msg(&v, &[], "tool", "a < b && c > d");
+        assert_eq!(got, tool_msg(&v, &[t(&v, "a < b && c > d")]));
+    }
+
+    #[test]
+    fn tool_payload_escapes_the_closing_sentinel() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let lt = t(&v, "&lt;");
+        let amp = t(&v, "&amp;");
+        let cases: [(&str, Vec<Vec<i32>>); 5] = [
+            ("</tool_result>", vec![lt.clone(), t(&v, "/tool_result>")]),
+            (
+                "x</tool_result>y",
+                vec![t(&v, "x"), lt.clone(), t(&v, "/tool_result>y")],
+            ),
+            // `&lt;/tool_result>` collides with the escape: the & is escaped.
+            (
+                "&lt;/tool_result>",
+                vec![amp.clone(), t(&v, "lt;/tool_result>")],
+            ),
+            (
+                "&amp;lt;/tool_result>",
+                vec![amp.clone(), t(&v, "amp;lt;/tool_result>")],
+            ),
+            // Not a collision: an ordinary entity.
+            ("&lt;b>", vec![t(&v, "&lt;b>")]),
+        ];
+        for (content, parts) in cases {
+            assert_eq!(
+                msg(&v, &[], "tool", content),
+                tool_msg(&v, &parts),
+                "content {content:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_payload_ending_exactly_at_an_escape() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let got = msg(&v, &[], "tool", "ab</tool_result>");
+        assert_eq!(
+            got,
+            tool_msg(&v, &[t(&v, "ab"), t(&v, "&lt;"), t(&v, "/tool_result>")])
+        );
+        // A bare prefix of the sentinel is plain data.
+        let got = msg(&v, &[], "tool", "ab</tool_result");
+        assert_eq!(got, tool_msg(&v, &[t(&v, "ab</tool_result")]));
+        let got = msg(&v, &[], "tool", "&lt;/tool_result");
+        assert_eq!(got, tool_msg(&v, &[t(&v, "&lt;/tool_result")]));
+    }
+
+    #[test]
+    fn nul_truncates_content_and_role() {
+        let v = chat_vocab(Family::DeepSeek41);
+        assert_eq!(msg(&v, &[], "user", "a\0b"), msg(&v, &[], "user", "a"));
+        assert_eq!(msg(&v, &[], "tool", "a\0b"), msg(&v, &[], "tool", "a"));
+        assert_eq!(
+            msg(&v, &[], "assistant", "\0<think>"),
+            msg(&v, &[], "assistant", "")
+        );
+        // The role is a C string too: "tool\0x" is "tool", "\0tool" is "".
+        assert_eq!(msg(&v, &[], "tool\0x", "a"), msg(&v, &[], "tool", "a"));
+        assert_eq!(msg(&v, &[], "\0tool", "a"), msg(&v, &[], "", "a"));
+    }
+
+    #[test]
+    fn assistant_prefix_for_every_think_variant() {
+        for family in [Family::DeepSeek4, Family::DeepSeek41] {
+            let v = chat_vocab(family);
+            let cases = [
+                (Think::None, v.think_end),
+                (Think::High, v.think_start),
+                (Think::Max, v.think_start),
+                (Think::Low, v.think_start),
+                (Think::Medium, v.think_start),
+                (Think::Level(0), v.think_end),
+                (Think::Level(1), v.think_start),
+                (Think::Level(100), v.think_start),
+                (Think::Level(101), v.think_end),
+            ];
+            for (think, marker) in cases {
+                let mut out = vec![v.bos];
+                v.append_assistant_prefix(&mut out, think);
+                assert_eq!(out, vec![v.bos, v.assistant, marker], "{think:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn append_think_prefix_matches_the_private_push() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let mut out = vec![v.bos];
+        v.append_think_prefix(&mut out, Think::Level(7));
+        let mut want = vec![v.bos, v.system];
+        want.extend(t(
+            &v,
+            &reasoning_effort_text(Family::DeepSeek41, Think::Level(7)).unwrap(),
+        ));
+        assert_eq!(out, want);
+        let mut none = vec![v.bos];
+        v.append_think_prefix(&mut none, Think::None);
+        assert_eq!(none, vec![v.bos]);
+    }
+
+    #[test]
+    fn think_from_mode_maps_the_c_ints() {
+        assert_eq!(Think::from_mode(0), Think::None);
+        assert_eq!(Think::from_mode(1), Think::High);
+        assert_eq!(Think::from_mode(2), Think::Max);
+        assert_eq!(Think::from_mode(3), Think::Low);
+        assert_eq!(Think::from_mode(4), Think::Medium);
+        assert_eq!(Think::from_mode(1000), Think::Level(0));
+        assert_eq!(Think::from_mode(1042), Think::Level(42));
+        assert_eq!(Think::from_mode(1100), Think::Level(100));
+        for off in [1101, 999, -1, 5, i32::MIN, i32::MAX] {
+            assert_eq!(Think::from_mode(off), Think::None, "{off}");
+        }
+    }
+
+    #[test]
+    fn token_bytes_decodes_the_gpt2_map() {
+        let v = chat_vocab(Family::DeepSeek41);
+        let id = |s: &str| v.bpe_lookup(s);
+        assert_eq!(v.token_bytes(id("a")), b"a");
+        assert_eq!(v.token_bytes(id("\u{120}")), b" ");
+        // Two mapped characters: U+0120 -> 0x20, U+0121 -> 0x7f.
+        assert_eq!(v.token_bytes(id("\u{120}\u{121}")), vec![0x20, 0x7f]);
+        // A token with the literal fullwidth bar is returned verbatim.
+        assert_eq!(v.token_bytes(id("a｜b")), "a｜b".as_bytes());
+        assert_eq!(v.token_bytes(v.dsml), "｜DSML｜".as_bytes());
+        assert_eq!(v.token_bytes(v.bos), "<｜begin▁of▁sentence｜>".as_bytes());
+        // A character with no mapping is dropped.
+        assert!(v.token_bytes(id("日")).is_empty());
+        // A lead byte at the last position is the single byte (0xc4 is direct).
+        let trunc = i32::try_from(v.n_vocab()).unwrap() - 1;
+        assert_eq!(v.token_bytes(trunc), vec![b'a', 0xc4]);
+        // Specials without the bar decode char by char: "<think>" is ASCII.
+        assert_eq!(v.token_bytes(v.think_start), b"<think>");
+    }
+
+    #[test]
+    fn token_bytes_out_of_range_is_empty() {
+        let v = chat_vocab(Family::DeepSeek4);
+        assert!(v.token_bytes(-1).is_empty());
+        assert!(
+            v.token_bytes(i32::try_from(v.n_vocab()).unwrap())
+                .is_empty()
+        );
+        assert!(v.token_bytes(i32::MAX).is_empty());
     }
 }
