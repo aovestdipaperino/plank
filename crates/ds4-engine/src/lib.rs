@@ -7,6 +7,7 @@
 
 pub mod error;
 pub mod gguf;
+pub mod tokenizer;
 
 #[cfg(test)]
 mod testgguf;
