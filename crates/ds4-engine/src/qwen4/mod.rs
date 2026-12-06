@@ -11,6 +11,7 @@ pub mod attn;
 pub mod gdn;
 pub mod hc;
 pub mod model;
+pub mod moe;
 pub mod ops;
 pub mod ple;
 pub mod pool;

@@ -15,6 +15,7 @@ use ds4_engine::qwen4::attn::{self, AttnCache};
 use ds4_engine::qwen4::gdn::{self, GdnState};
 use ds4_engine::qwen4::hc;
 use ds4_engine::qwen4::model::{Mixer, Model};
+use ds4_engine::qwen4::moe;
 use ds4_engine::qwen4::ple::{self, PleHash, PleState};
 use ds4_engine::qwen4::pool::Pool;
 use ds4_engine::qwen4::rope::{Rope, text_pos3};
@@ -440,4 +441,81 @@ fn attention_threads_do_not_change_the_result() {
             pool().threads()
         );
     }
+}
+
+fn usizes(v: &Value) -> Vec<usize> {
+    v.as_array().expect("array").iter().map(usize_of).collect()
+}
+
+#[test]
+fn route_matches_the_c() {
+    // Runs without a model: the recorded router logits to the C's top-8.
+    for c in cases("moe") {
+        let r = moe::route(&bits(&c["logits"]), 8);
+        assert_eq!(
+            r.experts,
+            usizes(&c["sel"]),
+            "{} layer {} x_seed {}",
+            c["file"],
+            c["layer"],
+            c["x_seed"]
+        );
+        assert_eq!(r.weights.len(), 8);
+    }
+    println!("{} routes exact", cases("moe").len());
+}
+
+#[test]
+fn moe_matches_the_c() {
+    for c in cases("moe") {
+        let Some(m) = model_for(c, "moe_matches_the_c") else {
+            continue;
+        };
+        let cfg = m.config();
+        let il = usize_of(&c["layer"]);
+        let w = &m.layer(il).ffn;
+        let name = format!(
+            "moe {} layer {il} x_seed {}",
+            c["file"].as_str().expect("file"),
+            c["x_seed"]
+        );
+        let x = seeded(u64_of(&c["x_seed"]), cfg.n_embd, f32_of(&c["x_scale"]));
+        let router = m.rows(&w.router).expect("router");
+        let logits: Vec<f32> = (0..router.rows).map(|r| router.dot(r, &x)).collect();
+        compare(
+            &format!("{name} logits"),
+            &logits,
+            &bits(&c["logits"]),
+            Class::Exact,
+        );
+        let mut out = vec![0.0f32; cfg.n_embd];
+        let route = moe::step(m, pool(), w, cfg, &x, &mut out, None).expect("moe");
+        assert_eq!(route.experts, usizes(&c["sel"]), "{name}: selection");
+        let rep = compare(&format!("{name} out"), &out, &bits(&c["out"]), Class::Libm);
+        println!(
+            "{name}: logits and selection exact, out {:.4} bit-identical",
+            rep.fraction()
+        );
+    }
+}
+
+#[test]
+fn moe_threads_do_not_change_the_result() {
+    let c = &cases("moe")[0];
+    let Some(m) = model_for(c, "moe_threads_do_not_change_the_result") else {
+        return;
+    };
+    let cfg = m.config();
+    let w = &m.layer(usize_of(&c["layer"])).ffn;
+    let x = seeded(u64_of(&c["x_seed"]), cfg.n_embd, f32_of(&c["x_scale"]));
+    let (mut o1, mut on) = (vec![0.0f32; cfg.n_embd], vec![0.0f32; cfg.n_embd]);
+    let r1 = moe::step(m, &Pool::new(1), w, cfg, &x, &mut o1, None).expect("moe");
+    let rn = moe::step(m, pool(), w, cfg, &x, &mut on, None).expect("moe");
+    assert_eq!(r1, rn);
+    compare("moe 1 vs N threads", &o1, &on, Class::Exact);
+    // Pinning the router's own choice changes nothing.
+    let mut op = vec![0.0f32; cfg.n_embd];
+    let rp = moe::step(m, pool(), w, cfg, &x, &mut op, Some(&r1.experts)).expect("moe");
+    assert_eq!(rp, r1);
+    compare("moe pinned to its own route", &op, &o1, Class::Exact);
 }
