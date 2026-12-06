@@ -46,8 +46,9 @@ pub const DISK_MARGIN_BYTES: u64 = GIB;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // one flag per engine this build can run
 pub struct BuildCaps {
-    /// The C engine (`cfg(ds4_engine)`): `DeepSeek` and Qwen.
-    pub ds4: bool,
+    /// The pure-Rust ds4 engine (`feature = "ds4-rust"`): `DeepSeek` V4.1,
+    /// catalog family `ds41`.
+    pub ds41: bool,
     /// The native Gemma engine (`feature = "gemma"`).
     pub gemma: bool,
     /// The native Flint engine (`feature = "flint"`).
@@ -62,7 +63,7 @@ impl BuildCaps {
     #[must_use]
     pub fn current() -> Self {
         Self {
-            ds4: cfg!(ds4_engine),
+            ds41: cfg!(feature = "ds4-rust"),
             gemma: cfg!(feature = "gemma"),
             flint: cfg!(feature = "flint"),
             inkling: cfg!(all(feature = "inkling", target_os = "macos")),
@@ -475,17 +476,22 @@ pub fn evaluate(
 /// the menu rounds the same way and never offers a file the open refuses.
 const METAL_PAGE_BYTES: u64 = 16 * 1024;
 
+/// What the menu says of an engine only the removed C engine ran.
+pub const NOT_RUST: &str = "not supported by the Rust engine";
+
 /// Why this build cannot run an engine of catalog `family`, or `None` when it
-/// can. No hint means the C engine. A hint this build does not know is
-/// refused rather than handed to the C engine: a newer catalog can name a
-/// family a released binary has never heard of, and treating it as `DeepSeek`
-/// would download the file only for the open to fail.
+/// can. No hint means a `DeepSeek` V4 Flash, Qwen or GLM engine, which only
+/// the removed C engine ran; `ds41` is `DeepSeek` V4.1 on the Rust engine. A
+/// hint this build does not know is refused: a newer catalog can name a
+/// family a released binary has never heard of, and offering it would
+/// download the file only for the open to fail.
 fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
     let (supported, feature) = match family {
-        None => (caps.ds4, None),
-        Some("gemma") => (caps.gemma, Some("gemma")),
-        Some("flint") => (caps.flint, Some("flint")),
-        Some("inkling") => (caps.inkling, Some("inkling")),
+        None | Some("ds4" | "qwen" | "glm") => return Some(NOT_RUST.to_owned()),
+        Some("ds41") => (caps.ds41, "ds4-rust"),
+        Some("gemma") => (caps.gemma, "gemma"),
+        Some("flint") => (caps.flint, "flint"),
+        Some("inkling") => (caps.inkling, "inkling"),
         Some(other) => {
             return Some(format!(
                 "needs a newer plank (unknown engine family \"{other}\")"
@@ -500,10 +506,7 @@ fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
     if family == Some("inkling") && cfg!(feature = "inkling") && !cfg!(target_os = "macos") {
         return Some("needs macOS (Metal)".to_owned());
     }
-    Some(feature.map_or_else(
-        || "not supported by this build".to_owned(),
-        |f| format!("built without {f}"),
-    ))
+    Some(format!("built without {feature}"))
 }
 
 /// Why the Metal device cannot take an engine of `family`, or `None`: Inkling
@@ -585,7 +588,12 @@ fn fit_of(
             };
         }
     }
-    let family = raw_str(entry, "family");
+    // An untagged engine whose file is on disk is classified by its own
+    // header, so a local V4.1 entry needs no hint.
+    let family = raw_str(entry, "family").or_else(|| {
+        (installed && sel.main.is_file())
+            .then(|| crate::gguf::family_of(&sel.main).as_str().to_owned())
+    });
     let native = matches!(family.as_deref(), Some("gemma" | "flint" | "inkling"));
     if let Some(reason) = unsupported_family(family.as_deref(), m.caps) {
         return Fit::Disabled { reason };
@@ -607,11 +615,10 @@ fn fit_of(
                     / crate::download::SSD_STREAMING_RAM_PERCENT
                     * 100
             })
-        } else if m.gpu_memory.is_some_and(|g| g >= MIN_RAM_BYTES) {
-            // The launch places the layers on the GPUs (`ds4_memory_verdict`).
-            None
         } else {
-            Some(MIN_RAM_BYTES)
+            // `DeepSeek` V4.1 on the Rust engine streams its experts through
+            // a cache sized by RAM: no floor.
+            None
         };
         if let Some(need) = need.filter(|&n| ram < n) {
             // An Inkling row checked at an explicit `-c` says so.
@@ -676,7 +683,7 @@ mod tests {
     const CATALOG: &str = r#"{
       "version": 2, "default": "ds4vision",
       "engines": {
-        "ds4vision": {"version": 1, "notes": "DeepSeek V4 Flash Vision",
+        "ds4vision": {"version": 1, "notes": "DeepSeek V4.1 Flash", "family": "ds41",
           "main": {"name": "m.gguf", "url": "https://h/m", "bytes": 86000000000, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
           "mtp": {"name": "t.gguf", "url": "https://h/t", "bytes": 6000000000, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
         "gemma4-e4b": {"version": 1, "notes": "Gemma 4 E4B", "family": "gemma",
@@ -693,7 +700,7 @@ mod tests {
             ram: ram_gib.map(|g| g * GIB),
             free_disk: free_gib.map(|g| g * GIB),
             caps: BuildCaps {
-                ds4: true,
+                ds41: true,
                 gemma: true,
                 flint: true,
                 inkling: true,
@@ -846,7 +853,7 @@ mod tests {
     #[test]
     fn inkling_without_the_cap_says_why_per_platform() {
         let caps = BuildCaps {
-            ds4: true,
+            ds41: true,
             gemma: true,
             flint: true,
             inkling: false,
@@ -1184,7 +1191,7 @@ mod tests {
     #[test]
     fn an_unknown_family_needs_a_newer_plank() {
         let all = BuildCaps {
-            ds4: true,
+            ds41: true,
             gemma: true,
             flint: true,
             inkling: true,
@@ -1200,7 +1207,7 @@ mod tests {
     #[test]
     fn a_compiled_out_native_family_names_its_feature() {
         let no_gemma = BuildCaps {
-            ds4: true,
+            ds41: true,
             gemma: false,
             flint: true,
             inkling: true,
@@ -1212,7 +1219,7 @@ mod tests {
             }
         );
         let only_ds4 = BuildCaps {
-            ds4: true,
+            ds41: true,
             gemma: false,
             flint: false,
             inkling: false,
@@ -1262,8 +1269,10 @@ mod tests {
         assert_eq!(row(&rows, "gemma4-e4b").notes, "Gemma 4 E4B");
     }
 
+    /// `DeepSeek` V4.1 runs on the Rust engine, which streams its experts
+    /// through a RAM-sized cache: no 96 GB floor any more.
     #[test]
-    fn deepseek_below_the_ram_floor_is_disabled_and_says_why() {
+    fn deepseek_v41_has_no_ram_floor() {
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
@@ -1272,24 +1281,42 @@ mod tests {
             None,
             &no_staged,
         );
-        assert_eq!(
-            row(&rows, "ds4vision").fit,
-            Fit::Disabled {
-                reason: "needs 96 GB RAM (this machine: 64 GB)".into()
-            }
-        );
+        assert!(row(&rows, "ds4vision").selectable());
         assert!(row(&rows, "gemma4-e4b").selectable());
     }
 
+    /// An engine only the removed C engine ran (no family hint: `DeepSeek`
+    /// V4 Flash, Qwen, GLM) is dimmed with the reason, never offered.
     #[test]
-    fn deepseek_below_the_ram_floor_runs_when_the_gpus_hold_it() {
-        let mut m = machine(Some(64), Some(500));
-        m.gpu_memory = Some(4 * 48 * GIB);
-        let rows = evaluate(Path::new("/r"), &catalog(), &m, &none, None, &no_staged);
-        assert!(row(&rows, "ds4vision").selectable());
-        m.gpu_memory = Some(24 * GIB);
-        let rows = evaluate(Path::new("/r"), &catalog(), &m, &none, None, &no_staged);
-        assert!(!row(&rows, "ds4vision").selectable());
+    fn c_only_engines_are_not_supported_by_the_rust_engine() {
+        for family in ["", r#""family": "qwen","#, r#""family": "glm","#] {
+            let rows = family_row_json(family);
+            assert_eq!(
+                rows.fit,
+                Fit::Disabled {
+                    reason: NOT_RUST.into()
+                },
+                "{family}"
+            );
+        }
+    }
+
+    fn family_row_json(family: &str) -> EngineRow {
+        let json = format!(
+            r#"{{"version": 9, "engines": {{"old": {{"version": 1, {family}
+              "main": {{"name": "o.gguf", "url": "https://h/o", "bytes": 1,
+                "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}}}}}}}"#
+        );
+        let cat = parse(&json, Layer::Published, &mut Vec::new()).expect("parses");
+        let rows = evaluate(
+            Path::new("/r"),
+            &cat,
+            &machine(Some(512), Some(500)),
+            &none,
+            None,
+            &no_staged,
+        );
+        row(&rows, "old").clone()
     }
 
     #[test]
@@ -1498,7 +1525,7 @@ mod tests {
     fn an_engine_this_build_cannot_run_is_disabled_first() {
         let mut m = machine(Some(16), Some(500));
         m.caps = BuildCaps {
-            ds4: false,
+            ds41: false,
             gemma: true,
             flint: true,
             inkling: true,
@@ -1507,7 +1534,7 @@ mod tests {
         assert_eq!(
             row(&rows, "ds4vision").fit,
             Fit::Disabled {
-                reason: "not supported by this build".into()
+                reason: "built without ds4-rust".into()
             }
         );
     }
@@ -1518,7 +1545,8 @@ mod tests {
         let local = parse(
             r#"{"engines": {
                  "mine": {"main": {"path": "/x/mine.gguf"}},
-                 "fetchable": {"main": {"path": "/x/f.gguf", "url": "https://h/f.gguf"}}}}"#,
+                 "fetchable": {"family": "gemma",
+                   "main": {"path": "/x/f.gguf", "url": "https://h/f.gguf"}}}}"#,
             Layer::Local,
             &mut w,
         )
@@ -1569,10 +1597,12 @@ mod tests {
 
     #[test]
     fn a_download_does_not_override_the_build_or_ram_rules() {
+        let mut m = machine(Some(128), Some(500));
+        m.caps.ds41 = false;
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
-            &machine(Some(64), Some(500)),
+            &m,
             &none,
             Some(("ds4vision", 43)),
             &no_staged,
@@ -1580,9 +1610,18 @@ mod tests {
         assert_eq!(
             row(&rows, "ds4vision").fit,
             Fit::Disabled {
-                reason: "needs 96 GB RAM (this machine: 64 GB)".into()
+                reason: "built without ds4-rust".into()
             }
         );
+        let rows = evaluate(
+            Path::new("/r"),
+            &catalog(),
+            &machine(Some(8), Some(500)),
+            &none,
+            Some(("gemma4-e4b", 43)),
+            &no_staged,
+        );
+        assert!(!row(&rows, "gemma4-e4b").selectable());
     }
 
     #[test]
@@ -1612,12 +1651,12 @@ mod tests {
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
-            &machine(Some(64), Some(500)),
+            &machine(Some(4), Some(500)),
             &none,
             None,
-            &|n| n == "ds4vision",
+            &|n| n == "gemma4-e4b",
         );
-        assert!(!row(&rows, "ds4vision").selectable());
+        assert!(!row(&rows, "gemma4-e4b").selectable());
     }
 
     #[test]

@@ -33,7 +33,7 @@ rust-version = "1.93"
 exclude = ["assets/*", "refs/ds4/*", "refs/obscura/*", "refs/edit/*", "*.gguf", "ds4flash.gguf", "spike/*", "guests/*"]
 
 [features]
-default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling"]
+default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling", "ds4-rust"]
 # Image pasting (pasted clipboard images, image file paths). This was off while
 # the model had no way to act on an image-file reference — the attachment named
 # a path and nothing could read it. The `ocr-mcp` MCP server closes that gap
@@ -91,12 +91,11 @@ flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-e
 # through flint-engine.
 inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/candle", "dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
 # DeepSeek V4.1 on the pure-Rust ds4 engine (`crates/ds4-engine`): the
-# `Ds4RustEngine` behind `Engine`. **Off by default** and opt-in twice: a build
-# with this feature still runs the C engine unless `PLANK_DS4_RUST=1` is set
-# and the model is a V4.1 GGUF. It needs no submodule and no C, so
-# `PLANK_NO_DS4=1 cargo build --features ds4-rust` works. It decodes on Metal
-# on macOS (`ds4-engine/metal`, which compiles to nothing elsewhere and opens
-# no device without `refs/ds4`'s kernel sources), else on the CPU.
+# `Ds4RustEngine` behind `Engine`. On by default: a V4.1 GGUF always opens on
+# it; every other DeepSeek checkpoint (V4 Flash/Pro), Qwen and GLM is refused
+# as not supported by the Rust engine. It needs no C. It decodes on Metal on
+# macOS (`ds4-engine/metal`, which compiles to nothing elsewhere), else on the
+# CPU (`PLANK_DS4_RUST_CPU=1` forces the CPU anywhere).
 ds4-rust = ["dep:ds4-engine", "ds4-engine/metal"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first

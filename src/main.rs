@@ -947,6 +947,8 @@ fn selection_family(
         plank::gguf::ModelFamily::Flint
     } else if sel.family.as_deref() == Some("inkling") {
         plank::gguf::ModelFamily::Inkling
+    } else if sel.family.as_deref() == Some("ds41") {
+        plank::gguf::ModelFamily::Ds41
     } else {
         plank::gguf::ModelFamily::Ds4
     }
@@ -1640,8 +1642,8 @@ fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
         return Some(Err(refusal));
     }
-    // The pure-Rust DeepSeek V4.1 engine, opt-in: only with the feature built
-    // and `PLANK_DS4_RUST=1`; everything else keeps the C path.
+    // The pure-Rust DeepSeek engine: V4.1 opens, every other DeepSeek, Qwen
+    // or GLM model is refused here.
     #[cfg(feature = "ds4-rust")]
     if let Some(rust) = route_ds4_rust(cfg) {
         return Some(rust);
@@ -1807,30 +1809,36 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 /// A local engine and the factory that reopens it after a GPU yield.
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
 
-/// Whether the environment asks for the pure-Rust ds4 engine.
+/// Why the pure-Rust ds4 engine cannot run a model of `family`, or `None`
+/// for `DeepSeek` V4.1, the one family it runs. V4 Flash/Pro, Qwen and GLM
+/// ran on the C engine, which plank no longer builds.
 #[cfg(feature = "ds4-rust")]
-fn ds4_rust_requested() -> bool {
-    std::env::var("PLANK_DS4_RUST").is_ok_and(|v| v == "1")
+fn ds4_rust_refusal(family: plank::gguf::ModelFamily, model: &std::path::Path) -> Option<String> {
+    (family != plank::gguf::ModelFamily::Ds41).then(|| {
+        format!(
+            "{}: not supported by the Rust engine (it runs DeepSeek V4.1 only; \
+             DeepSeek V4 Flash/Pro, Qwen and GLM ran on the removed C engine)",
+            model.display()
+        )
+    })
 }
 
-/// Opens a `DeepSeek` V4.1 model on [`plank::ds4rustengine::Ds4RustEngine`]
-/// when `PLANK_DS4_RUST=1`, `None` otherwise (the C path then runs as
-/// before). The Rust engine takes no model lock and needs no RAM floor or
-/// side artifacts: it reads weights through its own bounded cache and has no
-/// MTP or vision. It offers no GPU-yield reopen.
+/// Opens a `DeepSeek` model on [`plank::ds4rustengine::Ds4RustEngine`]: a
+/// V4.1 GGUF opens, any other family is refused with a clear error. The Rust
+/// engine takes no model lock and needs no RAM floor or side artifacts: it
+/// reads weights through its own bounded cache and has no MTP or vision. It
+/// offers no GPU-yield reopen.
 #[cfg(feature = "ds4-rust")]
 fn route_ds4_rust(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
-    if !ds4_rust_requested() {
-        return None;
-    }
     let model = cfg.model_path.clone()?;
     let sel = cfg.selection.as_ref()?;
+    // Refused before any download: a file on disk by its header, a missing
+    // one by its catalog hint (no hint is a C-only engine).
+    if let Some(refusal) = ds4_rust_refusal(selection_family(sel, &model), &model) {
+        return Some(Err(refusal));
+    }
     if let Err(e) = plank::download::ensure_model(sel) {
         return Some(Err(e));
-    }
-    if selection_family(sel, &model) != plank::gguf::ModelFamily::Ds41 {
-        eprintln!("plank: PLANK_DS4_RUST=1 ignored: the pure-Rust engine runs DeepSeek V4.1 only");
-        return None;
     }
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size

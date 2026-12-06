@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MIT
 
 //! `DeepSeek` V4.1 Flash on the pure-Rust ds4 engine (`crates/ds4-engine`),
-//! behind [`Engine`]. Opt-in: built with the `ds4-rust` feature and chosen by
-//! `main.rs` only when `PLANK_DS4_RUST=1` and the model is a V4.1 GGUF;
-//! otherwise the C engine (`ds4engine.rs`) runs as before.
+//! behind [`Engine`]. Built with the default `ds4-rust` feature, it is the
+//! engine `main.rs` opens for every V4.1 GGUF; any other `DeepSeek`, Qwen or
+//! GLM model is refused there as not supported by the Rust engine.
 //!
 //! The token discipline is the C path's, rebuilt over the Rust tokenizer's
 //! chat builders ([`Vocab::append_message`] and friends are ports of the C's
