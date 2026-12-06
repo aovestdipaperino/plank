@@ -4,7 +4,7 @@
 //! `plank serve` — host a plank engine behind HTTP+SSE (flavor a, issue #26).
 //!
 //! The server is a thin adapter: it wraps whatever [`Engine`] `make_engine`
-//! built (the Metal `Ds4Engine` on a real box, `EchoEngine` elsewhere) and
+//! built (the selected local engine, or `EchoEngine` without a model) and
 //! exposes the wire protocol in [`crate::remote::proto`]. All prompt bytes,
 //! DSML framing and KV discipline live inside that engine, unchanged — the
 //! client (`RemoteDs4Engine`) is a dumb transport.
@@ -22,14 +22,13 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::engine::{Engine, EngineEvent, GenerationOptions};
-use crate::host::{EngineHost, SessionHandle};
 use crate::remote::control::constant_time_eq;
 use crate::remote::proto::{
-    GenerateRequest, InfoResponse, PROTOCOL_VERSION, SessionStatus, SharedStatus, TokenizeRequest,
-    TokenizeResponse, WireEvent, WireStats,
+    GenerateRequest, InfoResponse, PROTOCOL_VERSION, TokenizeRequest, TokenizeResponse, WireEvent,
+    WireStats,
 };
 
 /// Options for the `serve` subcommand.
@@ -50,14 +49,9 @@ pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// A peer that sends a header and then stalls holds a thread, nothing more.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long a shared-mode host session may go unused before its handle is
-/// dropped (detaching it from the host and freeing its KV). A client that comes
-/// back later simply re-attaches.
-pub const SESSION_IDLE_TTL: Duration = Duration::from_mins(30);
-
 /// Header a `RemoteDs4Engine` sends to identify itself across turns. Its value
-/// keys the shared-mode host session and namespaces cancel ids; a request
-/// without it (an older client) falls back to keying by `session_id` alone.
+/// namespaces cancel ids; a request without it (an older client) falls back to
+/// keying by `session_id` alone.
 pub const CLIENT_ID_HEADER: &str = "x-plank-client-id";
 
 /// Decides whether `listen` may be served without a bearer token.
@@ -129,243 +123,6 @@ pub fn run(engine: Box<dyn Engine>, cfg: &ServeConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs the server in shared-engine mode (issue #28): one [`EngineHost`] backs
-/// many per-`session_id` [`SessionHandle`]s, all sharing the single model on the
-/// host's one GPU thread. Requests for distinct sessions run concurrently
-/// through the cooperative scheduler instead of serializing behind one mutex.
-///
-/// # Errors
-/// Returns a message when the listen address cannot be bound.
-pub fn run_shared(host: EngineHost, cfg: &ServeConfig) -> Result<(), String> {
-    // Seed the notification enable flag once at server startup so headless
-    // `plank serve` honors `ui.notifications`, mirroring `run_interactive`.
-    crate::notify::set_mode(crate::settings::active().ui.notifications);
-    let listener =
-        TcpListener::bind(&cfg.listen).map_err(|e| format!("serve: bind {}: {e}", cfg.listen))?;
-    eprintln!(
-        "plank serve: listening on {} (shared engine, model: {})",
-        cfg.listen,
-        host.model_name()
-    );
-    let host = Arc::new(host);
-    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-    let cancels: Cancels = Arc::new(Mutex::new(HashMap::new()));
-    let token = cfg.token.clone();
-
-    for conn in listener.incoming() {
-        let Ok(stream) = conn else { continue };
-        let host = Arc::clone(&host);
-        let sessions = Arc::clone(&sessions);
-        let cancels = Arc::clone(&cancels);
-        let token = token.clone();
-        std::thread::spawn(move || {
-            if let Err(e) = handle_conn_shared(stream, &host, &sessions, &cancels, token.as_deref())
-            {
-                eprintln!("plank serve: connection error: {e}");
-            }
-        });
-    }
-    Ok(())
-}
-
-/// One shared-mode host session with the time it was last used, so idle
-/// entries can be swept (see [`SESSION_IDLE_TTL`]).
-struct SessionEntry {
-    handle: Arc<SessionHandle>,
-    last_used: Instant,
-}
-
-/// Per-client handle registry for shared mode, keyed by
-/// [`Request::session_key`].
-type Sessions = Arc<Mutex<HashMap<String, SessionEntry>>>;
-
-/// Drops every session unused for longer than `ttl`. A turn in flight holds
-/// its own `Arc`, so sweeping its entry only defers the detach to turn end.
-fn sweep_idle_sessions(map: &mut HashMap<String, SessionEntry>, ttl: Duration, now: Instant) {
-    map.retain(|_, e| now.duration_since(e.last_used) < ttl);
-}
-
-fn handle_conn_shared(
-    stream: TcpStream,
-    host: &Arc<EngineHost>,
-    sessions: &Sessions,
-    cancels: &Cancels,
-    token: Option<&str>,
-) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut out = stream;
-    let req = match read_request(&mut reader, token)? {
-        Parsed::Closed => return Ok(()),
-        Parsed::Reject(code, msg) => return write_status(&mut out, code, msg),
-        Parsed::Request(req) => req,
-    };
-
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/info") => {
-            // Read the scheduler's published accounting snapshot cheaply (design
-            // §9 step 5): one mutex read, no GPU-thread contention.
-            let st = host.status();
-            let info = InfoResponse {
-                model_name: host.model_name(),
-                ctx_size: host.ctx_size(),
-                protocol_version: PROTOCOL_VERSION,
-                shared: Some(SharedStatus {
-                    live_sessions: st.live_sessions,
-                    max_sessions: st.max_sessions,
-                    resident_ctx_tokens: st.resident_ctx_tokens,
-                    kv_bytes: st.kv_bytes,
-                    kv_budget_bytes: st.kv_budget_bytes,
-                    sessions: st
-                        .sessions
-                        .into_iter()
-                        .map(|s| SessionStatus {
-                            id: s.id,
-                            ctx_size: s.ctx_size,
-                            ctx_tokens: s.ctx_tokens,
-                            reclaimed: s.reclaimed,
-                        })
-                        .collect(),
-                }),
-            };
-            write_json(&mut out, &serde_json::to_string(&info).unwrap_or_default())
-        }
-        ("POST", "/tokenize") => {
-            let n = serde_json::from_str::<TokenizeRequest>(&req.body)
-                .map_or(0, |r| host.count_tokens(&r.text));
-            let resp = TokenizeResponse { n_tokens: n };
-            write_json(&mut out, &serde_json::to_string(&resp).unwrap_or_default())
-        }
-        ("POST", "/generate" | "/warm") => {
-            handle_generate_shared(&req, &mut out, host, sessions, cancels, req.path == "/warm")
-        }
-        ("DELETE", path) if path.starts_with("/generate/") => {
-            let id = path.trim_start_matches("/generate/");
-            if let Some(flag) = cancels.lock().unwrap().get(&req.cancel_key(id)) {
-                flag.store(true, Ordering::Relaxed);
-            }
-            write_status(&mut out, 200, "cancelled")
-        }
-        _ => write_status(&mut out, 404, "not found"),
-    }
-}
-
-fn handle_generate_shared<W: Write>(
-    req: &Request,
-    out: &mut W,
-    host: &Arc<EngineHost>,
-    sessions: &Sessions,
-    cancels: &Cancels,
-    warm: bool,
-) -> std::io::Result<()> {
-    let Ok(gen_req) = serde_json::from_str::<GenerateRequest>(&req.body) else {
-        return write_status(out, 400, "bad request");
-    };
-
-    // A `/warm` in shared mode is a no-op: the host warms the shared system
-    // prompt once at startup and each attach restores it (design §6).
-    if warm {
-        out.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n",
-        )?;
-        out.flush()?;
-        let terminal = WireEvent::Done {
-            stats: WireStats::from(&crate::engine::GenerationStats::default()),
-        };
-        send_frame(out, &terminal)?;
-        return out.flush();
-    }
-
-    // Get-or-attach the session for this client. Keyed by the stable client id
-    // when the client sends one (so one client keeps one host session across
-    // turns), else by the per-turn `session_id` for older clients.
-    let session_key = req.session_key(&gen_req.session_id);
-    let handle = {
-        let mut map = sessions.lock().unwrap();
-        let now = Instant::now();
-        sweep_idle_sessions(&mut map, SESSION_IDLE_TTL, now);
-        if let Some(e) = map.get_mut(&session_key) {
-            e.last_used = now;
-            Arc::clone(&e.handle)
-        } else {
-            // Per-client context sizing (design §7, v2): honor a positive
-            // requested `ctx_size` from the client's options, else let the host
-            // apply its configured default. The host clamps to the model max.
-            let requested = (gen_req.opts.ctx_size > 0).then_some(gen_req.opts.ctx_size);
-            match host.attach_sized(requested) {
-                Ok(h) => {
-                    let h = Arc::new(h);
-                    map.insert(
-                        session_key.clone(),
-                        SessionEntry {
-                            handle: Arc::clone(&h),
-                            last_used: now,
-                        },
-                    );
-                    h
-                }
-                Err(e) => {
-                    drop(map);
-                    return write_status(out, 503, &e.to_string());
-                }
-            }
-        }
-    };
-
-    out.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nCache-Control: no-cache\r\n\r\n",
-    )?;
-    out.flush()?;
-
-    let cancel_key = req.cancel_key(&gen_req.session_id);
-    let cancel = Arc::new(AtomicBool::new(false));
-    cancels
-        .lock()
-        .unwrap()
-        .insert(cancel_key.clone(), Arc::clone(&cancel));
-
-    let opts: GenerationOptions = (&gen_req.opts).into();
-    let mut write_err: Option<std::io::Error> = None;
-    let result = {
-        let mut on_event = |ev: EngineEvent| {
-            if write_err.is_some() {
-                return;
-            }
-            let Some(frame) = WireEvent::from_engine_event(&ev) else {
-                return;
-            };
-            if let Err(e) = send_frame(out, &frame) {
-                write_err = Some(e);
-            }
-        };
-        handle.generate(
-            &gen_req.transcript,
-            &opts,
-            Arc::clone(&cancel),
-            &mut on_event,
-        )
-    };
-
-    cancels.lock().unwrap().remove(&cancel_key);
-    if let Some(e) = sessions.lock().unwrap().get_mut(&session_key) {
-        e.last_used = Instant::now();
-    }
-    if let Some(e) = write_err {
-        return Err(e);
-    }
-
-    let terminal = match result {
-        Ok(stats) => WireEvent::Done {
-            stats: WireStats::from(&stats),
-        },
-        Err(e) => WireEvent::Error {
-            message: e.to_string(),
-        },
-    };
-    send_frame(out, &terminal)?;
-    out.flush()
-}
-
 /// Parsed HTTP request essentials.
 struct Request {
     method: String,
@@ -376,14 +133,6 @@ struct Request {
 }
 
 impl Request {
-    /// Key under which this request's host session is stored: the stable
-    /// client id when present, else the per-turn `session_id` (older clients).
-    fn session_key(&self, session_id: &str) -> String {
-        self.client_id
-            .clone()
-            .unwrap_or_else(|| session_id.to_string())
-    }
-
     /// Key under which an in-flight turn's cancel flag is registered. The client
     /// id namespaces it so two clients' `turn-1` cannot cancel each other.
     fn cancel_key(&self, session_id: &str) -> String {
@@ -491,8 +240,6 @@ fn handle_conn(
                 model_name: eng.model_name(),
                 ctx_size: eng.ctx_size(),
                 protocol_version: PROTOCOL_VERSION,
-                // Single-owner serve has no host/scheduler; no shared accounting.
-                shared: None,
             };
             write_json(&mut out, &serde_json::to_string(&info).unwrap_or_default())
         }
@@ -634,8 +381,6 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    use crate::host::{EchoSharedModel, HostConfig};
-    use crate::remote::proto::WireOptions;
 
     fn parse(raw: &str, token: Option<&str>) -> std::io::Result<Parsed> {
         read_request(
@@ -719,7 +464,6 @@ mod tests {
             panic!("expected request")
         };
         assert_eq!(r.client_id.as_deref(), Some("c0ffee"));
-        assert_eq!(r.session_key("turn-1"), "c0ffee");
         assert_eq!(r.cancel_key("turn-1"), "c0ffee:turn-1");
 
         let raw = "DELETE /generate/turn-1 HTTP/1.1\r\n\r\n";
@@ -727,98 +471,6 @@ mod tests {
             panic!("expected request")
         };
         assert_eq!(r.client_id, None);
-        assert_eq!(r.session_key("turn-1"), "turn-1");
         assert_eq!(r.cancel_key("turn-1"), "turn-1");
-    }
-
-    fn gen_request(client_id: Option<&str>, turn: u32) -> Request {
-        let body = GenerateRequest {
-            session_id: format!("turn-{turn}"),
-            transcript: "hello".to_string(),
-            opts: WireOptions::from(&GenerationOptions::default()),
-            warm_appends: Vec::new(),
-        };
-        Request {
-            method: "POST".to_string(),
-            path: "/generate".to_string(),
-            client_id: client_id.map(str::to_string),
-            body: serde_json::to_string(&body).unwrap(),
-        }
-    }
-
-    fn echo_host() -> Arc<EngineHost> {
-        Arc::new(EngineHost::new(
-            Arc::new(EchoSharedModel::new(4096)),
-            HostConfig::default(),
-        ))
-    }
-
-    #[test]
-    fn turns_from_one_client_share_one_host_session() {
-        let host = echo_host();
-        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-        let cancels: Cancels = Arc::new(Mutex::new(HashMap::new()));
-        for turn in 1..=5 {
-            let req = gen_request(Some("client-a"), turn);
-            let mut out = Vec::new();
-            handle_generate_shared(&req, &mut out, &host, &sessions, &cancels, false).unwrap();
-            let text = String::from_utf8_lossy(&out);
-            assert!(text.starts_with("HTTP/1.1 200"), "turn {turn}: {text}");
-        }
-        assert_eq!(sessions.lock().unwrap().len(), 1);
-        assert!(sessions.lock().unwrap().contains_key("client-a"));
-        assert!(cancels.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn two_clients_get_two_host_sessions() {
-        let host = echo_host();
-        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-        let cancels: Cancels = Arc::new(Mutex::new(HashMap::new()));
-        for client in ["a", "b"] {
-            let req = gen_request(Some(client), 1);
-            handle_generate_shared(&req, &mut Vec::new(), &host, &sessions, &cancels, false)
-                .unwrap();
-        }
-        assert_eq!(sessions.lock().unwrap().len(), 2);
-    }
-
-    #[test]
-    fn legacy_client_without_id_falls_back_to_session_id_key() {
-        let host = echo_host();
-        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-        let cancels: Cancels = Arc::new(Mutex::new(HashMap::new()));
-        for turn in 1..=2 {
-            let req = gen_request(None, turn);
-            handle_generate_shared(&req, &mut Vec::new(), &host, &sessions, &cancels, false)
-                .unwrap();
-        }
-        let map = sessions.lock().unwrap();
-        assert!(map.contains_key("turn-1"));
-        assert!(map.contains_key("turn-2"));
-    }
-
-    #[test]
-    fn idle_sessions_are_swept() {
-        let host = echo_host();
-        let now = Instant::now();
-        let mut map = HashMap::new();
-        map.insert(
-            "old".to_string(),
-            SessionEntry {
-                handle: Arc::new(host.attach().unwrap()),
-                last_used: now.checked_sub(Duration::from_secs(3600)).unwrap(),
-            },
-        );
-        map.insert(
-            "fresh".to_string(),
-            SessionEntry {
-                handle: Arc::new(host.attach().unwrap()),
-                last_used: now,
-            },
-        );
-        sweep_idle_sessions(&mut map, Duration::from_mins(30), now);
-        assert_eq!(map.len(), 1);
-        assert!(map.contains_key("fresh"));
     }
 }

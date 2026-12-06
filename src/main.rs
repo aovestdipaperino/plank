@@ -11,16 +11,15 @@
 //! 2. **Non-interactive / headless** (`--ui console`, `--ui chart`): reads commands from
 //!    stdin and prints structured output, for scripting and CI integration.
 //! 3. **Remote server** (`plank serve`): hosts the engine over a WebSocket
-//!    control interface. Supports single-tenant and shared-engine modes.
+//!    control interface, one engine for one client at a time.
 //! 4. **Remote client** (`plank remote <url>`): connects to a remote server,
 //!    mirrors its output, and forwards typed lines as prompts.
 //!
-//! Engine selection is delegated to [`make_engine`] (local ds4 engine on macOS,
-//! provider API engines, or the `EchoEngine` stub elsewhere) and [`make_host`] for
-//! the shared-engine variant. Startup maintenance, RAM checks, and
-//! instance-lock guarding are all handled here before handing control to the
-//! UI layer; the remote-control server itself is started at runtime by `/rc`,
-//! not here.
+//! Engine selection is delegated to [`make_engine`] (the selected local
+//! engine, provider API engines, or the `EchoEngine` stub without a model).
+//! Startup maintenance and instance-lock guarding are all handled here before
+//! handing control to the UI layer; the remote-control server itself is
+//! started at runtime by `/rc`, not here.
 
 use std::io::{IsTerminal, Write as _};
 use std::process::ExitCode;
@@ -1992,26 +1991,6 @@ fn run_serve(args: &[String]) -> ExitCode {
 
     select_session_family(&cfg);
 
-    // Shared-engine mode (issue #28): host one model for many concurrent
-    // per-session_id clients. Off by default; the local single-tenant path is
-    // byte-for-byte unchanged. Not combined with --remote (that is a client).
-    if cfg.shared_engine && cfg.remote_url.is_none() {
-        let host = match make_host(&cfg) {
-            Ok(host) => host,
-            Err(e) => {
-                eprintln!("plank serve: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
-        return match plank::serve::run_shared(host, &ServeConfig { listen, token }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("plank serve: {e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
     let engine = match make_engine(&cfg, &plugins) {
         Ok(engine) => engine,
         Err(e) => {
@@ -2026,53 +2005,6 @@ fn run_serve(args: &[String]) -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-/// Builds the shared [`EngineHost`](plank::host::EngineHost) for
-/// `plank serve --shared-engine`: the real ds4 model warmed once on macOS, or
-/// the echo stub elsewhere. The host owns the single GPU thread and hands out a
-/// session per network client (design §4, §8).
-/// Why `--shared-engine` cannot host `cfg`'s model, or `None`. The shared
-/// host is built on the ds4 engine's shared model; a Gemma, Flint or Inkling
-/// model must not fall into its DeepSeek-sized gates and C open. Pure (it
-/// reads the selection, or the file's header), and the first thing
-/// [`make_host`] checks.
-fn shared_engine_refusal(cfg: &AgentConfig) -> Option<String> {
-    matches!(
-        selection_family_or_file(cfg),
-        plank::gguf::ModelFamily::Gemma
-            | plank::gguf::ModelFamily::Flint
-            | plank::gguf::ModelFamily::Inkling
-    )
-    .then(|| "--shared-engine does not support Gemma, Flint or Inkling models yet".to_string())
-}
-
-fn make_host(cfg: &AgentConfig) -> Result<plank::host::EngineHost, String> {
-    use plank::host::{DEFAULT_SLICE_TOKENS, EngineHost, HostConfig};
-
-    let host_cfg = HostConfig {
-        max_sessions: usize::try_from(cfg.max_sessions.max(1)).unwrap_or(1),
-        slice_tokens: DEFAULT_SLICE_TOKENS,
-        idle_reclaim: (cfg.idle_reclaim_secs > 0)
-            .then(|| std::time::Duration::from_secs(cfg.idle_reclaim_secs)),
-        // v2 (design §7): default per-session ctx (0 = model max) and an
-        // aggregate KV-bytes budget (0 = count-only admission). Both default to
-        // today's behavior so existing runs are unchanged.
-        session_ctx_size: (cfg.session_ctx_size > 0).then_some(cfg.session_ctx_size),
-        kv_budget_bytes: (cfg.kv_budget_bytes > 0).then_some(cfg.kv_budget_bytes),
-    };
-    if let Some(refusal) = shared_engine_refusal(cfg) {
-        return Err(refusal);
-    }
-    // The shared host ran on the C engine's shared model, which is gone; only
-    // the echo stub can host sessions now.
-    if let Some(model) = &cfg.model_spec {
-        return Err(format!(
-            "-m {model}: --shared-engine has no engine to host it (the C engine it ran on was removed)"
-        ));
-    }
-    let model = std::sync::Arc::new(plank::host::EchoSharedModel::new(cfg.generation.ctx_size));
-    Ok(EngineHost::new(model, host_cfg))
 }
 
 fn run(
@@ -2554,19 +2486,6 @@ mod tests {
         );
         let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
         assert_eq!(refuse_unbuilt_inkling(&ds4), None);
-    }
-
-    #[test]
-    fn the_shared_engine_refuses_an_inkling_model() {
-        let absent = std::env::temp_dir().join(format!(
-            "plank-inkling-shared-{}-absent.gguf",
-            std::process::id()
-        ));
-        let cfg = inkling_test_config(inkling_test_selection(&absent, Some("inkling")), None);
-        let err = shared_engine_refusal(&cfg).expect("--shared-engine must refuse Inkling");
-        assert!(err.contains("Inkling"), "{err}");
-        let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
-        assert_eq!(shared_engine_refusal(&ds4), None);
     }
 
     #[test]

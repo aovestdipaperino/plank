@@ -134,31 +134,6 @@ pub struct AgentConfig {
     pub remote_token: Option<String>,
     /// `--insecure`: allow plaintext `http://` to a non-loopback remote host.
     pub insecure: bool,
-    /// `--shared-engine`: route `plank serve` (and the in-process host) through
-    /// the shared reference-counted engine (issue #28) — one model, many
-    /// concurrent sessions on a single GPU thread. Default off; when off, plank
-    /// behaves exactly as before (single owner, no host, no scheduler thread).
-    pub shared_engine: bool,
-    /// `--max-sessions`: admission cap on concurrently attached sessions when
-    /// `shared_engine` is on (design §7). Ignored otherwise.
-    pub max_sessions: i32,
-    /// `--idle-reclaim-secs`: when `shared_engine` is on, snapshot a session's
-    /// live KV to disk and reclaim its context after it has been idle this many
-    /// seconds, restoring transparently on the next request (design §7). `0`
-    /// (default) disables reclamation entirely — a strict no-op.
-    pub idle_reclaim_secs: u64,
-    /// `--session-ctx-size`: default per-session context window in tokens for
-    /// `--shared-engine` (design §7, v2). `0` (default) means each session gets
-    /// the model's full `ctx_size`; a smaller value fits more clients. A
-    /// per-request `ctx_size` from a client overrides this. Clamped to the model
-    /// maximum.
-    pub session_ctx_size: i32,
-    /// `--kv-budget-bytes`: aggregate KV-bytes admission budget for
-    /// `--shared-engine` (design §7, v2). `0` (default) keeps admission
-    /// count-only; a positive value rejects an `attach` that would push the
-    /// host's estimated resident KV past the budget, bounding RAM instead of
-    /// OOM-ing.
-    pub kv_budget_bytes: u64,
     /// Third-party provider from `--provider openai|openai-responses|anthropic`
     /// (flavor b, issue
     /// #26); selects [`crate::remote::provider::ProviderEngine`]. `None` unless
@@ -414,11 +389,6 @@ impl Default for AgentConfig {
             remote_url: None,
             remote_token: None,
             insecure: false,
-            shared_engine: false,
-            max_sessions: i32::try_from(crate::host::DEFAULT_MAX_SESSIONS).unwrap_or(8),
-            idle_reclaim_secs: 0,
-            session_ctx_size: 0,
-            kv_budget_bytes: 0,
             provider: None,
             provider_model: None,
             provider_base_url: None,
@@ -570,20 +540,6 @@ Options:
                            --remote-token or $PLANK_REMOTE_TOKEN
       --remote-token TOK   bearer token for --remote
       --insecure           allow plaintext http:// to a non-loopback --remote host
-      --shared-engine      host one model for many concurrent sessions (issue
-                           #28); applies to `plank serve`. Default off — plank
-                           otherwise runs a single owned engine as before
-      --max-sessions N     admission cap for --shared-engine (default 8)
-      --idle-reclaim-secs S  snapshot & reclaim a session's KV after it is idle S
-                           seconds, restoring on next request (--shared-engine;
-                           default 0 = off)
-      --session-ctx-size N default per-session context window for
-                           --shared-engine; fits more clients. Tokens, or k/m as
-                           for --ctx (default 0 = model max; a client's own
-                           ctx_size request overrides)
-      --kv-budget-bytes B  aggregate KV-bytes admission budget for --shared-engine;
-                           reject an attach past B rather than OOM (default 0 = off,
-                           count-only admission)
       --provider NAME      drive a third-party LLM API: openai (OpenAI-compatible,
                            also vLLM/Ollama/OpenRouter), openai-responses (the
                            /responses API, which the newest reasoning models
@@ -1479,21 +1435,6 @@ pub fn parse_options_with(
             "--remote" => c.remote_url = Some(need_arg(&mut i)?.to_owned()),
             "--remote-token" => c.remote_token = Some(need_arg(&mut i)?.to_owned()),
             "--insecure" => c.insecure = true,
-            "--shared-engine" => c.shared_engine = true,
-            "--max-sessions" => c.max_sessions = parse_int(need_arg(&mut i)?, arg)?,
-            "--idle-reclaim-secs" => {
-                c.idle_reclaim_secs =
-                    u64::try_from(parse_int(need_arg(&mut i)?, arg)?.max(0)).unwrap_or(0);
-            }
-            // `0` is this flag's "no per-session cap", so it is the one window
-            // that may legitimately be zero.
-            "--session-ctx-size" => {
-                let v = need_arg(&mut i)?;
-                c.session_ctx_size = if v == "0" { 0 } else { parse_ctx_size(v, arg)? };
-            }
-            "--kv-budget-bytes" => {
-                c.kv_budget_bytes = parse_u64(need_arg(&mut i)?, arg)?;
-            }
             "--provider" => {
                 c.provider = Some(match need_arg(&mut i)? {
                     "openai" => ProviderSelector::OpenAi,
@@ -2090,29 +2031,6 @@ mod tests {
         assert!(c.btw.suspend);
         assert_eq!(c.ui, UiMode::Tui);
         assert!(!c.show_help);
-        // Shared engine is opt-in (issue #28); off by default.
-        assert!(!c.shared_engine);
-    }
-
-    #[test]
-    fn parses_shared_engine_flags() {
-        let c = parse_options(&args(&[
-            "--shared-engine",
-            "--max-sessions",
-            "4",
-            "--idle-reclaim-secs",
-            "30",
-        ]))
-        .unwrap();
-        assert!(c.shared_engine);
-        assert_eq!(c.max_sessions, 4);
-        assert_eq!(c.idle_reclaim_secs, 30);
-        // Reclamation is off by default (strict no-op).
-        let d = parse_options(&args(&["--shared-engine"])).unwrap();
-        assert_eq!(d.idle_reclaim_secs, 0);
-        // Per-session sizing + KV budget default to off (today's behavior).
-        assert_eq!(d.session_ctx_size, 0);
-        assert_eq!(d.kv_budget_bytes, 0);
     }
 
     /// A context window is quoted in `k`/`m` everywhere else in the field
@@ -2151,42 +2069,29 @@ mod tests {
         }
     }
 
-    /// `--session-ctx-size 0` means "no per-session cap" and must keep
-    /// working: it is the one window flag for which zero is a real value.
+    /// The flag that takes a window, end to end.
     #[test]
-    fn session_ctx_size_still_accepts_zero() {
-        let c = parse_options(&["--session-ctx-size".into(), "0".into()]).unwrap();
-        assert_eq!(c.session_ctx_size, 0);
+    fn ctx_flags_accept_suffixed_values() {
+        let c = parse_options(&["-c".into(), "256k".into()]).unwrap();
+        assert_eq!(c.generation.ctx_size, 256 * 1024);
+        assert!(c.ctx_size_explicit);
         assert!(parse_options(&["-c".into(), "0".into()]).is_err());
     }
 
-    /// The flags that take a window, end to end.
+    /// `--shared-engine` and its companions only ever hosted the C engine's
+    /// shared model. They are refused as unknown now.
     #[test]
-    fn ctx_flags_accept_suffixed_values() {
-        let c = parse_options(&[
-            "-c".into(),
-            "256k".into(),
-            "--session-ctx-size".into(),
-            "32k".into(),
-        ])
-        .unwrap();
-        assert_eq!(c.generation.ctx_size, 256 * 1024);
-        assert!(c.ctx_size_explicit);
-        assert_eq!(c.session_ctx_size, 32 * 1024);
-    }
-
-    #[test]
-    fn parses_session_ctx_size_and_kv_budget() {
-        let c = parse_options(&args(&[
+    fn the_shared_engine_flags_are_unknown() {
+        for flag in [
             "--shared-engine",
+            "--max-sessions",
+            "--idle-reclaim-secs",
             "--session-ctx-size",
-            "2048",
             "--kv-budget-bytes",
-            "1073741824",
-        ]))
-        .unwrap();
-        assert_eq!(c.session_ctx_size, 2048);
-        assert_eq!(c.kv_budget_bytes, 1_073_741_824);
+        ] {
+            let err = parse_options(&args(&[flag, "1"])).unwrap_err();
+            assert_eq!(err, format!("unknown option: {flag}"));
+        }
     }
 
     #[test]

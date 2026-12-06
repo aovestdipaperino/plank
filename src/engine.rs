@@ -1463,10 +1463,8 @@ pub trait Engine: Debug + Send {
     /// `agents.maxParallel` is minimised against it, so a local engine forces
     /// serial dispatch no matter what the setting says.
     ///
-    /// Routing local sidechains through [`crate::host::EngineHost`] sessions
-    /// (which already do admission and round-robin scheduling) would let a
-    /// KV-backed engine report more than 1; that is the seam for parallel local
-    /// sub-agents, which remains future work.
+    /// Parallel local sub-agents would need a host that schedules several KV
+    /// sessions over one model; that remains future work.
     fn max_parallel(&self) -> usize {
         1
     }

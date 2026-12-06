@@ -68,7 +68,6 @@ pub mod guard;
 pub mod hints;
 pub mod home;
 pub mod hooks;
-pub mod host;
 pub mod imagepaste;
 /// Inkling's memory budget, shared by the engine and the engine menu, so it
 /// is compiled in builds without the engine too.
@@ -128,9 +127,6 @@ pub mod settings;
 pub mod singleton;
 pub mod skills;
 pub mod slashmenu;
-/// Cooperative round-robin over several sessions on the caller's thread — the
-/// hostless counterpart to `EngineHost`'s scheduler, for fanning out forks.
-pub mod slice;
 pub mod snapshot;
 pub mod speeds;
 pub mod spill;

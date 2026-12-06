@@ -46,9 +46,9 @@ static TURN_SEQ: AtomicU64 = AtomicU64::new(1);
 const CLIENT_ID_HEADER: &str = "X-Plank-Client-Id";
 
 /// Mints a random client id: 16 bytes from the OS CSPRNG as 32 hex chars. The
-/// id is generated once per [`RemoteDs4Engine`] and sent on every request so a
-/// shared-engine server keeps exactly one host session per client, no matter
-/// how many turns run (each turn still has its own `turn-N` cancel id). Falls
+/// id is generated once per [`RemoteDs4Engine`] and sent on every request so
+/// the server can namespace cancel ids per client (each turn still has its own
+/// `turn-N` cancel id), and two clients' `turn-1` never collide. Falls
 /// back to time + pid + a counter should `/dev/urandom` be unavailable, so the
 /// id is never a constant that two clients could collide on.
 fn new_client_id() -> String {
@@ -116,12 +116,6 @@ impl RemoteDs4Engine {
                  upgrade the older side",
                 info.protocol_version
             )));
-        }
-        // Surface the shared-engine accounting (issue #28, design §9 step 5)
-        // when the server is running one; a single-owner server sends
-        // `shared: None` and this is silently skipped.
-        if let Some(line) = info.shared_status_line() {
-            eprintln!("plank: {line}");
         }
         Ok(Self {
             base,
