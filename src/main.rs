@@ -1622,22 +1622,39 @@ fn ds4_ctx_size(cfg: &AgentConfig, model: &std::path::Path) -> i32 {
     ctx
 }
 
-fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
-    if cfg.fake_gpu {
-        return Ok((make_fake_engine(cfg), None));
-    }
+/// The engines decided ahead of the C path and every DeepSeek-sized gate in
+/// [`make_local_engine`] (the RAM floor and the single-instance model lock):
+/// the native families, then the opt-in pure-Rust V4.1 engine. `None` leaves
+/// the model to the C engine (or the echo stub).
+fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     // The native families first, in both cfgs: none of the DeepSeek-sized
     // gates below apply to Gemma, Flint or Inkling.
     #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
     if let Some(native) = route_native(cfg) {
-        return native;
+        return Some(native);
     }
     // With no native engine built there is no `route_native`; an Inkling file
     // must still never reach the C engine, which exits on a file it cannot
     // load.
     #[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
     if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
-        return Err(refusal);
+        return Some(Err(refusal));
+    }
+    // The pure-Rust DeepSeek V4.1 engine, opt-in: only with the feature built
+    // and `PLANK_DS4_RUST=1`; everything else keeps the C path.
+    #[cfg(feature = "ds4-rust")]
+    if let Some(rust) = route_ds4_rust(cfg) {
+        return Some(rust);
+    }
+    None
+}
+
+fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
+    if cfg.fake_gpu {
+        return Ok((make_fake_engine(cfg), None));
+    }
+    if let Some(engine) = route_before_ds4(cfg) {
+        return engine;
     }
     #[cfg(ds4_engine)]
     {
@@ -1789,6 +1806,51 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 
 /// A local engine and the factory that reopens it after a GPU yield.
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
+
+/// Whether the environment asks for the pure-Rust ds4 engine.
+#[cfg(feature = "ds4-rust")]
+fn ds4_rust_requested() -> bool {
+    std::env::var("PLANK_DS4_RUST").is_ok_and(|v| v == "1")
+}
+
+/// Opens a `DeepSeek` V4.1 model on [`plank::ds4rustengine::Ds4RustEngine`]
+/// when `PLANK_DS4_RUST=1`, `None` otherwise (the C path then runs as
+/// before). The Rust engine takes no model lock and needs no RAM floor or
+/// side artifacts: it reads weights through its own bounded cache and has no
+/// MTP or vision. It offers no GPU-yield reopen.
+#[cfg(feature = "ds4-rust")]
+fn route_ds4_rust(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
+    if !ds4_rust_requested() {
+        return None;
+    }
+    let model = cfg.model_path.clone()?;
+    let sel = cfg.selection.as_ref()?;
+    if let Err(e) = plank::download::ensure_model(sel) {
+        return Some(Err(e));
+    }
+    if selection_family(sel, &model) != plank::gguf::ModelFamily::Ds41 {
+        eprintln!("plank: PLANK_DS4_RUST=1 ignored: the pure-Rust engine runs DeepSeek V4.1 only");
+        return None;
+    }
+    let ctx = if cfg.ctx_size_explicit {
+        cfg.generation.ctx_size
+    } else {
+        plank::gguf::default_ctx_size(&model, cfg.generation.ctx_size)
+    };
+    let ctx = u32::try_from(ctx.max(1)).unwrap_or(1);
+    eprintln!(
+        "plank: loading model {} (pure-Rust ds4 engine)...",
+        model.display()
+    );
+    Some(
+        plank::ds4rustengine::Ds4RustEngine::open(&model, ctx)
+            .map(|engine| {
+                eprintln!("plank: model ready: {} (rust, cpu)", engine.model_name());
+                (Box::new(engine) as Box<dyn Engine>, None)
+            })
+            .map_err(|e| e.to_string()),
+    )
+}
 
 /// Opens the model on its native Rust engine when it is a Gemma, Flint or
 /// Inkling model, `None` when it is none of them. Decided ahead of every

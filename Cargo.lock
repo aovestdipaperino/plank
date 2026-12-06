@@ -4937,6 +4937,7 @@ version = "7.1.0"
 dependencies = [
  "blake2",
  "crt-off",
+ "ds4-engine",
  "edit",
  "extism",
  "flint-engine",

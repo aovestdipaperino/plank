@@ -62,6 +62,8 @@ pub mod ds4engine {
         PRESSURE.with(|f| f.set(false));
     }
 }
+#[cfg(feature = "ds4-rust")]
+pub mod ds4rustengine;
 /// Token-primary transcript core for the ds4 backend (issue #58). FFI-free and
 /// always compiled so its reconciliation/persistence logic is CI-tested; the
 /// gated `ds4engine` drives it.

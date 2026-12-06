@@ -90,6 +90,12 @@ flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-e
 # sampler and template kinds are gemma-engine's, and reads GGUF headers
 # through flint-engine.
 inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/candle", "dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle"]
+# DeepSeek V4.1 on the pure-Rust ds4 engine (`crates/ds4-engine`): the
+# `Ds4RustEngine` behind `Engine`. **Off by default** and opt-in twice: a build
+# with this feature still runs the C engine unless `PLANK_DS4_RUST=1` is set
+# and the model is a V4.1 GGUF. It needs no submodule and no C, so
+# `PLANK_NO_DS4=1 cargo build --features ds4-rust` works.
+ds4-rust = ["dep:ds4-engine"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
@@ -123,6 +129,7 @@ libc = "0.2"
 gemma-engine = { path = "crates/gemma-engine", optional = true }
 flint-engine = { path = "crates/flint-engine", optional = true }
 inkling-engine = { path = "crates/inkling-engine", optional = true }
+ds4-engine = { path = "crates/ds4-engine", optional = true }
 # unstable-rendered-line-info exposes Paragraph::line_count for exact
 # wrapped-line counts, so scrollback can clamp to the true bottom (word-wrap
 # produces more rows than a char-packing estimate).
@@ -291,6 +298,7 @@ windows-sys = { version = "0.61", features = [
 
 # The pure-Rust ds4 engine runs a full 40-layer forward pass in its logits
 # parity test (when the model is present); unoptimized that takes tens of
-# minutes, optimized about 30 seconds. Nothing else depends on it yet.
+# minutes, optimized about 30 seconds. plank depends on it only with the
+# `ds4-rust` feature.
 [profile.dev.package.ds4-engine]
 opt-level = 3
