@@ -4281,3 +4281,38 @@ Unicode classes, since the model was trained against the C's splits.
 
 Known gap: DeepSeek V4 (non-4.1) has no fixture, because only the V4.1 file is
 on disk, so its paths are covered by unit tests alone.
+
+### ds4-engine chat builders (milestone 1b)
+
+`tests/chat_parity.rs` replays 336 recorded C cases (46 multi-op chat
+conversations driving `ds4_chat_begin`, `_append_message`,
+`_append_assistant_prefix` and `_append_think_prefix`, and 290 `ds4_token_text`
+probes, from the V4.1 Flash GGUF) against `Vocab` and all match. Like the
+tokenizer test it reads only the GGUF header and passes with a message when no
+GGUF is installed. The run exposed no divergence; these C quirks were ported
+on purpose and are pinned by unit tests and the fixture.
+
+`ds41_chat_system_marker` scans the tokens built so far, not the messages. A
+system message pushes the system id first, but the scan stops at the first
+user or assistant id and pushes the system id there, so a system message that
+arrives after a user turn still gets a system marker, and one that already
+has a system id earlier in the history does not get a second. Two system
+messages in a row therefore produce one marker followed by both contents.
+
+Tool-result content is escaped bytewise, not by parsing: wherever
+`ds4_tool_text_needs_escape` holds (a `<` or `&` that would start or spell the
+closing `</tool_result>` sentinel, including its `&lt;` and `&amp;lt;`
+spellings), the span before is tokenized as plain text and the byte becomes
+`&lt;` (for `<`) or `&amp;`. Content stops at the first NUL. `tool` and
+`function` roles both wrap the content in `<tool_result>` ... `</tool_result>`
+under a user marker; any unknown or empty role is a user message.
+
+An assistant message pushes the think-end token before its content unless the
+content *starts with* `<think>` or `</think>`. It is a prefix test, so a
+`<think>` anywhere later in the content does not suppress it.
+
+`ds4_token_text` returns a token containing the bytes of U+FF5C verbatim and
+otherwise maps each character back through the GPT-2 byte table, dropping
+characters with no mapping; out-of-range ids (including -1) give no bytes.
+Think-mode integers outside 0-4 and 1000-1100 count as off, so 1101 renders
+like 0.
