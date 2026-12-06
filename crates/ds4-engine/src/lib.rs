@@ -14,6 +14,7 @@ pub mod ffn;
 pub mod gguf;
 pub mod indexer;
 pub mod kvquant;
+pub mod model;
 pub mod moe;
 pub mod ops;
 pub mod quant;
