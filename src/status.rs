@@ -326,19 +326,6 @@ const TEMP_MARK: &str = "🌡\u{fe0f}";
 /// Public so the TUI can find the segment for mouse hit-testing.
 pub const JOBS_MARK: &str = "⧗";
 
-/// The SSD-streaming marker. `unicode_width::UnicodeWidthStr::width` (the
-/// same measure [`crate::experts`] uses to pin the brain emoji's width) puts
-/// this at exactly two columns, matching [`HD_MARK_OFF`] below — see
-/// `hd_segment_at` for why the blink alternates the glyph rather than its
-/// style.
-const HD_MARK: &str = "💾";
-
-/// The off phase of the SSD-streaming blink: two spaces, chosen because they
-/// measure the same two columns as [`HD_MARK`] (again by
-/// `unicode_width::UnicodeWidthStr::width`), so swapping between the two never
-/// shifts anything to the segment's right.
-const HD_MARK_OFF: &str = "  ";
-
 /// Marks the footer's memory-pressure segment: plank is paused with its KV
 /// released, waiting for the system to calm down.
 ///
@@ -658,24 +645,6 @@ pub fn set_mtp(on: bool) {
 #[must_use]
 pub fn mtp() -> bool {
     DSPARK.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether the loaded model streams its experts from SSD rather than holding
-/// them resident. Process-global beside the speculation marker and for the same
-/// reason: [`build_status_text`] is a pure function called from a dozen
-/// snapshot sites, and a field would have to be copied forward by every one.
-/// Startup publishes here once the streaming decision is final; the bar reads.
-static SSD_STREAMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Records whether the local engine streams experts from SSD.
-pub fn set_ssd_streaming(on: bool) {
-    SSD_STREAMING.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// Whether the footer should show the `💾` marker.
-#[must_use]
-pub fn ssd_streaming() -> bool {
-    SSD_STREAMING.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Records the sampling temperature, from startup config or `/temp`.
@@ -2161,12 +2130,6 @@ fn build_status_text_with_cells(
         Some(seg) => format!("{ctx} | {}", theme(&seg)),
         None => ctx,
     };
-    // Beside the speculation segment: both are facts about the loaded engine
-    // that hold for every turn, not readings from this one.
-    let ctx = match hd_segment(st, color) {
-        Some(seg) => format!("{ctx} | {seg}"),
-        None => ctx,
-    };
     // The steering edit is another fact about the loaded engine.
     let ctx = match steering_segment() {
         Some(seg) => format!("{ctx} | {}", theme(&seg)),
@@ -2303,75 +2266,6 @@ pub fn jobs_segment(st: &Status) -> Option<String> {
         1 => Some(format!("{JOBS_MARK} 1 job")),
         n => Some(format!("{JOBS_MARK} {n} jobs")),
     }
-}
-
-/// The SSD-streaming segment: `💾`, shown whenever the loaded model streams its
-/// experts from disk instead of holding them resident, and blinking while the
-/// engine is prefilling or decoding.
-///
-/// **The blink is a proxy for streaming activity, not a measurement of disk
-/// I/O.** The engine reports no such thing: its only progress event is
-/// `prefill_chunk` (`ds4_session_progress_fn`), and there is no expert-cache
-/// hit/miss counter and no SSD-read callback to hang a real reading on. So the
-/// marker blinks on the one fact plank does know — that a pass is in flight —
-/// which is when a streaming model must be reading experts, without claiming to
-/// count the reads. Steady `💾` therefore means "this model streams", not "the
-/// disk is idle".
-///
-/// Rides with the ctx gauge next to the speculation segment: both describe how
-/// the engine executes every turn rather than anything about this one, and both
-/// have to stay left of the power suffix, which is the line's right anchor.
-///
-/// Most terminals render an emoji glyph with its own colour and ignore SGR
-/// foreground/weight changes, so a style-only blink (as this used to be, back
-/// when the marker was the plain letters `HD`) would be invisible on an emoji.
-/// The blink is therefore a *substitution*: [`HD_MARK`] alternates with
-/// [`HD_MARK_OFF`], two spaces that measure the same two columns (by
-/// `unicode_width::UnicodeWidthStr::width`, the same measure
-/// [`crate::experts`] uses for the brain emoji), so nothing to its right
-/// shifts even though the glyph itself changes. Under reduced motion the
-/// shared clock goes dark and the marker is steady, like the throbber.
-#[must_use]
-pub fn hd_segment(st: &Status, color: bool) -> Option<String> {
-    let active = matches!(st.state, WorkerState::Prefill | WorkerState::Generating);
-    hd_segment_at(ssd_streaming(), active, color, crate::anim::clock_ms())
-}
-
-/// [`hd_segment`] with every input injected, so both phases are testable at a
-/// chosen timestamp without a running clock or a process-global write.
-///
-/// `tick_ms` is [`crate::anim::clock_ms`]: `None` is reduced motion, and the
-/// marker then renders lit whatever the engine is doing.
-#[must_use]
-pub fn hd_segment_at(
-    streaming: bool,
-    active: bool,
-    color: bool,
-    tick_ms: Option<u64>,
-) -> Option<String> {
-    if !streaming {
-        return None;
-    }
-    let lit = match tick_ms {
-        // Reduced motion: no blink, and the marker stays in its lit form.
-        None => true,
-        Some(ms) => !active || tool_blink_on(ms),
-    };
-    if !color {
-        // A monochrome footer has no second appearance to blink into, and
-        // blanking the slot would shift the segments to its right. One form.
-        return Some(HD_MARK.to_owned());
-    }
-    // A style-only blink (bold vs faint) is invisible on an emoji glyph in
-    // most terminals, which render emoji in their own colour and ignore SGR
-    // foreground/weight. So the blink swaps the glyph itself instead:
-    // `HD_MARK` for lit, `HD_MARK_OFF` (two spaces) for the off phase — both
-    // measure the same two columns, so the swap never shifts anything to the
-    // segment's right.
-    let mark = if lit { HD_MARK } else { HD_MARK_OFF };
-    Some(format!(
-        "\x1b[38;5;{THEME_COLOR}m{mark}{STATUS_STYLE_START}"
-    ))
 }
 
 /// The memory-pressure segment: `⏸ paused: memory` while plank has given its
@@ -2836,7 +2730,6 @@ mod tests {
             ("MTP_MARK", MTP_MARK, 2),
             ("TEMP_MARK", TEMP_MARK, 2),
             ("JOBS_MARK", JOBS_MARK, 1), // deliberate exception: math symbol, not emoji
-            ("HD_MARK", HD_MARK, 2),
             ("PRESSURE_MARK", PRESSURE_MARK, 2),
             ("MEMORY_MARK", MEMORY_MARK, 2),
             ("TOKS_MARK", TOKS_MARK, 2),
@@ -4084,108 +3977,6 @@ mod tests {
             Some("🔥 ffn -0.5")
         );
         assert_eq!(steering_segment_for("📖", 0.0), None);
-    }
-
-    #[test]
-    fn hd_mark_and_off_form_are_the_same_display_width() {
-        assert_eq!(
-            unicode_width::UnicodeWidthStr::width(HD_MARK),
-            unicode_width::UnicodeWidthStr::width(HD_MARK_OFF),
-        );
-        assert_eq!(unicode_width::UnicodeWidthStr::width(HD_MARK), 2);
-    }
-
-    // `💾` appears only for a streaming model, and its two blink phases are
-    // the same two columns, so nothing to its right moves.
-    #[test]
-    fn hd_segment_is_absent_off_and_width_stable_on() {
-        // Visible columns, with the SGR escapes taken back out.
-        fn plain(s: &str) -> String {
-            let mut out = String::new();
-            let mut chars = s.chars();
-            while let Some(c) = chars.next() {
-                if c == '\u{1b}' {
-                    for e in chars.by_ref() {
-                        if e == 'm' {
-                            break;
-                        }
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        }
-
-        assert_eq!(hd_segment_at(false, false, true, Some(0)), None);
-        assert_eq!(hd_segment_at(false, true, true, Some(0)), None);
-
-        // Idle streaming model: steady, never blinking.
-        let idle = hd_segment_at(true, false, true, Some(0)).unwrap();
-        let idle_late = hd_segment_at(true, false, true, Some(TOOL_BLINK_MS / 2)).unwrap();
-        assert_eq!(
-            idle, idle_late,
-            "a steady marker does not depend on the tick"
-        );
-
-        // Working: the two phases differ in glyph, not style.
-        let lit = hd_segment_at(true, true, true, Some(0)).unwrap();
-        let dim = hd_segment_at(true, true, true, Some(TOOL_BLINK_MS / 2)).unwrap();
-        assert_ne!(lit, dim, "the marker has to actually blink");
-        assert_eq!(lit, idle, "the lit phase is the steady form");
-        // Same measure src/experts.rs uses to pin the brain emoji's width.
-        let visible = |s: &str| unicode_width::UnicodeWidthStr::width(plain(s).as_str());
-        assert_eq!(visible(&lit), 2);
-        assert_eq!(visible(&dim), 2, "the blink must not change the width");
-        assert!(plain(&lit).contains(HD_MARK));
-        assert!(plain(&dim).contains(HD_MARK_OFF));
-        // Both phases hand the footer's own style back, so the bar background
-        // survives past the segment.
-        assert!(lit.ends_with(STATUS_STYLE_START));
-        assert!(dim.ends_with(STATUS_STYLE_START));
-    }
-
-    // Reduced motion freezes the marker the way it freezes the throbber: the
-    // shared clock returns `None` and the lit form is what is drawn.
-    #[test]
-    fn hd_segment_is_steady_under_reduced_motion() {
-        let lit = hd_segment_at(true, true, true, Some(0)).unwrap();
-        assert_eq!(
-            hd_segment_at(true, true, true, None).as_deref(),
-            Some(&*lit)
-        );
-        assert_eq!(
-            hd_segment_at(true, false, true, None).as_deref(),
-            Some(&*lit)
-        );
-        // A monochrome footer has no second appearance to blink into.
-        assert_eq!(
-            hd_segment_at(true, true, false, Some(0)).as_deref(),
-            Some(HD_MARK)
-        );
-        assert_eq!(
-            hd_segment_at(true, true, false, Some(TOOL_BLINK_MS / 2)).as_deref(),
-            Some(HD_MARK)
-        );
-    }
-
-    // The whole footer, not just the segment: `💾` shows up beside the ctx
-    // gauge for a streaming model and is nowhere to be seen otherwise.
-    #[test]
-    fn hd_rides_in_the_footer_beside_the_ctx_gauge() {
-        let _lock = quiet_footer();
-        let st = Status {
-            ctx_size: 1000,
-            ctx_used: 100,
-            ..Status::default()
-        };
-        set_ssd_streaming(false);
-        let off = build_status_text(&st, false, true);
-        assert!(!off.contains(HD_MARK), "{off}");
-        set_ssd_streaming(true);
-        let on = build_status_text(&st, false, true);
-        assert!(on.contains(&format!("| {HD_MARK} |")), "{on}");
-        set_ssd_streaming(false);
     }
 
     /// The power cap rides with the local origin, not the bar's tail: it caps

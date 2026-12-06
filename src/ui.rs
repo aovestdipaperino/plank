@@ -11838,9 +11838,9 @@ the original is frozen and listed in /tree"
             .unwrap_or_default();
         let companion = self
             .cfg
-            .engine
-            .mtp_path
+            .selection
             .as_ref()
+            .and_then(|sel| sel.mtp.as_ref())
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         // `managed_main == false` with `id.is_some()` is an inheriting

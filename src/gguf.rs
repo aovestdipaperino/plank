@@ -1,14 +1,6 @@
-//! Just enough GGUF reading to learn which model family a file is, and
-//! whether it is the checkpoint the engine will pair with a vision encoder.
-//!
-//! plank has to know this *before* `ds4_engine_open`, and the engine cannot
-//! tell it: the C detects the family while opening, but the companion-GGUF
-//! path has to be in the options struct by then, and it goes in a different
-//! field per family (`mtp_path` for a `DeepSeek` draft model, `ple_path` for a
-//! Qwen sidecar). Putting it in the wrong one is a hard error — the C refuses
-//! a `ple_path` for a non-Qwen model — so guessing is not an option and
-//! opening twice is not either, since the first open pays the whole residency
-//! cost.
+//! Just enough GGUF reading to learn which model family a file is, and a
+//! few header facts (the context window, the file's own size) that plank
+//! needs before it opens an engine.
 //!
 //! The discriminator is the file's own `general.architecture` string, which is
 //! what the C switches on (`config_validate_model`). Only the header and the
@@ -126,27 +118,6 @@ pub fn family_of(path: &Path) -> ModelFamily {
 #[must_use]
 pub fn architecture(path: &Path) -> Option<String> {
     string_value(path, "general.architecture")
-}
-
-/// The `deepseek4.checkpoint_variant` value the C requires before it will
-/// bind the `DeepSeek` vision encoder (`g_ds4_flash_vision_exp`).
-const VISION_EXP_VARIANT: &str = "vision-exp";
-
-/// Whether the engine will accept a vision encoder alongside the model at
-/// `path`.
-///
-/// The C refuses `ds4_engine_open` outright — "--vision requires ... the
-/// pinned `DeepSeek` V4 Flash Vision-Exp model" — when a `vision_path` is set
-/// and the main GGUF is not that checkpoint, so plank has to know before the
-/// open whether to pass one at all. Any other `DeepSeek` V4 checkpoint (a
-/// language-only quant, an abliterated re-quant) is text-only; the
-/// `view_image` tool then refuses at call time exactly as it does when the
-/// encoder file is missing. Qwen is answered elsewhere: the C would accept a
-/// Qwen encoder, but plank does not ship one, so this stays a `DeepSeek`
-/// question.
-#[must_use]
-pub fn supports_vision(path: &Path) -> bool {
-    string_value(path, "deepseek4.checkpoint_variant").as_deref() == Some(VISION_EXP_VARIANT)
 }
 
 /// Reads one string-typed metadata value out of a GGUF file.
@@ -757,35 +728,6 @@ mod tests {
             ModelFamily::from(ToolSyntax::for_model_name("DeepSeek V4.1 Flash")),
             ModelFamily::Ds41
         );
-    }
-
-    /// Only the pinned Vision-Exp checkpoint may be opened with a vision
-    /// encoder; the C refuses the open for any other `DeepSeek` GGUF. A
-    /// language-only or re-quantized checkpoint has no
-    /// `deepseek4.checkpoint_variant` key at all.
-    #[test]
-    fn only_the_vision_exp_checkpoint_supports_vision() {
-        let vision = Gguf::default()
-            .str_val("general.architecture", "deepseek4")
-            .str_val("deepseek4.checkpoint_variant", "vision-exp")
-            .write("vision-exp");
-        assert!(supports_vision(&vision));
-        let _ = std::fs::remove_file(vision);
-
-        let plain = Gguf::default()
-            .str_val("general.architecture", "deepseek4")
-            .u32_val("deepseek4.block_count", 47)
-            .write("plain-ds4");
-        assert!(!supports_vision(&plain));
-        let _ = std::fs::remove_file(plain);
-
-        let other = Gguf::default()
-            .str_val("deepseek4.checkpoint_variant", "something-else")
-            .write("other-variant");
-        assert!(!supports_vision(&other));
-        let _ = std::fs::remove_file(other);
-
-        assert!(!supports_vision(Path::new("/nonexistent/x.gguf")));
     }
 
     /// A probe is run on whatever path the user passed, so it has to survive

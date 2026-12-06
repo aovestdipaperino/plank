@@ -246,17 +246,6 @@ pub fn default_model_path() -> PathBuf {
     managed_path(crate::manifest::EngineId::DS4VISION, "main")
 }
 
-/// The selected engine's companions, applied to `engine` where the user did
-/// not already decide. An explicit `--mtp-model` is kept; `--mtp-off` leaves
-/// `mtp_path` empty so nothing is fetched.
-pub fn apply_companions(sel: &crate::engines::Selection, engine: &mut crate::config::EngineTuning) {
-    engine.vision_path.clone_from(&sel.vision);
-    if engine.mtp && engine.mtp_path.is_none() {
-        engine.mtp_path.clone_from(&sel.mtp);
-        engine.mtp_path_explicit = false;
-    }
-}
-
 /// Download URL and size of `role` for the selected engine, from the catalog
 /// entry the selection was resolved from, else from the local layer's `url`
 /// for that role (whose size is unknown, hence `None`). `None` for a role
@@ -337,7 +326,7 @@ fn ensure_role_with(
     };
     if !is_tty {
         let hatch = if role == "mtp" {
-            "; pass --mtp-model <path> or turn speculation off with --mtp-off"
+            "; or turn speculation off with --mtp-off"
         } else {
             ""
         };
@@ -378,8 +367,7 @@ fn ensure_role_with(
     // Default to yes: Enter (empty) accepts, like the main model prompt.
     if matches!(answer.trim(), "n" | "N" | "no") {
         return Err(match role {
-            "mtp" => "no mtp companion available; re-run with --mtp-off or pass --mtp-model <path>"
-                .to_string(),
+            "mtp" => "no mtp companion available; re-run with --mtp-off".to_string(),
             "vision" => "no vision encoder available; the view_image tool will refuse at call time"
                 .to_string(),
             _ => format!("no {label} available"),
@@ -2737,52 +2725,6 @@ mod tests {
     }
 
     #[test]
-    fn companions_come_from_the_engine() {
-        let root = std::env::temp_dir().join(format!("plank-comp-{}", std::process::id()));
-        let sel = sel_for(&root, "ds4vision");
-        assert!(sel.mtp.is_some() && sel.vision.is_some());
-        let mut t = crate::config::EngineTuning::default();
-        apply_companions(&sel, &mut t);
-        assert_eq!(t.vision_path, sel.vision);
-        assert_eq!(t.mtp_path, sel.mtp);
-        assert!(
-            !t.mtp_path_explicit,
-            "auto-picked, so the retry may drop it"
-        );
-        assert!(t.without_auto_companion().is_some());
-    }
-
-    #[test]
-    fn an_explicit_mtp_model_wins_and_mtp_off_skips_it() {
-        let root = std::env::temp_dir().join(format!("plank-comp2-{}", std::process::id()));
-        let sel = sel_for(&root, "ds4vision");
-        let mut t = crate::config::EngineTuning {
-            mtp_path: Some("/mine.gguf".into()),
-            mtp_path_explicit: true,
-            ..Default::default()
-        };
-        apply_companions(&sel, &mut t);
-        assert_eq!(t.mtp_path.as_deref(), Some(Path::new("/mine.gguf")));
-        assert!(t.mtp_path_explicit);
-        let mut off = crate::config::EngineTuning {
-            mtp: false,
-            ..Default::default()
-        };
-        apply_companions(&sel, &mut off);
-        assert_eq!(off.mtp_path, None);
-    }
-
-    #[test]
-    fn a_bare_path_gets_no_companions() {
-        let root = std::env::temp_dir().join(format!("plank-comp3-{}", std::process::id()));
-        let sel = sel_for(&root, "/elsewhere/x.gguf");
-        let mut t = crate::config::EngineTuning::default();
-        apply_companions(&sel, &mut t);
-        assert_eq!(t.vision_path, None);
-        assert_eq!(t.mtp_path, None);
-    }
-
-    #[test]
     fn role_offer_reads_url_and_bytes_from_the_catalog() {
         let root = std::env::temp_dir().join(format!("plank-offer-{}", std::process::id()));
         let sel = sel_for(&root, "qwen");
@@ -3646,15 +3588,18 @@ mod tests {
     }
 
     /// The startup hints for a missing companion file name options a user can
-    /// actually pass; `--vision`, `--mtp <path>` and `--dspark` were once
-    /// suggested here and none of them is an option.
+    /// actually pass; `--vision`, `--mtp <path>`, `--mtp-model` and `--dspark`
+    /// were once suggested here and none of them is an option now.
     #[test]
     fn the_missing_file_hints_name_real_options() {
         let parse = |args: &[&str]| {
             crate::config::parse_options(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
         };
         assert!(parse(&["--mtp-off"]).is_ok());
-        assert!(parse(&["--mtp-model", "/x/dspark.gguf"]).is_ok());
+        assert!(
+            parse(&["--mtp-model", "/x/dspark.gguf"]).is_err(),
+            "the hint must not suggest it"
+        );
         assert!(
             parse(&["--vision", "/x"]).is_err(),
             "the hint must not suggest it"

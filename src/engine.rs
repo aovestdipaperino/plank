@@ -1496,7 +1496,7 @@ pub trait Engine: Debug + Send {
     /// speculative decoding is available at all.
     ///
     /// `/mtp on` refuses when this is false: the draft support is chosen at
-    /// startup (`--mtp`, `--mtp-model`) and cannot be loaded into a running
+    /// startup (the engine's `mtp` companion) and cannot be loaded into a running
     /// engine, so promising speculation here would be a lie the footer then
     /// repeats.
     fn spec_capable(&self) -> bool {

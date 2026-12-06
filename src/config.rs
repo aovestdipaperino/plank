@@ -286,102 +286,11 @@ impl Default for BtwConfig {
 /// client's burst, small enough to evict a stalled one promptly.
 pub const DEFAULT_CONTROL_QUEUE_MAX: usize = 1 << 20; // 1 MiB
 
-/// Default prefill chunk size (tokens). Non-zero so a long prompt is prefilled
-/// in bounded chunks: the engine checks the cancel callback at each chunk
-/// boundary, so Ctrl-C during prefill is observed within ~one chunk instead of
-/// only after the whole prompt is prefilled. Small enough to feel responsive,
-/// large enough that the extra command-buffer overhead stays negligible.
-///
-/// The floor is set by vision, not by responsiveness: the engine refuses to
-/// split a `DeepSeek` image token block across chunks, so a chunk smaller than
-/// the largest possible block fails the whole prefill with "malformed or
-/// oversized `DeepSeek` image token block". `ds4_deepseek4_image_layout_build`
-/// caps a block at 384 tokens, so anything above that is safe — this used to
-/// be 256, which broke every image bigger than a thumbnail. (The C reference
-/// chunks at 4096 and never notices.)
-pub const DEFAULT_PREFILL_CHUNK: u32 = 512;
-
-/// Engine tuning options forwarded to the native ds4 engine, mirroring the
-/// engine-relevant fields of the C `agent_config.engine`. Zero/`None` values
-/// keep the engine defaults; the whole struct is ignored by `EchoEngine`.
-// The bools deliberately mirror the C options struct one-to-one.
-#[allow(clippy::struct_excessive_bools)]
+/// Directional steering requested for this run (`--dir-steering*`, or a
+/// profile's `steering` block). Zero/`None` values mean no steering; the
+/// whole struct is ignored by an engine that cannot steer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EngineTuning {
-    /// The model's companion GGUF, from `--mtp PATH`.
-    ///
-    /// One flag, two destinations, chosen by the family of the *main* model:
-    /// a `DeepSeek` run passes it as the engine's `mtp_path` (its `DSpark`
-    /// draft checkpoint), a Qwen run as `ple_path` (its required n-gram
-    /// sidecar). `Ds4Model::open` does the routing, because the engine cannot:
-    /// it detects the family while opening, and the path has to be in the
-    /// options struct before that.
-    pub mtp_path: Option<PathBuf>,
-    /// Whether [`EngineTuning::mtp_path`] came from the user naming it
-    /// (`--mtp-model PATH`) rather than from plank taking the selected
-    /// engine's `mtp` companion ([`crate::download::apply_companions`]).
-    ///
-    /// The distinction is what lets a failed open retry without the companion:
-    /// a file plank chose itself may be dropped when the checkpoint refuses it,
-    /// while one the user named must fail loudly instead of being silently
-    /// ignored.
-    pub mtp_path_explicit: bool,
-    /// The vision encoder for this run: the selected engine's `vision` role,
-    /// or `None` for an engine without one and for a bare `--model PATH`.
-    pub vision_path: Option<PathBuf>,
-    /// Draft tokens per MTP step from `--mtp-draft` (C default: 1).
-    pub mtp_draft_tokens: i32,
-    /// MTP acceptance margin from `--mtp-margin` (C default: 3.0).
-    pub mtp_margin: f32,
-    /// Speculative decoding. On by default; `--mtp-off` turns it off.
-    ///
-    /// One name, one meaning — "predict more than one token per step" — and a
-    /// different mechanism per family. A `DeepSeek` run speculates with its
-    /// `DSpark` draft checkpoint, taken from `--mtp` when given and otherwise
-    /// resolved from the selected engine's `mtp` role and downloaded if
-    /// absent; a run with no such companion (a bare `--model PATH`, or an
-    /// engine that declares none) has speculation turned off instead. A
-    /// Qwen run speculates with the MTP block embedded in its own main GGUF,
-    /// so it needs no companion for this at all — its `--mtp` path is the PLE
-    /// sidecar, which is required whether speculation is on or off.
-    ///
-    /// That asymmetry is why the flag governs speculation rather than the
-    /// companion file: `--mtp-off` has to stay harmless, and for Qwen
-    /// "no sidecar" means the model cannot load.
-    ///
-    /// `--mtp-confidence` and `--mtp-strict` also imply it, mirroring the C.
-    pub mtp: bool,
-    /// Load draft support but keep target-only decode, from `--mtp-strict`.
-    pub mtp_strict: bool,
-    /// Confidence-pruning threshold from `--mtp-confidence F`, `0..=1`.
-    ///
-    /// `None` leaves the engine's own default in force, which is
-    /// backend-dependent (Metal 0.6, CUDA/ROCm 0.7) and has changed with
-    /// tuning — so plank does not keep a copy of the number to go stale.
-    /// The engine is told explicitly whether the flag was set, because `0`
-    /// means "fixed five-token blocks", not "unset".
-    pub mtp_confidence: Option<f32>,
-    /// Prefill chunk size in tokens, fixed at [`DEFAULT_PREFILL_CHUNK`]. Chunked
-    /// so Ctrl-C is observed at chunk boundaries instead of only after the whole
-    /// prompt is prefilled. Not user-configurable (no CLI flag), and it must
-    /// stay above the 384-token `DeepSeek` image block cap — see the constant.
-    pub prefill_chunk: u32,
-    /// Quality mode from `--quality`.
-    pub quality: bool,
-    /// Touch all weights at load from `--warm-weights`.
-    pub warm_weights: bool,
-    /// Stream experts from SSD from `--ssd-streaming`.
-    pub ssd_streaming: bool,
-    /// Cold-cache SSD streaming from `--ssd-streaming-cold`.
-    pub ssd_streaming_cold: bool,
-    /// Expert-count cache bound from `--ssd-streaming-cache-experts N`.
-    pub ssd_streaming_cache_experts: u32,
-    /// Byte cache bound from `--ssd-streaming-cache-experts <N>GB`.
-    pub ssd_streaming_cache_bytes: u64,
-    /// Experts preloaded at startup from `--ssd-streaming-preload-experts`.
-    pub ssd_streaming_preload_experts: u32,
-    /// Pretend this much memory is already used, from `--simulate-used-memory`.
-    pub simulate_used_memory_bytes: u64,
     /// The named steering direction from `--dir-steering NAME` (or the
     /// selected engine's `steering.direction`), looked up for the model in
     /// `~/.plank/models/vectors.json`.
@@ -404,109 +313,17 @@ pub struct EngineTuning {
     /// Whether `--dir-steering-from` was given, so an engine entry's own
     /// `from` does not override the command line.
     pub dir_steering_from_explicit: bool,
-    /// `--gpu-vram auto|0|N[,N...]`: per-device VRAM budgets in GiB for the
-    /// ds4 engine's multi-GPU layer placement, as `ds4-agent` takes it
-    /// (`ffi::gpu_placement`). `0` runs on the CPU.
-    pub gpu_vram: Option<String>,
-    /// `--gpu-devices N[,N...]`: the CUDA devices that placement uses; alone
-    /// it implies `--gpu-vram auto`.
-    pub gpu_devices: Option<String>,
-}
-
-impl EngineTuning {
-    /// Whether `--gpu-vram` or `--gpu-devices` asked for multi-GPU placement.
-    #[must_use]
-    pub fn gpu_placement_requested(&self) -> bool {
-        self.gpu_vram.is_some() || self.gpu_devices.is_some()
-    }
-
-    /// The ds4 backend `--gpu-vram`/`--gpu-devices` imply, as `ds4-agent`
-    /// sets it: the CPU for `--gpu-vram 0`, else CUDA (a `ROCm` core opens as
-    /// CUDA too). `choice` is `--metal`/`--cuda`/`--cpu` or `engine.backend`;
-    /// `None` without placement, so the caller keeps its own default.
-    ///
-    /// # Errors
-    /// When `choice` names a different backend than the placement needs.
-    pub fn placement_backend(&self, choice: Option<Backend>) -> Result<Option<Backend>, String> {
-        if !self.gpu_placement_requested() {
-            return Ok(choice);
-        }
-        let implied = if self.gpu_vram.as_deref() == Some("0") {
-            Backend::Cpu
-        } else {
-            Backend::Cuda
-        };
-        match choice {
-            Some(b) if b != implied => Err(format!(
-                "--gpu-vram/--gpu-devices {} conflict with the {} backend",
-                if implied == Backend::Cpu {
-                    "0 runs on the CPU and so"
-                } else {
-                    "place layers on CUDA GPUs and so"
-                },
-                format!("{b:?}").to_lowercase()
-            )),
-            _ => Ok(Some(implied)),
-        }
-    }
-
-    /// The same tuning with a plank-chosen `DSpark` companion removed, when
-    /// there is one to remove.
-    ///
-    /// Used for the single retry after a model open that failed with a
-    /// companion attached: the C refuses to open a checkpoint at all when the
-    /// draft model does not match it (V4.1, and the Vision-Exp drafter against
-    /// the `0731` language checkpoint), so a run plank auto-paired must be able
-    /// to fall back to target-only decode instead of refusing to start.
-    ///
-    /// `None` when there is nothing to drop, and — deliberately — when the user
-    /// named the companion themselves: dropping that silently would hide a
-    /// mistyped `--mtp-model` behind a slower run.
-    #[must_use]
-    pub fn without_auto_companion(&self) -> Option<Self> {
-        if self.mtp_path.is_none() || self.mtp_path_explicit {
-            return None;
-        }
-        Some(Self {
-            mtp_path: None,
-            // Speculation needs the drafter; without it the DSpark runtime
-            // would be selected with no support model, which the C rejects
-            // outright ("--dspark requires --mtp-model FILE").
-            mtp: false,
-            mtp_strict: false,
-            ..self.clone()
-        })
-    }
 }
 
 impl Default for EngineTuning {
     fn default() -> Self {
         Self {
-            mtp_path: None,
-            mtp_path_explicit: false,
-            vision_path: None,
-            mtp_draft_tokens: 1,
-            mtp_margin: 3.0,
-            mtp: true,
-            mtp_strict: false,
-            mtp_confidence: None,
-            prefill_chunk: DEFAULT_PREFILL_CHUNK,
-            quality: false,
-            warm_weights: false,
-            ssd_streaming: false,
-            ssd_streaming_cold: false,
-            ssd_streaming_cache_experts: 0,
-            ssd_streaming_cache_bytes: 0,
-            ssd_streaming_preload_experts: 0,
-            simulate_used_memory_bytes: 0,
             dir_steering: None,
             dir_steering_file: None,
             dir_steering_attn: 0.0,
             dir_steering_ffn: 0.0,
             dir_steering_from_user: true,
             dir_steering_from_explicit: false,
-            gpu_vram: None,
-            gpu_devices: None,
         }
     }
 }
@@ -734,28 +551,9 @@ Options:
       --cpu                use the CPU backend
       --power N            GPU power cap percent (1..100)
       --mtp                multi-token prediction, i.e. speculative decoding
-                           (on by default; defaults --temp to 0 unless --temp
-                           is given), using the engine's mtp companion;
-                           --mtp-model overrides it
+                           with the engine's mtp companion (on by default;
+                           defaults --temp to 0 unless --temp is given)
       --mtp-off            disable speculative decoding (target-only decode)
-      --mtp-model PATH     a GGUF that overrides the engine's mtp companion
-      --mtp-draft N        draft tokens per MTP step (default 1)
-      --mtp-margin F       MTP acceptance margin (default 3.0)
-      --mtp-confidence F   confidence pruning threshold 0..1
-                           (engine default: Metal 0.6, CUDA/ROCm 0.7; 0 = fixed blocks)
-      --mtp-strict         load draft support but keep target-only decode
-      --quality            enable quality mode
-      --warm-weights       touch all weights at load
-      --ssd-streaming      stream experts from SSD instead of loading resident
-                           (automatic when the model cannot fit in RAM)
-      --ssd-streaming-cold          assume a cold SSD cache
-      --ssd-streaming-cache-experts N|<N>GB   bound the expert cache
-      --ssd-streaming-preload-experts N       preload N experts at startup
-      --simulate-used-memory <N>GB  pretend N GiB of memory is already used
-      --gpu-vram auto|0|N[,N...]    ds4 on CUDA/ROCm: place layers across GPUs
-                                    with these per-device budgets in GiB, or
-                                    the free VRAM (auto); 0 = the CPU
-      --gpu-devices N[,N...]        GPUs used by that placement (implies auto)
       --dir-steering NAME           steer along direction NAME, stored for this
                                     model in ~/.plank/models/vectors.json
                                     (`pt vectorize -n NAME`); positive scales
@@ -974,37 +772,6 @@ pub fn parse_float_range(s: &str, opt: &str, min: f32, max: f32) -> Result<f32, 
         .ok()
         .filter(|v| v.is_finite() && *v >= min && *v <= max)
         .ok_or_else(|| format!("invalid value for {opt}: {s}"))
-}
-
-/// Parses a positive GiB size like `64` or `64GB` into bytes, mirroring
-/// `ds4_parse_gib_arg`: digits with an optional case-insensitive `gb` suffix.
-#[must_use]
-pub fn parse_gib_arg(s: &str) -> Option<u64> {
-    let digits = s
-        .strip_suffix("gb")
-        .or_else(|| s.strip_suffix("GB"))
-        .or_else(|| s.strip_suffix("Gb"))
-        .or_else(|| s.strip_suffix("gB"))
-        .unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let v = digits.parse::<u64>().ok().filter(|v| *v != 0)?;
-    v.checked_mul(1024 * 1024 * 1024)
-}
-
-/// Parses `--ssd-streaming-cache-experts`: a positive expert count, or a
-/// `<N>GB` byte bound. Mirrors `ds4_parse_streaming_cache_experts_arg`;
-/// exactly one of the returned pair is nonzero.
-#[must_use]
-pub fn parse_streaming_cache_experts_arg(s: &str) -> Option<(u32, u64)> {
-    if s.len() > 2 && s[s.len() - 2..].eq_ignore_ascii_case("gb") {
-        return parse_gib_arg(s).map(|bytes| (0, bytes));
-    }
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<u32>().ok().filter(|v| *v != 0).map(|v| (v, 0))
 }
 
 /// Parses a power percentage in `1..=100`; returns `None` when invalid.
@@ -1571,33 +1338,6 @@ fn parse_engine_option(
     steering_scale_set: &mut bool,
 ) -> Result<(), String> {
     match arg {
-        "--mtp-model" => {
-            e.mtp_path = Some(PathBuf::from(v));
-            e.mtp_path_explicit = true;
-        }
-        "--mtp-draft" => e.mtp_draft_tokens = parse_int(v, arg)?,
-        "--mtp-margin" => e.mtp_margin = parse_float_range(v, arg, 0.0, 1000.0)?,
-        // The C turns DSpark on for any of its three flags, so the threshold
-        // flag alone is enough to select the DSpark runtime.
-        "--mtp-confidence" => {
-            e.mtp = true;
-            e.mtp_confidence = Some(parse_float_range(v, arg, 0.0, 1.0)?);
-        }
-        "--ssd-streaming-cache-experts" => {
-            let (experts, bytes) = parse_streaming_cache_experts_arg(v)
-                .ok_or_else(|| format!("{arg} must be a positive count or <number>GB: {v}"))?;
-            e.ssd_streaming_cache_experts = experts;
-            e.ssd_streaming_cache_bytes = bytes;
-        }
-        "--ssd-streaming-preload-experts" => {
-            e.ssd_streaming_preload_experts = u32::try_from(parse_int(v, arg)?).unwrap_or(0);
-        }
-        "--simulate-used-memory" => {
-            e.simulate_used_memory_bytes = parse_gib_arg(v)
-                .ok_or_else(|| format!("{arg} must be a positive GiB value, e.g. 64GB: {v}"))?;
-        }
-        "--gpu-vram" => e.gpu_vram = Some(v.to_string()),
-        "--gpu-devices" => e.gpu_devices = Some(v.to_string()),
         "--dir-steering" => {
             if v.trim().is_empty() {
                 return Err("--dir-steering needs a direction name".to_string());
@@ -1911,27 +1651,10 @@ pub fn parse_options_with(
                 c.btw.suspend = false;
                 c.cli_set("safety.btwSuspend");
             }
-            "--quality" => c.engine.quality = true,
-            "--warm-weights" => c.engine.warm_weights = true,
-            "--ssd-streaming" => c.engine.ssd_streaming = true,
-            "--ssd-streaming-cold" => c.engine.ssd_streaming_cold = true,
             "--qwen" => return Err("`--qwen` was retired; use `--model qwen`".to_string()),
-            "--mtp" => c.engine.mtp = true,
-            "--mtp-off" => c.engine.mtp = false,
-            "--mtp-strict" => {
-                c.engine.mtp = true;
-                c.engine.mtp_strict = true;
-            }
-            "--mtp-model"
-            | "--mtp-draft"
-            | "--mtp-margin"
-            | "--mtp-confidence"
-            | "--ssd-streaming-cache-experts"
-            | "--ssd-streaming-preload-experts"
-            | "--simulate-used-memory"
-            | "--gpu-vram"
-            | "--gpu-devices"
-            | "--dir-steering"
+            "--mtp" => c.generation.mtp = true,
+            "--mtp-off" => c.generation.mtp = false,
+            "--dir-steering"
             | "--dir-steering-file"
             | "--dir-steering-ffn"
             | "--dir-steering-from"
@@ -1977,8 +1700,8 @@ pub fn parse_options_with(
 /// [`finalize`] pins the temperature to 0 whenever `--mtp` is on, because the
 /// engine's draft gate only opens at 0 — but it runs during argument parsing,
 /// before the model family is known, and speculation can still fall away at
-/// model-open time: `DSpark` is implemented for `DeepSeek` V4 alone, and an
-/// auto-paired companion a checkpoint refuses is dropped on the retry. Left
+/// model-open time: only an engine with a drafter (Inkling with its `DSpark`
+/// companion) speculates, and every other family samples plainly. Left
 /// alone, such a run samples greedily as a side effect of a feature that is
 /// not running.
 ///
@@ -2016,18 +1739,14 @@ fn finalize(c: &mut AgentConfig, steering_scale_set: bool, temp_set: bool) -> Re
         }
         c.engine.dir_steering_from_user = false;
     }
-    // Speculative decoding only engages at temperature 0 (see `ds4engine`'s
-    // draft gate), so DSpark defaults the temperature to 0. Done here rather
+    // Speculative decoding only engages at temperature 0 (see
+    // `nativeengine`'s draft gate), so DSpark defaults the temperature to 0. Done here rather
     // than at the flag because `--temp` may follow it; an explicit `--temp` in
     // either order still wins. `--mtp-off` leaves the 0.6 default in force.
     c.temp_explicit = temp_set;
-    if c.engine.mtp && !temp_set {
+    if c.generation.mtp && !temp_set {
         c.generation.temperature = 0.0;
     }
-    // The runtime switch `/mtp` flips starts where the flag left it, so a
-    // run started with `--mtp-off` shows the thermometer from the first
-    // frame rather than claiming speculation it was told not to do.
-    c.generation.mtp = c.engine.mtp;
     // The same context floor `/think max` enforces, applied to `--think-max`.
     // Checked here rather than at the flag because `--ctx` may follow it.
     if c.generation.think_mode == ThinkMode::Max
@@ -2926,76 +2645,14 @@ mod tests {
         assert!(err.contains("invalid value for --temp"));
     }
 
-    /// `--mtp-model` marks the companion as the user's own choice, which is
-    /// what stops a failed open from silently dropping it.
-    #[test]
-    fn an_explicit_mtp_model_is_marked_as_the_users_choice() {
-        let c = parse_options(&args(&["--mtp-model", "/d.gguf"])).unwrap();
-        assert_eq!(c.engine.mtp_path, Some(PathBuf::from("/d.gguf")));
-        assert!(c.engine.mtp_path_explicit);
-        assert!(
-            c.engine.without_auto_companion().is_none(),
-            "a user-named companion must never be dropped"
-        );
-        // Nothing else sets the flag.
-        let c = parse_options(&args(&["--mtp"])).unwrap();
-        assert!(!c.engine.mtp_path_explicit);
-    }
-
-    /// The retry's decision: drop a plank-chosen companion (and with it the
-    /// `DSpark` runtime, which the C rejects with no support model), keep every
-    /// other knob, and report nothing to drop when there is no companion.
-    #[test]
-    fn the_companion_fallback_drops_only_a_plank_chosen_drafter() {
-        let auto = EngineTuning {
-            mtp: true,
-            mtp_strict: true,
-            mtp_path: Some(PathBuf::from("/auto/dspark.gguf")),
-            mtp_path_explicit: false,
-            ssd_streaming: true,
-            ..EngineTuning::default()
-        };
-        let solo = auto.without_auto_companion().expect("auto is droppable");
-        assert_eq!(solo.mtp_path, None);
-        assert!(!solo.mtp);
-        assert!(!solo.mtp_strict);
-        assert!(solo.ssd_streaming, "unrelated tuning is preserved");
-        // Nothing to drop: no companion at all.
-        assert!(EngineTuning::default().without_auto_companion().is_none());
-        // And the retry is not offered twice: the fallback has no companion.
-        assert!(solo.without_auto_companion().is_none());
-    }
-
     #[test]
     fn mtp_flags_select_the_runtime() {
         let c = parse_options(&args(&["--mtp"])).unwrap();
-        assert!(c.engine.mtp);
-        assert!(!c.engine.mtp_strict);
-        // Left unset, so the engine keeps its own default rather than 0.
-        assert_eq!(c.engine.mtp_confidence, None);
-
-        // Either of the other two flags implies --mtp, like the C CLI.
-        let c = parse_options(&args(&["--mtp-strict"])).unwrap();
-        assert!(c.engine.mtp);
-        assert!(c.engine.mtp_strict);
-
-        let c = parse_options(&args(&["--mtp-confidence", "0.35"])).unwrap();
-        assert!(c.engine.mtp);
-        assert!((c.engine.mtp_confidence.unwrap() - 0.35).abs() < 1e-6);
-    }
-
-    #[test]
-    fn mtp_confidence_zero_is_set_not_absent() {
-        // 0 means "fixed draft length", which is why the C carries a separate
-        // `_set` bool; it must not be confused with the flag being omitted.
-        let c = parse_options(&args(&["--mtp-confidence", "0"])).unwrap();
-        assert_eq!(c.engine.mtp_confidence, Some(0.0));
-    }
-
-    #[test]
-    fn mtp_confidence_is_bounded_to_a_probability() {
-        let err = parse_options(&args(&["--mtp-confidence", "1.5"])).unwrap_err();
-        assert!(err.contains("--mtp-confidence"));
+        assert!(c.generation.mtp);
+        let c = parse_options(&args(&["--mtp-off"])).unwrap();
+        assert!(!c.generation.mtp);
+        let c = parse_options(&args(&["--mtp-off", "--mtp"])).unwrap();
+        assert!(c.generation.mtp, "the last flag wins");
     }
 
     #[test]
@@ -3004,10 +2661,7 @@ mod tests {
         let c = parse_options(&args(&[])).unwrap();
         assert!((c.generation.temperature - 0.0).abs() < 1e-6);
 
-        // The implying flags carry the same default.
-        let c = parse_options(&args(&["--mtp-strict"])).unwrap();
-        assert!((c.generation.temperature - 0.0).abs() < 1e-6);
-        let c = parse_options(&args(&["--mtp-confidence", "0.3"])).unwrap();
+        let c = parse_options(&args(&["--mtp"])).unwrap();
         assert!((c.generation.temperature - 0.0).abs() < 1e-6);
     }
 
@@ -3016,7 +2670,7 @@ mod tests {
         // `--mtp` (the default) pinned 0 during parsing; the model then turns
         // out to have no DSpark drafter, so the pin has nothing left to serve.
         let c = parse_options(&[]).unwrap();
-        assert!(c.engine.mtp && !c.temp_explicit);
+        assert!(c.generation.mtp && !c.temp_explicit);
         assert!((c.generation.temperature - 0.0).abs() < 1e-6);
         let restored = temperature_without_speculation(&c.generation, c.temp_explicit, false);
         let default = GenerationOptions::default().temperature;
@@ -3052,7 +2706,7 @@ mod tests {
         // --mtp-off turns speculation off, so the 0.6 temperature default
         // stays in force rather than being forced to 0.
         let c = parse_options(&args(&["--mtp-off"])).unwrap();
-        assert!(!c.engine.mtp);
+        assert!(!c.generation.mtp);
         assert!((c.generation.temperature - 0.6).abs() < 1e-6);
     }
 
@@ -3070,46 +2724,13 @@ mod tests {
     #[test]
     fn mtp_is_on_by_default() {
         let c = parse_options(&args(&[])).unwrap();
-        assert!(c.engine.mtp);
-        assert!(!c.engine.mtp_strict);
-        assert_eq!(c.engine.mtp_confidence, None);
+        assert!(c.generation.mtp);
     }
 
     #[test]
     fn unknown_option_errors() {
         let err = parse_options(&args(&["--bogus"])).unwrap_err();
         assert!(err.contains("unknown option: --bogus"));
-    }
-
-    #[test]
-    fn engine_tuning_flags() {
-        let c = parse_options(&args(&[
-            "--mtp-model",
-            "draft.gguf",
-            "--mtp-draft",
-            "2",
-            "--mtp-margin",
-            "5.5",
-            "--quality",
-            "--warm-weights",
-            "--ssd-streaming",
-            "--ssd-streaming-cold",
-            "--ssd-streaming-preload-experts",
-            "8",
-            "--simulate-used-memory",
-            "64GB",
-        ]))
-        .unwrap();
-        assert_eq!(c.engine.mtp_path, Some(PathBuf::from("draft.gguf")));
-        assert_eq!(c.engine.mtp_draft_tokens, 2);
-        assert!((c.engine.mtp_margin - 5.5).abs() < 1e-6);
-        assert_eq!(c.engine.prefill_chunk, DEFAULT_PREFILL_CHUNK);
-        assert!(c.engine.quality);
-        assert!(c.engine.warm_weights);
-        assert!(c.engine.ssd_streaming);
-        assert!(c.engine.ssd_streaming_cold);
-        assert_eq!(c.engine.ssd_streaming_preload_experts, 8);
-        assert_eq!(c.engine.simulate_used_memory_bytes, 64 << 30);
     }
 
     #[test]
@@ -3143,37 +2764,44 @@ mod tests {
         assert_eq!(c.model_spec.as_deref(), Some("qwen"));
     }
 
-    #[test]
-    fn mtp_model_flag_sets_the_companion_path() {
-        let c = parse_options(&args(&["--mtp-model", "ple.gguf"])).unwrap();
-        assert_eq!(c.engine.mtp_path, Some(PathBuf::from("ple.gguf")));
-        assert!(c.model_spec.is_none());
-        assert!(c.engine.mtp, "speculation is still on by default");
-    }
-
-    /// Bare `--mtp` is the speculation toggle, not the path — the same split
-    /// the C makes between `--mtp` and `--mtp-model`. If these ever merged
-    /// again, `--mtp x.gguf` would silently parse the path as a prompt.
+    /// Bare `--mtp` is the speculation toggle and takes no path, so
+    /// `--mtp x.gguf` is refused rather than reading the path as a value.
     #[test]
     fn bare_mtp_toggles_speculation_without_taking_a_path() {
-        let c = parse_options(&args(&["--mtp"])).unwrap();
-        assert!(c.engine.mtp);
-        assert!(c.engine.mtp_path.is_none());
-        let off = parse_options(&args(&["--mtp-off"])).unwrap();
-        assert!(!off.engine.mtp);
+        let err = parse_options(&args(&["--mtp", "x.gguf"])).unwrap_err();
+        assert!(err.contains("unknown option: x.gguf"), "{err}");
     }
 
     #[test]
-    fn the_companion_path_defaults_to_unset() {
-        assert!(parse_options(&[]).unwrap().engine.mtp_path.is_none());
-    }
-
-    #[test]
-    fn engine_tuning_defaults_mirror_c() {
+    fn engine_tuning_defaults_to_no_steering() {
         let c = parse_options(&[]).unwrap();
-        assert_eq!(c.engine.mtp_draft_tokens, 1);
-        assert!((c.engine.mtp_margin - 3.0).abs() < 1e-6);
         assert_eq!(c.engine, EngineTuning::default());
+    }
+
+    /// The C engine's tuning flags went with it. They are refused as unknown
+    /// rather than accepted and ignored, so a script that still passes one
+    /// learns that it no longer does anything.
+    #[test]
+    fn the_c_engine_tuning_flags_are_unknown() {
+        for flag in [
+            "--mtp-model",
+            "--mtp-draft",
+            "--mtp-margin",
+            "--mtp-confidence",
+            "--mtp-strict",
+            "--quality",
+            "--warm-weights",
+            "--ssd-streaming",
+            "--ssd-streaming-cold",
+            "--ssd-streaming-cache-experts",
+            "--ssd-streaming-preload-experts",
+            "--simulate-used-memory",
+            "--gpu-vram",
+            "--gpu-devices",
+        ] {
+            let err = parse_options(&args(&[flag, "1"])).unwrap_err();
+            assert_eq!(err, format!("unknown option: {flag}"));
+        }
     }
 
     #[test]
@@ -3216,57 +2844,6 @@ mod tests {
         assert!(err.contains("vectors.json"), "{err}");
         let err = parse_options(&args(&["--dir-steering", " "])).unwrap_err();
         assert!(err.contains("direction name"), "{err}");
-    }
-
-    #[test]
-    fn gpu_vram_and_devices_are_kept_for_the_c_parser() {
-        let c = parse_options(&args(&["--gpu-vram", "40,12", "--gpu-devices", "1,0"])).unwrap();
-        assert_eq!(c.engine.gpu_vram.as_deref(), Some("40,12"));
-        assert_eq!(c.engine.gpu_devices.as_deref(), Some("1,0"));
-        assert!(c.engine.gpu_placement_requested());
-        assert!(!parse_options(&[]).unwrap().engine.gpu_placement_requested());
-    }
-
-    #[test]
-    fn gpu_placement_implies_cuda_or_the_cpu_and_refuses_another_backend() {
-        let auto = parse_options(&args(&["--gpu-vram", "auto"]))
-            .unwrap()
-            .engine;
-        assert_eq!(auto.placement_backend(None), Ok(Some(Backend::Cuda)));
-        assert_eq!(
-            auto.placement_backend(Some(Backend::Cuda)),
-            Ok(Some(Backend::Cuda))
-        );
-        let err = auto.placement_backend(Some(Backend::Cpu)).unwrap_err();
-        assert!(err.contains("conflict with the cpu backend"), "{err}");
-        let zero = parse_options(&args(&["--gpu-vram", "0"])).unwrap().engine;
-        assert_eq!(zero.placement_backend(None), Ok(Some(Backend::Cpu)));
-        assert!(zero.placement_backend(Some(Backend::Metal)).is_err());
-        let none = EngineTuning::default();
-        assert_eq!(
-            none.placement_backend(Some(Backend::Metal)),
-            Ok(Some(Backend::Metal))
-        );
-        assert_eq!(none.placement_backend(None), Ok(None));
-    }
-
-    #[test]
-    fn gib_and_cache_experts_args() {
-        assert_eq!(parse_gib_arg("64"), Some(64 << 30));
-        assert_eq!(parse_gib_arg("64GB"), Some(64 << 30));
-        assert_eq!(parse_gib_arg("64gb"), Some(64 << 30));
-        assert_eq!(parse_gib_arg("0"), None);
-        assert_eq!(parse_gib_arg(""), None);
-        assert_eq!(parse_gib_arg("GB"), None);
-        assert_eq!(parse_gib_arg("6x4"), None);
-        assert_eq!(parse_streaming_cache_experts_arg("16"), Some((16, 0)));
-        assert_eq!(parse_streaming_cache_experts_arg("4GB"), Some((0, 4 << 30)));
-        assert_eq!(parse_streaming_cache_experts_arg("0"), None);
-        assert_eq!(parse_streaming_cache_experts_arg("x"), None);
-        let err = parse_options(&args(&["--ssd-streaming-cache-experts", "no"])).unwrap_err();
-        assert!(err.contains("positive count or <number>GB"));
-        let err = parse_options(&args(&["--simulate-used-memory", "no"])).unwrap_err();
-        assert!(err.contains("positive GiB value"));
     }
 
     #[test]
