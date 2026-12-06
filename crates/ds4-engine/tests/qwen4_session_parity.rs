@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 use ds4_engine::qwen4::forward::{Forward, NoHooks, RefState};
 use ds4_engine::qwen4::model::Model;
 use ds4_engine::qwen4::pool::Pool;
+use ds4_engine::qwen4::session::{CpuStepper, Stepper};
 use ds4_engine::qwen4::state::State;
 use qwen4_common::{fixture, q4k_path};
 use serde_json::Value;
@@ -92,4 +93,35 @@ fn token_session_matches_ref_state_before_attention() {
     assert_eq!(st.ple, rs.ple);
     assert_eq!(st.pos3, rs.pos3);
     println!("16 positions: layers 0..{first_attn} bit-identical to RefState");
+}
+
+#[test]
+fn cpu_stepper_checkpoint_restores_bits() {
+    let Some(m) = model("cpu_stepper_checkpoint_restores_bits") else {
+        return;
+    };
+    let ids = case_ids("chat");
+    let mut s = CpuStepper::new(Arc::clone(&m), Arc::clone(pool()), None, 64);
+    s.forward(&ids[..8], false).expect("span 1");
+    let c = s.save_ckpt().expect("checkpoint");
+    assert_eq!(CpuStepper::ckpt_depth(&c), 8);
+    assert_eq!(s.ckpt_bytes(), c.bytes());
+    let first = s
+        .forward(&ids[8..20], true)
+        .expect("span 2")
+        .expect("logits");
+    s.restore_ckpt(&c).expect("restore");
+    assert_eq!(s.len(), 8);
+    let again = s
+        .forward(&ids[8..20], true)
+        .expect("replay")
+        .expect("logits");
+    assert!(
+        first
+            .iter()
+            .zip(&again)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "logits after restore differ"
+    );
+    println!("checkpoint at 8 restored: logits at 19 bit-identical");
 }
