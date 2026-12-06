@@ -288,3 +288,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
+
+# The pure-Rust ds4 engine runs a full 40-layer forward pass in its logits
+# parity test (when the model is present); unoptimized that takes tens of
+# minutes, optimized about 30 seconds. Nothing else depends on it yet.
+[profile.dev.package.ds4-engine]
+opt-level = 3
