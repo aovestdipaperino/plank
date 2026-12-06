@@ -11,8 +11,8 @@
 //! the result is bit-identical whatever the thread count or split. A worker
 //! panic surfaces as a panic on the caller, never as missing rows.
 
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use crate::qwen4::model::WeightRows;
@@ -23,10 +23,21 @@ type Job = Box<dyn FnOnce() + Send>;
 /// caller: dispatch would cost more than the work.
 const INLINE_WEIGHTS: usize = 65_536;
 
-/// Persistent workers.
+/// At most this many row ranges per worker in one matvec. Ranges are taken
+/// from one shared queue, so faster cores take more of them (performance
+/// and efficiency cores differ about twofold).
+const RANGES_PER_WORKER: usize = 4;
+
+/// One range per this many weights, at least one range: a range costs a
+/// dispatch, so a small matvec gets fewer ranges than there are workers
+/// (measured on the Qwen4 decode: a fixed 4 ranges per worker on every
+/// matvec was about 25% slower than this rule).
+const RANGE_WEIGHTS: usize = 1 << 16;
+
+/// Persistent workers fed by one shared queue.
 #[derive(Debug)]
 pub struct Pool {
-    senders: Vec<Sender<Job>>,
+    queue: Option<Sender<Job>>,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -58,38 +69,52 @@ impl Pool {
         } else {
             threads
         };
-        let mut senders = Vec::with_capacity(n);
+        let (tx, rx): (Sender<Job>, Receiver<Job>) = mpsc::channel();
+        let rx = Arc::new(Mutex::new(rx));
         let mut handles = Vec::with_capacity(n);
         for i in 0..n {
-            let (tx, rx): (Sender<Job>, Receiver<Job>) = mpsc::channel();
+            let rx = Arc::clone(&rx);
             let h = std::thread::Builder::new()
                 .name(format!("qwen4-pool-{i}"))
                 .spawn(move || {
-                    while let Ok(job) = rx.recv() {
-                        job();
+                    loop {
+                        // The lock is held only to take a job, never while
+                        // running it.
+                        let job = match rx.lock() {
+                            Ok(q) => q.recv(),
+                            Err(_) => return,
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => return,
+                        }
                     }
                 })
                 .expect("spawn a qwen4 pool worker");
-            senders.push(tx);
             handles.push(h);
         }
-        Self { senders, handles }
+        Self {
+            queue: Some(tx),
+            handles,
+        }
     }
 
     /// Worker count.
     #[must_use]
     pub fn threads(&self) -> usize {
-        self.senders.len()
+        self.handles.len()
     }
 
-    fn send(&self, worker: usize, job: Job, what: &str) {
-        self.senders[worker % self.senders.len()]
+    fn send(&self, job: Job, what: &str) {
+        self.queue
+            .as_ref()
+            .expect("the queue lives as long as the pool")
             .send(job)
-            .unwrap_or_else(|_| panic!("qwen4 pool: a worker died before a {what} job"));
+            .unwrap_or_else(|_| panic!("qwen4 pool: every worker died before a {what} job"));
     }
 
-    /// `out[r] = w.dot(r, x)` for every row; contiguous row ranges per
-    /// worker.
+    /// `out[r] = w.dot(r, x)` for every row, in contiguous row ranges
+    /// taken by the workers from the shared queue.
     ///
     /// # Panics
     /// If `out` is shorter than `w.rows`, or a worker panics.
@@ -112,7 +137,6 @@ impl Pool {
         let threads = self.threads();
         let (tx, rx) = mpsc::channel::<RowsDone>();
         let mut pending = 0usize;
-        let mut worker = 0usize;
         for (j, job) in jobs.iter().enumerate() {
             let rows = job.w.rows;
             assert!(
@@ -124,18 +148,17 @@ impl Pool {
                 continue;
             }
             let x: Arc<[f32]> = job.x.into();
-            let chunk = rows.div_ceil(threads);
+            let ranges = (rows * job.w.cols / RANGE_WEIGHTS).clamp(1, threads * RANGES_PER_WORKER);
+            let chunk = rows.div_ceil(ranges);
             for start in (0..rows).step_by(chunk) {
                 let end = (start + chunk).min(rows);
                 let (w, x, tx) = (job.w.clone(), Arc::clone(&x), tx.clone());
                 self.send(
-                    worker,
                     Box::new(move || {
                         let _ = tx.send((j, start, dot_rows(&w, &x, start, end)));
                     }),
                     "matvec",
                 );
-                worker += 1;
                 pending += 1;
             }
         }
@@ -155,7 +178,9 @@ impl Pool {
     }
 
     /// Runs `f(i)` for `i` in `0..n` on the workers and returns the results
-    /// in index order (independent heads).
+    /// in index order (independent heads). Every clone of `f` is dropped
+    /// before `map` returns, so state moved into `f` behind an `Arc` can be
+    /// taken back with `Arc::try_unwrap`.
     ///
     /// # Panics
     /// If a worker panics.
@@ -171,9 +196,14 @@ impl Pool {
         for i in 0..n {
             let (f, tx) = (Arc::clone(&f), tx.clone());
             self.send(
-                i,
                 Box::new(move || {
-                    let _ = tx.send((i, f(i)));
+                    let v = f(i);
+                    // Released before answering, so a caller that gets every
+                    // answer knows no worker still holds `f` (or what it
+                    // captured) and can take its state back by
+                    // `Arc::try_unwrap`.
+                    drop(f);
+                    let _ = tx.send((i, v));
                 }),
                 "map",
             );
@@ -192,7 +222,8 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.senders.clear();
+        // Closing the queue ends every worker's loop.
+        self.queue = None;
         for h in self.handles.drain(..) {
             // A worker that panicked already reported it to its caller.
             let _ = h.join();
@@ -353,6 +384,28 @@ mod tests {
     }
 
     #[test]
+    fn map_releases_every_clone_of_f_before_returning() {
+        // Callers move shared state into `f` and take it back with
+        // `Arc::try_unwrap` once `map` returns, so no worker may still hold
+        // a clone of `f` (and of what it captured) at that point.
+        let p = Pool::new(6);
+        for round in 0..300 {
+            let data = Arc::new(vec![round; 64]);
+            let f = {
+                let data = Arc::clone(&data);
+                Arc::new(move |i: usize| data[i % 64] + i)
+            };
+            let v = p.map(12, f);
+            assert_eq!(v.len(), 12);
+            assert_eq!(
+                Arc::strong_count(&data),
+                1,
+                "round {round}: a worker still holds f"
+            );
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "map worker panicked")]
     fn a_worker_panic_reaches_the_caller() {
         let p = Pool::new(2);
@@ -378,9 +431,9 @@ mod tests {
     fn drop_joins_every_worker() {
         let count = Arc::new(AtomicUsize::new(0));
         let p = Pool::new(3);
-        for i in 0..6 {
+        for _ in 0..6 {
             let c = Counted(Arc::clone(&count));
-            p.send(i, Box::new(move || drop(c)), "test");
+            p.send(Box::new(move || drop(c)), "test");
         }
         drop(p);
         assert_eq!(count.load(Ordering::SeqCst), 6);

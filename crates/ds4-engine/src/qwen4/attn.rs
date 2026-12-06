@@ -291,11 +291,14 @@ pub fn step(
         eps,
         cfg.idx_top_k,
     );
+    // The cache moves into the shared head state for the map and comes
+    // back afterwards: `map` releases every clone of its closure before it
+    // returns, so the unwrap finds the only reference and nothing is copied.
     let heads = Arc::new(Heads {
         q,
         gate,
-        k: cache.k.clone(),
-        v: cache.v.clone(),
+        k: std::mem::take(&mut cache.k),
+        v: std::mem::take(&mut cache.v),
         sel,
         group: n_head / n_kv,
         dim,
@@ -305,7 +308,16 @@ pub fn step(
         let heads = Arc::clone(&heads);
         Arc::new(move |h| heads.run(h))
     });
-    drop(heads);
+    match Arc::try_unwrap(heads) {
+        Ok(h) => {
+            cache.k = h.k;
+            cache.v = h.v;
+        }
+        Err(h) => {
+            cache.k.clone_from(&h.k);
+            cache.v.clone_from(&h.v);
+        }
+    }
     let mut o = vec![0.0f32; q_dim];
     for (h, oh) in done.into_iter().enumerate() {
         o[h * dim..(h + 1) * dim].copy_from_slice(&oh);

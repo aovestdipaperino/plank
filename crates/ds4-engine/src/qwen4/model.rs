@@ -637,13 +637,18 @@ impl Model {
     }
 
     /// Loads every trunk tensor and expert slice, and the output head and
-    /// output mix: F32 tensors as values ([`Model::f32s`]), the rest as rows.
-    /// `token_embd` and the n-gram table stay on disk.
+    /// output mix, each the way the forward pass reads it: F32 tensors as
+    /// values ([`Model::f32s`]), except the two F32 matrices the `MoE` runs
+    /// through matvecs (the router and the shared-expert gate input), which
+    /// load as rows like every other matrix. `token_embd` and the n-gram
+    /// table stay on disk.
     ///
     /// # Errors
     /// `Error::Io` when a read fails.
     pub fn preload(&self) -> Result<()> {
         let mut tensors: Vec<&TensorRef> = vec![&self.output];
+        // F32 matrices read through `rows` (matvecs), not `f32s`.
+        let mut matrices: Vec<&TensorRef> = Vec::new();
         push_hc(&mut tensors, &self.output_hc);
         for l in &self.layers {
             push_hc(&mut tensors, &l.hc_attn);
@@ -676,13 +681,11 @@ impl Model {
                 ]);
             }
             let f = &l.ffn;
-            tensors.extend([
-                &f.router,
-                &f.shexp_gate_inp,
-                &f.gate_shexp,
-                &f.up_shexp,
-                &f.down_shexp,
-            ]);
+            tensors.extend([&f.gate_shexp, &f.up_shexp, &f.down_shexp]);
+            matrices.extend([&f.router, &f.shexp_gate_inp]);
+        }
+        for t in matrices {
+            self.rows(t)?;
         }
         for t in tensors {
             if t.ty == WType::F32 {
@@ -1122,6 +1125,27 @@ mod tests {
         let gib = f64::from(u32::try_from(m.resident_bytes() >> 20).unwrap()) / 1024.0;
         println!("preload: {gib:.2} GiB in {:.1?}", t.elapsed());
         assert!((19.0..22.0).contains(&gib), "{gib} GiB");
+        // Everything the forward pass reads is already resident, each
+        // tensor once: a token (an attention layer and the PLE included)
+        // loads nothing more.
+        let before = m.resident_bytes();
+        let pool = crate::qwen4::pool::Pool::new(0);
+        let fwd = crate::qwen4::forward::Forward::new(&m, &pool, None);
+        let mut st = crate::qwen4::forward::RefState::new(m.config());
+        let mut logits = vec![0.0f32; m.config().n_vocab];
+        fwd.token(
+            &mut st,
+            9419,
+            Some(&mut logits),
+            None,
+            &mut crate::qwen4::forward::NoHooks,
+        )
+        .unwrap();
+        assert_eq!(
+            m.resident_bytes(),
+            before,
+            "a token after preload loaded more weights"
+        );
     }
 
     #[test]

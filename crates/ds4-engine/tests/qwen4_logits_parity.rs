@@ -271,3 +271,38 @@ fn q8_logits_match_the_c() {
         );
     }
 }
+
+#[test]
+fn threads_do_not_change_logits() {
+    // The Task 14 hard gate: the chat case on a 1-thread pool gives the
+    // same logit bits, at every position, as the default pool.
+    let Some(runs) = q4k_runs() else {
+        println!("threads_do_not_change_logits: Q4K GGUF absent, skipped");
+        return;
+    };
+    let m = shared_model(&q4k_path().expect("q4k"));
+    let case = logits_fixture()["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .find(|c| c["name"] == "chat" && c["file"] == "Q4K")
+        .expect("the Q4K chat case");
+    let one = Pool::new(1);
+    let t0 = std::time::Instant::now();
+    let single = run(m, &one, &tokens_of(case), false);
+    let many = &runs["chat"].logits;
+    assert_eq!(single.logits.len(), many.len());
+    for (pos, (a, b)) in single.logits.iter().zip(many).enumerate() {
+        assert!(
+            a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+            "chat pos {pos}: logits at 1 and {} threads differ",
+            pool().threads()
+        );
+    }
+    println!(
+        "chat: {} positions bit-identical at 1 thread ({:.1} s) and {} threads",
+        many.len(),
+        t0.elapsed().as_secs_f64(),
+        pool().threads()
+    );
+}

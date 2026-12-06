@@ -179,7 +179,7 @@ pub fn step(
         a: m.f32s(&weights.a)?,
         dt: m.f32s(&weights.dt_bias)?,
         norm: m.f32s(&weights.norm)?,
-        s: st.s.clone(),
+        s: std::mem::take(&mut st.s),
         n_k,
         dim,
         eps: cfg.rms_eps,
@@ -188,9 +188,14 @@ pub fn step(
         let heads = Arc::clone(&heads);
         Arc::new(move |head| heads.run(head))
     });
-    // A worker may still hold its clone of `heads` for a moment after it
-    // answered, so the old state is copied in rather than moved back out.
-    drop(heads);
+    // The state moved into the shared head state for the map; `map`
+    // releases every clone of its closure before it returns, so the unwrap
+    // finds the only reference and takes the buffer back without a copy.
+    // Each head's new slice is then written over its old one.
+    st.s = match Arc::try_unwrap(heads) {
+        Ok(h) => h.s,
+        Err(h) => h.s.clone(),
+    };
     let mut gated = vec![0.0f32; v_dim];
     for (head, (state, outv)) in done.into_iter().enumerate() {
         st.s[head * dim * dim..(head + 1) * dim * dim].copy_from_slice(&state);
