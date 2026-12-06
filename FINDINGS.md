@@ -4252,3 +4252,32 @@ Cargo 1.99. So hashes reproduce between Unix builders, not from Windows.
 Git Bash's `sha256sum` also writes `<hash> *<name>` (binary mode), which
 `verify.sh` would read as a file called `*name`; the scripts prefer `shasum` and
 drop the `*`.
+
+## ds4-engine tokenizer (milestone 1)
+
+The pure-Rust tokenizer in `crates/ds4-engine` replays all 32 recorded C-engine
+cases (text, rendered chat, and chat prompts, from the V4.1 Flash GGUF) token
+for token (`tests/tokenizer_parity.rs`; it reads only the GGUF header, and
+passes with a message when no GGUF is installed). The parity run exposed no
+divergence; these are the C quirks that were ported on purpose and are pinned
+by unit tests.
+
+`special_token_at` is not family-aware about its markers. It treats `[gMASK]`
+as the BOS token and `<|user|>`, `<|assistant|>` and `<|system|>` as the user,
+assistant and system markers even for DeepSeek, whose real markers are
+different tokens. Rendered text containing those literals therefore tokenizes
+to the DeepSeek marker ids, and the Rust keeps that.
+
+On V4.1, `Think::Low` and `Think::Medium` are "enabled" (`ds4_think_mode_enabled`)
+but render no `Reasoning Effort` line, because only the high and max levels
+map to an effort percentage. Off, Low and Medium differ in the thinking
+opener, not in the effort text.
+
+The JoyAI pre-tokenizer isolates CJK only at the start of a piece. Its letter
+rule treats every byte >= 128 as a letter, so by the time the CJK rule is
+tried the run is already inside a letter piece: `ab日本語cd` is a single piece,
+not three. The Rust port keeps the byte rule rather than "fixing" it to
+Unicode classes, since the model was trained against the C's splits.
+
+Known gap: DeepSeek V4 (non-4.1) has no fixture, because only the V4.1 file is
+on disk, so its paths are covered by unit tests alone.
