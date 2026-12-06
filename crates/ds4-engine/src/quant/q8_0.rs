@@ -1,0 +1,151 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! `Q8_0`: weight rows are 34-byte blocks (f16 scale, then 32 `i8`); the
+//! activation side, as in the C (`quantize_q8_0_activation`), keeps quants and
+//! f32 scales in two separate arrays rather than in blocks.
+
+use super::{f16, i32_to_f32, lrint_i8};
+
+/// Values per block.
+pub const BLOCK_VALUES: usize = 32;
+/// Bytes per weight block: f16 scale plus 32 quants.
+pub const BLOCK_BYTES: usize = 34;
+
+/// A quantized activation vector: `qs` padded to whole blocks with zeros, one
+/// f32 scale per block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Activation {
+    qs: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+impl Activation {
+    /// `quantize_q8_0_activation`: per 32-block scale `amax / 127`, quants
+    /// `lrintf(x * (1 / scale))` clamped to `[-128, 127]` (0 when the scale is 0).
+    #[must_use]
+    pub fn quantize(x: &[f32]) -> Self {
+        let blocks = x.len().div_ceil(BLOCK_VALUES);
+        let mut qs = vec![0i8; blocks * BLOCK_VALUES];
+        let mut scales = Vec::with_capacity(blocks);
+        for (b, chunk) in x.chunks(BLOCK_VALUES).enumerate() {
+            let mut amax = 0.0f32;
+            for &v in chunk {
+                let ax = v.abs();
+                if ax > amax {
+                    amax = ax;
+                }
+            }
+            let d = amax / 127.0;
+            let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+            scales.push(d);
+            for (i, &v) in chunk.iter().enumerate() {
+                qs[b * BLOCK_VALUES + i] = lrint_i8(v * id);
+            }
+        }
+        Self { qs, scales }
+    }
+
+    /// Builds an activation from already quantized parts.
+    ///
+    /// # Panics
+    /// If `qs.len()` is not `scales.len() * 32`.
+    #[must_use]
+    pub fn from_parts(qs: Vec<i8>, scales: Vec<f32>) -> Self {
+        assert_eq!(
+            qs.len(),
+            scales.len() * BLOCK_VALUES,
+            "padded to whole blocks"
+        );
+        Self { qs, scales }
+    }
+
+    /// The quants, padded to whole blocks.
+    #[must_use]
+    pub fn qs(&self) -> &[i8] {
+        &self.qs
+    }
+
+    /// One scale per block.
+    #[must_use]
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+}
+
+/// The f16 scale bits of weight block `b` in `row`.
+#[must_use]
+pub fn weight_scale_bits(row: &[u8], b: usize) -> u16 {
+    let o = b * BLOCK_BYTES;
+    u16::from_le_bytes([row[o], row[o + 1]])
+}
+
+/// The 32 quants of weight block `b` in `row`.
+#[must_use]
+pub fn weight_quants(row: &[u8], b: usize) -> &[u8] {
+    let o = b * BLOCK_BYTES + 2;
+    &row[o..o + BLOCK_VALUES]
+}
+
+/// `dot_q8_0_row` scalar branch over `n` values: per block the exact integer
+/// dot, then `acc += f16(scale) * xscale * (float)dot` in block order.
+#[must_use]
+pub fn dot_row(row: &[u8], x: &Activation, n: usize) -> f32 {
+    let blocks = n.div_ceil(BLOCK_VALUES);
+    let mut acc = 0.0f32;
+    for b in 0..blocks {
+        let i0 = b * BLOCK_VALUES;
+        let len = (n - i0).min(BLOCK_VALUES);
+        let dot: i32 = weight_quants(row, b)[..len]
+            .iter()
+            .zip(&x.qs[i0..i0 + len])
+            .map(|(&w, &q)| i32::from(w.cast_signed()) * i32::from(q))
+            .sum();
+        acc += f16::to_f32(weight_scale_bits(row, b)) * x.scales[b] * i32_to_f32(dot);
+    }
+    acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_is_34_bytes() {
+        assert_eq!(BLOCK_BYTES, 2 + BLOCK_VALUES);
+    }
+
+    #[test]
+    fn zero_vector_quantizes_to_scale_zero() {
+        let a = Activation::quantize(&[0.0; 64]);
+        assert_eq!(a.scales(), &[0.0, 0.0]);
+        assert!(a.qs().iter().all(|&q| q == 0));
+    }
+
+    #[test]
+    fn roundtrip_error_is_within_half_a_step() {
+        let x: Vec<f32> = (0..64u8).map(|i| f32::from(i) * 0.37 - 11.0).collect();
+        let a = Activation::quantize(&x);
+        for (i, &v) in x.iter().enumerate() {
+            let back = f32::from(a.qs()[i]) * a.scales()[i / 32];
+            assert!((back - v).abs() <= a.scales()[i / 32] * 0.5 + 1e-6, "i={i}");
+        }
+    }
+
+    #[test]
+    fn partial_block_is_zero_padded() {
+        let a = Activation::quantize(&[1.0; 40]);
+        assert_eq!(a.qs().len(), 64);
+        assert!(a.qs()[40..].iter().all(|&q| q == 0));
+        assert_eq!(a.scales().len(), 2);
+    }
+
+    #[test]
+    fn dot_of_unit_scales() {
+        let mut row = vec![0u8; BLOCK_BYTES];
+        row[..2].copy_from_slice(&0x3c00u16.to_le_bytes()); // scale 1.0
+        row[2..].fill(2);
+        let act = Activation::from_parts(vec![3; 32], vec![0.5]);
+        assert_eq!(dot_row(&row, &act, 32), 1.0 * 0.5 * 192.0);
+    }
+}
