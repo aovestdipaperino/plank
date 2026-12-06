@@ -16,6 +16,7 @@
 pub mod layer;
 pub mod moe;
 pub mod ops;
+pub mod stepper;
 
 use crate::{Error, Result};
 use objc2::rc::Retained;
@@ -401,6 +402,31 @@ impl Buffer {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect()
+    }
+
+    /// Whether the f32 values from f32 index `first` have exactly the bits
+    /// of `data`, without copying them out.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    #[must_use]
+    pub fn same_f32(&self, first: usize, data: &[f32]) -> bool {
+        assert!(
+            (first + data.len()) * 4 <= self.len,
+            "read outside the buffer"
+        );
+        // SAFETY: the range is inside the live contents, which are page
+        // aligned (so f32 aligned at any f32 index); the slice is read only
+        // while it lives, between batches, and `data` is a separate borrow.
+        let here = unsafe {
+            std::slice::from_raw_parts(
+                self.raw.contents().as_ptr().cast::<f32>().add(first),
+                data.len(),
+            )
+        };
+        here.iter()
+            .zip(data)
+            .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
     /// Reads `n` i32 values from i32 index `first`.

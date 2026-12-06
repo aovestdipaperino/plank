@@ -25,6 +25,8 @@ use crate::model::{self, Model, Tensor, compress_ratio};
 use crate::router::softplus_stable;
 use crate::v41::Format;
 use crate::{Error, Result};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 
 /// A tensor resident in a GPU buffer, with its type and matrix shape.
 #[derive(Debug)]
@@ -45,8 +47,14 @@ impl Dense {
             usize::try_from(t.dims.get(i).copied().unwrap_or(1))
                 .map_err(|_| Error::Format(format!("{} dims", t.name)))
         };
+        // Straight from the file into the buffer: the model's read cache
+        // would hold a second copy of every resident weight.
+        let len =
+            usize::try_from(t.bytes).map_err(|_| Error::Format(format!("{} size", t.name)))?;
+        let mut buf = ctx.buffer_lazy(len)?;
+        File::open(m.path())?.read_exact_at(buf.slice_mut(0, len), t.offset)?;
         Ok(Self {
-            buf: ctx.buffer_from(&m.data(t)?)?,
+            buf,
             ggml_type: t.ggml_type,
             in_dim: dim(0)?,
             out_dim: dim(1)?,
@@ -373,6 +381,8 @@ pub struct Caches {
     selected: Vec<usize>,
     block_mask: Vec<f32>,
     ctx: usize,
+    /// The position the caches hold a state at, once uploaded.
+    synced: Option<u32>,
 }
 
 impl Caches {
@@ -410,7 +420,69 @@ impl Caches {
             selected: Vec::new(),
             block_mask: Vec::new(),
             ctx,
+            synced: None,
         })
+    }
+
+    /// Whether the caches hold exactly `st` (bit for bit, compressed rows
+    /// up to `st.pos`), so a step can start without an upload.
+    #[must_use]
+    pub fn holds(&self, st: &State) -> bool {
+        if self.synced != Some(st.pos)
+            || self.selected != st.selected
+            || self.block_mask.len() != st.block_mask.len()
+            || self
+                .block_mask
+                .iter()
+                .zip(&st.block_mask)
+                .any(|(a, b)| a.to_bits() != b.to_bits())
+        {
+            return false;
+        }
+        let seen = st.pos as usize;
+        self.window
+            .iter()
+            .zip(&st.window)
+            .all(|(b, w)| b.same_f32(0, w))
+            && (0..4).all(|o| {
+                let n = seen / owner_ratio(o);
+                st.compressed[o].len() == n * HEAD_DIM
+                    && st.index_cache[o].len() == n * N_INDEXER_HEAD_DIM
+                    && self.compressed[o].same_f32(0, &st.compressed[o])
+                    && self.index_cache[o].same_f32(0, &st.index_cache[o])
+                    && self.previous_kv[o].same_f32(0, &st.previous_kv[o])
+                    && self.previous_score[o].same_f32(0, &st.previous_score[o])
+            })
+    }
+
+    /// Brings `st`, which the caches held at position `pos`, to what one
+    /// step at `pos` changed in them: each layer's ring slot, the rows
+    /// published at `pos`, the pooling inputs and the selection. Leaves
+    /// `st.pos` alone; the caches then count as holding position `pos + 1`.
+    pub fn download_step(&mut self, st: &mut State, pos: u32) {
+        let p = pos as usize;
+        let slot = p % N_SWA;
+        for (b, w) in self.window.iter().zip(st.window.iter_mut()) {
+            w[slot * HEAD_DIM..(slot + 1) * HEAD_DIM]
+                .copy_from_slice(&b.read_f32(slot * HEAD_DIM, HEAD_DIM));
+        }
+        for o in 0..4 {
+            let ratio = owner_ratio(o);
+            if (p + 1).is_multiple_of(ratio) {
+                let n = (p + 1) / ratio;
+                st.compressed[o].truncate((n - 1) * HEAD_DIM);
+                st.compressed[o].extend(self.compressed[o].read_f32((n - 1) * HEAD_DIM, HEAD_DIM));
+                st.index_cache[o].truncate((n - 1) * N_INDEXER_HEAD_DIM);
+                st.index_cache[o].extend(
+                    self.index_cache[o].read_f32((n - 1) * N_INDEXER_HEAD_DIM, N_INDEXER_HEAD_DIM),
+                );
+            }
+            st.previous_kv[o] = self.previous_kv[o].read_f32(0, HEAD_DIM);
+            st.previous_score[o] = self.previous_score[o].read_f32(0, HEAD_DIM);
+        }
+        st.selected.clone_from(&self.selected);
+        st.block_mask.clone_from(&self.block_mask);
+        self.synced = Some(pos + 1);
     }
 
     /// Copies all of `st` in.
@@ -432,7 +504,13 @@ impl Caches {
         }
         self.selected.clone_from(&st.selected);
         self.block_mask.clone_from(&st.block_mask);
+        self.synced = Some(st.pos);
         Ok(())
+    }
+
+    /// Forgets which state the caches hold (after a failed step).
+    pub fn invalidate(&mut self) {
+        self.synced = None;
     }
 
     /// Copies everything back into `st`, whose `pos` says how many
@@ -815,7 +893,62 @@ impl Runner {
     }
 }
 
+/// The output head (`ds41_graph_logits`): final norm and vocabulary matrix.
+#[derive(Debug)]
+pub struct Head {
+    norm: Dense,
+    output: Dense,
+    logits: Buffer,
+}
+
+impl Head {
+    /// Uploads the output norm and matrix.
+    ///
+    /// # Errors
+    /// A failed read or allocation.
+    pub fn load(ctx: &Context, m: &Model) -> Result<Self> {
+        let output = Dense::load(ctx, m, &m.output)?;
+        let logits = ctx.buffer(output.out_dim * 4)?;
+        Ok(Self {
+            norm: Dense::load(ctx, m, &m.output_norm)?,
+            output,
+            logits,
+        })
+    }
+}
+
 impl Runner {
+    /// The next-token logits from [`Work::residual`] collapsed with
+    /// [`Work::pre`] (`ds41_graph_logits`).
+    ///
+    /// # Errors
+    /// A Metal failure.
+    pub fn logits(&self, c: &Context, h: &Head) -> Result<Vec<f32>> {
+        let w = &self.work;
+        let mut b = c.batch()?;
+        ops::hc_sum(
+            &mut b,
+            w.x.all(),
+            w.residual.all(),
+            w.pre.all(),
+            N_EMBD,
+            N_HC,
+            false,
+        )?;
+        ops::norm_bf16(
+            &mut b,
+            w.norm.all(),
+            w.x.all(),
+            h.norm.view(),
+            N_EMBD,
+            RMS_EPS,
+        )?;
+        h.output
+            .matmul(&mut b, h.logits.all(), w.norm.all(), false)?;
+        b.finish()?;
+        Ok(h.logits.read_f32(0, h.output.out_dim))
+    }
+
     /// The Engram injection before layers 1 and 14
     /// (`ds41_graph_before_attention`): `rows` are the token's table rows
     /// (`engram::read_token_rows`), added into [`Work::residual`].
