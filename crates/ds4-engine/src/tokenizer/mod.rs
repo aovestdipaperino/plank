@@ -1,23 +1,27 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! The `DeepSeek` tokenizer: byte-level BPE behind the `JoyAI` pre-tokenizer,
-//! plus the special-token handling of `tokenize_rendered_chat_vocab` in
+//! The `DeepSeek` and Qwen4 tokenizers: byte-level BPE behind the `JoyAI`
+//! pre-tokenizer (`DeepSeek`) or the `qwen35` one (Qwen4), plus the
+//! special-token handling of `tokenize_rendered_chat_vocab` in
 //! `refs/ds4/ds4.c`.
 
 pub mod bpe;
 pub mod pretok;
+pub mod pretok_qwen;
+pub mod qwen_unicode;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
 use bpe::Bpe;
 
-/// Which `DeepSeek` checkpoint the vocabulary belongs to. V4.1 adds the
-/// `<｜System｜>` role token.
+/// Which checkpoint family the vocabulary belongs to. V4.1 adds the
+/// `<｜System｜>` role token; Qwen4 (`qwen4exp`) is `ChatML` without a BOS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     DeepSeek4,
     DeepSeek41,
+    Qwen4,
 }
 
 /// Token strings, merge ranks and the ids of the chat markers.
@@ -34,7 +38,19 @@ pub struct Vocab {
     pub assistant: i32,
     pub think_start: i32,
     pub think_end: i32,
+    /// `-1` for Qwen4.
     pub dsml: i32,
+    /// `<|im_start|>`, `<|im_end|>` and `<|endoftext|>`: Qwen4 only, `-1`
+    /// otherwise.
+    pub im_start: i32,
+    pub im_end: i32,
+    pub endoftext: i32,
+    /// `<tool_call>`, `</tool_call>`, `<tool_response>`, `</tool_response>`:
+    /// optional Qwen4 markers, `-1` when absent and for `DeepSeek`.
+    pub tool_call_start: i32,
+    pub tool_call_end: i32,
+    pub tool_response_start: i32,
+    pub tool_response_end: i32,
 }
 
 impl Vocab {
@@ -42,12 +58,13 @@ impl Vocab {
     ///
     /// # Errors
     /// [`Error::Format`] if the token or merge table is missing,
-    /// [`Error::Unsupported`] for Qwen4 and GLM checkpoints (a later
-    /// milestone), [`Error::MissingToken`] if a chat marker is absent.
+    /// [`Error::Unsupported`] for GLM checkpoints, [`Error::MissingToken`]
+    /// if a chat marker is absent.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let family = match g.str("general.architecture") {
             Some("deepseek41") => Family::DeepSeek41,
-            Some(a @ ("qwen4exp" | "glm-dsa" | "glm5-next")) => {
+            Some(crate::qwen4::ARCH) => Family::Qwen4,
+            Some(a @ ("glm-dsa" | "glm5-next")) => {
                 return Err(Error::Unsupported(format!(
                     "tokenizer for architecture {a}"
                 )));
@@ -69,6 +86,9 @@ impl Vocab {
     /// [`Error::MissingToken`] if a chat marker is absent.
     pub fn from_parts(tokens: Vec<Vec<u8>>, merges: &[Vec<u8>], family: Family) -> Result<Self> {
         let bpe = Bpe::new(&tokens, merges);
+        if family == Family::Qwen4 {
+            return Self::qwen_from_parts(tokens, bpe);
+        }
         let need = |text: &str| {
             bpe.lookup(text.as_bytes())
                 .ok_or_else(|| Error::MissingToken(text.into()))
@@ -97,6 +117,53 @@ impl Vocab {
             think_start,
             think_end,
             dsml,
+            im_start: -1,
+            im_end: -1,
+            endoftext: -1,
+            tool_call_start: -1,
+            tool_call_end: -1,
+            tool_response_start: -1,
+            tool_response_end: -1,
+        })
+    }
+
+    /// The Qwen4 branch of `vocab_load`: `ChatML` without a BOS, `<|im_end|>`
+    /// as the end of sequence, required think markers, optional tool
+    /// markers (`vocab_lookup` / `vocab_lookup_optional`).
+    fn qwen_from_parts(tokens: Vec<Vec<u8>>, bpe: Bpe) -> Result<Self> {
+        let need = |text: &str| {
+            bpe.lookup(text.as_bytes())
+                .ok_or_else(|| Error::MissingToken(text.into()))
+        };
+        let optional = |text: &str| bpe.lookup(text.as_bytes()).unwrap_or(-1);
+        let im_start = need("<|im_start|>")?;
+        let im_end = need("<|im_end|>")?;
+        let endoftext = need("<|endoftext|>")?;
+        let think_start = need("<think>")?;
+        let think_end = need("</think>")?;
+        let tool_call_start = optional("<tool_call>");
+        let tool_call_end = optional("</tool_call>");
+        let tool_response_start = optional("<tool_response>");
+        let tool_response_end = optional("</tool_response>");
+        Ok(Self {
+            tokens,
+            bpe,
+            family: Family::Qwen4,
+            bos: -1,
+            eos: im_end,
+            system: -1,
+            user: -1,
+            assistant: -1,
+            think_start,
+            think_end,
+            dsml: -1,
+            im_start,
+            im_end,
+            endoftext,
+            tool_call_start,
+            tool_call_end,
+            tool_response_start,
+            tool_response_end,
         })
     }
 
@@ -136,20 +203,36 @@ impl Vocab {
     /// first NUL, as the C string it was ported from does.
     #[must_use]
     pub fn tokenize_text(&self, text: &str) -> Vec<i32> {
+        self.tokenize_text_bytes(text.as_bytes())
+    }
+
+    /// [`Vocab::tokenize_text`] over raw bytes, which need not be UTF-8.
+    #[must_use]
+    pub fn tokenize_text_bytes(&self, text: &[u8]) -> Vec<i32> {
         let mut out = Vec::new();
-        self.tokenize_bytes(cstr(text.as_bytes()), &mut out);
+        self.tokenize_bytes(cstr(text), &mut out);
         out
     }
 
+    /// `bpe_tokenize_text`: the family's pre-tokenizer, then BPE per piece.
+    /// Not special-token aware: `<tool_response>` here is ordinary text.
     fn tokenize_bytes(&self, text: &[u8], out: &mut Vec<i32>) {
+        if self.family == Family::Qwen4 {
+            for piece in pretok_qwen::split(text) {
+                self.bpe.emit_piece(piece, out);
+            }
+            return;
+        }
         for (a, b) in pretok::split(text) {
             self.bpe.emit_piece(&text[a..b], out);
         }
     }
 
     /// The marker spellings `special_token_at` recognises, in the C's order.
-    /// An id of `-1` (absent for this family) is skipped by the caller.
-    fn specials(&self) -> [(&'static str, i32); 10] {
+    /// An id of `-1` (absent for this family) is skipped by the caller. The
+    /// C's `<sop>`, `<|observation|>` and `<arg_*>` entries are GLM-only and
+    /// always `-1` here, so they are left out.
+    fn specials(&self) -> [(&'static str, i32); 19] {
         let system41 = if self.family == Family::DeepSeek41 {
             self.system
         } else {
@@ -166,16 +249,21 @@ impl Vocab {
             ("<|user|>", self.user),
             ("<|assistant|>", self.assistant),
             ("<think>", self.think_start),
+            ("</think>", self.think_end),
+            ("<tool_call>", self.tool_call_start),
+            ("</tool_call>", self.tool_call_end),
+            ("<tool_response>", self.tool_response_start),
+            ("</tool_response>", self.tool_response_end),
+            ("｜DSML｜", self.dsml),
+            ("<|im_start|>", self.im_start),
+            ("<|im_end|>", self.im_end),
+            ("<|endoftext|>", self.endoftext),
         ]
     }
 
     fn special_at(&self, p: &[u8]) -> Option<(i32, usize)> {
-        // `</think>` and `｜DSML｜` follow `<think>` in the C table; they are
-        // checked after the first ten so the order is unchanged.
-        let tail = [("</think>", self.think_end), ("｜DSML｜", self.dsml)];
         self.specials()
             .into_iter()
-            .chain(tail)
             .filter(|&(_, id)| id >= 0)
             .find(|(text, _)| p.starts_with(text.as_bytes()))
             .map(|(text, id)| (id, text.len()))
@@ -185,7 +273,14 @@ impl Vocab {
     /// special tokens and running BPE over the text between them.
     #[must_use]
     pub fn tokenize_rendered_chat(&self, text: &str) -> Vec<i32> {
-        let bytes = cstr(text.as_bytes());
+        self.tokenize_rendered_chat_bytes(text.as_bytes())
+    }
+
+    /// [`Vocab::tokenize_rendered_chat`] over raw bytes, which need not be
+    /// UTF-8.
+    #[must_use]
+    pub fn tokenize_rendered_chat_bytes(&self, text: &[u8]) -> Vec<i32> {
+        let bytes = cstr(text);
         let mut out = Vec::new();
         let mut span = 0;
         let mut p = 0;
@@ -345,7 +440,7 @@ impl Vocab {
                     self.tokenize_bytes(text.as_bytes(), out);
                 }
             }
-            Family::DeepSeek4 => {
+            Family::DeepSeek4 | Family::Qwen4 => {
                 if think == Think::Max {
                     self.tokenize_bytes(MAX_EFFORT_PREFIX.as_bytes(), out);
                 }
@@ -616,8 +711,8 @@ mod tests {
     }
 
     #[test]
-    fn qwen_and_glm_architectures_are_unsupported_here() {
-        for arch in ["qwen4exp", "glm-dsa", "glm5-next"] {
+    fn glm_architectures_are_unsupported_here() {
+        for arch in ["glm-dsa", "glm5-next"] {
             let bytes = Builder::new()
                 .kv_string("general.architecture", arch)
                 .kv_strings("tokenizer.ggml.tokens", &["a"])
@@ -629,6 +724,130 @@ mod tests {
                 Err(crate::Error::Unsupported(_))
             ));
         }
+    }
+
+    /// A Qwen vocabulary: the `ChatML` and think markers, the optional tool
+    /// markers when `tools`, the printable ASCII characters, the space and
+    /// newline characters. No merges.
+    fn qwen_vocab(tools: bool) -> Vocab {
+        let mut toks: Vec<Vec<u8>> = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<think>",
+            "</think>",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        if tools {
+            for s in [
+                "<tool_call>",
+                "</tool_call>",
+                "<tool_response>",
+                "</tool_response>",
+            ] {
+                toks.push(s.as_bytes().to_vec());
+            }
+        }
+        for c in (33u8..=126).map(char::from) {
+            toks.push(c.to_string().into_bytes());
+        }
+        toks.push("\u{120}".into());
+        toks.push("\u{10a}".into());
+        Vocab::from_parts(toks, &[], Family::Qwen4).unwrap()
+    }
+
+    #[test]
+    fn qwen_markers_resolve() {
+        let v = qwen_vocab(true);
+        assert_eq!((v.im_start, v.im_end, v.endoftext), (0, 1, 2));
+        assert_eq!((v.think_start, v.think_end), (3, 4));
+        assert_eq!(
+            (
+                v.tool_call_start,
+                v.tool_call_end,
+                v.tool_response_start,
+                v.tool_response_end
+            ),
+            (5, 6, 7, 8)
+        );
+        // No BOS; the end of sequence is <|im_end|>; no DeepSeek role tokens.
+        assert_eq!((v.bos, v.eos), (-1, v.im_end));
+        assert_eq!((v.system, v.user, v.assistant, v.dsml), (-1, -1, -1, -1));
+        let bare = qwen_vocab(false);
+        assert_eq!(bare.tool_call_start, -1);
+        assert_eq!(bare.tool_response_end, -1);
+    }
+
+    #[test]
+    fn a_missing_qwen_marker_is_an_error() {
+        let toks = vec![b"<|im_start|>".to_vec(), b"<think>".to_vec()];
+        assert!(matches!(
+            Vocab::from_parts(toks, &[], Family::Qwen4),
+            Err(crate::Error::MissingToken(m)) if m == "<|im_end|>"
+        ));
+    }
+
+    #[test]
+    fn qwen_rendered_chat_maps_every_marker() {
+        let v = qwen_vocab(true);
+        let text = "<|im_start|><|im_end|><|endoftext|><think></think><tool_call></tool_call><tool_response></tool_response>";
+        assert_eq!(v.tokenize_rendered_chat(text), (0..9).collect::<Vec<i32>>());
+        // DeepSeek spellings are plain text for Qwen.
+        assert!(!v.tokenize_rendered_chat("[gMASK]").is_empty());
+        assert_eq!(
+            v.tokenize_rendered_chat("[gMASK]"),
+            v.tokenize_text("[gMASK]")
+        );
+    }
+
+    #[test]
+    fn qwen_plain_text_does_not_match_specials() {
+        let v = qwen_vocab(true);
+        let plain = v.tokenize_text("<tool_response>");
+        assert!(!plain.contains(&v.tool_response_start));
+        assert_eq!(plain.len(), "<tool_response>".len());
+        // Without the optional markers the rendered path leaves them as text.
+        let bare = qwen_vocab(false);
+        assert_eq!(
+            bare.tokenize_rendered_chat("<tool_call>"),
+            bare.tokenize_text("<tool_call>")
+        );
+    }
+
+    #[test]
+    fn qwen_text_uses_the_qwen_pretokenizer() {
+        let v = qwen_vocab(true);
+        // The space is mapped through the GPT-2 byte table (U+0120).
+        let sp = v.bpe_lookup("\u{120}");
+        assert_eq!(
+            v.tokenize_text("a b"),
+            vec![v.bpe_lookup("a"), sp, v.bpe_lookup("b")]
+        );
+    }
+
+    #[test]
+    fn from_gguf_reads_a_qwen_vocab() {
+        let bytes = Builder::new()
+            .kv_string("general.architecture", "qwen4exp")
+            .kv_strings(
+                "tokenizer.ggml.tokens",
+                &[
+                    "<|im_start|>",
+                    "<|im_end|>",
+                    "<|endoftext|>",
+                    "<think>",
+                    "</think>",
+                    "a",
+                ],
+            )
+            .kv_strings("tokenizer.ggml.merges", &[])
+            .build();
+        let g = Gguf::parse(&bytes[..]).unwrap();
+        let v = Vocab::from_gguf(&g).unwrap();
+        assert_eq!(v.family(), Family::Qwen4);
+        assert_eq!(v.eos(), 1);
     }
 
     #[test]
