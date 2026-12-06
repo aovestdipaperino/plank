@@ -1581,6 +1581,444 @@ static void fam_ffn_layer(void) {
     family_end();
 }
 
+/* ---- milestone 2e: engram ---------------------------------------------
+ * The hash, layout check and row reads are the real ds4_engram.c functions on
+ * temp files. The C has no CPU version of the gate/injection (the graph runs
+ * kernel_dsv41_engram_add on the GPU), so eg_add below is a line-for-line C
+ * transcription of that Metal kernel, with the SIMD-group reduction made
+ * explicit as 32 lane partial sums added in lane order. */
+static float eg_bf16(float x) {
+    uint32_t b = fbits(x);
+    if ((b & 0x7f800000u) != 0x7f800000u) b += 0x7fffu + ((b >> 16) & 1u);
+    b &= 0xffff0000u;
+    float r;
+    memcpy(&r, &b, 4);
+    return r;
+}
+
+static void eg_add(float *residual, const float *kv, const float *qw, const float *kw,
+                   uint32_t width, float eps) {
+    const float *value = kv + 4u * width;
+    for (uint32_t h = 0; h < 4; h++) {
+        float *stream = residual + h * width;
+        const float *key = kv + h * width;
+        float h2 = 0.0f, k2 = 0.0f, dot = 0.0f;
+        for (uint32_t lane = 0; lane < 32; lane++) {
+            float lh = 0.0f, lk = 0.0f, ld = 0.0f;
+            for (uint32_t i = lane; i < width; i += 32) {
+                const float a = stream[i];
+                const float k = eg_bf16(key[i]);
+                const uint32_t wi = h * width + i;
+                lh += a * a;
+                lk += k * k;
+                ld += a * (qw[wi] * kw[wi]) * k;
+            }
+            h2 += lh; k2 += lk; dot += ld;
+        }
+        dot = dot * (1.0f / sqrtf(h2 / (float)width + eps)) *
+              (1.0f / sqrtf(k2 / (float)width + eps)) * (1.0f / sqrtf((float)width));
+        const float gate = 1.0f / (1.0f + expf(-copysignf(sqrtf(fmaxf(fabsf(dot), 1.0e-6f)), dot)));
+        for (uint32_t i = 0; i < width; i++)
+            stream[i] = eg_bf16(stream[i] + gate * eg_bf16(value[i]));
+    }
+}
+
+static void p_u64s(const char *key, const uint64_t *v, size_t n) {
+    printf(",\"%s\":[", key);
+    for (size_t i = 0; i < n; i++) printf(i ? ",%llu" : "%llu", (unsigned long long)v[i]);
+    fputc(']', stdout);
+}
+static void p_i32s(const char *key, const int32_t *v, size_t n) {
+    printf(",\"%s\":[", key);
+    for (size_t i = 0; i < n; i++) printf(i ? ",%d" : "%d", v[i]);
+    fputc(']', stdout);
+}
+static void p_bool(const char *key, int v) { printf(",\"%s\":%s", key, v ? "true" : "false"); }
+
+typedef struct {
+    ds4_engram_layout l;
+    uint32_t *map;
+} eg_layout;
+
+/* A random valid layout. Primes in [pmin, pmin + pspan). */
+static void eg_make_layout(eg_layout *e, uint32_t vocab, uint32_t cvocab, uint32_t pmin,
+                           uint32_t pspan) {
+    memset(e, 0, sizeof(*e));
+    e->map = malloc(vocab * sizeof(uint32_t));
+    for (uint32_t i = 0; i < vocab; i++) e->map[i] = rnd32() % cvocab;
+    e->l.token_map = e->map;
+    e->l.vocab_size = vocab;
+    e->l.compressed_vocab_size = cvocab;
+    e->l.pad_id = rnd32() % cvocab;
+    for (int layer = 0; layer < DS4_ENGRAM_LAYERS; layer++) {
+        uint32_t total = 0;
+        for (int i = 0; i < DS4_ENGRAM_COLS; i++) {
+            e->l.primes[layer][i] = pmin + rnd32() % pspan;
+            total += e->l.primes[layer][i];
+        }
+        e->l.rows[layer] = total;
+        for (int i = 0; i < DS4_ENGRAM_NGRAM; i++)
+            e->l.multipliers[layer][i] = (rnd64() >> 18) | 1u;
+    }
+    if (!ds4_engram_layout_valid(&e->l)) { fputs("eg: layout invalid\n", stderr); exit(2); }
+}
+
+static void eg_print_layout(const eg_layout *e) {
+    p_u32s("token_map", e->l.token_map, e->l.vocab_size);
+    p_u32("compressed_vocab_size", e->l.compressed_vocab_size);
+    p_u32("pad_id", e->l.pad_id);
+    p_u32s("rows", e->l.rows, DS4_ENGRAM_LAYERS);
+    p_u64s("multipliers", &e->l.multipliers[0][0], DS4_ENGRAM_LAYERS * DS4_ENGRAM_NGRAM);
+    p_u32s("primes", &e->l.primes[0][0], DS4_ENGRAM_LAYERS * DS4_ENGRAM_COLS);
+}
+
+static void fam_engram_layout(void) {
+    family_begin("layout_valid", "ds4_engram_layout_valid (ds4_engram.c:22)",
+                 "layout (token_map, compressed_vocab_size, pad_id, rows, multipliers, primes), "
+                 "valid: the C verdict. Case 0 is valid; every other case breaks one rule");
+    for (int k = 0; k < 9; k++) {
+        eg_layout e;
+        eg_make_layout(&e, 64, 1000, 10, 40);
+        switch (k) {
+        case 1: e.l.multipliers[1][2] &= ~1ull; break;                    /* even */
+        case 2: e.l.multipliers[0][0] = (uint64_t)INT64_MAX / 1000 + 2; break; /* too big */
+        case 3: e.l.rows[0] -= e.l.primes[0][5] - 1; e.l.primes[0][5] = 1; break; /* prime < 2 */
+        case 4: e.l.rows[1] += 1; break;                                  /* sum mismatch */
+        case 5: e.l.pad_id = 1000; break;
+        case 6: e.map[17] = 1000; break;                                  /* map out of range */
+        case 7: e.l.compressed_vocab_size = (uint32_t)INT32_MAX + 1u; break;
+        case 8: e.l.vocab_size = 0; break;
+        default: break;
+        }
+        case_begin(k ? "invalid" : "valid");
+        p_u32("vocab_size", k == 8 ? 0 : 64);
+        eg_print_layout(&e);
+        p_bool("valid", ds4_engram_layout_valid(&e.l));
+        case_end();
+        free(e.map);
+    }
+    family_end();
+}
+
+typedef struct { uint32_t vocab, cvocab, pmin, pspan, ntok; int masked; int chunks[8]; } eg_hash_cfg;
+
+static void fam_engram_hash(void) {
+    family_begin("hash", "ds4_engram_hash (ds4_engram.c:47)",
+                 "layout; tokens fed in the listed chunks with history carried across calls "
+                 "(start_tail = initial history, newest first); mask null or per-token bytes; "
+                 "rows = concatenated [token][layer][column] ids; end_tail = history after");
+    eg_hash_cfg cs[] = {
+        {400, 99092, 5000000, 11000000, 40, 0, {1, 1, 5, 33, 0}},
+        {400, 99092, 5000000, 11000000, 40, 1, {7, 3, 30, 0}},
+        {300, 99092, 2, 40, 64, 1, {64, 0}},
+        {50, 7, 2, 5, 90, 0, {1, 89, 0}},
+        {50, 7, 2, 5, 90, 1, {10, 20, 60, 0}},
+    };
+    for (size_t k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        eg_layout e;
+        eg_hash_cfg *c = &cs[k];
+        eg_make_layout(&e, c->vocab, c->cvocab, c->pmin, c->pspan);
+        int tokens[128];
+        uint8_t mask[128];
+        for (uint32_t i = 0; i < c->ntok; i++) {
+            tokens[i] = (int)(rnd32() % c->vocab);
+            mask[i] = c->masked ? (rnd32() % 4 != 0) : 1;
+        }
+        ds4_engram_history h;
+        ds4_engram_history_reset(&h);
+        const int warm = (k % 2) == 1;
+        if (warm) { /* a live history, as after an earlier prefill */
+            h.tail[0] = (int32_t)(rnd32() % c->cvocab);
+            h.tail[1] = DS4_ENGRAM_DEAD;
+            h.tail[2] = (int32_t)(rnd32() % c->cvocab);
+        }
+        const ds4_engram_history start = h;
+        uint32_t *rows = malloc(c->ntok * 48 * sizeof(uint32_t));
+        size_t done = 0;
+        for (int ci = 0; c->chunks[ci]; ci++) {
+            size_t n = (size_t)c->chunks[ci];
+            if (!ds4_engram_hash(&e.l, &h, tokens + done, c->masked ? mask + done : NULL, n,
+                                 rows + done * 48)) { fputs("eg: hash failed\n", stderr); exit(2); }
+            done += n;
+        }
+        if (done != c->ntok) { fputs("eg: chunk plan\n", stderr); exit(2); }
+        case_begin(c->masked ? "masked" : "plain");
+        eg_print_layout(&e);
+        p_u32("vocab_size", c->vocab);
+        { int32_t t[3]; memcpy(t, start.tail, sizeof(t)); p_i32s("start_tail", t, 3); }
+        { int32_t t[128]; for (uint32_t i = 0; i < c->ntok; i++) t[i] = tokens[i]; p_i32s("tokens", t, c->ntok); }
+        if (c->masked) { printf(",\"mask\":["); for (uint32_t i = 0; i < c->ntok; i++) printf(i ? ",%u" : "%u", mask[i]); fputc(']', stdout); }
+        else printf(",\"mask\":null");
+        printf(",\"chunks\":["); for (int ci = 0; c->chunks[ci]; ci++) printf(ci ? ",%d" : "%d", c->chunks[ci]); fputc(']', stdout);
+        p_u32s("rows_out", rows, (size_t)c->ntok * 48);
+        { int32_t t[3]; memcpy(t, h.tail, sizeof(t)); p_i32s("end_tail", t, 3); }
+        case_end();
+        free(rows);
+        free(e.map);
+    }
+    /* Rejected inputs: the C returns false and leaves history alone. */
+    for (int k = 0; k < 3; k++) {
+        eg_layout e;
+        eg_make_layout(&e, 20, 500, 10, 40);
+        int tokens[2] = {3, 4};
+        ds4_engram_history h;
+        ds4_engram_history_reset(&h);
+        if (k == 0) tokens[1] = 20;
+        if (k == 1) h.tail[1] = 500;
+        if (k == 2) h.tail[2] = -2;
+        const ds4_engram_history before = h;
+        uint32_t rows[96];
+        bool ok = ds4_engram_hash(&e.l, &h, tokens, NULL, 2, rows);
+        case_begin("rejected");
+        eg_print_layout(&e);
+        p_u32("vocab_size", 20);
+        { int32_t t[3]; memcpy(t, before.tail, sizeof(t)); p_i32s("start_tail", t, 3); }
+        p_i32s("tokens", tokens, 2);
+        printf(",\"mask\":null,\"chunks\":[2]");
+        p_bool("ok", ok);
+        { int32_t t[3]; memcpy(t, h.tail, sizeof(t)); p_i32s("end_tail", t, 3); }
+        case_end();
+        free(e.map);
+    }
+    family_end();
+}
+
+/* Write a table of `rows` rows after `offset` bytes of filler to a temp file
+ * and open it through the real ds4_engram_table_open. */
+static void eg_open_table(ds4_engram_table *t, const uint8_t *bytes, uint32_t rows,
+                          uint64_t offset) {
+    char path[] = "/tmp/ds4-engram-oracle.XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { perror("mkstemp"); exit(2); }
+    uint8_t *file = malloc(offset + (uint64_t)rows * DS4_ENGRAM_ROW_BYTES);
+    memset(file, 0xA5, offset);
+    memcpy(file + offset, bytes, (size_t)rows * DS4_ENGRAM_ROW_BYTES);
+    if (write(fd, file, offset + (uint64_t)rows * DS4_ENGRAM_ROW_BYTES) < 0) exit(2);
+    close(fd);
+    free(file);
+    if (!ds4_engram_table_open(t, path, offset, rows)) { perror("table_open"); exit(2); }
+    unlink(path);
+}
+
+/* A random valid row: codes without the NaN pattern, scales in [slo, shi]. */
+static void eg_rand_rows(uint8_t *p, size_t rows, unsigned slo, unsigned shi) {
+    for (size_t r = 0; r < rows; r++) {
+        uint8_t *row = p + r * DS4_ENGRAM_ROW_BYTES;
+        for (int j = 0; j < DS4_ENGRAM_DIM; j++) {
+            uint8_t c = (uint8_t)rnd32();
+            if ((c & 127u) == 127u) c ^= 1u;
+            row[j] = c;
+        }
+        for (int g = 0; g < 8; g++) row[DS4_ENGRAM_DIM + g] = (uint8_t)(slo + rnd32() % (shi - slo + 1));
+    }
+}
+
+static void fam_engram_read(void) {
+    family_begin("row_read", "ds4_engram_table_open/ds4_engram_read/ds4_engram_read_batch (ds4_engram.c:93-211)",
+                 "table = rows of 264 bytes (256 E4M3 codes, 8 E8M0 scales) written after `offset` "
+                 "filler bytes; per-row reads: ok and out (f32 hex, BF16-rounded values). 'exhaustive' "
+                 "covers every valid (code, scale) pair, 'invalid' the NaN code/scale and BF16 overflow "
+                 "refusals, 'random' also reads batches of 24 ids per token");
+    /* every valid (code, scale) pair: 32 rows x 8 groups = 256 scales */
+    {
+        uint8_t tab[32 * DS4_ENGRAM_ROW_BYTES];
+        for (int r = 0; r < 32; r++) {
+            uint8_t *row = tab + r * DS4_ENGRAM_ROW_BYTES;
+            for (int j = 0; j < 256; j++) row[j] = ((j & 127) == 127) ? (uint8_t)(j - 1) : (uint8_t)j;
+            for (int g = 0; g < 8; g++) {
+                unsigned s = (unsigned)(r * 8 + g);
+                row[256 + g] = (uint8_t)(s == 255 ? 254 : s);
+            }
+        }
+        ds4_engram_table t;
+        eg_open_table(&t, tab, 32, 777);
+        case_begin("exhaustive");
+        p_u32("offset", 777);
+        p_u32("rows", 32);
+        p_hex("table", tab, sizeof(tab));
+        printf(",\"results\":[");
+        for (uint32_t r = 0; r < 32; r++) {
+            static float out[256];
+            bool ok = ds4_engram_read(&t, &r, 1, out);
+            if (r) fputc(',', stdout);
+            printf("{\"ok\":%s", ok ? "true" : "false");
+            if (ok) p_f32hex("out", out, 256);
+            fputc('}', stdout);
+        }
+        fputc(']', stdout);
+        case_end();
+        ds4_engram_table_close(&t);
+    }
+    /* refusals: valid, NaN code (positive and negative), NaN scale, overflow, valid */
+    {
+        uint8_t tab[6 * DS4_ENGRAM_ROW_BYTES];
+        eg_rand_rows(tab, 6, 120, 134);
+        tab[1 * 264 + 9] = 0x7f;
+        tab[2 * 264 + 200] = 0xff;
+        tab[3 * 264 + 256 + 4] = 255;
+        tab[4 * 264 + 5] = 0x7e; tab[4 * 264 + 256 + 0] = 254;      /* 448 * 2^127 overflows */
+        ds4_engram_table t;
+        eg_open_table(&t, tab, 6, 0);
+        case_begin("invalid");
+        p_u32("offset", 0);
+        p_u32("rows", 6);
+        p_hex("table", tab, sizeof(tab));
+        printf(",\"results\":[");
+        for (uint32_t r = 0; r < 6; r++) {
+            static float out[256];
+            bool ok = ds4_engram_read(&t, &r, 1, out);
+            if (r) fputc(',', stdout);
+            printf("{\"ok\":%s", ok ? "true" : "false");
+            if (ok) p_f32hex("out", out, 256);
+            fputc('}', stdout);
+        }
+        fputc(']', stdout);
+        case_end();
+        ds4_engram_table_close(&t);
+    }
+    /* random table, ids with duplicates, per-row and batched */
+    for (int k = 0; k < 2; k++) {
+        enum { ROWS = 64 };
+        uint8_t tab[ROWS * DS4_ENGRAM_ROW_BYTES];
+        eg_rand_rows(tab, ROWS, 100 + 10 * k, 140 + 10 * k);
+        ds4_engram_table t;
+        eg_open_table(&t, tab, ROWS, 4096 + 100 * k);
+        uint32_t ids[2 * DS4_ENGRAM_COLS];
+        for (int i = 0; i < 2 * DS4_ENGRAM_COLS; i++) ids[i] = rnd32() % ROWS;
+        ids[5] = ids[4];
+        ids[30] = ids[4];
+        static float out[2 * DS4_ENGRAM_COLS * DS4_ENGRAM_DIM];
+        if (!ds4_engram_read_batch(&t, ids, 2, DS4_ENGRAM_COLS, out)) exit(2);
+        case_begin("random");
+        p_u32("offset", 4096 + 100 * k);
+        p_u32("rows", ROWS);
+        p_hex("table", tab, sizeof(tab));
+        p_u32s("ids", ids, 2 * DS4_ENGRAM_COLS);
+        p_f32hex("batch_out", out, sizeof(out) / sizeof(out[0]));
+        case_end();
+        ds4_engram_table_close(&t);
+    }
+    family_end();
+}
+
+static void fam_engram_add(void) {
+    family_begin("engram_add", "kernel_dsv41_engram_add (metal/dsv41.metal:93), transcribed (eg_add)",
+                 "residual (rows x 4 x width f32 hex), kv (rows x 5 x width, BF16-valued), q_norm/k_norm "
+                 "(4 x width), mask null or per-row bytes (zero = leave the row alone), eps; result = "
+                 "residual after. The C has no CPU path: this is a transcription of the Metal kernel "
+                 "with the SIMD reduction as lane partial sums added in lane order");
+    struct { uint32_t width, rows; int masked, zero_stream; float eps; } cs[] = {
+        {64, 1, 0, 0, 1e-6f}, {256, 3, 1, 1, 1e-6f}, {256, 1, 0, 0, 1e-20f},
+        {100, 2, 0, 0, 1e-6f}, {5120, 1, 0, 1, 1e-6f},
+    };
+    for (size_t k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        const uint32_t w = cs[k].width, rows = cs[k].rows;
+        float *res = malloc((size_t)rows * 4 * w * sizeof(float));
+        float *kv = malloc((size_t)rows * 5 * w * sizeof(float));
+        float *qw = malloc(4 * w * sizeof(float)), *kw = malloc(4 * w * sizeof(float));
+        float *out = malloc((size_t)rows * 4 * w * sizeof(float));
+        uint8_t mask[8] = {1, 0, 1, 1, 0, 1, 1, 1};
+        for (size_t i = 0; i < (size_t)rows * 4 * w; i++) res[i] = (float)(rndn() * 1.5);
+        for (size_t i = 0; i < (size_t)rows * 5 * w; i++) kv[i] = eg_bf16((float)(rndn() * 1.5));
+        for (uint32_t i = 0; i < 4 * w; i++) { qw[i] = (float)(rndn() * 0.5 + 1.0); kw[i] = (float)(rndn() * 0.5 + 1.0); }
+        if (cs[k].zero_stream) {
+            memset(res, 0, w * sizeof(float));                         /* h2 = 0 */
+            memset(kv + w, 0, w * sizeof(float));                      /* k2 = 0 */
+        }
+        memcpy(out, res, (size_t)rows * 4 * w * sizeof(float));
+        for (uint32_t t = 0; t < rows; t++)
+            if (!cs[k].masked || mask[t])
+                eg_add(out + (size_t)t * 4 * w, kv + (size_t)t * 5 * w, qw, kw, w, cs[k].eps);
+        case_begin(cs[k].masked ? "masked" : "plain");
+        p_u32("width", w);
+        p_u32("rows", rows);
+        p_u32("eps", fbits(cs[k].eps));
+        if (cs[k].masked) { printf(",\"mask\":["); for (uint32_t t = 0; t < rows; t++) printf(t ? ",%u" : "%u", mask[t]); fputc(']', stdout); }
+        else printf(",\"mask\":null");
+        p_f32hex("residual", res, (size_t)rows * 4 * w);
+        p_f32hex("kv", kv, (size_t)rows * 5 * w);
+        p_f32hex("q_norm", qw, 4 * w);
+        p_f32hex("k_norm", kw, 4 * w);
+        p_f32hex("result", out, (size_t)rows * 4 * w);
+        case_end();
+        free(res); free(kv); free(qw); free(kw); free(out);
+    }
+    family_end();
+}
+
+/* The whole pipeline at a tiny n_embd: hash, read both tables (real C), project
+ * with the real dot_f16_row, round to BF16, inject (transcribed kernel). */
+static void fam_engram_pipeline(void) {
+    family_begin("pipeline", "ds4_engram_hash + ds4_engram_read + dot_f16_row (ds4.c:9183) + eg_add",
+                 "tiny layout and tables (rows from the real hash), F16 engram_kv of (4+1)*width rows by "
+                 "6144, q/k norm, tokens; per token and table: result = residual after applying that "
+                 "table's layer to the token's residual (4 x width)");
+    enum { W = 4, TOKENS = 6, KVROWS = 5 * W };
+    eg_layout e;
+    eg_make_layout(&e, 120, 900, 2, 6);
+    uint8_t *tabs[2];
+    ds4_engram_table tables[2];
+    for (int t = 0; t < 2; t++) {
+        tabs[t] = malloc((size_t)e.l.rows[t] * DS4_ENGRAM_ROW_BYTES);
+        eg_rand_rows(tabs[t], e.l.rows[t], 118, 132);
+        eg_open_table(&tables[t], tabs[t], e.l.rows[t], 512);
+    }
+    static uint16_t kvw[KVROWS * 6144];
+    for (size_t i = 0; i < sizeof(kvw) / sizeof(kvw[0]); i++) kvw[i] = rnd_f16(8, 14);
+    float qw[4 * W], kw[4 * W];
+    for (int i = 0; i < 4 * W; i++) { qw[i] = (float)(rndn() * 0.5 + 1.0); kw[i] = (float)(rndn() * 0.5 + 1.0); }
+    int tokens[TOKENS];
+    uint8_t mask[TOKENS] = {1, 1, 0, 1, 1, 1};
+    for (int i = 0; i < TOKENS; i++) tokens[i] = (int)(rnd32() % 120);
+    ds4_engram_history h;
+    ds4_engram_history_reset(&h);
+    uint32_t ids[TOKENS * 48];
+    if (!ds4_engram_hash(&e.l, &h, tokens, mask, TOKENS, ids)) exit(2);
+    float res[TOKENS][4 * W], out[TOKENS][2][4 * W];
+    for (int t = 0; t < TOKENS; t++) for (int i = 0; i < 4 * W; i++) res[t][i] = (float)(rndn() * 1.5);
+    const float eps = 1e-6f;
+    for (int t = 0; t < TOKENS; t++) for (int tab = 0; tab < 2; tab++) {
+        static float rowsf[24 * 256];
+        if (!ds4_engram_read(&tables[tab], ids + t * 48 + tab * 24, 24, rowsf)) exit(2);
+        float kv[KVROWS];
+        for (int r = 0; r < KVROWS; r++) kv[r] = eg_bf16(dot_f16_row(kvw + (size_t)r * 6144, rowsf, 6144));
+        memcpy(out[t][tab], res[t], sizeof(res[t]));
+        eg_add(out[t][tab], kv, qw, kw, W, eps);
+    }
+    case_begin("pipeline");
+    eg_print_layout(&e);
+    p_u32("vocab_size", 120);
+    p_u32("width", W);
+    p_u32("offset", 512);
+    p_u32("eps", fbits(eps));
+    p_i32s("tokens", tokens, TOKENS);
+    printf(",\"mask\":["); for (int t = 0; t < TOKENS; t++) printf(t ? ",%u" : "%u", mask[t]); fputc(']', stdout);
+    p_hex("table0", tabs[0], (size_t)e.l.rows[0] * DS4_ENGRAM_ROW_BYTES);
+    p_hex("table1", tabs[1], (size_t)e.l.rows[1] * DS4_ENGRAM_ROW_BYTES);
+    p_hex("kv_weight", kvw, sizeof(kvw));
+    p_f32hex("q_norm", qw, 4 * W);
+    p_f32hex("k_norm", kw, 4 * W);
+    p_f32hex("residual", &res[0][0], TOKENS * 4 * W);
+    p_f32hex("result", &out[0][0][0], TOKENS * 2 * 4 * W);
+    case_end();
+    for (int t = 0; t < 2; t++) { ds4_engram_table_close(&tables[t]); free(tabs[t]); }
+    free(e.map);
+    family_end();
+}
+
+static int main_engram(void) {
+    fputs("{\"seed\":\"0x9E3779B97F4A7C15\",\"generator\":\"tools/ds4-kernel-oracle (engram)\","
+          "\"policy\":\"scalar C branches (NEON undefined), -O2 -ffp-contract=off\","
+          "\"families\":{", stdout);
+    fam_engram_layout();
+    fam_engram_hash();
+    fam_engram_read();
+    fam_engram_add();
+    fam_engram_pipeline();
+    fputs("\n}}\n", stdout);
+    return 0;
+}
+
 static int main_moe(void) {
     pthread_once(&iq2xxs_signed_grid_once, iq2xxs_signed_grid_init);
     fputs("{\"seed\":\"0x9E3779B97F4A7C15\",\"generator\":\"tools/ds4-kernel-oracle (moe)\","
@@ -1596,6 +2034,7 @@ static int main_moe(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "moe") == 0) return main_moe();
+    if (argc > 1 && strcmp(argv[1], "engram") == 0) return main_engram();
     /* The engine runs this at startup (ds4.c:2190); the Q8_K variant of the
      * IQ2_XXS dot reads the table without initialising it. */
     pthread_once(&iq2xxs_signed_grid_once, iq2xxs_signed_grid_init);

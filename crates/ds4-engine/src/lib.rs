@@ -8,6 +8,7 @@
 pub mod attn;
 pub mod compressor;
 pub mod dense;
+pub mod engram;
 pub mod error;
 pub mod ffn;
 pub mod gguf;
