@@ -11,12 +11,14 @@ mod qwen4_common;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use ds4_engine::qwen4::gdn::{self, GdnState};
 use ds4_engine::qwen4::hc;
+use ds4_engine::qwen4::model::Mixer;
 use ds4_engine::qwen4::model::Model;
 use ds4_engine::qwen4::ple::{self, PleHash, PleState};
 use ds4_engine::qwen4::pool::Pool;
 use qwen4_common::{
-    Class, bits, compare, fixture, fnv1a64, q4k_path, q8_path, seeded, shared_model,
+    Class, Rng, bits, compare, fixture, fnv1a64, q4k_path, q8_path, seeded, shared_model,
 };
 use serde_json::Value;
 
@@ -164,4 +166,101 @@ fn ple_matches_the_c() {
         assert_eq!(st.prev, u32s(&run["prev"]), "ple prev");
         println!("ple run: R {identical}/{total} bit-identical, hist hash and prev exact");
     }
+}
+
+/// A GDN case's starting state, regenerated from its seed.
+fn gdn_state(m: &Model, c: &Value) -> GdnState {
+    let mut st = GdnState::new(m.config());
+    if c["state"].as_str() == Some("seeded") {
+        let mut r = Rng::new(u64_of(&c["state_seed"]));
+        st.s = r.fill(st.s.len(), f32_of(&c["state_scale"]));
+        st.hist = r.fill(st.hist.len(), f32_of(&c["hist_scale"]));
+    }
+    st
+}
+
+/// Runs every step of a GDN case on `pool`: the outputs and the final state.
+fn gdn_run(m: &Model, pool: &Pool, c: &Value) -> (Vec<Vec<f32>>, GdnState) {
+    let cfg = m.config();
+    let il = usize_of(&c["layer"]);
+    let Mixer::Gdn(w) = &m.layer(il).mixer else {
+        panic!("layer {il} is not GDN");
+    };
+    let mut st = gdn_state(m, c);
+    let mut outs = Vec::new();
+    for step in c["steps"].as_array().expect("steps") {
+        let x = seeded(
+            u64_of(&step["x_seed"]),
+            cfg.n_embd,
+            f32_of(&step["x_scale"]),
+        );
+        let mut out = vec![0.0f32; cfg.n_embd];
+        gdn::step(m, pool, w, cfg, &mut st, &x, &mut out).expect("gdn");
+        outs.push(out);
+    }
+    (outs, st)
+}
+
+#[test]
+fn gdn_matches_the_c() {
+    for c in cases("gdn") {
+        let Some(m) = model_for(c, "gdn_matches_the_c") else {
+            continue;
+        };
+        let name = format!(
+            "gdn {} layer {} state {} x_scale {}",
+            c["file"].as_str().expect("file"),
+            c["layer"],
+            c["state"].as_str().expect("state"),
+            f32_of(&c["steps"][0]["x_scale"])
+        );
+        let (outs, st) = gdn_run(m, pool(), c);
+        let (mut identical, mut total) = (0, 0);
+        for (i, (out, step)) in outs
+            .iter()
+            .zip(c["steps"].as_array().expect("steps"))
+            .enumerate()
+        {
+            let rep = compare(
+                &format!("{name} step {i}"),
+                out,
+                &bits(&step["out"]),
+                Class::Libm,
+            );
+            identical += rep.identical;
+            total += rep.n;
+        }
+        let samples = c["state_samples"].as_array().expect("samples");
+        let got: Vec<f32> = samples.iter().map(|p| st.s[usize_of(&p[0])]).collect();
+        let want: Vec<f32> = samples.iter().map(|p| f32_of(&p[1])).collect();
+        compare(&format!("{name} state samples"), &got, &want, Class::Libm);
+        assert_eq!(
+            format!("{:016x}", fnv1a64(&st.hist)),
+            c["hist_hash"].as_str().expect("hist_hash"),
+            "{name}: conv history hash"
+        );
+        let s_hash =
+            format!("{:016x}", fnv1a64(&st.s)) == c["state_hash"].as_str().expect("state_hash");
+        println!("{name}: out {identical}/{total} bit-identical, state hash match {s_hash}");
+    }
+}
+
+#[test]
+fn gdn_threads_do_not_change_the_result() {
+    let c = cases("gdn")
+        .iter()
+        .find(|c| c["file"] == "Q4K" && c["layer"] == 0 && c["state"] == "seeded")
+        .expect("a seeded layer 0 case");
+    let Some(m) = model_for(c, "gdn_threads_do_not_change_the_result") else {
+        return;
+    };
+    let one = Pool::new(1);
+    let (o1, s1) = gdn_run(m, &one, c);
+    let (on, sn) = gdn_run(m, pool(), c);
+    for (a, b) in o1.iter().zip(&on) {
+        compare("gdn out 1 vs N threads", a, b, Class::Exact);
+    }
+    compare("gdn state 1 vs N threads", &s1.s, &sn.s, Class::Exact);
+    compare("gdn hist 1 vs N threads", &s1.hist, &sn.hist, Class::Exact);
+    println!("gdn: 1 and {} threads bit-identical", pool().threads());
 }
