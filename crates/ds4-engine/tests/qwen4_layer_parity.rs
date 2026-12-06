@@ -11,14 +11,16 @@ mod qwen4_common;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use ds4_engine::quant::f16;
 use ds4_engine::qwen4::attn::{self, AttnCache};
 use ds4_engine::qwen4::gdn::{self, GdnState};
 use ds4_engine::qwen4::hc;
-use ds4_engine::qwen4::model::{Mixer, Model};
+use ds4_engine::qwen4::model::{AttnWeights, Mixer, Model};
 use ds4_engine::qwen4::moe;
 use ds4_engine::qwen4::ple::{self, PleHash, PleState};
 use ds4_engine::qwen4::pool::Pool;
 use ds4_engine::qwen4::rope::{Rope, text_pos3};
+use ds4_engine::qwen4::state::KvF16;
 use qwen4_common::{
     Class, Rng, bits, compare, fixture, fnv1a64, q4k_path, q8_path, seeded, shared_model,
 };
@@ -443,6 +445,96 @@ fn attention_threads_do_not_change_the_result() {
         println!(
             "attention pos {pos}: 1 and {} threads bit-identical",
             pool().threads()
+        );
+    }
+}
+
+/// An attention case's history as a session cache: K and V rounded to f16
+/// on write, raw keys f32, a block key (`block_key`, rounded) per complete
+/// block, as the GPU stores them.
+fn attn_cache_f16(m: &Model, w: &AttnWeights, c: &Value, pos3: &[[u32; 3]]) -> KvF16 {
+    let cfg = m.config();
+    let f32s = attn_cache(cfg, c);
+    let k_norm = m.f32s(&w.idx_k_norm).expect("k norm");
+    let rope = Rope::from_config(cfg, None);
+    let di = cfg.idx_head_dim;
+    let mut block_k = Vec::new();
+    for b in 0..f32s.len() / 4 {
+        let key = attn::block_key(
+            &f32s.idx_k[b * 4 * di..(b + 1) * 4 * di],
+            &k_norm,
+            pos3[b * 4],
+            &rope,
+            cfg.rms_eps,
+        );
+        block_k.extend(key.iter().map(|&x| f16::from_f32(x)));
+    }
+    KvF16 {
+        k: f32s.k.iter().map(|&x| f16::from_f32(x)).collect(),
+        v: f32s.v.iter().map(|&x| f16::from_f32(x)).collect(),
+        idx_k: f32s.idx_k,
+        block_k,
+    }
+}
+
+#[test]
+fn attention_f16_tracks_the_c() {
+    // The bound is stated before measuring: per case, max |r - c| <= 5e-3 *
+    // max(1, max |c|) over `out`. f16 stores each K/V value with a relative
+    // step of 2^-11, and the output is a convex combination of V rows under
+    // a softmax perturbed by rounded K. A miss is a finding, not a reason to
+    // widen the bound.
+    for c in cases("attn") {
+        let Some(m) = model_for(c, "attention_f16_tracks_the_c") else {
+            continue;
+        };
+        let cfg = m.config();
+        let (il, pos) = (usize_of(&c["layer"]), usize_of(&c["pos"]));
+        let Mixer::Attn(w) = &m.layer(il).mixer else {
+            panic!("layer {il} is not attention");
+        };
+        let name = format!("f16 attention layer {il} pos {pos}");
+        let pos3 = text_positions(pos);
+        let rope = Rope::from_config(cfg, None);
+        let mut cache = attn_cache_f16(m, w, c, &pos3);
+        assert_eq!(cache.len(), pos);
+        let x = seeded(u64_of(&c["x_seed"]), cfg.n_embd, f32_of(&c["x_scale"]));
+        let mut out = vec![0.0f32; cfg.n_embd];
+        attn::step_f16(m, pool(), w, cfg, &rope, &mut cache, &pos3, &x, &mut out)
+            .expect("f16 attention");
+        assert_eq!(cache.len(), pos + 1);
+        assert_eq!(cache.blocks(), (pos + 1) / 4);
+        let idx_q = m.rows(&w.idx_q).expect("indexer q");
+        let qi: Vec<f32> = (0..idx_q.rows).map(|r| idx_q.dot(r, &x)).collect();
+        let keys: Vec<f32> = cache.block_k.iter().map(|&h| f16::to_f32(h)).collect();
+        let sel = attn::select_from_keys(
+            &qi,
+            &m.f32s(&w.idx_q_norm).expect("q norm"),
+            &keys,
+            &pos3,
+            pos,
+            &rope,
+            cfg.rms_eps,
+            cfg.idx_top_k,
+        );
+        assert_eq!(sel, sel_of(&c["sel"], pos), "{name}: selection");
+        let want = bits(&c["out"]);
+        let scale = want.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+        let (mut worst, mut same) = (0.0f32, 0usize);
+        for (&r, &w) in out.iter().zip(&want) {
+            if r.to_bits() == w.to_bits() {
+                same += 1;
+            }
+            worst = worst.max((r - w).abs());
+        }
+        let ratio = worst / (5e-3 * scale);
+        println!(
+            "{name}: {same}/{} bit-identical, worst {worst:e}, {ratio:.4} of the bound, selection exact",
+            want.len()
+        );
+        assert!(
+            worst <= 5e-3 * scale,
+            "{name}: worst {worst:e} over 5e-3 * {scale:e}"
         );
     }
 }

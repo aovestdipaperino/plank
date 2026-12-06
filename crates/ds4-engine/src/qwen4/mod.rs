@@ -28,6 +28,7 @@ pub mod ops;
 pub mod ple;
 pub mod pool;
 pub mod rope;
+pub mod state;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;

@@ -10,9 +10,10 @@
 mod qwen4_common;
 
 use ds4_engine::quant::{bf16, f16, f32 as qf32, q4_k, q8_0};
+use ds4_engine::qwen4::attn;
 use ds4_engine::qwen4::ops;
 use ds4_engine::qwen4::ple::{PleHash, step_rows};
-use ds4_engine::qwen4::rope::Rope;
+use ds4_engine::qwen4::rope::{Rope, text_pos3};
 use qwen4_common::{Class, bits, compare, fixture, seeded};
 use serde_json::Value;
 
@@ -224,4 +225,79 @@ fn ple_step_matches_the_c() {
         }
     }
     println!("{} ple_step sequences exact", cases.len());
+}
+
+/// `pos3[t] = [t, t, t]` for `t <= pos`.
+fn text_positions(pos: usize) -> Vec<[u32; 3]> {
+    (0..=pos)
+        .map(|t| text_pos3(u32::try_from(t).expect("position fits u32")))
+        .collect()
+}
+
+#[test]
+fn select_from_keys_matches_select_blocks() {
+    // The `select` cases of `layers.json`, regenerated as
+    // `qwen4_layer_parity::select_matches_the_c` does, scored over keys
+    // pooled once by `block_key` instead of on the fly.
+    const DI: usize = 128;
+    let rope = Rope::new(64, 1e7, 1_048_576, None);
+    let layers = fixture("layers.json");
+    let cases = layers["select"].as_array().expect("select");
+    assert!(!cases.is_empty());
+    for c in cases {
+        let pos = uint(c, "pos");
+        let tie = str_of(c, "tie");
+        let mut idx_k = vec![0.0f32; (pos + 1) * DI];
+        if !c["k_seed"].is_null() {
+            let scale = bits_of(&c["k_scale"]);
+            let keys = seeded(c["k_seed"].as_u64().expect("k_seed"), pos * DI, scale);
+            idx_k[..pos * DI].copy_from_slice(&keys);
+        }
+        let mut pos3 = text_positions(pos);
+        if !c["dup"].is_null() {
+            let (src, first, end) = (
+                uint(&c["dup"], "src"),
+                uint(&c["dup"], "first"),
+                uint(&c["dup"], "end"),
+            );
+            for b in first..end {
+                idx_k.copy_within(src * 4 * DI..(src + 1) * 4 * DI, b * 4 * DI);
+            }
+        }
+        for o in c["pos3_override"].as_array().expect("pos3_override") {
+            let o = u32s(o);
+            pos3[o[0] as usize] = [o[1], o[2], o[3]];
+        }
+        idx_k[pos * DI..].copy_from_slice(&bits(&c["k_pos"]));
+        let k_norm = bits(&c["k_norm"]);
+        let n_blocks = (pos + 1) / 4;
+        let mut keys = Vec::with_capacity(n_blocks * DI);
+        for b in 0..n_blocks {
+            keys.extend(attn::block_key(
+                &idx_k[b * 4 * DI..(b + 1) * 4 * DI],
+                &k_norm,
+                pos3[b * 4],
+                &rope,
+                1.0e-6,
+            ));
+        }
+        let sel = attn::select_from_keys(
+            &bits(&c["qi"]),
+            &bits(&c["q_norm"]),
+            &keys,
+            &pos3,
+            pos,
+            &rope,
+            1.0e-6,
+            2048,
+        );
+        let gap = bits_of(&c["gap"]);
+        let score512 = bits_of(&c["score512"]);
+        if !cfg!(target_os = "macos") && gap < 1e-5 * score512.abs() {
+            println!("select pos {pos} {tie}: near tie, not asserted off macOS");
+            continue;
+        }
+        assert_eq!(sel, u32s(&c["sel"]), "select pos {pos} tie {tie}");
+        println!("select pos {pos} {tie}: {} indices exact", sel.len());
+    }
 }
