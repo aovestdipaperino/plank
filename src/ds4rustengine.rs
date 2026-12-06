@@ -129,10 +129,17 @@ fn wanted_device(
 /// The Metal stepper over `model`, sized for `ctx` tokens.
 #[cfg(target_os = "macos")]
 fn metal_stepper(model: &Arc<Model>, ctx: u32) -> Result<SharedStepper, EngineError> {
+    use ds4_engine::metal::stepper::{DEFAULT_CHUNK, GpuStepper};
     let slots = expert_slots();
-    let gpu = ds4_engine::metal::stepper::GpuStepper::new(Arc::clone(model), ctx, slots)
-        .map_err(|e| err(&e))?;
-    kv_debug(|| format!("ds4-rust: Metal stepper, {slots} expert slots"));
+    // Batched prefill chunk: `PLANK_DS4_RUST_CHUNK` (1 turns it off).
+    let chunk = std::env::var("PLANK_DS4_RUST_CHUNK")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_CHUNK);
+    let gpu = GpuStepper::new(Arc::clone(model), ctx, slots)
+        .map_err(|e| err(&e))?
+        .with_chunk(chunk);
+    kv_debug(|| format!("ds4-rust: Metal stepper, {slots} expert slots, prefill chunk {chunk}"));
     Ok(Arc::new(gpu))
 }
 
@@ -644,6 +651,14 @@ impl Ds4RustEngine {
         self.session.tokens()
     }
 
+    /// The tokens a warm walk in progress would prefill (after
+    /// `warm_reset` and `warm_append`), for probes that drive a stepper
+    /// directly over plank's real prompt.
+    #[must_use]
+    pub fn warm_token_ids(&self) -> Vec<u32> {
+        to_u32(&self.warm_tokens)
+    }
+
     /// Drops the recorded tokens and the live KV.
     fn invalidate(&mut self) {
         self.chat.invalidate();
@@ -682,8 +697,9 @@ impl Ds4RustEngine {
     }
 
     /// Makes the session hold exactly `tokens`, keeping the common prefix
-    /// (rewound through the journal) and evaluating the rest one token at a
-    /// time with progress. Returns `false` when `interrupt` stopped it.
+    /// (rewound through the journal) and evaluating the rest with progress,
+    /// one token at a time or, on a stepper with a batched path, a chunk at
+    /// a time. Returns `false` when `interrupt` stopped it.
     fn prefill_to(
         &mut self,
         tokens: &[u32],
@@ -734,11 +750,16 @@ impl Ds4RustEngine {
         )));
         let start = std::time::Instant::now();
         let mut total = count(tokens.len());
-        for &t in &tokens[base..] {
+        // A stepper with a batched path (Metal) takes the prompt a chunk at
+        // a time; the interrupt and the progress follow the chunks.
+        let chunk = self.model.0.chunk().max(1);
+        for part in tokens[base..].chunks(chunk) {
             if interrupt() {
                 return Ok(false);
             }
-            self.step(t)?;
+            self.session
+                .append(self.model.0.as_ref(), part)
+                .map_err(|e| err(&e))?;
             on_event(EngineEvent::Prefill(PrefillProgress::from_absolute(
                 count(base),
                 count(self.session.pos()),
