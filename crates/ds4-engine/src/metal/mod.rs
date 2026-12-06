@@ -33,14 +33,8 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
-/// The assembled library source, when the build found ds4's sources.
-#[cfg(ds4_metal_src)]
-const SOURCE: Option<&str> = Some(include_str!(concat!(
-    env!("OUT_DIR"),
-    "/ds4_metal_source.metal"
-)));
-#[cfg(not(ds4_metal_src))]
-const SOURCE: Option<&str> = None;
+/// The assembled library source (`build.rs`, from the vendored `metal/`).
+const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/ds4_metal_source.metal"));
 
 /// `FC_MUL_MV`: the function-constant index of `FC_mul_mv_nsg`.
 const FC_MUL_MV: usize = 600;
@@ -78,13 +72,9 @@ impl Context {
     /// The system default device with ds4's library compiled.
     ///
     /// # Errors
-    /// [`Error::Unsupported`] without a Metal device, without the kernel
-    /// sources (built without `refs/ds4`), or when the library fails to
-    /// compile.
+    /// [`Error::Unsupported`] without a Metal device, or when the library
+    /// fails to compile.
     pub fn new() -> Result<Arc<Self>> {
-        let source = SOURCE.ok_or_else(|| {
-            Error::Unsupported("built without ds4's Metal sources (refs/ds4)".into())
-        })?;
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| Error::Unsupported("no Metal device".into()))?;
         let queue = device
@@ -104,7 +94,7 @@ impl Context {
         // types Metal documents for preprocessor macros.
         unsafe { options.setPreprocessorMacros(Some(&macros)) };
         let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+            .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), Some(&options))
             .map_err(|e| metal_err("library compile", e))?;
         Ok(Arc::new(Self {
             device,
