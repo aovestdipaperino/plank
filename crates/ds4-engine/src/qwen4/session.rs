@@ -235,6 +235,331 @@ pub fn evict_index(depths: &[usize]) -> usize {
     best.1
 }
 
+/// A session's sizes and checkpoint policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionConfig {
+    /// Most tokens the session holds.
+    pub ctx: usize,
+    /// A checkpoint is taken after a span once the depth is at least this
+    /// far past the newest checkpoint (0 when there is none).
+    pub checkpoint_every: usize,
+    /// Most checkpoints kept; [`evict_index`] picks the one to drop.
+    pub checkpoints: usize,
+}
+
+impl SessionConfig {
+    /// The default checkpoint interval.
+    pub const CHECKPOINT_EVERY: usize = 512;
+    /// The default number of checkpoints kept (about 505 MiB on the CPU).
+    pub const CHECKPOINTS: usize = 8;
+
+    /// `ctx` with the two defaults.
+    #[must_use]
+    pub fn new(ctx: usize) -> Self {
+        Self {
+            ctx,
+            checkpoint_every: Self::CHECKPOINT_EVERY,
+            checkpoints: Self::CHECKPOINTS,
+        }
+    }
+}
+
+/// A Qwen4 session over a backend: the token transcript, the span log (each
+/// `prefill` call one span, each `step` a span of 1), recurrent checkpoints
+/// at span ends, and exact truncation by restoring the newest checkpoint at
+/// or below the cut and replaying the recorded spans clipped to it.
+#[derive(Debug)]
+pub struct Session<S: Stepper> {
+    s: S,
+    cfg: SessionConfig,
+    tokens: Vec<u32>,
+    spans: Vec<u32>,
+    ckpts: Vec<S::Ckpt>,
+    logits: Option<Vec<f32>>,
+    last_replay: usize,
+}
+
+/// `n` as a span length.
+fn span_len(n: usize) -> u32 {
+    u32::try_from(n).expect("a span fits u32")
+}
+
+impl<S: Stepper> Session<S> {
+    /// An empty session on `s` (which is reset).
+    ///
+    /// # Errors
+    /// `ctx` above the backend's `cap()`, `checkpoints < 2`, or
+    /// `checkpoint_every == 0`.
+    pub fn new(mut s: S, cfg: SessionConfig) -> Result<Self> {
+        if cfg.ctx > s.cap() {
+            return Err(Error::Format(format!(
+                "qwen4 session: context {} above the backend's {}",
+                cfg.ctx,
+                s.cap()
+            )));
+        }
+        if cfg.checkpoints < 2 || cfg.checkpoint_every == 0 {
+            return Err(Error::Format(format!(
+                "qwen4 session: needs at least 2 checkpoints and a nonzero interval, got {cfg:?}"
+            )));
+        }
+        s.reset();
+        Ok(Self {
+            s,
+            cfg,
+            tokens: Vec::new(),
+            spans: Vec::new(),
+            ckpts: Vec::new(),
+            logits: None,
+            last_replay: 0,
+        })
+    }
+
+    /// The tokens the session holds.
+    #[must_use]
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Most tokens the session holds.
+    #[must_use]
+    pub fn ctx(&self) -> usize {
+        self.cfg.ctx
+    }
+
+    /// The span lengths, summing to `tokens().len()`.
+    #[must_use]
+    pub fn spans(&self) -> &[u32] {
+        &self.spans
+    }
+
+    /// The depths of the checkpoints kept, ascending.
+    #[must_use]
+    pub fn checkpoint_depths(&self) -> Vec<usize> {
+        self.ckpts.iter().map(S::ckpt_depth).collect()
+    }
+
+    /// Tokens replayed by the last `truncate` (0 for a no-op).
+    #[must_use]
+    pub fn last_replay(&self) -> usize {
+        self.last_replay
+    }
+
+    /// The longest prefix of the first `n` tokens a cut can keep exactly:
+    /// every prefix is reachable, so `min(n, len)`.
+    #[must_use]
+    pub fn reusable(&self, n: usize) -> usize {
+        n.min(self.tokens.len())
+    }
+
+    /// The backend.
+    #[must_use]
+    pub fn stepper(&self) -> &S {
+        &self.s
+    }
+
+    /// Keeps the first `n` tokens exactly; returns the new length. Drops
+    /// every checkpoint deeper than `n`, restores the newest one left (or
+    /// resets), and replays the tokens up to `n` following the recorded
+    /// spans clipped to the cut; `last_replay()` reports how many.
+    ///
+    /// # Errors
+    /// A replay failure, after which the session is empty.
+    pub fn truncate(&mut self, n: usize) -> Result<usize> {
+        if n >= self.tokens.len() {
+            self.last_replay = 0;
+            return Ok(self.tokens.len());
+        }
+        self.rebuild(n)?;
+        Ok(n)
+    }
+
+    /// Restores the newest checkpoint at or below `n` and replays to `n`.
+    /// Takes no new checkpoint. On failure the session is emptied.
+    fn rebuild(&mut self, n: usize) -> Result<()> {
+        self.ckpts.retain(|c| S::ckpt_depth(c) <= n);
+        let c = if let Some(ck) = self.ckpts.last() {
+            let depth = S::ckpt_depth(ck);
+            if let Err(e) = self.s.restore_ckpt(ck) {
+                self.clear();
+                return Err(e);
+            }
+            depth
+        } else {
+            self.s.reset();
+            0
+        };
+        // Clip the span log at n.
+        let mut kept = Vec::with_capacity(self.spans.len());
+        let mut end = 0usize;
+        for &len in &self.spans {
+            if end >= n {
+                break;
+            }
+            let take = (len as usize).min(n - end);
+            kept.push(span_len(take));
+            end += take;
+        }
+        self.spans = kept;
+        self.tokens.truncate(n);
+        self.logits = None;
+        self.last_replay = n - c;
+        // Replay [c, n) span piece by span piece.
+        let mut a = 0usize;
+        let mut pieces = Vec::new();
+        for &len in &self.spans {
+            let b = a + len as usize;
+            if b > c {
+                pieces.push((a.max(c), b));
+            }
+            a = b;
+        }
+        let last = pieces.len();
+        for (i, (from, to)) in pieces.into_iter().enumerate() {
+            match self.s.forward(&self.tokens[from..to], i + 1 == last) {
+                Ok(l) => {
+                    if i + 1 == last {
+                        self.logits = l;
+                    }
+                }
+                Err(e) => {
+                    self.clear();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Empties the session and the backend.
+    fn clear(&mut self) {
+        self.s.reset();
+        self.tokens.clear();
+        self.spans.clear();
+        self.ckpts.clear();
+        self.logits = None;
+    }
+
+    fn check_room(&self, n: usize) -> Result<()> {
+        if self.tokens.len() + n > self.cfg.ctx {
+            return Err(Error::Format(format!(
+                "context full: {} + {n} tokens above the session's {}",
+                self.tokens.len(),
+                self.cfg.ctx
+            )));
+        }
+        Ok(())
+    }
+
+    /// Records a span that ran, then checkpoints by the policy.
+    fn after_span(&mut self, toks: &[u32], prefill: bool) -> Result<()> {
+        self.tokens.extend_from_slice(toks);
+        self.spans.push(span_len(toks.len()));
+        let len = self.tokens.len();
+        let newest = self.ckpts.last().map_or(0, S::ckpt_depth);
+        if prefill || len - newest >= self.cfg.checkpoint_every {
+            let c = self.s.save_ckpt()?;
+            self.ckpts.push(c);
+            if self.ckpts.len() > self.cfg.checkpoints {
+                let i = evict_index(&self.checkpoint_depths());
+                self.ckpts.remove(i);
+            }
+        }
+        Ok(())
+    }
+
+    /// Undoes a failed span: back to `old_len` by checkpoint and replay, or
+    /// empty if that fails too. Returns `e`.
+    fn undo(&mut self, old_len: usize, e: Error) -> Error {
+        if self.rebuild(old_len).is_err() {
+            self.clear();
+        }
+        e
+    }
+
+    /// Runs `toks` as one span and returns its last row's logits; `None`
+    /// when `interrupt()` answered true before it ran (polled once).
+    ///
+    /// # Errors
+    /// `Error::Format("context full: ...")` before running when it would not
+    /// fit; a backend failure, after which the session is back at its old
+    /// length (or empty when that also failed).
+    ///
+    /// # Panics
+    /// If the backend returns no logits for a span that asked for them.
+    pub fn prefill(
+        &mut self,
+        toks: &[u32],
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>> {
+        if interrupt() {
+            return Ok(None);
+        }
+        if toks.is_empty() {
+            return Ok(self.logits.clone());
+        }
+        self.check_room(toks.len())?;
+        let old = self.tokens.len();
+        let logits = match self.s.forward(toks, true) {
+            Ok(l) => l.expect("a prefill asks for logits"),
+            Err(e) => return Err(self.undo(old, e)),
+        };
+        self.logits = Some(logits.clone());
+        if let Err(e) = self.after_span(toks, true) {
+            return Err(self.undo(old, e));
+        }
+        Ok(Some(logits))
+    }
+
+    /// One token as a span of 1; returns its logits.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    ///
+    /// # Panics
+    /// If the backend returns no logits.
+    pub fn step(&mut self, tok: u32) -> Result<Vec<f32>> {
+        self.check_room(1)?;
+        let old = self.tokens.len();
+        let logits = match self.s.forward(&[tok], true) {
+            Ok(l) => l.expect("a step asks for logits"),
+            Err(e) => return Err(self.undo(old, e)),
+        };
+        self.logits = Some(logits.clone());
+        if let Err(e) = self.after_span(&[tok], false) {
+            return Err(self.undo(old, e));
+        }
+        Ok(logits)
+    }
+
+    /// One token as a span of 1; returns the argmax of its logits, which are
+    /// not read back (so a snapshot right after it is refused).
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn step_greedy(&mut self, tok: u32) -> Result<u32> {
+        self.check_room(1)?;
+        let old = self.tokens.len();
+        let next = match self.s.forward_greedy(tok) {
+            Ok(t) => t,
+            Err(e) => return Err(self.undo(old, e)),
+        };
+        self.logits = None;
+        if let Err(e) = self.after_span(&[tok], false) {
+            return Err(self.undo(old, e));
+        }
+        Ok(next)
+    }
+}
+
+/// The family's `truncates_exactly()` answer: false only when
+/// `PLANK_QWEN4_EXACT` is exactly `"0"`. The session behaves the same
+/// either way.
+#[must_use]
+pub fn exact_truncation_from_env() -> bool {
+    std::env::var_os("PLANK_QWEN4_EXACT").is_none_or(|v| v != "0")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -397,5 +722,260 @@ pub(crate) mod tests {
         let lb = b.forward(&[1, 2, 3, 4], true).unwrap();
         assert_eq!((a.len, a.h), (b.len, b.h));
         assert_eq!(la, lb);
+    }
+    fn never() -> bool {
+        false
+    }
+
+    fn cfg4(ctx: usize) -> SessionConfig {
+        SessionConfig {
+            ctx,
+            checkpoint_every: 4,
+            checkpoints: 3,
+        }
+    }
+
+    fn fake_session(ctx: usize) -> Session<FakeStepper> {
+        Session::new(FakeStepper::new(64), cfg4(ctx)).expect("session")
+    }
+
+    /// The token at transcript position `i`.
+    fn tok(i: usize) -> u32 {
+        u32::try_from(i * 7 + 100).expect("small")
+    }
+
+    fn toks(a: usize, b: usize) -> Vec<u32> {
+        (a..b).map(tok).collect()
+    }
+
+    /// The reference sequence: prefill 3, prefill 5, four steps, prefill 6.
+    fn fed() -> Session<FakeStepper> {
+        let mut s = fake_session(64);
+        s.prefill(&toks(0, 3), &never).unwrap();
+        s.prefill(&toks(3, 8), &never).unwrap();
+        for i in 8..12 {
+            s.step(tok(i)).unwrap();
+        }
+        s.prefill(&toks(12, 18), &never).unwrap();
+        s
+    }
+
+    /// The reference spans clipped at `n`.
+    fn clipped(n: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut a = 0;
+        for len in [3usize, 5, 1, 1, 1, 1, 6] {
+            let b = (a + len).min(n);
+            if b > a {
+                out.push((a, b));
+            }
+            a += len;
+        }
+        out
+    }
+
+    #[test]
+    fn session_config_defaults_and_checks() {
+        let c = SessionConfig::new(4096);
+        assert_eq!((c.ctx, c.checkpoint_every, c.checkpoints), (4096, 512, 8));
+        assert!(
+            Session::new(FakeStepper::new(64), cfg4(65)).is_err(),
+            "ctx above cap"
+        );
+        let bad = SessionConfig {
+            checkpoints: 1,
+            ..cfg4(64)
+        };
+        assert!(Session::new(FakeStepper::new(64), bad).is_err());
+        let bad = SessionConfig {
+            checkpoint_every: 0,
+            ..cfg4(64)
+        };
+        assert!(Session::new(FakeStepper::new(64), bad).is_err());
+    }
+
+    #[test]
+    fn prefill_records_spans_and_checkpoints() {
+        let mut s = fake_session(64);
+        s.prefill(&toks(0, 3), &never).unwrap();
+        assert_eq!(s.checkpoint_depths(), [3]);
+        s.prefill(&toks(3, 8), &never).unwrap();
+        assert_eq!(s.checkpoint_depths(), [3, 8]);
+        for i in 8..11 {
+            s.step(tok(i)).unwrap();
+            assert_eq!(s.checkpoint_depths(), [3, 8], "step {i}");
+        }
+        s.step(tok(11)).unwrap();
+        assert_eq!(
+            s.checkpoint_depths(),
+            [3, 8, 12],
+            "interval at the 4th step"
+        );
+        assert_eq!(evict_index(&[3, 8, 12, 18]), 0);
+        s.prefill(&toks(12, 18), &never).unwrap();
+        assert_eq!(s.spans(), [3, 5, 1, 1, 1, 1, 6]);
+        assert_eq!(s.checkpoint_depths(), [8, 12, 18]);
+        assert_eq!(s.tokens(), toks(0, 18));
+        assert_eq!(s.stepper().len, 18);
+    }
+
+    #[test]
+    fn truncate_equals_fresh_clipped_spans() {
+        for n in 0..=18 {
+            let mut s = fed();
+            assert_eq!(s.truncate(n).unwrap(), n);
+            let got = s.prefill(&[7, 7], &never).unwrap();
+            let mut f = fake_session(64);
+            for (a, b) in clipped(n) {
+                f.prefill(&toks(a, b), &never).unwrap();
+            }
+            let want = f.prefill(&[7, 7], &never).unwrap();
+            assert_eq!(s.stepper().h, f.stepper().h, "n {n}");
+            assert_eq!(s.tokens(), f.tokens(), "n {n}");
+            assert_eq!(got, want, "n {n}");
+            assert_eq!(s.spans(), f.spans(), "n {n}");
+        }
+    }
+
+    #[test]
+    fn truncate_drops_deeper_checkpoints() {
+        let mut s = fed();
+        let before = s.checkpoint_depths();
+        s.truncate(10).unwrap();
+        assert_eq!(s.checkpoint_depths(), [8]);
+        assert!(s.checkpoint_depths().iter().all(|d| before.contains(d)));
+        assert_eq!(s.spans(), [3, 5, 1, 1]);
+        s.truncate(30).unwrap();
+        assert_eq!(s.last_replay(), 0, "truncating past the end is a no-op");
+        assert_eq!(s.tokens().len(), 10);
+    }
+
+    #[test]
+    fn reusable_is_min_n_len() {
+        let s = fed();
+        for n in [0, 1, 9, 17, 18, 19, 1000] {
+            assert_eq!(s.reusable(n), n.min(18));
+        }
+    }
+
+    #[test]
+    fn last_replay_is_bounded_by_the_newest_checkpoint() {
+        let mut s = fed();
+        assert_eq!(s.checkpoint_depths(), [8, 12, 18]);
+        s.truncate(14).unwrap();
+        assert_eq!(s.last_replay(), 2);
+        s.truncate(11).unwrap();
+        assert_eq!(s.last_replay(), 3);
+        assert_eq!(s.checkpoint_depths(), [8]);
+        s.truncate(2).unwrap();
+        assert_eq!(s.last_replay(), 2, "from zero");
+        assert!(s.checkpoint_depths().is_empty());
+        s.truncate(0).unwrap();
+        assert_eq!(s.last_replay(), 0);
+        assert_eq!((s.stepper().len, s.stepper().h), (0, 0));
+    }
+
+    #[test]
+    fn interrupt_before_running_changes_nothing() {
+        let mut s = fed();
+        let h = s.stepper().h;
+        assert_eq!(s.prefill(&[1, 2], &|| true).unwrap(), None);
+        assert_eq!(s.tokens().len(), 18);
+        assert_eq!(s.stepper().h, h);
+        assert_eq!(s.spans().len(), 7);
+    }
+
+    #[test]
+    fn context_full_is_refused_before_running() {
+        let mut s = fake_session(10);
+        s.prefill(&toks(0, 8), &never).unwrap();
+        let h = s.stepper().h;
+        let e = s.prefill(&toks(8, 11), &never).unwrap_err();
+        assert!(e.to_string().contains("context full"), "{e}");
+        assert_eq!((s.tokens().len(), s.stepper().h), (8, h));
+        s.step(1).unwrap();
+        s.step_greedy(2).unwrap();
+        assert!(s.step(3).unwrap_err().to_string().contains("context full"));
+        assert!(s.step_greedy(3).is_err());
+        assert_eq!(s.tokens().len(), 10);
+    }
+
+    fn failing(twice: bool) -> (Session<FakeStepper>, u64, Error) {
+        let mut s = fake_session(64);
+        s.prefill(&toks(0, 3), &never).unwrap();
+        s.step(tok(3)).unwrap();
+        s.step(tok(4)).unwrap();
+        assert_eq!(s.checkpoint_depths(), [3]);
+        let h = s.stepper().h;
+        s.s.fail_at = Some(7);
+        s.s.fail_twice = twice;
+        let e = s.prefill(&toks(5, 9), &never).unwrap_err();
+        (s, h, e)
+    }
+
+    #[test]
+    fn failed_forward_undoes_to_the_old_length() {
+        let (s, h, e) = failing(false);
+        assert!(e.to_string().contains("fake failure"), "{e}");
+        assert_eq!(s.tokens(), toks(0, 5));
+        assert_eq!(s.spans(), [3, 1, 1]);
+        assert_eq!((s.stepper().len, s.stepper().h), (5, h));
+        let (s, _, e) = failing(true);
+        assert!(e.to_string().contains("fake failure"), "{e}");
+        assert!(s.tokens().is_empty() && s.spans().is_empty());
+        assert!(s.checkpoint_depths().is_empty());
+        assert_eq!((s.stepper().len, s.stepper().h), (0, 0));
+    }
+
+    #[test]
+    fn step_greedy_reads_no_logits() {
+        let mut s = fake_session(64);
+        s.prefill(&toks(0, 3), &never).unwrap();
+        let mut twin = fake_session(64);
+        twin.prefill(&toks(0, 3), &never).unwrap();
+        for i in 3..8 {
+            assert_eq!(
+                s.step_greedy(tok(i)).unwrap(),
+                argmax(&twin.step(tok(i)).unwrap())
+            );
+        }
+        assert_eq!(s.spans(), twin.spans());
+        assert_eq!(s.checkpoint_depths(), twin.checkpoint_depths());
+    }
+
+    /// Run in a child process by `exact_truncation_reads_the_env`, which
+    /// sets the variable there (setting it here would need `unsafe`).
+    #[test]
+    #[ignore = "a child of exact_truncation_reads_the_env"]
+    fn exact_truncation_child() {
+        let want = std::env::var("QWEN4_EXACT_WANT").expect("run by the parent test");
+        assert_eq!(exact_truncation_from_env().to_string(), want);
+    }
+
+    #[test]
+    fn exact_truncation_reads_the_env() {
+        let exe = std::env::current_exe().expect("test binary");
+        for (value, want) in [
+            (None, true),
+            (Some("0"), false),
+            (Some("1"), true),
+            (Some(""), true),
+        ] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--ignored",
+                "--exact",
+                "qwen4::session::tests::exact_truncation_child",
+            ])
+            .env("QWEN4_EXACT_WANT", want.to_string());
+            match value {
+                Some(v) => cmd.env("PLANK_QWEN4_EXACT", v),
+                None => cmd.env_remove("PLANK_QWEN4_EXACT"),
+            };
+            let out = cmd.output().expect("run the child");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{value:?}: {text}");
+            assert!(text.contains("1 passed"), "{value:?}: {text}");
+        }
     }
 }
