@@ -13,7 +13,7 @@
 //!
 //! One `task` tool with an `op` argument (`add`, `update`, `list`) is the
 //! entire model-facing surface — the smallest table that works, since every
-//! tool costs a parity fixture entry (`tests/c_parity.rs`). Mutating ops
+//! tool costs a parity fixture entry (`tests/wire_parity.rs`). Mutating ops
 //! append the fresh list to their tool observation (the transcript is
 //! append-only so the engine's KV prefix stays valid — never inject
 //! mid-transcript), and [`TaskList::inject_block`] re-surfaces it once after a

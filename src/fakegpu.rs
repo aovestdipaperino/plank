@@ -8,9 +8,8 @@
 //! rule out: "switching X re-prefills". Answering it needs two launches that
 //! each report whether the system-prompt checkpoint was *restored* or *rebuilt*
 //! — and nothing else about inference. Yet reproducing it normally costs an
-//! ~87 GB model load, and only one process may hold it
-//! (`main::acquire_model_lock`), so the one machine that can reproduce it is
-//! usually the one already running plank.
+//! large model load, and the one machine that can reproduce it is usually the
+//! one already running plank.
 //!
 //! [`FakeGpuEngine`] closes that gap. It carries a real KV *identity* — the
 //! warm token buffer, captured and restored through [`crate::kvcache::KVCache`]

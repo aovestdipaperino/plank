@@ -1,7 +1,7 @@
 //! Decode throughput against context length on the real model:
 //!
 //! ```sh
-//! PLANK_GEMMA_GGUF=~/.plank/models/gemma-4-E4B-it-Q4_K_M.gguf PLANK_NO_DS4=1 \
+//! PLANK_GEMMA_GGUF=~/.plank/models/gemma-4-E4B-it-Q4_K_M.gguf \
 //!   cargo run -p gemma-engine --features candle --release --example bench_decode
 //! ```
 //!

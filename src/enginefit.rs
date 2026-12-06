@@ -459,8 +459,8 @@ fn fit_of(
     let mut missing = 0u64;
     let mut size_known = true;
     // The main file is what makes an engine installed: a missing companion is
-    // fetched at load by `ensure_side_artifacts`, as on the launch path, and
-    // never by the helper, whose full manifest would re-fetch the main.
+    // never fetched by the helper, whose full manifest would re-fetch the main
+    // (only the removed C engine opened companions at load).
     let installed = exists(&sel.main);
     for (role, path) in roles {
         if installed {
@@ -1309,9 +1309,9 @@ mod tests {
 
     #[test]
     fn an_engine_whose_main_exists_is_installed_even_without_a_companion() {
-        // A missing companion is fetched at load by `ensure_side_artifacts`,
-        // exactly as on the launch path; reading it as a download would make
-        // the helper re-fetch the whole main into staging.
+        // A missing companion does not make the engine a download; reading
+        // it as one would make the helper re-fetch the whole main into
+        // staging.
         let main = PathBuf::from("/r/ds4vision.gguf");
         let rows = evaluate(
             Path::new("/r"),

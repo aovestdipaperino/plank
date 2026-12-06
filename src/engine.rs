@@ -21,7 +21,7 @@ use std::fmt::Debug;
 /// [`effort_prefix`]).
 ///
 /// `Low` is a plank extension with no C counterpart — [`THINK_LOW_PREFIX`] is
-/// text plank invented, unlike [`THINK_MAX_PREFIX`], which `tests/c_parity.rs`
+/// text plank invented, unlike [`THINK_MAX_PREFIX`], which `tests/wire_parity.rs`
 /// holds byte-equal to the C. Treat its effect as unverified: the model has no
 /// trained response to it.
 ///
@@ -303,7 +303,7 @@ pub const V41_MAX_EFFORT: u8 = 100;
 
 /// The reasoning-effort preamble `Max` prepends ahead of the system prompt,
 /// byte-for-byte the C's `DS4_REASONING_EFFORT_MAX_PREFIX` (`refs/ds4/ds4.c`).
-/// Checked against the C source by `tests/c_parity.rs`.
+/// Pinned by `tests/wire_parity.rs` with a fixture recorded from the C.
 pub const THINK_MAX_PREFIX: &str = concat!(
     "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
     "You MUST be very thorough in your thinking and comprehensively decompose the problem to \
@@ -319,7 +319,7 @@ pub const THINK_MAX_PREFIX: &str = concat!(
 /// [`THINK_MAX_PREFIX`].
 ///
 /// **Unlike every other model-facing string in plank, this one has no C
-/// counterpart** — it is not in `refs/ds4`, so `tests/c_parity.rs` cannot check
+/// counterpart** — it was never in the C, so `tests/wire_parity.rs` has no fixture for
 /// it and the model was not trained on it. It is a prompt-level experiment: the
 /// engine has no reasoning dial below `DS4_THINK_HIGH`, so asking for brevity in
 /// text is the only lever available. Expect the model to sometimes ignore it.

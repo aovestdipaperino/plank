@@ -6,7 +6,7 @@
 //!
 //! Nothing here touches the system prompt or the DSML tool syntax: the goal and
 //! adjudication texts are ordinary *user* messages, which is what keeps
-//! `tests/c_parity.rs` unaffected.
+//! `tests/wire_parity.rs` unaffected.
 //!
 //! Context cost: every iteration appends two messages to the transcript (the
 //! adjudication prompt and its reply), so the default cap of 20 adds up to 40

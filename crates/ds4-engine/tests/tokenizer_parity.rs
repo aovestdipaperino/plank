@@ -3,8 +3,7 @@
 
 //! Replays the C engine's recorded tokenizer output against the Rust
 //! tokenizer. Needs the GGUF the fixture was recorded from: `DS4_RUST_GGUF`,
-//! else `~/.plank/ds41.gguf`. Without it the test passes with a message,
-//! like `tests/c_parity.rs` does without the submodule.
+//! else `~/.plank/ds41.gguf`. Without it the test passes with a message.
 
 use std::path::PathBuf;
 

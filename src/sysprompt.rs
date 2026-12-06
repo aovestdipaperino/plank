@@ -17,7 +17,7 @@ pub use trace_stream::syntax::ToolSyntax;
 ///
 /// Removed from the built prompt when `engine.thinkingToolCalls` is on, so the
 /// prompt matches the behavior. The C constants themselves are never edited —
-/// `tests/c_parity.rs` locks them against `refs/ds4`.
+/// `tests/wire_parity.rs` pins them with fixtures recorded from the C.
 pub use trace_stream::viz::IN_THINK_PROHIBITION;
 
 /// Introductory section of the tools prompt (verbatim from C).
@@ -242,7 +242,7 @@ fn tools_prompt_edit(upto: bool) -> &'static str {
 /// Byte-identical to the C `agent_tools_prompt_after_edit`. Kept as a
 /// resource file because a `\`-continued Rust string literal strips the
 /// next line's leading whitespace, silently deleting the indentation the
-/// JSON schemas carry (see FINDINGS.md); `tests/c_parity.rs` enforces the
+/// JSON schemas carry (see FINDINGS.md); `tests/wire_parity.rs` enforces the
 /// byte identity.
 const TOOLS_PROMPT_AFTER_EDIT: &str = include_str!("resources/tools_prompt_after_edit.txt");
 
@@ -256,7 +256,7 @@ pub const SYSTEM_PROMPT_REMINDER_TOKENS: i32 = 50_000;
 /// third-party provider. The `Provider` prompt is plank's own text — the same
 /// behavioral guidance minus the DSML syntax instructions, since native tool
 /// definitions replace them. The `Provider` variant is deliberately *not* under
-/// `tests/c_parity.rs`: it is free to evolve.
+/// `tests/wire_parity.rs`: it is free to evolve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemPrompt {
     /// The byte-parity DS4 prompt (local / remote-ds4 engines).
@@ -1900,7 +1900,7 @@ const GPU_SUSPEND_EXAMPLE_INKLING: &str =
 
 /// What the model is told when `tools.shell` is PowerShell: the trained
 /// prompt says `bash` runs a POSIX shell, and nothing else would correct it.
-/// Appended only then, so the default prompt (and `tests/c_parity.rs`) is
+/// Appended only then, so the default prompt (and `tests/wire_parity.rs`) is
 /// untouched.
 pub const POWERSHELL_NOTE: &str = "The bash tool runs commands in PowerShell, not in a POSIX shell: write PowerShell (Get-ChildItem, Select-String, Get-Content, `$env:NAME`, `;` between statements). A command's exit status is 0 or 1 unless it ends with `exit N`; for a native program's code, end with `exit $LASTEXITCODE`.\n";
 
@@ -3134,7 +3134,7 @@ mod tests {
 
     /// The `remember`/`forget` tools (Task 7) go through the same extra-
     /// schemas mechanism as `recall`, so appending them can never touch the
-    /// frozen prompt region that `tests/c_parity.rs` pins byte-for-byte.
+    /// frozen prompt region that `tests/wire_parity.rs` pins byte-for-byte.
     #[test]
     fn remember_schema_is_advertised_by_default_and_can_be_disabled() {
         let mut text = String::new();

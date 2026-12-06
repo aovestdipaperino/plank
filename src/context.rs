@@ -166,7 +166,7 @@ impl ContextContent {
     /// what lets the stable prefix stay a valid, cacheable KV tier while the
     /// volatile bytes sit after it. It is not parity-constrained (the C
     /// reference does not fix this first-user-message ordering; see
-    /// `tests/c_parity.rs`).
+    /// `tests/wire_parity.rs`).
     #[must_use]
     pub fn combined(&self) -> String {
         let mut out = self.stable_context();

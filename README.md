@@ -74,7 +74,7 @@ Run with a prompt argument for one-shot headless mode.
 
 Gemma 4 is the light option: `plank --model gemma4-e4b` downloads about 5 GB, and `gemma4-12b` about 7 GB, sized for a laptop. `plank --model flint` downloads about 23 GB and wants a Mac with room for it. When the selected engine is missing and plank runs on a terminal without `--model`, it opens an engine menu instead, with every engine this machine cannot run dimmed and explained (RAM, free disk, build support); the pick downloads in the background behind a wait screen. `--pick-engine` opens the menu on demand and `/engines` restarts into it mid-session. With `HF_API_KEY` set, Hugging Face downloads authenticate and fetch four ranges in parallel.
 
-The default engine needs the DeepSeek V4 Flash GGUF — the official (non-preview) `-0731` build of 2026-07-31. You can point plank at any copy with `-m <path>`; by name it resolves to `~/.plank/ds4vision.gguf` and, when nothing is there, the menu (or `--model ds4vision`) fetches the quantized model (~87 GB) from Hugging Face, with live progress:
+DeepSeek V4.1 Flash runs on the pure-Rust ds4 engine, but the catalog no longer lists a DeepSeek engine: point plank at a V4.1 GGUF with `-m <path>`, or declare it in `~/.plank/engines.local.json` with `"family": "ds41"`. DeepSeek V4 Flash/Pro, Qwen and GLM ran only on the C engine, which was removed after commit 323ea7d7, and are refused as not supported by the Rust engine. With no `--model`, plank uses the catalog default, `gemma4-e4b`.
 
 <p align="center">
   <img src="assets/model-download.gif" alt="Model download progress UI" width="700">
@@ -84,7 +84,7 @@ Details worth knowing:
 
 - **Resumable.** The download streams to a `.part` file next to the destination; if it's interrupted (Ctrl-C, network drop), the next launch detects the partial file and resumes from where it stopped instead of starting over.
 - **Guarded.** The engine menu dims what this machine cannot run, with the reason, so you find out before spending hours on the transfer, not after.
-- **Honest about the wait.** An 87 GB download takes a while; the progress bar keeps you company with size/rate counters and a rotation of two hundred status messages ("Almost sentient. Please hold." among them).
+- **Honest about the wait.** A large download takes a while; the progress bar keeps you company with size/rate counters and a rotation of two hundred status messages ("Almost sentient. Please hold." among them).
 - **Playable.** A round of [breakout](#the-arcade) sits above the gauge, because hours is a long time to watch a bar fill. It is decoration and never delays the transfer: Esc puts it away, and `q` or Ctrl-C abort the download from anywhere, so a rally can't trap you.
 - **Kept current.** Each engine in the `engines.json` catalog carries its own monotonic `version`; plank checks the catalog at most once a day and offers an upgrade only when an installed engine's version is behind, so a symlinked or manually placed GGUF is left alone rather than re-downloaded.
 - **Headless-safe.** With stdin not attached to a terminal there is no prompt to answer, so plank exits with instructions instead of hanging a script.
@@ -93,9 +93,8 @@ Without a model (or in a build with no usable engine) plank still runs against a
 
 ### Speculative decoding (MTP)
 
-Speculative decoding — multi-token prediction, `--mtp` — is **on by default**, with a different mechanism per model family. DeepSeek uses its auxiliary DSpark draft checkpoint for V4 Flash: it reads hidden states from the main model, proposes up to five tokens ahead, and the main model verifies them and commits only the prefix it agrees with, so one verification pass can advance the stream by several tokens. V4.1 Flash ships no drafter, so it decodes target-only. `--mtp-off` turns it off for target-only decode.
+Speculative decoding — multi-token prediction, `--mtp` — is **on by default**, with a different mechanism per model family. DeepSeek decodes target-only: V4.1 Flash ships no drafter, and the DSpark drafter for V4 Flash ran only on the removed C engine. `--mtp-off` turns it off for target-only decode.
 
-On DeepSeek the support model (~5.6 GB) does not need a flag of its own. It resolves to `~/.plank/<engine>.mtp.gguf` alongside the main model (`~/.plank/ds4vision.mtp.gguf` for the default engine) and, when missing, is offered for download through the same resumable, playable path as the main model. `--mtp-model <path>` overrides it.
 
 ```sh
 plank --temp 0
@@ -221,9 +220,9 @@ A few keys cannot take effect until you restart, because what they configure is 
 
 | Group | Key | Default | What it does |
 |---|---|---|---|
-| `engine` | `model` | the catalog default (`ds4vision`) | An engine name or a path (`~` expanded). Same as `-m`/`--model`. |
+| `engine` | `model` | the catalog default (`gemma4-e4b`) | An engine name or a path (`~` expanded). Same as `-m`/`--model`. |
 | | `threads` | engine default | Worker threads. Same as `-t`. |
-| | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. The default is the ds4 engine's built backend (Metal on macOS, the CPU, CUDA or ROCm on Linux); native engines try Metal, then CUDA, then the CPU. A ROCm build is selected with `cuda`. |
+| | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. The default is Metal on macOS and the CPU elsewhere; native engines try Metal, then CUDA, then the CPU. A ROCm build is selected with `cuda`. |
 | | `power` | unset | GPU power cap percent. Same as `--power`. |
 | | `ctx` | 1048576 | Context window in tokens. Same as `-c`. |
 | | `thinkingToolCalls` | `true` | Dispatch tool calls the model emits inside its thinking block. Set `false` for strict parity with the C reference. |

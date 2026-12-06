@@ -123,7 +123,7 @@ Everything user-scoped — models, sessions, plugins, skills, settings, the
 trust store, logs — hangs off one directory, and `home::plank_home_in` is the
 only place that decides where it is. Normally it is `$HOME/.plank`. When a
 machine has no `$HOME/.plank` but does have a shared `/Users/.plank`, plank
-uses that instead, so several accounts on one box share a single ~87 GB model
+uses that instead, so several accounts on one box share a single model
 set and one plugin install. The shared directory is never created: with
 neither present, a fresh install still lands in `$HOME/.plank`, so plank never
 writes outside the user's own home unless an administrator put the shared
@@ -219,10 +219,11 @@ at a time: `state.json`, `declined` and `lock` are shared by every engine.
 level up at `~/.plank/manifest-check`, also shared by every engine.
 
 Every engine in `engines.json` is managed this way, keyed by its own
-monotonic `version`; `ds4vision` is the catalog's `default` and is what a
-fresh install resolves to with no `--model` given. V4.1 (`ds41`) is a named
-engine like any other, reached with `--model ds41` or by pointing `-m` at a
-V4.1 GGUF path directly. Loaded by path, the family, dialect and transcript
+monotonic `version`; `gemma4-e4b` is the catalog's `default` and is what a
+fresh install resolves to with no `--model` given. The catalog lists no
+DeepSeek engine (eda4da04 dropped them), so V4.1 is reached by pointing `-m`
+at a V4.1 GGUF path or by declaring it in `engines.local.json` with
+`"family": "ds41"`. Loaded by path, the family, dialect and transcript
 extension still follow from the file, but a bare path has no install paths:
 plank neither downloads nor upgrades it, and looks up no companions beside it.
 The exception is a path to a managed engine's main file under another name
@@ -316,7 +317,7 @@ loop — with piped stdin there is no live input to multiplex.
   for checkpoints), the event types (`EngineEvent::{Prefill, Text}`), options,
   stats, and the `EchoEngine` stub. Trait methods default to unsupported so
   non-ds4 engines opt in only to what they support.
-- `crates/local-inference-engine` — a safe `Model`/`Session` API over Gemma
+- `crates/local-inference-engine`: a safe `Model`/`Session` API over Gemma
   and Flint for out-of-tree tools; plank itself does not depend on it. Until
   commit 5e78aebd it also built the ds4 C engine (`libds4core.a`) and carried
   its raw FFI, which plank drove directly; both are gone.
@@ -324,7 +325,7 @@ loop — with piped stdin there is no live input to multiplex.
   current session (tokens and wall-clock seconds), printed in the exit message
   as a time plus the session average rate for each phase. Session-scoped and
   never persisted.
-- `ds4rustengine.rs` — `Ds4RustEngine`, DeepSeek V4.1 behind `Engine` on the
+- `ds4rustengine.rs`: `Ds4RustEngine`, DeepSeek V4.1 behind `Engine` on the
   pure-Rust `crates/ds4-engine` (feature `ds4-rust`, default on). It keeps the
   C path's token discipline, rebuilt over the Rust tokenizer's chat builders,
   and one live `ds4_engine::session::Session` whose undo journal rewinds a
@@ -541,7 +542,7 @@ command, not start an unload-run-reload cycle for it.
 - `remote/ds4_client.rs` — `RemoteDs4Engine`, a client `Engine` that speaks to a
   `plank serve` host; `serve.rs` is that HTTP+SSE host, generic over any
   `Engine`.
-- `host.rs` — `EngineHost`: one shared model serving many sessions from one
+- `host.rs`: `EngineHost`, one shared model serving many sessions from one
   cooperative GPU thread (round-robin, admission caps, warm-prefix bootstrap,
   idle KV reclamation). The concurrency layer under `plank serve
   --shared-engine`. Its real model was the C engine's shared `Ds4Model`; with
@@ -931,7 +932,7 @@ groups:
 
 | Group | Keys | Replaces |
 |---|---|---|
-| `engine` | `model`, `threads`, `backend`, `power`, `ctx` | `-m`/`-t`/`--backend`/`--power`/`-c`, and the catalog default (`ds4vision`) fallback |
+| `engine` | `model`, `threads`, `backend`, `power`, `ctx` | `-m`/`-t`/`--backend`/`--power`/`-c`, and the catalog default (`gemma4-e4b`) fallback |
 | `ui` | `respectGitignore`, `popupRows`, `indexRefreshSecs`, `historySize`, `showToolCalls`, `showToolResults`, `showThinking`, `screensaver`, `screensaverFace` | magic numbers in `complete.rs` and `ui.rs` |
 | `safety` | `sandbox`, `btwSuspend` | the defaults behind `--sandbox`/`--no-sandbox` and `--btw-suspend`/`--disable-btw-suspend` |
 | `mcp` | `timeoutSecs` | `MCP_TIMEOUT_SEC` in `tools/mcp.rs` |

@@ -1,17 +1,16 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Single-instance model-lock probe.
+//! Single-instance lock probe.
 //!
-//! The ds4 engine refuses to start a second process (the model maps tens of
-//! GiB) by `flock`-ing a lock file and calling `exit(2)` if it is already held
-//! — which kills the whole plank process before Rust can report anything. To
-//! turn that abrupt exit into a clean error, plank probes the same lock file
-//! *before* opening the engine (see `acquire_model_lock` in `main.rs`).
+//! Tests whether another process holds an `flock` on a lock file, today the
+//! model downloader's `~/.plank/downloads/lock`. It was written for the
+//! removed ds4 C engine, which `exit(2)`ed when its model lock was held; the
+//! pure-Rust engine takes no such lock.
 //!
 //! The probe is non-destructive: it takes the lock only to test contention and
-//! releases it immediately, so the engine can acquire it itself a moment later.
-//! Holding it here would make the engine's own in-process acquire fail, since
+//! releases it immediately, so the owner can acquire it itself a moment later.
+//! Holding it here would make the owner's own in-process acquire fail, since
 //! `flock` is keyed to the open file description, not the process.
 
 use std::path::Path;
