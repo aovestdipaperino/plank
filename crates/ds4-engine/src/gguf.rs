@@ -330,6 +330,33 @@ impl Gguf {
         }
     }
 
+    /// An `f32` value (an `f64` is narrowed), `None` if absent or another type.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an f64 metadata value narrows to the f32 the model uses"
+    )]
+    pub fn f32(&self, key: &str) -> Option<f32> {
+        match self.metadata.get(key)? {
+            Value::F32(v) => Some(*v),
+            Value::F64(v) => Some(*v as f32),
+            _ => None,
+        }
+    }
+
+    /// An integer array widened to `u64`: `U64s`, or `U32s`/`I32s` whose
+    /// values are all non-negative. `None` if absent, another type, or a
+    /// negative entry.
+    #[must_use]
+    pub fn u64s(&self, key: &str) -> Option<Vec<u64>> {
+        match self.metadata.get(key)? {
+            Value::U64s(v) => Some(v.clone()),
+            Value::U32s(v) => Some(v.iter().map(|&x| u64::from(x)).collect()),
+            Value::I32s(v) => v.iter().map(|&x| u64::try_from(x).ok()).collect(),
+            _ => None,
+        }
+    }
+
     /// A string-array value.
     #[must_use]
     pub fn strings(&self, key: &str) -> Option<&[Vec<u8>]> {
@@ -383,6 +410,27 @@ mod tests {
             "skipping must land on the next key"
         );
         assert!(g.str("missing").is_none());
+    }
+
+    #[test]
+    fn f32_and_widened_u64_arrays() {
+        let bytes = Builder::new()
+            .kv_f32("eps", 1e-6)
+            .kv_u64s("big", &[1, u64::MAX])
+            .kv_u32s("mid", &[0, 7])
+            .kv_i32s("small", &[0, 4])
+            .kv_i32s("negative", &[1, -1])
+            .kv_u32("scalar", 3)
+            .build();
+        let g = Gguf::parse(&bytes[..]).unwrap();
+        assert_eq!(g.f32("eps"), Some(1e-6));
+        assert_eq!(g.f32("scalar"), None);
+        assert_eq!(g.u64s("big"), Some(vec![1, u64::MAX]));
+        assert_eq!(g.u64s("mid"), Some(vec![0, 7]));
+        assert_eq!(g.u64s("small"), Some(vec![0, 4]));
+        assert_eq!(g.u64s("negative"), None);
+        assert_eq!(g.u64s("scalar"), None);
+        assert_eq!(g.u64s("absent"), None);
     }
 
     #[test]

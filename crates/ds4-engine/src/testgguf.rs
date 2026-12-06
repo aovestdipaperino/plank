@@ -62,6 +62,34 @@ impl Builder {
         self
     }
 
+    pub(crate) fn kv_f32(mut self, key: &str, v: f32) -> Self {
+        self.key(key, 6);
+        self.kvs.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
+    pub(crate) fn kv_u32s(mut self, key: &str, vs: &[u32]) -> Self {
+        self.key(key, 9);
+        self.kvs.extend_from_slice(&4u32.to_le_bytes());
+        self.kvs
+            .extend_from_slice(&u64::try_from(vs.len()).unwrap().to_le_bytes());
+        for v in vs {
+            self.kvs.extend_from_slice(&v.to_le_bytes());
+        }
+        self
+    }
+
+    pub(crate) fn kv_u64s(mut self, key: &str, vs: &[u64]) -> Self {
+        self.key(key, 9);
+        self.kvs.extend_from_slice(&10u32.to_le_bytes());
+        self.kvs
+            .extend_from_slice(&u64::try_from(vs.len()).unwrap().to_le_bytes());
+        for v in vs {
+            self.kvs.extend_from_slice(&v.to_le_bytes());
+        }
+        self
+    }
+
     /// An array of u16, which the reader must skip without keeping.
     pub(crate) fn kv_u16s(mut self, key: &str, vs: &[u16]) -> Self {
         self.key(key, 9);

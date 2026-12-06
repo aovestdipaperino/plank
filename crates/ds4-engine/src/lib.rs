@@ -32,6 +32,7 @@ pub mod model;
 pub mod moe;
 pub mod ops;
 pub mod quant;
+pub mod qwen4;
 pub mod router;
 pub mod session;
 pub mod swa;
