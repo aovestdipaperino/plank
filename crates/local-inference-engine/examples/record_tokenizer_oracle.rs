@@ -11,7 +11,9 @@ use local_inference_engine::{Model, Options, Think};
 use serde_json::{Value, json};
 
 /// Plain-text inputs: ASCII, digits, CJK, accents, whitespace runs, code,
-/// punctuation, tabs and CRLF.
+/// punctuation, tabs and CRLF, plus CJK mid-word, an accent after punctuation,
+/// a control char, an ideographic space, a special-token spelling and a
+/// 200-letter word.
 const TEXTS: &[&str] = &[
     "",
     "Hello, world!",
@@ -27,6 +29,13 @@ const TEXTS: &[&str] = &[
     "-abc --flag=value (x) [y] {z} <w>",
     "   leading and trailing   ",
     "x = y\n\n\n\n  z",
+    "ab日本語cd",
+    " 日本語",
+    "(é",
+    "\u{1}abc",
+    "x\u{3000}y",
+    "<｜System｜>",
+    "abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij",
 ];
 
 /// Rendered-chat inputs with special-token spellings.
