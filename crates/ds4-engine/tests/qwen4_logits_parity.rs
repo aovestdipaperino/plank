@@ -306,3 +306,64 @@ fn threads_do_not_change_logits() {
         pool().threads()
     );
 }
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn long_case_matches_the_c() {
+    // 2,200 tokens, past position 2051 where QSA block selection turns
+    // sparse. Gate 2c at every recorded position, gate 2b on the recorded
+    // stream rows. Exact command:
+    // cargo test -p ds4-engine --release --test qwen4_logits_parity -- --ignored --nocapture long_case_matches_the_c
+    let Some(path) = q4k_path() else {
+        println!("long_case_matches_the_c: Q4K GGUF absent, skipped");
+        return;
+    };
+    let m = shared_model(&path);
+    let fx = fixture("logits_long.json");
+    let case = &fx["cases"][0];
+    let tokens = tokens_of(case);
+    let hc_dim = m.config().hc_dim();
+    let stream_rows = fx["streams"][0]["rows"].as_array().expect("rows");
+    let want_streams: std::collections::BTreeSet<usize> =
+        stream_rows.iter().map(|r| usize_of(&r["pos"])).collect();
+    let want_logits: std::collections::BTreeSet<usize> = case["positions"]
+        .as_array()
+        .expect("positions")
+        .iter()
+        .map(|p| usize_of(&p["pos"]))
+        .collect();
+
+    let cfg = m.config();
+    let fwd = Forward::new(m, pool(), None);
+    let mut st = RefState::new(cfg);
+    // Only recorded positions compute logits and streams: neither feeds
+    // back into the state.
+    let mut logits = vec![Vec::new(); tokens.len()];
+    let mut streams = vec![Vec::new(); tokens.len()];
+    let t0 = std::time::Instant::now();
+    for (pos, &t) in tokens.iter().enumerate() {
+        let mut l = want_logits
+            .contains(&pos)
+            .then(|| vec![0.0f32; cfg.n_vocab]);
+        let mut s = want_streams
+            .contains(&pos)
+            .then(|| vec![0.0f32; cfg.n_trunk() * hc_dim]);
+        fwd.token(&mut st, t, l.as_deref_mut(), s.as_deref_mut(), &mut NoHooks)
+            .expect("forward token");
+        if let Some(l) = l {
+            logits[pos] = l;
+        }
+        if let Some(s) = s {
+            streams[pos] = s;
+        }
+    }
+    println!(
+        "long: {} tokens in {:.1} s",
+        tokens.len(),
+        t0.elapsed().as_secs_f64()
+    );
+    let (n, hashes, worst) = check_logits(case, &logits);
+    println!("logits long: {n} positions, {hashes}/{n} rows bit-identical, worst {worst:e}");
+    let (n, hashes) = check_streams(&fx["streams"][0], &streams, hc_dim);
+    println!("streams long: {n} rows within 1e-4, {hashes}/{n} bit-identical rows");
+}
