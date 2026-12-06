@@ -8,8 +8,11 @@
 //! parity test declares `mod qwen4_common;`. The `#[test]`s at the bottom use
 //! every helper, so no binary that includes the module sees dead code.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
+use ds4_engine::qwen4::model::Model;
 use serde_json::Value;
 
 fn model_path(var: &str, file: &str) -> Option<PathBuf> {
@@ -30,6 +33,22 @@ pub fn q4k_path() -> Option<PathBuf> {
 /// `QWEN4_Q8_GGUF`, else the default `Q8_0` path, if the file exists.
 pub fn q8_path() -> Option<PathBuf> {
     model_path("QWEN4_Q8_GGUF", "Qwen4-35B-A3B-qwen4exp-Q8_0.gguf")
+}
+
+/// One open `Model` per path per test binary, shared by its tests.
+///
+/// # Panics
+/// If the model cannot be opened.
+pub fn shared_model(path: &Path) -> &'static Model {
+    static MODELS: OnceLock<Mutex<HashMap<PathBuf, &'static Model>>> = OnceLock::new();
+    let mut map = MODELS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("model map");
+    map.entry(path.to_path_buf()).or_insert_with(|| {
+        let m = Model::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Box::leak(Box::new(m))
+    })
 }
 
 /// `tests/fixtures/qwen4/<name>`, parsed.
@@ -216,4 +235,13 @@ fn common_helpers() {
     let rep = compare("libm", &[1.0], &[1.0], Class::Libm);
     assert_eq!((rep.worst, rep.worst_at), (0.0, 0));
     println!("models: q4k {:?}, q8 {:?}", q4k_path(), q8_path());
+}
+
+#[test]
+fn common_shared_model_is_opened_once() {
+    for path in [q4k_path(), q8_path()].into_iter().flatten() {
+        let a = shared_model(&path);
+        assert!(std::ptr::eq(a, shared_model(&path)));
+        assert_eq!(a.path(), path);
+    }
 }

@@ -7,6 +7,7 @@
 //! same architecture at width 2560 and Qwen4-35B-A3B is it at width 2048,
 //! told apart by `embedding_length` alone. Only the 2048 shape runs here.
 
+pub mod model;
 pub mod ops;
 pub mod rope;
 
@@ -457,6 +458,11 @@ mod tests {
             .kv_u64s("qwen4exp.ple.head_vocab_sizes", &VOCAB)
             .kv_strings("tokenizer.ggml.tokens", &tokens);
         edit(b).build()
+    }
+
+    /// The A3B `Config` of the real file's header, for submodule tests.
+    pub(super) fn a3b_config() -> Config {
+        parse(&header("", |b| b)).unwrap()
     }
 
     fn parse(bytes: &[u8]) -> Result<Config> {
