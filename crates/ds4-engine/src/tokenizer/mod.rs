@@ -4,3 +4,4 @@
 //! The `DeepSeek` tokenizer: byte-level BPE behind the `JoyAI` pre-tokenizer.
 
 pub mod bpe;
+pub mod pretok;
