@@ -125,6 +125,35 @@ pub fn matvec(w: &[u8], x: &Activation, in_dim: usize, out: &mut [f32]) {
     assert!(w.len() >= out.len() * stride, "weight rows");
 }
 
+/// Calls `f(i, w_i)` for the first `n` values of `row`, with
+/// `w = f16(d) * (float)q` as `qwen4_ref_row`'s `DS4_TENSOR_Q8_0` branch.
+#[inline]
+fn for_each_value(row: &[u8], n: usize, mut f: impl FnMut(usize, f32)) {
+    let (blocks, _) = row.as_chunks::<BLOCK_BYTES>();
+    for (b, block) in blocks.iter().take(n / BLOCK_VALUES).enumerate() {
+        let d = f16::to_f32(u16::from_le_bytes([block[0], block[1]]));
+        for (j, &q) in block[2..].iter().enumerate() {
+            f(b * BLOCK_VALUES + j, d * f32::from(q.cast_signed()));
+        }
+    }
+}
+
+/// Dequantizes `out.len()` values of `row` (a multiple of 32), as the Qwen4
+/// f32 reference does.
+pub fn dequant_row(row: &[u8], out: &mut [f32]) {
+    for_each_value(row, out.len(), |i, w| out[i] = w);
+}
+
+/// `(float) sum_i (double)w_i * (double)x_i` over `x.len()` values (a
+/// multiple of 32), in index order (`qwen4_ref_matvec_rows`), with no row
+/// buffer. Unlike [`dot_row`], the activations are not quantized.
+#[must_use]
+pub fn dot_f64(row: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0.0f64;
+    for_each_value(row, x.len(), |i, w| acc += f64::from(w) * f64::from(x[i]));
+    super::f64_to_f32(acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

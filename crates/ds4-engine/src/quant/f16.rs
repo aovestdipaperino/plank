@@ -89,6 +89,25 @@ pub fn dot_row(row: &[u16], x: &[f32]) -> f32 {
     acc
 }
 
+/// Dequantizes `out.len()` values of a little-endian f16 byte row
+/// (`qwen4_ref_row`'s `DS4_TENSOR_F16` branch).
+pub fn dequant_row(row: &[u8], out: &mut [f32]) {
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = to_f32(super::read_u16(row, 2 * i));
+    }
+}
+
+/// `(float) sum_i (double)w_i * (double)x_i` over a little-endian f16 byte
+/// row, in index order (`qwen4_ref_matvec_rows`).
+#[must_use]
+pub fn dot_f64(row: &[u8], x: &[f32]) -> f32 {
+    let mut acc = 0.0f64;
+    for (i, &v) in x.iter().enumerate() {
+        acc += f64::from(to_f32(super::read_u16(row, 2 * i))) * f64::from(v);
+    }
+    super::f64_to_f32(acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
