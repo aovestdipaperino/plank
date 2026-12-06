@@ -9,6 +9,7 @@
 
 pub mod model;
 pub mod ops;
+pub mod pool;
 pub mod rope;
 
 use crate::error::{Error, Result};
