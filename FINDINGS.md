@@ -4543,3 +4543,88 @@ the raw indexer keys) in f32. The Metal path (M4) stores f16 K/V, so its
 streams and logits will differ from these fixtures by more than the
 arithmetic order; M4's tolerance must account for that, not borrow M2's
 bit-exactness.
+
+## Qwen4 session (milestone 3): f16 cache, checkpoints, replay and snapshots
+
+The CPU session (`crates/ds4-engine/src/qwen4/{state,session,payload}.rs`)
+wraps M2's forward pass. Its only oracle is the Rust CPU path itself: every
+session operation (truncate then continue, restore then step, greedy step)
+must be bit-identical to the fresh run it stands for, and is.
+
+**K/V and block keys are f16 at rest, as on the GPU.** `KvF16` rounds K
+(after norm and rope) and V with `f16::from_f32` where
+`kernel_qwen4_attn_prep` stores `(half)`, keeps raw indexer keys f32, and
+pools a block key once its block of 4 completes (M2's f64 mean, norm, rope)
+and stores it f16, as `kernel_qwen4_idx_block_key` does. M2's `RefState`
+keeps f32 and pools on the fly, so the session drifts from the C reference.
+Measured against the strict C: one attention step over seeded histories
+stays within `5e-3 * max(1, max |c|)` with the worst case at 0.070 of that
+bound, and selection is exact at 2051 and 2054. Over whole cases the worst
+top-64 logit difference is 1.81e-1 on chat (53 positions), 2.34e-3 on eos,
+1.17e-3 on code and 3.06e-3 on edges; the argmax equals the C's wherever
+the C's top-1 leads its top-2 by more than 0.05 (one position each in eos
+and edges is under that margin). Across the first sparse selection (the
+2,200-token case, prefill 2040 then 160 steps, positions 2040..2199) the
+worst top-64 difference is 2.39 and the argmax equals the C's at all 159
+positions whose margin exceeds 0.05 (one is under it), 620 s in release.
+The chat figure is large because it accumulates over 53 positions through
+10 attention layers; the gate is the argmax, not the value.
+
+**What a checkpoint costs and keeps.** A checkpoint is the recurrent half
+only: 30 GDN states and conv histories, the PLE history and previous
+tokens, `mrope_delta`: 65,863,680 + 294,912 + 12 = 66,158,604 bytes
+(63.1 MiB) on the CPU. One is taken after every `prefill` call and after a
+step once the depth is `checkpoint_every` (512) past the newest; at most 8
+are kept. `evict_index` drops the checkpoint whose removal leaves the
+smallest merged gap, never the newest two. That spaces the survivors
+roughly evenly over the whole session, it does not thin them geometrically
+as the plan claimed: after 512 insertions every 512 tokens (262,144) the
+kept depths are [100, 158, 254, 313, 408, 507, 511, 512] x 512, so a cut
+just behind 507 x 512 replays 99 x 512 = 50,688 tokens. The bound for a cut
+inside the newest window still holds; a geometric rule would be one pure
+function to swap. Measured on the 2,200-token case fed as 2048 + 152
+(`long_checkpoint_512_replay`, 1,108 s in release with the fresh run): the
+checkpoints sit at [2048, 2200], a cut at 2100 replays 52 tokens from 2048
+and a cut at 600 replays 600 from zero, both bit-identical to the
+uninterrupted or fresh run. On the CPU a replayed token costs a forward
+(about 0.2 to 0.3 s at 18 threads), so the 600-token replay is minutes;
+the replay bound matters for Metal (M4b), not here.
+
+**"Fresh run" means the same span list.** The session records each
+`prefill` call as one span and each step as a span of 1, and a truncation
+replays the recorded spans clipped to the cut. On the CPU the forward pass
+is per token, so any split of the same tokens gives the same bits (checked:
+a cut at 20 of `[13, 11, ...]` equals a fresh `[20]`); on Metal kernel choice
+depends on the span length, so only the clipped list can hold.
+
+**A restore keeps one checkpoint.** Checkpoints are not serialized (each
+would add 63 MiB), so after `restore` the only checkpoint is at the
+restored depth and a cut below it replays from zero (21 tokens in
+`restored_session_truncates_exactly`). `restore` parses and validates the
+whole blob before installing anything; the C invalidates mid-read, which is
+not ported.
+
+**The payload's 8 previous-token words.** The C payload
+(`qwen4_session_save_payload`) writes `DS4_MAX_PLE_NGRAM` = 8 previous
+n-gram tokens, while M2's `PleState::prev` holds the `ngram - 1` = 2 the
+hash reads. Words 2..8 are written as EOS (248044) and only words 0..2 are
+read back (all 8 must be tokens); a C reader would see EOS history beyond
+the n-gram window, which it never reads. The GDN state and conv history are
+written in the CPU's own order, which need not match the C GPU's: no C
+reads these blobs. A plank trailer (`"QW4X"`, version 1, the span list)
+follows the C body.
+
+**Two more plan corrections.** `kernel_qwen4_argmax` starts at `(-1e30,
+index 0)` and takes a value only when it is larger (or equal at a lower
+index), so `[NaN, NaN, -1e30]` answers 0, not 2. And setting an environment
+variable is `unsafe` in Rust 2024 while the crate denies unsafe code, so the
+`PLANK_QWEN4_EXACT` tests re-run the test binary as a child with the
+variable set.
+
+**Gate budget.** To stay within 40 s of the pre-M3 default gate, five
+model-gated session tests (truncate-then-continue, greedy, the short-case
+drift, the snapshot round trip and restore-then-step) are `#[ignore]`d with
+their commands, beside the two long ones; `--ignored` runs all seven in
+1,961 s in release. The default gate (`cargo test -p ds4-engine`, debug)
+now takes 3 min 14 s, of which `qwen4_session_parity` is 29 s and M2's
+`qwen4_logits_parity` 158 s.

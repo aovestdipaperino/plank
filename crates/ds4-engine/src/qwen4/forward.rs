@@ -19,9 +19,8 @@ use crate::qwen4::pool::Pool;
 use crate::qwen4::rope::{Rope, text_pos3};
 use crate::qwen4::state::State;
 
-/// The reference's state (`qwen4_ref_state`), f32 throughout. M3 builds
-/// `state::State` (checkpoints, f16 K/V on Metal) on top of it; M2 keeps it
-/// here.
+/// The reference's state (`qwen4_ref_state`), f32 throughout: the C
+/// oracle. The session uses `state::State`, the same with the f16 cache.
 ///
 /// `gdn` and `attn` have one entry per trunk layer, as the C's `[layer]`
 /// arrays do; an entry is used only by a layer of its kind, and the other

@@ -15,8 +15,16 @@
 //! mix and combine), [`ple`] (hashed n-gram PLE), [`gdn`] (Gated
 //! `DeltaNet`), [`attn`] (gated GQA with QSA block selection) and [`moe`],
 //! tied together by [`forward`]. Every value is bit-identical to the
-//! strict-FP C on macOS, at any thread count. Session state, checkpoints and
-//! Metal come in later milestones.
+//! strict-FP C on macOS, at any thread count.
+//!
+//! Milestone 3 added the session: [`state`] (the f16 attention cache in the
+//! GPU's layout, the session `State`, and the `Recurrent` half a checkpoint
+//! holds), [`session`] (the `Stepper` backend seam, the CPU backend, the
+//! retention rule, and `Session` with its span log, checkpoints, exact
+//! truncation by replay and atomic restore) and [`payload`] (the snapshot
+//! in the C payload layout plus a span trailer). Session operations on the
+//! CPU are bit-identical to the fresh run of the same span list. Metal comes
+//! in M4.
 
 pub mod attn;
 pub mod forward;

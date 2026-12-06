@@ -181,6 +181,8 @@ fn bits_equal(a: &[f32], b: &[f32]) -> bool {
 }
 
 #[test]
+#[ignore = "slow for the default gate: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture truncate_then_continue_equals_fresh
 fn truncate_then_continue_equals_fresh() {
     let Some(m) = model("truncate_then_continue_equals_fresh") else {
         return;
@@ -231,6 +233,8 @@ fn truncate_then_continue_equals_fresh() {
 }
 
 #[test]
+#[ignore = "slow for the default gate: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture greedy_step_matches_argmax_of_step
 fn greedy_step_matches_argmax_of_step() {
     let Some(m) = model("greedy_step_matches_argmax_of_step") else {
         return;
@@ -260,6 +264,8 @@ fn greedy_step_matches_argmax_of_step() {
 }
 
 #[test]
+#[ignore = "slow for the default gate: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture session_drift_against_the_reference
 fn session_drift_against_the_reference() {
     // Gate, stated before measuring: wherever the C's top-1 logit exceeds
     // its top-2 by more than 0.05 the session's argmax equals the C's. The
@@ -311,6 +317,8 @@ fn session_drift_against_the_reference() {
 }
 
 #[test]
+#[ignore = "slow for the default gate: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture snapshot_round_trip_is_byte_identical
 fn snapshot_round_trip_is_byte_identical() {
     let Some(m) = model("snapshot_round_trip_is_byte_identical") else {
         return;
@@ -344,6 +352,8 @@ fn restored_c(m: &Arc<Model>, chat: &[u32]) -> Session<CpuStepper> {
 }
 
 #[test]
+#[ignore = "slow for the default gate: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture restore_then_step_equals_uninterrupted
 fn restore_then_step_equals_uninterrupted() {
     let Some(m) = model("restore_then_step_equals_uninterrupted") else {
         return;
@@ -387,4 +397,132 @@ fn restored_session_truncates_exactly() {
         "truncated restore differs from fresh"
     );
     println!("restored session cut at 21 (replayed 21) bit-identical to fresh [13, 8]");
+}
+
+/// The C's top-64 at a recorded position: `(id, value)` sorted by value,
+/// descending, and the C's argmax.
+fn c_top(p: &Value) -> (Vec<(usize, f32)>, u32) {
+    let mut top: Vec<(usize, f32)> = p["top"]
+        .as_array()
+        .expect("top")
+        .iter()
+        .map(|e| {
+            let id = usize::try_from(e[0].as_u64().expect("id")).expect("usize");
+            let bits = u32::try_from(e[1].as_u64().expect("bits")).expect("u32");
+            (id, f32::from_bits(bits))
+        })
+        .collect();
+    top.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let am = u32::try_from(p["argmax"].as_u64().expect("argmax")).expect("u32");
+    (top, am)
+}
+
+fn long_ids() -> (Value, Vec<u32>) {
+    let fx = fixture("logits_long.json");
+    let case = fx["cases"][0].clone();
+    let ids = case["tokens"]
+        .as_array()
+        .expect("tokens")
+        .iter()
+        .map(|t| u32::try_from(t.as_u64().expect("id")).expect("u32"))
+        .collect();
+    (case, ids)
+}
+
+fn long_session(m: &Arc<Model>) -> Session<CpuStepper> {
+    let cfg = SessionConfig::new(4096);
+    let s = CpuStepper::new(Arc::clone(m), Arc::clone(pool()), None, cfg.ctx);
+    Session::new(s, cfg).expect("session")
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture long_
+fn long_checkpoint_512_replay() {
+    let Some(m) = model("long_checkpoint_512_replay") else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let (_, ids) = long_ids();
+    assert_eq!(ids.len(), 2200);
+    let mut s = long_session(&m);
+    s.prefill(&ids[..2048], &never).expect("prefill 2048");
+    let full = s
+        .prefill(&ids[2048..], &never)
+        .expect("prefill 152")
+        .expect("logits");
+    assert_eq!(s.checkpoint_depths(), [2048, 2200]);
+    s.truncate(2100).expect("truncate 2100");
+    assert_eq!(s.last_replay(), 52);
+    let again = s
+        .prefill(&ids[2100..], &never)
+        .expect("refeed")
+        .expect("logits");
+    assert!(
+        bits_equal(&full, &again),
+        "logits at 2199 after the cut at 2100"
+    );
+    println!("cut at 2100: replayed 52 from 2048, logits at 2199 bit-identical");
+    s.truncate(600).expect("truncate 600");
+    assert_eq!(s.last_replay(), 600, "no checkpoint below 2048");
+    let got = s
+        .prefill(&ids[600..700], &never)
+        .expect("refeed")
+        .expect("logits");
+    let mut f = long_session(&m);
+    f.prefill(&ids[..600], &never).expect("fresh 600");
+    let want = f
+        .prefill(&ids[600..700], &never)
+        .expect("fresh")
+        .expect("logits");
+    assert!(
+        bits_equal(&got, &want),
+        "logits at 699 after the cut at 600"
+    );
+    println!(
+        "cut at 600: replayed 600 from zero, logits at 699 bit-identical; {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+// cargo test -p ds4-engine --release --test qwen4_session_parity -- --ignored --nocapture long_
+fn long_session_drift_across_2051() {
+    // Gate, stated before measuring: wherever the C's top-1 leads its top-2
+    // by more than 0.05, the session's argmax equals the C's. The first
+    // f16-cache run through sparse selection.
+    let Some(m) = model("long_session_drift_across_2051") else {
+        return;
+    };
+    let t0 = std::time::Instant::now();
+    let (case, ids) = long_ids();
+    let mut s = long_session(&m);
+    s.prefill(&ids[..2040], &never).expect("prefill 2040");
+    let mut logits = Vec::new();
+    for &t in &ids[2040..] {
+        logits.push(s.step(t).expect("step"));
+    }
+    let (mut worst, mut under, mut n) = (0.0f32, 0usize, 0usize);
+    for p in case["positions"].as_array().expect("positions") {
+        let pos = usize::try_from(p["pos"].as_u64().expect("pos")).expect("usize");
+        if pos < 2040 {
+            continue;
+        }
+        let got = &logits[pos - 2040];
+        let (top, am) = c_top(p);
+        for &(id, want) in &top {
+            worst = worst.max((got[id] - want).abs());
+        }
+        n += 1;
+        if top[0].1 - top[1].1 > 0.05 {
+            assert_eq!(argmax(got), am, "pos {pos}: argmax");
+        } else {
+            under += 1;
+        }
+    }
+    println!(
+        "2040..2199: {n} positions, worst top-64 |r - c| {worst:e}, {under} under the 0.05 margin; {:.0} s",
+        t0.elapsed().as_secs_f64()
+    );
 }
