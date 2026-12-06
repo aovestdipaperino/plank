@@ -94,8 +94,10 @@ inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/cand
 # `Ds4RustEngine` behind `Engine`. **Off by default** and opt-in twice: a build
 # with this feature still runs the C engine unless `PLANK_DS4_RUST=1` is set
 # and the model is a V4.1 GGUF. It needs no submodule and no C, so
-# `PLANK_NO_DS4=1 cargo build --features ds4-rust` works.
-ds4-rust = ["dep:ds4-engine"]
+# `PLANK_NO_DS4=1 cargo build --features ds4-rust` works. It decodes on Metal
+# on macOS (`ds4-engine/metal`, which compiles to nothing elsewhere and opens
+# no device without `refs/ds4`'s kernel sources), else on the CPU.
+ds4-rust = ["dep:ds4-engine", "ds4-engine/metal"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:

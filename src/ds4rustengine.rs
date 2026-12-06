@@ -52,6 +52,95 @@ const DEFAULT_SEED: u64 = 0x2545_f491_4f6c_dd1d;
 /// A [`Stepper`] the engine can share and move between threads.
 type SharedStepper = Arc<dyn Stepper + Send + Sync>;
 
+/// Where the decode steps run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    /// The CPU forward pass (`forward::step`), about 1 s a token.
+    Cpu,
+    /// ds4's Metal kernels (`ds4_engine::metal::stepper::GpuStepper`).
+    Metal,
+}
+
+impl Device {
+    /// The label of the "model ready" line.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Metal => "metal",
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+/// Bytes of one routed expert of V4.1 (gate and up `IQ2_XXS`, down `Q2_K`), the
+/// size of one slot of the Metal expert cache.
+const EXPERT_SLOT_BYTES: u64 = 9_953_280;
+
+#[cfg(target_os = "macos")]
+/// Expert slots when `PLANK_DS4_RUST_EXPERT_SLOTS` is unset: a third of the
+/// RAM, between 256 and 4096 slots (about 2.5 to 41 GB). 4096 is what the
+/// M4 speed runs used on a 128 GiB machine; the slab is committed lazily, so
+/// slots never filled cost nothing.
+fn default_expert_slots(ram: Option<u64>) -> usize {
+    let slots = ram.map_or(1024, |r| r / 3 / EXPERT_SLOT_BYTES);
+    usize::try_from(slots.clamp(256, 4096)).unwrap_or(4096)
+}
+
+#[cfg(target_os = "macos")]
+fn expert_slots() -> usize {
+    std::env::var("PLANK_DS4_RUST_EXPERT_SLOTS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|&n: &usize| n >= 6)
+        .unwrap_or_else(|| default_expert_slots(crate::download::total_ram_bytes()))
+}
+
+/// Whether `PLANK_DS4_RUST_CPU=1` forces the CPU stepper.
+fn cpu_forced() -> bool {
+    std::env::var("PLANK_DS4_RUST_CPU").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The device to try first for a `--cpu`/`--metal`/`--cuda` choice (`None`
+/// when no flag was given) and `PLANK_DS4_RUST_CPU` (`force_cpu`), which
+/// overrides every flag; `Err` for a backend this engine does not have.
+fn wanted_device(
+    backend: Option<crate::config::Backend>,
+    force_cpu: bool,
+) -> Result<Device, EngineError> {
+    use crate::config::Backend;
+    if force_cpu {
+        return Ok(Device::Cpu);
+    }
+    match backend {
+        Some(Backend::Cuda) => Err(EngineError::new(
+            "the pure-Rust ds4 engine has no CUDA backend (use --metal or --cpu)",
+        )),
+        Some(Backend::Cpu) => Ok(Device::Cpu),
+        Some(Backend::Metal) => Ok(Device::Metal),
+        None => Ok(if cfg!(target_os = "macos") {
+            Device::Metal
+        } else {
+            Device::Cpu
+        }),
+    }
+}
+
+/// The Metal stepper over `model`, sized for `ctx` tokens.
+#[cfg(target_os = "macos")]
+fn metal_stepper(model: &Arc<Model>, ctx: u32) -> Result<SharedStepper, EngineError> {
+    let slots = expert_slots();
+    let gpu = ds4_engine::metal::stepper::GpuStepper::new(Arc::clone(model), ctx, slots)
+        .map_err(|e| err(&e))?;
+    kv_debug(|| format!("ds4-rust: Metal stepper, {slots} expert slots"));
+    Ok(Arc::new(gpu))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn metal_stepper(_model: &Arc<Model>, _ctx: u32) -> Result<SharedStepper, EngineError> {
+    Err(EngineError::new("Metal needs macOS"))
+}
+
 /// The model the session steps through, opaque to `Debug`.
 struct StepperHandle(SharedStepper);
 
@@ -465,6 +554,7 @@ struct Reply {
 #[derive(Debug)]
 pub struct Ds4RustEngine {
     model: StepperHandle,
+    device: Device,
     chat: Chat,
     session: Session,
     /// The cumulative tokens of an in-progress warm walk.
@@ -472,11 +562,33 @@ pub struct Ds4RustEngine {
 }
 
 impl Ds4RustEngine {
-    /// Opens a `DeepSeek` V4.1 GGUF with a context of `ctx` tokens.
+    /// Opens a `DeepSeek` V4.1 GGUF with a context of `ctx` tokens on the
+    /// default device: Metal on macOS unless `PLANK_DS4_RUST_CPU=1`, else
+    /// the CPU. See [`Self::open_on`].
     ///
     /// # Errors
     /// When the file is not a V4.1 model this engine can load.
     pub fn open(path: &Path, ctx: u32) -> Result<Self, EngineError> {
+        Self::open_on(path, ctx, None).map(|(engine, _)| engine)
+    }
+
+    /// Opens a `DeepSeek` V4.1 GGUF with a context of `ctx` tokens for a
+    /// `--cpu`/`--metal`/`--cuda` choice (`None` when none was given).
+    ///
+    /// `PLANK_DS4_RUST_CPU=1` forces the CPU whatever the flag. Without a
+    /// flag it decodes on Metal on macOS, and falls back to the CPU when the Metal
+    /// stepper cannot open, returning the reason as a notice for the caller
+    /// to show. `--metal` that cannot open is an error, and so is `--cuda`.
+    ///
+    /// # Errors
+    /// When the file is not a V4.1 model this engine can load, or the
+    /// requested backend is unavailable.
+    pub fn open_on(
+        path: &Path,
+        ctx: u32,
+        backend: Option<crate::config::Backend>,
+    ) -> Result<(Self, Option<String>), EngineError> {
+        let want = wanted_device(backend, cpu_forced())?;
         let gguf = ds4_engine::gguf::Gguf::open(path).map_err(|e| err(&e))?;
         let vocab = Vocab::from_gguf(&gguf).map_err(|e| err(&e))?;
         drop(gguf);
@@ -485,19 +597,45 @@ impl Ds4RustEngine {
                 "the pure-Rust ds4 engine runs DeepSeek V4.1 only",
             ));
         }
-        let model = Model::open(path, DEFAULT_CACHE_BYTES).map_err(|e| err(&e))?;
-        Ok(Self::with_stepper(Arc::new(model), vocab, ctx))
+        let model = Arc::new(Model::open(path, DEFAULT_CACHE_BYTES).map_err(|e| err(&e))?);
+        let mut notice = None;
+        if want == Device::Metal {
+            match metal_stepper(&model, ctx) {
+                Ok(gpu) => {
+                    let mut engine = Self::with_stepper(gpu, vocab, ctx);
+                    engine.device = Device::Metal;
+                    return Ok((engine, None));
+                }
+                Err(e) if backend.is_some() => {
+                    return Err(EngineError::new(format!("Metal stepper: {e}")));
+                }
+                Err(e) => {
+                    notice = Some(format!(
+                        "the Metal stepper did not open ({e}); decoding on the CPU, about 1 s a token"
+                    ));
+                }
+            }
+        }
+        Ok((Self::with_stepper(model, vocab, ctx), notice))
     }
 
     /// An engine over any [`Stepper`]: the real model, or a scripted one.
+    /// Reports [`Device::Cpu`].
     #[must_use]
     pub fn with_stepper(model: SharedStepper, vocab: Vocab, ctx: u32) -> Self {
         Self {
             model: StepperHandle(model),
+            device: Device::Cpu,
             chat: Chat::new(vocab),
             session: Session::new(ctx).with_undo_steps(UNDO_STEPS),
             warm_tokens: Vec::new(),
         }
+    }
+
+    /// Where the decode steps run.
+    #[must_use]
+    pub fn device(&self) -> Device {
+        self.device
     }
 
     /// The tokens the live session holds.
@@ -875,7 +1013,16 @@ impl Engine for Ds4RustEngine {
             });
             return Ok(false);
         }
-        self.prefill_to(&warm, &|| false, on_event)
+        // `warm_sync` takes no interrupt, so this polls the process-wide one
+        // a Ctrl-C (and the TUI's Esc) raises. A stopped walk is an error,
+        // not `Ok(false)`: the tier walk would otherwise checkpoint the
+        // partial prefix under the tier's key. The flag is left raised for
+        // the front end, which ends the launch.
+        if self.prefill_to(&warm, &crate::interrupt::pending, on_event)? {
+            Ok(true)
+        } else {
+            Err(EngineError::new("context prefill interrupted"))
+        }
     }
 
     fn count_tokens(&self, text: &str) -> i32 {
@@ -1074,6 +1221,8 @@ mod tests {
 
     #[test]
     fn warm_and_reconcile_tokenize_the_system_prompt_identically() {
+        // `warm_sync` polls the process-wide interrupt flag.
+        let _guard = crate::interrupt::test_guard();
         let script = Scripted::new(vec![1]);
         let mut e = engine(&script);
         let system = "abc｜DSML｜def";
@@ -1121,6 +1270,8 @@ mod tests {
 
     #[test]
     fn the_default_think_level_warms_and_reconciles_identically() {
+        // `warm_sync` polls the process-wide interrupt flag.
+        let _guard = crate::interrupt::test_guard();
         let script = Scripted::new(vec![1]);
         let stepper: SharedStepper = script.clone();
         // No `set_think_mode`: the launch default, Medium, whose V4.1 effort
@@ -1235,6 +1386,56 @@ mod tests {
         e.set_think_mode(ThinkMode::Medium);
         assert!(e.session_tokens().is_empty());
         assert!(e.chat.transcript.is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_stops_the_warm_prefill_with_an_error() {
+        let _guard = crate::interrupt::test_guard();
+        let script = Scripted::new(vec![1]);
+        let mut e = engine(&script);
+        e.warm_reset("abc").unwrap();
+        crate::interrupt::clear();
+        crate::interrupt::request();
+        let r = e.warm_sync(&mut |_| {});
+        crate::interrupt::clear();
+        assert!(r.is_err(), "a stopped walk must not read as cached");
+        assert_eq!(script.steps(), 0);
+        // Without the flag the same walk runs to the end.
+        assert!(e.warm_sync(&mut |_| {}).unwrap());
+        assert!(script.steps() > 0);
+    }
+
+    #[test]
+    fn the_device_follows_the_flags() {
+        use crate::config::Backend;
+        let default = if cfg!(target_os = "macos") {
+            Device::Metal
+        } else {
+            Device::Cpu
+        };
+        assert_eq!(wanted_device(None, false).unwrap(), default);
+        assert_eq!(wanted_device(None, true).unwrap(), Device::Cpu);
+        assert_eq!(
+            wanted_device(Some(Backend::Cpu), false).unwrap(),
+            Device::Cpu
+        );
+        // PLANK_DS4_RUST_CPU=1 forces the CPU over any flag.
+        assert_eq!(
+            wanted_device(Some(Backend::Metal), true).unwrap(),
+            Device::Cpu
+        );
+        assert!(wanted_device(Some(Backend::Cuda), false).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn expert_slots_take_a_third_of_the_ram_within_bounds() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_expert_slots(Some(128 * GIB)), 4096);
+        assert_eq!(default_expert_slots(Some(96 * GIB)), 3452);
+        assert_eq!(default_expert_slots(Some(8 * GIB)), 287);
+        assert_eq!(default_expert_slots(Some(GIB)), 256);
+        assert_eq!(default_expert_slots(None), 1024);
     }
 
     #[test]

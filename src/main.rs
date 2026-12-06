@@ -1843,9 +1843,16 @@ fn route_ds4_rust(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
         model.display()
     );
     Some(
-        plank::ds4rustengine::Ds4RustEngine::open(&model, ctx)
-            .map(|engine| {
-                eprintln!("plank: model ready: {} (rust, cpu)", engine.model_name());
+        plank::ds4rustengine::Ds4RustEngine::open_on(&model, ctx, cfg.backend)
+            .map(|(engine, notice)| {
+                if let Some(notice) = notice {
+                    eprintln!("plank: {notice}");
+                }
+                eprintln!(
+                    "plank: model ready: {} (rust, {})",
+                    engine.model_name(),
+                    engine.device().label()
+                );
                 (Box::new(engine) as Box<dyn Engine>, None)
             })
             .map_err(|e| e.to_string()),

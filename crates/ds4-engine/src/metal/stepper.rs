@@ -22,8 +22,8 @@ use crate::model::Model;
 use crate::model::shape::{N_HC, N_VOCAB};
 use crate::session::Stepper;
 use crate::{Error, Result};
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Everything a step mutates.
 #[derive(Debug)]
@@ -32,41 +32,46 @@ struct Inner {
     experts: ExpertCache,
 }
 
-/// A [`Stepper`] that decodes on the GPU.
+/// A [`Stepper`] that decodes on the GPU, over a model it borrows
+/// (`&Model`) or shares (`Arc<Model>`, so an engine can own it).
+///
+/// Steps are serialised by a lock: the stepper is `Send + Sync`, but one
+/// step runs at a time (the GPU caches hold one session's state).
 #[derive(Debug)]
-pub struct GpuStepper<'m> {
-    m: &'m Model,
+pub struct GpuStepper<M: Deref<Target = Model>> {
+    m: M,
     ctx: Arc<Context>,
     attn: Vec<AttnLayer>,
     moe: Vec<MoeLayer>,
     engram: Vec<Option<EngramLayer>>,
     head: Head,
     max_ctx: u32,
-    inner: RefCell<Inner>,
+    inner: Mutex<Inner>,
 }
 
-impl<'m> GpuStepper<'m> {
+impl<M: Deref<Target = Model>> GpuStepper<M> {
     /// Uploads `m`'s dense weights and allocates caches for states of up to
     /// `max_ctx` tokens and an expert cache of up to `expert_slots` experts.
     ///
     /// # Errors
     /// No Metal device, a failed read or allocation.
-    pub fn new(m: &'m Model, max_ctx: u32, expert_slots: usize) -> Result<Self> {
+    pub fn new(m: M, max_ctx: u32, expert_slots: usize) -> Result<Self> {
         let ctx = Context::new()?;
-        let n = m.layers.len();
+        let model: &Model = &m;
+        let n = model.layers.len();
         let attn = (0..n)
-            .map(|il| AttnLayer::load(&ctx, m, il))
+            .map(|il| AttnLayer::load(&ctx, model, il))
             .collect::<Result<_>>()?;
         let moe = (0..n)
-            .map(|il| MoeLayer::load(&ctx, m, il))
+            .map(|il| MoeLayer::load(&ctx, model, il))
             .collect::<Result<_>>()?;
         let engram = (0..n)
-            .map(|il| EngramLayer::load(&ctx, m, il))
+            .map(|il| EngramLayer::load(&ctx, model, il))
             .collect::<Result<_>>()?;
-        let head = Head::load(&ctx, m)?;
+        let head = Head::load(&ctx, model)?;
         let inner = Inner {
             runner: Runner::new(&ctx, max_ctx as usize)?,
-            experts: ExpertCache::new(&ctx, m, expert_slots)?,
+            experts: ExpertCache::new(&ctx, model, expert_slots)?,
         };
         Ok(Self {
             m,
@@ -76,14 +81,29 @@ impl<'m> GpuStepper<'m> {
             engram,
             head,
             max_ctx,
-            inner: RefCell::new(inner),
+            inner: Mutex::new(inner),
         })
+    }
+
+    /// The model the stepper runs.
+    #[must_use]
+    pub fn model(&self) -> &Model {
+        &self.m
+    }
+
+    /// The step lock. A step that panicked leaves caches the next step
+    /// re-checks against the state anyway (`Caches::holds`), so a poisoned
+    /// lock is taken over rather than propagated.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Expert cache hits and misses so far.
     #[must_use]
     pub fn expert_stats(&self) -> (u64, u64) {
-        let i = self.inner.borrow();
+        let i = self.lock();
         (i.experts.hits, i.experts.misses)
     }
 
@@ -108,7 +128,7 @@ impl<'m> GpuStepper<'m> {
         }
         let (rows, next_history) = self.engram_rows(state, token)?;
         let embd = self.m.embedding(token)?;
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.lock();
         let Inner { runner, experts } = &mut *inner;
         if !runner.caches.holds(state) {
             runner.caches.upload(state)?;
@@ -149,7 +169,7 @@ impl<'m> GpuStepper<'m> {
         }
         let (rows, _) = self.engram_rows(before, token)?;
         let embd = self.m.embedding(token)?;
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.lock();
         let Inner { runner, experts } = &mut *inner;
         runner.caches.upload(after)?;
         runner.caches.invalidate();
@@ -166,7 +186,7 @@ impl<'m> GpuStepper<'m> {
                 "token {token} outside the vocabulary"
             )));
         }
-        let m = self.m;
+        let m: &Model = &self.m;
         let mut next_history = state.history;
         let tok = i32::try_from(token).map_err(|_| Error::Format("token".into()))?;
         let ids = engram::hash(&m.engram_layout, &mut next_history, &[tok], None)?;
@@ -202,13 +222,13 @@ impl<'m> GpuStepper<'m> {
             }
             runner.before_moe(&self.ctx, attn, pos)?;
             let p = pin.and_then(|p| p.get(il)).map(Vec::as_slice);
-            routes.push(runner.moe(&self.ctx, self.m, moe, experts, p)?);
+            routes.push(runner.moe(&self.ctx, &self.m, moe, experts, p)?);
         }
         Ok((runner.logits(&self.ctx, &self.head)?, routes))
     }
 }
 
-impl Stepper for GpuStepper<'_> {
+impl<M: Deref<Target = Model>> Stepper for GpuStepper<M> {
     fn step(&self, state: &mut State, token: u32) -> Result<Vec<f32>> {
         self.step_with(state, token, None).map(|(logits, _)| logits)
     }
@@ -217,3 +237,9 @@ impl Stepper for GpuStepper<'_> {
         History::after(&self.m.engram_layout, tokens)
     }
 }
+
+/// An engine owns its stepper behind `Arc<dyn Stepper + Send + Sync>`.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<GpuStepper<Arc<Model>>>();
+};
