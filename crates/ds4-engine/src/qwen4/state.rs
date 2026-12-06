@@ -11,7 +11,10 @@
 //! the fly: it is the C oracle, not a session.
 
 use crate::quant::f16;
+use crate::qwen4::Config;
 use crate::qwen4::attn::IDX_DIM;
+use crate::qwen4::gdn::GdnState;
+use crate::qwen4::ple::PleState;
 
 /// One attention layer's session cache in the GPU's layout: K (after norm
 /// and rope) and V as f16 bits, raw indexer keys f32, pooled block keys f16
@@ -92,9 +95,116 @@ fn widen(src: &[u16], start: usize, out: &mut [f32]) {
     }
 }
 
+/// The CPU session's state: M2's `RefState` with the f16 cache.
+///
+/// `gdn` and `kv` have one entry per trunk layer; an entry is used only by a
+/// layer of its kind, and the other kind's entries stay empty.
+#[derive(Debug, Clone, PartialEq)]
+pub struct State {
+    pub gdn: Vec<GdnState>,
+    pub kv: Vec<KvF16>,
+    pub ple: PleState,
+    pub pos3: Vec<[u32; 3]>,
+    pub mrope_delta: i32,
+}
+
+impl State {
+    /// The state before the first token, as `RefState::new` (empty
+    /// `GdnState` on attention layers, empty `KvF16` on GDN layers).
+    #[must_use]
+    pub fn new(cfg: &Config) -> Self {
+        let n = cfg.n_trunk();
+        Self {
+            gdn: (0..n)
+                .map(|il| {
+                    if cfg.is_linear(il) {
+                        GdnState::new(cfg)
+                    } else {
+                        GdnState {
+                            s: Vec::new(),
+                            hist: Vec::new(),
+                        }
+                    }
+                })
+                .collect(),
+            kv: vec![KvF16::default(); n],
+            ple: PleState::new(cfg),
+            pos3: Vec::new(),
+            mrope_delta: 0,
+        }
+    }
+
+    /// Tokens consumed.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pos3.len()
+    }
+
+    /// No token consumed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pos3.is_empty()
+    }
+
+    /// The recurrent half at the current depth.
+    #[must_use]
+    pub fn recurrent(&self) -> Recurrent {
+        Recurrent {
+            depth: self.len(),
+            gdn: self.gdn.clone(),
+            ple: self.ple.clone(),
+            mrope_delta: self.mrope_delta,
+        }
+    }
+
+    /// Puts `r` back and truncates the per-position half (every `KvF16`,
+    /// `pos3`) to `r.depth`.
+    ///
+    /// # Panics
+    /// If `r.depth > self.len()` (a checkpoint from the future is a session
+    /// bug).
+    pub fn rewind_to(&mut self, r: &Recurrent) {
+        assert!(
+            r.depth <= self.len(),
+            "checkpoint at {} is past the state's {} tokens",
+            r.depth,
+            self.len()
+        );
+        self.gdn.clone_from(&r.gdn);
+        self.ple.clone_from(&r.ple);
+        self.mrope_delta = r.mrope_delta;
+        for kv in &mut self.kv {
+            kv.truncate(r.depth);
+        }
+        self.pos3.truncate(r.depth);
+    }
+}
+
+/// What a checkpoint holds (`qwen4_graph_state_copy_set`): every GDN state
+/// and conv history, the PLE state, `mrope_delta`, and the depth it was
+/// taken at. Positions are not kept: they are truncatable by length.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recurrent {
+    pub depth: usize,
+    pub gdn: Vec<GdnState>,
+    pub ple: PleState,
+    pub mrope_delta: i32,
+}
+
+impl Recurrent {
+    /// The bytes of the recurrent values (65,863,680 + 294,912 + 12 = 66,158,604 on the
+    /// A3B shape, about 63.1 MiB).
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        let gdn: usize = self.gdn.iter().map(|g| g.s.len() + g.hist.len()).sum();
+        (gdn + self.ple.hist.len() + self.ple.prev.len()) * 4 + size_of::<i32>()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen4::tests::a3b_config;
 
     fn pushed(n: usize) -> KvF16 {
         let mut c = KvF16::default();
@@ -131,6 +241,117 @@ mod tests {
         let mut c = pushed(5);
         c.truncate(7);
         assert_eq!(c, pushed(5), "truncate past the end changes nothing");
+    }
+
+    /// The harness's xorshift generator (`tests/qwen4_common`'s `Rng`).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a 24-bit integer converts to f32 exactly"
+        )]
+        fn uniform(&mut self) -> f32 {
+            (self.next() >> 40) as f32 / 8_388_608.0 - 1.0
+        }
+
+        fn fill(&mut self, v: &mut [f32]) {
+            for x in v {
+                *x = self.uniform();
+            }
+        }
+
+        fn half(&mut self) -> u16 {
+            u16::try_from(self.next() >> 48).expect("16 bits")
+        }
+    }
+
+    /// Fills every recurrent value of `st` from `seed` at scale 1.
+    fn fill_recurrent(st: &mut State, seed: u64) {
+        let mut r = Rng(seed);
+        for g in &mut st.gdn {
+            r.fill(&mut g.s);
+            r.fill(&mut g.hist);
+        }
+        r.fill(&mut st.ple.hist);
+        for p in &mut st.ple.prev {
+            *p = u32::try_from(r.next() % 248_320).expect("token");
+        }
+        st.mrope_delta = i32::try_from(r.next() % 7).expect("small") - 3;
+    }
+
+    /// Pushes `n` positions of seeded rows onto every attention layer.
+    fn push_positions(st: &mut State, cfg: &Config, n: usize, seed: u64) {
+        let mut r = Rng(seed);
+        for _ in 0..n {
+            let t = u32::try_from(st.pos3.len()).expect("pos");
+            st.pos3.push([t, t, t]);
+            for (il, kv) in st.kv.iter_mut().enumerate() {
+                if cfg.is_linear(il) {
+                    continue;
+                }
+                let row = cfg.n_head_kv * cfg.head_dim;
+                kv.k.extend((0..row).map(|_| r.half()));
+                kv.v.extend((0..row).map(|_| r.half()));
+                let mut ik = vec![0.0f32; IDX_DIM];
+                r.fill(&mut ik);
+                kv.idx_k.extend(ik);
+                if kv.len().is_multiple_of(4) {
+                    kv.block_k.extend((0..IDX_DIM).map(|_| r.half()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn recurrent_round_trip() {
+        let cfg = a3b_config();
+        let mut st = State::new(&cfg);
+        assert!(st.is_empty());
+        fill_recurrent(&mut st, 11);
+        push_positions(&mut st, &cfg, 10, 21);
+        let before = st.clone();
+        let r = st.recurrent();
+        assert_eq!(r.depth, 10);
+        fill_recurrent(&mut st, 12);
+        push_positions(&mut st, &cfg, 6, 22);
+        assert_eq!(st.len(), 16);
+        st.rewind_to(&r);
+        assert_eq!(st, before);
+        assert_eq!(st.len(), 10);
+        for il in (0..cfg.n_trunk()).filter(|&il| !cfg.is_linear(il)) {
+            assert_eq!(st.kv[il].len(), 10);
+            assert_eq!(st.kv[il].blocks(), 2);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "checkpoint")]
+    fn rewind_to_a_deeper_checkpoint_panics() {
+        let cfg = a3b_config();
+        let mut st = State::new(&cfg);
+        push_positions(&mut st, &cfg, 3, 1);
+        let r = st.recurrent();
+        State::new(&cfg).rewind_to(&r);
+    }
+
+    #[test]
+    fn recurrent_bytes_on_a3b() {
+        let cfg = a3b_config();
+        let r = State::new(&cfg).recurrent();
+        // 30 GDN layers x (state 32 x 128 x 128 + conv history 3 x 8192) f32,
+        // the PLE history 9 x 8192 f32, 2 previous tokens, mrope_delta.
+        let want = 30 * (32 * 128 * 128 + 3 * 8192) * 4 + 9 * 8192 * 4 + 2 * 4 + 4;
+        assert_eq!(r.bytes(), want);
+        assert_eq!(want, 65_863_680 + 294_912 + 12);
+        assert_eq!(want, 66_158_604, "about 63.1 MiB");
     }
 
     #[test]

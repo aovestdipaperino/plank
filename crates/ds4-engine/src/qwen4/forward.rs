@@ -11,11 +11,13 @@ use crate::qwen4::Config;
 use crate::qwen4::attn::{self, AttnCache};
 use crate::qwen4::gdn::{self, GdnState};
 use crate::qwen4::hc;
+use crate::qwen4::model::AttnWeights;
 use crate::qwen4::model::{Mixer, Model};
 use crate::qwen4::moe;
 use crate::qwen4::ple::{self, PleState};
 use crate::qwen4::pool::Pool;
 use crate::qwen4::rope::{Rope, text_pos3};
+use crate::qwen4::state::State;
 
 /// The reference's state (`qwen4_ref_state`), f32 throughout. M3 builds
 /// `state::State` (checkpoints, f16 K/V on Metal) on top of it; M2 keeps it
@@ -68,6 +70,103 @@ impl RefState {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.pos3.is_empty()
+    }
+}
+
+/// The per-layer access the shared layer loop needs from a state.
+trait TokenState {
+    fn len(&self) -> usize;
+    fn mrope_delta(&self) -> i32;
+    fn push_pos3(&mut self, p: [u32; 3]);
+    fn ple_mut(&mut self) -> &mut PleState;
+    fn gdn_mut(&mut self, il: usize) -> &mut GdnState;
+    /// Attention at trunk layer `il` for the newest position.
+    fn attend(
+        &mut self,
+        il: usize,
+        fwd: &Forward<'_>,
+        w: &AttnWeights,
+        cfg: &Config,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()>;
+}
+
+impl TokenState for RefState {
+    fn len(&self) -> usize {
+        self.pos3.len()
+    }
+    fn mrope_delta(&self) -> i32 {
+        self.mrope_delta
+    }
+    fn push_pos3(&mut self, p: [u32; 3]) {
+        self.pos3.push(p);
+    }
+    fn ple_mut(&mut self) -> &mut PleState {
+        &mut self.ple
+    }
+    fn gdn_mut(&mut self, il: usize) -> &mut GdnState {
+        &mut self.gdn[il]
+    }
+    fn attend(
+        &mut self,
+        il: usize,
+        fwd: &Forward<'_>,
+        w: &AttnWeights,
+        cfg: &Config,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        attn::step(
+            fwd.model,
+            fwd.pool,
+            w,
+            cfg,
+            &fwd.rope,
+            &mut self.attn[il],
+            &self.pos3,
+            x,
+            out,
+        )
+    }
+}
+
+impl TokenState for State {
+    fn len(&self) -> usize {
+        self.pos3.len()
+    }
+    fn mrope_delta(&self) -> i32 {
+        self.mrope_delta
+    }
+    fn push_pos3(&mut self, p: [u32; 3]) {
+        self.pos3.push(p);
+    }
+    fn ple_mut(&mut self) -> &mut PleState {
+        &mut self.ple
+    }
+    fn gdn_mut(&mut self, il: usize) -> &mut GdnState {
+        &mut self.gdn[il]
+    }
+    fn attend(
+        &mut self,
+        il: usize,
+        fwd: &Forward<'_>,
+        w: &AttnWeights,
+        cfg: &Config,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<()> {
+        attn::step_f16(
+            fwd.model,
+            fwd.pool,
+            w,
+            cfg,
+            &fwd.rope,
+            &mut self.kv[il],
+            &self.pos3,
+            x,
+            out,
+        )
     }
 }
 
@@ -128,6 +227,55 @@ impl<'m> Forward<'m> {
         st: &mut RefState,
         token: u32,
         logits: Option<&mut [f32]>,
+        streams: Option<&mut [f32]>,
+        hooks: &mut dyn Hooks,
+    ) -> Result<()> {
+        self.run(st, token, logits, streams, hooks)
+    }
+
+    /// [`Self::token`] over a session [`State`]: the identical layer loop,
+    /// attention through `attn::step_f16` (K/V f16 at rest, cached pooled
+    /// block keys).
+    ///
+    /// # Errors
+    /// As [`Self::token`].
+    ///
+    /// # Panics
+    /// As [`Self::token`].
+    pub fn token_session(
+        &self,
+        st: &mut State,
+        token: u32,
+        logits: Option<&mut [f32]>,
+        hooks: &mut dyn Hooks,
+    ) -> Result<()> {
+        self.run(st, token, logits, None, hooks)
+    }
+
+    /// A diagnostic sibling of [`Self::token_session`]: no logits, and
+    /// `streams` (`n_trunk * hc_dim` values) receives the stream after
+    /// every trunk layer, as [`Self::token`]'s `streams` does.
+    ///
+    /// # Errors
+    /// As [`Self::token`].
+    ///
+    /// # Panics
+    /// As [`Self::token`].
+    pub fn token_session_streams(
+        &self,
+        st: &mut State,
+        token: u32,
+        streams: &mut [f32],
+    ) -> Result<()> {
+        self.run(st, token, None, Some(streams), &mut NoHooks)
+    }
+
+    /// The layer loop shared by the reference and the session.
+    fn run<S: TokenState>(
+        &self,
+        st: &mut S,
+        token: u32,
+        logits: Option<&mut [f32]>,
         mut streams: Option<&mut [f32]>,
         hooks: &mut dyn Hooks,
     ) -> Result<()> {
@@ -142,8 +290,8 @@ impl<'m> Forward<'m> {
         // `(uint32_t)((int64_t)p + delta)`; text never moves below zero.
         let pos = i64::try_from(st.len()).expect("position fits i64");
         let text_pos =
-            u32::try_from(pos + i64::from(st.mrope_delta)).expect("text position fits u32");
-        st.pos3.push(text_pos3(text_pos));
+            u32::try_from(pos + i64::from(st.mrope_delta())).expect("text position fits u32");
+        st.push_pos3(text_pos3(text_pos));
 
         let mut mixed = vec![0.0f32; embd];
         let mut blk = vec![0.0f32; embd];
@@ -151,22 +299,12 @@ impl<'m> Forward<'m> {
         for il in 0..cfg.n_trunk() {
             let l = m.layer(il);
             if let Some(w) = &l.ple {
-                ple::apply(m, pool, w, &mut st.ple, token, &mut res)?;
+                ple::apply(m, pool, w, st.ple_mut(), token, &mut res)?;
             }
             hc::mix(m, pool, &l.hc_attn, &res, &mut mixed, Some(&mut inj))?;
             match &l.mixer {
-                Mixer::Gdn(w) => gdn::step(m, pool, w, cfg, &mut st.gdn[il], &mixed, &mut blk)?,
-                Mixer::Attn(w) => attn::step(
-                    m,
-                    pool,
-                    w,
-                    cfg,
-                    &self.rope,
-                    &mut st.attn[il],
-                    &st.pos3,
-                    &mixed,
-                    &mut blk,
-                )?,
+                Mixer::Gdn(w) => gdn::step(m, pool, w, cfg, st.gdn_mut(il), &mixed, &mut blk)?,
+                Mixer::Attn(w) => st.attend(il, self, w, cfg, &mixed, &mut blk)?,
             }
             hc::combine(&mut res, &blk, &inj);
             hc::mix(m, pool, &l.hc_ffn, &res, &mut mixed, Some(&mut inj))?;
