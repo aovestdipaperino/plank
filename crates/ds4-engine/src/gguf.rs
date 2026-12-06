@@ -143,7 +143,7 @@ fn read_value<R: Read>(c: &mut Counting<R>, ty: u32) -> Result<Value> {
         6 => Value::F32(f32::from_le_bytes(c.u32()?.to_le_bytes())),
         7 => Value::Bool(c.u8()? != 0),
         8 => Value::String(c.string()?),
-        9 => read_array(c)?,
+        9 => read_array(c, 0)?,
         10 => Value::U64(c.u64()?),
         11 => Value::I64(i64::from_le_bytes(c.u64()?.to_le_bytes())),
         12 => Value::F64(f64::from_le_bytes(c.u64()?.to_le_bytes())),
@@ -151,7 +151,32 @@ fn read_value<R: Read>(c: &mut Counting<R>, ty: u32) -> Result<Value> {
     })
 }
 
-fn read_array<R: Read>(c: &mut Counting<R>) -> Result<Value> {
+/// Deepest array nesting the C's `skip_value` accepts.
+const MAX_DEPTH: u32 = 8;
+
+/// Walks past one value without keeping it, like the C's `skip_value`.
+fn skip_value<R: Read>(c: &mut Counting<R>, ty: u32, depth: u32) -> Result<()> {
+    if depth > MAX_DEPTH {
+        return Err(Error::Format("metadata array nesting is too deep".into()));
+    }
+    if let Some(width) = scalar_width(ty) {
+        c.skip(width)?;
+        return Ok(());
+    }
+    match ty {
+        8 => {
+            c.string()?;
+        }
+        9 => {
+            read_array(c, depth)?;
+        }
+        other => return Err(Error::Format(format!("unknown value type {other}"))),
+    }
+    Ok(())
+}
+
+/// Reads an array at nesting `depth` (0 for a top-level metadata value).
+fn read_array<R: Read>(c: &mut Counting<R>, depth: u32) -> Result<Value> {
     let elem = c.u32()?;
     let len = c.u64()?;
     if len > MAX_ARRAY {
@@ -183,9 +208,17 @@ fn read_array<R: Read>(c: &mut Counting<R>) -> Result<Value> {
             Value::I32s(v)
         }
         _ => {
-            let width = scalar_width(elem)
-                .ok_or_else(|| Error::Format(format!("unsupported array element type {elem}")))?;
-            c.skip(width * len)?;
+            if let Some(width) = scalar_width(elem) {
+                c.skip(width * len)?;
+            } else if elem == 9 {
+                for _ in 0..len {
+                    skip_value(c, elem, depth + 1)?;
+                }
+            } else {
+                return Err(Error::Format(format!(
+                    "unsupported array element type {elem}"
+                )));
+            }
             Value::Skipped { elem, len }
         }
     })
@@ -214,6 +247,11 @@ impl Gguf {
             return Err(Error::Format("bad magic".into()));
         }
         let version = c.u32()?;
+        if version != 3 {
+            return Err(Error::Format(format!(
+                "only GGUF v3 is supported, found v{version}"
+            )));
+        }
         let n_tensors = c.u64()?;
         let n_kv = c.u64()?;
         if n_kv > MAX_KV || n_tensors > MAX_TENSORS {
@@ -379,6 +417,39 @@ mod tests {
         bytes.extend_from_slice(&0u64.to_le_bytes());
         bytes.extend_from_slice(&1u64.to_le_bytes());
         bytes.extend_from_slice(&(1u64 << 60).to_le_bytes());
+        assert!(matches!(Gguf::parse(&bytes[..]), Err(Error::Format(_))));
+    }
+
+    #[test]
+    fn refuses_versions_other_than_3() {
+        for v in [1, 2, 4] {
+            let bytes = Builder::new().kv_u32("k", 1).build_version(v);
+            assert!(
+                matches!(Gguf::parse(&bytes[..]), Err(Error::Format(_))),
+                "v{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_arrays_are_skipped_recursively() {
+        // The C accepts array nesting through depth 8 (nine levels).
+        let bytes = Builder::new()
+            .kv_nested_u16s("nested", 9, &[1, 2, 3])
+            .kv_u32("after", 7)
+            .build();
+        let g = Gguf::parse(&bytes[..]).unwrap();
+        assert_eq!(g.u32("after"), Some(7));
+        let bytes = Builder::new()
+            .kv_nested_u16s("nested", 2, &[])
+            .kv_u32("after", 9)
+            .build();
+        assert_eq!(Gguf::parse(&bytes[..]).unwrap().u32("after"), Some(9));
+    }
+
+    #[test]
+    fn nesting_beyond_depth_8_is_refused() {
+        let bytes = Builder::new().kv_nested_u16s("nested", 10, &[1]).build();
         assert!(matches!(Gguf::parse(&bytes[..]), Err(Error::Format(_))));
     }
 }

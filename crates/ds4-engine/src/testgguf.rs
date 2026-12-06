@@ -74,6 +74,30 @@ impl Builder {
         self
     }
 
+    /// An array nested `levels` deep (`levels >= 1`): each outer array holds
+    /// one inner array, and the innermost holds `vs` as u16.
+    pub(crate) fn kv_nested_u16s(mut self, key: &str, levels: usize, vs: &[u16]) -> Self {
+        self.key(key, 9);
+        for _ in 1..levels {
+            self.kvs.extend_from_slice(&9u32.to_le_bytes());
+            self.kvs.extend_from_slice(&1u64.to_le_bytes());
+        }
+        self.kvs.extend_from_slice(&2u32.to_le_bytes());
+        self.kvs
+            .extend_from_slice(&u64::try_from(vs.len()).unwrap().to_le_bytes());
+        for v in vs {
+            self.kvs.extend_from_slice(&v.to_le_bytes());
+        }
+        self
+    }
+
+    /// The header with an explicit version number, for refusal tests.
+    pub(crate) fn build_version(self, version: u32) -> Vec<u8> {
+        let mut out = self.build();
+        out[4..8].copy_from_slice(&version.to_le_bytes());
+        out
+    }
+
     pub(crate) fn tensor(mut self, name: &str, dims: &[u64], ggml_type: u32, offset: u64) -> Self {
         put_str(&mut self.tensors, name.as_bytes());
         self.tensors
