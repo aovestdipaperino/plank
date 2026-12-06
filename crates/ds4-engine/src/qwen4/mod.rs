@@ -25,6 +25,7 @@ pub mod hc;
 pub mod model;
 pub mod moe;
 pub mod ops;
+pub mod payload;
 pub mod ple;
 pub mod pool;
 pub mod rope;

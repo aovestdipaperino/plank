@@ -309,3 +309,82 @@ fn session_drift_against_the_reference() {
         );
     }
 }
+
+#[test]
+fn snapshot_round_trip_is_byte_identical() {
+    let Some(m) = model("snapshot_round_trip_is_byte_identical") else {
+        return;
+    };
+    let chat = case_ids("chat");
+    let mut s = session(&m);
+    feed(&mut s, &chat, &[(13, false), (27, false)]);
+    let blob = s.snapshot().expect("snapshot");
+    let mut r = session(&m);
+    r.restore(&blob).expect("restore");
+    assert_eq!(r.tokens(), &chat[..40]);
+    assert_eq!(r.spans(), [13, 27]);
+    assert_eq!(r.checkpoint_depths(), [40]);
+    let again = r.snapshot().expect("snapshot again");
+    assert!(again == blob, "the second snapshot differs");
+    println!(
+        "40-token snapshot ({} bytes) round-trips byte for byte",
+        blob.len()
+    );
+}
+
+/// Session B (prefill chat 0..30 as [13, 17]) snapshotted and restored into
+/// a fresh session C.
+fn restored_c(m: &Arc<Model>, chat: &[u32]) -> Session<CpuStepper> {
+    let mut b = session(m);
+    feed(&mut b, chat, &[(13, false), (17, false)]);
+    let blob = b.snapshot().expect("snapshot");
+    let mut c = session(m);
+    c.restore(&blob).expect("restore");
+    c
+}
+
+#[test]
+fn restore_then_step_equals_uninterrupted() {
+    let Some(m) = model("restore_then_step_equals_uninterrupted") else {
+        return;
+    };
+    let chat = case_ids("chat");
+    let mut a = session(&m);
+    feed(&mut a, &chat, &[(13, false), (17, false)]);
+    let mut c = restored_c(&m, &chat);
+    for &t in &chat[30..36] {
+        let la = a.step(t).expect("step A");
+        let lc = c.step(t).expect("step C");
+        assert!(bits_equal(&la, &lc), "step at {}", a.tokens().len() - 1);
+    }
+    println!("6 steps after a restore at 30 bit-identical to the uninterrupted session");
+}
+
+#[test]
+fn restored_session_truncates_exactly() {
+    let Some(m) = model("restored_session_truncates_exactly") else {
+        return;
+    };
+    let chat = case_ids("chat");
+    let mut c = restored_c(&m, &chat);
+    for &t in &chat[30..36] {
+        c.step(t).expect("step C");
+    }
+    c.truncate(21).expect("truncate");
+    assert_eq!(c.last_replay(), 21, "no checkpoint below the restore");
+    let got = c
+        .prefill(&[9419, 11], &never)
+        .expect("continue")
+        .expect("logits");
+    let mut f = session(&m);
+    feed(&mut f, &chat, &[(13, false), (8, false)]);
+    let want = f
+        .prefill(&[9419, 11], &never)
+        .expect("fresh")
+        .expect("logits");
+    assert!(
+        bits_equal(&got, &want),
+        "truncated restore differs from fresh"
+    );
+    println!("restored session cut at 21 (replayed 21) bit-identical to fresh [13, 8]");
+}

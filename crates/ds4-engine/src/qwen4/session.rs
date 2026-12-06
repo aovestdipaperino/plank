@@ -10,8 +10,10 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::qwen4::forward::{Forward, NoHooks};
 use crate::qwen4::model::Model;
+use crate::qwen4::payload;
 use crate::qwen4::pool::Pool;
 use crate::qwen4::state::{Recurrent, State};
+use crate::session::{PAYLOAD_HEADER_WORDS, PAYLOAD_MAGIC, PAYLOAD_VERSION};
 
 /// What a backend does for a session. One span at a time, in order.
 pub trait Stepper: Send + std::fmt::Debug + 'static {
@@ -56,6 +58,8 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     fn ckpt_bytes(&self) -> usize;
     /// Empty state (depth 0).
     fn reset(&mut self);
+    /// The length of the payload body for `rows` positions.
+    fn body_bytes(&self, rows: usize) -> usize;
     /// The payload body after the header, tokens and logits (C order).
     ///
     /// # Errors
@@ -176,12 +180,107 @@ impl Stepper for CpuStepper {
         self.st = State::new(self.model.config());
     }
 
-    fn write_body(&self, _out: &mut Vec<u8>) -> Result<()> {
-        Err(Error::Unsupported("qwen4 payload: Task 6".into()))
+    fn body_bytes(&self, rows: usize) -> usize {
+        payload::body_bytes(rows)
     }
 
-    fn read_body(&self, _rows: usize, _body: &[u8]) -> Result<State> {
-        Err(Error::Unsupported("qwen4 payload: Task 6".into()))
+    /// Per layer in order: a GDN layer's state and conv history; an
+    /// attention layer's K, V, raw keys and block keys (the MTP block with
+    /// 0 rows); then the PLE history, 8 previous-token words, `mrope_delta`
+    /// and `pos3`. M2's PLE state holds the `ngram - 1 = 2` newest previous
+    /// tokens; the C array holds 8 (`DS4_MAX_PLE_NGRAM`), so words 2..8 are
+    /// written as EOS (`ple_eos`): a C reader would see EOS history beyond
+    /// the n-gram window, which it never reads.
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
+        let cfg = self.model.config();
+        let rows = self.st.len();
+        payload::put_u32(out, 0); // mtp_rows
+        for il in 0..cfg.n_layer {
+            if cfg.is_nextn(il) {
+                continue; // an attention layer with 0 rows: no bytes
+            }
+            if cfg.is_linear(il) {
+                payload::put_f32s(out, &self.st.gdn[il].s);
+                payload::put_f32s(out, &self.st.gdn[il].hist);
+            } else {
+                let kv = &self.st.kv[il];
+                if kv.len() != rows || kv.blocks() != rows / 4 {
+                    return Err(Error::Format(format!(
+                        "qwen4 snapshot: layer {il} holds {} rows for {rows}",
+                        kv.len()
+                    )));
+                }
+                payload::put_u16s(out, &kv.k);
+                payload::put_u16s(out, &kv.v);
+                payload::put_f32s(out, &kv.idx_k);
+                payload::put_u16s(out, &kv.block_k);
+            }
+        }
+        payload::put_f32s(out, &self.st.ple.hist);
+        for i in 0..payload::PLE_PREV_WORDS {
+            payload::put_u32(out, self.st.ple.prev.get(i).copied().unwrap_or(cfg.ple_eos));
+        }
+        payload::put_u32(out, self.st.mrope_delta.cast_unsigned());
+        for p in &self.st.pos3 {
+            for w in [p[0], p[1], p[2], 0] {
+                payload::put_u32(out, w);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_body(&self, rows: usize, body: &[u8]) -> Result<State> {
+        if body.len() != payload::body_bytes(rows) {
+            return Err(Error::Format("qwen4 snapshot: body length".into()));
+        }
+        let cfg = self.model.config();
+        let mut st = State::new(cfg);
+        let mut r = payload::Reader::new(body);
+        if r.u32()? != 0 {
+            return Err(Error::Format(
+                "qwen4 snapshot: MTP rows are not supported".into(),
+            ));
+        }
+        let kv_row = cfg.n_head_kv * cfg.head_dim;
+        for il in 0..cfg.n_layer {
+            if cfg.is_nextn(il) {
+                continue;
+            }
+            if cfg.is_linear(il) {
+                let g = &mut st.gdn[il];
+                g.s = r.f32s(g.s.len())?;
+                g.hist = r.f32s(g.hist.len())?;
+            } else {
+                let kv = &mut st.kv[il];
+                kv.k = r.u16s(rows * kv_row)?;
+                kv.v = r.u16s(rows * kv_row)?;
+                kv.idx_k = r.f32s(rows * cfg.idx_head_dim)?;
+                kv.block_k = r.u16s(rows / 4 * cfg.idx_head_dim)?;
+            }
+        }
+        st.ple.hist = r.f32s(st.ple.hist.len())?;
+        let n_prev = st.ple.prev.len();
+        for i in 0..payload::PLE_PREV_WORDS {
+            let t = r.u32()?;
+            if t >= payload::N_VOCAB {
+                return Err(Error::Format(
+                    "qwen4 snapshot: n-gram history outside the vocabulary".into(),
+                ));
+            }
+            if i < n_prev {
+                st.ple.prev[i] = t;
+            }
+        }
+        st.mrope_delta = r.u32()?.cast_signed();
+        st.pos3 = (0..rows)
+            .map(|_| {
+                let p = [r.u32()?, r.u32()?, r.u32()?];
+                r.u32()?;
+                Ok(p)
+            })
+            .collect::<Result<_>>()?;
+        debug_assert_eq!(r.remaining(), 0);
+        Ok(st)
     }
 
     fn install(&mut self, img: State) {
@@ -350,6 +449,111 @@ impl<S: Stepper> Session<S> {
     #[must_use]
     pub fn reusable(&self, n: usize) -> usize {
         n.min(self.tokens.len())
+    }
+
+    /// The session as a blob: the C payload layout (header, tokens, the
+    /// last logits, the backend's body) and a trailer with the span list.
+    /// Checkpoints are not serialized (each would add 63 MiB).
+    ///
+    /// # Errors
+    /// An empty session; no logits (the last step was greedy, which reads
+    /// none back); a backend failure.
+    ///
+    /// # Panics
+    /// If the context or the row count does not fit u32.
+    pub fn snapshot(&self) -> Result<Vec<u8>> {
+        if self.tokens.is_empty() {
+            return Err(Error::Format("qwen4 snapshot of an empty session".into()));
+        }
+        let Some(logits) = &self.logits else {
+            return Err(Error::Format(
+                "qwen4 snapshot needs logits: the last step was greedy".into(),
+            ));
+        };
+        let rows = self.tokens.len();
+        let mut out = Vec::with_capacity(
+            (PAYLOAD_HEADER_WORDS + rows + logits.len()) * 4 + self.s.body_bytes(rows),
+        );
+        let ctx = u32::try_from(self.cfg.ctx).expect("context fits u32");
+        // prefill_cap: plank has no fixed cap (the C writes s->prefill_cap).
+        for w in payload::header(ctx, 0, u32::try_from(rows).expect("rows fit u32")) {
+            payload::put_u32(&mut out, w);
+        }
+        for &t in &self.tokens {
+            payload::put_u32(&mut out, t);
+        }
+        payload::put_f32s(&mut out, logits);
+        self.s.write_body(&mut out)?;
+        out.extend_from_slice(&payload::trailer(&self.spans));
+        Ok(out)
+    }
+
+    /// Replaces the session with `blob`, or changes nothing: the whole blob
+    /// is parsed and validated into a staged image before anything is
+    /// installed. After a restore the only checkpoint is at the restored
+    /// depth, so a later truncate below it replays from zero.
+    ///
+    /// Header words 2 to 5 (`ctx_size`, `prefill_cap`, `ctx_cap`) are
+    /// ignored beyond `rows <= ctx`, as the C does.
+    ///
+    /// # Errors
+    /// Another magic, version, tag or shape; rows above `ctx`; a token at or
+    /// above 248,320; a body or trailer of the wrong length; spans that do
+    /// not sum to rows.
+    pub fn restore(&mut self, blob: &[u8]) -> Result<()> {
+        let mut r = payload::Reader::new(blob);
+        let mut h = [0u32; PAYLOAD_HEADER_WORDS];
+        for w in &mut h {
+            *w = r.u32()?;
+        }
+        let want = payload::header(0, 0, h[7]);
+        if h[0] != PAYLOAD_MAGIC || h[1] != PAYLOAD_VERSION {
+            return Err(Error::Format(
+                "qwen4 snapshot: not a session payload".into(),
+            ));
+        }
+        if [6, 8, 9, 10, 11, 12].iter().any(|&i| h[i] != want[i]) {
+            return Err(Error::Format(
+                "qwen4 snapshot: written by a different model family or shape".into(),
+            ));
+        }
+        let rows = h[7] as usize;
+        if rows == 0 || rows > self.cfg.ctx {
+            return Err(Error::Format(format!(
+                "qwen4 snapshot: {rows} rows for a {}-token session",
+                self.cfg.ctx
+            )));
+        }
+        let mut tokens = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let t = r.u32()?;
+            if t >= payload::N_VOCAB {
+                return Err(Error::Format(format!(
+                    "qwen4 snapshot: token {t} outside the vocabulary"
+                )));
+            }
+            tokens.push(t);
+        }
+        let logits = r.f32s(payload::N_VOCAB as usize)?;
+        let body = r.bytes(self.s.body_bytes(rows))?;
+        let spans = payload::parse_trailer(r.bytes(r.remaining())?)?;
+        if spans.contains(&0) || spans.iter().map(|&x| x as usize).sum::<usize>() != rows {
+            return Err(Error::Format(
+                "qwen4 snapshot: the spans do not cover the rows".into(),
+            ));
+        }
+        let img = self.s.read_body(rows, body)?;
+        self.s.install(img);
+        self.tokens = tokens;
+        self.spans = spans;
+        self.logits = Some(logits);
+        self.last_replay = 0;
+        self.ckpts.clear();
+        // A failed save only costs replay from zero later.
+        if let Ok(c) = self.s.save_ckpt() {
+            self.ckpts.push(c);
+        }
+        Ok(())
     }
 
     /// The backend.
@@ -596,7 +800,8 @@ pub(crate) mod tests {
 
         #[expect(clippy::cast_precision_loss, reason = "a test signal")]
         pub(crate) fn logits_of(h: u64) -> Vec<f32> {
-            let mut l = vec![h as f32 / 18_446_744_073_709_551_616.0 * 100.0; 4];
+            let mut l = vec![0.0f32; payload::N_VOCAB as usize];
+            l[..4].fill(h as f32 / 18_446_744_073_709_551_616.0 * 100.0);
             l[usize::try_from(h % 4).expect("small")] += 1.0;
             l
         }
@@ -656,6 +861,10 @@ pub(crate) mod tests {
 
         fn ckpt_bytes(&self) -> usize {
             16
+        }
+
+        fn body_bytes(&self, _rows: usize) -> usize {
+            8
         }
 
         fn reset(&mut self) {
@@ -977,5 +1186,117 @@ pub(crate) mod tests {
             assert!(out.status.success(), "{value:?}: {text}");
             assert!(text.contains("1 passed"), "{value:?}: {text}");
         }
+    }
+    fn snapshot_of_fed() -> (Session<FakeStepper>, Vec<u8>) {
+        let s = fed();
+        let blob = s.snapshot().unwrap();
+        (s, blob)
+    }
+
+    /// The byte offset of header word `i`.
+    fn word(i: usize) -> std::ops::Range<usize> {
+        i * 4..i * 4 + 4
+    }
+
+    fn set_word(b: &mut [u8], at: usize, w: u32) {
+        b[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    #[test]
+    fn snapshot_needs_tokens_and_logits() {
+        assert!(fake_session(64).snapshot().is_err(), "empty");
+        let mut s = fake_session(64);
+        s.prefill(&toks(0, 3), &never).unwrap();
+        s.step_greedy(tok(3)).unwrap();
+        let e = s.snapshot().unwrap_err().to_string();
+        assert!(e.contains("greedy"), "{e}");
+        s.step(tok(4)).unwrap();
+        assert!(s.snapshot().is_ok());
+    }
+
+    #[test]
+    fn restore_round_trips_on_the_fake() {
+        let (s, blob) = snapshot_of_fed();
+        let mut r = fake_session(64);
+        r.restore(&blob).unwrap();
+        assert_eq!(r.tokens(), s.tokens());
+        assert_eq!(r.spans(), s.spans());
+        assert_eq!(
+            (r.stepper().len, r.stepper().h),
+            (s.stepper().len, s.stepper().h)
+        );
+        assert_eq!(r.snapshot().unwrap(), blob);
+    }
+
+    #[test]
+    fn restore_rejects_without_changing_anything() {
+        let (_, good) = snapshot_of_fed();
+        let rows = 18;
+        let tokens_at = 13 * 4;
+        let body_at = tokens_at + rows * 4 + payload::N_VOCAB as usize * 4;
+        let trailer_at = body_at + 8;
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        for (name, i) in [("magic", 0), ("version", 1), ("tag", 12), ("n_vocab", 11)] {
+            let mut b = good.clone();
+            let w = u32::from_le_bytes(b[word(i)].try_into().unwrap());
+            set_word(&mut b, i * 4, w ^ 1);
+            cases.push((name, b));
+        }
+        let mut b = good.clone();
+        set_word(&mut b, 7 * 4, 65);
+        cases.push(("rows > ctx", b));
+        let mut b = good.clone();
+        set_word(&mut b, tokens_at + 4, payload::N_VOCAB);
+        cases.push(("token 248320", b));
+        let mut b = good.clone();
+        b.remove(body_at + 3);
+        cases.push(("truncated body", b));
+        let mut b = good.clone();
+        b.push(0);
+        cases.push(("extra byte", b));
+        cases.push(("missing trailer", good[..trailer_at].to_vec()));
+        let mut b = good.clone();
+        let last = b.len() - 4;
+        let w = u32::from_le_bytes(b[last..].try_into().unwrap());
+        set_word(&mut b, last, w + 1);
+        cases.push(("spans sum to rows + 1", b));
+        for (name, blob) in cases {
+            let mut s = fake_session(64);
+            s.prefill(&toks(0, 5), &never).unwrap();
+            s.step(tok(5)).unwrap();
+            let before = (
+                s.tokens().to_vec(),
+                s.spans().to_vec(),
+                s.checkpoint_depths(),
+                s.stepper().h,
+            );
+            assert!(s.restore(&blob).is_err(), "{name} was accepted");
+            let after = (
+                s.tokens().to_vec(),
+                s.spans().to_vec(),
+                s.checkpoint_depths(),
+                s.stepper().h,
+            );
+            assert_eq!(before, after, "{name} changed the session");
+        }
+    }
+
+    #[test]
+    fn restore_leaves_one_checkpoint() {
+        let (_, blob) = snapshot_of_fed();
+        let mut s = fake_session(64);
+        s.restore(&blob).unwrap();
+        assert_eq!(s.checkpoint_depths(), [18]);
+        s.truncate(15).unwrap();
+        assert_eq!(
+            s.last_replay(),
+            15,
+            "a cut below the restore replays from zero"
+        );
+        let mut f = fake_session(64);
+        for (a, b) in clipped(15) {
+            f.prefill(&toks(a, b), &never).unwrap();
+        }
+        assert_eq!(s.stepper().h, f.stepper().h);
     }
 }
