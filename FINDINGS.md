@@ -4386,3 +4386,67 @@ default fast-math `make cpu` build recorded byte-identical files, as expected
 of integer and byte work. Like the DeepSeek fixtures these are
 regression pins that cannot be regenerated from the repository: a case that
 has to change is a deliberate, hand-checked edit.
+
+## Qwen4 tokenizer and chat: the quirks the fixtures pinned
+
+**The C's `inspect_only` open has no vocabulary.** `ds4_engine_open` with
+`inspect_only` returns before `vocab_load`, so every tokenizer and chat call
+on that engine returns empty token lists without an error. The recorder opens
+the Qwen4 file with `first_token_test = true` on the CPU backend instead: the
+open takes about a second and nothing runs until `ds4_engine_first_token_test`,
+which it never calls. The oracle is 68ba9aa5, exported with `git archive`
+from the saved clone, whose checkout is 75ab1aa (a later merge, about 28k lines
+different): building the working tree there would record the wrong C.
+
+**The file says `pre = "qwen4"`; the C runs its `qwen35` rules.** The C never
+reads `tokenizer.ggml.pre` for this family; `bpe_tokenize_text` dispatches on
+the architecture to `bpe_tokenize_text_qwen35`, whose codepoint classes come
+from `ds4_qwen4_unicode.inc` (vendored as `tokenizer/qwen_unicode.rs` by a
+script). Invalid UTF-8 follows `utf8_peek_one`: a byte that cannot lead a
+sequence, or a lead byte cut short by the end of the text, is read as the
+codepoint of the same value, so `0xff`, `0xfe` and a trailing `0xc3` are
+U+00FF, U+00FE and U+00C3, letters, and join the surrounding letter run. No
+Hugging Face tokenizer is installed here, so this split is checked against the
+C only (46 cases, two of them 16 KB of real source and prose).
+
+**Plain text never matches a special.** `bpe_tokenize_text` (Rust
+`tokenize_text`) turns `<tool_response>` into ordinary pieces
+(`27 13766 9367 29`); only `tokenize_rendered_chat_vocab` (Rust
+`tokenize_rendered_chat`) maps it to id 248066. The C framing's tool wrapper
+uses the plain path, so a tool result reaches the model as a user turn whose
+`<tool_response>\n` ... `\n</tool_response>` are ordinary text tokens, not the
+special ids; the escaping of the closing sentinel (`&lt;`, `&amp;`) is the
+same bytewise walk as DeepSeek's `</tool_result>`. Assistant content, by
+contrast, goes through the rendered path, so a `<tool_call>` in a past reply
+is the control token. In the C's special table `<|im_start|>`, `<|im_end|>`
+and `<|endoftext|>` come last, after the DeepSeek and GLM spellings, which are
+all `-1` for Qwen.
+
+**Two chat framings, and which one is pinned how.** The C builders and the
+GGUF's Jinja template disagree on every turn:
+
+| | C (`ChatFormat::C`, pinned by 421 recorded cases) | template (`ChatFormat::Template`, pinned by 18 jinja2 renders) |
+|---|---|---|
+| effort | in the one system turn, only for High/Max (the long "xhigh" sentence) and Low; Medium, off and numeric levels have none; `ds4_chat_append_think_prefix` with Max also renders the DeepSeek max-effort prefix text before any turn (`chat_push_think_prefix`'s last branch), while `ds4_encode_chat_prompt` never calls it, so there Max equals High | always a first turn `Reasoning effort is set to {xhigh,high,low,off}.` |
+| system text | appended to the effort sentence after a blank line, in the same turn | its own, separate system turn |
+| tool result | a user turn wrapping the escaped payload in plain-text `<tool_response>` | a `tool` turn, `content + "\n"`, no escaping |
+| past assistant | content as rendered chat, untouched | `<think>{reasoning}</think>{reply}`, both trimmed (Python `str.strip`, which also strips U+001C..U+001F) |
+| generation prompt | `<think>\n`, or `<think>\n\n</think>\n\n` with thinking off | `<think>`, or `<think></think>` with thinking off |
+| tokenization | each literal piece in its own `bpe_tokenize_text` call | each run between control tokens in one call |
+
+The last row matters: `system\n` then `\nLeading newline.` is
+`198 198 ...` as two calls but `271 ...` as one, and `tool\n` then
+`\n\nblank lines first\n\n` then `\n` differs the same way, so the template
+framing tokenizes `role\n` + content (+ the tool turn's trailing newline) as
+one run to equal the rendered string. Decisions taken for the template
+framing that the template cannot make: `Vocab::chat_begin` has no think mode,
+so the effort turn is rendered by `append_think_prefix` (for every mode; Max
+renders only the turn, not the max-effort prefix text), and callers must pair
+the two, as `begin_tokens` already does; the effort is `off` whenever
+`Think::enabled()` is false (so levels 0 and above 100 are off), `xhigh` for
+Max, `low` for Low and Medium, `high` for High and any enabled level; reasoning
+is passed inline in the assistant content, with or without the opening
+`<think>` (generated text after the prompt's `<think>` has none), split at the
+first `</think>`; `function` is a tool turn and unknown roles are user turns,
+as in the C framing, where the template would raise. Which framing plank uses
+is decided in M5, after an A/B; `ChatFormat::C` is the default.
