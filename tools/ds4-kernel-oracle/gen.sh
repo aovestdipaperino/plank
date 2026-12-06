@@ -17,6 +17,8 @@ done
 cc -O2 -ffp-contract=off -Wno-unused-function $FLAGS "$here/harness.c" "$tmp"/ds4_*.o \
    -o "$tmp/oracle" -lm -pthread
 "$tmp/oracle" > "$tmp/kernels.json"
+"$tmp/oracle" moe > "$tmp/moe.json"
 mkdir -p "$(dirname "$out")"
 mv "$tmp/kernels.json" "$out"
-echo "wrote $out"
+mv "$tmp/moe.json" "$(dirname "$out")/moe.json"
+echo "wrote $out and moe.json"

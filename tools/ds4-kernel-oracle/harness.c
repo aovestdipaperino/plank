@@ -1163,7 +1163,439 @@ static void fam_mixed_attention(void) {
     family_end();
 }
 
-int main(void) {
+/* ---- M2d: router, routed MoE, full FFN layer -------------------------- *
+ * Written to a second file (moe.json, `oracle moe`) so kernels.json stays as
+ * it was. Same fake-model approach. The expert tensors of a case are random
+ * over every expert, but only the experts the C selected are printed, in
+ * selection order ("sel" says which): the Rust test rebuilds a zero-filled
+ * full tensor around them, so a wrong selection reads zeros and fails. */
+static void p_u32s(const char *key, const uint32_t *v, size_t n) {
+    printf(",\"%s\":[", key);
+    for (size_t i = 0; i < n; i++) printf(i ? ",%u" : "%u", v[i]);
+    fputc(']', stdout);
+}
+
+static void fake_tensor_nd(ds4_tensor *t, uint64_t off, uint64_t bytes, uint32_t type,
+                           uint32_t nd, uint64_t d0, uint64_t d1, uint64_t d2) {
+    fake_tensor(t, off, bytes, type, d0, d1);
+    t->ndim = nd;
+    t->dim[2] = d2;
+    t->elements = d0 * d1 * (nd == 3 ? d2 : 1);
+}
+
+static void fill_iq2_bytes(uint8_t *p, size_t nb, int elo, int ehi) {
+    for (size_t b = 0; b < nb; b++, p += 66) {
+        uint16_t d = rnd_f16(elo, ehi);
+        memcpy(p, &d, 2);
+        for (int j = 0; j < 32; j++) {
+            uint16_t q = (uint16_t)rnd32();
+            memcpy(p + 2 + 2 * j, &q, 2);
+        }
+    }
+}
+
+static void fill_q2k_bytes(uint8_t *p, size_t nb, int elo, int ehi) {
+    for (size_t b = 0; b < nb; b++, p += 84) {
+        for (int j = 0; j < 80; j++) p[j] = (uint8_t)rnd32();
+        uint16_t d = rnd_f16(elo, ehi), dm = rnd_f16(elo, ehi);
+        memcpy(p + 80, &d, 2);
+        memcpy(p + 82, &dm, 2);
+    }
+}
+
+/* router matrix: type 0 f32, 1 f16; weights drawn with f16 exponent [lo, hi] */
+static void fill_router_w(uint8_t *p, uint32_t type, size_t n, int lo, int hi) {
+    for (size_t i = 0; i < n; i++) {
+        if (type == 1) {
+            uint16_t h = rnd_f16(lo, hi);
+            memcpy(p + 2 * i, &h, 2);
+        } else {
+            float f = (float)(rndn() * ldexp(1.0, lo - 15));
+            memcpy(p + 4 * i, &f, 4);
+        }
+    }
+}
+
+typedef struct {
+    uint32_t n_embd, ff, n_expert, n_used, hash, token, gate_type, has_bias, vocab;
+    float clamp, ewscale;
+    int wlo, whi;
+} moe_cfg;
+
+typedef struct {
+    arena a;
+    uint64_t o_inp, o_bias, o_tid, o_g, o_u, o_d, o_hcfn, o_hcs, o_hcb, o_norm, o_sg, o_su, o_sd;
+    uint64_t gate_eb, down_eb, gate_rb, down_rb, gin_b, sh_g_b, sh_d_b;
+    ds4_model m;
+    ds4_tensor t_inp, t_bias, t_tid, t_g, t_u, t_d, t_hcfn, t_hcs, t_hcb, t_norm, t_sg, t_su, t_sd;
+    ds4_layer_weights layer;
+} moe_fix;
+
+static void moe_build(moe_fix *f, const moe_cfg *c, int full) {
+    memset(f, 0, sizeof(*f));
+    g_ds4_shape = DS4_SHAPE_FLASH41;
+    g_ds4_shape.n_embd = c->n_embd;
+    g_ds4_shape.n_ff_exp = c->ff;
+    g_ds4_shape.n_expert = c->n_expert;
+    g_ds4_shape.n_expert_used = c->n_used;
+    g_ds4_shape.expert_weight_scale = c->ewscale;
+    g_ds4_shape.swiglu_clamp_exp = c->clamp;
+    uint64_t E = c->n_embd, F = c->ff, NE = c->n_expert;
+    f->gin_b = E * NE * (c->gate_type ? 2u : 4u);
+    f->o_inp = arena_alloc(&f->a, f->gin_b);
+    fill_router_w(f->a.buf + f->o_inp, c->gate_type, E * NE, c->wlo, c->whi);
+    if (c->hash) {
+        f->o_tid = arena_alloc(&f->a, (size_t)c->vocab * c->n_used * 4);
+        int32_t *t = (int32_t *)(f->a.buf + f->o_tid);
+        for (size_t i = 0; i < (size_t)c->vocab * c->n_used; i++) t[i] = (int32_t)(rnd32() % NE);
+    } else if (c->has_bias) {
+        f->o_bias = arena_alloc(&f->a, NE * 4);
+        float *b = (float *)(f->a.buf + f->o_bias);
+        for (uint64_t i = 0; i < NE; i++) b[i] = (float)(rndn() * 0.3);
+    }
+    f->gate_rb = (E / 256) * 66;
+    f->down_rb = (F / 256) * 84;
+    f->gate_eb = F * f->gate_rb;
+    f->down_eb = E * f->down_rb;
+    f->o_g = arena_alloc(&f->a, NE * f->gate_eb);
+    fill_iq2_bytes(f->a.buf + f->o_g, NE * F * (E / 256), 7, 11);
+    f->o_u = arena_alloc(&f->a, NE * f->gate_eb);
+    fill_iq2_bytes(f->a.buf + f->o_u, NE * F * (E / 256), 7, 11);
+    f->o_d = arena_alloc(&f->a, NE * f->down_eb);
+    fill_q2k_bytes(f->a.buf + f->o_d, NE * E * (F / 256), 6, 10);
+    if (full) {
+        uint64_t hc_dim = E * 4;
+        f->o_hcfn = arena_alloc(&f->a, hc_dim * 24 * 2);
+        for (size_t i = 0; i < hc_dim * 24; i++) {
+            uint16_t h = rnd_f16(7, 11);
+            memcpy(f->a.buf + f->o_hcfn + 2 * i, &h, 2);
+        }
+        f->o_hcs = arena_alloc(&f->a, 3 * 4);
+        float *hs = (float *)(f->a.buf + f->o_hcs);
+        for (int i = 0; i < 3; i++) hs[i] = (float)(0.5 + rndu());
+        f->o_hcb = arena_alloc(&f->a, 24 * 4);
+        float *hb = (float *)(f->a.buf + f->o_hcb);
+        for (int i = 0; i < 24; i++) hb[i] = (float)(rndn() * 0.5);
+        f->o_norm = arena_alloc(&f->a, E * 4);
+        float *nw = (float *)(f->a.buf + f->o_norm);
+        for (uint64_t i = 0; i < E; i++) nw[i] = (float)(1.0 + rndn() * 0.2);
+        f->sh_g_b = F * ((E + 31) / 32) * 34;
+        f->sh_d_b = E * ((F + 31) / 32) * 34;
+        f->o_sg = arena_alloc(&f->a, f->sh_g_b);
+        rand_q8_rows(f->a.buf + f->o_sg, F, (E + 31) / 32, 6, 11);
+        f->o_su = arena_alloc(&f->a, f->sh_g_b);
+        rand_q8_rows(f->a.buf + f->o_su, F, (E + 31) / 32, 6, 11);
+        f->o_sd = arena_alloc(&f->a, f->sh_d_b);
+        rand_q8_rows(f->a.buf + f->o_sd, E, (F + 31) / 32, 6, 11);
+    }
+    f->m = fake_model(f->a.buf, f->a.len);
+    fake_tensor(&f->t_inp, f->o_inp, f->gin_b, c->gate_type, E, NE);
+    f->layer.ffn_gate_inp = &f->t_inp;
+    if (c->hash) {
+        fake_tensor(&f->t_tid, f->o_tid, (uint64_t)c->vocab * c->n_used * 4, 26, c->n_used, c->vocab);
+        f->layer.ffn_gate_tid2eid = &f->t_tid;
+    } else if (c->has_bias) {
+        fake_tensor(&f->t_bias, f->o_bias, NE * 4, 0, NE, 1);
+        f->layer.ffn_exp_probs_b = &f->t_bias;
+    }
+    fake_tensor_nd(&f->t_g, f->o_g, NE * f->gate_eb, 16, 3, E, F, NE);
+    fake_tensor_nd(&f->t_u, f->o_u, NE * f->gate_eb, 16, 3, E, F, NE);
+    fake_tensor_nd(&f->t_d, f->o_d, NE * f->down_eb, 10, 3, F, E, NE);
+    f->layer.ffn_gate_exps = &f->t_g;
+    f->layer.ffn_up_exps = &f->t_u;
+    f->layer.ffn_down_exps = &f->t_d;
+    if (full) {
+        fake_tensor(&f->t_hcfn, f->o_hcfn, E * 4 * 24 * 2, 1, E * 4, 24);
+        fake_tensor(&f->t_hcs, f->o_hcs, 12, 0, 3, 1);
+        fake_tensor(&f->t_hcb, f->o_hcb, 96, 0, 24, 1);
+        fake_tensor(&f->t_norm, f->o_norm, E * 4, 0, E, 1);
+        fake_tensor(&f->t_sg, f->o_sg, f->sh_g_b, 8, E, F);
+        fake_tensor(&f->t_su, f->o_su, f->sh_g_b, 8, E, F);
+        fake_tensor(&f->t_sd, f->o_sd, f->sh_d_b, 8, F, E);
+        f->layer.hc_ffn_fn = &f->t_hcfn;
+        f->layer.hc_ffn_scale = &f->t_hcs;
+        f->layer.hc_ffn_base = &f->t_hcb;
+        f->layer.ffn_norm = &f->t_norm;
+        f->layer.ffn_gate_shexp = &f->t_sg;
+        f->layer.ffn_up_shexp = &f->t_su;
+        f->layer.ffn_down_shexp = &f->t_sd;
+    }
+}
+
+/* Print the shared fields of a routed-MoE / FFN-layer case and the selected
+ * experts' bytes. */
+static void moe_print_common(moe_fix *f, const moe_cfg *c, const float *x, const int *sel,
+                             const float *w) {
+    p_u32("n_embd", c->n_embd);
+    p_u32("ff", c->ff);
+    p_u32("n_expert", c->n_expert);
+    p_u32("n_used", c->n_used);
+    p_u32("hash", c->hash);
+    p_u32("token", c->token);
+    p_u32("gate_type", c->gate_type);
+    p_u32("has_bias", c->has_bias);
+    p_f32hex("clamp", &c->clamp, 1);
+    p_f32hex("ewscale", &c->ewscale, 1);
+    p_hex("gate_inp", f->a.buf + f->o_inp, f->gin_b);
+    if (c->hash) p_hex("tid2eid", f->a.buf + f->o_tid, (size_t)c->vocab * c->n_used * 4);
+    if (!c->hash && c->has_bias) p_hex("bias", f->a.buf + f->o_bias, (size_t)c->n_expert * 4);
+    uint32_t su[8];
+    for (uint32_t i = 0; i < c->n_used; i++) su[i] = (uint32_t)sel[i];
+    p_u32s("sel", su, c->n_used);
+    p_f32hex("weights", w, c->n_used);
+    p_f32hex("x", x, c->n_embd);
+    uint8_t *tmp = malloc((size_t)c->n_used * (f->gate_eb > f->down_eb ? f->gate_eb : f->down_eb));
+    for (int k = 0; k < 3; k++) {
+        uint64_t eb = k == 2 ? f->down_eb : f->gate_eb;
+        uint64_t base = k == 0 ? f->o_g : k == 1 ? f->o_u : f->o_d;
+        for (uint32_t i = 0; i < c->n_used; i++)
+            memcpy(tmp + i * eb, f->a.buf + base + (uint64_t)sel[i] * eb, eb);
+        p_hex(k == 0 ? "gate_sel" : k == 1 ? "up_sel" : "down_sel", tmp, c->n_used * eb);
+    }
+    free(tmp);
+}
+
+static void moe_select(moe_fix *f, const moe_cfg *c, const float *x, int *sel, float *w) {
+    float probs[DS4_MAX_EXPERT];
+    layer_router_probs_one(probs, &f->m, &f->layer, x);
+    if (c->hash) {
+        layer_hash_selected_experts(sel, &f->m, &f->layer, (int)c->token);
+        layer_hash_router_weights_from_probs(w, probs, sel);
+    } else {
+        layer_topk_selected_experts_from_probs(sel, w, &f->m, &f->layer, probs);
+    }
+}
+
+static void fam_router_probs(void) {
+    family_begin("router_probs", "softplus_stable (12943), layer_router_probs_one (13107)",
+                 "mode 0: logits -> probs = sqrtf(softplus_stable(logit)) (expf/log1pf: ulp tolerance); "
+                 "mode 1: the real layer_router_probs_one over a fake gate_inp (type 1 f16 bytes / 0 f32 "
+                 "bytes, n_expert rows of n_embd): x and result f32 bits (little-endian hex)");
+    static const float special[] = {-20.0f, -19.999f, 20.0f, 20.001f, 0.0f, -1e-7f, 100.0f,
+                                    -100.0f, 88.0f, -88.0f, -103.0f, 1e-30f, 19.9999f, -20.0001f};
+    for (int c = 0; c < 8; c++) {
+        float lg[384], pr[384];
+        double sc = c < 3 ? 1.0 : c < 6 ? 12.0 : 40.0;
+        for (int i = 0; i < 384; i++) lg[i] = (float)(rndn() * sc);
+        if (c >= 6) for (size_t i = 0; i < sizeof(special) / sizeof(special[0]); i++) lg[i] = special[i];
+        for (int i = 0; i < 384; i++) pr[i] = sqrtf(softplus_stable(lg[i]));
+        case_begin("logits");
+        p_u32("mode", 0);
+        p_u32("n", 384);
+        p_f32hex("logits", lg, 384);
+        p_f32hex("probs", pr, 384);
+        case_end();
+    }
+    struct { uint32_t e, ne, type; int lo, hi; } cs[] = {
+        {64, 384, 1, 9, 13}, {64, 384, 1, 12, 15}, {96, 8, 1, 10, 14},
+        {64, 64, 0, 14, 17}, {40, 16, 0, 12, 15}, {32, 384, 0, 15, 17},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t E = cs[c].e, NE = cs[c].ne;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_embd = E;
+        g_ds4_shape.n_expert = NE;
+        size_t wb = (size_t)E * NE * (cs[c].type ? 2 : 4);
+        uint8_t *w = calloc(1, wb);
+        fill_router_w(w, cs[c].type, (size_t)E * NE, cs[c].lo, cs[c].hi);
+        ds4_model m = fake_model(w, wb);
+        ds4_tensor t;
+        fake_tensor(&t, 0, wb, cs[c].type, E, NE);
+        ds4_layer_weights layer;
+        memset(&layer, 0, sizeof(layer));
+        layer.ffn_gate_inp = &t;
+        float x[128], pr[DS4_MAX_EXPERT];
+        for (uint32_t i = 0; i < E; i++) x[i] = (float)(rndn() * 1.5);
+        layer_router_probs_one(pr, &m, &layer, x);
+        case_begin("matvec");
+        p_u32("mode", 1);
+        p_u32("n_embd", E);
+        p_u32("n_expert", NE);
+        p_u32("type", cs[c].type);
+        p_hex("w", w, wb);
+        p_f32hex("x", x, E);
+        p_f32hex("probs", pr, NE);
+        case_end();
+        free(w);
+    }
+    family_end();
+}
+
+static void fam_router_select(void) {
+    family_begin("router_select",
+                 "layer_topk_selected_experts_from_probs (13189), layer_hash_selected_experts (13086), "
+                 "layer_hash_router_weights_from_probs (13120), topk_desc (13167)",
+                 "probs: n_expert f32 (little-endian hex); mode 0 topk: optional bias (f32 n_expert, "
+                 "added for selection only), sel = indices in rank order (first index wins ties), "
+                 "weights = probs[sel] / max(sum, 6.1035e-5) * scale; mode 1 hash: table is vocab rows "
+                 "of n_used i32, token picks the row, weights as above. Selection and the probs-derived "
+                 "weights are exact except for the division and multiply (bit-exact in practice)");
+    struct { uint32_t ne, nu, hash, bias, kind; float scale; } cs[] = {
+        {384, 6, 0, 1, 0, 1.5f}, {384, 6, 0, 1, 0, 1.5f}, {384, 6, 0, 1, 0, 1.5f},
+        {384, 6, 0, 1, 0, 1.5f}, {384, 6, 0, 0, 0, 1.5f}, {384, 6, 0, 1, 1, 1.5f},
+        {384, 6, 0, 1, 2, 1.5f}, {384, 6, 0, 1, 3, 1.5f}, {384, 6, 0, 1, 4, 1.5f},
+        {64, 4, 0, 1, 0, 2.5f},  {8, 6, 0, 1, 0, 1.5f},   {16, 1, 0, 1, 0, 1.5f},
+        {6, 6, 0, 1, 0, 1.5f},   {384, 6, 1, 0, 0, 1.5f}, {384, 6, 1, 0, 0, 1.5f},
+        {384, 6, 1, 0, 0, 1.5f}, {384, 6, 1, 0, 2, 1.5f}, {64, 4, 1, 0, 0, 2.5f},
+        {384, 6, 1, 0, 4, 1.5f}, {8, 6, 1, 0, 0, 1.5f},
+    };
+    for (size_t c = 0; c < sizeof(cs) / sizeof(cs[0]); c++) {
+        uint32_t NE = cs[c].ne, NU = cs[c].nu, V = 64;
+        g_ds4_shape = DS4_SHAPE_FLASH41;
+        g_ds4_shape.n_expert = NE;
+        g_ds4_shape.n_expert_used = NU;
+        g_ds4_shape.expert_weight_scale = cs[c].scale;
+        float probs[DS4_MAX_EXPERT], bias[DS4_MAX_EXPERT];
+        /* kind 0 random, 1 ties (3 levels), 2 tiny (sum under the floor),
+         * 3 huge bias overrides the probs, 4 all equal */
+        for (uint32_t i = 0; i < NE; i++) {
+            float lg = (float)(rndn() * 3.0);
+            probs[i] = sqrtf(softplus_stable(lg));
+            if (cs[c].kind == 1) probs[i] = 0.25f * (float)(1 + rnd32() % 3);
+            if (cs[c].kind == 2) probs[i] = (float)(rndu() * 1e-6);
+            if (cs[c].kind == 4) probs[i] = 0.75f;
+            bias[i] = cs[c].kind == 3 ? (float)(rndn() * 50.0) : (float)(rndn() * 0.3);
+            if (cs[c].kind == 1 || cs[c].kind == 4) bias[i] = 0.0f;
+        }
+        int sel[DS4_MAX_EXPERT_USED];
+        float w[DS4_MAX_EXPERT_USED];
+        uint32_t table_rows = V;
+        int32_t *table = malloc((size_t)V * NU * 4);
+        uint32_t token = rnd32() % V;
+        if (cs[c].hash) {
+            for (size_t i = 0; i < (size_t)V * NU; i++) table[i] = (int32_t)(rnd32() % NE);
+            uint8_t *map = (uint8_t *)table;
+            ds4_model m = fake_model(map, (size_t)V * NU * 4);
+            ds4_tensor t;
+            fake_tensor(&t, 0, (uint64_t)V * NU * 4, 26, NU, V);
+            ds4_layer_weights layer;
+            memset(&layer, 0, sizeof(layer));
+            layer.ffn_gate_tid2eid = &t;
+            layer_hash_selected_experts(sel, &m, &layer, (int)token);
+            layer_hash_router_weights_from_probs(w, probs, sel);
+        } else {
+            ds4_model m = fake_model((uint8_t *)bias, sizeof(bias));
+            ds4_tensor t;
+            fake_tensor(&t, 0, (uint64_t)NE * 4, 0, NE, 1);
+            ds4_layer_weights layer;
+            memset(&layer, 0, sizeof(layer));
+            if (cs[c].bias) layer.ffn_exp_probs_b = &t;
+            layer_topk_selected_experts_from_probs(sel, w, &m, &layer, probs);
+        }
+        uint32_t su[8];
+        for (uint32_t i = 0; i < NU; i++) su[i] = (uint32_t)sel[i];
+        case_begin(cs[c].hash ? "hash" : "topk");
+        p_u32("mode", cs[c].hash);
+        p_u32("n_expert", NE);
+        p_u32("n_used", NU);
+        p_f32hex("scale", &cs[c].scale, 1);
+        p_f32hex("probs", probs, NE);
+        if (!cs[c].hash && cs[c].bias) p_f32hex("bias", bias, NE);
+        if (cs[c].hash) {
+            p_u32("vocab", table_rows);
+            p_u32("token", token);
+            p_hex("table", table, (size_t)V * NU * 4);
+        }
+        p_u32s("sel", su, NU);
+        p_f32hex("weights", w, NU);
+        case_end();
+        free(table);
+    }
+    family_end();
+}
+
+static void fam_routed_moe(void) {
+    family_begin("routed_moe", "layer_routed_moe_one (13216): router, selection, IQ2_XXS gate/up, "
+                 "SwiGLU with clamp and router weight, Q2_K down accumulation",
+                 "real call on a fake model (V4.1 tensor types: gate/up IQ2_XXS, down Q2_K, router f16/f32, "
+                 "hash table i32 or f32 bias). Only the experts the C selected are stored (gate_sel, "
+                 "up_sel, down_sel in slot order, sel = their ids); weights = the final expert weights; "
+                 "result: n_embd f32 bits. The mid quantization to Q8_K can flip a step on a 1-ulp expf "
+                 "difference, so the comparison is relative to the output magnitude");
+    moe_cfg cs[] = {
+        {256, 256, 64, 6, 0, 0, 1, 1, 0, 10.0f, 1.5f, 9, 12},
+        {256, 256, 64, 2, 1, 21, 1, 0, 32, 10.0f, 1.5f, 9, 12},
+        {512, 256, 16, 2, 0, 0, 0, 0, 0, 0.5f, 2.5f, 12, 14},
+    };
+    for (size_t k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        moe_fix *f = calloc(1, sizeof(moe_fix));
+        moe_build(f, &cs[k], 0);
+        float x[512], out[512], w[8];
+        int sel[8];
+        for (uint32_t i = 0; i < cs[k].n_embd; i++) x[i] = (float)(rndn() * 1.2);
+        layer_routed_moe_one(out, &f->m, &f->layer, x, 0, (int)cs[k].token, cs[k].clamp, false);
+        moe_select(f, &cs[k], x, sel, w);
+        case_begin(cs[k].hash ? "hash" : "topk");
+        moe_print_common(f, &cs[k], x, sel, w);
+        p_f32hex("result", out, cs[k].n_embd);
+        case_end();
+        free(f->a.buf);
+        free(f);
+    }
+    family_end();
+}
+
+static void fam_ffn_layer(void) {
+    family_begin("ffn_layer", "layer_ffn_one (13956): HC pre, RMSNorm, routed MoE, shared FFN, sum, HC post",
+                 "real call on a fake model with n_hc 4, 20 sinkhorn iterations, hc_eps 1e-6, rms_eps "
+                 "1e-20 (V4.1 shape). hc_fn f16 [4*n_embd x 24], hc_scale f32 x3, hc_base f32 x24, "
+                 "ffn_norm f32; shared Q8_0 wg/wu/wd as in shared_ffn; routed experts stored sparsely as "
+                 "in routed_moe. inp_hc: 4*n_embd f32; result: out_hc 4*n_embd f32 bits");
+    moe_cfg cs[] = {
+        {256, 256, 16, 2, 0, 0, 1, 1, 0, 10.0f, 1.5f, 9, 12},
+        {256, 256, 32, 2, 1, 7, 1, 0, 16, 10.0f, 1.5f, 9, 12},
+    };
+    for (size_t k = 0; k < sizeof(cs) / sizeof(cs[0]); k++) {
+        moe_fix *f = calloc(1, sizeof(moe_fix));
+        moe_build(f, &cs[k], 1);
+        uint32_t E = cs[k].n_embd;
+        float *inp = malloc((size_t)E * 4 * 4), *out = malloc((size_t)E * 4 * 4), *x = malloc(E * 4);
+        for (uint32_t i = 0; i < E * 4; i++) inp[i] = (float)(rndn() * 1.5);
+        layer_ffn_one(out, &f->m, &f->layer, inp, 0, (int)cs[k].token, NULL, 0.0f, false);
+        /* the routed input is norm(hc_pre(inp)): recompute it for the selection */
+        {
+            float ffn_cur[512], post[4], comb[16];
+            hc_pre_from_state_one(&f->m, f->layer.hc_ffn_fn, f->layer.hc_ffn_scale,
+                                  f->layer.hc_ffn_base, inp, ffn_cur, post, comb);
+            rms_norm_weight(x, ffn_cur, tensor_data(&f->m, f->layer.ffn_norm), E, DS4_RMS_EPS);
+        }
+        float w[8];
+        int sel[8];
+        moe_select(f, &cs[k], x, sel, w);
+        case_begin(cs[k].hash ? "hash" : "topk");
+        moe_print_common(f, &cs[k], x, sel, w);
+        p_hex("hc_fn", f->a.buf + f->o_hcfn, (size_t)E * 4 * 24 * 2);
+        p_f32hex("hc_scale", (float *)(f->a.buf + f->o_hcs), 3);
+        p_f32hex("hc_base", (float *)(f->a.buf + f->o_hcb), 24);
+        p_f32hex("ffn_norm", (float *)(f->a.buf + f->o_norm), E);
+        p_hex("wg", f->a.buf + f->o_sg, f->sh_g_b);
+        p_hex("wu", f->a.buf + f->o_su, f->sh_g_b);
+        p_hex("wd", f->a.buf + f->o_sd, f->sh_d_b);
+        p_f32hex("inp_hc", inp, (size_t)E * 4);
+        p_f32hex("result", out, (size_t)E * 4);
+        case_end();
+        free(inp); free(out); free(x);
+        free(f->a.buf);
+        free(f);
+    }
+    family_end();
+}
+
+static int main_moe(void) {
+    pthread_once(&iq2xxs_signed_grid_once, iq2xxs_signed_grid_init);
+    fputs("{\"seed\":\"0x9E3779B97F4A7C15\",\"generator\":\"tools/ds4-kernel-oracle (moe)\","
+          "\"policy\":\"scalar C branches (NEON undefined), -O2 -ffp-contract=off\","
+          "\"families\":{", stdout);
+    fam_router_probs();
+    fam_router_select();
+    fam_routed_moe();
+    fam_ffn_layer();
+    fputs("\n}}\n", stdout);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "moe") == 0) return main_moe();
     /* The engine runs this at startup (ds4.c:2190); the Q8_K variant of the
      * IQ2_XXS dot reads the table without initialising it. */
     pthread_once(&iq2xxs_signed_grid_once, iq2xxs_signed_grid_init);

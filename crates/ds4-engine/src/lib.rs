@@ -13,8 +13,10 @@ pub mod ffn;
 pub mod gguf;
 pub mod indexer;
 pub mod kvquant;
+pub mod moe;
 pub mod ops;
 pub mod quant;
+pub mod router;
 pub mod swa;
 pub mod tokenizer;
 
