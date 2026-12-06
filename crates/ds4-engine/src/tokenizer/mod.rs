@@ -9,6 +9,7 @@
 pub mod bpe;
 pub mod pretok;
 pub mod pretok_qwen;
+pub mod qwen_chat;
 pub mod qwen_unicode;
 
 use crate::error::{Error, Result};
@@ -423,15 +424,16 @@ pub fn reasoning_effort_text(family: Family, think: Think) -> Option<String> {
 }
 
 impl Vocab {
-    /// `ds4_chat_begin`: the BOS token.
+    /// `ds4_chat_begin`: the BOS token (nothing for Qwen4, which has none).
     pub fn chat_begin(&self, out: &mut Vec<i32>) {
         if self.bos >= 0 {
             out.push(self.bos);
         }
     }
 
-    /// `ds4_chat_append_think_prefix` (`chat_push_think_prefix`) for the
-    /// `DeepSeek` families.
+    /// `ds4_chat_append_think_prefix` (`chat_push_think_prefix`): V4.1's
+    /// effort line; for V4 and Qwen4 only `Max` renders anything, the fixed
+    /// [`MAX_EFFORT_PREFIX`].
     pub fn append_think_prefix(&self, out: &mut Vec<i32>, think: Think) {
         match self.family {
             Family::DeepSeek41 => {
@@ -448,13 +450,17 @@ impl Vocab {
         }
     }
 
-    /// `ds4_chat_append_message` for the `DeepSeek` families. `system` and
+    /// `ds4_chat_append_message` (Qwen4: see [`qwen_chat`]). `system` and
     /// `developer` open with V4.1's role marker (see `system_marker`),
     /// `assistant` closes thinking unless the content starts with a think
     /// tag, `tool` and `function` wrap an escaped payload, and any other role
     /// is a user turn. Role and content stop at the first NUL.
     pub fn append_message(&self, out: &mut Vec<i32>, role: &str, content: &str) {
         let content = cstr(content.as_bytes());
+        if self.family == Family::Qwen4 {
+            self.qwen_append_message(out, cstr(role.as_bytes()), content);
+            return;
+        }
         match cstr(role.as_bytes()) {
             b"system" | b"developer" => {
                 if self.family == Family::DeepSeek41 {
@@ -521,10 +527,15 @@ impl Vocab {
         self.tokenize_bytes(&content[span..], out);
     }
 
-    /// `ds4_chat_append_assistant_prefix`: the assistant token, then the
+    /// `ds4_chat_append_assistant_prefix` (Qwen4: see [`qwen_chat`]): the
+    /// assistant token, then the
     /// think-start marker when thinking is on and the think-end marker when
     /// it is off.
     pub fn append_assistant_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        if self.family == Family::Qwen4 {
+            self.qwen_assistant_prefix(out, think);
+            return;
+        }
         out.push(self.assistant);
         out.push(if think.enabled() {
             self.think_start
@@ -555,7 +566,8 @@ impl Vocab {
         out
     }
 
-    /// `encode_chat_prompt`: BOS, the reasoning prefix, optional system text,
+    /// `encode_chat_prompt` (Qwen4: see [`qwen_chat`]): BOS, the reasoning
+    /// prefix, optional system text,
     /// the user prompt, the assistant marker and the think marker.
     ///
     /// # Errors
@@ -563,6 +575,9 @@ impl Vocab {
     /// [`Vocab::from_parts`]; the signature mirrors the C, which can abort
     /// when a marker is missing.
     pub fn encode_chat_prompt(&self, system: &str, prompt: &str, think: Think) -> Result<Vec<i32>> {
+        if self.family == Family::Qwen4 {
+            return Ok(self.qwen_encode_chat_prompt(system.as_bytes(), prompt.as_bytes(), think));
+        }
         let mut out = Vec::new();
         self.chat_begin(&mut out);
         self.append_think_prefix(&mut out, think);
