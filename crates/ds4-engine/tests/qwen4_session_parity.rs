@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use ds4_engine::qwen4::forward::{Forward, NoHooks, RefState};
 use ds4_engine::qwen4::model::Model;
 use ds4_engine::qwen4::pool::Pool;
-use ds4_engine::qwen4::session::{CpuStepper, Stepper};
+use ds4_engine::qwen4::session::{CpuStepper, Session, SessionConfig, Stepper, argmax};
 use ds4_engine::qwen4::state::State;
 use qwen4_common::{fixture, q4k_path};
 use serde_json::Value;
@@ -124,4 +124,188 @@ fn cpu_stepper_checkpoint_restores_bits() {
         "logits after restore differ"
     );
     println!("checkpoint at 8 restored: logits at 19 bit-identical");
+}
+
+/// The session configuration of every model-gated session test.
+const CFG: SessionConfig = SessionConfig {
+    ctx: 256,
+    checkpoint_every: 8,
+    checkpoints: 3,
+};
+
+fn session(m: &Arc<Model>) -> Session<CpuStepper> {
+    let s = CpuStepper::new(Arc::clone(m), Arc::clone(pool()), None, CFG.ctx);
+    Session::new(s, CFG).expect("session")
+}
+
+fn never() -> bool {
+    false
+}
+
+/// A span of the transcript: its length, and whether it was a `step`.
+type Span = (usize, bool);
+
+/// Feeds `ids` as `spans` (prefill calls and steps); returns the last
+/// logits.
+fn feed(s: &mut Session<CpuStepper>, ids: &[u32], spans: &[Span]) -> Option<Vec<f32>> {
+    let mut a = s.tokens().len();
+    let mut last = None;
+    for &(len, is_step) in spans {
+        let toks = &ids[a..a + len];
+        last = Some(if is_step {
+            s.step(toks[0]).expect("step")
+        } else {
+            s.prefill(toks, &never).expect("prefill").expect("logits")
+        });
+        a += len;
+    }
+    last
+}
+
+/// `spans` clipped at `n`.
+fn clip(spans: &[Span], n: usize) -> Vec<Span> {
+    let mut out = Vec::new();
+    let mut a = 0;
+    for &(len, is_step) in spans {
+        let b = (a + len).min(n);
+        if b > a {
+            out.push((b - a, is_step));
+        }
+        a += len;
+    }
+    out
+}
+
+fn bits_equal(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[test]
+fn truncate_then_continue_equals_fresh() {
+    let Some(m) = model("truncate_then_continue_equals_fresh") else {
+        return;
+    };
+    let chat = case_ids("chat");
+    let mut ids = chat[..40].to_vec();
+    ids.extend_from_slice(&case_ids("code")[40..44]);
+    let spans: Vec<Span> = [13, 11, 1, 1, 1, 1, 12]
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, (2..6).contains(&i)))
+        .collect();
+    for n in [0usize, 5, 13, 20, 24, 26, 39] {
+        let mut s = session(&m);
+        feed(&mut s, &ids, &spans);
+        assert_eq!(s.tokens().len(), 40);
+        let depths = s.checkpoint_depths();
+        assert_eq!(s.truncate(n).expect("truncate"), n);
+        let replay = s.last_replay();
+        let got = s
+            .prefill(&ids[40..44], &never)
+            .expect("continue")
+            .expect("logits");
+        let mut f = session(&m);
+        feed(&mut f, &ids, &clip(&spans, n));
+        let want = f
+            .prefill(&ids[40..44], &never)
+            .expect("fresh")
+            .expect("logits");
+        assert!(
+            bits_equal(&got, &want),
+            "n {n}: logits differ from the fresh run"
+        );
+        assert_eq!(s.tokens(), f.tokens(), "n {n}");
+        println!("n {n}: checkpoints {depths:?}, replayed {replay}, logits bit-identical");
+        if n == 20 {
+            // On the CPU another split of the same tokens gives the same bits.
+            let mut g = session(&m);
+            feed(&mut g, &ids, &[(20, false)]);
+            let alt = g
+                .prefill(&ids[40..44], &never)
+                .expect("split")
+                .expect("logits");
+            assert!(bits_equal(&got, &alt), "n 20: the [20] split differs");
+            println!("n 20: the [20] split is bit-identical too");
+        }
+    }
+}
+
+#[test]
+fn greedy_step_matches_argmax_of_step() {
+    let Some(m) = model("greedy_step_matches_argmax_of_step") else {
+        return;
+    };
+    let chat = case_ids("chat");
+    let (mut greedy, mut sampled) = (session(&m), session(&m));
+    let la = greedy
+        .prefill(&chat, &never)
+        .expect("prefill")
+        .expect("logits");
+    let lb = sampled
+        .prefill(&chat, &never)
+        .expect("prefill")
+        .expect("logits");
+    assert!(bits_equal(&la, &lb));
+    let mut tok = argmax(&la);
+    let mut out = Vec::new();
+    for _ in 0..8 {
+        let g = greedy.step_greedy(tok).expect("greedy");
+        let s = argmax(&sampled.step(tok).expect("step"));
+        assert_eq!(g, s, "after {out:?}");
+        out.push(g);
+        tok = g;
+    }
+    assert_eq!(greedy.tokens(), sampled.tokens());
+    println!("8 greedy steps equal argmax of step: {out:?}");
+}
+
+#[test]
+fn session_drift_against_the_reference() {
+    // Gate, stated before measuring: wherever the C's top-1 logit exceeds
+    // its top-2 by more than 0.05 the session's argmax equals the C's. The
+    // f16 cache is the only difference from the bit-exact RefState, and
+    // these cases stay below position 2051, so selection is dense.
+    let Some(m) = model("session_drift_against_the_reference") else {
+        return;
+    };
+    for name in ["chat", "eos", "code", "edges"] {
+        let case = logits_fixture()["cases"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .find(|c| c["name"] == name && c["file"] == "Q4K")
+            .expect("case");
+        let ids = case_ids(name);
+        let mut s = session(&m);
+        let logits: Vec<Vec<f32>> = ids.iter().map(|&t| s.step(t).expect("step")).collect();
+        let (mut worst, mut under, mut n) = (0.0f32, 0usize, 0usize);
+        for p in case["positions"].as_array().expect("positions") {
+            let pos = usize::try_from(p["pos"].as_u64().expect("pos")).expect("usize");
+            let got = &logits[pos];
+            let mut top: Vec<(usize, f32)> = p["top"]
+                .as_array()
+                .expect("top")
+                .iter()
+                .map(|e| {
+                    let id = usize::try_from(e[0].as_u64().expect("id")).expect("usize");
+                    let bits = u32::try_from(e[1].as_u64().expect("bits")).expect("u32");
+                    (id, f32::from_bits(bits))
+                })
+                .collect();
+            for &(id, want) in &top {
+                worst = worst.max((got[id] - want).abs());
+            }
+            top.sort_by(|x, y| y.1.total_cmp(&x.1));
+            n += 1;
+            if top[0].1 - top[1].1 > 0.05 {
+                let want = u32::try_from(p["argmax"].as_u64().expect("argmax")).expect("u32");
+                assert_eq!(argmax(got), want, "{name} pos {pos}: argmax");
+            } else {
+                under += 1;
+            }
+        }
+        println!(
+            "{name}: {n} positions, worst top-64 |r - c| {worst:e}, {under} under the 0.05 margin"
+        );
+    }
 }
