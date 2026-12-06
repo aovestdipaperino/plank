@@ -1,0 +1,15 @@
+[package]
+name = "ds4-engine"
+version = "0.1.0"
+description = "DeepSeek V4 / V4.1 inference in native Rust: GGUF reader, tokenizer, and (later milestones) the CPU and Metal forward pass"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true
