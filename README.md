@@ -16,7 +16,7 @@ Plank is a fast-moving agent harness built on the [ds4](https://github.com/aoves
 
 Plank is an interactive coding agent with a Ratatui TUI, a plain terminal REPL, a one-shot headless mode, and a set of built-in tools (shell, file read/edit, web). The project website is [plank-agent.dev](https://plank-agent.dev).
 
-> **macOS first, Linux and Windows too.** DeepSeek and Qwen inference uses the original ds4 C engine, linked via the `refs/ds4` submodule: the Metal backend on a Mac, and on Linux the CPU backend by default or, not yet tested, CUDA with `PLANK_DS4_BACKEND=cuda` or ROCm with `PLANK_DS4_BACKEND=rocm`. Either way it needs 96 GB of RAM, or as much GPU memory. On Windows it runs under WSL2. Gemma 4 and Flint run on plank's own Rust engine instead: Metal on a Mac, the CPU elsewhere (Gemma also on an NVIDIA GPU in a `--features cuda` build), with no C to build. Homebrew bottles are macOS only. [docs/PLATFORMS.md](docs/PLATFORMS.md) has the full matrix of what works where.
+> **macOS first, Linux and Windows too.** DeepSeek V4.1 runs on plank's own pure-Rust ds4 engine (`crates/ds4-engine`): Metal on a Mac, a slow CPU stepper elsewhere. The original ds4 C engine is gone, and with it DeepSeek V4 Flash/Pro, Qwen, GLM, and DeepSeek's MTP, vision and steering (see FINDINGS.md, "The C engine is gone"). Gemma 4, Flint and Inkling run on plank's Rust engines too: Metal on a Mac, the CPU elsewhere (Gemma also on an NVIDIA GPU in a `--features cuda` build). No engine compiles C. Homebrew bottles are macOS only. [docs/PLATFORMS.md](docs/PLATFORMS.md) has the full matrix of what works where.
 
 ## Installing
 
@@ -47,7 +47,7 @@ The Linux and Windows builds are experimental ([#89](https://github.com/aovestdi
 
 ## Building
 
-On macOS this needs the Xcode command line tools; Linux needs a C/C++ toolchain, `make` and `cmake`; Windows needs the MSVC Rust toolchain and the Visual Studio Build Tools (see [docs/PLATFORMS.md](docs/PLATFORMS.md#building), including the CUDA and ROCm builds). Clone with the submodule to get the ds4 engine:
+On macOS this needs the Xcode command line tools; Linux needs a C/C++ toolchain and `cmake`; Windows needs the MSVC Rust toolchain and the Visual Studio Build Tools (see [docs/PLATFORMS.md](docs/PLATFORMS.md#building)). Clone with the submodules (obscura, edit, csvedit):
 
 ```sh
 git clone --recurse-submodules https://github.com/aovestdipaperino/plank
@@ -55,12 +55,11 @@ cd plank
 cargo build --release
 ```
 
-- **With `refs/ds4` present:** `crates/local-inference-engine` builds `libds4core.a`, from the Metal-backend objects on macOS and the CPU objects on Linux (`PLANK_DS4_BACKEND=cuda` or `rocm` for a GPU), and enables the `ds4_engine` cfg. The crate can be used on its own by other tools: its `Model`/`Session` API opens a ds4-engine model, a Gemma 4 GGUF or a Flint GGUF, chosen from the file's architecture.
-- **Missing submodule (or `PLANK_NO_DS4=1`):** plank still builds and runs Gemma 4 and Flint for real on its native Rust engines (`crates/gemma-engine`, candle, no C; `crates/flint-engine`, NVFP4 kernels on top of it). DeepSeek and Qwen need the submodule; without any usable engine plank falls back to the echo stub (useful for development/CI).
-- **Linux and Windows (experimental, [#89](https://github.com/aovestdipaperino/plank/issues/89)):** plank builds and its unit tests pass with the default features, minus the ds4 engine: Gemma 4 and Flint run on the CPU, and `--provider` / `--remote` work as on a Mac. `docparse` needs `cmake` on `PATH` (on Windows, the copy bundled with the Visual Studio Build Tools works). On Windows the shell tool needs a POSIX shell: plank uses `PLANK_SHELL` when set, else an `sh.exe` or `bash.exe` on `PATH`, else Git for Windows' `sh.exe`. Set `"tools": {"shell": "powershell"}` in `settings.json` to run the shell tool and `!` escapes in PowerShell instead (`pwsh` when on `PATH`, else Windows PowerShell; the model is told in its system prompt). Not yet available on Windows: a native ds4 engine (DeepSeek and Qwen run through WSL2). [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the rest.
-- **Five model families, one build.** Gemma 4 (`gemma4-e4b`, `gemma4-12b`, `.gemma.kv` transcripts and its own `<|tool_call>` dialect) runs on the Rust engine; see [docs/GEMMA.md](docs/GEMMA.md). So does Flint (`flint`, Recursive's 40B NVFP4 mixture-of-experts, `.flint.kv` transcripts and its `<tool_call>` dialect); see [docs/FLINT.md](docs/FLINT.md). DeepSeek V4 Flash, V4.1 Flash and Qwen3.8-Flash-Next are all compiled in and told apart from the GGUF's own `general.architecture`; each has its own tool-call dialect, artifact set and transcript extension (`.ds4.kv` / `.ds41.kv` / `.qwn.kv`). Qwen was retired once, when upstream deleted its Metal kernels; upstream has since merged it properly and publishes the weights, so it is back unconditionally, addressed as the `qwen` engine with `--model qwen`.
+- **Every engine is Rust:** the default features build Gemma 4 (`crates/gemma-engine`, candle), Flint (`crates/flint-engine`), Inkling (`crates/inkling-engine`) and DeepSeek V4.1 (`crates/ds4-engine`, whose Metal kernels are vendored in `crates/ds4-engine/metal/`). Without a model plank falls back to the echo stub (useful for development/CI).
+- **Linux and Windows (experimental, [#89](https://github.com/aovestdipaperino/plank/issues/89)):** plank builds and its unit tests pass with the default features: every engine runs on the CPU, and `--provider` / `--remote` work as on a Mac. `docparse` needs `cmake` on `PATH` (on Windows, the copy bundled with the Visual Studio Build Tools works). On Windows the shell tool needs a POSIX shell: plank uses `PLANK_SHELL` when set, else an `sh.exe` or `bash.exe` on `PATH`, else Git for Windows' `sh.exe`. Set `"tools": {"shell": "powershell"}` in `settings.json` to run the shell tool and `!` escapes in PowerShell instead (`pwsh` when on `PATH`, else Windows PowerShell; the model is told in its system prompt). [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the rest.
+- **Five model families, one build.** Gemma 4 (`gemma4-e4b`, `gemma4-12b`, `.gemma.kv` transcripts and its own `<|tool_call>` dialect) runs on the Rust engine; see [docs/GEMMA.md](docs/GEMMA.md). So does Flint (`flint`, Recursive's 40B NVFP4 mixture-of-experts, `.flint.kv` transcripts and its `<tool_call>` dialect); see [docs/FLINT.md](docs/FLINT.md). DeepSeek V4.1 Flash runs on the pure-Rust ds4 engine (`.ds41.kv` transcripts); a DeepSeek V4 Flash, Qwen or GLM GGUF is told apart by its `general.architecture` and refused as not supported by the Rust engine.
 
-You will also need a GGUF model file for real inference; use `--model <name|path>` to pick one, either a catalog engine name (`ds4vision`, `ds41`, `qwen`, `gemma4-e4b`, `gemma4-12b`, `flint`) or a path of your own. See the `download_model.sh` script in `refs/ds4`.
+You will also need a GGUF model file for real inference; use `--model <name|path>` to pick one, either a catalog engine name (`gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`) or a path of your own, such as a DeepSeek V4.1 GGUF.
 
 ## Usage
 
@@ -84,7 +83,7 @@ The default engine needs the DeepSeek V4 Flash GGUF — the official (non-previe
 Details worth knowing:
 
 - **Resumable.** The download streams to a `.part` file next to the destination; if it's interrupted (Ctrl-C, network drop), the next launch detects the partial file and resumes from where it stopped instead of starting over.
-- **Guarded.** The default quant needs ~82 GB resident, so plank refuses to download or load DeepSeek or Qwen on machines with less than 96 GB of RAM — you find out before spending hours on the transfer, not after.
+- **Guarded.** The engine menu dims what this machine cannot run, with the reason, so you find out before spending hours on the transfer, not after.
 - **Honest about the wait.** An 87 GB download takes a while; the progress bar keeps you company with size/rate counters and a rotation of two hundred status messages ("Almost sentient. Please hold." among them).
 - **Playable.** A round of [breakout](#the-arcade) sits above the gauge, because hours is a long time to watch a bar fill. It is decoration and never delays the transfer: Esc puts it away, and `q` or Ctrl-C abort the download from anywhere, so a rally can't trap you.
 - **Kept current.** Each engine in the `engines.json` catalog carries its own monotonic `version`; plank checks the catalog at most once a day and offers an upgrade only when an installed engine's version is behind, so a symlinked or manually placed GGUF is left alone rather than re-downloaded.
@@ -227,7 +226,7 @@ A few keys cannot take effect until you restart, because what they configure is 
 | | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. The default is the ds4 engine's built backend (Metal on macOS, the CPU, CUDA or ROCm on Linux); native engines try Metal, then CUDA, then the CPU. A ROCm build is selected with `cuda`. |
 | | `power` | unset | GPU power cap percent. Same as `--power`. |
 | | `ctx` | 1048576 | Context window in tokens. Same as `-c`. |
-| | `thinkingToolCalls` | `true` | Dispatch tool calls the model emits inside its thinking block. Set `false` for strict `refs/ds4` parity. |
+| | `thinkingToolCalls` | `true` | Dispatch tool calls the model emits inside its thinking block. Set `false` for strict parity with the C reference. |
 | `ui` | `respectGitignore` | `true` | Whether `@` completion honours `.gitignore` for untracked files. |
 | | `popupRows` | 15 | Rows the `@` completion popup offers. |
 | | `indexRefreshSecs` | 5 | How long the file index is trusted before a rebuild. |

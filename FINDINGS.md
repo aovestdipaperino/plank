@@ -10,12 +10,14 @@ parts:
 2. **Environment & tooling** — build, release, and terminal gotchas: the kind
    of thing that costs an hour the second time you hit it.
 
-The enforcement mechanism for part 1 is `tests/c_parity.rs`: committed
-fixtures under `tests/fixtures/` are byte-compared on every `cargo test`, and
-when the `refs/ds4` submodule is checked out the C string constants are decoded
-straight out of `ds4_agent.c` and compared too, so the fixtures cannot drift
-from the reference. Regenerate fixtures with `PLANK_REGEN_FIXTURES=1 cargo
-test` and review the diff before committing.
+The enforcement mechanism for part 1 is `tests/wire_parity.rs` (formerly
+`tests/c_parity.rs`): committed fixtures under `tests/fixtures/` are
+byte-compared on every `cargo test`. Until the C engine was removed (see "The C
+engine is gone" below) the suite also decoded the C string constants straight
+out of `refs/ds4/ds4_agent.c`; the fixtures are now the only pin and cannot be
+regenerated, so a fixture that has to change is a deliberate, hand-edited wire
+change. Mentions of `refs/ds4/...` paths in this file name the C at `refs/ds4`
+commit 68ba9aa5.
 
 ## Part 1 — Wire-format and parity nuances
 
@@ -1061,6 +1063,56 @@ without the model files).
   window. The end-of-turn opportunistic microcompact does not cover this: it
   runs only on the path where the turn is already over. Both loops
   (`run_turn`, `worker_turn`) now check on each round past the first.
+
+## The C engine is gone
+
+plank removed the ds4 C engine and every piece of C that served it in commit
+5e78aebd, after the pure-Rust engine (`crates/ds4-engine`, `Ds4RustEngine`)
+became the default DeepSeek path in 20fd9de4. The last commit with the C path
+is 323ea7d7, whose `refs/ds4` gitlink is 68ba9aa5 (the
+`aovestdipaperino/ds4` fork, branch `qwen3.8-flash-next`). That commit is not
+on GitHub: it exists only in local checkouts (one is under
+`../plank-ds4-upstream-merge/refs/ds4`), so push it before relying on a revert
+from a fresh clone. To bring the C path back, `git revert 5e78aebd` (the
+earlier commits only add the Rust default and the vendored Metal kernels, which
+can stay) and restore the submodule from that commit.
+
+What went: `src/ds4engine.rs`, `src/ds4web.rs`, every `cfg(ds4_engine)`
+block, `crates/local-inference-engine`'s ds4 half (raw FFI `ffi.rs`, the
+`libds4core.a` build script and `build_support/prebuilt.rs`, the Metal kernel
+lookup, the oracle recorders `record_{tokenizer,chat,logits,session}_oracle`),
+the `refs/ds4` submodule, `tools/ds4-kernel-oracle` and `tools/ds4-logits-probe`
+(the C harnesses), `.github/workflows/ds4core.yml` and the CI and release steps
+that built, exported or packaged the C core, the 96 GB C-engine RAM floor
+(`MIN_RAM_BYTES`, `ds4_memory_verdict`, the `nvidia-smi`/`rocm-smi` VRAM
+probe), the `/tmp/ds4.lock` model lock, the C reopen in the GPU-yield path,
+`ensure_side_artifacts` with its SSD-streaming and DSpark heuristics, the C
+browser behind the web tools, and the source layer of `tests/c_parity.rs`.
+
+What stopped working, accepted: MTP/DSpark speculation, the vision encoder and
+steering on DeepSeek; DeepSeek V4 Flash/Pro, Qwen and GLM (refused at model
+selection as "not supported by the Rust engine", and dimmed in the engine
+menu); multi-GPU placement, CUDA and ROCm for DeepSeek; distributed runs;
+`plank serve --shared-engine` with a real model (only the echo stub can be
+hosted); `pt` in `../plank-replay`, which used `local-inference-engine`'s ds4
+half (`DS4_AVAILABLE`, `metal::source_dir`, the ds4 `Options`) and must be
+ported to `crates/ds4-engine`. The Rust engine has no RAM floor and takes no
+model lock, so two planks can each map the model.
+
+What stayed, and why: the Metal kernels, vendored unchanged into
+`crates/ds4-engine/metal/` (MIT, `metal/LICENSE`) because the Rust engine's
+Metal stepper runs them; they are Metal Shading Language, not C. The fixtures
+the C recorded, as regression pins that can no longer be regenerated: plank's
+wire text in `tests/fixtures/` (`tests/wire_parity.rs`, which also gained
+fixtures for what only the source layer had pinned: both tools-prompt edit
+variants, the hints prompt, the think-max prefix and floor, the Qwen prompts;
+the old suite passed against the C source at 323ea7d7 before they were
+recorded) and the engine fixtures in `crates/ds4-engine/tests/fixtures/`
+(kernels, MoE, Engram, logits, session, tokenizer, chat), recorded from the C
+at 68ba9aa5 by the removed recorders and harnesses. Regenerating any of them
+needs the C at 323ea7d7. `crates/gguf-delta-ffi` keeps its C header: it is a
+C ABI for `.ggd` deltas, not part of the ds4 engine, and
+`crates/inkling-fast-engine` keeps its Objective-C Metal shim.
 
 ## Part 2 — Environment & tooling
 

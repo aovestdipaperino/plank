@@ -6,8 +6,13 @@ line-by-line translation: each C section became an idiomatic Rust module with
 its own tests, while preserving the model-facing behavior (prompt shape, tool
 protocol, output formats) that the model was trained on.
 
-The C reference lives in the `refs/ds4` git submodule and is the source of truth
-for wire formats and prompt text.
+The C reference was the source of truth for wire formats and prompt text. It
+lived in the `refs/ds4` git submodule until commit 5e78aebd removed it together
+with the C engine (`FINDINGS.md`, "The C engine is gone"); its bytes are now
+pinned only by the committed fixtures that `tests/wire_parity.rs` (prompt text
+and framing) and `crates/ds4-engine/tests/*_parity.rs` (kernels, MoE, Engram,
+logits, session, tokenizer, chat) replay. Those fixtures were recorded from the
+C at `refs/ds4` 68ba9aa5 and can no longer be regenerated.
 
 ## Design principles
 
@@ -47,7 +52,7 @@ flowchart TD
     tools[tools<br/>files, edit, search, bash, web]
     session[session + compact + sysprompt<br/>transcript, persistence]
     engine[engine::Engine trait]
-    ds4[ds4engine + ffi<br/>real ds4 model]
+    ds4[ds4rustengine<br/>DeepSeek V4.1, feature ds4-rust]
     native[nativeengine<br/>NativeEngine adapter]
     gemma[gemmaengine<br/>Gemma 4, feature gemma]
     flint[flintengine<br/>Flint, feature flint]
@@ -67,7 +72,7 @@ flowchart TD
     native --> flint
     native --> inkling
     engine --> echo
-    ds4 --> cengine[(refs/ds4 C engine<br/>Metal)]
+    ds4 --> dcrate[(crates/ds4-engine<br/>Metal or CPU stepper)]
     gemma --> gcrate[(crates/gemma-engine<br/>candle: Metal or CPU)]
     flint --> fcrate[(crates/flint-engine<br/>NVFP4 on Metal or CPU)]
     fcrate --> gcrate
@@ -191,19 +196,9 @@ would hand one model's KV cache to another. It is meant to stay unmatchable.
 `gguf::family_of` reads a model's own `general.architecture` — matching
 `deepseek41` whole, exactly as the C's `config_validate_model` does, since V4's
 `deepseek4` is not a prefix match away — and is the only answer available
-*before* `ds4_engine_open`. It has to be: the companion GGUF goes in `mtp_path`
-and must be populated before that call, while only the V4 set ships a drafter
-to put there at all. Opening twice to ask the engine is not an option — the
-first open pays the whole residency cost. It also decides the vision skip, the
-side-artifact downloads, and the transcript extension.
-
-`Ds4EngineOptions` (`crates/local-inference-engine/src/ffi.rs`) mirrors the C `ds4_engine_options`
-field-for-field, and is declared through a macro that also emits the field-name
-list `tests/c_parity.rs` checks against `refs/ds4/ds4.h`. The guard is there
-because the failure it catches is silent: when a field was dropped from the
-middle of the C struct and plank's mirror kept it, every later field shifted
-eight bytes and `--ssd-streaming` stopped reaching the engine with no error
-anywhere. A field added, removed or reordered in the C now fails the build.
+*before* any engine opens. `main.rs` routes on it: V4.1 opens on the pure-Rust
+engine, and every other DeepSeek family (and Qwen, GLM) is refused there as
+not supported by the Rust engine. It also decides the transcript extension.
 
 `ToolSyntax::for_model_name` reads the shape name the engine reports *after*
 opening, and selects the tool-call dialect: the tools prompt, the parser, the
@@ -313,7 +308,7 @@ loop — with piped stdin there is no live input to multiplex.
 
 - `goal.rs` — `/goal` autonomous loop: iteration state, adjudication prompt, and verdict parsing. Pure logic; `ui.rs` drives it from both front ends.
 
-### Engine abstraction (`engine.rs`, `ds4engine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`, `crates/local-inference-engine`, `snapshot.rs`)
+### Engine abstraction (`engine.rs`, `ds4rustengine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`, `snapshot.rs`)
 - `engine.rs` — the `Engine` trait (`generate` over `Prompt::{Flat, Structured}`,
   `warm_reset`/`warm_append`/`warm_sync`, `get_kv`/`set_kv`, `count_tokens`,
   `ctx_size`, plus `generate_aside` /
@@ -321,34 +316,25 @@ loop — with piped stdin there is no live input to multiplex.
   for checkpoints), the event types (`EngineEvent::{Prefill, Text}`), options,
   stats, and the `EchoEngine` stub. Trait methods default to unsupported so
   non-ds4 engines opt in only to what they support.
-- `crates/local-inference-engine` — local inference as its own crate. Its
-  `Model`/`Session` API serves every family, routing on the GGUF's
-  `general.architecture` (`Family::of`): `gemma4` to `crates/gemma-engine`
-  (feature `gemma`), `flint` to `crates/flint-engine` (feature `flint`; both
-  are the crate's default features), the rest to the C engine. For the C engine it holds the build of
-  `libds4core.a`, `ffi.rs` (raw declarations for the subset of the ds4 C API
-  plank uses: engine open/close, chat-template tokenization, session
-  sync/sample/eval, speculative decode, KV snapshots; re-exported as
-  `plank::ffi`), `metal.rs` (the kernel table and its lookup), and the
-  backend's own safe types in `ds4`. The declarations always
-  compile; calling them links only under the `ds4_engine` cfg.
-  `Ds4EngineOptions` mirrors the C `ds4_engine_options` **positionally**, so a
-  field inserted mid-struct upstream shifts everything after it with no compile
-  error; `ffi::tests` pins every offset and the struct size against `offsetof`
-  on the checked-out header.
+- `crates/local-inference-engine` — a safe `Model`/`Session` API over Gemma
+  and Flint for out-of-tree tools; plank itself does not depend on it. Until
+  commit 5e78aebd it also built the ds4 C engine (`libds4core.a`) and carried
+  its raw FFI, which plank drove directly; both are gone.
 - `speeds.rs` — per-model prefill, generation and tool-dispatch totals for the
   current session (tokens and wall-clock seconds), printed in the exit message
   as a time plus the session average rate for each phase. Session-scoped and
   never persisted.
-- `ds4engine.rs` — the safe wrapper, split (issue #28) into `Ds4Model` (immutable
-  `Arc`-shareable weights / tokenizer / Metal queue) and `Ds4Session` (one live
-  FFI session, its KV suffix + cursor, implements `Engine`). The single-owner
-  path is a `Ds4Session` over a solely-owned `Ds4Model`; it keeps one live session
-  across turns so `ds4_session_sync` reuses the cached KV prefix and only prefills
-  the new suffix. With speculation enabled (`--mtp`) and greedy sampling, the decode loop drives
-  `ds4_session_eval_speculative_argmax` instead of one `ds4_session_eval` per
-  token — the only entry point that consumes drafts, and the reason configuring
-  the engine for speculation is not on its own enough to get any benefit from it.
+- `ds4rustengine.rs` — `Ds4RustEngine`, DeepSeek V4.1 behind `Engine` on the
+  pure-Rust `crates/ds4-engine` (feature `ds4-rust`, default on). It keeps the
+  C path's token discipline, rebuilt over the Rust tokenizer's chat builders,
+  and one live `ds4_engine::session::Session` whose undo journal rewinds a
+  diverging prompt exactly (`kv_truncates_exactly` is true while the journal
+  reaches). It decodes on the Metal `GpuStepper` on macOS (prefill in chunks
+  of `PLANK_DS4_RUST_CHUNK`, default 64, bit-identical to token-by-token
+  decode) and on the CPU stepper elsewhere or under `PLANK_DS4_RUST_CPU=1`.
+  Its snapshots use the C's payload layout. It has no MTP, vision, steering
+  or `decide`, takes no model lock and has no RAM floor: experts stream
+  through a cache of a third of RAM (`PLANK_DS4_RUST_EXPERT_SLOTS`).
 - `nativeengine.rs` — `NativeEngine<F: NativeFamily>`, the one `Engine`
   implementation for models that run in native Rust. The live session is a
   `NativeSession` (a trait: gemma-engine's `Session` for Gemma and Flint, the
@@ -365,7 +351,7 @@ loop — with piped stdin there is no live input to multiplex.
   `make_local_engine` routes a Gemma or Flint model here under either cfg.
 - `gemmaengine.rs` — `GemmaFamily` and `GemmaEngine`
   (`NativeEngine<GemmaFamily>`), Gemma 4 behind `Engine` (feature `gemma`,
-  default on). Unlike `Ds4Engine` it needs neither `refs/ds4` nor macOS. It
+  default on). It needs no macOS. It
   keeps the ds4 engine's transcript discipline: the leading sections that
   match recorded spans keep their tokens verbatim, and only the rest is
   rendered and tokenized. Gemma's KV truncates exactly, so a prompt that
@@ -465,12 +451,10 @@ can be touching the engine:
 1. a notice through `ToolContext::publish_status` (stderr when headless);
 2. `get_kv` into a nonce-signed file in the temp directory, freeing the RAM on
    unified memory;
-3. the engine swapped for an `UnloadedEngine` placeholder and dropped. Only
-   `Ds4Model`'s drop calls `ds4_engine_close`, which frees the Metal state and
-   releases the instance lock the C took in `ds4_engine_open`; the
-   `Ds4Session`'s drop frees its live session and the System-1 decision
-   session. `Engine::can_release_gpu` is true only when that session is the
-   model's sole `Arc` owner, since forks for asides are call-scoped;
+3. the engine swapped for an `UnloadedEngine` placeholder and dropped, which
+   frees its GPU memory. `Engine::can_release_gpu` is true for the native
+   engines (Gemma, Flint, Inkling) and false for the pure-Rust ds4 engine,
+   which has no `ReopenFn`;
 4. the same call dispatched once more, with the first run's sandbox decision
    replayed and `BashJobs::wait_to_exit` set, so the call waits for the
    command to exit (its own timeout and a user interrupt still end it) rather
@@ -478,23 +462,13 @@ can be touching the engine:
    gets a fresh signal path, its result is what the model sees, and it never
    cycles again;
 5. the `ReopenFn` that `make_local_engine` built from the exact resolved
-   parameters (companion retry included). It first checks that the model, the
-   DSpark draft model and the vision encoder are readable regular files
-   (`gpuyield::check_model_files`) and probes the lock, because the C calls
-   `exit(1)` on a file it cannot map and `exit(2)` on a contended lock; then
-   `set_trusted_system_prefix`, `set_think_mode`, and `set_kv`.
+   parameters, then `set_trusted_system_prefix`, `set_think_mode`, and
+   `set_kv`.
 
 Before step 3 the session is saved through the normal save path, with the
 prefixes a provider sidechain parked beside its parent engine put back and
 anything past the outermost sub-agent fork cut off, so `/resume` can recover
-if the process dies in the C. Steps 3 and 5 run with fd 2 appended to
-`~/.plank/gpu-yield.log` (`stderrline::logging_to`, restored by a drop guard),
-and while the reload runs an `atexit` hook is armed: should the C `exit`
-anyway (a failure the checks do not foresee, or a plank that took the lock
-between the probe and the open), it restores fd 2, resets the terminal the TUI
-left in raw mode on the alternate screen, and prints the log's last line.
-Making `ds4_engine_open` return an error instead is the lasting fix, and lives
-in `refs/ds4` (`FINDINGS.md`).
+if the process dies during the reload.
 
 A missing or refused snapshot leaves the fresh engine empty and re-warms the
 tiers from their disk checkpoints (`rewarm_after_reset`), so nothing but bytes
@@ -567,10 +541,11 @@ command, not start an unload-run-reload cycle for it.
 - `remote/ds4_client.rs` — `RemoteDs4Engine`, a client `Engine` that speaks to a
   `plank serve` host; `serve.rs` is that HTTP+SSE host, generic over any
   `Engine`.
-- `host.rs` — `EngineHost`: a refcounted `Ds4Model` shared across many
-  `Ds4Session`s driven by one cooperative GPU thread (round-robin, admission
-  caps, warm-prefix bootstrap, idle KV reclamation). The concurrency layer under
-  `plank serve --shared-engine`.
+- `host.rs` — `EngineHost`: one shared model serving many sessions from one
+  cooperative GPU thread (round-robin, admission caps, warm-prefix bootstrap,
+  idle KV reclamation). The concurrency layer under `plank serve
+  --shared-engine`. Its real model was the C engine's shared `Ds4Model`; with
+  the C engine gone only the echo stub (`EchoSharedModel`) can be hosted.
 - `remote/control.rs`, `remote/client.rs` — the remote-control WebSocket server
   (mirrors the live turn loop via a `BroadcastBus`, token auth, Origin
   allow-list, bounded queues, a served web client) and the `plank remote <url>`
@@ -1129,19 +1104,20 @@ wall clock beside the token totals.
 
 ## Build
 
-`crates/local-inference-engine`'s build script compiles the ds4 C engine from the
-`refs/ds4` submodule on macOS (Metal objects → `libds4core.a`, or from
-`DS4_SRC` when set) and links Foundation + Metal. It declares
-`links = "ds4core"` and reports `engine=1` when it built, which reaches plank's
-`build.rs` as `DEP_DS4CORE_ENGINE`; that is what emits plank's `ds4_engine`
-cfg. Off macOS, or without the submodule, neither cfg is set and plank builds
-without the ds4 engine. `PLANK_NO_DS4=1` skips it even when the submodule is
-there. The Metal kernel directory is baked into the crate so the engine can
-locate its `.metal` sources at runtime. The crate stands alone, so a tool such
-as `pt` in `../plank-replay` can depend on it by path and load a model
-in-process instead of spawning the `ds4` binary. The default `gemma` feature compiles
-`crates/gemma-engine` (candle, pure Rust) into every build, so a build without
-the C engine still runs Gemma for real.
+No engine links C. The default features compile Gemma (`crates/gemma-engine`,
+candle), Flint (`crates/flint-engine`), Inkling (`crates/inkling-engine`, whose
+fast path builds one small Objective-C Metal shim) and the pure-Rust ds4 engine
+(`crates/ds4-engine`). On macOS the ds4 engine's `build.rs` assembles its Metal
+library source from the kernels vendored in `crates/ds4-engine/metal/`
+(`prelude.metal` and the kernel files, copied unchanged from the C engine at
+`refs/ds4` 68ba9aa5 under its MIT license, concatenated in the C's order) and
+the crate embeds it with `include_str!`; the device compiles it at open.
+
+Until commit 5e78aebd `crates/local-inference-engine` compiled the ds4 C engine
+from the `refs/ds4` submodule into `libds4core.a` and plank's `build.rs` set a
+`ds4_engine` cfg from its `links` metadata; `PLANK_NO_DS4`, `PLANK_DS4_PREBUILT`,
+`PLANK_DS4_EXPORT`, `PLANK_DS4_BACKEND` and `DS4_SRC` steered that build. All of
+it is gone (`FINDINGS.md`, "The C engine is gone").
 
 ## Testing
 

@@ -111,4 +111,4 @@ ROCm on Windows (HIP SDK) is a separate question, left out of this plan.
 - The default web tools already avoid `ds4_web.c` (`use_obscura`); a build
   without `use_obscura` would need it excluded on Windows.
 
-Until then, WSL2 is the supported route ([docs/PLATFORMS.md](PLATFORMS.md#deepseek-and-qwen-on-windows-wsl2)).
+Until then, WSL2 is the supported route (it is moot now: plank removed the C engine, see FINDINGS.md, "The C engine is gone").
