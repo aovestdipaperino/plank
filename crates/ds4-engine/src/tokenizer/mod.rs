@@ -209,6 +209,120 @@ fn cstr(b: &[u8]) -> &[u8] {
     b.split(|&c| c == 0).next().unwrap_or(&[])
 }
 
+/// The prompt `DeepSeek4` renders ahead of the conversation for max thinking.
+/// Byte-identical to `DS4_REASONING_EFFORT_MAX_PREFIX`; deliberately built
+/// with `concat!` and no `\` continuations.
+pub const MAX_EFFORT_PREFIX: &str = concat!(
+    "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
+    "You MUST be very thorough in your thinking and comprehensively decompose the problem to resolve the root cause, rigorously stress-testing your logic against all potential paths, edge cases, and adversarial scenarios.\n",
+    "Explicitly write out your entire deliberation process, documenting every intermediate step, considered alternative, and rejected hypothesis to ensure absolutely no assumption is left unchecked.\n\n",
+);
+
+/// How much the model reasons: the C's `ds4_think_mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Think {
+    None,
+    High,
+    Max,
+    /// Qwen-oriented; other models render it as ordinary thinking.
+    Low,
+    /// Qwen-oriented; other models render it as ordinary thinking.
+    Medium,
+    /// An explicit effort level, `0..=100` (0 means off).
+    Level(u8),
+}
+
+impl Think {
+    /// `ds4_think_mode_enabled`.
+    #[must_use]
+    pub fn enabled(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::High | Self::Max | Self::Low | Self::Medium => true,
+            Self::Level(n) => n > 0,
+        }
+    }
+
+    /// `ds4_think_mode_level`: the numeric level, `None` for a named mode.
+    fn level(self) -> Option<u8> {
+        match self {
+            Self::Level(n) => Some(n.min(100)),
+            _ => None,
+        }
+    }
+}
+
+/// `ds4_deepseek41_reasoning_effort_text`, `None` for `DeepSeek4` (which has
+/// the separate [`MAX_EFFORT_PREFIX`]) and for modes without a level.
+#[must_use]
+pub fn reasoning_effort_text(family: Family, think: Think) -> Option<String> {
+    if family != Family::DeepSeek41 {
+        return None;
+    }
+    let level = match think {
+        Think::High => 75,
+        Think::Max => 100,
+        other => i32::from(other.level()?),
+    };
+    (level > 0).then(|| {
+        format!("Reasoning Effort: {level} (range 1-100, the higher the value, the more thorough the reasoning)\n\n")
+    })
+}
+
+impl Vocab {
+    /// `ds4_chat_begin`: the BOS token.
+    pub fn chat_begin(&self, out: &mut Vec<i32>) {
+        if self.bos >= 0 {
+            out.push(self.bos);
+        }
+    }
+
+    /// `chat_push_think_prefix` for the `DeepSeek` families.
+    fn push_think_prefix(&self, think: Think, out: &mut Vec<i32>) {
+        match self.family {
+            Family::DeepSeek41 => {
+                if let Some(text) = reasoning_effort_text(self.family, think) {
+                    out.push(self.system);
+                    self.tokenize_bytes(text.as_bytes(), out);
+                }
+            }
+            Family::DeepSeek4 => {
+                if think == Think::Max {
+                    self.tokenize_bytes(MAX_EFFORT_PREFIX.as_bytes(), out);
+                }
+            }
+        }
+    }
+
+    /// `encode_chat_prompt`: BOS, the reasoning prefix, optional system text,
+    /// the user prompt, the assistant marker and the think marker.
+    ///
+    /// # Errors
+    /// [`Error::MissingToken`] never occurs for a `Vocab` built by
+    /// [`Vocab::from_parts`]; the signature mirrors the C, which can abort
+    /// when a marker is missing.
+    pub fn encode_chat_prompt(&self, system: &str, prompt: &str, think: Think) -> Result<Vec<i32>> {
+        let mut out = Vec::new();
+        self.chat_begin(&mut out);
+        self.push_think_prefix(think, &mut out);
+        if !cstr(system.as_bytes()).is_empty() {
+            if self.family == Family::DeepSeek41 && !think.enabled() {
+                out.push(self.system);
+            }
+            self.tokenize_bytes(cstr(system.as_bytes()), &mut out);
+        }
+        out.push(self.user);
+        self.tokenize_bytes(cstr(prompt.as_bytes()), &mut out);
+        out.push(self.assistant);
+        out.push(if think.enabled() {
+            self.think_start
+        } else {
+            self.think_end
+        });
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +463,93 @@ mod tests {
                 Err(crate::Error::Unsupported(_))
             ));
         }
+    }
+
+    #[test]
+    fn think_enabled_matches_the_c() {
+        assert!(!Think::None.enabled());
+        assert!(Think::High.enabled());
+        assert!(Think::Max.enabled());
+        assert!(Think::Low.enabled());
+        assert!(Think::Medium.enabled());
+        assert!(!Think::Level(0).enabled());
+        assert!(Think::Level(1).enabled());
+    }
+
+    #[test]
+    fn v41_effort_text() {
+        let f = Family::DeepSeek41;
+        assert_eq!(reasoning_effort_text(f, Think::None), None);
+        // LOW and MEDIUM have no numeric level, so no text (but still think).
+        assert_eq!(reasoning_effort_text(f, Think::Low), None);
+        assert_eq!(reasoning_effort_text(f, Think::Medium), None);
+        assert_eq!(reasoning_effort_text(f, Think::Level(0)), None);
+        let text = |n: &str| {
+            format!(
+                "Reasoning Effort: {n} (range 1-100, the higher the value, the more thorough the reasoning)\n\n"
+            )
+        };
+        assert_eq!(reasoning_effort_text(f, Think::High), Some(text("75")));
+        assert_eq!(reasoning_effort_text(f, Think::Max), Some(text("100")));
+        assert_eq!(reasoning_effort_text(f, Think::Level(42)), Some(text("42")));
+        // DeepSeek4 never renders that line.
+        assert_eq!(reasoning_effort_text(Family::DeepSeek4, Think::High), None);
+    }
+
+    #[test]
+    fn chat_off_ends_with_think_end() {
+        let v = tiny(Family::DeepSeek4);
+        let a = v.bpe_lookup("a");
+        let b = v.bpe_lookup("b");
+        let got = v.encode_chat_prompt("", "b", Think::None).unwrap();
+        assert_eq!(got, vec![v.bos, v.user, b, v.assistant, v.think_end]);
+        let got = v.encode_chat_prompt("a", "b", Think::None).unwrap();
+        assert_eq!(got, vec![v.bos, a, v.user, b, v.assistant, v.think_end]);
+    }
+
+    #[test]
+    fn chat_on_ends_with_think_start() {
+        let v = tiny(Family::DeepSeek4);
+        let b = v.bpe_lookup("b");
+        let got = v.encode_chat_prompt("", "b", Think::High).unwrap();
+        assert_eq!(got, vec![v.bos, v.user, b, v.assistant, v.think_start]);
+    }
+
+    #[test]
+    fn v4_max_prepends_the_fixed_effort_prefix_text() {
+        let v = tiny(Family::DeepSeek4);
+        let got = v.encode_chat_prompt("", "", Think::Max).unwrap();
+        let mut want = vec![v.bos];
+        want.extend(v.tokenize_text(MAX_EFFORT_PREFIX));
+        want.extend([v.user, v.assistant, v.think_start]);
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn v41_system_text_gets_a_role_token_only_when_thinking_is_off() {
+        let v = tiny(Family::DeepSeek41);
+        let a = v.bpe_lookup("a");
+        let off = v.encode_chat_prompt("a", "", Think::None).unwrap();
+        assert_eq!(
+            off,
+            vec![v.bos, v.system, a, v.user, v.assistant, v.think_end]
+        );
+        // Thinking on: the effort line (with its own system token) comes
+        // first and the system text follows it without another role token.
+        let on = v.encode_chat_prompt("a", "", Think::Level(7)).unwrap();
+        let mut want = vec![v.bos, v.system];
+        want.extend(
+            v.tokenize_text(&reasoning_effort_text(Family::DeepSeek41, Think::Level(7)).unwrap()),
+        );
+        want.extend([a, v.user, v.assistant, v.think_start]);
+        assert_eq!(on, want);
+    }
+
+    #[test]
+    fn chat_begin_pushes_bos() {
+        let v = tiny(Family::DeepSeek4);
+        let mut out = vec![9];
+        v.chat_begin(&mut out);
+        assert_eq!(out, vec![9, v.bos]);
     }
 }
