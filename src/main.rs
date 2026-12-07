@@ -1065,6 +1065,7 @@ static ENGINE_HOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static LAUNCH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// [`LAUNCH_DIR`], or the current directory before `main` has recorded it.
+#[cfg(feature = "flint")]
 fn launch_dir() -> std::path::PathBuf {
     LAUNCH_DIR
         .get()
@@ -1828,7 +1829,10 @@ fn make_qwen4_engine(
 }
 
 /// What a build without the `qwen4` feature says to a Qwen4 model.
-#[cfg(not(feature = "qwen4"))]
+#[cfg(all(
+    not(feature = "qwen4"),
+    any(feature = "gemma", feature = "flint", feature = "inkling")
+))]
 const QWEN4_NOT_BUILT: &str = "this build has no Qwen4 engine; rebuild with the qwen4 feature";
 
 /// Loads a Gemma 4 model on [`plank::gemmaengine::GemmaEngine`].
@@ -2008,6 +2012,7 @@ fn annotate_menu_plugins(
 /// (`PLANK_FLINT_PLUGIN`; the user named that binary, so its failure is an
 /// error); on the managed route a failure prints the fallback line and runs
 /// `in_process` instead.
+#[cfg(feature = "flint")]
 fn spawn_or_fall_back(
     family: &plank::pluginroute::PluginFamily,
     spawned: Result<LocalEngine, String>,
@@ -2026,6 +2031,7 @@ fn spawn_or_fall_back(
 /// A plain `[y/N]` on `question`, the plain REPL's shape for a trust offer:
 /// off a terminal it declines without reading. `err` takes the decline line
 /// so it never lands in machine-read stdout.
+#[cfg(feature = "flint")]
 fn ask_plugin_trust(
     question: &str,
     is_terminal: bool,
@@ -2085,6 +2091,7 @@ fn flint_plugin_args(
 ///
 /// # Errors
 /// The log cannot be opened.
+#[cfg(feature = "flint")]
 fn plugin_command_in(
     home: &std::path::Path,
     plugin: &std::path::Path,
@@ -2106,9 +2113,11 @@ fn plugin_command_in(
 /// be trusted. The launch-time check can be stale by a model download or a
 /// crash hours later, and another plank may have replaced the file since.
 /// Shared, because a GPU-yield reopen starts the plugin again with it.
+#[cfg(feature = "flint")]
 type ManagedCheck = std::sync::Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 /// The [`ManagedCheck`] for `entry` under `home`.
+#[cfg(feature = "flint")]
 fn managed_check(
     home: std::path::PathBuf,
     entry: Option<plank::engines::PluginEntry>,
@@ -2124,6 +2133,7 @@ fn managed_check(
 /// Whether `var` (a family's `PLANK_*_PLUGIN`) names a binary: set and not
 /// empty. Only then is a [`plank::pluginroute::Route::Plugin`] the user's own
 /// choice; otherwise it came from the managed resolver (`Launch::Ready`).
+#[cfg(feature = "flint")]
 fn explicit_plugin(var: Option<&std::ffi::OsStr>) -> bool {
     var.is_some_and(|v| !v.is_empty())
 }
@@ -2132,6 +2142,7 @@ fn explicit_plugin(var: Option<&std::ffi::OsStr>) -> bool {
 /// user named (`explicit`), else the managed re-verification of `entry`
 /// under `home`, whether the plugin was installed just now or was already
 /// ready at launch.
+#[cfg(feature = "flint")]
 fn route_check(
     explicit: bool,
     home: std::path::PathBuf,
@@ -2142,6 +2153,7 @@ fn route_check(
 
 /// [`ManagedCheck`]'s body: `Ok` only for an installed, intact, trusted
 /// plugin.
+#[cfg(feature = "flint")]
 fn verify_managed_in(
     home: &std::path::Path,
     entry: &plank::engines::PluginEntry,
@@ -2158,6 +2170,7 @@ fn verify_managed_in(
 /// The [`SpawnFn`](plank::pluginengine::SpawnFn) for `family`'s `plugin`:
 /// `check` (the managed route's re-verification) runs before every start,
 /// and its failure starts nothing and says so on one stderr line.
+#[cfg(feature = "flint")]
 fn plugin_spawn_fn(
     family: &'static plank::pluginroute::PluginFamily,
     home: std::path::PathBuf,
@@ -2190,6 +2203,7 @@ fn plugin_spawn_fn(
 /// # Errors
 /// The log cannot be opened, or the plugin fails to start or to complete
 /// the handshake.
+#[cfg(feature = "flint")]
 fn start_plugin(
     family: &'static plank::pluginroute::PluginFamily,
     model: &std::path::Path,
@@ -2222,6 +2236,7 @@ fn start_plugin(
 ///
 /// # Errors
 /// No entry, or the download, the hash check or the trust fails.
+#[cfg(feature = "flint")]
 fn ensure_managed_ready(
     home: &std::path::Path,
     entry: Option<&plank::engines::PluginEntry>,
@@ -3493,7 +3508,7 @@ mod tests {
         );
         assert_eq!(
             picked(&plank::settings::Settings::default(), &[], &root),
-            "gemma4-e4b"
+            "qwen4fast"
         );
         assert!(!root.join("flint.gguf").exists());
         let _ = std::fs::remove_dir_all(&root);

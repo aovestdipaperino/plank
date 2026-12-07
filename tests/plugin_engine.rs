@@ -120,7 +120,7 @@ fn a_normal_launch_after_engine_host_serves_its_local_engine() {
         .env_remove("PLANK_ENGINE_HOST");
     // The fake engine reports the catalog default's name in its own
     // namespace, and the host announces the dialect that name selects.
-    let name = format!("gemma4-e4b{}", plank::fakegpu::NAMESPACE_SUFFIX);
+    let name = format!("qwen4fast{}", plank::fakegpu::NAMESPACE_SUFFIX);
     let syntax = ToolSyntax::for_model_name(&name).id();
     let engine = spawn_within(cmd, syntax, Duration::from_secs(60));
     assert_eq!(engine.model_name(), name);
