@@ -5022,7 +5022,17 @@ HTTPS `url` fields. Until `Qwen4-35B-A3B-qwen4exp-Q4K.gguf` and
 stays at `"version": 2`, `"default": "gemma4-e4b"`, and the local machine uses
 `~/.plank/engines.local.json` with `"default": "qwen4fast"`.
 
-Once hosting URLs exist, bump `engines.json` to `"version": 3`, set
+**Resolved 2026-12-07 (v8.0.0):** both files are hosted at
+`huggingface.co/enzinol/Qwen4-35B-A3B-qwen4exp-GGUF`, pinned to commit
+`8930859234bf55755b1860f5e0f731a17de39f2e`, and `engines.json` ships them with
+`"default": "qwen4fast"` but **keeps `"version": 2`**, not 3 as planned below. A
+7.x binary refetches the remote catalog only when its `version` is higher than
+the one it has, so a 3 would hand every 7.x install a `qwen4`-family default it
+cannot route. 8.0 carries the entries compiled in, so it needs no fetch; bump
+the version only once no 7.x install should see the change (or once the
+entries are harmless to it).
+
+The original plan was to bump `engines.json` to `"version": 3`, set
 `"default": "qwen4fast"`, and add these two entries:
 
 ```json

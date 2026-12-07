@@ -1739,4 +1739,37 @@ mod tests {
         let c = parse(SHIPPED, Layer::Published, &mut Vec::new()).unwrap();
         assert!(c.engines.contains_key("gemma4-e4b"));
     }
+
+    /// The shipped Qwen4 engines default, carry their family hint, and fetch
+    /// from URLs pinned to one Hub commit rather than to a moving branch.
+    #[test]
+    fn the_shipped_qwen4_engines_are_the_default_and_pinned() {
+        let raw: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
+        assert_eq!(raw["default"], "qwen4fast");
+        for (name, bytes, sha) in [
+            (
+                "qwen4fast",
+                63_017_779_200_u64,
+                "08c681c782ed49766a8963d2d910ce25e9302cc6461e15d44aeb0852f232c81b",
+            ),
+            (
+                "qwen4",
+                79_526_559_744_u64,
+                "75e3cd8f3fca448378ab464ba89344fc7be3a983318f9c26b16fc39fdf6a7a7e",
+            ),
+        ] {
+            let e = &raw["engines"][name];
+            assert_eq!(e["family"], "qwen4", "{name}");
+            assert_eq!(e["kvBytesPerToken"], 26_240, "{name}");
+            assert_eq!(e["main"]["bytes"], bytes, "{name}");
+            assert_eq!(e["main"]["sha256"], sha, "{name}");
+            let url = e["main"]["url"].as_str().unwrap();
+            assert!(
+                url.contains("/resolve/8930859234bf55755b1860f5e0f731a17de39f2e/"),
+                "pinned, not main: {url}"
+            );
+        }
+        let c = parse(SHIPPED, Layer::Published, &mut Vec::new()).unwrap();
+        assert!(c.engines.contains_key("qwen4fast") && c.engines.contains_key("qwen4"));
+    }
 }

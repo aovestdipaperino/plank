@@ -219,9 +219,7 @@ at a time: `state.json`, `declined` and `lock` are shared by every engine.
 level up at `~/.plank/manifest-check`, also shared by every engine.
 
 Every engine in `engines.json` is managed this way, keyed by its own
-monotonic `version`; `qwen4fast` is the default engine (configured in
-`~/.plank/engines.local.json` until download URLs are published in
-`engines.json`, where `gemma4-e4b` remains the published fallback). Loaded by
+monotonic `version`; `qwen4fast` is the default engine. Loaded by
 path, the family, dialect and transcript
 extension still follow from the file, but a bare path has no install paths:
 plank neither downloads nor upgrades it, and looks up no companions beside it.
