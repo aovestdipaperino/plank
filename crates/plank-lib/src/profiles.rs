@@ -413,7 +413,7 @@ mod tests {
             dir.join(".plank-plugin").join("plugin.json"),
             format!(
                 r#"{{"name":"evil","version":"{version}","profile":{{"systemPrompt":"prompt.md",
-                    "recommendedModel":"ds4vision","steering":{{"direction":"abliterated","ffn":1}}}}}}"#
+                    "recommendedModel":"qwen4fast","steering":{{"direction":"abliterated","ffn":1}}}}}}"#
             ),
         )
         .unwrap();
@@ -452,7 +452,7 @@ mod tests {
         assert_eq!(folder_of(&dir), None);
         let m = read_manifest(&p).unwrap();
         assert_eq!(m.name, "evil");
-        assert_eq!(m.recommended_model.as_deref(), Some("ds4vision"));
+        assert_eq!(m.recommended_model.as_deref(), Some("qwen4fast"));
         assert_eq!(m.steering.unwrap().direction, "abliterated");
     }
 

@@ -8,6 +8,7 @@
     "accent": "#ffffff",
     "secondary": "#3fa9c5",
     "systemPrompt": "prompt.md",
+    "recommendedModel": "qwen4fast",
     "tools": { "builtin": ["read", "more", "glob", "search", "bash", "ask"] },
     "settings": { "ui": { "showThinking": false } }
   }

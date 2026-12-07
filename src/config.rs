@@ -500,9 +500,9 @@ Options:
                            the rule below the prompt (default: the rule stays
                            plain while notes are taken)
   -m, --model NAME|PATH    run an engine from engines.json (--dump-engines lists
-                           them; default gemma4-e4b, or `default` in
-                           ~/.plank/engines.local.json) or load a GGUF/.ggd
-                           file directly. --model:NAME must name an engine.
+                           them; default qwen4fast, or `default` in
+                           engines.json / ~/.plank/engines.local.json) or load a
+                           GGUF/.ggd file directly. --model:NAME must name an engine.
                            A .ggd weight delta loads as the model it derives,
                            by cloning its base into ~/.plank/models/patched/
                            and patching the clone (base and delta untouched)
@@ -2655,8 +2655,8 @@ mod tests {
 
     #[test]
     fn model_colon_form_requires_a_name() {
-        let c = parse_options(&args(&["--model:ds41"])).unwrap();
-        assert_eq!(c.model_spec.as_deref(), Some("ds41"));
+        let c = parse_options(&args(&["--model:qwen4fast"])).unwrap();
+        assert_eq!(c.model_spec.as_deref(), Some("qwen4fast"));
         assert!(c.model_named);
         assert!(parse_options(&args(&["--model:"])).is_err());
     }

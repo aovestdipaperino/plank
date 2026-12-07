@@ -9,6 +9,7 @@
     "accent": "#ffffff",
     "secondary": "#3fa9c5",
     "systemPrompt": "prompt.md",
+    "recommendedModel": "qwen4fast",
     "folderContext": false,
     "agentsMd": false,
     "tools": {

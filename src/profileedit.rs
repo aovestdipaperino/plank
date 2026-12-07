@@ -650,7 +650,7 @@ mod tests {
     fn the_header_shows_a_recommended_model_from_the_manifest() {
         let manifest = MANIFEST.replace(
             "\"agentsMd\": true",
-            "\"agentsMd\": true, \"recommendedModel\": \"qwen\"",
+            "\"agentsMd\": true, \"recommendedModel\": \"qwen4fast\"",
         );
         let (plugin, spec) = profile("header-rec", &manifest, Origin::ProjectScan);
         let text = render(&plugin, &spec).expect("renders");
@@ -658,7 +658,10 @@ mod tests {
             .lines()
             .find(|l| l.trim_start().starts_with("recommendedModel"))
             .unwrap_or_else(|| panic!("no recommendedModel row in:\n{text}"));
-        assert!(row.contains(" qwen ") && row.contains("manifest"), "{row}");
+        assert!(
+            row.contains(" qwen4fast ") && row.contains("manifest"),
+            "{row}"
+        );
     }
 
     #[test]
@@ -892,11 +895,11 @@ mod tests {
         let out = restart_args_for(
             &args(&[
                 "--model",
-                "ds4vision",
+                "qwen4fast",
                 "-v",
                 "-m",
                 "/x/a.gguf",
-                "--model:gemma4-e4b",
+                "--model:qwen4",
                 "--pick-engine-resume",
                 "old-id",
             ]),
@@ -920,7 +923,7 @@ mod tests {
     #[test]
     fn an_ordinary_restart_keeps_the_model_and_drops_an_earlier_pick_resume() {
         let out = restart_args_for(
-            &args(&["--model", "ds4vision", "--pick-engine-resume", "old-id"]),
+            &args(&["--model", "qwen4fast", "--pick-engine-resume", "old-id"]),
             "zany-curie",
             Path::new("/w"),
             false,
@@ -929,7 +932,7 @@ mod tests {
             out,
             args(&[
                 "--model",
-                "ds4vision",
+                "qwen4fast",
                 "--chdir",
                 "/w",
                 "/resume",

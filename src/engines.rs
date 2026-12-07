@@ -21,11 +21,9 @@ pub const COMPILED_IN: &str = include_str!("../engines.json");
 #[cfg(test)]
 const SHIPPED: &str = include_str!("../engines.json");
 
-/// Under test the compiled-in catalog is a frozen fixture that still lists the
-/// ds4 engines (`ds4vision`, `ds41`, `qwen`), which the catalog no longer
-/// ships: the layering, download and migration tests need a managed engine
-/// with `mtp` and `vision` companions, and a real one is the best shape for
-/// that. `the_shipped_catalog_has_no_deepseek_or_qwen3_engines` guards the real file.
+/// Under test the compiled-in catalog is a fixture that includes `qwen4fast`
+/// (default) and `qwen4` alongside the shipped native engines.
+/// `the_shipped_catalog_has_no_deepseek_or_qwen3_engines` guards the real file.
 #[cfg(test)]
 pub const COMPILED_IN: &str = include_str!("testdata/engines-fixture.json");
 
@@ -784,15 +782,14 @@ mod tests {
     }
 
     #[test]
-    fn the_compiled_in_catalog_parses_and_defaults_to_ds4vision() {
+    fn the_compiled_in_catalog_parses_and_defaults_to_qwen4fast() {
         let mut w = Vec::new();
         let c = parse(COMPILED_IN, Layer::Published, &mut w).expect("compiled-in parses");
         assert!(w.is_empty(), "warnings: {w:?}");
-        assert_eq!(c.default_name(), "ds4vision");
+        assert_eq!(c.default_name(), "qwen4fast");
         for n in [
-            "ds4vision",
-            "ds41",
-            "qwen",
+            "qwen4fast",
+            "qwen4",
             "gemma4-e4b",
             "gemma4-12b",
             "flint",
@@ -801,9 +798,9 @@ mod tests {
         ] {
             assert!(c.get(n).is_some(), "{n} missing");
         }
-        assert!(c.get("ds4vision").unwrap().files.contains_key("mtp"));
-        assert!(!c.get("qwen").unwrap().files.contains_key("mtp"));
-        for n in ["gemma4-e4b", "gemma4-12b"] {
+        assert!(c.get("inkling2").unwrap().files.contains_key("mtp"));
+        assert!(!c.get("qwen4fast").unwrap().files.contains_key("mtp"));
+        for n in ["gemma4-e4b", "gemma4-12b", "qwen4fast", "qwen4"] {
             let e = c.get(n).unwrap();
             assert!(
                 !e.files.contains_key("mtp") && !e.files.contains_key("vision"),
@@ -813,8 +810,8 @@ mod tests {
         let root = std::env::temp_dir().join("plank-gemma-sel");
         let sel = resolve_in(&root, &c, Choice::Named("gemma4-e4b")).unwrap();
         assert_eq!(sel.family.as_deref(), Some("gemma"));
-        let ds = resolve_in(&root, &c, Choice::Named("ds4vision")).unwrap();
-        assert_eq!(ds.family, None);
+        let q4 = resolve_in(&root, &c, Choice::Named("qwen4fast")).unwrap();
+        assert_eq!(q4.family.as_deref(), Some("qwen4"));
     }
 
     #[test]
@@ -852,7 +849,7 @@ mod tests {
             assert_eq!(raw["mtp"]["bytes"], 402_278_560_u64);
             assert!(raw.get("vision").is_none());
         }
-        assert_eq!(cat.default_name(), "ds4vision");
+        assert_eq!(cat.default_name(), "qwen4fast");
     }
 
     #[test]
@@ -863,7 +860,7 @@ mod tests {
 
     #[test]
     fn names_are_lowercase_alnum_and_dash_only() {
-        assert!(valid_name("ds4vision"));
+        assert!(valid_name("qwen4fast"));
         assert!(valid_name("my-engine-2"));
         for bad in ["", "DS4", "a b", "a/b", "a.b", "a_b", "ä"] {
             assert!(!valid_name(bad), "{bad:?} accepted");
@@ -1046,7 +1043,7 @@ mod tests {
     fn to_manifest_carries_version_and_role_keyed_files() {
         let mut w = Vec::new();
         let c = parse(COMPILED_IN, Layer::Published, &mut w).unwrap();
-        let m = c.get("ds4vision").unwrap().to_manifest().unwrap();
+        let m = c.get("inkling2").unwrap().to_manifest().unwrap();
         assert_eq!(m.version, 1);
         assert!(m.files.contains_key("main") && m.files.contains_key("mtp"));
         assert!(!m.files.contains_key("dspark"));
@@ -1077,7 +1074,7 @@ mod tests {
     fn a_default_naming_a_missing_engine_falls_back_to_the_compiled_in_one() {
         let mut w = Vec::new();
         let c = parse(&one_engine(1, "ghost", "a", 1), Layer::Published, &mut w).unwrap();
-        assert_eq!(c.default_name(), "ds4vision");
+        assert_eq!(c.default_name(), "qwen4fast");
     }
 
     #[test]
@@ -1086,7 +1083,7 @@ mod tests {
         let c = parse(COMPILED_IN, Layer::Published, &mut w).unwrap();
         assert_eq!(
             c.names(),
-            "ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen"
+            "flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen4, qwen4fast"
         );
     }
 
@@ -1103,15 +1100,15 @@ mod tests {
         std::fs::write(r.join("engines.local.json"), r#"{"default":"ghost"}"#).unwrap();
         let mut w = Vec::new();
         let c = load_in(&r, &mut w);
-        assert_eq!(c.default_name(), "ds4vision");
+        assert_eq!(c.default_name(), "qwen4fast");
         assert_eq!(
             w,
             vec![
-                "engines: the default `ghost` is not a known engine; using `ds4vision`".to_string()
+                "engines: the default `ghost` is not a known engine; using `qwen4fast`".to_string()
             ]
         );
         let s = resolve_in(&r, &c, Choice::Default).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
+        assert_eq!(s.id, EngineId::new("qwen4fast"));
     }
 
     #[test]
@@ -1128,7 +1125,7 @@ mod tests {
     #[test]
     fn a_valid_default_does_not_warn() {
         let r = root("good-default");
-        std::fs::write(r.join("engines.local.json"), r#"{"default":"qwen"}"#).unwrap();
+        std::fs::write(r.join("engines.local.json"), r#"{"default":"qwen4"}"#).unwrap();
         let mut w = Vec::new();
         let _ = load_in(&r, &mut w);
         assert!(w.is_empty(), "{w:?}");
@@ -1156,12 +1153,12 @@ mod tests {
     fn load_layers_cache_then_local() {
         let r = root("load");
         std::fs::write(r.join("engines.remote.json"), one_engine(99, "a", "a", 1)).unwrap();
-        std::fs::write(r.join("engines.local.json"), r#"{"default":"qwen"}"#).unwrap();
+        std::fs::write(r.join("engines.local.json"), r#"{"default":"qwen4"}"#).unwrap();
         let mut w = Vec::new();
         let c = load_in(&r, &mut w);
         assert!(c.get("a").is_some(), "fetched cache layered");
-        assert!(c.get("ds4vision").is_some(), "compiled-in kept");
-        assert_eq!(c.default_name(), "qwen");
+        assert!(c.get("qwen4fast").is_some(), "compiled-in kept");
+        assert_eq!(c.default_name(), "qwen4");
     }
 
     #[test]
@@ -1187,7 +1184,7 @@ mod tests {
         std::fs::write(r.join("engines.local.json"), "{nope").unwrap();
         let mut w = Vec::new();
         let c = load_in(&r, &mut w);
-        assert_eq!(c.default_name(), "ds4vision");
+        assert_eq!(c.default_name(), "qwen4fast");
         assert_eq!(w.len(), 1);
     }
 
@@ -1213,10 +1210,10 @@ mod tests {
         let r = root("sel-default");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
         let s = resolve_in(&r, &c, Choice::Default).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
-        assert_eq!(s.main, r.join("ds4vision.gguf"));
-        assert_eq!(s.mtp, Some(r.join("ds4vision.mtp.gguf")));
-        assert_eq!(s.vision, Some(r.join("ds4vision.vision.gguf")));
+        assert_eq!(s.id, EngineId::new("qwen4fast"));
+        assert_eq!(s.main, r.join("qwen4fast.gguf"));
+        assert_eq!(s.mtp, None);
+        assert_eq!(s.vision, None);
         assert!(s.managed_main);
     }
 
@@ -1224,8 +1221,8 @@ mod tests {
     fn a_spec_naming_an_engine_selects_it() {
         let r = root("sel-name");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        let s = resolve_in(&r, &c, Choice::Spec("qwen")).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::QWEN));
+        let s = resolve_in(&r, &c, Choice::Spec("qwen4")).unwrap();
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert_eq!(s.mtp, None);
     }
 
@@ -1243,9 +1240,9 @@ mod tests {
     fn a_path_equal_to_a_managed_main_selects_that_engine() {
         let r = root("sel-managed");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        let p = r.join("qwen.gguf");
+        let p = r.join("qwen4.gguf");
         let s = resolve_in(&r, &c, Choice::Spec(p.to_str().unwrap())).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::QWEN));
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert!(s.managed_main);
     }
 
@@ -1254,14 +1251,14 @@ mod tests {
     fn a_symlink_to_a_managed_main_selects_that_engine() {
         let r = root("sel-symlink");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        std::fs::write(r.join("ds4vision.gguf"), "m").unwrap();
-        let link = r.join("elsewhere").join("my-v4.gguf");
+        std::fs::write(r.join("inkling2.gguf"), "m").unwrap();
+        let link = r.join("elsewhere").join("my-inkling.gguf");
         std::fs::create_dir_all(link.parent().unwrap()).unwrap();
-        std::os::unix::fs::symlink(r.join("ds4vision.gguf"), &link).unwrap();
+        std::os::unix::fs::symlink(r.join("inkling2.gguf"), &link).unwrap();
         let s = resolve_in(&r, &c, Choice::Spec(link.to_str().unwrap())).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
-        assert_eq!(s.main, r.join("ds4vision.gguf"));
-        assert_eq!(s.vision, Some(r.join("ds4vision.vision.gguf")));
+        assert_eq!(s.id, EngineId::new("inkling2"));
+        assert_eq!(s.main, r.join("inkling2.gguf"));
+        assert_eq!(s.mtp, Some(r.join("inkling2.mtp.gguf")));
         assert!(s.managed_main);
     }
 
@@ -1269,7 +1266,7 @@ mod tests {
     fn a_path_to_an_unrelated_existing_file_gets_no_companions() {
         let r = root("sel-unrelated");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        std::fs::write(r.join("ds4vision.gguf"), "m").unwrap();
+        std::fs::write(r.join("qwen4fast.gguf"), "m").unwrap();
         let other = r.join("other.gguf");
         std::fs::write(&other, "o").unwrap();
         let s = resolve_in(&r, &c, Choice::Spec(other.to_str().unwrap())).unwrap();
@@ -1294,14 +1291,13 @@ mod tests {
     fn a_delta_on_a_managed_main_inherits_its_companions_but_not_management() {
         let r = root("inherit-managed");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        let base = r.join("ds4vision.gguf");
+        let base = r.join("inkling2.gguf");
         std::fs::write(&base, "m").unwrap();
         let clone = r.join("models/patched/x.gguf");
         let s = inherit_companions_in(&r, &c, &base, clone_selection(clone.clone()));
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
+        assert_eq!(s.id, EngineId::new("inkling2"));
         assert_eq!(s.main, clone, "the patched clone stays the main");
-        assert_eq!(s.mtp, Some(r.join("ds4vision.mtp.gguf")));
-        assert_eq!(s.vision, Some(r.join("ds4vision.vision.gguf")));
+        assert_eq!(s.mtp, Some(r.join("inkling2.mtp.gguf")));
         assert!(!s.managed_main, "the clone is never upgraded or downloaded");
     }
 
@@ -1310,12 +1306,12 @@ mod tests {
     fn a_delta_on_a_symlinked_base_still_inherits() {
         let r = root("inherit-symlink");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        std::fs::write(r.join("ds4vision.gguf"), "m").unwrap();
+        std::fs::write(r.join("inkling2.gguf"), "m").unwrap();
         std::fs::create_dir_all(r.join("models")).unwrap();
-        let base = r.join("models/ds4vision.gguf");
-        std::os::unix::fs::symlink(r.join("ds4vision.gguf"), &base).unwrap();
+        let base = r.join("models/inkling2.gguf");
+        std::os::unix::fs::symlink(r.join("inkling2.gguf"), &base).unwrap();
         let s = inherit_companions_in(&r, &c, &base, clone_selection(r.join("clone.gguf")));
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
+        assert_eq!(s.id, EngineId::new("inkling2"));
         assert!(!s.managed_main);
     }
 
@@ -1323,7 +1319,7 @@ mod tests {
     fn a_delta_on_an_unmanaged_base_is_unchanged() {
         let r = root("inherit-unmanaged");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        std::fs::write(r.join("ds4vision.gguf"), "m").unwrap();
+        std::fs::write(r.join("qwen4fast.gguf"), "m").unwrap();
         let base = r.join("somebody-elses.gguf");
         std::fs::write(&base, "b").unwrap();
         let sel = clone_selection(r.join("clone.gguf"));
@@ -1337,7 +1333,7 @@ mod tests {
         let e = resolve_in(&r, &c, Choice::Spec("nope")).unwrap_err();
         assert_eq!(
             e,
-            "no engine or file named `nope`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen"
+            "no engine or file named `nope`; known engines: flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen4, qwen4fast"
         );
     }
 
@@ -1345,17 +1341,22 @@ mod tests {
     fn a_named_choice_must_be_an_engine() {
         let r = root("sel-named");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        assert!(resolve_in(&r, &c, Choice::Named("ds41")).is_ok());
+        assert!(resolve_in(&r, &c, Choice::Named("qwen4")).is_ok());
         assert_eq!(
             resolve_in(&r, &c, Choice::Named("x.gguf")).unwrap_err(),
-            "unknown engine `x.gguf`; known engines: ds41, ds4vision, flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen"
+            "unknown engine `x.gguf`; known engines: flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen4, qwen4fast"
         );
     }
 
     #[test]
     fn the_old_ds4_main_path_selects_ds4vision_with_a_note() {
         let r = root("sel-legacy-ds4");
-        let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
+        let text = format!(
+            r#"{{"version":1,"default":"ds4vision","engines":{{"ds4vision":{{"version":1,"main":{m},"mtp":{t}}}}}}}"#,
+            m = entry_json("m.gguf"),
+            t = entry_json("t.gguf"),
+        );
+        let c = parse(&text, Layer::Published, &mut Vec::new()).unwrap();
         let p = r.join("ds4flash.gguf");
         let (s, note) = resolve_with_note_in(&r, &c, Choice::Spec(p.to_str().unwrap())).unwrap();
         assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
@@ -1371,7 +1372,12 @@ mod tests {
     #[test]
     fn the_old_ds41_main_path_selects_ds41_with_a_note() {
         let r = root("sel-legacy-ds41");
-        let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
+        let c = parse(
+            &one_engine(1, "ds41", "ds41", 1),
+            Layer::Published,
+            &mut Vec::new(),
+        )
+        .unwrap();
         let p = r.join("ds41flash.gguf");
         let (s, note) = resolve_with_note_in(&r, &c, Choice::Spec(p.to_str().unwrap())).unwrap();
         assert_eq!(s.id, Some(crate::manifest::EngineId::DS41));
@@ -1396,7 +1402,11 @@ mod tests {
     fn plain_choices_carry_no_note() {
         let r = root("sel-no-note");
         let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
-        for choice in [Choice::Default, Choice::Spec("qwen"), Choice::Named("ds41")] {
+        for choice in [
+            Choice::Default,
+            Choice::Spec("qwen4"),
+            Choice::Named("qwen4fast"),
+        ] {
             assert!(resolve_with_note_in(&r, &c, choice).unwrap().1.is_none());
         }
     }
@@ -1415,7 +1425,7 @@ mod tests {
 
     const HAL: Option<Recommendation<'static>> = Some(Recommendation {
         profile: "HAL",
-        engine: "qwen",
+        engine: "inkling2",
         steering: None,
     });
 
@@ -1426,47 +1436,47 @@ mod tests {
     #[test]
     fn the_command_line_beats_a_recommendation_that_is_installed() {
         let r = root("rec-cli");
-        std::fs::write(r.join("qwen.gguf"), "q").unwrap();
+        std::fs::write(r.join("inkling2.gguf"), "q").unwrap();
         let (s, notes) = choose_with_recommendation_in(
             &r,
             &compiled(),
-            Some(Choice::Named("ds41")),
+            Some(Choice::Named("qwen4")),
             HAL,
             Choice::Default,
         )
         .unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS41));
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert!(notes.is_empty(), "{notes:?}");
     }
 
     #[test]
     fn an_installed_recommendation_beats_the_settings_model() {
         let r = root("rec-used");
-        std::fs::write(r.join("qwen.gguf"), "q").unwrap();
-        std::fs::write(r.join("qwen.vision.gguf"), "v").unwrap();
+        std::fs::write(r.join("inkling2.gguf"), "q").unwrap();
+        std::fs::write(r.join("inkling2.mtp.gguf"), "m").unwrap();
         let (s, notes) =
-            choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Spec("ds41"))
+            choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Spec("qwen4"))
                 .unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::QWEN));
-        assert_eq!(s.main, r.join("qwen.gguf"));
-        assert_eq!(notes, ["using qwen, recommended by profile HAL"]);
+        assert_eq!(s.id, EngineId::new("inkling2"));
+        assert_eq!(s.main, r.join("inkling2.gguf"));
+        assert_eq!(notes, ["using inkling2, recommended by profile HAL"]);
         assert!(!notes[0].warning, "an honoured recommendation is not");
     }
 
     #[test]
     fn a_recommendation_with_a_missing_companion_falls_to_the_settings_model() {
         let r = root("rec-missing-companion");
-        // Main is on disk, but the declared vision companion is not: the
+        // Main is on disk, but the declared mtp companion is not: the
         // recommendation must not count as locally available, or picking it
         // would lead straight into a download prompt.
-        std::fs::write(r.join("qwen.gguf"), "q").unwrap();
+        std::fs::write(r.join("inkling2.gguf"), "q").unwrap();
         let (s, notes) =
-            choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Spec("ds41"))
+            choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Spec("qwen4"))
                 .unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS41));
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert_eq!(
             notes,
-            ["profile HAL recommends qwen, which is not installed; using ds41"]
+            ["profile HAL recommends inkling2, which is not installed; using qwen4"]
         );
         assert!(notes[0].warning);
     }
@@ -1475,15 +1485,15 @@ mod tests {
     fn a_recommendation_whose_file_is_missing_falls_to_the_settings_model() {
         let r = root("rec-missing");
         let (s, notes) =
-            choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Spec("ds41"))
+            choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Spec("qwen4"))
                 .unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS41));
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert_eq!(
             notes,
-            ["profile HAL recommends qwen, which is not installed; using ds41"]
+            ["profile HAL recommends inkling2, which is not installed; using qwen4"]
         );
         assert!(
-            !r.join("qwen.gguf").exists(),
+            !r.join("inkling2.gguf").exists(),
             "a recommendation never downloads"
         );
     }
@@ -1492,22 +1502,18 @@ mod tests {
     fn a_missing_recommendation_without_settings_falls_to_the_local_default() {
         let r = root("rec-local-default");
         let over = parse(
-            r#"{"default":"ds41","engines":{}}"#,
+            r#"{"default":"qwen4","engines":{}}"#,
             Layer::Local,
             &mut Vec::new(),
         )
         .unwrap();
         let c = layer(compiled(), over);
         let (s, notes) = choose_with_recommendation_in(&r, &c, None, HAL, Choice::Default).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS41));
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert_eq!(notes.len(), 1, "{notes:?}");
         let (s, _) =
             choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Default).unwrap();
-        assert_eq!(
-            s.id,
-            Some(crate::manifest::EngineId::DS4VISION),
-            "then the catalog default"
-        );
+        assert_eq!(s.id, EngineId::new("qwen4fast"), "then the catalog default");
     }
 
     #[test]
@@ -1528,10 +1534,10 @@ mod tests {
             steering: None,
         });
         let (s, notes) = choose_with_recommendation_in(&r, &c, None, rec, Choice::Default).unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
+        assert_eq!(s.id, EngineId::new("qwen4fast"));
         assert_eq!(
             notes,
-            ["profile EAP recommends mine, which is not installed; using ds4vision"]
+            ["profile EAP recommends mine, which is not installed; using qwen4fast"]
         );
         std::fs::create_dir_all(main.parent().unwrap()).unwrap();
         std::fs::write(&main, "m").unwrap();
@@ -1546,7 +1552,7 @@ mod tests {
         let err = choose_with_recommendation_in(&r, &compiled(), None, HAL, Choice::Named("nope"))
             .unwrap_err();
         assert!(
-            err.contains("profile HAL recommends qwen, which is not installed"),
+            err.contains("profile HAL recommends inkling2, which is not installed"),
             "{err}"
         );
     }
@@ -1560,9 +1566,9 @@ mod tests {
             steering: None,
         });
         let (s, notes) =
-            choose_with_recommendation_in(&r, &compiled(), None, rec, Choice::Spec("qwen"))
+            choose_with_recommendation_in(&r, &compiled(), None, rec, Choice::Spec("qwen4"))
                 .unwrap();
-        assert_eq!(s.id, Some(crate::manifest::EngineId::QWEN));
+        assert_eq!(s.id, EngineId::new("qwen4"));
         assert_eq!(
             notes,
             ["profile HAL recommends foo, which is not an engine; ignoring it"]
@@ -1577,7 +1583,11 @@ mod tests {
     fn no_recommendation_resolves_exactly_as_before() {
         let r = root("rec-none");
         let c = compiled();
-        for choice in [Choice::Default, Choice::Spec("qwen"), Choice::Named("ds41")] {
+        for choice in [
+            Choice::Default,
+            Choice::Spec("qwen4"),
+            Choice::Named("qwen4fast"),
+        ] {
             let (s, notes) = choose_with_recommendation_in(&r, &c, None, None, choice).unwrap();
             assert_eq!(s, resolve_in(&r, &c, choice).unwrap());
             assert!(notes.is_empty());

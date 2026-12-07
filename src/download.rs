@@ -2727,28 +2727,25 @@ mod tests {
     #[test]
     fn role_offer_reads_url_and_bytes_from_the_catalog() {
         let root = std::env::temp_dir().join(format!("plank-offer-{}", std::process::id()));
-        let sel = sel_for(&root, "qwen");
-        let (url, bytes) = role_offer_in(&catalog(), &sel, "vision").unwrap();
-        assert!(url.ends_with("mmproj-Qwen3.8-Flash-Next-Q8_0.gguf"));
-        assert_eq!(bytes, Some(616_703_104));
-        assert!(role_offer_in(&catalog(), &sel, "mtp").is_none());
+        let sel = sel_for(&root, "inkling2");
+        let (url, bytes) = role_offer_in(&catalog(), &sel, "mtp").unwrap();
+        assert!(url.ends_with("dspark-Inkling-2-Mini-Q8_0.gguf"));
+        assert_eq!(bytes, Some(402_278_560));
+        assert!(role_offer_in(&catalog(), &sel, "vision").is_none());
         let bare = sel_for(&root, "/elsewhere/x.gguf");
-        assert!(role_offer_in(&catalog(), &bare, "vision").is_none());
+        assert!(role_offer_in(&catalog(), &bare, "mtp").is_none());
     }
 
     /// The `DSpark` drafter sits beside the main model and comes from the
-    /// vision-experimental repository, as the engine's own catalog entry says.
+    /// catalog entry's `mtp` role.
     #[test]
-    fn the_ds4vision_mtp_companion_is_the_vision_exp_support_gguf() {
+    fn the_inkling2_mtp_companion_is_the_dspark_gguf() {
         let root = std::env::temp_dir().join(format!("plank-comp4-{}", std::process::id()));
-        let sel = sel_for(&root, "ds4vision");
-        let mtp = sel
-            .mtp
-            .clone()
-            .expect("ds4vision declares an mtp companion");
+        let sel = sel_for(&root, "inkling2");
+        let mtp = sel.mtp.clone().expect("inkling2 declares an mtp companion");
         assert_eq!(mtp.parent(), sel.main.parent());
         let (url, _) = role_offer_in(&catalog(), &sel, "mtp").expect("published");
-        assert!(url.contains("Vision-Exp-DSpark-support"), "{url}");
+        assert!(url.contains("dspark-Inkling-2-Mini-Q8_0"), "{url}");
     }
 
     /// An existing V4 install sees no change at all from the fresh-install
@@ -2902,8 +2899,8 @@ mod tests {
     #[test]
     fn ensure_model_in_a_missing_managed_main_errors_without_downloading() {
         let root = crate::downloader::tests::tempdir();
-        let sel = sel_for(&root, "qwen");
-        assert!(sel.managed_main, "qwen's main is catalog-managed");
+        let sel = sel_for(&root, "qwen4fast");
+        assert!(sel.managed_main, "qwen4fast's main is catalog-managed");
         assert!(!sel.main.exists());
         let err = ensure_model_in(&catalog(), &sel, false)
             .expect_err("no terminal to prompt on, so this must be an error");
@@ -2943,22 +2940,22 @@ mod tests {
     // prompt and transfer) reads real stdin and is not covered here.
 
     /// The first-run offer is the selected engine's own `main`, with the size
-    /// its catalog entry publishes: the V4 engine offers the V4 file, the
-    /// V4.1 engine the V4.1 one.
+    /// its catalog entry publishes: `qwen4fast` offers the Q4K file, `qwen4`
+    /// the Q8 file.
     #[test]
     fn the_first_run_offer_is_the_selected_engines_main() {
         let root = crate::downloader::tests::tempdir();
-        let v4 = sel_for(&root, "ds4vision");
-        assert!(v4.managed_main, "the engine's own main path is managed");
-        let (url, bytes) = main_offer_with(&v4, || role_offer_in(&catalog(), &v4, "main"))
-            .expect("v4 main is offered");
-        assert!(url.contains("DeepSeek-V4-Flash-Vision-Exp"), "{url}");
-        assert_eq!(bytes, Some(86_720_111_776));
-        let v41 = sel_for(&root, "ds41");
-        let (url, bytes) = main_offer_with(&v41, || role_offer_in(&catalog(), &v41, "main"))
-            .expect("v41 main is offered");
-        assert!(url.contains("DeepSeek-V4.1-Flash-Q2"), "{url}");
-        assert_eq!(bytes, Some(365_713_686_528));
+        let q4 = sel_for(&root, "qwen4fast");
+        assert!(q4.managed_main, "the engine's own main path is managed");
+        let (url, bytes) = main_offer_with(&q4, || role_offer_in(&catalog(), &q4, "main"))
+            .expect("qwen4fast main is offered");
+        assert!(url.contains("Qwen4-35B-A3B-qwen4exp-Q4K"), "{url}");
+        assert_eq!(bytes, Some(63_017_779_200));
+        let q8 = sel_for(&root, "qwen4");
+        let (url, bytes) = main_offer_with(&q8, || role_offer_in(&catalog(), &q8, "main"))
+            .expect("qwen4 main is offered");
+        assert!(url.contains("Qwen4-35B-A3B-qwen4exp-Q8_0"), "{url}");
+        assert_eq!(bytes, Some(79_526_559_744));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3197,15 +3194,15 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         let bare = sel_for(&root, "/some/custom/model.gguf");
         assert_eq!(managed_id(&bare), None, "a bare path is never checked");
-        let mut unmanaged = sel_for(&root, "ds4vision");
+        let mut unmanaged = sel_for(&root, "qwen4fast");
         unmanaged.managed_main = false;
         assert_eq!(
             managed_id(&unmanaged),
             None,
             "a path-only engine is not checked"
         );
-        let managed = sel_for(&root, "ds4vision");
-        assert_eq!(managed_id(&managed), Some(EngineId::DS4VISION));
+        let managed = sel_for(&root, "qwen4fast");
+        assert_eq!(managed_id(&managed), EngineId::new("qwen4fast"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3243,7 +3240,7 @@ mod tests {
     /// A selection a `.ggd` delta inherited from its managed base: the
     /// engine's `id` and companions, but an unmanaged patched clone as main.
     fn inheriting_selection(root: &Path) -> crate::engines::Selection {
-        let base = root.join("ds4vision.gguf");
+        let base = root.join("inkling2.gguf");
         std::fs::create_dir_all(root).expect("root");
         std::fs::write(&base, b"m").expect("base");
         let clone = crate::engines::Selection {
@@ -3258,7 +3255,7 @@ mod tests {
         let sel = crate::engines::inherit_companions_in(root, &catalog(), &base, clone);
         assert_eq!(
             sel.id,
-            Some(EngineId::DS4VISION),
+            EngineId::new("inkling2"),
             "inherits the base engine"
         );
         assert!(!sel.managed_main);
@@ -3298,7 +3295,6 @@ mod tests {
             .expect_err("even on a terminal the clone is never downloaded");
         assert!(err.contains("no model at"), "{err}");
         assert!(role_offer_in(&catalog(), &sel, "mtp").is_some());
-        assert!(role_offer_in(&catalog(), &sel, "vision").is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
 

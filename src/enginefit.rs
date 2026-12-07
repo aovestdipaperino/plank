@@ -610,10 +610,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     const CATALOG: &str = r#"{
-      "version": 2, "default": "ds4vision",
+      "version": 3, "default": "qwen4fast",
       "engines": {
-        "ds4vision": {"version": 1, "notes": "DeepSeek V4.1 Flash", "family": "ds41",
-          "main": {"name": "m.gguf", "url": "https://h/m", "bytes": 86000000000, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+        "qwen4fast": {"version": 1, "notes": "Qwen4-35B-A3B (Q4_K)", "family": "qwen4", "kvBytesPerToken": 26240,
+          "main": {"name": "m.gguf", "url": "https://h/m", "bytes": 63000000000, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
           "mtp": {"name": "t.gguf", "url": "https://h/t", "bytes": 6000000000, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}},
         "gemma4-e4b": {"version": 1, "notes": "Gemma 4 E4B", "family": "gemma",
           "main": {"name": "g.gguf", "url": "https://h/g", "bytes": 4977171584, "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
@@ -1188,9 +1188,9 @@ mod tests {
             &no_staged,
         );
         assert_eq!(
-            row(&rows, "ds4vision").fit,
+            row(&rows, "qwen4fast").fit,
             Fit::Download {
-                bytes: Some(92_000_000_000)
+                bytes: Some(69_000_000_000)
             }
         );
         assert_eq!(
@@ -1202,10 +1202,10 @@ mod tests {
         assert_eq!(row(&rows, "gemma4-e4b").notes, "Gemma 4 E4B");
     }
 
-    /// `DeepSeek` V4.1 runs on the Rust engine, which streams its experts
-    /// through a RAM-sized cache: no 96 GB floor any more.
+    /// Qwen4 `Q4_K` fits comfortably on a 64 GiB machine because the 38.15 GiB
+    /// n-gram PLE table stays on disk.
     #[test]
-    fn deepseek_v41_has_no_ram_floor() {
+    fn qwen4fast_fits_in_64_gib_ram() {
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
@@ -1214,7 +1214,7 @@ mod tests {
             None,
             &no_staged,
         );
-        assert!(row(&rows, "ds4vision").selectable());
+        assert!(row(&rows, "qwen4fast").selectable());
         assert!(row(&rows, "gemma4-e4b").selectable());
     }
 
@@ -1328,9 +1328,9 @@ mod tests {
             &no_staged,
         );
         assert_eq!(
-            row(&rows, "ds4vision").fit,
+            row(&rows, "qwen4fast").fit,
             Fit::Disabled {
-                reason: "needs 94 GB free disk (have 53 GB)".into()
+                reason: "needs 71 GB free disk (have 53 GB)".into()
             }
         );
         assert!(row(&rows, "gemma4-e4b").selectable());
@@ -1346,7 +1346,7 @@ mod tests {
             None,
             &no_staged,
         );
-        assert_eq!(row(&rows, "ds4vision").fit, Fit::Installed);
+        assert_eq!(row(&rows, "qwen4fast").fit, Fit::Installed);
     }
 
     #[test]
@@ -1354,7 +1354,7 @@ mod tests {
         // A missing companion does not make the engine a download; reading
         // it as one would make the helper re-fetch the whole main into
         // staging.
-        let main = PathBuf::from("/r/ds4vision.gguf");
+        let main = PathBuf::from("/r/qwen4fast.gguf");
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
@@ -1363,12 +1363,12 @@ mod tests {
             None,
             &no_staged,
         );
-        assert_eq!(row(&rows, "ds4vision").fit, Fit::Installed);
+        assert_eq!(row(&rows, "qwen4fast").fit, Fit::Installed);
     }
 
     #[test]
     fn only_missing_roles_count_towards_the_download() {
-        let mtp = PathBuf::from("/r/ds4vision.mtp.gguf");
+        let mtp = PathBuf::from("/r/qwen4fast.mtp.gguf");
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
@@ -1378,9 +1378,9 @@ mod tests {
             &no_staged,
         );
         assert_eq!(
-            row(&rows, "ds4vision").fit,
+            row(&rows, "qwen4fast").fit,
             Fit::Download {
-                bytes: Some(86_000_000_000)
+                bytes: Some(63_000_000_000)
             }
         );
     }
@@ -1416,17 +1416,17 @@ mod tests {
     fn an_engine_this_build_cannot_run_is_disabled_first() {
         let mut m = machine(Some(16), Some(500));
         m.caps = BuildCaps {
-            ds41: false,
+            ds41: true,
             gemma: true,
             flint: true,
             inkling: true,
-            qwen4: true,
+            qwen4: false,
         };
         let rows = evaluate(Path::new("/r"), &catalog(), &m, &none, None, &no_staged);
         assert_eq!(
-            row(&rows, "ds4vision").fit,
+            row(&rows, "qwen4fast").fit,
             Fit::Disabled {
-                reason: "built without ds4-rust".into()
+                reason: "built without qwen4".into()
             }
         );
     }
@@ -1470,14 +1470,14 @@ mod tests {
             &catalog(),
             &machine(Some(128), Some(50)),
             &none,
-            Some(("ds4vision", 43)),
+            Some(("qwen4fast", 43)),
             &no_staged,
         );
         assert_eq!(
-            row(&rows, "ds4vision").fit,
+            row(&rows, "qwen4fast").fit,
             Fit::Downloading { percent: 43 }
         );
-        assert!(row(&rows, "ds4vision").selectable());
+        assert!(row(&rows, "qwen4fast").selectable());
         // Every other engine is evaluated as before.
         assert_eq!(
             row(&rows, "gemma4-e4b").fit,
@@ -1490,19 +1490,19 @@ mod tests {
     #[test]
     fn a_download_does_not_override_the_build_or_ram_rules() {
         let mut m = machine(Some(128), Some(500));
-        m.caps.ds41 = false;
+        m.caps.qwen4 = false;
         let rows = evaluate(
             Path::new("/r"),
             &catalog(),
             &m,
             &none,
-            Some(("ds4vision", 43)),
+            Some(("qwen4fast", 43)),
             &no_staged,
         );
         assert_eq!(
-            row(&rows, "ds4vision").fit,
+            row(&rows, "qwen4fast").fit,
             Fit::Disabled {
-                reason: "built without ds4-rust".into()
+                reason: "built without qwen4".into()
             }
         );
         let rows = evaluate(
@@ -1518,7 +1518,7 @@ mod tests {
 
     #[test]
     fn a_staged_engine_reads_ready_to_install_and_skips_the_disk_rule() {
-        // 50 GB free fails the disk rule for ds4vision, but its whole set is
+        // 50 GB free fails the disk rule for qwen4fast, but its whole set is
         // already staged on disk: installing it needs no more space.
         let rows = evaluate(
             Path::new("/r"),
@@ -1526,10 +1526,10 @@ mod tests {
             &machine(Some(128), Some(50)),
             &none,
             None,
-            &|n| n == "ds4vision",
+            &|n| n == "qwen4fast",
         );
-        assert_eq!(row(&rows, "ds4vision").fit, Fit::Staged);
-        assert!(row(&rows, "ds4vision").selectable());
+        assert_eq!(row(&rows, "qwen4fast").fit, Fit::Staged);
+        assert!(row(&rows, "qwen4fast").selectable());
         assert_eq!(
             row(&rows, "gemma4-e4b").fit,
             Fit::Download {

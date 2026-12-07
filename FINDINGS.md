@@ -4975,3 +4975,44 @@ Directional steering for Qwen4-35B-A3B (`qwen4exp`) is implemented in
       shared unsteered Tier 1+2+hooks checkpoints, armed steering for user turn,
       output changed vs both unsteered and `from all`, 4.5 s wall.
 
+## Qwen4 default catalog entries (M6, Open Decision 7.1)
+
+`Layer::Published` (`engines.json`) refuses local `path` entries and requires
+HTTPS `url` fields. Until `Qwen4-35B-A3B-qwen4exp-Q4K.gguf` and
+`Qwen4-35B-A3B-qwen4exp-Q8_0.gguf` have public download URLs, `engines.json`
+stays at `"version": 2`, `"default": "gemma4-e4b"`, and the local machine uses
+`~/.plank/engines.local.json` with `"default": "qwen4fast"`.
+
+Once hosting URLs exist, bump `engines.json` to `"version": 3`, set
+`"default": "qwen4fast"`, and add these two entries:
+
+```json
+"qwen4fast": {
+  "version": 1,
+  "released": "YYYY-MM-DD",
+  "notes": "Qwen4-35B-A3B (Q4_K experts); runs on the native Rust engine",
+  "family": "qwen4",
+  "kvBytesPerToken": 26240,
+  "main": {
+    "name": "Qwen4-35B-A3B-qwen4exp-Q4K.gguf",
+    "url": "https://<HOST>/Qwen4-35B-A3B-qwen4exp-Q4K.gguf",
+    "bytes": 63017779200,
+    "sha256": "08c681c782ed49766a8963d2d910ce25e9302cc6461e15d44aeb0852f232c81b"
+  }
+},
+"qwen4": {
+  "version": 1,
+  "released": "YYYY-MM-DD",
+  "notes": "Qwen4-35B-A3B (Q8_0 experts); runs on the native Rust engine",
+  "family": "qwen4",
+  "kvBytesPerToken": 26240,
+  "main": {
+    "name": "Qwen4-35B-A3B-qwen4exp-Q8_0.gguf",
+    "url": "https://<HOST>/Qwen4-35B-A3B-qwen4exp-Q8_0.gguf",
+    "bytes": 79526559744,
+    "sha256": "75e3cd8f3fca448378ab464ba89344fc7be3a983318f9c26b16fc39fdf6a7a7e"
+  }
+}
+```
+
+
