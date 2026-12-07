@@ -308,7 +308,7 @@ loop — with piped stdin there is no live input to multiplex.
 
 - `goal.rs` — `/goal` autonomous loop: iteration state, adjudication prompt, and verdict parsing. Pure logic; `ui.rs` drives it from both front ends.
 
-### Engine abstraction (`engine.rs`, `ds4rustengine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`, `snapshot.rs`)
+### Engine abstraction (`engine.rs` in `crates/engine-api`, `crates/native-engine` (`nativeengine.rs`, `gemmaengine.rs`, `flintengine.rs`, `inklingengine.rs`, `qwen4engine.rs`), `snapshot.rs`)
 - `engine.rs` — the `Engine` trait (`generate` over `Prompt::{Flat, Structured}`,
   `warm_reset`/`warm_append`/`warm_sync`, `get_kv`/`set_kv`, `count_tokens`,
   `ctx_size`, plus `generate_aside` /
@@ -332,7 +332,7 @@ loop — with piped stdin there is no live input to multiplex.
   Supports directional steering (`Engine::supports_steering() == true`,
   `--dir-steering*`, `/steer`, v2 snapshot trailer carrying the steering
   variant).
-- `nativeengine.rs` — `NativeEngine<F: NativeFamily>`, the one `Engine`
+- `nativeengine.rs` (in `crates/native-engine`, re-exported as `plank::nativeengine`; the Gemma and Flint families below live there too) — `NativeEngine<F: NativeFamily>`, the one `Engine`
   implementation for models that run in native Rust. The live session is a
   `NativeSession` (a trait: `Qwen4Session` for Qwen4, gemma-engine's `Session`
   for Gemma and Flint, the Inkling engine's `OwnedSession` behind
@@ -347,7 +347,7 @@ loop — with piped stdin there is no live input to multiplex.
   counts as exact (`truncates_exactly`) and what closes a cut-short reply
   (`reply_closing`).
   `make_local_engine` routes a Gemma or Flint model here under either cfg.
-- `gemmaengine.rs` — `GemmaFamily` and `GemmaEngine`
+- `gemmaengine.rs` (`crates/native-engine/src/gemmaengine.rs`) — `GemmaFamily` and `GemmaEngine`
   (`NativeEngine<GemmaFamily>`), Gemma 4 behind `Engine` (feature `gemma`,
   default on). It needs no macOS. It
   keeps the ds4 engine's transcript discipline: the leading sections that
@@ -370,7 +370,7 @@ loop — with piped stdin there is no live input to multiplex.
   sliding layers. `session.rs` holds the live session, with chunked prefill
   and truncate. `sample.rs` is the sampler. `tests/reference.rs` checks the
   forward pass against llama.cpp; it is opt-in through `PLANK_GEMMA_GGUF`.
-- `flintengine.rs` — `FlintFamily` and `FlintEngine`
+- `flintengine.rs` (`crates/native-engine/src/flintengine.rs`) — `FlintFamily` and `FlintEngine`
   (`NativeEngine<FlintFamily>`), Flint behind `Engine` (feature `flint`,
   default on). It renders with `flint_engine::template`, turns the tools
   block that the system text carries between the `sysprompt::FLINT_TOOLS_OPEN`
@@ -379,7 +379,16 @@ loop — with piped stdin there is no live input to multiplex.
   stays within 2 GiB (`chunk_for`), and refuses a file larger than the Metal
   device's `maxBufferLength`. The format, the decisions behind it and the v1
   limits are in `docs/FLINT.md`.
-- `inklingengine.rs`: `InklingFamily` and `InklingSession` (feature
+- Engine plugin crates — `crates/engine-api` (the `Engine` seam and the
+  small shared types), `crates/engine-protocol` (frames and messages),
+  `crates/engine-host` (`serve` any `Engine` on stdio), `crates/engine-client`
+  (`PluginEngine`, re-exported as `plank::pluginengine`) and
+  `crates/flint-plugin` (a standalone Flint host binary that links neither
+  the root crate nor the C engine). Opt-in only: `PLANK_ENGINE_HOST=1` runs a
+  Gemma model in a `plank --engine-host` child and
+  `PLANK_FLINT_PLUGIN=<path>` runs Flint in that binary; see
+  `docs/ENGINE-PLUGINS.md`.
+- `crates/native-engine/src/inklingengine.rs`: `InklingFamily` and `InklingSession` (feature
   `inkling`, default on; the engine itself is macOS only). `InklingSession`
   puts one `crates/inkling-engine` `OwnedSession` behind `NativeSession`:
   its K/V is allocated at open, its truncation replays up to 64 tokens (within
@@ -389,10 +398,11 @@ loop — with piped stdin there is no live input to multiplex.
   messages, turns the tools fence into one `tool_declare` message, translates
   the reply's blocks (thinking to `<think>`, a tool block to Flint's text
   stanza) and sizes the window by RAM (`default_window`, at most 32,768; the
-  budget is `inklingbudget.rs`, shared with the engine menu). Both are
+  budget is `crates/native-engine/src/inklingbudget.rs`, shared with the engine menu; the root's `src/inklingbudget.rs` re-exports it and keeps `prompt_problem`). Both are
   generic over an `InklingSeq` trait so a scripted fake runs the whole adapter
   in `cargo test --lib`. `kv_truncates_exactly` is true by default and
   `PLANK_INKLING_EXACT=0` makes it false. Details in `docs/INKLING.md`.
+  The engine's one hook into the root is `inklingengine::set_interrupt_poll`, which `interrupt::install` registers so a truncation replay can stop on Ctrl-C; the real tools prompt is pinned in `crates/native-engine/tests/fixtures/inkling_tools_prompt.txt`, which `tests/inkling_engine_root.rs` checks against `sysprompt` (regenerate with `PLANK_REGEN_FIXTURES=1`).
 - `crates/inkling-engine`: the native-Rust Inkling-2-Mini inference crate:
   GGUF loading for both layouts, a scalar reference, the Metal forward pass
   and decode graph, and `api::OwnedSession`, a session that keeps its model
@@ -409,7 +419,19 @@ loop — with piped stdin there is no live input to multiplex.
   `tests/reference_model.rs` checks the tokenizer and the forward pass
   against llama.cpp and an f64 NumPy oracle; it is opt-in through
   `PLANK_FLINT_GGUF`.
-- `snapshot.rs` — the safe KV snapshot primitive: `SessionSnapshot`
+- `crates/ds4-engine`: a leaf crate holding the ds4 C-engine wrapper
+  (`ds4engine.rs`, `Ds4Model`/`Ds4Session`/`Ds4Engine`) with the pieces only it
+  uses: `snapshot.rs`, the slice scheduler `slice.rs`, the `cbuf.rs` C-buffer
+  helper and, on unix, the `ds4chatter.rs` stderr filter. It depends on
+  `engine-api`, `trace-stream` and `local-inference-engine` and never on the
+  `plank` package (`tests/dependency_guard.rs` enforces it). The root
+  re-exports `ds4engine` under `#[cfg(ds4_engine)]`, so `plank::ds4engine::*`
+  paths are unchanged; the crate's own `build.rs` derives the same cfg from
+  `DEP_DS4CORE_ENGINE`. The root's remaining engine-side facilities
+  (system-prompt access, pressure and interrupt call-outs) reach the crate
+  through `engine_api::hooks`. `host.rs` (`EngineHost`) and `ds4web.rs` stay in
+  the root.
+- `crates/ds4-engine/src/snapshot.rs` — the safe KV snapshot primitive: `SessionSnapshot`
   (`capture`/`restore`/`as_bytes`/`restore_bytes`) over the FFI, plus an
   unconditional-restore `RestoreOnDrop` guard. Shared by `generate_aside`,
   `/checkpoint`, and per-session KV payloads.
@@ -550,13 +572,8 @@ Model text is fed byte-by-byte through a pipeline:
    inside `<think>` blocks), suppresses raw markup, and emits human-friendly
    tool banners. It routes output to a `RenderSink` (visible, thinking, and
    red-styled error banners; raw DSML never reaches the screen, even on parse
-   failure). A DSML stanza opened inside `<think>` is discarded with a
-   `[tool call ignored: ...]` notice exactly as the C does, and the model is
-   told *why* on the next message: the pass reports
-   `sysprompt::IN_THINK_PROHIBITION` — the same placement rule the tools prompt
-   gave it — rather than the parser's verdict on the stanza it threw away.
-   Turning on `engine.thinkingToolCalls` (off by default, editable in
-   `/config`) instead dispatches it as an ordinary tool call.
+   failure). A DSML stanza opened inside `<think>` is dispatched as an
+   ordinary tool call once it reaches its stop token.
 2. `render.rs` (stdout path) turns that into ANSI: markdown, syntax
    highlighting, and gray thinking text.
 3. `dsml.rs` is the strict parser that turns a completed stanza into executable
@@ -1009,7 +1026,7 @@ re-prefilling, rather than only a clean `/save`.
 `/save` also snapshots the live engine KV to a sidecar next to the transcript
 (`~/.plank/kvcache/<sha>.payload`). The raw KV bytes come from the shared
 `Engine::snapshot_kv` / `restore_kv` primitive (the same one `/checkpoint`
-uses, wrapping `SessionSnapshot::as_bytes` / `restore_bytes` in `snapshot.rs`);
+uses, wrapping `SessionSnapshot::as_bytes` / `restore_bytes` in `crates/ds4-engine/src/snapshot.rs`);
 `snapshot_kv` returns `None` on the echo stub, so no payload is written there.
 The payload sidecar and fingerprint staleness check live one layer up, in the
 `Agent` (`save_session_payload` / `load_session_payload` in `ui.rs`, backed by

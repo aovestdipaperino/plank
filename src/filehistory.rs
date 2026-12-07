@@ -1057,6 +1057,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_symlink_is_not_followed_on_restore() {
         let s = Scratch::new("symlink");
         let f = s.work().join("a.txt");
@@ -1074,6 +1075,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn the_executable_bit_survives_a_round_trip() {
         use std::os::unix::fs::PermissionsExt as _;
         let s = Scratch::new("mode");

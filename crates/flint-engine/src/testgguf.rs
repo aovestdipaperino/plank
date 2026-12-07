@@ -4,6 +4,16 @@ use crate::config::FlintConfig;
 use crate::gguf::{GGML_BF16, GGML_F32, GGML_NVFP4, Value};
 use crate::nvfp4::block::quantize_row;
 
+/// The crate's small test config with a `context_length`-token window: the
+/// one config the tiny Flint GGUF tests of other crates build from.
+#[must_use]
+pub fn tiny_flint_config(context_length: usize) -> FlintConfig {
+    FlintConfig {
+        context_length,
+        ..crate::config::test_config()
+    }
+}
+
 /// Builds a GGUF file from metadata values and tensors.
 #[derive(Debug, Default, Clone)]
 pub struct Builder {

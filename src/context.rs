@@ -806,7 +806,7 @@ mod tests {
         );
 
         // And the expensive prefix is untouched by any of it.
-        let prompt = crate::sysprompt::build_system_prompt("", &[], true);
+        let prompt = crate::sysprompt::build_system_prompt("", &[]);
         assert!(
             !prompt.contains("reviewer"),
             "roster stayed out of the prompt"

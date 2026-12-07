@@ -19,12 +19,6 @@ use crate::qwen::QwenParser;
 use crate::render::ThinkCodeSpan;
 use crate::syntax::ToolSyntax;
 
-/// Told to the model when it emitted a tool call inside `<think>`.
-///
-/// Lives here rather than in plank's system prompt module because the stream
-/// renderer is what detects the violation. `plank::sysprompt` re-exports it.
-pub const IN_THINK_PROHIBITION: &str = "Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.";
-
 /// Tree glyphs for the tool-call banner.
 ///
 /// Each tool line sits two columns under the `🛠️ tool_calls` root, and its
@@ -638,11 +632,6 @@ pub struct Finished<'a> {
     pub error: Option<&'a str>,
     /// True when a DSML marker was seen inside a `<think>` block.
     pub dsml_in_think: bool,
-    /// True when a tool call was rejected for being inside `<think>`, so
-    /// [`Self::error`] is about placement rather than syntax. Callers word the
-    /// model-facing message from this — telling it the DSML was invalid when
-    /// it was merely misplaced is a wild goose chase.
-    pub in_think_rejected: bool,
     /// True when the stream ended with a `<think>` block still open — the model
     /// emitted a tool call mid-thought and stopped for the dispatch. The caller
     /// closes the block in the transcript before appending the tool result.
@@ -835,7 +824,6 @@ pub struct StreamRenderer<S> {
     /// quoted text, not the control token.
     think_span: ThinkCodeSpan,
     dsml_active: bool,
-    dsml_ignored: bool,
     /// Held-back bytes that may begin `<think>` / `</think>`.
     pending: Vec<u8>,
     /// Held-back bytes that may begin a DSML opening marker.
@@ -846,25 +834,12 @@ pub struct StreamRenderer<S> {
     /// Detects invented pseudo-tool markup (issue #51) in the answer region.
     pseudo_tool: PseudoToolDetector,
     dsml_in_think: bool,
-    dsml_in_think_reported: bool,
     /// A `</think>` was consumed as parameter-value *content* while a stanza
     /// was open (see [`Self::think_close_is_control`]). Cleared when that
     /// stanza parses clean; if it instead dies malformed or is cut off, the
     /// token was almost certainly the real control token and
     /// [`Self::resolve_swallowed_think_close`] un-sticks `in_think`.
     think_close_swallowed: bool,
-    /// A tool call was discarded *because* it sat inside `<think>`.
-    ///
-    /// Distinct from [`Self::dsml_in_think`], which only means the marker was
-    /// seen there — that is also true when `engine.thinkingToolCalls` is on
-    /// and the call was dispatched. Only this one means the model asked for a
-    /// tool and got nothing, so only this one is worth telling it about.
-    in_think_rejected: bool,
-    /// The stream error came from the pseudo-tool detector, which by
-    /// construction only fires in the answer region. It must outrank the
-    /// in-think prohibition in [`Self::finished`]: the model's mistake was
-    /// inventing markup after `</think>`, not calling a tool inside it.
-    pseudo_tool_fired: bool,
     post_think_gap: bool,
     /// Error from DSML markup outside a valid stanza. Freezes further output
     /// only when [`Self::set_freeze_on_error`] opted in.
@@ -912,12 +887,6 @@ pub struct StreamRenderer<S> {
     /// kept even with banners off); defaults true. See
     /// [`StreamRenderer::set_show_write_preview`].
     show_write_preview: bool,
-    /// When true, a DSML stanza opened inside `<think>` is parsed and dispatched
-    /// like any other. Defaults **false**, which is strict `refs/ds4` parity:
-    /// the stanza is discarded with a `[tool call ignored: ...]` notice.
-    /// Production wires this from `engine.thinkingToolCalls`, which defaults
-    /// off too, so callers and tests keep the C behavior unless they opt in.
-    thinking_tool_calls: bool,
     /// When true, this renderer is replaying text that was already streamed
     /// (and diagnosed) once before, from a stored transcript. The pseudo-tool
     /// detector is a new addition on top of an existing replay path that
@@ -967,16 +936,12 @@ impl<S: RenderSink> StreamRenderer<S> {
             think_span: ThinkCodeSpan::default(),
             freeze_on_error: false,
             dsml_active: false,
-            dsml_ignored: false,
             pending: Vec::new(),
             dsml_start_tail: Vec::new(),
             ended_mid_stanza: false,
             pseudo_tool: PseudoToolDetector::default(),
             dsml_in_think: false,
-            dsml_in_think_reported: false,
             think_close_swallowed: false,
-            in_think_rejected: false,
-            pseudo_tool_fired: false,
             post_think_gap: false,
             stream_error: None,
             last_output_newline: true,
@@ -992,7 +957,6 @@ impl<S: RenderSink> StreamRenderer<S> {
             think_status_peek: Vec::new(),
             think_status_done: false,
             show_write_preview: true,
-            thinking_tool_calls: false,
             replay: false,
         }
     }
@@ -1098,14 +1062,6 @@ impl<S: RenderSink> StreamRenderer<S> {
         self.freeze_on_error = freeze;
     }
 
-    /// Sets whether tool calls emitted inside `<think></think>` are dispatched
-    /// (default false = strict C parity). Production wires this from
-    /// `engine.thinkingToolCalls`. When false an in-think stanza is discarded
-    /// with a `[tool call ignored: ...]` notice, exactly as the C agent does.
-    pub fn set_thinking_tool_calls(&mut self, allow: bool) {
-        self.thinking_tool_calls = allow;
-    }
-
     /// Installs the mid-stream preflight hook: called with the pending call
     /// each time an `edit` invoke's `old` parameter closes. A returned error
     /// records [`preflight_error`](Self::preflight_error); the caller is
@@ -1209,26 +1165,9 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// interrupted stanza is not a model error.
     #[must_use]
     pub fn finished(&self) -> Finished<'_> {
-        // A call inside `<think>` is *misplaced*, not malformed, and that is
-        // what the model needs to hear: the parser's own verdict on the
-        // discarded stanza ("incomplete DSML tool call", say) would send it
-        // rewriting syntax that was never wrong. `dsml_ignored` covers a
-        // stanza still open when the stream ended; `in_think_rejected` covers
-        // one that completed and was thrown away. Mirrors the C worker loop
-        // (`ds4_agent.c:7853`), which likewise overwrites the parse error.
-        //
-        // The one exception is a pseudo-tool hit: it can only be raised in the
-        // answer region, after `</think>`, so overwriting it with the
-        // prohibition would tell the model to move a call it never made there.
-        // A stanza leaked from thinking *and* invented markup in the answer is
-        // exactly the reported case, and the answer-region mistake is the one
-        // the model must fix.
-        let in_think = (self.in_think_rejected || self.dsml_ignored) && !self.pseudo_tool_fired;
         let error = self
             .stream_error
             .as_deref()
-            .filter(|_| !in_think)
-            .or_else(|| in_think.then_some(IN_THINK_PROHIBITION))
             .or_else(|| (self.parser.state() == ParseState::Error).then(|| self.parser.error()))
             .or_else(|| {
                 matches!(
@@ -1241,7 +1180,6 @@ impl<S: RenderSink> StreamRenderer<S> {
             calls: &self.calls,
             error,
             dsml_in_think: self.dsml_in_think,
-            in_think_rejected: in_think,
             ended_in_think: self.in_think,
         }
     }
@@ -2075,11 +2013,9 @@ impl<S: RenderSink> StreamRenderer<S> {
         let was_param = self.parser.state() == ParseState::ParamValue;
         self.parser.feed([c]);
         self.sniff_flint();
-        if !self.dsml_ignored {
-            self.scan_dsml_byte(c);
-            if was_param && self.parser.state() != ParseState::ParamValue {
-                self.preflight_closed_param();
-            }
+        self.scan_dsml_byte(c);
+        if was_param && self.parser.state() != ParseState::ParamValue {
+            self.preflight_closed_param();
         }
         self.settle_parser_state();
     }
@@ -2116,58 +2052,42 @@ impl<S: RenderSink> StreamRenderer<S> {
         match self.parser.state() {
             ParseState::Done => {
                 // The stanza parsed clean, so a `</think>` inside it really was
-                // payload text: leave `in_think` as it stands (the placement
-                // verdict below depends on it) and drop the pending question.
+                // payload text: leave `in_think` as it stands and drop the
+                // pending question.
                 self.think_close_swallowed = false;
-                if self.rejects_in_think() {
-                    // A discarded in-think stanza must never surface as an
-                    // executable call: this parser instance is shared across
-                    // the whole stream, so leaving `self.calls` unset here
-                    // (rather than syncing it from the parser, which parsed
-                    // the ignored stanza too) keeps a prior real call intact
-                    // and never lets the ignored one leak into dispatch.
-                    self.reject_in_think_stanza(
-                        "tool calling is not allowed inside <think></think>",
-                    );
-                } else {
-                    // Accumulated, not assigned: the parser is reset when a
-                    // later stanza opens (see `start_dsml`), so an assignment
-                    // would drop the first stanza's calls on the floor the
-                    // moment a second one arrived.
-                    self.calls.extend_from_slice(self.parser.calls());
-                    self.stanza_complete = true;
-                    self.viz_finish(None);
-                    self.dsml_active = false;
-                }
+                // Accumulated, not assigned: the parser is reset when a
+                // later stanza opens (see `start_dsml`), so an assignment
+                // would drop the first stanza's calls on the floor the
+                // moment a second one arrived.
+                self.calls.extend_from_slice(self.parser.calls());
+                self.stanza_complete = true;
+                self.viz_finish(None);
+                self.dsml_active = false;
             }
             ParseState::Error => {
-                // Before the placement verdict: a stanza that swallowed a
-                // `</think>` and then failed to parse was not inside thinking
-                // when it died, so it must not be reported as if it were.
+                // Settle a swallowed `</think>` first: a stanza that swallowed
+                // one and then failed to parse was not inside thinking when it
+                // died, so `in_think` must not stay stuck.
                 self.resolve_swallowed_think_close();
-                if self.rejects_in_think() {
-                    self.reject_in_think_stanza("malformed tool call inside <think></think>");
+                let err = if self.parser.error().is_empty() {
+                    "parse error"
                 } else {
-                    let err = if self.parser.error().is_empty() {
-                        "parse error"
-                    } else {
-                        self.parser.error()
-                    }
-                    .to_owned();
-                    log_tool_error(&err, self.parser.raw());
-                    let status = format!("[invalid tool call: {err}]\n");
-                    // Held on the renderer rather than left to be read back off
-                    // the parser in `finished`, because a later stanza resets
-                    // the parser (`start_dsml`) and the verdict has to survive
-                    // that. `finished` already prefers `stream_error`, and the
-                    // text is the same, so what callers see is unchanged.
-                    if self.stream_error.is_none() {
-                        self.stream_error = Some(err);
-                    }
-                    self.viz_drop_invalid_dsml();
-                    self.viz_finish(Some(&status));
-                    self.dsml_active = false;
+                    self.parser.error()
                 }
+                .to_owned();
+                log_tool_error(&err, self.parser.raw());
+                let status = format!("[invalid tool call: {err}]\n");
+                // Held on the renderer rather than left to be read back off
+                // the parser in `finished`, because a later stanza resets
+                // the parser (`start_dsml`) and the verdict has to survive
+                // that. `finished` already prefers `stream_error`, and the
+                // text is the same, so what callers see is unchanged.
+                if self.stream_error.is_none() {
+                    self.stream_error = Some(err);
+                }
+                self.viz_drop_invalid_dsml();
+                self.viz_finish(Some(&status));
+                self.dsml_active = false;
             }
             _ => {}
         }
@@ -2234,7 +2154,6 @@ impl<S: RenderSink> StreamRenderer<S> {
             self.parser.reset();
         }
         self.dsml_active = true;
-        self.dsml_ignored = self.rejects_in_think();
         if self.in_think {
             self.dsml_in_think = true;
         }
@@ -2242,34 +2161,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         self.post_think_gap = false;
         self.parser.feed(self.parser.start_marker());
         self.scan = DsmlScan::Between;
-        if !self.dsml_ignored {
-            self.viz_start();
-        }
-    }
-
-    /// Whether the stanza reaching its stop token right now must be discarded
-    /// for sitting inside `<think>`.
-    ///
-    /// Judged at the **stop token**, against the think state at that moment —
-    /// never at the opening marker. A model reasoning about DSML syntax writes
-    /// an opening marker mid-thought all the time, and often goes on to close
-    /// the thinking block and emit the real call (`repro-1785754509.md`).
-    /// Deciding at the opening threw that correct call away and told the model
-    /// to stop doing something it had not done, which reliably sent it into a
-    /// rewrite loop. An opening marker is only ever a *candidate*; the model has
-    /// not called a tool until the stanza closes.
-    fn rejects_in_think(&self) -> bool {
-        self.in_think && !self.thinking_tool_calls
-    }
-
-    /// Rejects the stanza that just closed (or was cut off) inside thinking.
-    /// The banner it already streamed is closed off first, the way an invalid
-    /// stanza's is: rendering is optimistic because acceptance is not known
-    /// until the stop token.
-    fn reject_in_think_stanza(&mut self, msg: &str) {
-        self.dsml_ignored = true;
-        self.viz_drop_invalid_dsml();
-        self.finish_ignored_dsml(msg);
+        self.viz_start();
     }
 
     /// Whether a `</think>` at the current position is a control token rather
@@ -2302,37 +2194,6 @@ impl<S: RenderSink> StreamRenderer<S> {
         // Same boundary bookkeeping as the control path in `stream_text`: the
         // answer region starts here even though no `\n` byte crossed it.
         self.pseudo_tool.reset_line();
-        // And the same un-holding of the stanza: it opened inside thinking, so
-        // its banner was held back pending the placement verdict. Thinking is
-        // over, so the call is real — render what there is of it rather than
-        // reporting it as a call made inside a thought.
-        if self.dsml_active && self.dsml_ignored {
-            self.dsml_ignored = false;
-            self.viz_start();
-        }
-    }
-
-    fn finish_ignored_dsml(&mut self, msg: &str) {
-        // The parser buffer is often already drained by the time a rejection
-        // lands, which left the most frequent failure in the log recorded with
-        // an empty payload. Fall back to the held opener bytes so every entry
-        // carries some evidence of what was rejected.
-        let raw = if self.parser.raw().is_empty() {
-            self.dsml_start_tail.clone()
-        } else {
-            self.parser.raw().to_vec()
-        };
-        log_tool_error(msg, &raw);
-        self.resolve_swallowed_think_close();
-        self.dsml_in_think = true;
-        self.in_think_rejected = true;
-        self.dsml_in_think_reported = true;
-        self.viz_newline_if_open();
-        let line = format!("[tool call ignored: {msg}]\n");
-        self.viz_error_puts(&line);
-        self.parser.reset();
-        self.dsml_active = false;
-        self.dsml_ignored = false;
     }
 
     fn malformed_dsml(&mut self, msg: &str) {
@@ -2347,7 +2208,6 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     fn pseudo_tool_call(&mut self, opener: &str) {
-        self.pseudo_tool_fired = true;
         self.malformed_dsml(&format!(
             "{opener} is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
         ));
@@ -2511,10 +2371,6 @@ impl<S: RenderSink> StreamRenderer<S> {
                     // rendering it if the opener was held back.
                     self.in_think = false;
                     self.think_status_flush(true);
-                    if self.dsml_ignored {
-                        self.dsml_ignored = false;
-                        self.viz_start();
-                    }
                 } else {
                     self.flush_start_tail();
                     self.in_think = false;
@@ -2564,32 +2420,21 @@ impl<S: RenderSink> StreamRenderer<S> {
             if self.dsml_active {
                 // A stanza cut off after swallowing a `</think>` never got to
                 // prove the token was payload text, so it is settled as the
-                // control token it most likely was — before the placement
-                // verdict below reads `in_think`.
+                // control token it most likely was.
                 self.resolve_swallowed_think_close();
-                if self.rejects_in_think() {
-                    // Cut off mid-stanza and still inside thinking: the model
-                    // never left the block, so the placement rule applies.
-                    self.reject_in_think_stanza(
-                        "tool calling is not allowed inside <think></think>",
-                    );
+                self.viz_finish(Some(if self.preflight_error.is_some() {
+                    "[tool call stopped: edit old selector failed]\n"
                 } else {
-                    self.viz_finish(Some(if self.preflight_error.is_some() {
-                        "[tool call stopped: edit old selector failed]\n"
-                    } else {
-                        "[tool call interrupted]\n"
-                    }));
-                    self.dsml_active = false;
-                }
+                    "[tool call interrupted]\n"
+                }));
+                self.dsml_active = false;
             }
             // Deliberately nothing here for `dsml_in_think` alone. That flag is
             // set by `note_thinking_dsml_byte` the moment DSML-shaped bytes
             // appear inside `<think>`, which happens whenever the model reasons
-            // *about* the syntax — quoting a marker is not calling a tool. It
-            // used to raise the prohibition at finish, so a model explaining its
-            // own tool-call format got a tool error back and rewrote correct
-            // syntax. Only a stanza that reaches its stop token (or is cut off
-            // mid-flight) is a call, and both are handled above.
+            // *about* the syntax — quoting a marker is not calling a tool. Only
+            // a stanza that reaches its stop token (or is cut off mid-flight)
+            // is a call, and both are handled above.
         }
     }
 }
@@ -2640,6 +2485,25 @@ mod tests {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_tool_names(vec!["task".to_string(), "read".to_string()]);
         sr
+    }
+
+    // A real call dispatched from inside `<think>` followed by invented markup
+    // in the answer region: the call is kept and the pseudo-tool error is what
+    // the model is told, since the answer-region mistake is the one to fix.
+    #[test]
+    fn pseudo_tool_error_is_reported_alongside_a_dispatched_in_think_call() {
+        let mut sr = pseudo_tool_renderer();
+        sr.push(format!("<think>{BASH_STANZA}</think>\n<task>\nx\n</task>"));
+        sr.finish();
+        let fin = sr.finished();
+        assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
+        assert_eq!(fin.calls[0].name, "bash");
+        assert_eq!(
+            fin.error,
+            Some(
+                "<task> is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+            )
+        );
     }
 
     /// `dispatch` routes any `mcp__server__tool` name to the MCP bridge via a
@@ -2708,47 +2572,6 @@ mod tests {
         sr.push("```xml\n<task>\n</task>\n```\n");
         sr.finish();
         assert!(sr.finished().error.is_none());
-    }
-
-    // A pseudo-tool hit happens by construction in the ANSWER region, after
-    // `</think>`. Reporting the in-think prohibition instead tells the model to
-    // move a call it never made, which is the misdiagnosis this detector exists
-    // to end.
-    #[test]
-    fn pseudo_tool_error_wins_over_the_in_think_prohibition() {
-        let mut sr = pseudo_tool_renderer();
-        sr.push(concat!(
-            "<think><tool_call>\n<function=bash>\n</function>\n</tool_call></think>\n",
-            "<task>\nx\n</task>",
-        ));
-        sr.finish();
-        let fin = sr.finished();
-        assert_eq!(
-            fin.error,
-            Some(
-                "<task> is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
-            ),
-            "pseudo-tool hit must not be masked by the in-think prohibition"
-        );
-        assert!(
-            !fin.in_think_rejected,
-            "in-think framing would wrap the answer-region error in the wrong advice"
-        );
-    }
-
-    // The other direction: a genuinely leaked in-think stanza with no
-    // pseudo-tool hit still reports the prohibition.
-    #[test]
-    fn leaked_in_think_stanza_alone_still_reports_the_prohibition() {
-        let mut sr = pseudo_tool_renderer();
-        sr.push(concat!(
-            "<think><tool_call>\n<function=bash>\n</function>\n</tool_call></think>\n",
-            "all done\n",
-        ));
-        sr.finish();
-        let fin = sr.finished();
-        assert_eq!(fin.error, Some(IN_THINK_PROHIBITION));
-        assert!(fin.in_think_rejected);
     }
 
     // A line that opens with a tool tag and then continues in prose is prose:
@@ -3421,59 +3244,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn dsml_inside_think_is_ignored_and_reported() {
-        let text = format!("<think>{BASH_STANZA}</think>ok");
-        for sr in [run_chunked(&text), run_charwise(&text)] {
-            let fin = sr.finished();
-            assert!(fin.dsml_in_think);
-            // An ignored stanza must never surface as an executable call:
-            // if `feed_dsml_byte`'s `Done` arm ever syncs `self.calls` before
-            // checking `dsml_ignored` again, this call would leak through and
-            // the turn loop would dispatch it despite the "ignored" notice.
-            assert!(fin.calls.is_empty(), "{:?}", fin.calls);
-            assert!(
-                sr.sink().visible.contains(
-                    "[tool call ignored: tool calling is not allowed inside <think></think>]"
-                ),
-                "{:?}",
-                sr.sink().visible
-            );
-            assert!(!sr.sink().think.contains("DSML"), "{:?}", sr.sink().think);
-        }
-    }
-
-    fn run_allowing_in_think(text: &str) -> StreamRenderer<Cap> {
-        let mut sr = StreamRenderer::new(Cap::default());
-        sr.set_thinking_tool_calls(true);
-        sr.push(text);
-        sr.finish();
-        sr
-    }
-
-    fn run_allowing_in_think_charwise(text: &str) -> StreamRenderer<Cap> {
-        let mut sr = StreamRenderer::new(Cap::default());
-        sr.set_thinking_tool_calls(true);
-        for ch in text.chars() {
-            sr.push(ch.to_string());
-        }
-        sr.finish();
-        sr
-    }
-
-    #[test]
-    fn an_unfinished_in_think_stanza_reports_placement_not_syntax() {
-        let mut sr = StreamRenderer::new(Cap::default());
-        // Opens a stanza inside thinking and stops: no closing tags.
-        sr.push("<think>let me look<tool_call>\n<function=bash>\n");
-        sr.finish();
-        let fin = sr.finished();
-        assert!(fin.calls.is_empty(), "{:?}", fin.calls);
-        assert!(fin.in_think_rejected, "rejected for placement");
-        assert_eq!(fin.error, Some(IN_THINK_PROHIBITION));
-        assert!(fin.ended_in_think);
-    }
-
+    /// The verdict belongs at the stanza's *stop* token, not its opening: a
+    /// stanza opener written while reasoning about the syntax, followed by
+    /// the real call after `</think>`, dispatches that call.
     #[test]
     fn a_stanza_opened_in_think_but_closed_after_it_is_dispatched() {
         let mut sr = StreamRenderer::new(Cap::default());
@@ -3485,7 +3258,6 @@ mod tests {
         let fin = sr.finished();
         assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
         assert_eq!(fin.calls[0].arg_value("command"), Some("ls -la"));
-        assert!(!fin.in_think_rejected, "the call closed outside thinking");
         assert!(fin.error.is_none(), "{:?}", fin.error);
         assert!(
             !sr.sink().visible.contains("[tool call ignored:"),
@@ -3561,59 +3333,39 @@ mod tests {
         );
     }
 
-    /// A stanza that both opens and closes inside thinking is still rejected —
-    /// that is the trained rule — and it renders no banner on the way, since it
-    /// never became a real call.
+    /// A stanza that both opens and closes inside thinking is dispatched like
+    /// any other call.
     #[test]
-    fn a_stanza_wholly_inside_think_is_rejected_without_a_banner() {
+    fn a_stanza_wholly_inside_think_is_dispatched() {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.push(format!("<think>thinking{BASH_STANZA}</think>done"));
         sr.finish();
         let fin = sr.finished();
-        assert!(fin.calls.is_empty(), "{:?}", fin.calls);
-        assert!(fin.in_think_rejected);
-        assert_eq!(fin.error, Some(IN_THINK_PROHIBITION));
+        assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
+        assert_eq!(fin.error, None);
         assert!(
-            !sr.sink().visible.contains("🛠️"),
-            "no banner for a call that never happened: {:?}",
+            sr.sink().visible.contains("done"),
+            "{:?}",
             sr.sink().visible
         );
     }
 
-    /// A completed stanza inside `<think>` reports the same placement error,
-    /// rather than falling through to whatever the parser concluded.
+    /// An in-think call is dispatched and there is nothing to report just
+    /// because the marker was seen inside thinking.
     #[test]
-    fn a_completed_in_think_stanza_reports_placement() {
-        let mut sr = StreamRenderer::new(Cap::default());
-        sr.push(format!("<think>thinking{BASH_STANZA}"));
-        sr.finish();
-        let fin = sr.finished();
-        assert!(fin.calls.is_empty(), "the call must not be dispatched");
-        assert!(fin.in_think_rejected);
-        assert_eq!(fin.error, Some(IN_THINK_PROHIBITION));
-    }
-
-    /// With `engine.thinkingToolCalls` on, an in-think call is dispatched and
-    /// there is nothing to report: the placement error must not leak into the
-    /// allow path just because the marker was seen inside thinking.
-    #[test]
-    fn allowing_in_think_calls_reports_no_placement_error() {
+    fn in_think_calls_report_no_error() {
         let text = format!("<think>{BASH_STANZA}</think>ok");
-        let sr = run_allowing_in_think(&text);
+        let sr = run_chunked(&text);
         let fin = sr.finished();
         assert_eq!(fin.calls.len(), 1);
-        assert!(!fin.in_think_rejected, "nothing was rejected");
         assert!(fin.error.is_none(), "{:?}", fin.error);
         assert!(fin.dsml_in_think, "the marker was still seen in thinking");
     }
 
     #[test]
-    fn dsml_inside_think_is_executed_when_allowed() {
+    fn dsml_inside_think_is_executed() {
         let text = format!("<think>{BASH_STANZA}</think>ok");
-        for sr in [
-            run_allowing_in_think(&text),
-            run_allowing_in_think_charwise(&text),
-        ] {
+        for sr in [run_chunked(&text), run_charwise(&text)] {
             let fin = sr.finished();
             assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
             assert_eq!(fin.calls[0].name, "bash");
@@ -3645,20 +3397,19 @@ mod tests {
     #[test]
     fn ended_in_think_reports_an_open_block() {
         // A stanza fired mid-thought: the stream ends with <think> still open.
-        let sr = run_allowing_in_think(&format!("<think>let me look{BASH_STANZA}"));
+        let sr = run_chunked(&format!("<think>let me look{BASH_STANZA}"));
         assert!(sr.finished().ended_in_think);
 
         // A closed block, and a stream that never thought at all, both report
         // false.
-        let closed = run_allowing_in_think(&format!("<think>done</think>{BASH_STANZA}"));
+        let closed = run_chunked(&format!("<think>done</think>{BASH_STANZA}"));
         assert!(!closed.finished().ended_in_think);
         assert!(!run_chunked("plain answer").finished().ended_in_think);
 
         // A stanza inside a think block that then closes: the DSML marker
         // sets `dsml_active` mid-block, but `</think>` still arrives before
         // the stream ends, so the block is not open at finish.
-        let stanza_then_close =
-            run_allowing_in_think(&format!("<think>a{BASH_STANZA}</think>tail"));
+        let stanza_then_close = run_chunked(&format!("<think>a{BASH_STANZA}</think>tail"));
         assert!(!stanza_then_close.finished().ended_in_think);
     }
 
@@ -3843,11 +3594,7 @@ mod tests {
         let fin = sr.finished();
         assert!(!fin.ended_in_think, "in_think stayed stuck after </think>");
         assert!(
-            !fin.in_think_rejected,
-            "a call cut off after thinking closed is not an in-think call"
-        );
-        assert!(
-            sr.sink().visible.contains("[invalid tool call:"),
+            sr.sink().visible.contains("[tool call interrupted]"),
             "{:?}",
             sr.sink()
         );
@@ -3865,7 +3612,8 @@ mod tests {
         ));
         let fin = sr.finished();
         assert!(fin.ended_in_think, "the thinking block never closed");
-        assert_eq!(fin.calls.len(), 0, "an in-think stanza is not dispatched");
+        assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
+        assert_eq!(fin.calls[0].arg_value("command"), Some("echo </think>"));
     }
 
     /// The banner renders as a tree: a stanza root, one node per invoke,
@@ -3996,6 +3744,8 @@ mod tests {
         assert!(sr.finished().error.is_some(), "{:?}", sr.sink().visible);
     }
 
+    /// The pass-stopping signal the agent reads: set at an accepted stop
+    /// token, wherever in the stream it falls.
     #[test]
     fn tool_stanza_complete_tracks_an_accepted_stop_token() {
         let stanza = "<tool_call>\n<function=read>\n\
@@ -4008,13 +3758,12 @@ mod tests {
         sr.finish();
         assert!(sr.tool_stanza_complete());
 
-        // Strict parity mode: the same stanza inside thinking is discarded, so
-        // the pass must run on rather than stop on it.
+        // The same stanza inside thinking is a call like any other.
         let mut in_think = StreamRenderer::new(Cap::default());
         in_think.push(format!("<think>{stanza}"));
         in_think.finish();
         assert!(
-            !in_think.tool_stanza_complete(),
+            in_think.tool_stanza_complete(),
             "{:?}",
             in_think.sink().visible
         );

@@ -13,7 +13,6 @@ pub mod anim;
 pub mod arcade;
 pub mod branch;
 pub mod buddy;
-pub mod cbuf;
 pub mod checkpoint;
 pub mod claudeplugin;
 pub mod compact;
@@ -25,20 +24,20 @@ pub mod context;
 pub mod ctxreport;
 pub mod cursor;
 pub mod debugmirror;
-pub mod decide;
 /// Document ingestion for the `read` tool (PDF → Markdown). Always compiled so
 /// the extension routing is CI-tested; the conversion itself needs `docparse`.
 pub mod doc;
 pub mod download;
 pub mod downloader;
-/// Token-primary transcript core for the native engines (issue #58).
-pub mod ds4tokens;
 pub mod dump;
 pub use trace_stream::call;
 pub mod editor;
-pub mod engine;
+pub use engine_api::{decide, ds4tokens, engine, kvcache};
+
 pub mod enginefit;
+pub mod enginenote;
 pub mod enginepick;
+pub mod engineplugin;
 pub mod engines;
 pub mod errlog;
 pub mod experts;
@@ -48,12 +47,16 @@ pub mod feedback;
 /// Flint behind [`engine::Engine`], over the native-Rust `flint-engine`
 /// crate (candle on Metal). On by default, like Gemma.
 #[cfg(feature = "flint")]
-pub mod flintengine;
+pub mod flintengine {
+    pub use native_engine::flintengine::*;
+}
 pub mod framebridge;
 /// Gemma 4 behind [`engine::Engine`], over the native-Rust `gemma-engine`
 /// crate (candle on Metal). Needs no submodule, so it is on by default.
 #[cfg(feature = "gemma")]
-pub mod gemmaengine;
+pub mod gemmaengine {
+    pub use native_engine::gemmaengine::*;
+}
 pub mod gguf;
 pub mod ggufdelta;
 pub mod goal;
@@ -65,15 +68,17 @@ pub mod home;
 pub mod hooks;
 pub mod imagepaste;
 /// Inkling's memory budget, shared by the engine and the engine menu, so it
-/// is compiled in builds without the engine too.
+/// is compiled in builds without the engine too. The arithmetic is in
+/// `native-engine`; the compaction-dependent part stays here.
 pub(crate) mod inklingbudget;
 /// Inkling 2 behind [`engine::Engine`], over the native-Rust `inkling-engine`
 /// crate (Metal). On by default, like Gemma and Flint.
 #[cfg(feature = "inkling")]
-pub mod inklingengine;
+pub mod inklingengine {
+    pub use native_engine::inklingengine::*;
+}
 pub mod insights;
 pub mod interrupt;
-pub mod kvcache;
 pub mod kvgc;
 pub mod kvladder;
 pub mod kvmeta;
@@ -101,12 +106,18 @@ pub mod names;
     feature = "inkling",
     feature = "qwen4"
 ))]
-pub mod nativeengine;
+pub mod nativeengine {
+    pub use native_engine::nativeengine::*;
+}
 pub mod notify;
 #[cfg(feature = "use_obscura")]
 pub mod obscura_web;
 pub mod openfile;
 pub mod platform;
+pub mod pluginengine {
+    pub use engine_client::*;
+}
+pub mod pluginroute;
 pub mod plugins;
 pub mod prefix;
 pub mod profile;
@@ -116,9 +127,12 @@ pub mod provenance;
 /// Qwen4-35B-A3B behind [`engine::Engine`], over `crates/qwen4-engine`'s `qwen4`
 /// module (Metal on macOS, CPU elsewhere). On by default.
 #[cfg(feature = "qwen4")]
-pub mod qwen4engine;
+pub mod qwen4engine {
+    pub use native_engine::qwen4engine::*;
+}
 pub mod remote;
 pub use trace_stream::render;
+pub mod cbuf;
 pub mod filehistory;
 pub mod gitguard;
 pub mod repro;

@@ -1,0 +1,20 @@
+[package]
+name = "engine-conformance"
+version = "0.1.0"
+description = "The conformance suite every plank engine plugin must pass, driven over the wire through PluginEngine"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+
+[dev-dependencies]
+engine-client = { path = "../engine-client" }
+engine-host = { path = "../engine-host" }
+trace-stream = { path = "../trace-stream" }
+
+[lints]
+workspace = true

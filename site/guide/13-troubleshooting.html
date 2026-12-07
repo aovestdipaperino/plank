@@ -228,15 +228,9 @@ message did not explain. Logging is best-effort by design — it never
 turns a recoverable tool error into a crash — so the absence of a line
 is not proof that nothing happened.</p>
 <p>The second one is mostly of interest when the model seems to be
-<em>trying</em> to use a tool and nothing happens. Two entries dominate
+<em>trying</em> to use a tool and nothing happens. One entry dominates
 in practice:</p>
 <ul>
-<li><strong><code>tool calling is not allowed inside &lt;think&gt;&lt;/think&gt;</code></strong>
-— the model tried to act mid-reasoning. Whether that is dispatched or
-refused is <code>engine.thinkingToolCalls</code> (default
-<code>true</code>, which dispatches it). If you have set it to
-<code>false</code> for ds4 parity, this is the expected
-consequence.</li>
 <li><strong><code>DSML markup outside a valid tool_calls block</code></strong>
 / <strong><code>unexpected DSML tag</code></strong> — a malformed call.
 Usually transient; the model recovers on the next attempt.</li>

@@ -34,6 +34,31 @@ impl ToolSyntax {
         }
     }
 
+    /// The stable wire id of this dialect, as the engine plugin handshake
+    /// carries it. The inverse of [`Self::from_id`].
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Qwen => "qwen",
+            Self::Gemma => "gemma",
+            Self::Flint => "flint",
+            Self::Inkling => "inkling",
+        }
+    }
+
+    /// The dialect named by a wire id, or `None` for an unknown one
+    /// (including the retired `dsml` and `dsml41`).
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        Some(match id {
+            "qwen" => Self::Qwen,
+            "gemma" => Self::Gemma,
+            "flint" => Self::Flint,
+            "inkling" => Self::Inkling,
+            _ => return None,
+        })
+    }
+
     /// Whether a stanza in this dialect is delimited by Qwen XML tool-call tags.
     #[must_use]
     pub fn is_xml_tool_call(self) -> bool {
@@ -97,5 +122,19 @@ mod tests {
         assert!(!ToolSyntax::Flint.is_xml_tool_call());
         assert!(!ToolSyntax::Inkling.is_xml_tool_call());
         assert_eq!(ToolSyntax::default(), ToolSyntax::Qwen);
+    }
+
+    #[test]
+    fn ids_round_trip_for_every_variant() {
+        for s in [
+            ToolSyntax::Qwen,
+            ToolSyntax::Gemma,
+            ToolSyntax::Flint,
+            ToolSyntax::Inkling,
+        ] {
+            assert_eq!(ToolSyntax::from_id(s.id()), Some(s));
+        }
+        assert_eq!(ToolSyntax::from_id("dsml"), None);
+        assert_eq!(ToolSyntax::from_id("dsml41"), None);
     }
 }

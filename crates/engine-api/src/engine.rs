@@ -26,6 +26,7 @@ use std::fmt::Debug;
 /// trained response to it.
 ///
 /// [`effort_prefix`]: ThinkMode::effort_prefix
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ThinkMode {
     /// Suppress thinking: the assistant prefix opens with `</think>`.
@@ -337,6 +338,7 @@ pub const THINK_LOW_PREFIX: &str = concat!(
 pub const THINK_MAX_MIN_CONTEXT: i32 = 393_216;
 
 /// Sampling and length options for one generation pass.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub struct GenerationOptions {
     /// Maximum tokens to generate; negative means unlimited.
@@ -361,14 +363,6 @@ pub struct GenerationOptions {
     /// speculate — this is the third condition, and the only one the user can
     /// change without restarting.
     pub mtp: bool,
-    /// Recover from a tool call the model starts inside an unclosed `<think>`
-    /// by force-feeding `</think>` and letting it continue (the C server's
-    /// `chat_think_tool_recovery`).
-    ///
-    /// Off by default because it only makes sense where an in-think stanza is
-    /// otherwise wasted: the caller enables it when in-think tool calls are
-    /// prohibited, and leaves it off when they are dispatched as-is.
-    pub think_tool_recovery: bool,
     /// Tokens to leave free at the end of the window: the pass stops this far
     /// short of it and reports [`GenLimit::Context`], so the caller still has
     /// room to compact. Zero (the default) generates to the window's last
@@ -393,7 +387,6 @@ impl Default for GenerationOptions {
             seed: 0,
             think_mode: ThinkMode::Medium,
             mtp: true,
-            think_tool_recovery: false,
             ctx_reserve: 0,
             continue_reply: false,
         }
@@ -401,6 +394,7 @@ impl Default for GenerationOptions {
 }
 
 /// The bound that ended a pass which ran out of tokens instead of stopping.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenLimit {
     /// `n_predict`, the caller's output budget.
@@ -446,6 +440,7 @@ pub fn pass_limit(
 /// work, not the absolute position in the prompt. A turn that reuses 8000
 /// cached tokens and prefills 200 new ones reports `total == 200`, so the bar
 /// spans `[0, 200]` and matches the throughput figure beside it.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PrefillProgress {
     /// Tokens prefilled so far in this pass (cached prefix excluded).
@@ -553,6 +548,7 @@ pub fn reusable_prefix(pos: i32, common: i32) -> i32 {
 
 /// What a local engine's live KV would do with the next prompt, as reported by
 /// [`Engine::kv_reuse_probe`] before the generation is issued.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvReuse {
     /// Tokens in the live checkpoint (`ds4_session_pos`).
@@ -609,7 +605,7 @@ pub fn kv_debug(f: impl FnOnce() -> String) {
 /// Lines of the in-memory KV event log kept for `/repro` dumps: the first
 /// [`KV_EVENTS_HEAD`] (the warm-up before the first turn) and the most recent
 /// ones after them. The middle is dropped and counted.
-pub(crate) const KV_EVENTS_HEAD: usize = 40;
+pub const KV_EVENTS_HEAD: usize = 40;
 const KV_EVENTS_KEPT: usize = 400;
 
 struct KvEvents {
@@ -635,6 +631,7 @@ pub fn kv_events() -> (Vec<String>, usize) {
 /// Which of two interleaved streams an event belongs to, so a front-end can
 /// route the main task and a concurrent aside to different places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AsideStream {
     /// The main task's continuation.
     Main,
@@ -736,6 +733,7 @@ pub struct StructuredTurn<'a> {
 /// where the C does not speculate), which is what [`active`](Self::active)
 /// tests: the front-ends hide the segment entirely rather than showing `1.0x`
 /// for a run that never drafted anything.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SpecStats {
     /// Speculative steps taken.
@@ -829,6 +827,7 @@ impl<'a> Prompt<'a> {
 }
 
 /// Events streamed by [`Engine::generate`].
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     /// Prefill progress update.
@@ -846,6 +845,7 @@ pub enum EngineEvent {
 /// Per-pass token accounting reported by an online provider. Local engines do
 /// not populate this (there is no billed usage to report); providers fill it
 /// from the API's `usage` block so the agent can tally `/usage` across a session.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenUsage {
     /// Prompt tokens billed this pass (for Anthropic, the *uncached* remainder;
@@ -906,6 +906,7 @@ pub fn rate_since(mark: Option<(std::time::Instant, i32)>, count: i32) -> f64 {
 }
 
 /// Outcome of a generation pass.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct GenerationStats {
     /// Number of tokens generated.
@@ -945,12 +946,21 @@ pub struct GenerationStats {
 }
 
 /// Engine error with a human-readable message.
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug)]
 pub struct EngineError {
     message: String,
     /// True when the backend does not implement the requested operation, so
     /// the caller can fall back rather than treat it as a hard failure.
     unsupported: bool,
+    /// True when the engine's process died under the call and was replaced:
+    /// the call's work is lost and the live session is empty (a cold
+    /// session) on the next call.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    crashed: bool,
 }
 
 impl EngineError {
@@ -959,7 +969,27 @@ impl EngineError {
         Self {
             message: message.into(),
             unsupported: false,
+            crashed: false,
         }
+    }
+
+    /// An error for a call that lost its engine process (see
+    /// [`Self::is_crashed`]).
+    #[must_use]
+    pub fn crashed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            unsupported: false,
+            crashed: true,
+        }
+    }
+
+    /// Whether the engine process crashed under this call. A respawned
+    /// engine starts from an empty session, so the caller treats the next
+    /// call as one on a cold session.
+    #[must_use]
+    pub fn is_crashed(&self) -> bool {
+        self.crashed
     }
 
     /// Marks an operation the engine does not implement (e.g. an engine
@@ -970,6 +1000,7 @@ impl EngineError {
         Self {
             message: "operation not supported by this engine".to_string(),
             unsupported: true,
+            crashed: false,
         }
     }
 
@@ -1132,7 +1163,7 @@ pub trait Engine: Debug + Send {
     /// One question per call, deliberately: an earlier design answered several
     /// questions off one prefilled state by rewinding between them, which is
     /// unsound on plank's main model family (see the annotation on
-    /// [`Ds4Session::decide`](crate::ds4engine::Ds4Session::decide) for why). A
+    /// `Ds4Session::decide` for why). A
     /// caller with several questions about one state issues several calls; the
     /// state's tokens are unchanged between them so a real implementation can
     /// still reuse the common prefix.
@@ -1236,6 +1267,26 @@ pub trait Engine: Debug + Send {
         false
     }
 
+    /// Whether [`generate_batch`](Self::generate_batch) can decode multiple
+    /// sub-agent prompts in a single batched GPU pass over a shared prefix.
+    fn supports_batch_fanout(&self) -> bool {
+        false
+    }
+
+    /// Generates replies for `prompts` concurrently in a single batched GPU
+    /// pass over their longest common token prefix. `on_event` receives
+    /// `(slot_index, event)` for live prefill progress, aggregate batched
+    /// tok/s speed updates, and per-slot debug mirror streaming.
+    fn generate_batch(
+        &mut self,
+        _prompts: &[&str],
+        _opts: &GenerationOptions,
+        _interrupt: &dyn Fn() -> bool,
+        _on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+        None
+    }
+
     /// Approximate token count of `text` for context accounting.
     fn count_tokens(&self, text: &str) -> i32 {
         // ~4 bytes per token is the usual rough estimate.
@@ -1259,6 +1310,90 @@ pub trait Engine: Debug + Send {
     /// default reports lack of support rather than pretending to restore.
     fn set_kv(&mut self, _cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
         Err(EngineError::new("engine does not support KV snapshots"))
+    }
+
+    /// Whether this engine keeps KV snapshots behind plugin-side handles
+    /// ([`snapshot_handle`](Self::snapshot_handle) and friends). Default `false`.
+    ///
+    /// A handle is an ephemeral `u64` the engine issues; it names a snapshot
+    /// that lives in the engine's own process and dies with it. Nothing about
+    /// a handle is ever persisted, so a caller always keeps a durable
+    /// fallback (`get_kv`, `kv_save_to`).
+    fn supports_handles(&self) -> bool {
+        false
+    }
+
+    /// Captures the live session behind a new handle.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the engine has no handles or no live
+    /// session to capture. The default is [`EngineError::unsupported`].
+    fn snapshot_handle(&mut self) -> Result<u64, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Returns the live session to the snapshot behind `handle`.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] for an unknown, dropped or lost handle.
+    fn restore_handle(&mut self, _handle: u64) -> Result<(), EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Releases the snapshot behind `handle`; an unknown handle is ignored.
+    fn drop_handle(&mut self, _handle: u64) {}
+
+    /// Resets the session to `system`, then restores the snapshot behind
+    /// `handle`, as one operation. The default composes
+    /// [`warm_reset`](Self::warm_reset) and
+    /// [`restore_handle`](Self::restore_handle); a remote engine overrides it
+    /// to do both in one request, so the caller never sees the half-way state.
+    ///
+    /// # Errors
+    /// Returns the first error either step gives.
+    fn reset_and_load_handle(&mut self, system: &str, handle: u64) -> Result<(), EngineError> {
+        self.warm_reset(system)?;
+        self.restore_handle(handle)
+    }
+
+    /// Writes the engine's KV to `path` signed with `signature`.
+    ///
+    /// `Ok(true)` means written; `Ok(false)` means the engine holds no KV to
+    /// save. The default routes through [`get_kv`](Self::get_kv) and the
+    /// existing on-disk format, so a remote engine can override it to write
+    /// on its own side of a process boundary.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the file cannot be written.
+    fn kv_save_to(&mut self, path: &std::path::Path, signature: &str) -> Result<bool, EngineError> {
+        let Some(cache) = self.get_kv() else {
+            return Ok(false);
+        };
+        cache
+            .persist(path, signature)
+            .map_err(|e| EngineError::new(format!("writing KV to {}: {e}", path.display())))?;
+        Ok(true)
+    }
+
+    /// Loads `path` if its embedded signature equals `signature` and restores
+    /// it through [`set_kv`](Self::set_kv).
+    ///
+    /// `Ok(true)` means restored; `Ok(false)` is a miss (absent, stale or
+    /// corrupt file) and means prefill instead.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] when the file was valid but the engine refused
+    /// to restore it.
+    fn kv_load_from(
+        &mut self,
+        path: &std::path::Path,
+        signature: &str,
+    ) -> Result<bool, EngineError> {
+        let Some(cache) = crate::kvcache::KVCache::from_file(path, signature) else {
+            return Ok(false);
+        };
+        self.set_kv(&cache)?;
+        Ok(true)
     }
 
     /// Frees the live KV session, keeping the model open.
@@ -1300,6 +1435,17 @@ pub trait Engine: Debug + Send {
     /// `/steer`). False by default; true for engines whose forward pass
     /// applies steering vectors (Qwen4).
     fn supports_steering(&self) -> bool {
+        false
+    }
+
+    /// Whether this engine's KV lives in another process, so a caller moving
+    /// a whole snapshot should use [`kv_save_to`](Self::kv_save_to) and
+    /// [`kv_load_from`](Self::kv_load_from), whose file IO happens on the far
+    /// side, rather than [`get_kv`](Self::get_kv) and
+    /// [`set_kv`](Self::set_kv), which would carry the multi-GiB blob
+    /// through the connection. The default `false` keeps such a caller on
+    /// `get_kv`/`set_kv`, as for every engine in this process.
+    fn saves_kv_by_path(&self) -> bool {
         false
     }
 
@@ -1466,8 +1612,10 @@ pub trait Engine: Debug + Send {
     /// `agents.maxParallel` is minimised against it, so a local engine forces
     /// serial dispatch no matter what the setting says.
     ///
-    /// Parallel local sub-agents would need a host that schedules several KV
-    /// sessions over one model; that remains future work.
+    /// Routing local sidechains through `EngineHost` sessions
+    /// (which already do admission and round-robin scheduling) would let a
+    /// KV-backed engine report more than 1; that is the seam for parallel local
+    /// sub-agents, which remains future work.
     fn max_parallel(&self) -> usize {
         1
     }
@@ -1555,6 +1703,42 @@ pub struct VisionEmbedding {
     pub fingerprint: [u8; 32],
 }
 
+impl VisionEmbedding {
+    /// Marker in `fingerprint[8..16]` of an opaque embedding.
+    const OPAQUE_MARK: [u8; 8] = *b"PLUGINVE";
+
+    /// An embedding that stays in an engine plugin: no data, only the id the
+    /// plugin issued and the number of visual tokens. Identity is by id.
+    #[must_use]
+    pub fn opaque(id: u64, token_count: u32) -> Self {
+        let mut fingerprint = [0u8; 32];
+        fingerprint[..8].copy_from_slice(&id.to_le_bytes());
+        fingerprint[8..16].copy_from_slice(&Self::OPAQUE_MARK);
+        Self {
+            data: Vec::new(),
+            token_count,
+            layout: 0,
+            grid_width: 0,
+            grid_height: 0,
+            width: 0,
+            height: 0,
+            content_width: 0,
+            content_height: 0,
+            fingerprint,
+        }
+    }
+
+    /// The plugin-issued id, when this is an [`opaque`](Self::opaque) embedding.
+    #[must_use]
+    pub fn opaque_id(&self) -> Option<u64> {
+        (self.fingerprint[8..16] == Self::OPAQUE_MARK).then(|| {
+            let mut id = [0u8; 8];
+            id.copy_from_slice(&self.fingerprint[..8]);
+            u64::from_le_bytes(id)
+        })
+    }
+}
+
 impl PartialEq for VisionEmbedding {
     fn eq(&self, other: &Self) -> bool {
         self.fingerprint == other.fingerprint
@@ -1580,23 +1764,6 @@ impl PartialEq for VisionImage {
 
 impl Eq for VisionImage {}
 
-/// Text force-fed to close an unclosed `<think>` before the model retries a
-/// tool call. Matches the C server's injection byte for byte.
-pub const THINK_RECOVERY_TEXT: &str = "</think>\n\n";
-
-/// Decides when a generation loop should force-close an unclosed `<think>`
-/// because the model started a tool call inside it.
-///
-/// Port of the policy half of `chat_think_tool_recovery`. Waiting for a
-/// `</think>` that never comes stalls the turn: the stanza is never scanned as
-/// executable and gets dropped at parse time. Rather than rewrite sampled
-/// context, recover *forward* — feed `</think>` plus a blank line and let the
-/// model continue. Measured on the real model, that position predicts a fresh
-/// stanza opening so strongly that the call restarts cleanly on the executable
-/// side of the close. Re-emitting the stanza opening as well is
-/// counterproductive: with the dangling opening right before the close and a
-/// forced copy right after it, the model reads the call as already made and
-/// ends the turn. The dangling opening stays harmlessly inside reasoning.
 /// Incremental UTF-8 decoder for byte-level token streams.
 ///
 /// Byte-level BPE tokenizers split multi-byte characters (emoji, CJK) across
@@ -1930,6 +2097,57 @@ mod tests {
         numeric_thinking_model, pass_budget, pass_limit, reusable_prefix, think_level_unsupported,
     };
 
+    #[cfg(feature = "serde")]
+    #[test]
+    fn wire_types_round_trip_through_json() {
+        let opts = GenerationOptions {
+            think_mode: ThinkMode::Level(25),
+            ..GenerationOptions::default()
+        };
+        let back: GenerationOptions =
+            serde_json::from_str(&serde_json::to_string(&opts).unwrap()).unwrap();
+        assert_eq!(back.think_mode, ThinkMode::Level(25));
+        assert_eq!(back.n_predict, opts.n_predict);
+
+        let ev = EngineEvent::Text("héllo".to_owned());
+        let back: EngineEvent = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert!(matches!(back, EngineEvent::Text(ref t) if t == "héllo"));
+
+        let err = EngineError::unsupported();
+        let back: EngineError =
+            serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
+        assert!(back.is_unsupported());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn stats_types_round_trip_through_json() {
+        let stats = super::GenerationStats {
+            generated: 7,
+            limit: Some(GenLimit::Context),
+            usage: Some(super::TokenUsage {
+                input_tokens: 1,
+                output_tokens: 2,
+                cache_read_tokens: 3,
+                cache_write_tokens: 4,
+            }),
+            ..super::GenerationStats::default()
+        };
+        let back: super::GenerationStats =
+            serde_json::from_str(&serde_json::to_string(&stats).unwrap()).unwrap();
+        assert_eq!(back.generated, 7);
+        assert_eq!(back.limit, Some(GenLimit::Context));
+        assert_eq!(back.usage, stats.usage);
+
+        let kv = super::KvReuse {
+            live: 10,
+            common: 4,
+        };
+        let back: super::KvReuse =
+            serde_json::from_str(&serde_json::to_string(&kv).unwrap()).unwrap();
+        assert_eq!((back.live, back.common), (10, 4));
+    }
+
     #[test]
     fn pass_budget_keeps_one_token_spare_plus_the_reserve() {
         // Unlimited output: the window decides, short by one and the reserve.
@@ -2157,12 +2375,9 @@ mod tests {
         assert!(ThinkMode::Level(100).thinks());
     }
 
-    // The C's `DS4_THINK_LEVEL_BASE` is 1000, and the named modes keep the
-    // exact discriminants the FFI boundary has always carried.
-
     // On DeepSeek V4.1 the C maps `Medium` (its `HIGH`) to 75 and `Max` to 100
     // (`ds4_deepseek41_reasoning_effort_text`, `refs/ds4/ds4.c:41934-41935`);
-    // `append_effort_prefix` (`src/ds4engine.rs`) asks for
+    // `append_effort_prefix` (`crates/ds4-engine/src/ds4engine.rs`) asks for
     // `THINK_LOW_EFFORT_LEVEL` on `Low` for the same reason. Effort must
     // strictly increase off < low < medium < max, never leaving `low`
     // unspecified (which would make it indistinguishable from — or worse,
@@ -2641,6 +2856,27 @@ mod tests {
     }
 
     #[test]
+    fn opaque_embedding_carries_id_and_tokens_and_a_real_one_has_no_id() {
+        let e = super::VisionEmbedding::opaque(77, 12);
+        assert_eq!(e.opaque_id(), Some(77));
+        assert_eq!(e.token_count, 12);
+        assert!(e.data.is_empty());
+        assert_eq!(e, super::VisionEmbedding::opaque(77, 12));
+        assert_ne!(e, super::VisionEmbedding::opaque(78, 12));
+        assert_eq!(dummy_embedding([1; 32]).opaque_id(), None);
+    }
+
+    #[test]
+    fn handles_are_unsupported_by_default() {
+        let mut engine = EchoEngine::new(4096);
+        assert!(!engine.supports_handles());
+        assert!(engine.snapshot_handle().is_err());
+        assert!(engine.restore_handle(1).is_err());
+        engine.drop_handle(1);
+        assert!(engine.reset_and_load_handle("sys", 1).is_err());
+    }
+
+    #[test]
     fn echo_engine_vision_encode_returns_unsupported() {
         let mut engine = EchoEngine::new(4096);
         let err = engine
@@ -2675,6 +2911,122 @@ mod tests {
         };
         assert_eq!(a, b, "same path + embedding => equal");
         assert_ne!(a, c, "different path => not equal");
+    }
+
+    /// Scripted engine holding a fixed KV, recording what `set_kv` receives.
+    #[derive(Debug, Default)]
+    struct KvEngine {
+        cache: Option<crate::kvcache::KVCache>,
+        restored: Vec<Vec<u8>>,
+        refuse: bool,
+    }
+
+    impl Engine for KvEngine {
+        fn generate(
+            &mut self,
+            _prompt: super::Prompt<'_>,
+            _opts: &GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<super::GenerationStats, EngineError> {
+            Err(EngineError::unsupported())
+        }
+
+        fn ctx_size(&self) -> i32 {
+            0
+        }
+
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            self.cache.clone()
+        }
+
+        fn set_kv(&mut self, cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
+            if self.refuse {
+                return Err(EngineError::new("engine refused the KV"));
+            }
+            self.restored.push(cache.kv().to_vec());
+            Ok(())
+        }
+    }
+
+    fn kv_cache() -> crate::kvcache::KVCache {
+        crate::kvcache::KVCache::new(
+            vec![1, 2, 3, 4, 5],
+            crate::ds4tokens::TokenTranscript::new(),
+        )
+    }
+
+    fn kv_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("plank-kv-api-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn kv_save_to_writes_a_file_that_decodes_under_the_signature() {
+        let dir = kv_dir("save");
+        let path = dir.join("a.kv_raw");
+        let mut e = KvEngine {
+            cache: Some(kv_cache()),
+            ..KvEngine::default()
+        };
+        assert!(e.kv_save_to(&path, "sig").unwrap());
+        let back = crate::kvcache::KVCache::from_file(&path, "sig").expect("decodes");
+        assert_eq!(back.encode("sig"), kv_cache().encode("sig"));
+        assert!(crate::kvcache::KVCache::from_file(&path, "other").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_save_to_reports_false_when_the_engine_has_no_kv() {
+        let dir = kv_dir("nokv");
+        let path = dir.join("a.kv_raw");
+        let mut e = KvEngine::default();
+        assert!(!e.kv_save_to(&path, "sig").unwrap());
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_from_restores_a_matching_file() {
+        let dir = kv_dir("load");
+        let path = dir.join("a.kv_raw");
+        kv_cache().persist(&path, "sig").unwrap();
+        let mut e = KvEngine::default();
+        assert!(e.kv_load_from(&path, "sig").unwrap());
+        assert_eq!(e.restored, vec![vec![1, 2, 3, 4, 5]]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_from_is_a_miss_on_signature_mismatch_absent_and_corrupt_files() {
+        let dir = kv_dir("miss");
+        let good = dir.join("good.kv_raw");
+        kv_cache().persist(&good, "sig").unwrap();
+        let corrupt = dir.join("corrupt.kv_raw");
+        std::fs::write(&corrupt, b"garbage with no structure").unwrap();
+        let mut e = KvEngine::default();
+        assert!(!e.kv_load_from(&good, "other").unwrap());
+        assert!(!e.kv_load_from(&dir.join("absent.kv_raw"), "sig").unwrap());
+        assert!(!e.kv_load_from(&corrupt, "sig").unwrap());
+        assert!(e.restored.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kv_load_from_surfaces_an_engine_refusal() {
+        let dir = kv_dir("refuse");
+        let path = dir.join("a.kv_raw");
+        kv_cache().persist(&path, "sig").unwrap();
+        let mut e = KvEngine {
+            refuse: true,
+            ..KvEngine::default()
+        };
+        let err = e.kv_load_from(&path, "sig").unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -19,8 +19,7 @@ Hierarchical like the MCP config: `~/.plank/settings.json` applies everywhere, `
 ```json
 {
   "engine": { "model": "~/models/ds4.gguf", "threads": 8,
-              "backend": "metal", "power": 80, "ctx": 262144,
-              "thinkingToolCalls": true },
+              "backend": "metal", "power": 80, "ctx": 262144 },
   "ui":     { "respectGitignore": true, "popupRows": 15, "indexRefreshSecs": 5,
               "historySize": 512, "showToolCalls": false, "showToolResults": false,
               "showThinking": true, "notifications": "always", "notifyAfterSecs": 10 },
@@ -52,7 +51,6 @@ Changes write `./.plank/settings.json` and apply immediately. The one-key form b
 | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. |
 | `power` | unset | GPU power cap percent. Same as `--power`. |
 | `ctx` | 1048576 | context window in tokens. Same as `-c`. |
-| `thinkingToolCalls` | `true` | dispatch tool calls emitted inside the thinking block. `false` for strict ds4 parity. |
 
 ### `ui`
 

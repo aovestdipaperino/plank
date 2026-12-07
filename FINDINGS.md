@@ -81,7 +81,7 @@ commit 68ba9aa5.
   fixture).
 - **KV-cache identity is textual, not structural.** The sysprompt checkpoint
   fingerprint is SHA-1(model name ‖ NUL ‖ system prompt text); a mismatched
-  fingerprint means rebuild, never trust (`src/ds4engine.rs`,
+  fingerprint means rebuild, never trust (`crates/ds4-engine/src/ds4engine.rs`,
   `checkpoint_fingerprint`). Retokenizing a previous reply's *text* does
   not reproduce its sampled token ids: BPE encoding is many-to-one, and the
   tokenizer picks *one* canonical segmentation (its merge order), while the
@@ -144,7 +144,7 @@ commit 68ba9aa5.
   C's `w->transcript`) instead of the `replies: Vec<SampledReply>` splice cache.
   Each turn *reconciles* the UI's rendered transcript against the buffer's spans
   by a structural common-prefix on (role, text) keys (`build_prompt` →
-  `reconcile` in `src/ds4engine.rs`): the matching prefix keeps its exact tokens
+  `reconcile` in `crates/ds4-engine/src/ds4engine.rs`): the matching prefix keeps its exact tokens
   verbatim; at the first divergence the tail is dropped and retokenized (user/
   system/tool retokenize deterministically; a re-appended assistant section pays
   one re-prefill the KV was already going to force). This is robust to any text
@@ -269,13 +269,13 @@ commit 68ba9aa5.
   savings need a real model or the `PLANK_KV_DEBUG` trace to observe.
 - **`count_tokens` must subtract chat-template overhead** so it reports
   text-only counts; the template wrapper is measured once at engine startup
-  (`src/ds4engine.rs`).
+  (`crates/ds4-engine/src/ds4engine.rs`).
 - **Trace timestamps are byte-for-byte `agent_trace_time`**
   (`clock_gettime`-derived formatting, `src/trace.rs:127`).
 - **A session snapshot owns its buffer; `ds4_session_snapshot_free` frees only
   what the engine allocated.** `ds4_session_save_snapshot` allocates the
   buffer, so the owning `SessionSnapshot` wrapper frees it on drop
-  (`src/snapshot.rs`). But *loading* a snapshot read back from disk must wrap
+  (`crates/ds4-engine/src/snapshot.rs`). But *loading* a snapshot read back from disk must wrap
   the caller's `Vec` in a **transient, non-owning** `Ds4SessionSnapshot` and
   never call the free — the buffer is Rust's, and freeing it via the C
   allocator double-frees. Hence `SessionSnapshot::restore_bytes` builds the
@@ -1113,6 +1113,22 @@ at 68ba9aa5 by the removed recorders and harnesses. Regenerating any of them
 needs the C at 323ea7d7. `crates/gguf-delta-ffi` keeps its C header: it is a
 C ABI for `.ggd` deltas, not part of the ds4 engine, and
 `crates/inkling-fast-engine` keeps its Objective-C Metal shim.
+## Removing the in-think tool-call guard — two loose ends
+
+- **Inkling's counted prompt size was raised without a recount.** With the
+  `engine.thinkingToolCalls` switch gone, Flint and Inkling always carry
+  `FLINT_NO_DRAFT_LINE` (the old permissive mode dropped it along with the
+  in-think line). `COUNTED_PROMPT_BYTES` in `src/inklingbudget.rs` went from
+  21,053 to 21,176 to match, but `TOOLS_PROMPT_TOKENS` (6,421) was left
+  unchanged and no real-file count was taken, so the token constant is about
+  30 tokens optimistic until it is recounted on the real model file (see the
+  test's own instructions). The window floor has a 473-token margin over the
+  usable minimum, so nothing is known to break.
+- **`TOOLS_PROMPT_QWEN` still says "Tool calls are not allowed inside
+  <think></think>".** The old switch only ever stripped the DSML prompt's
+  line, never the Qwen one, so the removal did not touch it. Qwen is
+  unreachable without its feature; drop the sentence if that dialect is
+  revived.
 
 ## Part 2 — Environment & tooling
 
@@ -1228,7 +1244,7 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   Metal kernel dir compiled in via `env!("DS4_METAL_DIR")` was the CI
   runner's checkout, so every brew install failed model load with a
   misleading "failed to open model" (fixed in v0.9.10). `metal_source_dir`
-  in `src/ds4engine.rs` now resolves at runtime: `DS4_METAL_DIR` env →
+  in `crates/ds4-engine/src/ds4engine.rs` now resolves at runtime: `DS4_METAL_DIR` env →
   compile-time path (dev builds) → `../share/plank/metal` next to the
   executable (bottles ship the kernels there). Keep any new bundled-asset
   lookup on the same pattern.
@@ -1451,7 +1467,7 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   as `<｜SSML｜tool_calls>` with every other byte right. `engine.thinkingToolCalls`
   amplifies it: stripping `IN_THINK_PROHIBITION` puts every tool call
   off-distribution inside `<think>`, which flattens the distribution over those
-  spelled-out pieces. `src/ds4engine.rs:517` notes that a re-appended assistant
+  spelled-out pieces. `crates/ds4-engine/src/ds4engine.rs:517` notes that a re-appended assistant
   section retokenizes from text, so a compaction or resume converts the whole
   call history from control-token DSML to the spelled-out form at once.
   Mitigated, not fixed, by `dsml::MARKER_NAMES`: `SSML` is accepted as a parse
@@ -2154,7 +2170,7 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   plain-REPL Ctrl-C reached the child only by accident and the TUI never
   signalled it at all.
 - **The engine's cancel flag outlives the generation that raised it.** The
-  thread-local `INTERRUPT` in `src/ds4engine.rs` and the C `cancel_cb`
+  thread-local `INTERRUPT` in `crates/ds4-engine/src/ds4engine.rs` and the C `cancel_cb`
   registered on the session both stay set after an interrupted generation;
   `generate`/`prefill` reset them on entry but `warm_sync` never did, so the
   next sync stopped at once with rc 2 and was reported as a *failed* prefill.
@@ -4066,6 +4082,29 @@ catalog and treat the `inkling` family as ds4, downloading 23 to 28 GB for a
 C engine that cannot open it. This deliberately departs from the Inkling
 adapter spec, which asked for "version 2 to 3": the rule above wins, and the
 release notes should say the catalog version did not move.
+
+## The ds4 catalog engines gained a `syntax` hint without a version bump
+
+`ds4vision`, `ds41` and `qwen` now carry `"syntax": "dsml"`, `"dsml41"` and
+`"qwen"`, the tool-call dialect their checkpoints speak (the C's shape names
+"DeepSeek V4 Flash Vision Experimental", "DeepSeek V4.1 Flash" and "Qwen3.8
+Flash Next", through `ToolSyntax::for_model_name`). Without it the managed
+ds4 plugin route could not pick a plugin entry for an engine not downloaded
+yet, so the first launch of a fresh ds41 or qwen ran in-process.
+
+`family` was the obvious slot and is the wrong one. 7.0.x clients read any
+`family` other than `gemma` as a DeepSeek engine, and today's `family`
+already decides the transcript extension, the fit rules and the native
+routing (an unknown value means "needs a newer plank"). A new key that old
+clients never read changes nothing for them, and nothing for the new
+client's `family` paths either: `selection_family` still resolves an
+undownloaded ds41 to `Ds4`, so its transcript extension is what it was.
+
+The hint is only a forecast. `ds4plugin::route_syntax` uses it only while
+the file is absent; once the file is on disk its header wins and a mismatch
+is not an error (the handshake then checks the file's dialect). An unknown
+value is dropped at selection and the engine behaves as hintless. The
+catalog `version` stays 2, for the reason in the section above.
 
 
 ## Inkling behind `NativeEngine`

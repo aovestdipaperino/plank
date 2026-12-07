@@ -730,64 +730,15 @@ enum PassError {
     Preflight,
     /// The DSML itself was wrong.
     Dsml,
-    /// The DSML was fine but sat inside `<think></think>`.
-    InThink,
 }
 
 /// Builds the model-visible payload for a failed generation pass, matching
 /// the C worker loop: a preflight failure is fed back verbatim, a DSML parse
 /// failure gets the C's `invalid DSML tool call: ` prefix plus the syntax
 /// reminder so the model can correct its markup.
-///
-/// A call made inside `<think></think>` is the exception, and a deliberate
-/// divergence from the C (`ds4_agent.c:7853` routes it through the malformed
-/// path): its markup was *valid*, it was in the wrong place. Prefixing it with
-/// "invalid DSML tool call" and handing over the syntax reminder tells the
-/// model to fix something that was never broken, so it gets the placement rule
-/// verbatim — the same sentence the tools prompt already gave it — and no
-/// syntax reminder at all.
 fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax) -> String {
     match kind {
         PassError::Preflight => format!("Tool error: {err}\n"),
-        // Written without a `\`-continued literal on purpose: continuations
-        // strip the next line's indentation, which is a silent way to mangle
-        // model-facing text (see CLAUDE.md).
-        // Gemma's thinking block closes with `<channel|>`, not `</think>`;
-        // telling it to write a tag it never emits would not close anything.
-        PassError::InThink if syntax == sysprompt::ToolSyntax::Gemma => format!(
-            concat!(
-                "Tool error: {}\n",
-                "The tool call was not run. Close the thinking block with ",
-                "<channel|>, then emit the same call again.\n",
-            ),
-            sysprompt::GEMMA_IN_THINK_PROHIBITION
-        ),
-        // Flint's template deletes `<think>` and `</think>` from tool and user
-        // text, so its wording names neither tag (nor DSML, which it never
-        // speaks). Inkling reuses it: its wording names no tag either.
-        PassError::InThink
-            if matches!(
-                syntax,
-                sysprompt::ToolSyntax::Flint | sysprompt::ToolSyntax::Inkling
-            ) =>
-        {
-            format!(
-                concat!(
-                    "Tool error: {}\n",
-                    "The tool call was not run. End your thinking, ",
-                    "then emit the same call again.\n",
-                ),
-                sysprompt::FLINT_IN_THINK_LINE
-            )
-        }
-        PassError::InThink => format!(
-            concat!(
-                "Tool error: {}\n",
-                "The tool call was not run. Close the thinking block with ",
-                "</think>, then emit the same call again.\n",
-            ),
-            sysprompt::IN_THINK_PROHIBITION
-        ),
         // Named for the dialect the model actually speaks, with its own
         // reminder text, each pinned against the C (`agent_dsml_syntax_reminder`
         // / `agent_dsml41_syntax_reminder` / `agent_qwen_syntax_reminder`) as is
@@ -1233,11 +1184,9 @@ fn stopped_by_user(interrupted: bool, user_interrupt: bool, stopped_at_tool_call
 }
 
 /// Which [`PassError`] a finished pass represents.
-fn pass_error_kind(preflight: bool, in_think_rejected: bool) -> PassError {
+fn pass_error_kind(preflight: bool) -> PassError {
     if preflight {
         PassError::Preflight
-    } else if in_think_rejected {
-        PassError::InThink
     } else {
         PassError::Dsml
     }
@@ -1472,8 +1421,8 @@ impl Drop for TuiCompactSink<'_> {
 ///
 /// Callers pass `ended_in_think` already gated on whether the pass actually
 /// produced tool calls or a tool-error payload to feed back — never on
-/// `ended_in_think` alone. An in-think stanza that gets discarded (parity
-/// mode) or a stream cut short by user interrupt produces no continuation,
+/// `ended_in_think` alone. A stream cut short by user interrupt (or a
+/// pass that produced neither calls nor an error) produces no continuation,
 /// so the C reference never appends `</think>` there either; appending one
 /// keeps the transcript well-formed only for the continuing case. The chat
 /// template re-opens thinking on the next pass, so reasoning resumes. Cheap
@@ -1630,6 +1579,86 @@ struct SubagentDone {
     /// Whether that window was connected while the sidechain ran, so its
     /// passes already reached the console and need no `/repro` replay.
     mirrored: bool,
+}
+
+/// One sub-agent of a [`Agent::run_batched_fanout`]: its own transcript plus
+/// the bookkeeping the lockstep rounds need.
+struct BatchedSlot {
+    label: String,
+    task: String,
+    session: Session,
+    output: String,
+    done: bool,
+    force_final: bool,
+    error: Option<String>,
+    pending_calls: Vec<ToolCall>,
+    mirror: crate::debugmirror::SubagentMirror,
+}
+
+/// What every round of a batched fan-out reads and never changes, captured
+/// once up front.
+struct BatchedEnv {
+    system: String,
+    opts: crate::engine::GenerationOptions,
+    show_thinking: bool,
+    show_tool_calls: bool,
+    tool_names: Vec<String>,
+    syntax: crate::sysprompt::ToolSyntax,
+    wants_structured: bool,
+    status_tx: Option<Sender<UiEvent>>,
+    fanout_start: Instant,
+}
+
+impl BatchedEnv {
+    fn think_off(&self) -> bool {
+        matches!(self.opts.think_mode, crate::engine::ThinkMode::Off)
+    }
+}
+
+/// Opens a [`BatchedSlot`] per `(label, task, optional_agent_body)` spec.
+///
+/// Duplicate labels are disambiguated (e.g. four "general-purpose" subtasks ->
+/// "general-purpose #1" .. "general-purpose #4") so `SubagentPane::begin` opens a
+/// distinct roster row for every concurrent sub-agent.
+fn open_batched_slots(
+    specs: &[(String, String, Option<String>)],
+    goal: Option<&crate::goal::GoalState>,
+) -> Vec<BatchedSlot> {
+    let mut label_totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (label, _, _) in specs {
+        *label_totals.entry(label.as_str()).or_insert(0) += 1;
+    }
+    let mut label_seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    specs
+        .iter()
+        .map(|(label, task, body)| {
+            let count = label_totals.get(label.as_str()).copied().unwrap_or(1);
+            let display_label = if count > 1 {
+                let k = label_seen.entry(label.as_str()).or_insert(0);
+                *k += 1;
+                format!("{label} #{k}")
+            } else {
+                label.clone()
+            };
+            let mut session = Session::new();
+            session.push(Message::user(crate::agents::task_message(
+                body.as_deref(),
+                task,
+                goal,
+            )));
+            BatchedSlot {
+                mirror: crate::debugmirror::open_subagent(&display_label),
+                label: display_label,
+                task: task.clone(),
+                session,
+                output: String::new(),
+                done: false,
+                force_final: false,
+                error: None,
+                pending_calls: Vec::new(),
+            }
+        })
+        .collect()
 }
 
 struct FanoutSlot {
@@ -3175,9 +3204,7 @@ impl<'a, R: CycleRerun<'a>> crate::gpuyield::CycleHost for AgentCycle<'_, 'a, R>
     fn save(&mut self) -> Option<Self::Snapshot> {
         let dir = self.agent.gpu_yield.snapshot_dir();
         let engine = self.agent.slot_mut(&self.slot)?;
-        engine
-            .get_kv()
-            .map(|kv| crate::gpuyield::Snapshot::store(kv, &dir))
+        crate::gpuyield::Snapshot::take(engine.as_mut(), &dir)
     }
 
     fn release(&mut self) {
@@ -4944,11 +4971,12 @@ impl Agent<'_> {
         slot: &EngineSlot,
         snapshot: crate::gpuyield::Snapshot,
     ) -> Result<(), String> {
-        let cache = snapshot.load()?;
-        let engine = self
-            .slot_mut(slot)
-            .ok_or_else(|| "the model's engine slot is gone".to_owned())?;
-        engine.set_kv(&cache).map_err(|e| e.to_string())
+        let Some(engine) = self.slot_mut(slot) else {
+            snapshot.discard();
+            return Err("the model's engine slot is gone".to_owned());
+        };
+        // By path for an engine plugin, so the KV never crosses its pipe.
+        snapshot.restore_into(engine.as_mut())
     }
 
     /// The fallback after a missing or refused snapshot: the reopened engine
@@ -5233,6 +5261,38 @@ impl Agent<'_> {
         if parsed.is_empty() {
             return "Tool error: fanout requires a non-empty 'subtasks' JSON array\n".to_string();
         }
+
+        // Single-session batched GPU fanout path (e.g. Inkling 2 Metal):
+        // when >= 2 subtasks share the local engine and none ask for a custom
+        // alt engine or git worktree isolation, decode all subtasks together
+        // in batched GPU steps over a shared prefix!
+        if parsed.len() >= 2
+            && self.engine.supports_batch_fanout()
+            && self.tool_ctx.subagent_depth < crate::tools::SUBAGENT_DEPTH_CAP
+        {
+            let mut specs: Vec<(String, String, Option<String>)> = Vec::with_capacity(parsed.len());
+            let mut eligible = true;
+            for st in &parsed {
+                if let Some(def) = self.agents.iter().find(|d| d.name == st.name) {
+                    if def.engine.is_some() || def.isolate {
+                        eligible = false;
+                        break;
+                    }
+                    specs.push((st.name.clone(), st.task.clone(), Some(def.body.clone())));
+                } else {
+                    specs.push((st.name.clone(), st.task.clone(), None));
+                }
+            }
+            if eligible {
+                let reports = self.run_batched_fanout(&specs);
+                let mut out = String::new();
+                for (i, (st, (_, report))) in parsed.iter().zip(reports).enumerate() {
+                    let _ = writeln!(out, "Subtask {} ({name}):\n{report}", i + 1, name = st.name);
+                }
+                return out;
+            }
+        }
+
         let mut out = String::new();
         for (i, st) in parsed.iter().enumerate() {
             // Reuse the `agent` driver: it resolves the name, sets up worktree
@@ -5256,6 +5316,330 @@ impl Agent<'_> {
             let _ = writeln!(out, "Subtask {} ({name}):\n{report}", i + 1, name = st.name);
         }
         out
+    }
+
+    /// Runs `specs` (`(label, task, optional_agent_body)`) concurrently on a
+    /// single local engine that supports [`Engine::generate_batch`]: all live
+    /// sub-agents decode together in one batched Metal pass per round over
+    /// their shared prefix KV, driving the native sub-agent UX (roster rows,
+    /// live tok/s speed meter, buffered sub-agent panes, sidechain dumps) while
+    /// dispatching tool calls safely on the main thread between rounds.
+    fn run_batched_fanout(
+        &mut self,
+        specs: &[(String, String, Option<String>)],
+    ) -> Vec<(String, String)> {
+        const MAX_ROUNDS: usize = 40;
+        let mut slots = open_batched_slots(specs, self.active_goal());
+
+        let labels: Vec<&str> = slots.iter().map(|s| s.label.as_str()).collect();
+        self.emit_sub(crate::worker::UiEvent::Dim(crate::tui::subagents_signpost(
+            &labels,
+        )));
+        for slot in &slots {
+            self.emit_sub(crate::worker::UiEvent::SubStart {
+                label: slot.label.clone(),
+                task: slot.task.clone(),
+            });
+        }
+
+        let parent_sink = self.route_status_to_sub_pane();
+        let env = self.batched_env();
+        self.tool_ctx.subagent_depth += 1;
+        for round in 0..MAX_ROUNDS {
+            if slots.iter().all(|s| s.done) || crate::interrupt::pending() {
+                break;
+            }
+            let last_round = round + 1 == MAX_ROUNDS;
+            if last_round {
+                for slot in slots.iter_mut().filter(|s| !s.done && !s.force_final) {
+                    slot.session
+                        .push(Message::user(crate::agents::final_round_reminder()));
+                }
+            }
+            if !self.run_batched_round(&env, &mut slots, last_round) {
+                break;
+            }
+            self.dispatch_batched_tool_calls(&mut slots);
+        }
+        self.tool_ctx.subagent_depth -= 1;
+        self.tool_ctx.status_sink = parent_sink;
+
+        self.collect_batched_results(&slots)
+    }
+
+    /// Routes tool status notices into the sub-agent pane instead of the main
+    /// transcript, matching `run_sidechain_quietly`. Returns the parent's sink
+    /// for the caller to put back.
+    fn route_status_to_sub_pane(&mut self) -> Option<crate::tools::StatusSinkFn> {
+        let parent_sink = self.tool_ctx.status_sink.take();
+        self.tool_ctx.status_sink = match &self.sub_sink {
+            SubSinkTarget::Events(tx) => {
+                let tx = tx.clone();
+                Some(Box::new(move |msg: &str| {
+                    let _ = tx.send(crate::worker::UiEvent::Sub(Box::new(
+                        crate::worker::UiEvent::SystemStatus(msg.to_owned()),
+                    )));
+                }))
+            }
+            SubSinkTarget::Null | SubSinkTarget::Stdout => None,
+        };
+        parent_sink
+    }
+
+    /// Captures what a batched fan-out's rounds read from the agent.
+    fn batched_env(&self) -> BatchedEnv {
+        let mut opts = self.gen_opts.clone();
+        opts.think_mode = self.think;
+        BatchedEnv {
+            system: self.system.clone(),
+            opts,
+            show_thinking: crate::settings::show_thinking_effective(),
+            show_tool_calls: crate::settings::active().ui.show_tool_calls,
+            tool_names: sysprompt::tool_names(&self.tool_ctx.mcp),
+            syntax: crate::sysprompt::ToolSyntax::for_model_name(&self.engine.model_name()),
+            wants_structured: self.engine.wants_structured(),
+            status_tx: match &self.sub_sink {
+                SubSinkTarget::Events(tx) => Some(tx.clone()),
+                SubSinkTarget::Null | SubSinkTarget::Stdout => None,
+            },
+            fanout_start: Instant::now(),
+        }
+    }
+
+    /// One batched generation over every live slot, then each slot's result
+    /// folded back into its own transcript. Returns `false` when the rounds
+    /// should stop (no live slot, or the engine cannot batch).
+    fn run_batched_round(
+        &mut self,
+        env: &BatchedEnv,
+        slots: &mut [BatchedSlot],
+        last_round: bool,
+    ) -> bool {
+        let mut live_indices: Vec<usize> = Vec::new();
+        let mut prompt_strings: Vec<String> = Vec::new();
+        for (i, slot) in slots.iter().enumerate() {
+            if !slot.done {
+                let recovery = recovery_session(&slot.session);
+                prompt_strings.push(render_transcript(&recovery, &env.system));
+                live_indices.push(i);
+            }
+        }
+        if live_indices.is_empty() {
+            return false;
+        }
+        let prompt_refs: Vec<&str> = prompt_strings.iter().map(String::as_str).collect();
+        let mirror_ids: Vec<crate::debugmirror::MirrorId> = live_indices
+            .iter()
+            .map(|&idx| slots[idx].mirror.id())
+            .collect();
+        if !env.think_off() && !env.wants_structured {
+            for &mid in &mirror_ids {
+                crate::debugmirror::push_to(mid, "<think>");
+            }
+        }
+
+        // Drive LiveStatus + LocalPass so the footer speed meter shows live
+        // prefill progress and aggregate batched decode tok/s, and tee each
+        // slot's tokens live into its own debugmirror window.
+        let local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
+        let mut live = env.status_tx.as_ref().map(|_| {
+            LiveStatus::new(
+                self.engine.count_tokens(prompt_refs[0]),
+                env.fanout_start,
+                self.engine.ctx_size(),
+                self.power_percent,
+                self.think,
+                self.engine.model_name(),
+                self.tool_ctx.bash.running_count(),
+            )
+        });
+        let batch_res = self.engine.generate_batch(
+            &prompt_refs,
+            &env.opts,
+            &crate::interrupt::pending,
+            &mut |bi, ev| {
+                if let EngineEvent::Text(t) = &ev
+                    && !t.is_empty()
+                    && let Some(&mid) = mirror_ids.get(bi)
+                {
+                    crate::debugmirror::push_to(mid, t);
+                }
+                if let (Some(live), Some(tx)) = (live.as_mut(), env.status_tx.as_ref())
+                    && let Some(status) = live.on_event(&ev, false, false, false)
+                {
+                    let _ = tx.send(UiEvent::Status(status));
+                }
+            },
+        );
+        drop(local_pass);
+        for &mid in &mirror_ids {
+            crate::debugmirror::flush_to(mid);
+        }
+
+        let Some(batch_res) = batch_res else {
+            for &idx in &live_indices {
+                slots[idx].error = Some("batched generation unavailable".to_owned());
+                slots[idx].done = true;
+            }
+            return false;
+        };
+
+        for (idx, res) in live_indices.into_iter().zip(batch_res) {
+            self.absorb_batched_result(env, &mut slots[idx], res, last_round);
+        }
+        true
+    }
+
+    /// Folds one slot's batched generation result into its transcript: an
+    /// engine error or aborted pass ends the slot, a tool-call pass queues its
+    /// calls for [`Agent::dispatch_batched_tool_calls`].
+    fn absorb_batched_result(
+        &mut self,
+        env: &BatchedEnv,
+        slot: &mut BatchedSlot,
+        res: Result<(String, crate::engine::GenerationStats), crate::engine::EngineError>,
+        last_round: bool,
+    ) {
+        let (raw_text, stats) = match res {
+            Err(e) => {
+                slot.error = Some(e.to_string());
+                slot.done = true;
+                return;
+            }
+            Ok(ok) => ok,
+        };
+        let sink = crate::viz::CollectSink::default();
+        let collected = sink.clone();
+        let mut stream = StreamRenderer::with_syntax(sink, env.syntax);
+        stream.set_freeze_on_error(true);
+        stream.set_show_thinking(env.show_thinking);
+        stream.set_show_tool_calls(env.show_tool_calls);
+        stream.set_think_status(false);
+        stream.set_tool_names(env.tool_names.clone());
+        if !env.think_off() && !env.wants_structured {
+            stream.begin_in_think();
+        }
+        stream.push(&raw_text);
+        stream.finish();
+        slot.output.push_str(&collected.take());
+        match finish_quiet_pass(
+            &stream,
+            raw_text,
+            stats,
+            crate::insights::GuardSnapshot::default(),
+        ) {
+            Err(abort) => {
+                if !abort.partial.is_empty() {
+                    slot.session.push(Message::assistant(abort.partial));
+                }
+                slot.error = Some(abort.error);
+                slot.done = true;
+            }
+            Ok(pass) => {
+                self.emit_sub(crate::worker::UiEvent::SubTokens {
+                    label: Some(slot.label.clone()),
+                    prefill: u64::try_from(pass.stats.prefill_tokens.max(0)).unwrap_or(0),
+                    generated: u64::try_from(pass.stats.generated.max(0)).unwrap_or(0),
+                });
+                self.note_pass(
+                    Some(&slot.label),
+                    &pass.stats,
+                    pass.guard.clone(),
+                    pass_stop_text(false, pass.tool_error.as_deref(), pass.calls.len()),
+                );
+                slot.session.push(Message::assistant(pass.assistant_text));
+                if last_round || slot.force_final {
+                    slot.done = true;
+                } else if let Some(payload) = pass.tool_error {
+                    slot.session.push(Message::user(format!(
+                        "<tool_result>{payload}</tool_result>"
+                    )));
+                } else if pass.calls.is_empty() {
+                    slot.done = true;
+                } else {
+                    slot.pending_calls = pass.calls;
+                }
+            }
+        }
+    }
+
+    /// Runs every slot's queued tool calls serially on this thread, each under
+    /// its own sub-agent label, and feeds the observations back as that slot's
+    /// next user turn.
+    fn dispatch_batched_tool_calls(&mut self, slots: &mut [BatchedSlot]) {
+        let pending: Vec<(usize, Vec<ToolCall>)> = slots
+            .iter_mut()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let calls = std::mem::take(&mut s.pending_calls);
+                (!calls.is_empty()).then_some((i, calls))
+            })
+            .collect();
+        for (i, calls) in pending {
+            // Switch active sub-agent context so tool activity appears under
+            // this slot's label in the sub-agent pane.
+            self.emit_sub(crate::worker::UiEvent::SubStart {
+                label: slots[i].label.clone(),
+                task: slots[i].task.clone(),
+            });
+            let outer_label = self.tool_ctx.subagent_label.replace(slots[i].label.clone());
+            let observations = self.run_tool_calls(&calls);
+            self.tool_ctx.subagent_label = outer_label;
+            self.sync_tasks_after_dispatch();
+            self.tool_ctx.edit_previews.clear();
+            self.tool_ctx.task_completions.clear();
+            self.tool_ctx.hook_warnings.clear();
+            let images = std::mem::take(&mut self.pending_images);
+            slots[i].session.push(
+                Message::user(format!("<tool_result>{observations}</tool_result>"))
+                    .with_images(images),
+            );
+        }
+    }
+
+    /// Flushes every slot's buffered output into the sub-agent pane and records
+    /// its sidechain dump, matching `run_agent_fanout` + `flush_fanout_panes`,
+    /// returning one `agent` result per slot.
+    fn collect_batched_results(&mut self, slots: &[BatchedSlot]) -> Vec<(String, String)> {
+        let fork_at = self.session.transcript.len();
+        let mut results = Vec::with_capacity(slots.len());
+        for slot in slots {
+            self.emit_sub(crate::worker::UiEvent::SubStart {
+                label: slot.label.clone(),
+                task: slot.task.clone(),
+            });
+            if !slot.output.trim().is_empty() {
+                self.emit_sub(crate::worker::UiEvent::Sub(Box::new(
+                    crate::worker::UiEvent::Visible(slot.output.clone()),
+                )));
+            }
+            self.emit_sub(crate::worker::UiEvent::SubEnd);
+
+            let report = last_assistant_text(&slot.session.transcript);
+            let (out, outcome) = match (&slot.error, report) {
+                (Some(e), _) => (
+                    format!("Tool error: sub-agent failed: {e}\n"),
+                    format!("failed: {e}"),
+                ),
+                (None, Some(r)) => (format!("Sub-agent report:\n{r}\n"), "report".to_owned()),
+                (None, None) => (
+                    "Tool error: sub-agent produced no report\n".to_string(),
+                    "no report".to_owned(),
+                ),
+            };
+            let mut dump = crate::repro::SidechainDump::new(
+                &slot.label,
+                &slot.task,
+                fork_at,
+                &slot.session.transcript,
+                slot.mirror.ordinal(),
+                crate::debugmirror::is_connected(slot.mirror.id()),
+            );
+            dump.outcome = outcome;
+            self.remember_sidechain(dump);
+            results.push(("agent".to_string(), out));
+        }
+        results
     }
 
     /// Creates the throwaway worktree for an `isolation: worktree` sub-agent
@@ -5527,9 +5911,6 @@ impl Agent<'_> {
         let ctx = PassCtx {
             opts: live_opts,
             think_off: matches!(live_opts.think_mode, crate::engine::ThinkMode::Off),
-            // Read here, not inside the pass: `settings::install_for_test` is
-            // thread-local, so a spawned pass would silently see defaults.
-            thinking_tool_calls: crate::settings::active().engine.thinking_tool_calls,
             display: PassDisplay {
                 show_thinking: crate::settings::show_thinking_effective(),
                 show_tool_calls: crate::settings::active().ui.show_tool_calls,
@@ -5656,7 +6037,6 @@ impl QuietAbort {
 struct PassCtx<'a> {
     opts: &'a crate::engine::GenerationOptions,
     think_off: bool,
-    thinking_tool_calls: bool,
     /// What the pass's renderer shows, read on the main thread like the other
     /// fields (`settings::install_for_test` is thread-local).
     display: PassDisplay,
@@ -6125,7 +6505,6 @@ fn generate_pass(
     );
     stream.set_freeze_on_error(true);
     stream.set_preflight(preflight);
-    stream.set_thinking_tool_calls(ctx.thinking_tool_calls);
     stream.set_show_thinking(ctx.display.show_thinking);
     stream.set_show_tool_calls(ctx.display.show_tool_calls);
     stream.set_think_status(ctx.display.think_status);
@@ -6253,7 +6632,7 @@ fn finish_quiet_pass<S: RenderSink>(
     let ended_in_think = finished.ended_in_think;
     if let Some(err) = preflight_error.as_deref().or(finished.error) {
         let payload = tool_error_payload(
-            pass_error_kind(preflight_error.is_some(), finished.in_think_rejected),
+            pass_error_kind(preflight_error.is_some()),
             err,
             stream.syntax(),
         );
@@ -6598,7 +6977,7 @@ impl Agent<'_> {
             }
             if let Some(err) = preflight_error.as_deref().or(finished.error) {
                 let payload = tool_error_payload(
-                    pass_error_kind(preflight_error.is_some(), finished.in_think_rejected),
+                    pass_error_kind(preflight_error.is_some()),
                     err,
                     self.tool_syntax(),
                 );
@@ -7176,10 +7555,7 @@ impl Agent<'_> {
         let mut text = if settings.context.short_reminder {
             sysprompt::build_short_system_prompt_reminder(&self.tool_ctx.mcp, self.tool_syntax())
         } else {
-            sysprompt::build_system_prompt_reminder(
-                &self.tool_ctx.mcp,
-                !settings.engine.thinking_tool_calls,
-            )
+            sysprompt::build_system_prompt_reminder(&self.tool_ctx.mcp)
         };
         if !self.cfg.system.is_empty() {
             text.push_str("\nAdditional system instructions reminder:\n");
@@ -8478,7 +8854,6 @@ impl Agent<'_> {
             m.role == crate::session::Role::User && m.text.starts_with("<tool_result>")
         });
         stream.set_think_status(!crate::settings::show_thinking_effective() && after_tool_result);
-        stream.set_thinking_tool_calls(settings.engine.thinking_tool_calls);
         stream.set_tool_names(sysprompt::tool_names(&self.tool_ctx.mcp));
         stream.set_preflight(edit_preflight(&self.tool_ctx));
     }
@@ -9403,7 +9778,6 @@ impl Agent<'_> {
         let saved = self.session.render.unwrap_or(now);
         let show_tool_calls = saved.show_tool_calls;
         let show_thinking = saved.show_thinking;
-        let thinking_tool_calls = crate::settings::active().engine.thinking_tool_calls;
         let tool_names = sysprompt::tool_names(&self.tool_ctx.mcp);
         let pre_open_think =
             !matches!(self.think, crate::engine::ThinkMode::Off) && !self.engine.wants_structured();
@@ -9453,7 +9827,6 @@ impl Agent<'_> {
                     stream.set_replay(true);
                     stream.set_show_tool_calls(show_tool_calls);
                     stream.set_show_thinking(show_thinking);
-                    stream.set_thinking_tool_calls(thinking_tool_calls);
                     stream.set_tool_names(tool_names.clone());
                     if pre_open_think {
                         stream.begin_in_think();
@@ -9934,37 +10307,25 @@ the original is frozen and listed in /tree"
     /// the backend has no KV to persist (echo stub) — saving is best-effort
     /// and never fails the `/save` itself.
     ///
-    /// The KV comes from the shared [`Engine::get_kv`] primitive; this layer
-    /// only picks the [`KvKey::Session`] it is stored under — the file is named
-    /// by session id but signed with the fingerprint, so a payload captured
-    /// under another model or system prompt reads back as a miss.
+    /// The KV is written by the engine itself through
+    /// [`SessionStore::kv_save_engine`], so a hosted engine's payload never
+    /// crosses its pipe; this layer only picks the [`KvKey::Session`] it is
+    /// stored under — the file is named by session id but signed with the
+    /// fingerprint, so a payload captured under another model or system prompt
+    /// reads back as a miss.
     fn save_session_payload(&mut self) -> Option<String> {
-        if self.session.id.is_empty() {
-            return None;
-        }
-        // No KV support (echo stub) or nothing prefilled yet: nothing to save.
-        let cache = self.engine.get_kv()?;
-        self.store_payload(&cache)
-    }
-
-    /// Writes an already-captured KV as the session payload. Split out of
-    /// [`Agent::save_session_payload`] so a caller that already holds a `get_kv`
-    /// can store it without paying for a second capture of the same bytes. (It
-    /// was originally split so the end-of-turn flush could serve both the
-    /// payload and a ladder rung from one capture; turn-end rung capture is
-    /// gone — rungs are anchored before a tool result instead — but the
-    /// already-captured entry point stays useful.)
-    fn store_payload(&mut self, cache: &crate::kvcache::KVCache) -> Option<String> {
+        // Checked before the engine writes anything: inside a sidechain the
+        // transcript carries a fork about to be truncated away.
         if self.session.id.is_empty() || self.in_sidechain() {
             return None;
         }
         // Same ordering note as `push_rung`, on the payload side: on a turn
-        // where the opportunistic microcompact fired, `cache` here is the
-        // engine's KV for the RESTORED rung's shorter prefix, but the
-        // fingerprint below is computed from `self.session`, i.e. the
-        // POST-rewrite transcript. So the blob's bytes and its signature
-        // describe two different token spans. Safe on read-back for the same
-        // reason: `set_kv` restores the blob's own span buffer, and
+        // where the opportunistic microcompact fired, the engine's KV here is
+        // the KV for the RESTORED rung's shorter prefix, but the fingerprint
+        // below is computed from `self.session`, i.e. the POST-rewrite
+        // transcript. So the blob's bytes and its signature describe two
+        // different token spans. Safe on read-back for the same reason:
+        // `set_kv` restores the blob's own span buffer, and
         // `ds4_session_common_prefix` decides reuse by real token comparison,
         // not by trusting the fingerprint's span. Recorded, not restructured.
         let key = crate::session::KvKey::Session {
@@ -9990,11 +10351,15 @@ the original is frozen and listed in /tree"
             name: self.session.id.clone(),
             title: self.session.title.clone(),
         };
+        let model = self.engine.model_name();
+        // `Ok(false)`: no KV support (echo stub) or nothing prefilled yet,
+        // nothing to save.
         match self
             .store
-            .kv_store_labeled(&key, cache, parent, &self.engine.model_name(), &label)
+            .kv_save_engine(&mut *self.engine, &key, parent, &model, &label)
         {
-            Ok(()) => Some(format!(
+            Ok(false) => None,
+            Ok(true) => Some(format!(
                 "saved KV payload ({:.2} MB)",
                 crate::session::to_mb(self.store.payload_bytes(&self.session.id))
             )),
@@ -10279,9 +10644,11 @@ the original is frozen and listed in /tree"
             index: rung.index,
             fp: self.payload_fingerprint_for(&prefix),
         };
-        // A stale or unloadable rung just means the rebuild happens anyway.
-        let cache = self.store.kv_load(&key)?;
-        self.engine.set_kv(&cache).ok()?;
+        // A stale, unloadable or refused rung just means the rebuild happens
+        // anyway. By path, so a hosted engine reads the blob itself.
+        if !matches!(self.store.kv_load_engine(&mut *self.engine, &key), Ok(true)) {
+            return None;
+        }
         crate::engine::kv_debug(|| {
             format!(
                 "ladder restore: rung {} (spans={} tokens={}) for {why}",
@@ -10388,11 +10755,12 @@ the original is frozen and listed in /tree"
     /// there was a payload to consider; a stale, missing-fingerprint, or
     /// unloadable payload just falls back to re-prefill.
     ///
-    /// The staleness gate is [`SessionStore::kv_load`], which only returns a
-    /// cache when the stored signature equals the fingerprint; a matching cache
-    /// is then fed back through the shared [`Engine::set_kv`] primitive
-    /// (`SessionSnapshot::restore_bytes`, the non-owning path — see
-    /// `FINDINGS.md` on the double-free).
+    /// The staleness gate is [`SessionStore::kv_load_engine`]: the engine
+    /// reads the payload file itself (so a hosted engine's KV never crosses
+    /// its pipe) and restores it only when the stored signature equals the
+    /// fingerprint. In-process engines do that through the shared
+    /// [`Engine::set_kv`] primitive (`SessionSnapshot::restore_bytes`, the
+    /// non-owning path — see `FINDINGS.md` on the double-free).
     fn load_session_payload(&mut self, s: &Session) -> Option<String> {
         if s.id.is_empty() {
             return None;
@@ -10404,13 +10772,13 @@ the original is frozen and listed in /tree"
             id: s.id.clone(),
             fp: self.payload_fingerprint_for(s),
         };
-        // kv_load returns None for a missing file too; the file exists here, so
-        // None means stale/corrupt => re-prefill.
-        let Some(cache) = self.store.kv_load(&key) else {
-            return Some("KV payload is stale; the transcript will be re-prefilled".to_owned());
-        };
-        match self.engine.set_kv(&cache) {
-            Ok(()) => {
+        // A miss is `Ok(false)` for a missing file too; the file exists here,
+        // so a miss means stale/corrupt => re-prefill.
+        match self.store.kv_load_engine(&mut *self.engine, &key) {
+            Ok(false) => {
+                Some("KV payload is stale; the transcript will be re-prefilled".to_owned())
+            }
+            Ok(true) => {
                 self.payload_restored = true;
                 Some("restored KV payload; resume skips re-prefill".to_owned())
             }
@@ -12702,6 +13070,9 @@ the original is frozen and listed in /tree"
         if self.tool_ctx.subagent_depth >= crate::tools::SUBAGENT_DEPTH_CAP {
             return None;
         }
+        if let Some(local_specs) = self.batched_fanout_specs(calls) {
+            return Some(self.run_batched_fanout(&local_specs));
+        }
         // Resolve every call before touching the cache, so an ineligible block
         // leaves no engine removed and no transcript disturbed.
         let mut specs = Vec::with_capacity(calls.len());
@@ -12718,44 +13089,7 @@ the original is frozen and listed in /tree"
             let spec = self.resolve_alt_spec(def.engine.clone())?;
             specs.push((task.to_owned(), def.body.clone(), spec, def.name.clone()));
         }
-        // Now take the engines. Any that turns out serial-only sends the whole
-        // block back to the serial path with every engine returned.
-        let mut slots: Vec<FanoutSlot> = Vec::with_capacity(specs.len());
-        for (task, body, spec, label) in &specs {
-            match self.take_alt_engine(spec) {
-                Ok((key, engine)) if engine.max_parallel() > 1 => {
-                    let mut session = Session::new();
-                    session.push(Message::user(crate::agents::task_message(
-                        Some(body.as_str()),
-                        task,
-                        self.active_goal(),
-                    )));
-                    slots.push(FanoutSlot {
-                        key,
-                        engine,
-                        session,
-                        label: label.clone(),
-                        task: task.clone(),
-                        output: String::new(),
-                        pending_calls: Vec::new(),
-                        done: false,
-                        error: None,
-                        trips: 0,
-                        force_final: false,
-                        mirror: crate::debugmirror::open_subagent(label),
-                    });
-                }
-                Ok((key, engine)) => {
-                    self.alt_engines.insert(key, engine);
-                    self.return_slot_engines(slots);
-                    return None;
-                }
-                Err(_) => {
-                    self.return_slot_engines(slots);
-                    return None;
-                }
-            }
-        }
+        let mut slots = self.take_fanout_slots(&specs)?;
         let cap = slots
             .iter()
             .map(|s| s.engine.max_parallel())
@@ -12795,6 +13129,87 @@ the original is frozen and listed in /tree"
         Some(results)
     }
 
+    /// Resolves a block of `agent` calls into `(label, task, body)` specs for
+    /// [`Agent::run_batched_fanout`], or `None` when the block is not eligible.
+    ///
+    /// Single-session batched GPU fanout path for local sub-agents (e.g.
+    /// Inkling 2 Metal): when every call targets the main local engine (no alt
+    /// engine, no git worktree isolation), decode all sub-agents together in
+    /// batched GPU passes over a shared prefix.
+    fn batched_fanout_specs(
+        &self,
+        calls: &[ToolCall],
+    ) -> Option<Vec<(String, String, Option<String>)>> {
+        if !self.engine.supports_batch_fanout() {
+            return None;
+        }
+        let mut local_specs: Vec<(String, String, Option<String>)> =
+            Vec::with_capacity(calls.len());
+        for call in calls {
+            let task = call
+                .arg_value("task")
+                .or_else(|| call.arg_value("prompt"))
+                .map_or("", str::trim);
+            if task.is_empty() {
+                return None;
+            }
+            let name = call.arg_value("name").unwrap_or("").trim();
+            let def = self.agents.iter().find(|d| d.name == name && d.auto)?;
+            if def.engine.is_some() || def.isolate {
+                return None;
+            }
+            local_specs.push((def.name.clone(), task.to_owned(), Some(def.body.clone())));
+        }
+        (local_specs.len() >= 2).then_some(local_specs)
+    }
+
+    /// Takes the alt engine for every resolved spec and opens a [`FanoutSlot`]
+    /// on each. Any engine that turns out serial-only (or fails to open) sends
+    /// the whole block back to the serial path (`None`) with every engine
+    /// returned.
+    fn take_fanout_slots(
+        &mut self,
+        specs: &[(String, String, crate::agents::AgentEngine, String)],
+    ) -> Option<Vec<FanoutSlot>> {
+        let mut slots: Vec<FanoutSlot> = Vec::with_capacity(specs.len());
+        for (task, body, spec, label) in specs {
+            match self.take_alt_engine(spec) {
+                Ok((key, engine)) if engine.max_parallel() > 1 => {
+                    let mut session = Session::new();
+                    session.push(Message::user(crate::agents::task_message(
+                        Some(body.as_str()),
+                        task,
+                        self.active_goal(),
+                    )));
+                    slots.push(FanoutSlot {
+                        key,
+                        engine,
+                        session,
+                        label: label.clone(),
+                        task: task.clone(),
+                        output: String::new(),
+                        pending_calls: Vec::new(),
+                        done: false,
+                        error: None,
+                        trips: 0,
+                        force_final: false,
+                        mirror: crate::debugmirror::open_subagent(label),
+                    });
+                }
+                Ok((key, engine)) => {
+                    self.alt_engines.insert(key, engine);
+                    self.return_slot_engines(slots);
+                    return None;
+                }
+                Err(_) => {
+                    self.return_slot_engines(slots);
+                    return None;
+                }
+            }
+        }
+        Some(slots)
+    }
+
     /// The lockstep rounds of a fan-out: concurrent generation, then serial
     /// dispatch.
     ///
@@ -12818,7 +13233,6 @@ the original is frozen and listed in /tree"
         let ctx = PassCtx {
             opts: &opts,
             think_off: matches!(opts.think_mode, crate::engine::ThinkMode::Off),
-            thinking_tool_calls: crate::settings::active().engine.thinking_tool_calls,
             display: PassDisplay {
                 show_thinking: crate::settings::show_thinking_effective(),
                 show_tool_calls: crate::settings::active().ui.show_tool_calls,
@@ -12882,6 +13296,11 @@ the original is frozen and listed in /tree"
                 })
                 .collect();
             for (i, calls) in pending {
+                self.emit_sub(crate::worker::UiEvent::Dim(format!(
+                    "fanout [{}]: running {} tool call(s)...",
+                    slots[i].label,
+                    calls.len()
+                )));
                 let observations = self.run_tool_calls(&calls);
                 self.sync_tasks_after_dispatch();
                 // The sidechain has no UI to drain these into.
@@ -14711,6 +15130,11 @@ impl Agent<'_> {
             if IMAGES_ENABLED && clip_checked.elapsed() >= Duration::from_secs(3) {
                 clip_has_image = crate::imagepaste::clipboard_has_image();
                 clip_checked = Instant::now();
+            }
+            // A hosted engine's notes (a plugin respawned mid-turn) wait for
+            // here because a raw stderr write would paint over the frame.
+            for note in crate::enginenote::drain() {
+                log.push_dim(note);
             }
             remote_drain(rem);
             // Blink the idle title's cursor. Unconditional because `title::tick`
@@ -19069,13 +19493,9 @@ impl Agent<'_> {
         let error = preflight_error
             .map(|e| tool_error_payload(PassError::Preflight, e, stream.syntax()))
             .or_else(|| {
-                finished.error.map(|e| {
-                    tool_error_payload(
-                        pass_error_kind(false, finished.in_think_rejected),
-                        e,
-                        stream.syntax(),
-                    )
-                })
+                finished
+                    .error
+                    .map(|e| tool_error_payload(pass_error_kind(false), e, stream.syntax()))
             });
         let user_interrupt = shared.interrupt.load(Ordering::Relaxed);
         // A real interrupt (Esc) takes precedence; only otherwise is a stopped
@@ -23199,7 +23619,6 @@ fn new_agent(
             &cfg.system,
             &tool_ctx.mcp,
             &wasm_tools,
-            !crate::settings::active().engine.thinking_tool_calls,
             syntax,
             // The `suspend_model` note: only a run that holds a local model it
             // can reopen (the same factory that arms the GPU-yield cycle).
@@ -27361,7 +27780,7 @@ mod tests {
             // left five `out<N>.txt` behind on every `cargo test --lib`.
             tool_ctx: ToolContext::new(dir.to_path_buf()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -33281,12 +33700,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Regression: `/resume` replays a stored assistant message whose tool
-    /// call was dispatched from inside `<think>`. The replay renderer must
-    /// pick up `thinking_tool_calls` from settings the same way the live
-    /// turn paths do, or the stanza is flagged with an "ignored" notice
-    /// immediately followed by that call's own stored tool result. Under
-    /// default settings `show_tool_calls` is off, so this asserts what is
+    /// Under default settings `show_tool_calls` is off, so this asserts what is
     /// actually observable rather than the banner text (see
     /// `bash_stanza_hides_dsml_and_shows_banner` in `viz.rs` for that case).
     #[test]
@@ -33356,7 +33770,6 @@ mod tests {
 
     #[test]
     fn replay_history_consumes_in_think_tool_call_instead_of_ignoring_it() {
-        // Opt this thread into in-think dispatch; the shipped default is off.
         // Installing settings runs `debugmirror::reconcile`, and with
         // showThinking on that clears the mirror registry process-wide; take
         // the console lock so a concurrent console test is not disconnected.
@@ -33364,7 +33777,6 @@ mod tests {
         // Also opt into showThinking (now off by default) since this test
         // asserts the thinking text itself renders.
         let mut settings = crate::settings::Settings::default();
-        settings.engine.thinking_tool_calls = true;
         settings.ui.show_thinking = true;
         let _settings_guard = crate::settings::install_for_test(settings);
         let dir = scratch_dir("resume-replay-in-think");
@@ -36389,7 +36801,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36535,77 +36947,10 @@ mod tests {
         assert_eq!(exact, "done</think>");
     }
 
+    /// A syntax failure carries the dialect's prefix and reminder; a preflight
+    /// failure is fed back verbatim.
     #[test]
-    fn a_discarded_in_think_stanza_tells_the_model_it_was_misplaced() {
-        // Parity mode (`StreamRenderer` default: thinking tool calls not
-        // allowed): a stanza fired mid-thought is discarded, so the pass
-        // produces no calls. It must still report *why*, and the reason is
-        // placement, not syntax — the markup here is perfectly well formed.
-        const BASH_STANZA: &str = concat!(
-            "<tool_call>\n",
-            "<function=bash>\n",
-            "<parameter=command>\nls -la\n</parameter>\n",
-            "</function>\n",
-            "</tool_call>",
-        );
-        let mut stream = StreamRenderer::new(NullSink);
-        stream.push(format!("<think>let me look{BASH_STANZA}"));
-        stream.finish();
-        let finished = stream.finished();
-        assert!(finished.ended_in_think, "block should still be open");
-        assert!(finished.calls.is_empty(), "call must be discarded");
-        assert!(finished.in_think_rejected, "rejected for its placement");
-        assert_eq!(
-            finished.error,
-            Some(crate::sysprompt::IN_THINK_PROHIBITION),
-            "the model must be told about placement, not syntax"
-        );
-
-        // The pass continues (an error is fed back), so the open think block
-        // is closed before the tool_result — an unterminated <think> must
-        // never sit in front of a user message.
-        let turn_continues = !finished.calls.is_empty() || finished.error.is_some();
-        assert!(turn_continues);
-        let mut assistant_text = format!("let me look{BASH_STANZA}");
-        close_open_think(
-            &mut assistant_text,
-            finished.ended_in_think && turn_continues,
-        );
-        assert!(
-            assistant_text.ends_with("</think>"),
-            "got: {assistant_text}"
-        );
-    }
-
-    /// Regression: an in-think call used to be reported to the model as
-    /// invalid DSML — sometimes as "incomplete DSML tool call", the parser's
-    /// verdict on a stanza it never got to finish. Both send the model
-    /// rewriting markup that was correct. It gets the placement rule instead,
-    /// with no syntax reminder attached.
-    #[test]
-    fn the_in_think_payload_talks_about_placement_not_syntax() {
-        let payload = tool_error_payload(
-            PassError::InThink,
-            "incomplete tool call",
-            sysprompt::ToolSyntax::Qwen,
-        );
-        assert!(
-            payload.contains(crate::sysprompt::IN_THINK_PROHIBITION),
-            "{payload:?}"
-        );
-        assert_eq!(
-            payload,
-            concat!(
-                "Tool error: Tool calls are not allowed inside <think></think>;",
-                " finish thinking before emitting <tool_call>.\n",
-                "The tool call was not run. Close the thinking block with ",
-                "</think>, then emit the same call again.\n",
-            ),
-            "exact model-facing wording"
-        );
-        assert!(!payload.contains("invalid Qwen"), "{payload:?}");
-
-        // A genuine syntax failure is untouched: prefix and reminder both.
+    fn tool_error_payloads_follow_the_pass_error_kind() {
         let qwen = tool_error_payload(
             PassError::Dsml,
             "unclosed parameter",
@@ -36637,24 +36982,10 @@ mod tests {
             "{p}"
         );
         assert!(p.contains("<|tool_call>call:"), "{p}");
-        let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Gemma);
-        assert!(t.contains("<channel|>") && !t.contains("</think>"), "{t}");
     }
 
     #[test]
     fn inkling_tool_errors_name_no_tag_of_another_dialect() {
-        let t = tool_error_payload(
-            PassError::InThink,
-            "",
-            crate::sysprompt::ToolSyntax::Inkling,
-        );
-        assert!(
-            t.starts_with("Tool error:") && !t.contains("</think>") && !t.contains("<channel|>")
-        );
-        assert!(t.contains(crate::sysprompt::FLINT_IN_THINK_LINE));
-        assert!(t.ends_with(
-            "The tool call was not run. End your thinking, then emit the same call again.\n"
-        ));
         let p = tool_error_payload(
             PassError::Dsml,
             "junk",
@@ -36664,21 +36995,9 @@ mod tests {
         assert!(p.contains(crate::sysprompt::inkling_syntax_reminder()));
     }
 
-    /// Flint's template deletes `<think>` and `</think>` from tool text, so
-    /// its in-think error names neither tag, nor DSML, and survives escaping.
+    /// A malformed Flint call is named for Flint and never speaks DSML.
     #[test]
-    fn tool_error_for_flint_names_no_think_tag_and_no_dsml() {
-        let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Flint);
-        assert_eq!(
-            t,
-            concat!(
-                "Tool error: Tool calls are only run after your thinking block ends:",
-                " finish thinking first, then emit the call.\n",
-                "The tool call was not run. End your thinking, then emit the same call again.\n",
-            )
-        );
-        assert!(!t.contains("think>") && !t.contains("<channel|>"), "{t}");
-        assert!(!t.contains("DSML"), "{t}");
+    fn tool_error_for_flint_names_no_dsml() {
         let p = tool_error_payload(PassError::Dsml, "junk", crate::sysprompt::ToolSyntax::Flint);
         assert!(
             p.starts_with("Tool error: invalid Flint tool call: junk\n"),
@@ -36691,31 +37010,14 @@ mod tests {
         assert!(!p.contains("DSML"), "{p}");
     }
 
-    /// What the model actually reads: the payload after the template's own
-    /// escape is the payload unchanged, with no hole where a tag was.
-    #[cfg(feature = "flint")]
-    #[test]
-    fn flint_in_think_error_survives_the_template_escape() {
-        let t = tool_error_payload(PassError::InThink, "", crate::sysprompt::ToolSyntax::Flint);
-        let seen = flint_engine::template::escape(&t);
-        assert_eq!(seen, t);
-        assert!(!seen.contains("  ") && !seen.contains(" ,"), "{seen}");
-        assert!(
-            seen.contains("finish thinking first, then emit the call"),
-            "{seen}"
-        );
-    }
-
     #[test]
     #[allow(clippy::too_many_lines)]
     fn tool_call_inside_think_is_dispatched_and_the_block_is_closed() {
         // The interrupt flag is process-wide: a test raising it mid-turn would
         // cut this turn short (see `interrupt::test_guard`).
         let _interrupt_guard = crate::interrupt::test_guard();
-        // Opt this thread into in-think dispatch; the shipped default is off.
-        let mut settings = crate::settings::Settings::default();
-        settings.engine.thinking_tool_calls = true;
-        let _settings_guard = crate::settings::install_for_test(settings);
+        let _settings_guard =
+            crate::settings::install_for_test(crate::settings::Settings::default());
         let dir = std::env::temp_dir().join(format!("plank-ui-think-tool-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let engine = ScriptedEngine {
@@ -36749,7 +37051,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36869,7 +37171,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -36978,7 +37280,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -37091,6 +37393,178 @@ mod tests {
         }
     }
 
+    /// What a [`PathKvEngine`] was asked to do, shared with the test after the
+    /// engine moves into the agent.
+    #[derive(Debug, Default)]
+    struct PathKvLog {
+        saved_to: Vec<std::path::PathBuf>,
+        loaded_from: Vec<std::path::PathBuf>,
+        refuse: bool,
+    }
+
+    /// An engine that moves KV only by path, as a hosted engine does:
+    /// `get_kv`/`set_kv` panic, so a durable site that still captures by
+    /// value (and would send the bytes over a plugin pipe) fails the test.
+    #[derive(Debug)]
+    struct PathKvEngine(std::sync::Arc<std::sync::Mutex<PathKvLog>>);
+
+    impl PathKvEngine {
+        fn new() -> (Self, std::sync::Arc<std::sync::Mutex<PathKvLog>>) {
+            let log = std::sync::Arc::new(std::sync::Mutex::new(PathKvLog::default()));
+            (Self(std::sync::Arc::clone(&log)), log)
+        }
+    }
+
+    impl Engine for PathKvEngine {
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            Ok(GenerationStats::default())
+        }
+        fn ctx_size(&self) -> i32 {
+            100_000
+        }
+        fn model_name(&self) -> String {
+            "path-kv-model".to_owned()
+        }
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            panic!("by-value get_kv on a path-only engine")
+        }
+        fn set_kv(&mut self, _cache: &crate::kvcache::KVCache) -> Result<(), EngineError> {
+            panic!("by-value set_kv on a path-only engine")
+        }
+        fn kv_save_to(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, EngineError> {
+            crate::kvcache::KVCache::new(
+                b"path-kv-bytes".to_vec(),
+                crate::ds4tokens::TokenTranscript::new(),
+            )
+            .persist(path, signature)
+            .map_err(|e| EngineError::new(e.to_string()))?;
+            self.0.lock().unwrap().saved_to.push(path.to_path_buf());
+            Ok(true)
+        }
+        fn kv_load_from(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, EngineError> {
+            let mut log = self.0.lock().unwrap();
+            log.loaded_from.push(path.to_path_buf());
+            if crate::kvcache::KVCache::from_file(path, signature).is_none() {
+                return Ok(false);
+            }
+            if log.refuse {
+                return Err(EngineError::new("engine refused the KV"));
+            }
+            Ok(true)
+        }
+    }
+
+    /// `/save` writes the session payload by path, and `/switch` restores it
+    /// by path: a hosted engine never sends the payload over its pipe. The
+    /// notes, the stale check and the refusal text are the by-value ones.
+    #[test]
+    fn the_session_payload_moves_by_path() {
+        let dir = scratch_dir("payload-by-path");
+        let cfg = test_cfg();
+        let (engine, log) = PathKvEngine::new();
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("kv payload by path"));
+        agent.session.push(Message::assistant("ack"));
+        let id = agent.store.save(&mut agent.session).unwrap();
+        let payload = agent.store.payload_path(&id);
+
+        let note = agent.save_session_payload().unwrap();
+        assert!(note.starts_with("saved KV payload ("), "got: {note}");
+        assert!(agent.store.payload_bytes(&id) > 0);
+        assert_eq!(log.lock().unwrap().saved_to, vec![payload.clone()]);
+        let meta = crate::kvmeta::load(&payload).expect("the sidecar is written");
+        assert_eq!(meta.model, "path-kv-model");
+
+        let loaded = agent.store.load(&id[..8]).unwrap();
+        assert_eq!(
+            agent.load_session_payload(&loaded).as_deref(),
+            Some("restored KV payload; resume skips re-prefill")
+        );
+        assert!(agent.payload_restored);
+        assert_eq!(log.lock().unwrap().loaded_from, vec![payload.clone()]);
+
+        let mut grown = loaded.clone();
+        grown.push(Message::user("one more turn"));
+        assert_eq!(
+            agent.load_session_payload(&grown).as_deref(),
+            Some("KV payload is stale; the transcript will be re-prefilled")
+        );
+
+        log.lock().unwrap().refuse = true;
+        assert_eq!(
+            agent.load_session_payload(&loaded).as_deref(),
+            Some(
+                "KV payload load failed: engine refused the KV; the transcript will be re-prefilled"
+            )
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Inside a sidechain `/save` writes no payload, by path or otherwise:
+    /// the transcript carries a fork that is about to be truncated away.
+    #[test]
+    fn no_session_payload_is_written_by_path_from_a_sidechain() {
+        let dir = scratch_dir("payload-by-path-sidechain");
+        let cfg = test_cfg();
+        let (engine, log) = PathKvEngine::new();
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("one"));
+        let id = agent.store.save(&mut agent.session).unwrap();
+        agent.sidechain_depth = 1;
+        assert_eq!(agent.save_session_payload(), None);
+        assert!(log.lock().unwrap().saved_to.is_empty());
+        assert!(!agent.store.payload_path(&id).exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A ladder rung restores by path, under the fingerprint of the transcript
+    /// truncated to the rung's own depth.
+    #[test]
+    fn a_rung_restores_by_path() {
+        let dir = scratch_dir("rung-by-path");
+        let cfg = test_cfg();
+        let (engine, log) = PathKvEngine::new();
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("one"));
+        agent.session.push(Message::assistant("reply"));
+        agent.store.save(&mut agent.session).unwrap();
+        let cache = crate::kvcache::KVCache::new(
+            b"rung-bytes".to_vec(),
+            crate::ds4tokens::TokenTranscript::new(),
+        );
+        let rung = agent.push_rung(&cache, 1_234).unwrap();
+        agent.session.push(Message::user("two"));
+        let path = agent.store.rung_path(&agent.session.id, rung.index);
+
+        assert_eq!(agent.restore_rung(rung, "test"), Some(1_234));
+        assert_eq!(log.lock().unwrap().loaded_from, vec![path.clone()]);
+
+        // A refused rung is a miss: the rebuild happens anyway.
+        log.lock().unwrap().refuse = true;
+        assert_eq!(agent.restore_rung(rung, "test"), None);
+        // So is a stale one.
+        log.lock().unwrap().refuse = false;
+        std::fs::write(&path, b"not a rung").unwrap();
+        assert_eq!(agent.restore_rung(rung, "test"), None);
+        assert_eq!(log.lock().unwrap().loaded_from.len(), 3);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)] // spells out a whole `Agent` literal
     fn payload_save_resume_strip_flow() {
@@ -37108,7 +37582,7 @@ mod tests {
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -38277,7 +38751,6 @@ mod tests {
         let ctx = PassCtx {
             opts: &opts,
             think_off: true,
-            thinking_tool_calls: false,
             display: PassDisplay {
                 show_thinking: true,
                 show_tool_calls: true,
@@ -38327,7 +38800,6 @@ mod tests {
         let ctx = PassCtx {
             opts: &opts,
             think_off: true,
-            thinking_tool_calls: false,
             display: PassDisplay {
                 show_thinking: true,
                 show_tool_calls: true,
@@ -39588,7 +40060,7 @@ or the user's next message aborts before its first token"
             "no enum: {}",
             agent_spec.parameters
         );
-        let text_prompt = crate::sysprompt::build_system_prompt("", &[], true);
+        let text_prompt = crate::sysprompt::build_system_prompt("", &[]);
         assert!(
             !text_prompt.contains("reviewer"),
             "a definition name must not reach the system prompt"
@@ -39830,7 +40302,7 @@ or the user's next message aborts before its first token"
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -41390,9 +41862,8 @@ or the user's next message aborts before its first token"
             ..ScriptedEngine::default()
         };
         // Plain (non-thinking) turn: with think on, the prefill opens `<think>`
-        // and the stanza would count as an in-think call, which the shipped
-        // `engine.thinkingToolCalls` default discards. That path has its own
-        // test (`tool_call_inside_think_is_dispatched_and_the_block_is_closed`).
+        // and the stanza would count as an in-think call. That path has its
+        // own test (`tool_call_inside_think_is_dispatched_and_the_block_is_closed`).
         let mut cfg = crate::config::AgentConfig::default();
         cfg.generation.think_mode = crate::engine::ThinkMode::Off;
         let mut agent = Agent {
@@ -41407,7 +41878,7 @@ or the user's next message aborts before its first token"
             hints: crate::hints::HintsState::default(),
             tool_ctx: ToolContext::new(std::env::current_dir().unwrap()),
             isolation_seq: 0,
-            system: crate::sysprompt::build_system_prompt("", &[], true),
+            system: crate::sysprompt::build_system_prompt("", &[]),
             reminder: SystemPromptReminder::new(),
             power_percent: 0,
             payload_restored: false,
@@ -42332,6 +42803,188 @@ or the user's next message aborts before its first token"
             logged(&log).iter().any(|e| e.starts_with("restore:second")),
             "the model is reloaded regardless: {:?}",
             logged(&log)
+        );
+        drop(agent);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The engine behind a test plugin: the echo engine, logging every KV
+    /// call so a cycle test can tell the path API from the pipe one.
+    #[derive(Debug)]
+    struct HostedKv {
+        id: &'static str,
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        inner: crate::engine::EchoEngine,
+    }
+
+    impl HostedKv {
+        fn push(&self, what: String) {
+            self.log.lock().unwrap().push(what);
+        }
+    }
+
+    impl Engine for HostedKv {
+        fn generate(
+            &mut self,
+            prompt: crate::engine::Prompt<'_>,
+            opts: &crate::engine::GenerationOptions,
+            interrupt: &dyn Fn() -> bool,
+            greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<crate::engine::GenerationStats, crate::engine::EngineError> {
+            self.push(format!("generate:{}", self.id));
+            self.inner
+                .generate(prompt, opts, interrupt, greedy, on_event)
+        }
+        fn ctx_size(&self) -> i32 {
+            self.inner.ctx_size()
+        }
+        fn model_name(&self) -> String {
+            self.inner.model_name()
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            self.push(format!("get_kv:{}", self.id));
+            None
+        }
+        fn set_kv(
+            &mut self,
+            _cache: &crate::kvcache::KVCache,
+        ) -> Result<(), crate::engine::EngineError> {
+            self.push(format!("set_kv:{}", self.id));
+            Ok(())
+        }
+        fn kv_save_to(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, crate::engine::EngineError> {
+            self.push(format!("kv_save_to:{}", self.id));
+            crate::kvcache::KVCache::new(vec![4, 2], crate::ds4tokens::TokenTranscript::new())
+                .persist(path, signature)
+                .map_err(|e| crate::engine::EngineError::new(e.to_string()))?;
+            Ok(true)
+        }
+        fn kv_load_from(
+            &mut self,
+            path: &std::path::Path,
+            signature: &str,
+        ) -> Result<bool, crate::engine::EngineError> {
+            let cache = crate::kvcache::KVCache::from_file(path, signature);
+            self.push(format!(
+                "kv_load_from:{}:{:?}",
+                self.id,
+                cache.as_ref().map(crate::kvcache::KVCache::kv)
+            ));
+            Ok(cache.is_some())
+        }
+    }
+
+    /// A [`crate::pluginengine::PluginEngine`] built as the ds4 plugin route
+    /// builds it (with a respawn factory), whose plugin is a thread serving
+    /// [`HostedKv`] over pipes.
+    fn hosted_plugin(
+        id: &'static str,
+        log: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) -> Result<crate::pluginengine::PluginEngine, String> {
+        let log = std::sync::Arc::clone(log);
+        crate::pluginengine::PluginEngine::with_respawn(
+            Box::new(move || {
+                let (req_r, req_w) =
+                    std::io::pipe().map_err(|e| EngineError::new(e.to_string()))?;
+                let (resp_r, resp_w) =
+                    std::io::pipe().map_err(|e| EngineError::new(e.to_string()))?;
+                let log = std::sync::Arc::clone(&log);
+                std::thread::spawn(move || {
+                    let mut engine = HostedKv {
+                        id,
+                        log,
+                        inner: crate::engine::EchoEngine::new(4096),
+                    };
+                    let info = engine_host::HostInfo {
+                        plugin: "test".into(),
+                        version: "0".into(),
+                        syntax_id: "qwen".into(),
+                    };
+                    let _ = engine_host::serve(&mut engine, &info, req_r, resp_w);
+                });
+                Ok(crate::pluginengine::Link::from_streams(resp_r, req_w))
+            }),
+            "qwen",
+            Box::new(|_| {}),
+        )
+        .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn a_plugin_engine_yields_the_gpu_and_its_kv_comes_back_by_path() {
+        let _interrupt_guard = crate::interrupt::test_guard();
+        let dir = gpu_dir("plugin");
+        let counter = dir.join("runs");
+        let log = std::sync::Arc::default();
+        let cfg = test_cfg();
+        let first = hosted_plugin("first", &log).unwrap();
+        assert!(first.can_release_gpu());
+        let mut agent = test_agent_boxed(&dir, Box::new(first), &cfg);
+        let (l, c) = (std::sync::Arc::clone(&log), counter.clone());
+        arm_gpu_yield(
+            &mut agent,
+            &dir,
+            Box::new(move || {
+                l.lock().unwrap().push(format!("reopen(runs={})", runs(&c)));
+                hosted_plugin("second", &l).map(|e| Box::new(e) as Box<dyn Engine>)
+            }),
+        );
+
+        let out = agent.run_tool_calls(&[gpu_bash_call(&gpu_command(&counter, false))]);
+
+        assert!(out.contains("second-run-ok"), "{out}");
+        assert_eq!(runs(&counter), 2);
+        let got = logged(&log);
+        assert_eq!(
+            got,
+            [
+                "kv_save_to:first",
+                "reopen(runs=2)",
+                "kv_load_from:second:Some([4, 2])",
+            ],
+            "saved and restored by path, never through get_kv/set_kv"
+        );
+        assert!(
+            agent.engine.can_release_gpu(),
+            "the reopened plugin is live"
+        );
+        assert!(!agent.engine.is_gpu_placeholder());
+        assert!(!agent.gpu_yield.is_pending());
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
+                .file_name()
+                .to_string_lossy()
+                .starts_with("plank-gpu-yield-")),
+            "snapshot left behind"
+        );
+        // The reopened plugin serves a generation.
+        let mut text = String::new();
+        agent
+            .engine
+            .generate(
+                crate::engine::Prompt::Flat("hello"),
+                &crate::engine::GenerationOptions::default(),
+                &|| false,
+                &|| false,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        text.push_str(&t);
+                    }
+                },
+            )
+            .unwrap();
+        assert!(text.contains("echo engine"), "{text}");
+        assert_eq!(
+            logged(&log).last().map(String::as_str),
+            Some("generate:second")
         );
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);

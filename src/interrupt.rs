@@ -129,6 +129,14 @@ pub fn set_signal_keys(_on: bool) {}
 
 /// Installs the SIGINT handler; call once at startup.
 pub fn install() {
+    // Inkling's truncation replay polls the same flag, from inside the leaf
+    // crate that cannot name this module.
+    #[cfg(feature = "inkling")]
+    native_engine::inklingengine::set_interrupt_poll(pending);
+    // The ds4 engine reports its decoded tokens, its errors and its open
+    // failures through hooks, so it needs no path back into this crate.
+    engine_api::hooks::set_routed_token_hook(crate::status::note_routed_token);
+    engine_api::hooks::set_error_log_hook(crate::errlog::log_error);
     // SAFETY: handle_sigint only performs an atomic store, which is
     // async-signal-safe; libc::signal itself has no other preconditions.
     unsafe {

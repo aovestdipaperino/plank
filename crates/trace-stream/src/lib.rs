@@ -15,6 +15,9 @@
 //!   and syntax-highlighting renderer.
 
 pub mod call;
+
+/// This crate's version; an engine host and its client compare it in the handshake.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod flint;
 pub mod gemma;
 pub mod qwen;

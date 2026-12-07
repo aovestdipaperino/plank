@@ -388,7 +388,7 @@ fn ensure_role_with(
 /// merely streams, which is slower but works, while erring high means a model
 /// that cannot fit fails to open at all — the failure this rule exists to
 /// prevent.
-pub const SSD_STREAMING_RAM_PERCENT: u64 = 80;
+pub use engine_api::native::SSD_STREAMING_RAM_PERCENT;
 
 /// Total physical RAM in bytes: `sysctl hw.memsize` on macOS, else
 /// [`crate::platform::physical_memory`].
@@ -2879,6 +2879,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         let catalog = crate::engines::parse(
             crate::engines::COMPILED_IN,
@@ -2935,6 +2936,7 @@ mod tests {
             managed_main: true,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         assert!(ensure_model_in(&crate::engines::Catalog::default(), &sel, false).is_ok());
         let _ = std::fs::remove_dir_all(&root);
@@ -3226,6 +3228,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         check_manifest_at_startup_with(
             &sel,
@@ -3255,6 +3258,7 @@ mod tests {
             managed_main: false,
             urls: std::collections::BTreeMap::new(),
             family: None,
+            syntax: None,
         };
         let sel = crate::engines::inherit_companions_in(root, &catalog(), &base, clone);
         assert_eq!(

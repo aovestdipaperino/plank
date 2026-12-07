@@ -36,8 +36,8 @@ use qwen4_engine::qwen4::{
 };
 use qwen4_engine::tokenizer::{ChatFormat, Think, Vocab};
 
-use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
 use crate::nativeengine::{NativeFamily, NativeSession};
+use engine_api::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
 
 /// Display name reported by `Engine::model_name` (`ToolSyntax::for_model_name`
 /// maps names starting with `"Qwen4"` to `ToolSyntax::Qwen` and `.qwn.kv`).
@@ -158,15 +158,15 @@ pub fn ram_refusal(ram: usize, resident_bytes: u64) -> Option<String> {
         return None;
     }
     let min_kv =
-        (KV_BYTES_PER_TOKEN as u64).saturating_mul(crate::enginefit::NATIVE_MIN_CTX as u64);
+        (KV_BYTES_PER_TOKEN as u64).saturating_mul(engine_api::native::NATIVE_MIN_CTX as u64);
     let min_need = resident_bytes
         .saturating_add(min_kv)
         .saturating_add(RECURRENT_BYTES);
-    let budget = (ram as u64).saturating_mul(crate::download::SSD_STREAMING_RAM_PERCENT) / 100;
+    let budget = (ram as u64).saturating_mul(engine_api::native::SSD_STREAMING_RAM_PERCENT) / 100;
     if min_need > budget {
         let needed_ram = min_need
             .saturating_mul(100)
-            .div_ceil(crate::download::SSD_STREAMING_RAM_PERCENT);
+            .div_ceil(engine_api::native::SSD_STREAMING_RAM_PERCENT);
         Some(format!(
             "Qwen4 needs ~{} GB RAM ({} GB resident weights + minimum KV/state), \
              only {} GB available",
@@ -629,7 +629,7 @@ pub struct Qwen4Translator {
     pending_think_open: Option<&'static str>,
 }
 
-/// Qwen4 behind [`crate::engine::Engine`]: one model, one live session, and
+/// Qwen4 behind [`engine_api::engine::Engine`]: one model, one live session, and
 /// the token transcript that describes what the session's KV was built from.
 pub type Qwen4Engine = crate::nativeengine::NativeEngine<Qwen4Family>;
 
@@ -642,7 +642,7 @@ impl Qwen4Engine {
     pub fn open_with_steering(
         path: &Path,
         ctx: i32,
-        backend: Option<crate::config::Backend>,
+        backend: Option<engine_api::Backend>,
         steering: Option<&SteeringInit>,
     ) -> Result<Self, EngineError> {
         Self::open_with(path, ctx, backend, |p, dev, cap| {
@@ -1361,7 +1361,7 @@ mod tests {
 
     #[test]
     fn qwen4_session_steering_reports_supported_and_keys_variant() {
-        use crate::engine::{EchoEngine, Engine};
+        use engine_api::engine::{EchoEngine, Engine};
 
         // `from_user` defers steering past Tier 1-3 warm so checkpoints share keys
         // with unsteered runs; `from_all` includes the steering variant in the key.

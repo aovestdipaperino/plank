@@ -27,7 +27,7 @@
 //! ```json
 //! {
 //!   "engine": { "model": "~/models/ds4.gguf", "threads": 8, "backend": "metal",
-//!               "power": 80, "ctx": 262144, "thinkingToolCalls": false },
+//!               "power": 80, "ctx": 262144 },
 //!   "ui":     { "respectGitignore": true, "popupRows": 15, "indexRefreshSecs": 5,
 //!               "historySize": 512, "showToolCalls": false, "showToolResults": false,
 //!               "showThinking": true, "crtOff": true, "easterEggs": true,
@@ -113,15 +113,6 @@ pub struct EngineSettings {
     pub power: Option<i32>,
     /// Context window in tokens; overridden by `-c`/`--ctx`.
     pub ctx: Option<i32>,
-    /// Whether DSML tool calls the model emits inside `<think></think>` are
-    /// dispatched. Default false.
-    ///
-    /// `false` is strict `refs/ds4` parity: an in-think stanza is discarded
-    /// with a `[tool call ignored: ...]` notice, and the tools prompt keeps the
-    /// line forbidding such calls. The C agent only ever behaved this way, so
-    /// it stays the default; turn it on (`/config engine.thinkingToolCalls
-    /// true`) to let the model act from inside its reasoning.
-    pub thinking_tool_calls: bool,
 }
 
 /// UI behaviour that used to be magic numbers in the source.
@@ -812,10 +803,6 @@ impl Settings {
             self.engine.ctx = Some(v);
             self.note("engine.ctx", origin);
         }
-        if let Some(v) = boolean(engine, "thinkingToolCalls") {
-            self.engine.thinking_tool_calls = v;
-            self.note("engine.thinkingToolCalls", origin);
-        }
 
         let ui = root.get("ui");
         if let Some(v) = boolean(ui, "respectGitignore") {
@@ -1352,15 +1339,6 @@ pub fn startup_note(s: &Settings, cfg: &crate::config::AgentConfig) -> Option<St
         parts.push(format!("btwSuspend={v}"));
     }
 
-    // Read straight from settings at stream setup, so like the UI keys below
-    // any non-default value is in force.
-    if s.engine.thinking_tool_calls != d.engine.thinking_tool_calls {
-        parts.push(format!(
-            "thinkingToolCalls={}",
-            s.engine.thinking_tool_calls
-        ));
-    }
-
     // UI and MCP keys have no flag, so any non-default value is in force.
     if s.ui.respect_gitignore != d.ui.respect_gitignore {
         parts.push(format!("respectGitignore={}", s.ui.respect_gitignore));
@@ -1563,11 +1541,6 @@ impl Settings {
             upsert_opt(e, "backend", self.engine.backend.clone().map(Json::Str));
             upsert_opt(e, "power", self.engine.power.map(inum));
             upsert_opt(e, "ctx", self.engine.ctx.map(inum));
-            upsert(
-                e,
-                "thinkingToolCalls",
-                Json::Bool(self.engine.thinking_tool_calls),
-            );
         }
         {
             let u = section(&mut root, "ui");
@@ -2826,19 +2799,30 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `engine.thinkingToolCalls` was retired when in-think tool calls became
+    /// the only behavior. A file that still carries it loads like any file
+    /// with an unknown key, and saving leaves the stale key alone.
     #[test]
-    fn thinking_tool_calls_defaults_off_and_overlays_on() {
+    fn a_retired_thinking_tool_calls_key_is_ignored() {
         let mut s = Settings::default();
+        s.overlay(r#"{"engine":{"thinkingToolCalls":false,"ctx":4096}}"#);
+        assert_eq!(s.engine.ctx, Some(4096), "the rest of the section loads");
         assert!(
-            !s.engine.thinking_tool_calls,
-            "tool calls inside <think> are ignored by default (C parity)"
+            !s.provenance.contains_key("engine.thinkingToolCalls"),
+            "the retired key is not tracked"
         );
-        s.overlay(r#"{"engine":{"thinkingToolCalls":true}}"#);
-        assert!(s.engine.thinking_tool_calls);
-        // A non-boolean value is ignored rather than flipping the default.
-        let mut s2 = Settings::default();
-        s2.overlay(r#"{"engine":{"thinkingToolCalls":"nope"}}"#);
-        assert!(!s2.engine.thinking_tool_calls);
+
+        let dir = std::env::temp_dir().join(format!("plank-cfg-retired-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, r#"{"engine":{"thinkingToolCalls":false}}"#).unwrap();
+        Settings::default().save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("thinkingToolCalls"),
+            "the stale key survives a save:\n{text}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

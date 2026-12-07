@@ -90,10 +90,6 @@ pub struct WireOptions {
     pub min_p: f32,
     pub seed: u64,
     pub think_mode: WireThinkMode,
-    /// Defaulted so an older client that omits the field still parses; it
-    /// simply gets the pre-recovery behavior.
-    #[serde(default)]
-    pub think_tool_recovery: bool,
     /// Defaulted to `true` — an older client that omits the field means the
     /// behavior from before `/dspark` existed, where the temperature gate
     /// alone decided whether the host speculated.
@@ -126,7 +122,6 @@ impl From<&GenerationOptions> for WireOptions {
             min_p: o.min_p,
             seed: o.seed,
             think_mode: o.think_mode.into(),
-            think_tool_recovery: o.think_tool_recovery,
             mtp: o.mtp,
             ctx_reserve: o.ctx_reserve,
             continue_reply: o.continue_reply,
@@ -144,7 +139,6 @@ impl From<&WireOptions> for GenerationOptions {
             min_p: o.min_p,
             seed: o.seed,
             think_mode: o.think_mode.into(),
-            think_tool_recovery: o.think_tool_recovery,
             mtp: o.mtp,
             ctx_reserve: o.ctx_reserve,
             continue_reply: o.continue_reply,

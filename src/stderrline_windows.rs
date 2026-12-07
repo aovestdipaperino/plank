@@ -43,8 +43,19 @@ pub fn logging_to<T>(_log: &Path, _phase: Phase, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// No exit hook to inform on Windows.
-pub fn set_tui_active(_active: bool) {}
+/// Marks whether the TUI owns the terminal (there is no exit hook to inform on Windows).
+pub fn set_tui_active(active: bool) {
+    TUI_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the TUI currently owns the terminal; `enginenote` queues a note
+/// for it instead of painting stderr over the screen.
+#[must_use]
+pub fn tui_active() -> bool {
+    TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+static TUI_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// No exit hook to disarm on Windows.
 pub fn disarm_exit_report() {}

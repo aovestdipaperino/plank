@@ -327,8 +327,9 @@ impl FlintConfig {
     }
 }
 /// A small, valid config shared by the crate's tests (the tiny GGUF of
-/// Task 6 is built from it).
-#[cfg(test)]
+/// Task 6 is built from it); other crates reach it, with a window of their
+/// choice, through [`crate::testgguf::tiny_flint_config`].
+#[cfg(any(test, feature = "testgguf"))]
 pub(crate) fn test_config() -> FlintConfig {
     FlintConfig {
         layers: 4,

@@ -717,7 +717,7 @@ moved an item.
 
 1. *Can subagents run concurrently?* No — not usefully, and not soon.
    `docs/SHARED-ENGINE-DESIGN.md` §2 records that `Ds4Engine` holds a single
-   `ds4_session`, that `src/ds4engine.rs:50-53` documents the engine as single-threaded
+   `ds4_session`, that `crates/ds4-engine/src/ds4engine.rs:50-53` documents the engine as single-threaded
    by contract, and that **one Metal command queue means concurrency is time-sliced, not
    parallel**: two sessions calling `ds4_session_eval`/`sample` on separate threads
    contend for the same queue and buy no throughput. That document has its own

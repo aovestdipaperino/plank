@@ -40,7 +40,7 @@ pub enum Q8Kernel {
     V1,
 }
 
-pub const MAX_PREFILL_BATCH: usize = 512;
+pub const MAX_PREFILL_BATCH: usize = 1024;
 
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -123,6 +123,7 @@ struct LayerWeights {
 struct Pipelines {
     embed_q8_0_norm: Pipeline,
     rms_norm: Pipeline,
+    rms_depth_attn_rms_fused: Pipeline,
     depth_attention: Pipeline,
     loop_gate_prepare_both: Pipeline,
     loop_gate_apply: Pipeline,
@@ -173,6 +174,7 @@ struct Pipelines {
     clip_qkr_vnorm_kv_batch: Pipeline,
     inkling2_attn_prefill_batch: Pipeline,
     inkling2_attn_prefill_gqa: Pipeline,
+    inkling2_attn_prefill_mma: Pipeline,
     loop_gate_prepare_batch: Pipeline,
     loop_gate_apply_batch_f16: Pipeline,
     moe_route_top8_batch: Pipeline,
@@ -225,6 +227,12 @@ struct Pipelines {
     f32_matmul_nax: Option<Pipeline>,
     f16_matmul_nax: Option<Pipeline>,
     loop_gate_apply_nax_f16: Option<Pipeline>,
+    // Multi-slot fanout pipelines
+    short_conv_static_slots: Pipeline,
+    short_conv_dynamic_slots: Pipeline,
+    clip_qkr_vnorm_kv_slots: Pipeline,
+    inkling2_attn_slots: Pipeline,
+    inkling2_attn_slots_splitk_s1: Pipeline,
 }
 
 struct PrefillScratch {
@@ -336,6 +344,28 @@ struct Scratch {
     out_token: Buffer,        // [1] u32 (shared!)
 }
 
+struct FanoutVisitSlots {
+    is_sliding: bool,
+    k_slots: Buffer, // [n_slots, cap, 8, 128] half
+    v_slots: Buffer, // [n_slots, cap, 8, 128] half
+    k_conv: Buffer,  // [n_slots, 3, KV_DIM] f32
+    v_conv: Buffer,  // [n_slots, 3, KV_DIM] f32
+    a_conv: Buffer,  // [n_slots, 3, D] f32
+    m_conv: Buffer,  // [n_slots, 3, D] f32
+}
+
+pub struct FanoutPool {
+    pub n_slots: usize,
+    pub prefix_len: usize,
+    pub suffix_cap: usize,
+    pub suffix_lens: Vec<usize>,
+    visits: Vec<FanoutVisitSlots>,
+    slot_ids_buf: Buffer, // [max(n_slots, MAX_PREFILL_BATCH)] u32 (shared)
+    slot_pos_buf: Buffer, // [max(n_slots, MAX_PREFILL_BATCH)] u32 (shared)
+    slot_logits: Buffer,  // [n_slots, VOCAB_UNPADDED] f32 (private)
+    slot_tokens: Buffer,  // [n_slots] u32 (shared)
+}
+
 pub struct Inkling2Engine {
     pub device: Arc<MetalDevice>,
     pub config: EngineConfig,
@@ -357,6 +387,7 @@ pub struct Inkling2Engine {
     scratch: Scratch,
     prefill: PrefillScratch,
     pub pos: usize,
+    fanout: Option<FanoutPool>,
 }
 
 #[inline]
@@ -437,6 +468,7 @@ impl Inkling2Engine {
         let pipelines = Pipelines {
             embed_q8_0_norm: device.pipeline("embed_q8_0_norm")?,
             rms_norm: device.pipeline("rms_norm")?,
+            rms_depth_attn_rms_fused: device.pipeline("rms_depth_attn_rms_fused")?,
             depth_attention: device.pipeline("depth_attention")?,
             loop_gate_prepare_both: device.pipeline("loop_gate_prepare_both")?,
             loop_gate_apply: device.pipeline("loop_gate_apply")?,
@@ -499,6 +531,7 @@ impl Inkling2Engine {
             clip_qkr_vnorm_kv_batch: device.pipeline("clip_qkr_vnorm_kv_batch")?,
             inkling2_attn_prefill_batch: device.pipeline("inkling2_attn_prefill_batch")?,
             inkling2_attn_prefill_gqa: device.pipeline("inkling2_attn_prefill_gqa")?,
+            inkling2_attn_prefill_mma: device.pipeline("inkling2_attn_prefill_mma")?,
             loop_gate_prepare_batch: device.pipeline("loop_gate_prepare_batch")?,
             loop_gate_apply_batch_f16: device.pipeline("loop_gate_apply_batch_f16")?,
             moe_route_top8_batch: device.pipeline("moe_route_top8_batch")?,
@@ -594,6 +627,11 @@ impl Inkling2Engine {
             } else {
                 None
             },
+            short_conv_static_slots: device.pipeline("short_conv_static_slots")?,
+            short_conv_dynamic_slots: device.pipeline("short_conv_dynamic_slots")?,
+            clip_qkr_vnorm_kv_slots: device.pipeline("clip_qkr_vnorm_kv_slots")?,
+            inkling2_attn_slots: device.pipeline("inkling2_attn_slots")?,
+            inkling2_attn_slots_splitk_s1: device.pipeline("inkling2_attn_slots_splitk_s1")?,
         };
 
         let token_embd = tref(&gguf, "token_embd.weight")?;
@@ -873,6 +911,7 @@ impl Inkling2Engine {
             scratch,
             prefill,
             pos: 0,
+            fanout: None,
         };
         eng.reset_cache();
         Ok(eng)
@@ -880,6 +919,7 @@ impl Inkling2Engine {
 
     pub fn reset_cache(&mut self) {
         self.pos = 0;
+        self.fanout = None;
         for c in &self.caches {
             c.k_conv.zero();
             c.v_conv.zero();
@@ -1858,9 +1898,6 @@ impl Inkling2Engine {
                 _ => {}
             }
 
-            // Compute normed = plainNorm(h)
-            self.enc_rms_norm(&enc, &self.scratch.h, 0, None, &self.scratch.normed, 0);
-
             // Compute loop messages if pass > 0
             let messaged = pass > 0;
             if messaged {
@@ -1876,35 +1913,67 @@ impl Inkling2Engine {
                 );
             }
 
-            // Attention input via depth_attention
+            // Attention input via depth_attention (+ fused plainNorm(h) and optional in_norm!)
             let qkv_distinct = layer.is_global || messaged;
-            if let Some(aq) = layer.attn_res_query {
-                let nq = if layer.is_global { 3 } else { 1 };
-                self.enc_depth_attn(
-                    &enc,
-                    &self.scratch.blocks,
-                    &self.scratch.normed,
-                    aq,
-                    &self.scratch.attn_in,
-                    n_blocks as u32,
-                    nq,
-                );
+            let mut fused_attn_in_norm = false;
+            if self.config.fused_small && layer.attn_res_query.is_some() {
+                let aq = layer.attn_res_query.unwrap();
+                let nq: u32 = if layer.is_global { 3 } else { 1 };
+                let save_live: u32 = if layer.is_boundary { 1 } else { 0 };
+                let do_post: u32 = if !qkv_distinct { 1 } else { 0 };
+                let dim = D as u32;
+                let eps = EPS;
+                let ns = n_blocks as u32;
+                enc.set_pipeline(&self.pipelines.rms_depth_attn_rms_fused);
+                enc.set_buffer(0, &self.scratch.h, 0);
+                enc.set_buffer(1, &self.scratch.blocks, 0);
+                enc.set_buffer(2, &self.weights_buf, aq.offset);
+                enc.set_buffer(3, &self.weights_buf, layer.in_norm[0].offset);
+                enc.set_buffer(4, &self.scratch.normed, 0);
+                enc.set_buffer(5, &self.scratch.attn_in, 0);
+                enc.set_buffer(6, &self.scratch.qkv_normed, 0);
+                enc.set_bytes(7, &ns);
+                enc.set_bytes(8, &dim);
+                enc.set_bytes(9, &eps);
+                enc.set_bytes(10, &save_live);
+                enc.set_bytes(11, &do_post);
+                enc.dispatch_threadgroups((nq, 1, 1), (256, 1, 1));
+                if do_post == 1 {
+                    fused_attn_in_norm = true;
+                }
             } else {
-                // Layer 0: attn_in[0] = h
-                self.enc_vec_copy(&enc, &self.scratch.h, 0, &self.scratch.attn_in, 0, D as u32);
+                // Compute normed = plainNorm(h)
+                self.enc_rms_norm(&enc, &self.scratch.h, 0, None, &self.scratch.normed, 0);
+                if let Some(aq) = layer.attn_res_query {
+                    let nq = if layer.is_global { 3 } else { 1 };
+                    self.enc_depth_attn(
+                        &enc,
+                        &self.scratch.blocks,
+                        &self.scratch.normed,
+                        aq,
+                        &self.scratch.attn_in,
+                        n_blocks as u32,
+                        nq,
+                    );
+                } else {
+                    // Layer 0: attn_in[0] = h
+                    self.enc_vec_copy(&enc, &self.scratch.h, 0, &self.scratch.attn_in, 0, D as u32);
+                }
             }
 
             // Apply message gates for Q, K, V if pass > 0, then input RMSNorms
             if !qkv_distinct {
-                // Sliding layer, pass 0: single shared input
-                self.enc_rms_norm(
-                    &enc,
-                    &self.scratch.attn_in,
-                    0,
-                    Some(layer.in_norm[0]),
-                    &self.scratch.qkv_normed,
-                    0,
-                );
+                if !fused_attn_in_norm {
+                    // Sliding layer, pass 0: single shared input
+                    self.enc_rms_norm(
+                        &enc,
+                        &self.scratch.attn_in,
+                        0,
+                        Some(layer.in_norm[0]),
+                        &self.scratch.qkv_normed,
+                        0,
+                    );
+                }
             } else if self.config.fused_small {
                 let dim = D as u32;
                 let eps = EPS;
@@ -2395,53 +2464,96 @@ impl Inkling2Engine {
                 }
             }
 
-            // MLP input: depth attention + optional message gate + ffn_norm
-            self.enc_rms_norm(
-                &enc,
-                &self.scratch.residual,
-                0,
-                None,
-                &self.scratch.res_normed,
-                0,
-            );
-            self.enc_depth_attn(
-                &enc,
-                &self.scratch.blocks,
-                &self.scratch.res_normed,
-                layer.ffn_res_query,
-                &self.scratch.mlp_in,
-                n_blocks as u32,
-                1,
-            );
-            if messaged {
-                let lw = layer.loop_w.as_ref().unwrap();
-                self.enc_message_gate(
-                    &enc,
-                    lw,
-                    3,
-                    &self.scratch.mlp_in,
-                    0,
-                    3 * D * 4,
-                    &self.scratch.gate_tmp,
-                    0,
-                );
-                self.enc_rms_norm(
-                    &enc,
-                    &self.scratch.gate_tmp,
-                    0,
-                    Some(layer.ffn_norm),
-                    &self.scratch.mlp_normed,
-                    0,
-                );
+            // MLP input: fused plainNorm(residual) + depth_attention + optional ffn_norm!
+            if self.config.fused_small {
+                let save_live: u32 = 0;
+                let do_post: u32 = if !messaged { 1 } else { 0 };
+                let dim = D as u32;
+                let eps = EPS;
+                let ns = n_blocks as u32;
+                enc.set_pipeline(&self.pipelines.rms_depth_attn_rms_fused);
+                enc.set_buffer(0, &self.scratch.residual, 0);
+                enc.set_buffer(1, &self.scratch.blocks, 0);
+                enc.set_buffer(2, &self.weights_buf, layer.ffn_res_query.offset);
+                enc.set_buffer(3, &self.weights_buf, layer.ffn_norm.offset);
+                enc.set_buffer(4, &self.scratch.res_normed, 0);
+                enc.set_buffer(5, &self.scratch.mlp_in, 0);
+                enc.set_buffer(6, &self.scratch.mlp_normed, 0);
+                enc.set_bytes(7, &ns);
+                enc.set_bytes(8, &dim);
+                enc.set_bytes(9, &eps);
+                enc.set_bytes(10, &save_live);
+                enc.set_bytes(11, &do_post);
+                enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
+                if messaged {
+                    let lw = layer.loop_w.as_ref().unwrap();
+                    self.enc_message_gate(
+                        &enc,
+                        lw,
+                        3,
+                        &self.scratch.mlp_in,
+                        0,
+                        3 * D * 4,
+                        &self.scratch.gate_tmp,
+                        0,
+                    );
+                    self.enc_rms_norm(
+                        &enc,
+                        &self.scratch.gate_tmp,
+                        0,
+                        Some(layer.ffn_norm),
+                        &self.scratch.mlp_normed,
+                        0,
+                    );
+                }
             } else {
                 self.enc_rms_norm(
                     &enc,
-                    &self.scratch.mlp_in,
+                    &self.scratch.residual,
                     0,
-                    Some(layer.ffn_norm),
-                    &self.scratch.mlp_normed,
+                    None,
+                    &self.scratch.res_normed,
                     0,
                 );
+                self.enc_depth_attn(
+                    &enc,
+                    &self.scratch.blocks,
+                    &self.scratch.res_normed,
+                    layer.ffn_res_query,
+                    &self.scratch.mlp_in,
+                    n_blocks as u32,
+                    1,
+                );
+                if messaged {
+                    let lw = layer.loop_w.as_ref().unwrap();
+                    self.enc_message_gate(
+                        &enc,
+                        lw,
+                        3,
+                        &self.scratch.mlp_in,
+                        0,
+                        3 * D * 4,
+                        &self.scratch.gate_tmp,
+                        0,
+                    );
+                    self.enc_rms_norm(
+                        &enc,
+                        &self.scratch.gate_tmp,
+                        0,
+                        Some(layer.ffn_norm),
+                        &self.scratch.mlp_normed,
+                        0,
+                    );
+                } else {
+                    self.enc_rms_norm(
+                        &enc,
+                        &self.scratch.mlp_in,
+                        0,
+                        Some(layer.ffn_norm),
+                        &self.scratch.mlp_normed,
+                        0,
+                    );
+                }
             }
 
             // MoE Router
@@ -3557,6 +3669,22 @@ impl Inkling2Engine {
                     enc.set_buffer(5, &self.prefill.attn_out, 0);
                     enc.set_bytes(6, &n_splits);
                     enc.dispatch_threadgroups((N_HEADS as u32, b, 1), (32, 1, 1));
+                } else if self.config.mma_prefill && b >= 256 {
+                    enc.set_pipeline(&self.pipelines.inkling2_attn_prefill_mma);
+                    enc.set_buffer(0, &self.prefill.q, 0);
+                    enc.set_buffer(1, &cache.k_cache, 0);
+                    enc.set_buffer(2, &cache.v_cache, 0);
+                    enc.set_buffer(3, &self.prefill.r, 0);
+                    enc.set_buffer(4, &self.weights_buf, layer.attn_rel_bias.offset);
+                    enc.set_buffer(5, &self.prefill.sinks, 0);
+                    enc.set_buffer(6, &self.prefill.gate, 0);
+                    enc.set_buffer(7, &self.prefill.attn_out, 0);
+                    enc.set_bytes(8, &base_pos);
+                    enc.set_bytes(9, &is_sl);
+                    enc.set_bytes(10, &win);
+                    enc.set_bytes(11, &rext);
+                    enc.set_bytes(12, &b);
+                    enc.dispatch_threadgroups((N_HEADS as u32, (b + 15) / 16, 1), (128, 1, 1));
                 } else if b >= 4 {
                     enc.set_pipeline(&self.pipelines.inkling2_attn_prefill_gqa);
                     enc.set_buffer(0, &self.prefill.q, 0);
@@ -3737,7 +3865,7 @@ impl Inkling2Engine {
                             (128, 1, 1),
                         );
                     }
-                } else if self.config.mma_prefill && b >= 16 {
+                } else if self.config.mma_prefill && b >= 256 {
                     enc.set_pipeline(&self.pipelines.f32_matmul_mma);
                     enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
                     enc.set_buffer(1, &self.prefill.mlp_normed, 0);
@@ -4285,5 +4413,1052 @@ impl Inkling2Engine {
 
     pub fn prefill(&mut self, prompt_ids: &[u32]) -> (u32, f64) {
         self.prefill_with_taps(prompt_ids, false)
+    }
+
+    // =========================================================================
+    // Multi-Slot Fanout API (Single-Session Concurrent Sub-Agents)
+    // =========================================================================
+
+    pub fn fork_slots(&mut self, n_slots: usize, suffix_cap: usize) -> f64 {
+        assert!(n_slots >= 1 && n_slots <= MAX_PREFILL_BATCH);
+        assert!(suffix_cap >= 1);
+
+        let prefix_len = self.pos;
+        let mut visits = Vec::with_capacity(N_VISITS);
+        for v in 0..N_VISITS {
+            let is_sliding = self.caches[v].is_sliding;
+            let cap = if is_sliding {
+                SLIDING_KV_CAP
+            } else {
+                suffix_cap
+            };
+            let kv_bytes = n_slots * cap * KV_DIM * 2;
+            visits.push(FanoutVisitSlots {
+                is_sliding,
+                k_slots: self.device.new_private_buffer(kv_bytes),
+                v_slots: self.device.new_private_buffer(kv_bytes),
+                k_conv: self.device.new_private_buffer(n_slots * 3 * KV_DIM * 4),
+                v_conv: self.device.new_private_buffer(n_slots * 3 * KV_DIM * 4),
+                a_conv: self.device.new_private_buffer(n_slots * 3 * D * 4),
+                m_conv: self.device.new_private_buffer(n_slots * 3 * D * 4),
+            });
+        }
+
+        let cb = self.device.command_buffer();
+        let enc = cb.compute_encoder();
+        let sliding_f32_count = (SLIDING_KV_CAP * KV_DIM / 2) as u32;
+        let sliding_slot_bytes = SLIDING_KV_CAP * KV_DIM * 2;
+        for v in 0..N_VISITS {
+            let parent = &self.caches[v];
+            let slot_v = &visits[v];
+            for s in 0..n_slots {
+                self.enc_vec_copy(
+                    &enc,
+                    &parent.k_conv,
+                    0,
+                    &slot_v.k_conv,
+                    s * 3 * KV_DIM * 4,
+                    (3 * KV_DIM) as u32,
+                );
+                self.enc_vec_copy(
+                    &enc,
+                    &parent.v_conv,
+                    0,
+                    &slot_v.v_conv,
+                    s * 3 * KV_DIM * 4,
+                    (3 * KV_DIM) as u32,
+                );
+                self.enc_vec_copy(
+                    &enc,
+                    &parent.a_conv,
+                    0,
+                    &slot_v.a_conv,
+                    s * 3 * D * 4,
+                    (3 * D) as u32,
+                );
+                self.enc_vec_copy(
+                    &enc,
+                    &parent.m_conv,
+                    0,
+                    &slot_v.m_conv,
+                    s * 3 * D * 4,
+                    (3 * D) as u32,
+                );
+                if parent.is_sliding {
+                    self.enc_vec_copy(
+                        &enc,
+                        &parent.k_cache,
+                        0,
+                        &slot_v.k_slots,
+                        s * sliding_slot_bytes,
+                        sliding_f32_count,
+                    );
+                    self.enc_vec_copy(
+                        &enc,
+                        &parent.v_cache,
+                        0,
+                        &slot_v.v_slots,
+                        s * sliding_slot_bytes,
+                        sliding_f32_count,
+                    );
+                }
+            }
+        }
+        enc.end();
+        let fork_ms = cb.commit_and_wait();
+
+        let meta_cap = n_slots.max(MAX_PREFILL_BATCH);
+        self.fanout = Some(FanoutPool {
+            n_slots,
+            prefix_len,
+            suffix_cap,
+            suffix_lens: vec![0; n_slots],
+            visits,
+            slot_ids_buf: self.device.new_shared_buffer(meta_cap * 4),
+            slot_pos_buf: self.device.new_shared_buffer(meta_cap * 4),
+            slot_logits: self.device.new_private_buffer(n_slots * VOCAB_UNPADDED * 4),
+            slot_tokens: self.device.new_shared_buffer(n_slots * 4),
+        });
+        fork_ms
+    }
+
+    pub fn drop_slots(&mut self) {
+        self.fanout = None;
+    }
+
+    pub fn prefill_slot(&mut self, slot_id: usize, tokens: &[u32]) -> (u32, f64) {
+        assert!(!tokens.is_empty());
+        let chunk = self.config.prefill_batch.clamp(1, MAX_PREFILL_BATCH);
+        let mut total_ms = 0.0;
+        let mut next_tok = 0u32;
+        let mut i = 0;
+        while i < tokens.len() {
+            let end = (i + chunk).min(tokens.len());
+            let is_last = end == tokens.len();
+            let (out, ms) = self.forward_slots_batch(&tokens[i..end], Some(slot_id), is_last);
+            total_ms += ms;
+            if let Some(&t) = out.first() {
+                next_tok = t;
+            }
+            i = end;
+        }
+        (next_tok, total_ms)
+    }
+
+    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> (Vec<u32>, f64) {
+        assert!(!active.is_empty());
+        let tokens: Vec<u32> = active.iter().map(|&(_, t)| t).collect();
+        {
+            let pool = self
+                .fanout
+                .as_mut()
+                .expect("fork_slots must be called before step_batch");
+            assert!(active.len() <= pool.n_slots);
+            let sids = pool.slot_ids_buf.as_mut_slice::<u32>();
+            let spos = pool.slot_pos_buf.as_mut_slice::<u32>();
+            for (i, &(sid, _)) in active.iter().enumerate() {
+                assert!(sid < pool.n_slots);
+                assert!(pool.suffix_lens[sid] < pool.suffix_cap);
+                sids[i] = sid as u32;
+                spos[i] = (pool.prefix_len + pool.suffix_lens[sid]) as u32;
+            }
+        }
+        let (out, gpu_ms) = self.forward_slots_batch(&tokens, None, true);
+        {
+            let pool = self.fanout.as_mut().unwrap();
+            for &(sid, _) in active {
+                pool.suffix_lens[sid] += 1;
+            }
+        }
+        (out, gpu_ms)
+    }
+
+    fn forward_slots_batch(
+        &mut self,
+        tokens: &[u32],
+        single_slot: Option<usize>,
+        compute_logits: bool,
+    ) -> (Vec<u32>, f64) {
+        let b_usize = tokens.len();
+        assert!(b_usize >= 1 && b_usize <= MAX_PREFILL_BATCH);
+
+        if let Some(sid) = single_slot {
+            let pool = self
+                .fanout
+                .as_mut()
+                .expect("fork_slots must be called before prefill_slot");
+            assert!(sid < pool.n_slots);
+            assert!(pool.suffix_lens[sid] + b_usize <= pool.suffix_cap);
+            let base = pool.prefix_len + pool.suffix_lens[sid];
+            let sids = pool.slot_ids_buf.as_mut_slice::<u32>();
+            let spos = pool.slot_pos_buf.as_mut_slice::<u32>();
+            for t in 0..b_usize {
+                sids[t] = sid as u32;
+                spos[t] = (base + t) as u32;
+            }
+        }
+
+        let b = b_usize as u32;
+        let bd = (b_usize * D) as u32;
+        let bd_bytes = b_usize * D * 4;
+        self.prefill.token_ids.as_mut_slice::<u32>()[..b_usize].copy_from_slice(tokens);
+
+        let pool = self.fanout.as_ref().expect("fanout pool must be active");
+        let prefix_len_u32 = pool.prefix_len as u32;
+        let global_suffix_cap_u32 = pool.suffix_cap as u32;
+
+        let cb = self.device.command_buffer();
+        let enc = cb.compute_encoder();
+
+        {
+            let dim = D as u32;
+            let eps = EPS;
+            enc.set_pipeline(&self.pipelines.embed_q8_0_norm_batch);
+            enc.set_buffer(0, &self.weights_buf, self.token_embd.offset);
+            enc.set_buffer(1, &self.weights_buf, self.token_embd_norm.offset);
+            enc.set_buffer(2, &self.prefill.token_ids, 0);
+            enc.set_buffer(3, &self.prefill.h, 0);
+            enc.set_bytes(4, &dim);
+            enc.set_bytes(5, &eps);
+            enc.dispatch_threadgroups((b, 1, 1), (256, 1, 1));
+        }
+
+        let mut n_blocks: usize = 0;
+        let mut loop_n_blocks: usize = 0;
+        let mut n_bank: usize = 0;
+
+        for v in 0..N_VISITS {
+            let (l, pass) = visit_map(v);
+            let layer = &self.layers[l];
+            let parent_cache = &self.caches[v];
+            let slot_visit = &pool.visits[v];
+
+            if l == LOOP_START {
+                if pass == 0 {
+                    self.enc_vec_copy(&enc, &self.prefill.h, 0, &self.prefill.loop_in, 0, bd);
+                    loop_n_blocks = n_blocks;
+                } else {
+                    n_bank = n_blocks - (loop_n_blocks + 1);
+                    for bi in 0..n_bank {
+                        self.enc_vec_copy(
+                            &enc,
+                            &self.prefill.blocks,
+                            (loop_n_blocks + 1 + bi) * bd_bytes,
+                            &self.prefill.bank,
+                            bi * bd_bytes,
+                            bd,
+                        );
+                    }
+                    self.enc_rms_norm_batch(
+                        &enc,
+                        &self.prefill.h,
+                        0,
+                        None,
+                        &self.prefill.bank_partial,
+                        0,
+                        b,
+                    );
+                    self.enc_vec_copy(&enc, &self.prefill.loop_in, 0, &self.prefill.h, 0, bd);
+                    n_blocks = loop_n_blocks;
+                }
+            }
+
+            self.enc_rms_norm_batch(&enc, &self.prefill.h, 0, None, &self.prefill.normed, 0, b);
+
+            let messaged = pass > 0;
+            if messaged {
+                let lw = layer.loop_w.as_ref().unwrap();
+                self.enc_depth_attn_batch(
+                    &enc,
+                    &self.prefill.bank,
+                    &self.prefill.bank_partial,
+                    lw.msg_query,
+                    &self.prefill.messages,
+                    n_bank as u32,
+                    4,
+                    b,
+                );
+            }
+
+            let qkv_distinct = layer.is_global || messaged;
+            if let Some(aq) = layer.attn_res_query {
+                let nq = if layer.is_global { 3 } else { 1 };
+                self.enc_depth_attn_batch(
+                    &enc,
+                    &self.prefill.blocks,
+                    &self.prefill.normed,
+                    aq,
+                    &self.prefill.attn_in,
+                    n_blocks as u32,
+                    nq,
+                    b,
+                );
+            } else {
+                self.enc_vec_copy(&enc, &self.prefill.h, 0, &self.prefill.attn_in, 0, bd);
+            }
+
+            if !qkv_distinct {
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.attn_in,
+                    0,
+                    Some(layer.in_norm[0]),
+                    &self.prefill.qkv_normed,
+                    0,
+                    b,
+                );
+            } else {
+                for i in 0..3 {
+                    let src_off = if layer.is_global { i * bd_bytes } else { 0 };
+                    if messaged {
+                        let lw = layer.loop_w.as_ref().unwrap();
+                        self.enc_message_gate_batch(
+                            &enc,
+                            lw,
+                            i,
+                            &self.prefill.attn_in,
+                            src_off,
+                            i * bd_bytes,
+                            &self.prefill.gate_tmp,
+                            0,
+                            b,
+                        );
+                        self.enc_rms_norm_batch(
+                            &enc,
+                            &self.prefill.gate_tmp,
+                            0,
+                            Some(layer.in_norm[i]),
+                            &self.prefill.qkv_normed,
+                            i * bd_bytes,
+                            b,
+                        );
+                    } else {
+                        self.enc_rms_norm_batch(
+                            &enc,
+                            &self.prefill.attn_in,
+                            src_off,
+                            Some(layer.in_norm[i]),
+                            &self.prefill.qkv_normed,
+                            i * bd_bytes,
+                            b,
+                        );
+                    }
+                }
+            }
+
+            let q_in_off = 0usize;
+            let k_in_off = if qkv_distinct { bd_bytes } else { 0 };
+            let v_in_off = if qkv_distinct { 2 * bd_bytes } else { 0 };
+
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_q,
+                &self.prefill.qkv_normed,
+                q_in_off,
+                &self.prefill.q,
+                0,
+                b,
+                Q_DIM as u32,
+                D as u32,
+            );
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_k,
+                &self.prefill.qkv_normed,
+                k_in_off,
+                &self.prefill.k,
+                0,
+                b,
+                KV_DIM as u32,
+                D as u32,
+            );
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_v,
+                &self.prefill.qkv_normed,
+                v_in_off,
+                &self.prefill.v,
+                0,
+                b,
+                KV_DIM as u32,
+                D as u32,
+            );
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_r,
+                &self.prefill.qkv_normed,
+                q_in_off,
+                &self.prefill.r,
+                0,
+                b,
+                REL_DIM as u32,
+                D as u32,
+            );
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_gate,
+                &self.prefill.qkv_normed,
+                q_in_off,
+                &self.prefill.gate,
+                0,
+                b,
+                Q_DIM as u32,
+                D as u32,
+            );
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_sink,
+                &self.prefill.qkv_normed,
+                q_in_off,
+                &self.prefill.sinks,
+                0,
+                b,
+                N_HEADS as u32,
+                D as u32,
+            );
+
+            if !layer.is_global {
+                let c = KV_DIM as u32;
+                if let Some(sid) = single_slot {
+                    let st_off = sid * 3 * KV_DIM * 4;
+                    enc.set_pipeline(&self.pipelines.short_conv_static_batch);
+                    enc.set_buffer(0, &self.prefill.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &slot_visit.k_conv, st_off);
+                    enc.set_buffer(3, &self.prefill.k_conved, 0);
+                    enc.set_bytes(4, &b);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                    enc.set_buffer(0, &self.prefill.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &slot_visit.v_conv, st_off);
+                    enc.set_buffer(3, &self.prefill.v_conved, 0);
+                    enc.set_bytes(4, &b);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                } else {
+                    enc.set_pipeline(&self.pipelines.short_conv_static_slots);
+                    enc.set_buffer(0, &self.prefill.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &slot_visit.k_conv, 0);
+                    enc.set_buffer(3, &self.prefill.k_conved, 0);
+                    enc.set_buffer(4, &pool.slot_ids_buf, 0);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, b, 1), (256, 1, 1));
+                    enc.set_buffer(0, &self.prefill.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &slot_visit.v_conv, 0);
+                    enc.set_buffer(3, &self.prefill.v_conved, 0);
+                    enc.set_buffer(4, &pool.slot_ids_buf, 0);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, b, 1), (256, 1, 1));
+                }
+            } else {
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_k_conv_proj.unwrap(),
+                    &self.prefill.qkv_normed,
+                    k_in_off,
+                    &self.prefill.k_dyn,
+                    0,
+                    b,
+                    32,
+                    D as u32,
+                );
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    layer.attn_v_conv_proj.unwrap(),
+                    &self.prefill.qkv_normed,
+                    v_in_off,
+                    &self.prefill.v_dyn,
+                    0,
+                    b,
+                    32,
+                    D as u32,
+                );
+                let c = KV_DIM as u32;
+                let hd = HEAD_DIM as u32;
+                if let Some(sid) = single_slot {
+                    let st_off = sid * 3 * KV_DIM * 4;
+                    enc.set_pipeline(&self.pipelines.short_conv_dynamic_batch);
+                    enc.set_buffer(0, &self.prefill.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &self.prefill.k_dyn, 0);
+                    enc.set_buffer(3, &slot_visit.k_conv, st_off);
+                    enc.set_buffer(4, &self.prefill.k_conved, 0);
+                    enc.set_bytes(5, &b);
+                    enc.set_bytes(6, &c);
+                    enc.set_bytes(7, &hd);
+                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                    enc.set_buffer(0, &self.prefill.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &self.prefill.v_dyn, 0);
+                    enc.set_buffer(3, &slot_visit.v_conv, st_off);
+                    enc.set_buffer(4, &self.prefill.v_conved, 0);
+                    enc.set_bytes(5, &b);
+                    enc.set_bytes(6, &c);
+                    enc.set_bytes(7, &hd);
+                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                } else {
+                    enc.set_pipeline(&self.pipelines.short_conv_dynamic_slots);
+                    enc.set_buffer(0, &self.prefill.k, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_k_conv.offset);
+                    enc.set_buffer(2, &self.prefill.k_dyn, 0);
+                    enc.set_buffer(3, &slot_visit.k_conv, 0);
+                    enc.set_buffer(4, &self.prefill.k_conved, 0);
+                    enc.set_buffer(5, &pool.slot_ids_buf, 0);
+                    enc.set_bytes(6, &c);
+                    enc.set_bytes(7, &hd);
+                    enc.dispatch_threads((c, b, 1), (256, 1, 1));
+                    enc.set_buffer(0, &self.prefill.v, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_v_conv.offset);
+                    enc.set_buffer(2, &self.prefill.v_dyn, 0);
+                    enc.set_buffer(3, &slot_visit.v_conv, 0);
+                    enc.set_buffer(4, &self.prefill.v_conved, 0);
+                    enc.set_buffer(5, &pool.slot_ids_buf, 0);
+                    enc.set_bytes(6, &c);
+                    enc.set_bytes(7, &hd);
+                    enc.dispatch_threads((c, b, 1), (256, 1, 1));
+                }
+            }
+
+            let is_sl: u32 = if slot_visit.is_sliding { 1 } else { 0 };
+            let cap_u32: u32 = if slot_visit.is_sliding {
+                SLIDING_KV_CAP as u32
+            } else {
+                global_suffix_cap_u32
+            };
+            let win = SLIDING_WINDOW as u32;
+            let rext = REL_EXTENT as u32;
+
+            {
+                enc.set_pipeline(&self.pipelines.clip_qkr_vnorm_kv_slots);
+                enc.set_buffer(0, &self.prefill.q, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.attn_q_clip.offset);
+                enc.set_buffer(2, &self.prefill.r, 0);
+                enc.set_buffer(3, &self.weights_buf, layer.attn_rel_clip.offset);
+                enc.set_buffer(4, &self.prefill.k_conved, 0);
+                enc.set_buffer(5, &self.prefill.v_conved, 0);
+                enc.set_buffer(6, &slot_visit.k_slots, 0);
+                enc.set_buffer(7, &slot_visit.v_slots, 0);
+                enc.set_buffer(8, &pool.slot_ids_buf, 0);
+                enc.set_buffer(9, &pool.slot_pos_buf, 0);
+                enc.set_bytes(10, &prefix_len_u32);
+                enc.set_bytes(11, &cap_u32);
+                enc.set_bytes(12, &is_sl);
+                enc.dispatch_threadgroups((56, b, 1), (128, 1, 1));
+            }
+
+            {
+                if b_usize <= 8 && pool.prefix_len >= 256 {
+                    let n_splits: u32 = 16;
+                    enc.set_pipeline(&self.pipelines.inkling2_attn_slots_splitk_s1);
+                    enc.set_buffer(0, &self.prefill.q, 0);
+                    enc.set_buffer(1, &parent_cache.k_cache, 0);
+                    enc.set_buffer(2, &parent_cache.v_cache, 0);
+                    enc.set_buffer(3, &slot_visit.k_slots, 0);
+                    enc.set_buffer(4, &slot_visit.v_slots, 0);
+                    enc.set_buffer(5, &self.prefill.r, 0);
+                    enc.set_buffer(6, &self.weights_buf, layer.attn_rel_bias.offset);
+                    enc.set_buffer(7, &self.prefill.verify_part_o, 0);
+                    enc.set_buffer(8, &self.prefill.verify_part_m, 0);
+                    enc.set_buffer(9, &self.prefill.verify_part_l, 0);
+                    enc.set_buffer(10, &pool.slot_ids_buf, 0);
+                    enc.set_buffer(11, &pool.slot_pos_buf, 0);
+                    enc.set_bytes(12, &prefix_len_u32);
+                    enc.set_bytes(13, &cap_u32);
+                    enc.set_bytes(14, &is_sl);
+                    enc.set_bytes(15, &win);
+                    enc.set_bytes(16, &rext);
+                    enc.set_bytes(17, &n_splits);
+                    enc.dispatch_threadgroups((N_HEADS as u32, b, n_splits), (32, 1, 1));
+
+                    enc.set_pipeline(&self.pipelines.inkling2_attn_verify_splitk_s2);
+                    enc.set_buffer(0, &self.prefill.verify_part_o, 0);
+                    enc.set_buffer(1, &self.prefill.verify_part_m, 0);
+                    enc.set_buffer(2, &self.prefill.verify_part_l, 0);
+                    enc.set_buffer(3, &self.prefill.sinks, 0);
+                    enc.set_buffer(4, &self.prefill.gate, 0);
+                    enc.set_buffer(5, &self.prefill.attn_out, 0);
+                    enc.set_bytes(6, &n_splits);
+                    enc.dispatch_threadgroups((N_HEADS as u32, b, 1), (32, 1, 1));
+                } else {
+                    enc.set_pipeline(&self.pipelines.inkling2_attn_slots);
+                    enc.set_buffer(0, &self.prefill.q, 0);
+                    enc.set_buffer(1, &parent_cache.k_cache, 0);
+                    enc.set_buffer(2, &parent_cache.v_cache, 0);
+                    enc.set_buffer(3, &slot_visit.k_slots, 0);
+                    enc.set_buffer(4, &slot_visit.v_slots, 0);
+                    enc.set_buffer(5, &self.prefill.r, 0);
+                    enc.set_buffer(6, &self.weights_buf, layer.attn_rel_bias.offset);
+                    enc.set_buffer(7, &self.prefill.sinks, 0);
+                    enc.set_buffer(8, &self.prefill.gate, 0);
+                    enc.set_buffer(9, &self.prefill.attn_out, 0);
+                    enc.set_buffer(10, &pool.slot_ids_buf, 0);
+                    enc.set_buffer(11, &pool.slot_pos_buf, 0);
+                    enc.set_bytes(12, &prefix_len_u32);
+                    enc.set_bytes(13, &cap_u32);
+                    enc.set_bytes(14, &is_sl);
+                    enc.set_bytes(15, &win);
+                    enc.set_bytes(16, &rext);
+                    enc.dispatch_threadgroups((N_HEADS as u32, b, 1), (32, 1, 1));
+                }
+            }
+
+            self.enc_q8_matmul_batch(
+                &enc,
+                layer.attn_o,
+                &self.prefill.attn_out,
+                0,
+                &self.prefill.o_proj,
+                0,
+                b,
+                D as u32,
+                Q_DIM as u32,
+            );
+            {
+                let c = D as u32;
+                if let Some(sid) = single_slot {
+                    let st_off = sid * 3 * D * 4;
+                    enc.set_pipeline(&self.pipelines.short_conv_static_batch);
+                    enc.set_buffer(0, &self.prefill.o_proj, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset);
+                    enc.set_buffer(2, &slot_visit.a_conv, st_off);
+                    enc.set_buffer(3, &self.prefill.o_conved, 0);
+                    enc.set_bytes(4, &b);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                } else {
+                    enc.set_pipeline(&self.pipelines.short_conv_static_slots);
+                    enc.set_buffer(0, &self.prefill.o_proj, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.attn_post_conv.offset);
+                    enc.set_buffer(2, &slot_visit.a_conv, 0);
+                    enc.set_buffer(3, &self.prefill.o_conved, 0);
+                    enc.set_buffer(4, &pool.slot_ids_buf, 0);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, b, 1), (256, 1, 1));
+                }
+            }
+            if layer.is_boundary {
+                self.enc_vec_copy(
+                    &enc,
+                    &self.prefill.normed,
+                    0,
+                    &self.prefill.blocks,
+                    n_blocks * bd_bytes,
+                    bd,
+                );
+                n_blocks += 1;
+                self.enc_vec_copy(
+                    &enc,
+                    &self.prefill.o_conved,
+                    0,
+                    &self.prefill.residual,
+                    0,
+                    bd,
+                );
+            } else {
+                self.enc_vec_add(
+                    &enc,
+                    &self.prefill.h,
+                    &self.prefill.o_conved,
+                    &self.prefill.residual,
+                    bd,
+                );
+            }
+
+            self.enc_rms_norm_batch(
+                &enc,
+                &self.prefill.residual,
+                0,
+                None,
+                &self.prefill.res_normed,
+                0,
+                b,
+            );
+            self.enc_depth_attn_batch(
+                &enc,
+                &self.prefill.blocks,
+                &self.prefill.res_normed,
+                layer.ffn_res_query,
+                &self.prefill.mlp_in,
+                n_blocks as u32,
+                1,
+                b,
+            );
+            if messaged {
+                let lw = layer.loop_w.as_ref().unwrap();
+                self.enc_message_gate_batch(
+                    &enc,
+                    lw,
+                    3,
+                    &self.prefill.mlp_in,
+                    0,
+                    3 * bd_bytes,
+                    &self.prefill.gate_tmp,
+                    0,
+                    b,
+                );
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.gate_tmp,
+                    0,
+                    Some(layer.ffn_norm),
+                    &self.prefill.mlp_normed,
+                    0,
+                    b,
+                );
+            } else {
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.mlp_in,
+                    0,
+                    Some(layer.ffn_norm),
+                    &self.prefill.mlp_normed,
+                    0,
+                    b,
+                );
+            }
+
+            // Router + Top-8
+            {
+                let n_exp = N_EXPERTS as u32;
+                let k = D as u32;
+                enc.set_pipeline(&self.pipelines.f32_matmul_batch);
+                enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_inp.offset);
+                enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                enc.set_buffer(2, &self.prefill.router_logits, 0);
+                enc.set_bytes(3, &b);
+                enc.set_bytes(4, &n_exp);
+                enc.set_bytes(5, &k);
+                enc.dispatch_threadgroups(((n_exp + 3) / 4, b, 1), (128, 1, 1));
+
+                let rs = ROUTE_SCALE;
+                enc.set_pipeline(&self.pipelines.moe_route_top8_batch);
+                enc.set_buffer(0, &self.prefill.router_logits, 0);
+                enc.set_buffer(1, &self.weights_buf, layer.exp_probs_b.offset);
+                enc.set_buffer(2, &self.prefill.top_idx, 0);
+                enc.set_buffer(3, &self.prefill.top_weights, 0);
+                enc.set_bytes(4, &rs);
+                enc.dispatch_threadgroups((b, 1, 1), (128, 1, 1));
+            }
+
+            // Expert-Grouped MoE (Q8_0 / Q4_0 / IQ4_NL + MMA/NAX)
+            {
+                enc.set_pipeline(&self.pipelines.moe_group_experts);
+                enc.set_buffer(0, &self.prefill.top_idx, 0);
+                enc.set_buffer(1, &self.prefill.top_weights, 0);
+                enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                enc.set_buffer(6, &self.prefill.sorted_weights, 0);
+                enc.set_bytes(7, &b);
+                enc.dispatch_threadgroups((1, 1, 1), (128, 1, 1));
+
+                let inter = INTER as u32;
+                let k = D as u32;
+                let gc = GATE_CAP;
+                let uc = UP_CAP;
+                let d = D as u32;
+                if self.config.mma_prefill && b >= 64 {
+                    let gu_nax = if layer.ffn_gate_up_exps.is_iq4nl {
+                        self.pipelines.moe_gate_up_situ_nax_iq4_nl.as_ref()
+                    } else if layer.ffn_gate_up_exps.is_q4 {
+                        self.pipelines.moe_gate_up_situ_nax_q4_0.as_ref()
+                    } else {
+                        self.pipelines.moe_gate_up_situ_nax.as_ref()
+                    };
+                    if let Some(pso) = gu_nax {
+                        enc.set_pipeline(pso);
+                        enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_up_exps.offset);
+                        enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                        enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                        enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                        enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                        enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                        enc.set_buffer(6, &self.prefill.moe_act, 0);
+                        enc.set_bytes(7, &inter);
+                        enc.set_bytes(8, &k);
+                        enc.set_bytes(9, &gc);
+                        enc.set_bytes(10, &uc);
+                        enc.dispatch_threadgroups(
+                            ((inter + 63) / 64, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
+                    } else {
+                        if layer.ffn_gate_up_exps.is_iq4nl {
+                            enc.set_pipeline(&self.pipelines.moe_gate_up_situ_mma_iq4_nl);
+                        } else if layer.ffn_gate_up_exps.is_q4 {
+                            enc.set_pipeline(&self.pipelines.moe_gate_up_situ_mma_q4_0);
+                        } else {
+                            enc.set_pipeline(&self.pipelines.moe_gate_up_situ_mma);
+                        }
+                        enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_up_exps.offset);
+                        enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                        enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                        enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                        enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                        enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                        enc.set_buffer(6, &self.prefill.moe_act, 0);
+                        enc.set_bytes(7, &inter);
+                        enc.set_bytes(8, &k);
+                        enc.set_bytes(9, &gc);
+                        enc.set_bytes(10, &uc);
+                        enc.dispatch_threadgroups(
+                            ((inter + 31) / 32, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
+                    }
+
+                    let dn_nax = if layer.ffn_down_exps.is_iq4nl {
+                        self.pipelines.moe_down_nax_iq4_nl.as_ref()
+                    } else if layer.ffn_down_exps.is_q4 {
+                        self.pipelines.moe_down_nax_q4_0.as_ref()
+                    } else {
+                        self.pipelines.moe_down_nax.as_ref()
+                    };
+                    if let Some(pso) = dn_nax {
+                        enc.set_pipeline(pso);
+                        enc.set_buffer(0, &self.weights_buf, layer.ffn_down_exps.offset);
+                        enc.set_buffer(1, &self.prefill.moe_act, 0);
+                        enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                        enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                        enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                        enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                        enc.set_buffer(6, &self.prefill.sorted_weights, 0);
+                        enc.set_buffer(7, &self.prefill.moe_partials, 0);
+                        enc.set_bytes(8, &d);
+                        enc.set_bytes(9, &inter);
+                        enc.dispatch_threadgroups(
+                            ((d + 63) / 64, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
+                    } else {
+                        if layer.ffn_down_exps.is_iq4nl {
+                            enc.set_pipeline(&self.pipelines.moe_down_mma_iq4_nl);
+                        } else if layer.ffn_down_exps.is_q4 {
+                            enc.set_pipeline(&self.pipelines.moe_down_mma_q4_0);
+                        } else {
+                            enc.set_pipeline(&self.pipelines.moe_down_mma);
+                        }
+                        enc.set_buffer(0, &self.weights_buf, layer.ffn_down_exps.offset);
+                        enc.set_buffer(1, &self.prefill.moe_act, 0);
+                        enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                        enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                        enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                        enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                        enc.set_buffer(6, &self.prefill.sorted_weights, 0);
+                        enc.set_buffer(7, &self.prefill.moe_partials, 0);
+                        enc.set_bytes(8, &d);
+                        enc.set_bytes(9, &inter);
+                        enc.dispatch_threadgroups(
+                            ((d + 31) / 32, N_EXPERTS as u32, 1),
+                            (128, 1, 1),
+                        );
+                    }
+                } else {
+                    if layer.ffn_gate_up_exps.is_iq4nl {
+                        enc.set_pipeline(&self.pipelines.moe_gate_up_situ_grouped_iq4_nl);
+                    } else if layer.ffn_gate_up_exps.is_q4 {
+                        enc.set_pipeline(&self.pipelines.moe_gate_up_situ_grouped_q4_0);
+                    } else {
+                        enc.set_pipeline(&self.pipelines.moe_gate_up_situ_grouped);
+                    }
+                    enc.set_buffer(0, &self.weights_buf, layer.ffn_gate_up_exps.offset);
+                    enc.set_buffer(1, &self.prefill.mlp_normed, 0);
+                    enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                    enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                    enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                    enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                    enc.set_buffer(6, &self.prefill.moe_act, 0);
+                    enc.set_bytes(7, &inter);
+                    enc.set_bytes(8, &k);
+                    enc.set_bytes(9, &gc);
+                    enc.set_bytes(10, &uc);
+                    enc.dispatch_threadgroups(((inter + 3) / 4, N_EXPERTS as u32, 1), (64, 1, 1));
+
+                    if layer.ffn_down_exps.is_iq4nl {
+                        enc.set_pipeline(&self.pipelines.moe_down_grouped_iq4_nl);
+                    } else if layer.ffn_down_exps.is_q4 {
+                        enc.set_pipeline(&self.pipelines.moe_down_grouped_q4_0);
+                    } else {
+                        enc.set_pipeline(&self.pipelines.moe_down_grouped);
+                    }
+                    enc.set_buffer(0, &self.weights_buf, layer.ffn_down_exps.offset);
+                    enc.set_buffer(1, &self.prefill.moe_act, 0);
+                    enc.set_buffer(2, &self.prefill.exp_counts, 0);
+                    enc.set_buffer(3, &self.prefill.exp_offsets, 0);
+                    enc.set_buffer(4, &self.prefill.sorted_tokens, 0);
+                    enc.set_buffer(5, &self.prefill.sorted_kslots, 0);
+                    enc.set_buffer(6, &self.prefill.sorted_weights, 0);
+                    enc.set_buffer(7, &self.prefill.moe_partials, 0);
+                    enc.set_bytes(8, &d);
+                    enc.set_bytes(9, &inter);
+                    enc.dispatch_threadgroups(((d + 7) / 8, N_EXPERTS as u32, 1), (64, 1, 1));
+                }
+
+                enc.set_pipeline(&self.pipelines.moe_reduce_8);
+                enc.set_buffer(0, &self.prefill.moe_partials, 0);
+                enc.set_buffer(1, &self.prefill.moe_out, 0);
+                enc.set_bytes(2, &b);
+                enc.set_bytes(3, &d);
+                enc.dispatch_threads((b * d, 1, 1), (256, 1, 1));
+            }
+
+            {
+                let c = D as u32;
+                if let Some(sid) = single_slot {
+                    let st_off = sid * 3 * D * 4;
+                    enc.set_pipeline(&self.pipelines.short_conv_static_batch);
+                    enc.set_buffer(0, &self.prefill.moe_out, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset);
+                    enc.set_buffer(2, &slot_visit.m_conv, st_off);
+                    enc.set_buffer(3, &self.prefill.mlp_conved, 0);
+                    enc.set_bytes(4, &b);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, 1, 1), (256, 1, 1));
+                } else {
+                    enc.set_pipeline(&self.pipelines.short_conv_static_slots);
+                    enc.set_buffer(0, &self.prefill.moe_out, 0);
+                    enc.set_buffer(1, &self.weights_buf, layer.ffn_post_conv.offset);
+                    enc.set_buffer(2, &slot_visit.m_conv, 0);
+                    enc.set_buffer(3, &self.prefill.mlp_conved, 0);
+                    enc.set_buffer(4, &pool.slot_ids_buf, 0);
+                    enc.set_bytes(5, &c);
+                    enc.dispatch_threads((c, b, 1), (256, 1, 1));
+                }
+            }
+            self.enc_vec_add(
+                &enc,
+                &self.prefill.residual,
+                &self.prefill.mlp_conved,
+                &self.prefill.h,
+                bd,
+            );
+        }
+
+        if compute_logits {
+            if single_slot.is_none() {
+                self.enc_rms_norm_batch(&enc, &self.prefill.h, 0, None, &self.prefill.normed, 0, b);
+                self.enc_depth_attn_batch(
+                    &enc,
+                    &self.prefill.blocks,
+                    &self.prefill.normed,
+                    self.output_res_query,
+                    &self.prefill.mlp_in,
+                    n_blocks as u32,
+                    1,
+                    b,
+                );
+                self.enc_rms_norm_batch(
+                    &enc,
+                    &self.prefill.mlp_in,
+                    0,
+                    Some(self.output_norm),
+                    &self.prefill.mlp_normed,
+                    0,
+                    b,
+                );
+                let n_vocab = VOCAB_UNPADDED as u32;
+                self.enc_q8_matmul_batch(
+                    &enc,
+                    self.output_weight,
+                    &self.prefill.mlp_normed,
+                    0,
+                    &pool.slot_logits,
+                    0,
+                    b,
+                    n_vocab,
+                    D as u32,
+                );
+                enc.set_pipeline(&self.pipelines.argmax_batch);
+                enc.set_buffer(0, &pool.slot_logits, 0);
+                enc.set_buffer(1, &pool.slot_tokens, 0);
+                enc.set_bytes(2, &n_vocab);
+                enc.set_bytes(3, &n_vocab);
+                enc.dispatch_threadgroups((b, 1, 1), (256, 1, 1));
+            } else {
+                let last_t = b_usize - 1;
+                self.enc_vec_copy(
+                    &enc,
+                    &self.prefill.h,
+                    last_t * D * 4,
+                    &self.scratch.h,
+                    0,
+                    D as u32,
+                );
+                for bi in 0..n_blocks {
+                    self.enc_vec_copy(
+                        &enc,
+                        &self.prefill.blocks,
+                        (bi * b_usize + last_t) * D * 4,
+                        &self.scratch.blocks,
+                        bi * D * 4,
+                        D as u32,
+                    );
+                }
+                self.enc_rms_norm(&enc, &self.scratch.h, 0, None, &self.scratch.normed, 0);
+                self.enc_depth_attn(
+                    &enc,
+                    &self.scratch.blocks,
+                    &self.scratch.normed,
+                    self.output_res_query,
+                    &self.scratch.mlp_in,
+                    n_blocks as u32,
+                    1,
+                );
+                self.enc_rms_norm(
+                    &enc,
+                    &self.scratch.mlp_in,
+                    0,
+                    Some(self.output_norm),
+                    &self.scratch.mlp_normed,
+                    0,
+                );
+                self.enc_q8_matvec(
+                    &enc,
+                    self.output_weight,
+                    &self.scratch.mlp_normed,
+                    0,
+                    &self.scratch.logits,
+                    0,
+                    VOCAB_UNPADDED as u32,
+                    D as u32,
+                );
+
+                let n_vocab = VOCAB_UNPADDED as u32;
+                enc.set_pipeline(&self.pipelines.argmax_stage1);
+                enc.set_buffer(0, &self.scratch.logits, 0);
+                enc.set_buffer(1, &self.scratch.argmax_val, 0);
+                enc.set_buffer(2, &self.scratch.argmax_idx, 0);
+                enc.set_bytes(3, &n_vocab);
+                enc.dispatch_threadgroups((256, 1, 1), (256, 1, 1));
+
+                let cnt = 256u32;
+                enc.set_pipeline(&self.pipelines.argmax_stage2);
+                enc.set_buffer(0, &self.scratch.argmax_val, 0);
+                enc.set_buffer(1, &self.scratch.argmax_idx, 0);
+                enc.set_buffer(2, &self.scratch.out_token, 0);
+                enc.set_bytes(3, &cnt);
+                enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
+            }
+        }
+
+        enc.end();
+        let gpu_ms = cb.commit_and_wait();
+
+        if let Some(sid) = single_slot {
+            self.fanout.as_mut().unwrap().suffix_lens[sid] += b_usize;
+        }
+
+        let out_tokens = if !compute_logits {
+            Vec::new()
+        } else if single_slot.is_none() {
+            self.fanout.as_ref().unwrap().slot_tokens.as_slice::<u32>()[..b_usize].to_vec()
+        } else {
+            vec![self.scratch.out_token.as_slice::<u32>()[0]]
+        };
+        (out_tokens, gpu_ms)
     }
 }

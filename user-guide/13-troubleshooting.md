@@ -68,9 +68,8 @@ The messages the model and the UI see are terse one-liners (`Tool error: visit_p
 
 Check the first one whenever a tool failed for a reason the on-screen message did not explain. Logging is best-effort by design — it never turns a recoverable tool error into a crash — so the absence of a line is not proof that nothing happened.
 
-The second one is mostly of interest when the model seems to be *trying* to use a tool and nothing happens. Two entries dominate in practice:
+The second one is mostly of interest when the model seems to be *trying* to use a tool and nothing happens. One entry dominates in practice:
 
-- **`tool calling is not allowed inside <think></think>`** — the model tried to act mid-reasoning. Whether that is dispatched or refused is `engine.thinkingToolCalls` (default `true`, which dispatches it). If you have set it to `false` for ds4 parity, this is the expected consequence.
 - **`DSML markup outside a valid tool_calls block`** / **`unexpected DSML tag`** — a malformed call. Usually transient; the model recovers on the next attempt.
 
 ## An MCP server's tools vanished — or worse, didn't

@@ -144,8 +144,7 @@ directory overrides it key by key. Everything is optional — the file
 need not exist, and any subset of keys works.</p>
 <pre class="json"><code>{
   &quot;engine&quot;: { &quot;model&quot;: &quot;~/models/ds4.gguf&quot;, &quot;threads&quot;: 8,
-              &quot;backend&quot;: &quot;metal&quot;, &quot;power&quot;: 80, &quot;ctx&quot;: 262144,
-              &quot;thinkingToolCalls&quot;: true },
+              &quot;backend&quot;: &quot;metal&quot;, &quot;power&quot;: 80, &quot;ctx&quot;: 262144 },
   &quot;ui&quot;:     { &quot;respectGitignore&quot;: true, &quot;popupRows&quot;: 15, &quot;indexRefreshSecs&quot;: 5,
               &quot;historySize&quot;: 512, &quot;showToolCalls&quot;: false, &quot;showToolResults&quot;: false,
               &quot;showThinking&quot;: true, &quot;notifications&quot;: &quot;always&quot;, &quot;notifyAfterSecs&quot;: 10 },
@@ -201,12 +200,6 @@ form.</p>
 <td><code>ctx</code></td>
 <td>1048576</td>
 <td>context window in tokens. Same as <code>-c</code>.</td>
-</tr>
-<tr>
-<td><code>thinkingToolCalls</code></td>
-<td><code>true</code></td>
-<td>dispatch tool calls emitted inside the thinking block.
-<code>false</code> for strict ds4 parity.</td>
 </tr>
 </tbody>
 </table>

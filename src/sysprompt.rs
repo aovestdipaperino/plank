@@ -12,14 +12,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use trace_stream::syntax::ToolSyntax;
 
-/// The tools-prompt line forbidding tool calls inside thinking, verbatim from
-/// the C (`ds4_agent.c:718`) and a substring of [`TOOLS_PROMPT_INTRO`].
-///
-/// Removed from the built prompt when `engine.thinkingToolCalls` is on, so the
-/// prompt matches the behavior. The C constants themselves are never edited —
-/// `tests/wire_parity.rs` pins them with fixtures recorded from the C.
-pub use trace_stream::viz::IN_THINK_PROHIBITION;
-
 /// Introductory section of the tools prompt (verbatim from C).
 const TOOLS_PROMPT_INTRO: &str = "You are a coding agent running in a local workspace. Use tools for local file and system work. \
 Avoid printing large file contents or large code blocks as answers; create or edit files with tools, \
@@ -110,8 +102,6 @@ Reminder:
 - If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
 </IMPORTANT>
 
-Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.
-
 # Rules
 
 - read path alone returns a context-sized bounded chunk, not the whole file; for first looks at large files, prefer max_lines around 80-160.
@@ -163,10 +153,6 @@ pub fn inkling_syntax_reminder() -> &'static str {
         "holding its arguments by name. Strings are JSON strings; numbers and booleans are not quoted.\n",
     )
 }
-
-/// [`IN_THINK_PROHIBITION`] for Gemma, whose thinking block closes with `<channel|>`.
-pub const GEMMA_IN_THINK_PROHIBITION: &str =
-    "Tool calls are only run outside the thinking block: close it with <channel|> first.";
 
 /// Editing-instructions section of the tools prompt, `[upto]` variant
 /// (verbatim from C, `agent_tools_prompt_edit_upto`).
@@ -664,8 +650,8 @@ fn parse_tool_schema_stream(region: &str) -> Vec<crate::engine::ToolSpec> {
 /// Mirrors `agent_build_tools_prompt`: the three verbatim C string constants
 /// followed by the schemas of any MCP tools loaded at startup.
 #[must_use]
-pub fn build_tools_prompt(mcp_servers: &[crate::tools::mcp::McpServer], parity: bool) -> String {
-    build_tools_prompt_parts(mcp_servers, parity).0
+pub fn build_tools_prompt(mcp_servers: &[crate::tools::mcp::McpServer]) -> String {
+    build_tools_prompt_parts(mcp_servers).0
 }
 
 /// [`build_tools_prompt`] plus the byte length of its leading **trusted** span.
@@ -677,11 +663,8 @@ pub fn build_tools_prompt(mcp_servers: &[crate::tools::mcp::McpServer], parity: 
 ///
 /// The distinction exists because the trusted span is tokenized differently:
 /// see [`SplitSystemPrompt::trusted_len`].
-fn build_tools_prompt_parts(
-    mcp_servers: &[crate::tools::mcp::McpServer],
-    parity: bool,
-) -> (String, usize) {
-    build_tools_prompt_parts_with_wasm(mcp_servers, &[], parity, ToolSyntax::Qwen, false)
+fn build_tools_prompt_parts(mcp_servers: &[crate::tools::mcp::McpServer]) -> (String, usize) {
+    build_tools_prompt_parts_with_wasm(mcp_servers, &[], ToolSyntax::Qwen, false)
 }
 
 /// [`build_tools_prompt_parts`] with WASM component tools folded in.
@@ -692,7 +675,6 @@ fn build_tools_prompt_parts(
 fn build_tools_prompt_parts_with_wasm(
     mcp_servers: &[crate::tools::mcp::McpServer],
     wasm_tools: &[&crate::wasmreg::WasmTool],
-    parity: bool,
     syntax: ToolSyntax,
     gpu_suspend: bool,
 ) -> (String, usize) {
@@ -701,21 +683,18 @@ fn build_tools_prompt_parts_with_wasm(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
-            parity,
             gpu_suspend,
         ),
         ToolSyntax::Flint => build_flint_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
-            parity,
             gpu_suspend,
         ),
         ToolSyntax::Inkling => build_inkling_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
-            parity,
             gpu_suspend,
         ),
         ToolSyntax::Qwen => build_qwen_tools_prompt_parts(
@@ -902,7 +881,6 @@ fn build_gemma_tools_prompt_parts(
     profile: Option<(&str, &crate::profile::ProfileSpec)>,
     mcp_servers: &[crate::tools::mcp::McpServer],
     wasm_tools: &[&crate::wasmreg::WasmTool],
-    parity: bool,
     gpu_suspend: bool,
 ) -> (String, usize) {
     let mut out = if let Some((text, spec)) = profile {
@@ -910,7 +888,7 @@ fn build_gemma_tools_prompt_parts(
         if spec.builtin_enabled("bash") {
             append_bash_notes(&mut text, ToolSyntax::Gemma, gpu_suspend);
         }
-        compose_gemma_profile_prompt(&text, spec, parity)
+        compose_gemma_profile_prompt(&text, spec)
     } else {
         let mut out = gemma_prose();
         append_bash_notes(&mut out, ToolSyntax::Gemma, gpu_suspend);
@@ -922,7 +900,7 @@ fn build_gemma_tools_prompt_parts(
             .into_iter()
             .chain(native_extra_specs(true))
             .collect();
-        out.push_str(&gemma_tools_section(&builtins, parity));
+        out.push_str(&gemma_tools_section(&builtins));
         out
     };
     let trusted_len = out.len();
@@ -963,14 +941,10 @@ const GEMMA_CALL_SYNTAX: &str = concat!(
     "Several calls may follow one another.",
 );
 
-/// The `# Tools` section: the call syntax, the in-think line under parity,
-/// then `specs` declared, directly after the text as the template places them.
-fn gemma_tools_section(specs: &[crate::engine::ToolSpec], parity: bool) -> String {
+/// The `# Tools` section: the call syntax, then `specs` declared, directly
+/// after the text as the template places them.
+fn gemma_tools_section(specs: &[crate::engine::ToolSpec]) -> String {
     let mut out = String::from(GEMMA_CALL_SYNTAX);
-    if parity {
-        out.push('\n');
-        out.push_str(GEMMA_IN_THINK_PROHIBITION);
-    }
     out.push_str(&render_gemma_declarations(specs));
     out
 }
@@ -1093,18 +1067,14 @@ fn native_prose(syntax: ToolSyntax, edit_example: &str) -> String {
 /// syntax, then the allowed builtins declared. Without the token the profile
 /// text is trimmed and the declarations follow it directly, which is the
 /// template's own shape, so the model still sees its tools.
-fn compose_gemma_profile_prompt(
-    profile_text: &str,
-    spec: &crate::profile::ProfileSpec,
-    parity: bool,
-) -> String {
+fn compose_gemma_profile_prompt(profile_text: &str, spec: &crate::profile::ProfileSpec) -> String {
     let specs: Vec<crate::engine::ToolSpec> = parse_builtin_tool_schemas()
         .into_iter()
         .chain(native_extra_specs(true))
         .filter(|s| spec.builtin_enabled(&s.name))
         .collect();
     if profile_text.contains(TOOL_PROTOCOL_TOKEN) {
-        profile_text.replace(TOOL_PROTOCOL_TOKEN, &gemma_tools_section(&specs, parity))
+        profile_text.replace(TOOL_PROTOCOL_TOKEN, &gemma_tools_section(&specs))
     } else {
         let mut out = profile_text.trim_end().to_string();
         out.push_str(&render_gemma_declarations(&specs));
@@ -1117,7 +1087,7 @@ fn compose_gemma_profile_prompt(
 #[doc(hidden)]
 #[must_use]
 pub fn gemma_tools_prompt_for_tests(gpu_suspend: bool) -> String {
-    build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Gemma, gpu_suspend).0
+    build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Gemma, gpu_suspend).0
 }
 
 /// The fixture hook for a Gemma profile prompt allowing `allow`.
@@ -1142,33 +1112,15 @@ pub fn gemma_profile_prompt_for_tests(profile_text: &str, allow: &[&str]) -> Str
         verbs: None,
         prefix: None,
     };
-    build_gemma_tools_prompt_parts(Some((profile_text, &spec)), &[], &[], true, true).0
+    build_gemma_tools_prompt_parts(Some((profile_text, &spec)), &[], &[], true).0
 }
 
-/// Opens the plank-internal fence around Flint's tool lines.
-///
-/// `FlintFamily` cuts the system text at this fence and its close, and hands
-/// the lines between to the template's own tools turn; the model never sees
-/// either marker.
-pub const FLINT_TOOLS_OPEN: &str = "\n<!-- plank:flint-tools -->\n";
-
-/// Closes the fence [`FLINT_TOOLS_OPEN`] opens.
-pub const FLINT_TOOLS_CLOSE: &str = "\n<!-- /plank:flint-tools -->";
-
-/// [`IN_THINK_PROHIBITION`] as Flint's call guidance, taught under parity and
-/// repeated by the in-think tool error.
-///
-/// Worded without the think tags on purpose: Flint's template (`flint_text`,
-/// `flint_engine::template::escape`) deletes every `<think>` and `</think>`
-/// from system, user and tool text, so a sentence that names the tag reaches
-/// the model with a hole where the tag was.
-pub const FLINT_IN_THINK_LINE: &str = concat!(
-    "Tool calls are only run after your thinking block ends: ",
-    "finish thinking first, then emit the call."
-);
+pub use engine_api::{
+    FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN,
+};
 
 /// Flint's guidance against drafting whole files in its reasoning, taught
-/// beside [`FLINT_IN_THINK_LINE`]: in real sessions it wrote complete
+/// in its prompt: in real sessions it wrote complete
 /// programs (about 4 KB each) while thinking, which the draft guard then
 /// stopped, about 50 s of generation each time. Worded without the think
 /// tags for the same reason as that line.
@@ -1176,11 +1128,6 @@ pub const FLINT_NO_DRAFT_LINE: &str = concat!(
     "Do not write out code or file contents while thinking: plan briefly, ",
     "then put the code straight into a write or edit call."
 );
-
-/// [`FLINT_IN_THINK_LINE`] and [`FLINT_NO_DRAFT_LINE`], one paragraph each.
-fn flint_guidance() -> String {
-    format!("{FLINT_IN_THINK_LINE}\n\n{FLINT_NO_DRAFT_LINE}")
-}
 
 /// The anchored-edit example of [`TOOLS_PROMPT_EDIT_LINE`], as a Flint call.
 /// `path` stays first, as the editing rules above it ask.
@@ -1217,7 +1164,6 @@ fn build_flint_tools_prompt_parts(
     profile: Option<(&str, &crate::profile::ProfileSpec)>,
     mcp_servers: &[crate::tools::mcp::McpServer],
     wasm_tools: &[&crate::wasmreg::WasmTool],
-    parity: bool,
     gpu_suspend: bool,
 ) -> (String, usize) {
     build_fenced_tools_prompt_parts(
@@ -1230,7 +1176,6 @@ fn build_flint_tools_prompt_parts(
         profile,
         mcp_servers,
         wasm_tools,
-        parity,
         gpu_suspend,
     )
 }
@@ -1252,7 +1197,6 @@ fn build_fenced_tools_prompt_parts(
     profile: Option<(&str, &crate::profile::ProfileSpec)>,
     mcp_servers: &[crate::tools::mcp::McpServer],
     wasm_tools: &[&crate::wasmreg::WasmTool],
-    parity: bool,
     gpu_suspend: bool,
 ) -> (String, usize) {
     let all_builtins = || {
@@ -1267,7 +1211,7 @@ fn build_fenced_tools_prompt_parts(
                 append_bash_notes(&mut text, dialect.syntax, gpu_suspend);
             }
             (
-                compose_flint_profile_prompt(&text, parity),
+                compose_flint_profile_prompt(&text),
                 all_builtins()
                     .filter(|s| spec.builtin_enabled(&s.name))
                     .collect(),
@@ -1275,13 +1219,11 @@ fn build_fenced_tools_prompt_parts(
         } else {
             let mut out = (dialect.prose)();
             append_bash_notes(&mut out, dialect.syntax, gpu_suspend);
-            if parity {
-                if !out.ends_with('\n') {
-                    out.push('\n');
-                }
+            if !out.ends_with('\n') {
                 out.push('\n');
-                out.push_str(&flint_guidance());
             }
+            out.push('\n');
+            out.push_str(FLINT_NO_DRAFT_LINE);
             (out, all_builtins().collect())
         };
     out.push_str(dialect.open);
@@ -1318,12 +1260,13 @@ fn build_fenced_tools_prompt_parts(
     (out, trusted_len)
 }
 
-/// Opens the plank-internal fence around Inkling's tool lines, read by
-/// `InklingFamily` the way `FlintFamily` reads [`FLINT_TOOLS_OPEN`].
-pub const INKLING_TOOLS_OPEN: &str = "\n<!-- plank:inkling-tools -->\n";
-
-/// Closes the fence [`INKLING_TOOLS_OPEN`] opens.
-pub const INKLING_TOOLS_CLOSE: &str = "\n<!-- /plank:inkling-tools -->";
+/// The `PLANK_REGEN_FIXTURES` hook for `tests/inkling_engine_root.rs`: the
+/// Inkling tools prompt with no MCP, WASM or profile.
+#[doc(hidden)]
+#[must_use]
+pub fn inkling_tools_prompt_for_tests() -> String {
+    build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Inkling, false).0
+}
 
 /// The anchored-edit example of [`TOOLS_PROMPT_EDIT_LINE`], as an Inkling
 /// call: the tool name and its JSON arguments, same file and values as
@@ -1349,7 +1292,6 @@ fn build_inkling_tools_prompt_parts(
     profile: Option<(&str, &crate::profile::ProfileSpec)>,
     mcp_servers: &[crate::tools::mcp::McpServer],
     wasm_tools: &[&crate::wasmreg::WasmTool],
-    parity: bool,
     gpu_suspend: bool,
 ) -> (String, usize) {
     build_fenced_tools_prompt_parts(
@@ -1362,7 +1304,6 @@ fn build_inkling_tools_prompt_parts(
         profile,
         mcp_servers,
         wasm_tools,
-        parity,
         gpu_suspend,
     )
 }
@@ -1370,16 +1311,11 @@ fn build_inkling_tools_prompt_parts(
 /// Composes a profile's prompt for a Flint model, as
 /// [`compose_gemma_profile_prompt`] does but without declarations: those go
 /// in the fence after it. [`TOOL_PROTOCOL_TOKEN`] expands to Flint's call
-/// guidance under parity and to nothing otherwise; the call syntax itself
-/// comes from the template's tools turn.
-fn compose_flint_profile_prompt(profile_text: &str, parity: bool) -> String {
-    let guidance = if parity {
-        flint_guidance()
-    } else {
-        String::new()
-    };
+/// guidance, [`FLINT_NO_DRAFT_LINE`]; the call syntax itself comes from the
+/// template's tools turn.
+fn compose_flint_profile_prompt(profile_text: &str) -> String {
     if profile_text.contains(TOOL_PROTOCOL_TOKEN) {
-        profile_text.replace(TOOL_PROTOCOL_TOKEN, &guidance)
+        profile_text.replace(TOOL_PROTOCOL_TOKEN, FLINT_NO_DRAFT_LINE)
     } else {
         profile_text.trim_end().to_string()
     }
@@ -1390,7 +1326,7 @@ fn compose_flint_profile_prompt(profile_text: &str, parity: bool) -> String {
 #[doc(hidden)]
 #[must_use]
 pub fn flint_tools_prompt_for_tests(gpu_suspend: bool) -> String {
-    build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Flint, gpu_suspend).0
+    build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Flint, gpu_suspend).0
 }
 
 /// One function as transformers' `tojson` filter writes it in Flint's chat
@@ -2491,12 +2427,9 @@ fn append_worktree_schemas(out: &mut String) {
 
 /// Builds the full system prompt reminder block.
 #[must_use]
-pub fn build_system_prompt_reminder(
-    mcp_servers: &[crate::tools::mcp::McpServer],
-    parity: bool,
-) -> String {
+pub fn build_system_prompt_reminder(mcp_servers: &[crate::tools::mcp::McpServer]) -> String {
     let mut out = String::from("\n\n[System prompt reminder follows.]\n");
-    out.push_str(&build_tools_prompt_parts(mcp_servers, parity).0);
+    out.push_str(&build_tools_prompt_parts(mcp_servers).0);
     out.push_str("[End system prompt reminder.]\n\n");
     out
 }
@@ -2564,9 +2497,8 @@ pub const COMMIT_SIGNATURE_INSTRUCTION: &str = concat!(
 pub fn build_system_prompt(
     user_system: &str,
     mcp_servers: &[crate::tools::mcp::McpServer],
-    parity: bool,
 ) -> String {
-    build_system_prompt_parts(user_system, mcp_servers, parity).text
+    build_system_prompt_parts(user_system, mcp_servers).text
 }
 
 /// A composed system prompt together with the boundary that decides how each
@@ -2606,16 +2538,8 @@ pub struct SplitSystemPrompt {
 pub fn build_system_prompt_parts(
     user_system: &str,
     mcp_servers: &[crate::tools::mcp::McpServer],
-    parity: bool,
 ) -> SplitSystemPrompt {
-    build_system_prompt_parts_with_wasm(
-        user_system,
-        mcp_servers,
-        &[],
-        parity,
-        ToolSyntax::Qwen,
-        false,
-    )
+    build_system_prompt_parts_with_wasm(user_system, mcp_servers, &[], ToolSyntax::Qwen, false)
 }
 
 /// [`build_system_prompt_parts`] with WASM component tools folded in.
@@ -2629,7 +2553,6 @@ pub fn build_system_prompt_parts_with_wasm(
     user_system: &str,
     mcp_servers: &[crate::tools::mcp::McpServer],
     wasm_tools: &[&crate::wasmreg::WasmTool],
-    parity: bool,
     syntax: ToolSyntax,
     gpu_suspend: bool,
 ) -> SplitSystemPrompt {
@@ -2637,7 +2560,7 @@ pub fn build_system_prompt_parts_with_wasm(
     // three tag names the builder respells inside the trusted span; Qwen is not
     // DSML at all and takes its own.
     let (mut text, trusted_len) =
-        build_tools_prompt_parts_with_wasm(mcp_servers, wasm_tools, parity, syntax, gpu_suspend);
+        build_tools_prompt_parts_with_wasm(mcp_servers, wasm_tools, syntax, gpu_suspend);
     if crate::settings::active().git.sign_commits {
         text.push_str("\n\n");
         text.push_str(COMMIT_SIGNATURE_INSTRUCTION);
@@ -2813,7 +2736,7 @@ mod tests {
                 "short reminder omits tool {name}: {short}"
             );
         }
-        let full = build_system_prompt_reminder(&[], true);
+        let full = build_system_prompt_reminder(&[]);
         assert!(
             short.len() * 4 < full.len(),
             "short={} full={}",
@@ -2916,7 +2839,7 @@ mod tests {
     fn upto_is_opt_in_except_for_gemma() {
         assert!(!edit_upto(ToolSyntax::Qwen));
         assert!(edit_upto(ToolSyntax::Gemma));
-        assert!(!build_tools_prompt(&[], true).contains("[upto]"));
+        assert!(!build_tools_prompt(&[]).contains("[upto]"));
         assert!(!tools_prompt_qwen(false).contains("[upto]"));
         assert!(tools_prompt_qwen(false).contains(QWEN_EDIT_EXACT_RULE));
         assert!(gemma_prose().contains("never close old immediately after [upto]"));
@@ -2925,7 +2848,7 @@ mod tests {
         on.tools.edit_upto = Some(true);
         let guard = crate::settings::install_for_test(on);
         assert!(edit_upto(ToolSyntax::Qwen));
-        let p = build_tools_prompt(&[], true);
+        let p = build_tools_prompt(&[]);
         assert!(p.contains("[upto]"));
         drop(guard);
 
@@ -2939,10 +2862,10 @@ mod tests {
 
     #[test]
     fn tools_prompt_contains_verbatim_phrases() {
-        let p = build_tools_prompt(&[], true);
+        let p = build_tools_prompt(&[]);
         assert!(p.starts_with("You are a coding agent running in a local workspace."));
         assert!(p.contains("<tool_call>"));
-        assert!(p.contains("Tool calls are not allowed inside <think></think>"));
+        assert!(!p.contains("Tool calls are not allowed inside <think></think>"));
         assert!(p.contains("\"name\":\"bash_stop\""));
         assert!(
             p.contains("\"name\": \"glob\""),
@@ -2957,8 +2880,8 @@ mod tests {
     /// the first user turn (`context::ContextContent`), never here.
     #[test]
     fn fingerprinted_prompt_contains_no_volatile_bytes() {
-        let a = build_system_prompt("user -sys text", &[], true);
-        let b = build_system_prompt("user -sys text", &[], true);
+        let a = build_system_prompt("user -sys text", &[]);
+        let b = build_system_prompt("user -sys text", &[]);
         assert_eq!(a, b, "system prompt must be deterministic");
         let today = crate::context::current_local_iso_date();
         assert!(
@@ -2984,7 +2907,7 @@ mod tests {
     fn commit_signature_instruction_is_in_the_default_prompt() {
         // Default settings sign commits, and the trailer must land outside the
         // trusted control-text span.
-        let parts = build_system_prompt_parts("", &[], true);
+        let parts = build_system_prompt_parts("", &[]);
         assert!(
             parts
                 .text
@@ -3005,7 +2928,7 @@ mod tests {
     /// cannot drift apart the way the hand-copied gh line did.
     #[test]
     fn shell_and_git_rules_follow_working_style_in_both_prompts() {
-        let parts = build_system_prompt_parts("", &[], true);
+        let parts = build_system_prompt_parts("", &[]);
         let style = parts.text.find("# Working style").expect("working style");
         let shell = parts.text.find("\n# Shell\n\n").expect("shell section");
         let git = parts.text.find("\n# Git\n\n").expect("git section");
@@ -3022,7 +2945,7 @@ mod tests {
         assert_eq!(provider.matches("gh issue view").count(), 1);
 
         // The reminder re-injects the same guidance.
-        let reminder = build_system_prompt_reminder(&[], true);
+        let reminder = build_system_prompt_reminder(&[]);
         assert!(reminder.contains(SHELL_RULES));
         assert!(reminder.contains(GIT_RULES));
     }
@@ -3089,7 +3012,7 @@ mod tests {
     /// never `PLANK_REGEN_FIXTURES=1`.
     #[test]
     fn empty_roster_emits_todays_bytes_exactly() {
-        let text = build_tools_prompt(&[], true);
+        let text = build_tools_prompt(&[]);
         assert!(text.contains("\"name\": \"agent\""), "agent schema present");
         assert_eq!(
             unexpected_enums(&text),
@@ -3115,7 +3038,7 @@ mod tests {
     /// fixtures valid.
     #[test]
     fn no_roster_reaches_either_prompt_shape() {
-        let (text, trusted) = build_tools_prompt_parts(&[], true);
+        let (text, trusted) = build_tools_prompt_parts(&[]);
         assert_eq!(
             unexpected_enums(&text),
             0,
@@ -3138,7 +3061,7 @@ mod tests {
 
         // Definitions on disk cannot move a byte of it. Same inputs, same
         // output, regardless of what a roster would have said.
-        let (again, trusted_again) = build_tools_prompt_parts(&[], true);
+        let (again, trusted_again) = build_tools_prompt_parts(&[]);
         assert_eq!(text, again);
         assert_eq!(trusted, trusted_again);
     }
@@ -3292,7 +3215,7 @@ mod tests {
 
     #[test]
     fn system_prompt_reminder_framing() {
-        let r = build_system_prompt_reminder(&[], true);
+        let r = build_system_prompt_reminder(&[]);
         assert!(r.starts_with("\n\n[System prompt reminder follows.]\n"));
         assert!(r.ends_with("[End system prompt reminder.]\n\n"));
         assert!(r.contains("# Tools"));
@@ -3300,13 +3223,11 @@ mod tests {
 
     #[test]
     fn parts_text_matches_the_plain_composition() {
-        for parity in [true, false] {
-            for user in ["", "Be terse."] {
-                assert_eq!(
-                    build_system_prompt_parts(user, &[], parity).text,
-                    build_system_prompt(user, &[], parity),
-                );
-            }
+        for user in ["", "Be terse."] {
+            assert_eq!(
+                build_system_prompt_parts(user, &[]).text,
+                build_system_prompt(user, &[]),
+            );
         }
     }
 
@@ -3316,11 +3237,11 @@ mod tests {
         // tools prompt and the user's `-sys` text.
         let signature = format!("\n\n{COMMIT_SIGNATURE_INSTRUCTION}");
         assert_eq!(
-            build_system_prompt("", &[], true),
-            format!("{}{signature}", build_tools_prompt(&[], true))
+            build_system_prompt("", &[]),
+            format!("{}{signature}", build_tools_prompt(&[]))
         );
-        let with_extra = build_system_prompt("Be terse.", &[], true);
-        assert!(with_extra.starts_with(&build_tools_prompt(&[], true)));
+        let with_extra = build_system_prompt("Be terse.", &[]);
+        assert!(with_extra.starts_with(&build_tools_prompt(&[])));
         assert!(with_extra.ends_with("\n\nBe terse."));
     }
 
@@ -3449,7 +3370,7 @@ mod tests {
 
     #[test]
     fn the_trained_bash_schema_never_declares_suspend_model() {
-        assert!(!build_tools_prompt(&[], true).contains("suspend_model"));
+        assert!(!build_tools_prompt(&[]).contains("suspend_model"));
         assert!(!TOOLS_PROMPT_QWEN.contains("suspend_model"));
         let bash = parse_builtin_tool_schemas()
             .into_iter()
@@ -3485,10 +3406,7 @@ mod tests {
         let text = format!("You are HAL.\n\n{TOOL_PROTOCOL_TOKEN}\n\nBe brief.\n");
         let out = compose_qwen_profile_prompt(&text, &allowing(&["read", "glob"]), "");
         assert!(out.starts_with("You are HAL.\n\n# Tools\n"), "{out}");
-        assert!(
-            out.ends_with("before emitting <tool_call>.\n\nBe brief.\n"),
-            "{out}"
-        );
+        assert!(out.ends_with("</IMPORTANT>\n\nBe brief.\n"), "{out}");
         let (fence, after) = out.split_once("</tools>").expect("one fence");
         assert!(
             fence.contains("{\"name\":\"read\","),
@@ -3696,8 +3614,7 @@ mod tests {
 
     #[test]
     fn the_gemma_prompt_declares_every_builtin_once_inside_the_trusted_span() {
-        let (p, trusted) =
-            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Gemma, false);
+        let (p, trusted) = build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Gemma, false);
         assert!(trusted > 0 && trusted <= p.len());
         let builtins: Vec<crate::engine::ToolSpec> = parse_builtin_tool_schemas()
             .into_iter()
@@ -3717,18 +3634,10 @@ mod tests {
         assert!(p.contains("# Working style"));
         assert!(p.contains("# Rules"));
         assert!(p.contains("[upto]"), "the editing guidance is kept");
-        assert!(p.contains(GEMMA_IN_THINK_PROHIBITION));
         assert!(
             p.ends_with("<tool|>"),
             "declarations close the prompt, as in the template"
         );
-    }
-
-    #[test]
-    fn the_gemma_prompt_drops_the_in_think_line_without_parity() {
-        let (p, _) = build_tools_prompt_parts_with_wasm(&[], &[], false, ToolSyntax::Gemma, false);
-        assert!(!p.contains(GEMMA_IN_THINK_PROHIBITION));
-        assert!(!p.contains(IN_THINK_PROHIBITION));
     }
 
     #[test]
@@ -3755,9 +3664,9 @@ mod tests {
             schema: "{\"type\":\"object\",\"properties\":{}}".to_string(),
         };
         let (p, trusted) =
-            build_tools_prompt_parts_with_wasm(&servers, &[&wasm], true, ToolSyntax::Gemma, false);
+            build_tools_prompt_parts_with_wasm(&servers, &[&wasm], ToolSyntax::Gemma, false);
         let (plain, plain_trusted) =
-            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Gemma, false);
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Gemma, false);
         assert_eq!(
             trusted, plain_trusted,
             "third-party text never widens the span"
@@ -3780,7 +3689,7 @@ mod tests {
     #[test]
     fn a_gemma_profile_expands_the_token_to_the_tools_section() {
         let text = format!("You are HAL.\n\n{TOOL_PROTOCOL_TOKEN}\n\nBe brief.\n");
-        let out = compose_gemma_profile_prompt(&text, &allowing(&["read", "glob"]), true);
+        let out = compose_gemma_profile_prompt(&text, &allowing(&["read", "glob"]));
         assert!(out.starts_with("You are HAL.\n\n# Tools\n"), "{out}");
         assert!(out.ends_with("<tool|>\n\nBe brief.\n"), "{out}");
         assert!(out.contains("<|tool>declaration:read{"));
@@ -3795,7 +3704,7 @@ mod tests {
 
     #[test]
     fn a_gemma_profile_without_the_token_still_gets_its_declarations() {
-        let out = compose_gemma_profile_prompt("You are HAL.\n", &allowing(&["read"]), true);
+        let out = compose_gemma_profile_prompt("You are HAL.\n", &allowing(&["read"]));
         assert_eq!(
             out,
             format!(
@@ -3812,21 +3721,15 @@ mod tests {
 
     #[test]
     fn the_gemma_suspend_note_uses_gemma_call_syntax() {
-        let (off, _) = build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Gemma, false);
+        let (off, _) = build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Gemma, false);
         assert!(!off.contains("suspend_model"));
-        let (on, trusted) =
-            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Gemma, true);
+        let (on, trusted) = build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Gemma, true);
         assert!(on[..trusted].contains(GPU_SUSPEND_NOTE));
         assert!(on.contains(GPU_SUSPEND_EXAMPLE_GEMMA));
         assert!(!on.contains("｜DSML｜"));
         let text = format!("You are HAL.\n\n{TOOL_PROTOCOL_TOKEN}\n");
-        let (without, _) = build_gemma_tools_prompt_parts(
-            Some((&text, &allowing(&["read"]))),
-            &[],
-            &[],
-            true,
-            true,
-        );
+        let (without, _) =
+            build_gemma_tools_prompt_parts(Some((&text, &allowing(&["read"]))), &[], &[], true);
         assert!(!without.contains("suspend_model"));
     }
 
@@ -3898,7 +3801,7 @@ mod tests {
     #[test]
     fn the_flint_prompt_fences_one_json_line_per_tool() {
         let (text, trusted) =
-            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Flint, false);
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Flint, false);
         let open = text.find(FLINT_TOOLS_OPEN).expect("fence open");
         let close = text.find(FLINT_TOOLS_CLOSE).expect("fence close");
         assert!(open < close && trusted <= text.len());
@@ -3929,7 +3832,6 @@ mod tests {
             "<tool_call>edit<arg_key>path</arg_key><arg_value>/tmp/example.c</arg_value>"
         ));
         assert!(text.contains("<arg_key>suspend_model</arg_key><arg_value>true</arg_value>"));
-        assert!(text.contains(FLINT_IN_THINK_LINE));
         assert!(text.contains(FLINT_NO_DRAFT_LINE));
     }
 
@@ -3939,31 +3841,28 @@ mod tests {
     /// a profile's `{{plank:tool-protocol}}` expansion alike.
     #[cfg(feature = "flint")]
     #[test]
-    fn the_flint_in_think_guidance_survives_the_template_escape() {
+    fn the_flint_guidance_survives_the_template_escape() {
         use flint_engine::template::escape;
-        assert_eq!(escape(FLINT_IN_THINK_LINE), FLINT_IN_THINK_LINE);
         assert_eq!(escape(FLINT_NO_DRAFT_LINE), FLINT_NO_DRAFT_LINE);
-        assert!(!FLINT_IN_THINK_LINE.contains("DSML"));
         for gpu in [false, true] {
             let text = flint_tools_prompt_for_tests(gpu);
             let prose = &text[..text.find(FLINT_TOOLS_OPEN).unwrap()];
             let seen = escape(prose);
             assert_eq!(seen, prose, "the escape changed the Flint prose");
-            assert!(seen.contains(FLINT_IN_THINK_LINE), "{seen}");
+            assert!(seen.contains(FLINT_NO_DRAFT_LINE), "{seen}");
             assert!(!seen.contains("with  first"), "{seen}");
         }
-        let profile = compose_flint_profile_prompt(
-            &format!("You are a profile.\n\n{TOOL_PROTOCOL_TOKEN}\n\nBe brief."),
-            true,
-        );
+        let profile = compose_flint_profile_prompt(&format!(
+            "You are a profile.\n\n{TOOL_PROTOCOL_TOKEN}\n\nBe brief."
+        ));
         assert_eq!(escape(&profile), profile);
-        assert!(profile.contains(FLINT_IN_THINK_LINE), "{profile}");
+        assert!(profile.contains(FLINT_NO_DRAFT_LINE), "{profile}");
     }
 
     #[test]
     fn the_flint_prompt_trusts_only_the_builtins() {
         let (text, trusted) =
-            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Flint, false);
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Flint, false);
         let close = text.find(FLINT_TOOLS_CLOSE).unwrap();
         // With no MCP or WASM tools the foreign part is empty: the trusted
         // span ends right before the closing fence.
@@ -3979,7 +3878,7 @@ mod tests {
     #[test]
     fn the_inkling_prompt_fences_its_tools_and_spells_no_other_dialect() {
         let (text, trusted) =
-            build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Inkling, false);
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Inkling, false);
         let open = text.find(INKLING_TOOLS_OPEN).expect("the fence opens");
         let close = text.find(INKLING_TOOLS_CLOSE).expect("the fence closes");
         assert!(open < close);
@@ -4023,7 +3922,7 @@ mod tests {
         );
         assert_eq!(INKLING_TOOLS_OPEN, "\n<!-- plank:inkling-tools -->\n");
         assert_eq!(INKLING_TOOLS_CLOSE, "\n<!-- /plank:inkling-tools -->");
-        let text = build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Inkling, true).0;
+        let text = build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Inkling, true).0;
         assert!(text.contains(concat!(
             "Example anchored edit:\n",
             "edit with arguments {\"path\": \"/tmp/example.c\", ",
@@ -4033,7 +3932,7 @@ mod tests {
         assert!(text.contains(&format!(
             "{GPU_SUSPEND_NOTE}bash with arguments {{\"command\": \"$COMMAND\", \"suspend_model\": true}}\n"
         )));
-        assert!(text.contains(&flint_guidance()));
+        assert!(text.contains(FLINT_NO_DRAFT_LINE));
     }
 
     /// `blob_family` reads the family from the engine's reported model name,
