@@ -57,22 +57,35 @@ impl Sampler {
         if !max.is_finite() {
             return argmax(logits);
         }
-        // A -inf logit (one a top-k filter removed) has probability 0 and can
-        // never be drawn; leaving it out keeps the exps and the sort to the
-        // live candidates instead of the whole vocabulary.
-        let mut probs: Vec<(usize, f64)> = logits
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !l.is_nan() && **l != f32::NEG_INFINITY)
-            .map(|(i, &l)| (i, ((f64::from(l) - f64::from(max)) / t).exp()))
-            .collect();
-        let sum: f64 = probs.iter().map(|(_, p)| p).sum();
+        // Logits more than 40*t below max contribute < 4.3e-18 to the partition
+        // sum (below f64 epsilon relative to max's exp(0) = 1.0) and cannot be
+        // drawn; skipping them avoids a full-vocab Vec allocation and hundreds
+        // of thousands of exp() calls on large vocabularies (e.g. Qwen4's 248K).
+        // Since p = e / sum and the min_p floor is min_p / sum, filtering
+        // `e >= min_p` before dividing by `sum` is exact.
+        let min_p_e = f64::from(min_p).max(0.0);
+        let mut probs: Vec<(usize, f64)> = Vec::new();
+        let mut sum = 0.0_f64;
+        for (i, &l) in logits.iter().enumerate() {
+            if l.is_nan() || l == f32::NEG_INFINITY {
+                continue;
+            }
+            let z = (f64::from(l) - f64::from(max)) / t;
+            if z < -40.0 {
+                continue;
+            }
+            let e = z.exp();
+            sum += e;
+            if e >= min_p_e {
+                probs.push((i, e));
+            }
+        }
+        if probs.is_empty() {
+            return argmax(logits);
+        }
         for (_, p) in &mut probs {
             *p /= sum;
         }
-        // The top probability is exp(0) / sum.
-        let floor = f64::from(min_p) / sum;
-        probs.retain(|&(_, p)| p >= floor);
         probs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut mass = 0.0;
         let mut keep = 0;
