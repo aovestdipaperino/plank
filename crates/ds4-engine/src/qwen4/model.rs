@@ -57,6 +57,18 @@ impl WType {
             Self::Q4K => q4_k::row_bytes(n),
         }
     }
+
+    /// GGUF/GGML type id (`0` F32, `1` F16, `8` `Q8_0`, `12` `Q4_K`, `30` BF16).
+    #[must_use]
+    pub const fn ggml_type(self) -> u32 {
+        match self {
+            Self::F32 => 0,
+            Self::F16 => 1,
+            Self::Q8_0 => 8,
+            Self::Q4K => 12,
+            Self::Bf16 => 30,
+        }
+    }
 }
 
 /// A GGUF type id's name, for messages.
@@ -91,13 +103,21 @@ pub struct TensorRef {
 
 impl TensorRef {
     /// Values per row (`dims[0]`).
-    fn cols(&self) -> usize {
+    #[must_use]
+    pub(crate) fn cols(&self) -> usize {
         to_usize(self.dims[0])
     }
 
     /// Rows: the product of the dimensions after the first.
-    fn rows(&self) -> usize {
+    #[must_use]
+    pub(crate) fn rows(&self) -> usize {
         to_usize(self.dims[1..].iter().product())
+    }
+
+    /// Absolute byte offset of the first byte in the GGUF file.
+    #[must_use]
+    pub fn file_offset(&self) -> u64 {
+        self.offset
     }
 
     /// The tensor's size in bytes.
@@ -513,6 +533,16 @@ impl Model {
         let mut buf = vec![0u8; to_usize(n)];
         self.file.read_exact_at(&mut buf, offset)?;
         Ok(buf.into())
+    }
+
+    /// Reads `buf.len()` raw bytes at absolute file offset `offset` without
+    /// caching them in host RAM (used by Metal weight loading).
+    ///
+    /// # Errors
+    /// `Error::Io` when the read fails.
+    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
+        self.file.read_exact_at(buf, offset)?;
+        Ok(())
     }
 
     /// Fills `lock` once with `n` bytes at `offset`; a racing loser's read

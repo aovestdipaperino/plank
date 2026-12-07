@@ -21,8 +21,11 @@
 //! meant to enter the session's KV key and snapshot signature beside the
 //! model identity.
 
+pub mod args;
+pub mod dense;
 pub mod probe;
 pub mod profile;
+pub mod weights;
 
 use crate::qwen4::model::{Model, TensorRef, WType};
 

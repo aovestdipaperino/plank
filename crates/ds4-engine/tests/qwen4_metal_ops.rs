@@ -15,11 +15,19 @@
 
 mod qwen4_common;
 
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
+use std::path::Path;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
+use ds4_engine::Error;
+use ds4_engine::gguf::Gguf;
 use ds4_engine::metal::Context;
-use ds4_engine::metal::qwen4::{bytes_per_token, probe};
-use qwen4_common::{q4k_path, shared_model};
+use ds4_engine::metal::qwen4::weights::{Res, ResMixer, Weights};
+use ds4_engine::metal::qwen4::{bytes_per_token, dense, probe};
+use ds4_engine::qwen4::model::{Mixer, Model, TensorRef, WType};
+use qwen4_common::{q4k_path, q8_path, seeded, shared_model};
 
 fn ctx() -> Option<Arc<Context>> {
     static CTX: OnceLock<Option<Arc<Context>>> = OnceLock::new();
@@ -31,6 +39,75 @@ fn ctx() -> Option<Arc<Context>> {
         }
     })
     .clone()
+}
+
+/// Shared Q4K resident Metal weights (19.54 GiB), loaded once per test binary.
+fn q4k_weights() -> Option<(Arc<Context>, &'static Model, &'static Weights)> {
+    static W: OnceLock<&'static Weights> = OnceLock::new();
+    let c = ctx()?;
+    let path = q4k_path()?;
+    let m = shared_model(&path);
+    let w = *W.get_or_init(|| {
+        let loaded = Weights::load(&c, m, 0).expect("load Q4K Metal weights");
+        Box::leak(Box::new(loaded))
+    });
+    Some((c, m, w))
+}
+
+/// `tests/test_qwen4_kernels.c` ~38 `check_close`: with
+/// `scale = max(1e-6, max_i |ref_i|)`, asserts every value is finite and
+/// `max_i |got_i - ref_i| <= tol * scale`. Returns the worst ratio
+/// `(max_diff / (tol * scale))`.
+fn check_close(label: &str, got: &[f32], reference: &[f32], tol: f32) -> f32 {
+    assert_eq!(got.len(), reference.len(), "{label}: length mismatch");
+    let mut max_ref = 0.0f32;
+    let mut max_diff = 0.0f32;
+    let mut worst_i = 0usize;
+    for (i, (&g, &r)) in got.iter().zip(reference).enumerate() {
+        assert!(g.is_finite(), "{label}[{i}]: non-finite GPU value {g}");
+        assert!(r.is_finite(), "{label}[{i}]: non-finite CPU value {r}");
+        max_ref = max_ref.max(r.abs());
+        let d = (g - r).abs();
+        if d > max_diff {
+            max_diff = d;
+            worst_i = i;
+        }
+    }
+    let scale = max_ref.max(1e-6);
+    let bound = tol * scale;
+    let ratio = max_diff / bound;
+    assert!(
+        max_diff <= bound,
+        "{label}: max diff {max_diff:.6e} at [{worst_i}] (got {}, ref {}) exceeds \
+         tol {tol:.1e} * scale {scale:.6e} = {bound:.6e} (ratio {ratio:.3})",
+        got[worst_i],
+        reference[worst_i]
+    );
+    ratio
+}
+
+/// Independent sum of `blk.0..39.*`, `output.weight` and `output_hc_*` tensor
+/// byte sizes straight from the GGUF header table.
+fn gguf_planned_resident_bytes(path: &Path) -> u64 {
+    let g = Gguf::open(path).expect("open gguf");
+    let mut sum = 0u64;
+    for t in &g.tensors {
+        let is_trunk = t
+            .name
+            .strip_prefix("blk.")
+            .and_then(|s| s.split('.').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|il| il < 40);
+        let is_out = t.name == "output.weight" || t.name.starts_with("output_hc_");
+        if is_trunk || is_out {
+            let ty = WType::from_ggml(t.ggml_type)
+                .unwrap_or_else(|| panic!("unexpected type {} for {}", t.ggml_type, t.name));
+            let cols = usize::try_from(t.dims[0]).expect("cols");
+            let rows: u64 = t.dims[1..].iter().product();
+            sum += ty.row_bytes(cols) as u64 * rows;
+        }
+    }
+    sum
 }
 
 /// Work encoded after `Batch::flush` runs after the work before it: a blit
@@ -71,5 +148,258 @@ fn bytes_per_token_matches_the_spec_table() {
     assert!(
         (gb - 3.6).abs() <= 0.36,
         "{gb:.3} GB is not within 10% of 3.6"
+    );
+}
+
+/// `Weights::load` loads every trunk tensor (all 256 experts), `output` and
+/// `output_hc_*`, matching an independent sum over the GGUF header table.
+#[test]
+fn resident_set_is_the_planned_one() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let sum_ref: u64 = m.metal_resident().iter().map(|t| t.byte_len()).sum();
+    let gguf_sum = gguf_planned_resident_bytes(m.path());
+    assert_eq!(w.bytes(), sum_ref, "Weights::bytes vs metal_resident sum");
+    assert_eq!(sum_ref, gguf_sum, "metal_resident sum vs GGUF table sum");
+    #[expect(clippy::cast_precision_loss, reason = "GiB display")]
+    let gib = w.bytes() as f64 / f64::from(1u32 << 30);
+    println!(
+        "Q4K resident Metal weights: {} bytes ({gib:.2} GiB)",
+        w.bytes()
+    );
+    assert!(
+        (gib - 19.54).abs() <= 0.1,
+        "Q4K resident {gib:.2} GiB not within 0.1 of 19.54"
+    );
+    for (il, l) in w.layers.iter().enumerate() {
+        assert_eq!(l.ffn.gate_exps.rows, 512 * 256, "layer {il} gate_exps");
+        assert_eq!(l.ffn.up_exps.rows, 512 * 256, "layer {il} up_exps");
+        assert_eq!(l.ffn.down_exps.rows, 2048 * 256, "layer {il} down_exps");
+    }
+
+    if let Some(q8p) = q8_path() {
+        let m8 = shared_model(&q8p);
+        let w8 = Weights::load(&c, m8, 0).expect("load Q8 Metal weights");
+        let sum8: u64 = m8.metal_resident().iter().map(|t| t.byte_len()).sum();
+        let gguf8 = gguf_planned_resident_bytes(m8.path());
+        assert_eq!(w8.bytes(), sum8);
+        assert_eq!(sum8, gguf8);
+        #[expect(clippy::cast_precision_loss, reason = "GiB display")]
+        let gib8 = w8.bytes() as f64 / f64::from(1u32 << 30);
+        println!(
+            "Q8 resident Metal weights: {} bytes ({gib8:.2} GiB)",
+            w8.bytes()
+        );
+        for (il, l) in w8.layers.iter().enumerate() {
+            assert_eq!(l.ffn.gate_exps.rows, 512 * 256, "Q8 layer {il} gate_exps");
+            assert_eq!(l.ffn.up_exps.rows, 512 * 256, "Q8 layer {il} up_exps");
+            assert_eq!(l.ffn.down_exps.rows, 2048 * 256, "Q8 layer {il} down_exps");
+        }
+    }
+}
+
+/// Twelve resident buffers across every tensor type match a direct `pread`
+/// of the GGUF file on their first and last 4096 bytes.
+#[test]
+fn buffers_hold_the_file_bytes() {
+    let Some((_, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let file = File::open(m.path()).expect("open Q4K file");
+    let l0 = m.layer(0);
+    let r0 = &w.layers[0];
+    let Mixer::Gdn(g0) = &l0.mixer else {
+        panic!("layer 0 is GDN");
+    };
+    let ResMixer::Gdn(rg0) = &r0.mixer else {
+        panic!("layer 0 is GDN");
+    };
+    let p1 = m.layer(1).ple.as_ref().expect("layer 1 PLE");
+    let rp1 = w.layers[1].ple.as_ref().expect("layer 1 PLE");
+    let Mixer::Attn(a3) = &m.layer(3).mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let ResMixer::Attn(ra3) = &w.layers[3].mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let cases: [(&str, &TensorRef, &Res); 12] = [
+        ("blk.0.attn_qkv", &g0.qkv, &rg0.qkv),
+        ("blk.0.hc_attn_up", &l0.hc_attn.up, &r0.hc_attn.up),
+        ("blk.0.ssm_a", &g0.a, &rg0.a),
+        ("blk.0.hc_attn_norm", &l0.hc_attn.norm, &r0.hc_attn.norm),
+        ("blk.0.hc_attn_down", &l0.hc_attn.down, &r0.hc_attn.down),
+        ("blk.0.ffn_gate_inp", &l0.ffn.router, &r0.ffn.router),
+        (
+            "blk.0.ffn_gate_exps",
+            &l0.ffn.gate_exps.tensor,
+            &r0.ffn.gate_exps,
+        ),
+        ("blk.1.ple_key", &p1.key, &rp1.key),
+        ("blk.3.indexer.q_proj", &a3.idx_q, &ra3.idx_q),
+        ("blk.3.attn_q", &a3.q, &ra3.q),
+        (
+            "blk.39.ffn_down_exps",
+            &m.layer(39).ffn.down_exps.tensor,
+            &w.layers[39].ffn.down_exps,
+        ),
+        ("output", m.output(), &w.output),
+    ];
+    for (name, tref, res) in cases {
+        let len = usize::try_from(tref.byte_len()).expect("len");
+        assert_eq!(res.buf.len(), len, "{name}: buffer length");
+        let n = len.min(4096);
+        let mut disk = vec![0u8; n];
+        file.read_exact_at(&mut disk, tref.file_offset())
+            .expect("pread head");
+        assert_eq!(res.buf.read_bytes(0, n), disk, "{name}: head bytes");
+        if len > n {
+            let tail_off = len - n;
+            file.read_exact_at(&mut disk, tref.file_offset() + tail_off as u64)
+                .expect("pread tail");
+            assert_eq!(res.buf.read_bytes(tail_off, n), disk, "{name}: tail bytes");
+        }
+    }
+}
+
+/// CPU reference matvec via `Model::rows` + `WeightRows::dot` for `n_tok` rows.
+fn cpu_gemv(m: &Model, tref: &TensorRef, x: &[f32], n_tok: usize) -> Vec<f32> {
+    let wr = m.rows(tref).expect("load CPU rows");
+    let mut out = vec![0.0f32; n_tok * wr.rows];
+    for t in 0..n_tok {
+        let xt = &x[t * wr.cols..(t + 1) * wr.cols];
+        for r in 0..wr.rows {
+            out[t * wr.rows + r] = wr.dot(r, xt);
+        }
+    }
+    out
+}
+
+/// Dense `gemv` matches `WeightRows::dot` within `3e-5` at T = 1 and T = 2
+/// across `Q8_0`, F16, F32, BF16, and the 248,320-row `output` head (nsg 8).
+#[test]
+fn gemv_matches_the_cpu() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let Mixer::Gdn(g0) = &m.layer(0).mixer else {
+        panic!("layer 0 is GDN");
+    };
+    let ResMixer::Gdn(rg0) = &w.layers[0].mixer else {
+        panic!("layer 0 is GDN");
+    };
+    let Mixer::Attn(a3) = &m.layer(3).mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let ResMixer::Attn(ra3) = &w.layers[3].mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let cases: [(&str, &TensorRef, &Res); 5] = [
+        ("blk.0.attn_qkv (Q8_0)", &g0.qkv, &rg0.qkv),
+        (
+            "blk.0.hc_attn_down (F16)",
+            &m.layer(0).hc_attn.down,
+            &w.layers[0].hc_attn.down,
+        ),
+        (
+            "blk.0.ffn_gate_inp (F32)",
+            &m.layer(0).ffn.router,
+            &w.layers[0].ffn.router,
+        ),
+        ("blk.3.indexer.q_proj (BF16)", &a3.idx_q, &ra3.idx_q),
+        ("output (Q8_0, nsg=8)", m.output(), &w.output),
+    ];
+    for n_tok in [1usize, 2] {
+        for (label, tref, res) in cases {
+            let x = seeded(21, n_tok * res.cols, 1.0);
+            let x_buf = c.buffer_f32(&x).expect("x_buf");
+            let out_buf = c.buffer(n_tok * res.rows * 4).expect("out_buf");
+            let mut batch = c.batch().expect("batch");
+            dense::gemv(&mut batch, out_buf.all(), res, x_buf.all(), n_tok).expect("gemv");
+            batch.finish().expect("finish");
+            let got = out_buf.read_f32(0, n_tok * res.rows);
+            let reference = cpu_gemv(m, tref, &x, n_tok);
+            let tag = format!("{label} T={n_tok}");
+            let ratio = check_close(&tag, &got, &reference, 3e-5);
+            println!("{tag}: worst ratio {ratio:.4} of 3e-5");
+        }
+    }
+}
+
+/// `multi_gemv` computes layer 3's four projections (`k`, `v`, `idx_q`,
+/// `idx_k`) in one dispatch within `3e-5` of the CPU at T = 1 and T = 2.
+#[test]
+fn multi_gemv_matches_the_cpu() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let Mixer::Attn(a3) = &m.layer(3).mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let ResMixer::Attn(ra3) = &w.layers[3].mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let cols = ra3.k.cols;
+    for n_tok in [1usize, 2] {
+        let x = seeded(21, n_tok * cols, 1.0);
+        let x_buf = c.buffer_f32(&x).expect("x_buf");
+        let ok = c.buffer(n_tok * ra3.k.rows * 4).expect("ok");
+        let ov = c.buffer(n_tok * ra3.v.rows * 4).expect("ov");
+        let oiq = c.buffer(n_tok * ra3.idx_q.rows * 4).expect("oiq");
+        let oik = c.buffer(n_tok * ra3.idx_k.rows * 4).expect("oik");
+        let mut batch = c.batch().expect("batch");
+        dense::multi_gemv(
+            &mut batch,
+            x_buf.all(),
+            n_tok,
+            &[
+                (ok.all(), &ra3.k),
+                (ov.all(), &ra3.v),
+                (oiq.all(), &ra3.idx_q),
+                (oik.all(), &ra3.idx_k),
+            ],
+        )
+        .expect("multi_gemv");
+        batch.finish().expect("finish");
+
+        for (name, tref, res, buf) in [
+            ("blk.3.attn_k", &a3.k, &ra3.k, &ok),
+            ("blk.3.attn_v", &a3.v, &ra3.v, &ov),
+            ("blk.3.indexer.q_proj", &a3.idx_q, &ra3.idx_q, &oiq),
+            ("blk.3.indexer.k_proj", &a3.idx_k, &ra3.idx_k, &oik),
+        ] {
+            let got = buf.read_f32(0, n_tok * res.rows);
+            let reference = cpu_gemv(m, tref, &x, n_tok);
+            let tag = format!("multi_gemv {name} T={n_tok}");
+            let ratio = check_close(&tag, &got, &reference, 3e-5);
+            println!("{tag}: worst ratio {ratio:.4} of 3e-5");
+        }
+    }
+}
+
+/// `Weights::load` refuses before allocating or reading anything when
+/// resident bytes + `extra` exceed `recommended_working_set()`.
+#[test]
+fn load_refuses_over_the_working_set() {
+    let Some(c) = ctx() else { return };
+    let Some(path) = q4k_path() else {
+        eprintln!("skipping: no Q4K model");
+        return;
+    };
+    let m = shared_model(&path);
+    let t0 = Instant::now();
+    let res = Weights::load(&c, m, c.recommended_working_set());
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(res, Err(Error::Unsupported(_))),
+        "expected Error::Unsupported, got {res:?}"
+    );
+    assert!(
+        elapsed.as_secs_f64() < 1.0,
+        "refusal took {elapsed:?} (should not read anything)"
     );
 }
