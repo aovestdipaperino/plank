@@ -182,15 +182,20 @@ pub struct InklingShared<H> {
     pub(crate) bytes_per_position: usize,
 }
 
+/// Live sequence + token mirror, coupled so `NeedsReopen` can never hold a
+/// stale mirror.
+#[derive(Debug)]
+enum SeqState<S> {
+    Open { seq: S, mirror: Vec<u32> },
+    NeedsReopen,
+}
+
 /// A live Inkling session behind [`NativeSession`].
 #[derive(Debug)]
 pub struct InklingSession<S: InklingSeq> {
     handle: Arc<S::Handle>,
     ctx: usize,
-    /// `None` only after a broken sequence could not be replaced.
-    seq: Option<S>,
-    /// `seq`'s tokens as the trait's `u32`s.
-    mirror: Vec<u32>,
+    state: SeqState<S>,
 }
 
 /// `toks` as the engine's `i32` ids; an id that does not fit is an error,
@@ -231,9 +236,18 @@ impl<S: InklingSeq> InklingSession<S> {
         Ok(Self {
             handle: shared.handle.clone(),
             ctx,
-            seq: Some(S::open(&shared.handle, ctx)?),
-            mirror: Vec::new(),
+            state: SeqState::Open {
+                seq: S::open(&shared.handle, ctx)?,
+                mirror: Vec::new(),
+            },
         })
+    }
+
+    fn seq(&self) -> Option<&S> {
+        match &self.state {
+            SeqState::Open { seq, .. } => Some(seq),
+            SeqState::NeedsReopen => None,
+        }
     }
 
     /// Drops the sequence for a fresh, empty one. The K/V of the whole
@@ -241,11 +255,15 @@ impl<S: InklingSeq> InklingSession<S> {
     /// failure. When the open fails the session holds no sequence and the
     /// next call that needs one tries again.
     fn reset(&mut self) {
-        self.seq = None; // free first: two caches may not fit
-        self.mirror.clear();
+        self.state = SeqState::NeedsReopen; // free first: two caches may not fit
         kv_debug(|| "inkling: dropping the session; opening a new one".to_owned());
         match S::open(&self.handle, self.ctx) {
-            Ok(seq) => self.seq = Some(seq),
+            Ok(seq) => {
+                self.state = SeqState::Open {
+                    seq,
+                    mirror: Vec::new(),
+                };
+            }
             Err(e) => kv_debug(|| format!("inkling: reopening the session failed: {e}")),
         }
     }
@@ -257,16 +275,17 @@ impl<S: InklingSeq> InklingSession<S> {
     /// earlier checkpoint, or broken) cannot represent what the caller asked
     /// for, so it is replaced. Returns whether it was.
     fn settle(&mut self, limit: usize) -> bool {
-        let held = match self.seq.as_ref() {
-            None => {
-                self.mirror.clear();
-                return false;
+        let held = match &self.state {
+            SeqState::NeedsReopen => return false,
+            SeqState::Open { seq, .. } if seq.broken() => None,
+            SeqState::Open { seq, mirror } => {
+                mirror_of(seq).filter(|m| m.len() <= limit && mirror.starts_with(m))
             }
-            Some(seq) if seq.broken() => None,
-            Some(seq) => mirror_of(seq).filter(|m| m.len() <= limit && self.mirror.starts_with(m)),
         };
         if let Some(m) = held {
-            self.mirror = m;
+            if let SeqState::Open { mirror, .. } = &mut self.state {
+                *mirror = m;
+            }
             false
         } else {
             self.reset();
@@ -274,35 +293,38 @@ impl<S: InklingSeq> InklingSession<S> {
         }
     }
 
-    /// The live sequence, opening one when a reset could not.
+    /// The live sequence and its mirror, opening one when a reset could not.
     ///
     /// # Errors
     /// When that open fails, or when the sequence turns out broken (it is
     /// replaced, and the caller's call is refused rather than run on an
     /// empty session it did not expect).
-    fn live(&mut self) -> Result<&mut S, EngineError> {
-        if self.seq.as_ref().is_some_and(InklingSeq::broken) {
+    fn live(&mut self) -> Result<(&mut S, &mut Vec<u32>), EngineError> {
+        if self.seq().is_some_and(InklingSeq::broken) {
             self.reset();
             return Err(EngineError::new(format!(
                 "inkling: the session was broken; {RESET_NOTE}"
             )));
         }
-        if self.seq.is_none() {
+        if matches!(self.state, SeqState::NeedsReopen) {
             let seq = S::open(&self.handle, self.ctx).map_err(|e| {
                 EngineError::new(format!("inkling: the session could not be reopened: {e}"))
             })?;
-            self.seq = Some(seq);
-            self.mirror.clear();
+            self.state = SeqState::Open {
+                seq,
+                mirror: Vec::new(),
+            };
         }
-        self.seq
-            .as_mut()
-            .ok_or_else(|| EngineError::new("inkling: no session"))
+        match &mut self.state {
+            SeqState::Open { seq, mirror } => Ok((seq, mirror)),
+            SeqState::NeedsReopen => Err(EngineError::new("inkling: no session")),
+        }
     }
 
     /// Feeds `toks` after the mirror, refusing a context overflow and an id
     /// that does not fit before anything runs.
     fn feed(&mut self, toks: &[u32]) -> Result<Vec<f32>, EngineError> {
-        let need = self.mirror.len() + toks.len();
+        let need = self.tokens().len() + toks.len();
         if need > self.ctx {
             return Err(EngineError::new(format!(
                 "context full: {need} tokens > {}",
@@ -310,14 +332,11 @@ impl<S: InklingSeq> InklingSession<S> {
             )));
         }
         let ids = to_i32(toks)?;
-        let seq = self.live()?;
+        let (seq, mirror) = self.live()?;
         match seq.feed(&ids) {
             Ok(logits) => {
-                self.mirror.extend_from_slice(toks);
-                debug_assert_eq!(
-                    self.seq.as_ref().map(|s| s.tokens().len()),
-                    Some(self.mirror.len())
-                );
+                mirror.extend_from_slice(toks);
+                debug_assert_eq!(seq.tokens().len(), mirror.len());
                 Ok(logits)
             }
             Err(e) => {
@@ -339,7 +358,10 @@ fn failure(e: &str, reset: bool) -> EngineError {
 
 impl<S: InklingSeq> NativeSession for InklingSession<S> {
     fn tokens(&self) -> &[u32] {
-        &self.mirror
+        match &self.state {
+            SeqState::Open { mirror, .. } => mirror,
+            SeqState::NeedsReopen => &[],
+        }
     }
 
     fn ctx(&self) -> usize {
@@ -347,10 +369,9 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     }
 
     fn reusable(&self, n: usize) -> usize {
-        if self.seq.as_ref().is_some_and(|s| !s.broken()) {
-            n.min(self.mirror.len())
-        } else {
-            0
+        match &self.state {
+            SeqState::Open { seq, mirror } if !seq.broken() => n.min(mirror.len()),
+            _ => 0,
         }
     }
 
@@ -359,29 +380,28 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     /// it meant to drop.
     fn truncate(&mut self, n: usize) -> usize {
         // A broken sequence keeps nothing, even for a cut past its end.
-        if self.seq.as_ref().is_some_and(InklingSeq::broken) {
+        if self.seq().is_some_and(InklingSeq::broken) {
             self.reset();
             return 0;
         }
-        let keep = n.min(self.mirror.len());
-        if keep == self.mirror.len() {
-            return keep;
-        }
-        let Some(seq) = self.seq.as_mut() else {
-            self.mirror.clear();
+        let SeqState::Open { seq, mirror } = &mut self.state else {
             return 0;
         };
+        let keep = n.min(mirror.len());
+        if keep == mirror.len() {
+            return keep;
+        }
         match seq.truncate(keep) {
             Ok(()) => {
-                self.mirror.truncate(keep);
-                debug_assert_eq!(self.seq.as_ref().map(|s| s.tokens().len()), Some(keep));
+                mirror.truncate(keep);
+                debug_assert_eq!(seq.tokens().len(), keep);
             }
             Err(e) => {
                 kv_debug(|| format!("inkling: truncate({keep}) failed: {e}"));
                 self.settle(keep);
             }
         }
-        self.mirror.len()
+        self.tokens().len()
     }
 
     /// Polls `interrupt` once, before feeding: `NativeEngine` hands over one
@@ -402,10 +422,10 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     }
 
     fn step_greedy(&mut self, tok: u32) -> Result<Option<u32>, EngineError> {
-        let seq = self.live()?;
+        let (seq, mirror) = self.live()?;
         match seq.step_greedy(tok) {
             Ok(Some(next_tok)) => {
-                self.mirror.push(tok);
+                mirror.push(tok);
                 Ok(Some(next_tok))
             }
             Ok(None) => Ok(None),
@@ -425,7 +445,7 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     /// ([`SNAPSHOT_COPIES`](crate::inklingbudget::SNAPSHOT_COPIES)). The format
     /// is unchanged.
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
-        let seq = self.seq.as_ref().ok_or_else(|| {
+        let seq = self.seq().ok_or_else(|| {
             EngineError::new("inkling: no session to snapshot (reopening it failed)")
         })?;
         seq.snapshot().map_err(|e| failure(&e, false))
@@ -435,14 +455,15 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
     /// first and the blob restored onto a fresh one, as when no sequence is
     /// held at all, rather than refused.
     fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
-        if self.seq.as_ref().is_some_and(InklingSeq::broken) {
+        if self.seq().is_some_and(InklingSeq::broken) {
             self.reset();
         }
-        let seq = self.live()?;
+        let ctx = self.ctx;
+        let (seq, mirror) = self.live()?;
         match seq.restore(bytes) {
-            Ok(()) => match self.seq.as_ref().and_then(mirror_of) {
-                Some(m) if m.len() <= self.ctx => {
-                    self.mirror = m;
+            Ok(()) => match mirror_of(seq) {
+                Some(m) if m.len() <= ctx => {
+                    *mirror = m;
                     Ok(())
                 }
                 _ => {
@@ -454,14 +475,14 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
                 }
             },
             Err(e) => {
-                let reset = self.settle(self.ctx);
+                let reset = self.settle(ctx);
                 Err(failure(&e, reset))
             }
         }
     }
 
     fn supports_spec(&self) -> bool {
-        self.seq.as_ref().is_some_and(InklingSeq::supports_spec)
+        self.seq().is_some_and(InklingSeq::supports_spec)
     }
 
     fn spec_verify(
@@ -469,7 +490,7 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
         token: u32,
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, EngineError> {
-        let seq = self.live()?;
+        let (seq, _) = self.live()?;
         seq.spec_verify(token, max_k)
             .map_err(|e| failure(&e, false))
     }
@@ -479,22 +500,20 @@ impl<S: InklingSeq> NativeSession for InklingSession<S> {
         token: u32,
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
-        let seq = self.live()?;
+        let (seq, _) = self.live()?;
         seq.spec_verify_greedy(token, max_k)
             .map_err(|e| failure(&e, false))
     }
 
     fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
-        self.seq
-            .as_ref()
-            .and_then(|s| s.spec_verify_slot_logits(slot))
+        self.seq().and_then(|s| s.spec_verify_slot_logits(slot))
     }
 
     fn spec_commit(&mut self, accepted: usize) -> Result<(), EngineError> {
-        let seq = self.live()?;
+        let (seq, mirror) = self.live()?;
         seq.spec_commit(accepted).map_err(|e| failure(&e, false))?;
-        if let Some(m) = self.seq.as_ref().and_then(mirror_of) {
-            self.mirror = m;
+        if let Some(m) = mirror_of(seq) {
+            *mirror = m;
         }
         Ok(())
     }
@@ -947,33 +966,41 @@ fn malformed(header: &str, body: &[u8]) -> String {
 }
 
 /// How a tool-like block's body is read.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum Body {
+#[derive(Debug)]
+enum ToolBody {
     /// JSON of a call, not yet whole.
-    #[default]
-    Json,
+    Json(Vec<u8>),
     /// The stanza was already written: the body parsed as a whole call
     /// before the block closed.
     Called,
     /// A content type the template never writes
     /// (`<|content_invoke_tool_text|>`, `<|content_xml|>`...): passed on
     /// whole as a malformed stanza, never read as a call.
-    Opaque,
+    Opaque(Vec<u8>),
 }
 
-/// Per-reply stream state: the engine's block reader plus what a tool block
-/// has collected so far.
+/// Active block inside an Inkling reply stream: answer text, reasoning, or a
+/// tool call (mutually exclusive).
+#[derive(Debug, Default)]
+enum BlockState {
+    #[default]
+    Text,
+    Thinking,
+    Tool {
+        header: Vec<u8>,
+        body: ToolBody,
+    },
+}
+
+/// Per-reply stream state: the engine's block reader plus the currently open
+/// block.
 #[derive(Debug, Default)]
 pub struct InklingTranslator {
     reader: Option<ReplyReader>,
-    /// Bytes of the header text of the open block (a tool's name).
+    /// Bytes of the header text being collected before a content marker opens
+    /// the block.
     header: Vec<u8>,
-    /// `Some` while inside a tool block: its JSON so far.
-    tool: Option<Vec<u8>>,
-    /// How the open tool block's body is read.
-    body: Body,
-    /// Whether the open block is a thinking block.
-    thinking: bool,
+    block: BlockState,
     /// Set for a resumed pass whose text so far ended inside a reasoning
     /// block that the previous pass's ids closed
     /// ([`InklingFamily::translator_for`]): the first block this pass opens
@@ -986,17 +1013,14 @@ impl InklingTranslator {
     /// stanza for a tool block (unless already written), nothing for an
     /// answer.
     fn end_block(&mut self) -> String {
-        if self.thinking {
-            self.thinking = false;
-            THINK_CLOSE.to_owned()
-        } else if let Some(json) = self.tool.take() {
-            match std::mem::take(&mut self.body) {
-                Body::Called => String::new(),
-                Body::Opaque => malformed(&String::from_utf8_lossy(&self.header), &json),
-                Body::Json => stanza(&self.header, &json),
-            }
-        } else {
-            String::new()
+        match std::mem::take(&mut self.block) {
+            BlockState::Text => String::new(),
+            BlockState::Thinking => THINK_CLOSE.to_owned(),
+            BlockState::Tool { header, body } => match body {
+                ToolBody::Called => String::new(),
+                ToolBody::Opaque(bytes) => malformed(&String::from_utf8_lossy(&header), &bytes),
+                ToolBody::Json(json) => stanza(&header, &json),
+            },
         }
     }
 
@@ -1019,30 +1043,34 @@ impl InklingTranslator {
     /// still follow: it is written at `<|end_message|>`, and nothing is
     /// written when a stop id ends it, as for a body cut mid-JSON.
     fn tool_bytes(&mut self, bytes: &[u8]) -> String {
-        let Some(json) = self.tool.as_mut() else {
+        let BlockState::Tool { header, body } = &mut self.block else {
             return String::new();
         };
-        if self.body == Body::Called {
-            return String::new();
-        }
-        json.extend_from_slice(bytes);
-        if self.body == Body::Opaque {
-            return String::new();
-        }
-        // Cheap gate first: only a body ending in `}` can be a whole object.
-        if json.trim_ascii_end().last() != Some(&b'}') {
-            return String::new();
-        }
-        let is_object = std::str::from_utf8(json)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Json>(t).ok())
-            .is_some_and(|v| v.is_object());
-        let header = String::from_utf8_lossy(&self.header);
-        if is_object && tool_call_of(&header, json).is_some() {
-            self.body = Body::Called;
-            stanza(&self.header, json)
-        } else {
-            String::new()
+        match body {
+            ToolBody::Called => String::new(),
+            ToolBody::Opaque(buf) => {
+                buf.extend_from_slice(bytes);
+                String::new()
+            }
+            ToolBody::Json(json) => {
+                json.extend_from_slice(bytes);
+                // Cheap gate first: only a body ending in `}` can be a whole object.
+                if json.trim_ascii_end().last() != Some(&b'}') {
+                    return String::new();
+                }
+                let is_object = std::str::from_utf8(json)
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<Json>(t).ok())
+                    .is_some_and(|v| v.is_object());
+                let header_str = String::from_utf8_lossy(header);
+                if is_object && tool_call_of(&header_str, json).is_some() {
+                    let out = stanza(header, json);
+                    *body = ToolBody::Called;
+                    out
+                } else {
+                    String::new()
+                }
+            }
         }
     }
 }
@@ -1380,7 +1408,7 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
                 tr.header.extend_from_slice(&bytes);
                 return String::new();
             }
-            if tr.tool.is_some() {
+            if matches!(tr.block, BlockState::Tool { .. }) {
                 return tr.tool_bytes(&bytes);
             }
             reader.push(id, false);
@@ -1407,18 +1435,20 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
             out.push_str(&tr.end_block());
             tr.header.clear();
             if id == self.ids.content_thinking {
-                tr.thinking = true;
+                tr.block = BlockState::Thinking;
                 out.push_str(THINK_OPEN);
             }
             out
         } else if id == self.ids.content_thinking {
-            tr.thinking = true;
+            tr.block = BlockState::Thinking;
             let mut out = utf8.flush();
             out.push_str(THINK_OPEN);
             out
         } else if Some(id) == self.invoke_json && was_header {
-            tr.tool = Some(Vec::new());
-            tr.body = Body::Json;
+            tr.block = BlockState::Tool {
+                header: std::mem::take(&mut tr.header),
+                body: ToolBody::Json(Vec::new()),
+            };
             String::new()
         } else if id == self.ids.end_message {
             let mut out = utf8.flush();
@@ -1435,8 +1465,10 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
                     String::from_utf8_lossy(&self.tok.token_bytes(id))
                 )
             });
-            tr.tool = Some(Vec::new());
-            tr.body = Body::Opaque;
+            tr.block = BlockState::Tool {
+                header: std::mem::take(&mut tr.header),
+                body: ToolBody::Opaque(Vec::new()),
+            };
             String::new()
         } else {
             String::new()
@@ -1832,7 +1864,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::fake::{self, FakeHandle, FakeSeq, How};
-    use super::{InklingSeq, InklingSession, InklingShared};
+    use super::{InklingSeq, InklingSession, InklingShared, SeqState};
     use crate::nativeengine::NativeSession;
 
     fn shared(ctx: usize) -> Arc<InklingShared<FakeHandle>> {
@@ -1854,12 +1886,12 @@ mod tests {
     /// The invariant every rule keeps: no broken sequence is held, and the
     /// mirror is exactly what the sequence holds.
     fn assert_honest(s: &InklingSession<FakeSeq>) {
-        match s.seq.as_ref() {
-            None => assert!(s.mirror.is_empty()),
-            Some(seq) => {
+        match &s.state {
+            SeqState::NeedsReopen => assert!(s.tokens().is_empty()),
+            SeqState::Open { seq, mirror } => {
                 assert!(!seq.broken(), "a broken sequence was kept");
                 let held: Vec<u32> = seq.tokens().iter().map(|&t| t.cast_unsigned()).collect();
-                assert_eq!(s.mirror, held);
+                assert_eq!(mirror, &held);
             }
         }
     }
@@ -2082,7 +2114,7 @@ mod tests {
         fake::fail_feed(How::Broken);
         fake::fail_open();
         assert!(s.step(3).is_err());
-        assert!(s.seq.is_none());
+        assert!(s.seq().is_none());
         assert_honest(&s);
         assert_eq!((s.reusable(2), s.truncate(1), s.tokens().len()), (0, 0, 0));
         assert!(s.snapshot().is_err());
@@ -2093,7 +2125,7 @@ mod tests {
         assert!(s.step(1).is_err());
         fake::fail_open();
         assert!(s.restore(&blob).is_err());
-        assert!(s.seq.is_none() && s.tokens().is_empty());
+        assert!(s.seq().is_none() && s.tokens().is_empty());
         // the open succeeds now: the restore runs on the fresh sequence
         s.restore(&blob).unwrap();
         assert_eq!(s.tokens(), &[1, 2]);
@@ -2125,7 +2157,10 @@ mod tests {
         let blob = a.snapshot().unwrap();
         let mut s = session(32);
         s.prefill(&[1, 2], &|| false).unwrap();
-        s.seq.as_mut().unwrap().hold(&[1, -1]);
+        let SeqState::Open { seq, .. } = &mut s.state else {
+            panic!("open sequence expected");
+        };
+        seq.hold(&[1, -1]);
         fake::take_log();
         fake::fail_restore(How::Clean);
         let e = s.restore(&blob).unwrap_err();
@@ -2141,7 +2176,10 @@ mod tests {
     fn a_failure_that_leaves_other_tokens_resets() {
         let mut s = session(32);
         s.prefill(&[1, 2, 3], &|| false).unwrap();
-        s.seq.as_mut().unwrap().hold(&[1, 9]);
+        let SeqState::Open { seq, .. } = &mut s.state else {
+            panic!("open sequence expected");
+        };
+        seq.hold(&[1, 9]);
         fake::take_log();
         fake::fail_feed(How::Clean);
         let e = s.step(4).unwrap_err();
@@ -2165,7 +2203,10 @@ mod tests {
         let broken = || {
             let mut s = session(32);
             s.prefill(&[1, 2, 3], &|| false).unwrap();
-            s.seq.as_mut().unwrap().break_now();
+            let SeqState::Open { seq, .. } = &mut s.state else {
+                panic!("open sequence expected");
+            };
+            seq.break_now();
             fake::take_log();
             s
         };
@@ -2562,7 +2603,7 @@ mod family_tests {
         ]);
         let (text, tr) = stream(&f, &ids);
         assert_eq!(text, "<think>hm</think>answer");
-        assert!(!tr.thinking);
+        assert!(!matches!(tr.block, BlockState::Thinking));
         // and `<|content_thinking|>` inside an answer opens reasoning
         let ids = f.encode(&[
             c(MESSAGE_MODEL),
@@ -2946,8 +2987,10 @@ mod family_tests {
         // (the tiny vocabulary has none, so fed by hand) is not whole: the
         // block is judged at its close, as a malformed stanza
         let mut tr = InklingTranslator {
-            header: b"read".to_vec(),
-            tool: Some(Vec::new()),
+            block: BlockState::Tool {
+                header: b"read".to_vec(),
+                body: ToolBody::Json(Vec::new()),
+            },
             ..InklingTranslator::default()
         };
         assert_eq!(tr.tool_bytes(br#"{"path":"a.rs"#), "");
@@ -2958,8 +3001,10 @@ mod family_tests {
         );
         // and one that closes it with trailing whitespace is whole
         let mut tr = InklingTranslator {
-            header: b"read".to_vec(),
-            tool: Some(Vec::new()),
+            block: BlockState::Tool {
+                header: b"read".to_vec(),
+                body: ToolBody::Json(Vec::new()),
+            },
             ..InklingTranslator::default()
         };
         assert_eq!(tr.tool_bytes(br#"{"path":"a.rs"#), "");

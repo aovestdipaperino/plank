@@ -210,7 +210,7 @@ struct Fd2Restore {
 impl Drop for Fd2Restore {
     fn drop(&mut self) {
         // Disarmed first: from here on an exit is not inside the reload.
-        EXIT_SAVED_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+        disarm_exit_report();
         // SAFETY: `saved` is our dup of the real fd 2. Flush C stdio first so
         // a buffered line cannot slip out after the fd comes back.
         unsafe {
@@ -221,18 +221,19 @@ impl Drop for Fd2Restore {
     }
 }
 
-/// The real fd 2 while a [`logging_to`] redirect is live, `-1` otherwise.
-/// Read by [`report_exit_inside_redirect`].
-static EXIT_SAVED_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// State of the [`logging_to`] `atexit` hook: armed atomically with its saved
+/// fd, phase, and optional log path, and wiped completely on disarm.
+#[derive(Debug)]
+enum ExitHook {
+    Disarmed,
+    Armed {
+        saved_fd: RawFd,
+        phase: Phase,
+        log: Option<std::path::PathBuf>,
+    },
+}
 
-/// The log a live [`logging_to`] redirect writes to; `None` both before a
-/// redirect and when the log could not be opened (rule 5: the hook still
-/// arms and reports, just without a last-line quote).
-static EXIT_LOG: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
-
-/// The [`Phase`] of the live [`logging_to`] redirect, encoded as `0` for
-/// [`Phase::Release`] and `1` for [`Phase::Reload`].
-static EXIT_PHASE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static EXIT_HOOK: std::sync::Mutex<ExitHook> = std::sync::Mutex::new(ExitHook::Disarmed);
 
 /// The session id to name in `/resume`, or `None` when nothing has been
 /// saved. Set by [`set_exit_resume`], read (via `try_lock`, never blocking)
@@ -252,10 +253,13 @@ pub fn set_tui_active(active: bool) {
 }
 
 /// Disarms the exit-report hook: a `process::exit` right after this call is
-/// a deliberate plank exit, not the C engine dying mid-redirect, so no
+/// a deliberate plank exit, not the engine dying mid-redirect, so no
 /// misleading "ended the process while reloading" report should print.
 pub fn disarm_exit_report() {
-    EXIT_SAVED_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+    let mut guard = EXIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = ExitHook::Disarmed;
 }
 
 /// Records what `/resume` should say: the id of the session saved before a
@@ -301,24 +305,18 @@ fn redirected<T>(log: Option<&Path>, phase: Phase, f: impl FnOnce() -> T) -> T {
     // the file itself could not be opened: an exit is exactly as real either
     // way, only the last-line quote is unavailable (rule 5).
     if log.is_some() {
-        if let Ok(mut slot) = EXIT_LOG.lock() {
-            *slot = if is_log {
-                log.map(Path::to_path_buf)
-            } else {
-                None
-            };
-        }
-        EXIT_PHASE.store(
-            u8::from(matches!(phase, Phase::Reload)),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        arm_exit_report(saved);
+        let log_path = if is_log {
+            log.map(Path::to_path_buf)
+        } else {
+            None
+        };
+        arm_exit_report(saved, phase, log_path);
     }
     f()
 }
 
-/// Registers [`report_exit_inside_redirect`] once and arms it for `saved`.
-fn arm_exit_report(saved: RawFd) {
+/// Registers [`report_exit_inside_redirect`] once and arms it atomically.
+fn arm_exit_report(saved_fd: RawFd, phase: Phase, log: Option<std::path::PathBuf>) {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
         // SAFETY: registering a plain `extern "C"` function with no captures.
@@ -326,7 +324,14 @@ fn arm_exit_report(saved: RawFd) {
             libc::atexit(report_exit_inside_redirect);
         }
     });
-    EXIT_SAVED_FD.store(saved, std::sync::atomic::Ordering::SeqCst);
+    let mut guard = EXIT_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = ExitHook::Armed {
+        saved_fd,
+        phase,
+        log,
+    };
 }
 
 /// Terminal modes the TUI turns on, turned off: keyboard enhancement flags,
@@ -374,19 +379,23 @@ fn exit_report(log: Option<&Path>, phase: Phase, resume: Option<&str>) -> String
 }
 
 /// The `atexit` hook behind [`logging_to`]. A no-op unless the process is
-/// exiting while a redirect is live, which only the C engine does.
+/// exiting while a redirect is live.
 extern "C" fn report_exit_inside_redirect() {
-    let saved = EXIT_SAVED_FD.swap(-1, std::sync::atomic::Ordering::SeqCst);
-    if saved < 0 {
+    let hook = EXIT_HOOK
+        .try_lock()
+        .ok()
+        .map_or(ExitHook::Disarmed, |mut g| {
+            std::mem::replace(&mut *g, ExitHook::Disarmed)
+        });
+    let ExitHook::Armed {
+        saved_fd: saved,
+        phase,
+        log,
+    } = hook
+    else {
         return;
-    }
-    let log = EXIT_LOG.try_lock().ok().and_then(|g| g.clone());
-    let resume = EXIT_RESUME.try_lock().ok().and_then(|g| g.clone());
-    let phase = if EXIT_PHASE.load(std::sync::atomic::Ordering::SeqCst) == 1 {
-        Phase::Reload
-    } else {
-        Phase::Release
     };
+    let resume = EXIT_RESUME.try_lock().ok().and_then(|g| g.clone());
     let tui_active = TUI_ACTIVE.load(std::sync::atomic::Ordering::SeqCst);
     // SAFETY: plain writes and termios calls on process-owned fds at exit.
     unsafe {
@@ -470,9 +479,13 @@ mod tests {
             let _held = DISCARD_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            assert_eq!(
-                EXIT_SAVED_FD.load(std::sync::atomic::Ordering::SeqCst),
-                -1,
+            assert!(
+                matches!(
+                    *EXIT_HOOK
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ExitHook::Disarmed
+                ),
                 "the exit hook is disarmed"
             );
         }
@@ -490,15 +503,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let log = dir.join("gpu-yield.log");
         logging_to(&log, Phase::Release, || {
-            assert_ne!(
-                EXIT_SAVED_FD.load(std::sync::atomic::Ordering::SeqCst),
-                -1,
+            assert!(
+                matches!(
+                    *EXIT_HOOK
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ExitHook::Armed { .. }
+                ),
                 "armed while the redirect is live"
             );
             disarm_exit_report();
-            assert_eq!(
-                EXIT_SAVED_FD.load(std::sync::atomic::Ordering::SeqCst),
-                -1,
+            assert!(
+                matches!(
+                    *EXIT_HOOK
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ExitHook::Disarmed
+                ),
                 "disarmed by a deliberate exit such as force_quit"
             );
         });
@@ -513,16 +534,13 @@ mod tests {
             std::env::temp_dir().join(format!("plank-stderrline-noopen-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         logging_to(&dir, Phase::Release, || {
-            assert_ne!(
-                EXIT_SAVED_FD.load(std::sync::atomic::Ordering::SeqCst),
-                -1,
-                "armed even though the log could not be opened"
-            );
-            let recorded = EXIT_LOG
+            let guard = EXIT_HOOK
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            assert_eq!(recorded, None, "nothing to quote a last line from");
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ExitHook::Armed { log, .. } = &*guard else {
+                panic!("armed even though the log could not be opened");
+            };
+            assert_eq!(log.as_ref(), None, "nothing to quote a last line from");
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

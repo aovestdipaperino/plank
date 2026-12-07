@@ -38,10 +38,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
    - **Problem:** Multiple full-screen modals can be open simultaneously; `arcade_hover_reporting(true/false)` is synced manually across 10+ sites; every background gate (`14520`, `14697`, `14732`) repeats a 5-way `&&` chain.
    - **Suggested enum:** `enum ModalOverlay { None, Arcade { last_tick: Instant }, WasmFrame { frame: OpenFrame, last_tick: Instant, screensaver: bool }, Config(ConfigForm), KvCache(KvPane), Resume(ResumePane) }`.
 
-2. **Memory-Pressure Hysteresis & "Phantom Yield" (`Hysteresis` + `YieldPolicy`)** — [mempressure.rs](../src/mempressure.rs#L60-L71), [ui.rs](../src/ui.rs#L10307-L10502)
-   - **State:** `yielded: bool`, `shed: bool`, `normal_since: Option<u64>`, `critical_since: Option<u64>`, `last_yield: Option<u64>` coupled with `Agent::yield_policy` (`plan: Option<RestorePlan>`).
-   - **Problem:** `observe()` optimistically sets `yielded = true` before the caller actually yields, creating the illegal "phantom yield" state (`yielded && plan.is_none()`) that `yield_is_phantom()` + 5 `note_yield_declined()` rollback sites exist solely to repair.
-   - **Suggested enum:** `enum PressurePhase { Active { shed: bool, critical_since: Option<u64> }, Yielded { plan: RestorePlan, normal_since: Option<u64> } }` with explicit `commit_yield(plan, now)`.
+2. ~~**Memory-Pressure Hysteresis & "Phantom Yield" (`Hysteresis` + `YieldPolicy`)**~~ — *done (Phase 2: `PressurePhase` + `commit_yield` in [mempressure.rs](../src/mempressure.rs), removing `yield_is_phantom` / `note_yield_declined` from [ui.rs](../src/ui.rs))*.
 
 3. **Worker Mode & Stop/Quit Signaling (`TurnShared` + `QUIT_REQUESTED`)** — [worker.rs](../src/worker.rs#L397-L466), [ui.rs](../src/ui.rs#L21343-L21348)
    - **State:** `memory_pass: AtomicBool`, `background_pass: AtomicBool`, `idle_status: Mutex<String>`, `interrupt: AtomicBool`, `preempt: AtomicBool`, `shared.quit_requested: AtomicBool`, global `QUIT_REQUESTED: AtomicBool`, plus coupled `repro: Mutex<Option<ReproBase>>` & `live_pass: Mutex<String>`.
@@ -81,15 +78,9 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 
 ### Engines & KV Cache
 
-11. **`InklingTranslator` Reply-Block Stream Parser** — [inklingengine.rs](../src/inklingengine.rs#L951-L1048)
-    - **State:** `reader: Option<ReplyReader>`, `header: Vec<u8>`, `tool: Option<Vec<u8>>`, `body: Body` (`Json | Called | Opaque`), `thinking: bool`, `resumed_think: bool`.
-    - **Problem:** `thinking && tool.is_some()` and `tool.is_none() && body != Json` are representable; `end_block()` can leak `tool` if both flags are set.
-    - **Suggested enum:** `enum BlockState { Text, Thinking, Tool { header: Vec<u8>, body: ToolBody } }` with `enum ToolBody { Json(Vec<u8>), Called, Opaque(Vec<u8>) }`.
+11. ~~**`InklingTranslator` Reply-Block Stream Parser**~~ — *done (Phase 2: `BlockState` / `ToolBody` in [inklingengine.rs](../src/inklingengine.rs))*.
 
-12. **`FastInklingSession` Execution Phase & Speculative Drafter** — [lib.rs](../crates/inkling-fast-engine/src/lib.rs#L179-L196)
-    - **State:** `broken: bool`, `pending_spec: Option<PendingSpec>`, `in_prefill: bool`, `checkpoint: Option<SlidingCheckpoint>`, plus `drafter: Option<DSparkDrafter>` with `dyn_k`, `acc_ema`, `ar_cooldown`.
-    - **Problem:** Calling `feed()`/`step_greedy()` while `pending_spec.is_some()` silently desyncs `eng.pos` from `self.tokens`; `in_prefill && pending_spec.is_some()` and `broken` with live `pending_spec` are representable.
-    - **Suggested enum:** `enum SessionPhase { Idle, Prefilling, SpecPending(PendingSpec), Broken }` + `Option<DrafterState { drafter, mode: Probing | Cooldown }>`.
+12. ~~**`FastInklingSession` Execution Phase & Speculative Drafter**~~ — *done (Phase 2: `SessionPhase` + `DrafterState` in [lib.rs](../crates/inkling-fast-engine/src/lib.rs))*.
 
 13. ~~**`Ds4HostSession` Generation Lifecycle**~~ — *obsolete (`src/ds4engine.rs` removed in `5e78aebd`)*.
 
@@ -99,24 +90,15 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 
 15. ~~**`ControlPolicy` Remote-Control Holder & Grace Window**~~ — *done (Phase 1: `ControlHolder` enum in [control.rs](../src/remote/control.rs))*.
 
-16. **`McpServer` Transport & Liveness** — [mcp.rs](../src/tools/mcp.rs#L436-L488), [mcp.rs](../src/tools/mcp.rs#L1727-L1738)
-    - **State:** `transport: Transport`, `alive: bool`, `config: Option<McpServerConfig>`, `last_error: Option<String>`.
-    - **Problem:** `alive: false` is overloaded between revivable dead stdio and unrevivable `Offline` shadow; illegal combinations like `Offline` with `alive: true` or `Http` with `config: Some` are representable.
-    - **Suggested enum:** `enum ServerLink { Stdio { config: McpServerConfig, conn: Alive(StdioTransport) | Dead { error: String } }, Http(HttpTransport), Offline }`.
+16. ~~**`McpServer` Transport & Liveness**~~ — *done (Phase 2: `ServerLink` / `StdioConn` in [mcp.rs](../src/tools/mcp.rs))*.
 
 ### Downloads & Background Services
 
-17. **`stderrline.rs` `atexit` Redirect Statics** — [stderrline.rs](../src/stderrline.rs#L229-L244), [stderrline.rs](../src/stderrline.rs#L306-L333)
-    - **State:** `EXIT_SAVED_FD: AtomicI32` (`-1` sentinel), `EXIT_LOG: Mutex<Option<PathBuf>>`, `EXIT_PHASE: AtomicU8` (`0`/`1`).
-    - **Problem:** Non-atomic multi-static arming; stale `EXIT_LOG`/`EXIT_PHASE` left behind on disarm; arbitrary `u8` values accepted in `EXIT_PHASE`.
-    - **Suggested enum:** Single `Mutex<ExitHook>` where `enum ExitHook { Disarmed, Armed { saved_fd: RawFd, phase: Phase, log: Option<PathBuf> } }`.
+17. ~~**`stderrline.rs` `atexit` Redirect Statics**~~ — *done (Phase 2: `Mutex<ExitHook>` in [stderrline.rs](../src/stderrline.rs))*.
 
 18. ~~**`SessionSlot` Resident vs Reclaimed**~~ — *obsolete (`src/host.rs` removed in `27faa49d`)*.
 
-19. **`downloader::State` Flat Struct + Overloaded `error: Option<String>`** — [downloader.rs](../src/downloader.rs#L64-L81), [downloader.rs](../src/downloader.rs#L1476-L1548)
-    - **State:** `phase: Phase`, `error: Option<String>`, plus progress counters (`current`, `index`, `done_bytes`, `total_bytes`, `rate_bps`).
-    - **Problem:** `error` is repurposed as `"keep"`/`"delete"` in `Phase::Cancelled` and parsed via string equality; dummy zeros fill inactive phases.
-    - **Suggested enum:** Keep a flat `WireState` only for serde JSON compatibility and convert to a typed `enum PhaseState { Rehashing { .. }, Downloading { .. }, Verifying { .. }, Staged { of }, Failed { .., error }, Cancelled { of, disposition: Cancel }, Unknown }`.
+19. ~~**`downloader::State` Flat Struct + Overloaded `error: Option<String>`**~~ — *done (Phase 2: `PhaseState` + `State::phase_state`/`from_phase` in [downloader.rs](../src/downloader.rs))*.
 
 ---
 
@@ -139,7 +121,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 32 | [editor.rs](../src/editor.rs#L683-L730) | `CompletionState`: `candidates`, `index`, `original`, `active: bool` | `Inactive \| Active`; `active && candidates.is_empty()` representable | `Option<ActiveCompletion { candidates, original, index }>` |
 | 33 | [editor.rs](../src/editor.rs#L819-L834) | `Editor`: `history_index: Option<usize>`, `stash: String` | `Editing \| Browsing { index, stash }` | `enum HistoryNav { Editing, Browsing { index, stash } }` |
 | 34 | [nativeengine.rs](../src/nativeengine.rs#L336-L359) | `NativeEngine`: `warm_pending: bool`, `prefill_logits: Option<(usize, Vec<f32>)>` | `warm_reset()`/`warm_append()` don't clear `prefill_logits` | `enum EnginePhase { Ready, WarmResetPending, PrefilledLogits { pos, logits } }` |
-| 35 | [inklingengine.rs](../src/inklingengine.rs#L187-L300) | `InklingSession<S>`: `seq: Option<S>`, `mirror: Vec<u32>`, `seq.broken()` | `seq.is_none()` with non-empty `mirror` requires defensive clears | `enum SeqState<S> { Open { seq: S, mirror: Vec<u32> }, NeedsReopen }` |
+| 35 | ~~[inklingengine.rs](../src/inklingengine.rs#L187-L300)~~ | ~~`InklingSession<S>`~~ | *done (Phase 2: `SeqState<S>`)* | — |
 | 36 | ~~`ds4engine.rs`~~ | ~~`Ds4Session::reopened`~~ | *obsolete (`5e78aebd`)* | — |
 | 37 | ~~[bash.rs](../src/tools/bash.rs#L51-L67)~~ | ~~`BashJob`~~ | *done (Phase 1: `state: JobState`)* | — |
 | 38 | ~~[bash.rs](../src/tools/bash.rs#L71-L91)~~ | ~~`BashJobs` staging flags~~ | *done (Phase 1: `NextBashMode`)* | — |
@@ -169,7 +151,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 55 | [gemmaengine.rs](../src/gemmaengine.rs#L150-L197) | `ThinkTranslator`: `naming: bool`, `held: String` | `enum ChannelState { Normal, Naming(String) }` |
 | 56 | ~~`ds4engine.rs`~~ | ~~`Ds4Session` decide state~~ | *obsolete (`5e78aebd`)* |
 | 57 | [nativeengine.rs](../src/nativeengine.rs#L780-L998) | `NativeEngine::generate`: `logits: Vec<f32>`, `forced_tok: Option<u32>` | `enum NextInput { Sample(Vec<f32>), Forced(u32) }` |
-| 58 | [engine.rs](../crates/inkling-fast-engine/src/engine.rs#L3112-L3136) | `forward_batch_ex`: `compute_last_logits`, `record_taps`, `is_verify` | `enum BatchMode { Prefill { compute_last_logits, record_taps }, Verify }` |
+| 58 | ~~[engine.rs](../crates/inkling-fast-engine/src/engine.rs#L3112-L3136)~~ | ~~`forward_batch_ex`~~ | *done (Phase 2: `BatchMode`)* |
 | 59 | [session.rs](../src/session.rs#L370-L421) | `Session`: `id: String`, `created_at: u64` (`0` sentinel), `dirty: bool` | `enum Persistence { Unsaved { minted_id }, Saved { id, created_at, dirty } }` |
 | 60 | [bash.rs](../src/tools/bash.rs#L949-L981) | `backgrounds_itself`: `in_single`, `in_double`, `escaped` | `enum QuoteState { Unquoted, Single, Double, Escaped { in_double } }` |
 | 61 | [frames.rs](../src/tools/frames.rs#L72-L94) | `run_edit_directive`: `(changed: bool, written: bool, error: Option<String>)` | `enum EditOutcome { Unchanged, Saved, WriteFailed(String) }` |

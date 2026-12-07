@@ -51,22 +51,38 @@ pub enum Decision {
     Resume,
 }
 
+/// Phase of [`Hysteresis`]: either holding a live session (`Active`) or
+/// yielded back to the OS (`Yielded`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressurePhase {
+    Active {
+        /// True once cache has been shed for the current non-`Normal` episode.
+        shed: bool,
+        /// When the current run of `Critical` began.
+        critical_since: Option<u64>,
+    },
+    Yielded {
+        /// When the current run of `Normal` began.
+        normal_since: Option<u64>,
+    },
+}
+
 /// Turns a stream of raw levels into decisions, applying both dwells and the
 /// minimum-interval guard.
 ///
 /// Time is passed in rather than read, so the whole state machine is testable
 /// with a mock clock and carries no platform dependency.
+///
+/// [`Self::observe`] never enters `Yielded` optimistically: it stamps
+/// `last_yield` (so declined/suppressed attempts still respect the livelock
+/// guard) and returns [`Decision::Yield`], and the caller transitions to
+/// `Yielded` via [`Self::commit_yield`] only after actually freeing the
+/// session. That makes the "phantom yield" state unrepresentable.
 #[derive(Debug)]
 pub struct Hysteresis {
-    /// True between a `Yield` and its `Resume`.
-    yielded: bool,
-    /// True once cache has been shed for the current non-`Normal` episode.
-    shed: bool,
-    /// When the current run of `Normal` began, while yielded.
-    normal_since: Option<u64>,
-    /// When the current run of `Critical` began, while not yielded.
-    critical_since: Option<u64>,
-    /// Timestamp of the last `Yield`, for the minimum-interval guard.
+    phase: PressurePhase,
+    /// Timestamp of the last yield attempt (committed or declined), for the
+    /// minimum-interval guard.
     last_yield: Option<u64>,
 }
 
@@ -80,10 +96,10 @@ impl Hysteresis {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            yielded: false,
-            shed: false,
-            normal_since: None,
-            critical_since: None,
+            phase: PressurePhase::Active {
+                shed: false,
+                critical_since: None,
+            },
             last_yield: None,
         }
     }
@@ -91,7 +107,7 @@ impl Hysteresis {
     /// True while plank has given its session back to the system.
     #[must_use]
     pub fn is_yielded(&self) -> bool {
-        self.yielded
+        matches!(self.phase, PressurePhase::Yielded { .. })
     }
 
     /// Whether [`MIN_YIELD_INTERVAL_SECS`] has elapsed since the last yield.
@@ -117,104 +133,85 @@ impl Hysteresis {
     /// and suppressing the next episode's yield. `last_yield` is deliberately
     /// kept — the guard window measures yields, not resumes.
     pub fn note_resumed(&mut self) {
-        self.yielded = false;
-        self.normal_since = None;
-        self.critical_since = None;
+        self.phase = PressurePhase::Active {
+            shed: false,
+            critical_since: None,
+        };
     }
 
-    /// Records a yield that happened outside [`Self::observe`].
-    ///
-    /// A mid-generation yield is raised by the cancel callback during the
-    /// pass, not by a turn-boundary poll. Without this the state machine would
-    /// still believe it holds a session: it would offer a second `Yield` with
-    /// nothing left to free, and never the matching `Resume`.
-    pub fn note_external_yield(&mut self, now_secs: u64) {
-        self.yielded = true;
-        self.shed = true;
-        self.normal_since = None;
-        self.critical_since = None;
+    /// Commits a yield once the caller has actually released the session
+    /// (whether decided by [`Self::observe`] or raised mid-pass by the cancel
+    /// callback).
+    pub fn commit_yield(&mut self, now_secs: u64) {
+        self.phase = PressurePhase::Yielded { normal_since: None };
         self.last_yield = Some(now_secs);
-    }
-
-    /// Rolls back a [`Decision::Yield`] the caller could not carry out.
-    ///
-    /// `observe` commits the yield before the caller has tried it, but the
-    /// engine may refuse — a session holding vision state cannot be rebuilt
-    /// from text alone. Without this the machine would sit in the yielded
-    /// state having freed nothing, holding off every later `Critical` until a
-    /// full resume dwell elapsed: a refusal would suppress exactly the retries
-    /// that matter while memory is scarce.
-    ///
-    /// The `last_yield` stamp is deliberately NOT rolled back: a refusal still
-    /// cost a stop, and the minimum-interval guard exists to stop plank
-    /// thrashing on that cost.
-    ///
-    /// `shed` and `critical_since` are left exactly as `observe` set them.
-    /// `shed` stays true because the yield decision subsumed the cheaper shed
-    /// for this episode, and `critical_since` stays `None` so a later
-    /// `Critical` starts its own dwell — immaterial while
-    /// [`YIELD_DWELL_SECS`] is zero, and the conservative reading if it ever
-    /// is not.
-    pub fn note_yield_declined(&mut self) {
-        self.yielded = false;
-        self.normal_since = None;
     }
 
     /// Observes one level reading and returns the action it implies.
     pub fn observe(&mut self, level: PressureLevel, now_secs: u64) -> Decision {
-        if level == PressureLevel::Normal {
-            self.shed = false;
-            self.critical_since = None;
-            if !self.yielded {
-                self.normal_since = None;
-                return Decision::Hold;
-            }
-            let since = *self.normal_since.get_or_insert(now_secs);
-            if now_secs.saturating_sub(since) > RESUME_DWELL_SECS {
-                self.yielded = false;
-                self.normal_since = None;
-                return Decision::Resume;
-            }
-            return Decision::Hold;
+        let yield_allowed = self.yield_allowed_at(now_secs);
+        match &mut self.phase {
+            PressurePhase::Yielded { normal_since } => match level {
+                PressureLevel::Normal => {
+                    let since = *normal_since.get_or_insert(now_secs);
+                    if now_secs.saturating_sub(since) > RESUME_DWELL_SECS {
+                        self.phase = PressurePhase::Active {
+                            shed: false,
+                            critical_since: None,
+                        };
+                        Decision::Resume
+                    } else {
+                        Decision::Hold
+                    }
+                }
+                // Any non-Normal level clears a resume dwell in progress. The
+                // clock restarts from the next observed Normal, not from this
+                // reading: already given back everything there is to give.
+                PressureLevel::Warn | PressureLevel::Critical => {
+                    *normal_since = None;
+                    Decision::Hold
+                }
+            },
+            PressurePhase::Active {
+                shed,
+                critical_since,
+            } => match level {
+                PressureLevel::Normal => {
+                    *shed = false;
+                    *critical_since = None;
+                    Decision::Hold
+                }
+                PressureLevel::Warn => {
+                    *critical_since = None;
+                    if *shed {
+                        Decision::Hold
+                    } else {
+                        *shed = true;
+                        Decision::ShedCache
+                    }
+                }
+                PressureLevel::Critical => {
+                    let since = *critical_since.get_or_insert(now_secs);
+                    // YIELD_DWELL_SECS is 0 by design (see its doc comment), so
+                    // this is always false today; kept so a future non-zero
+                    // dwell needs no other change here.
+                    #[allow(clippy::absurd_extreme_comparisons)]
+                    if now_secs.saturating_sub(since) < YIELD_DWELL_SECS {
+                        return Decision::Hold;
+                    }
+                    if !yield_allowed {
+                        return Decision::Hold;
+                    }
+                    // Stay Active until the caller confirms with `commit_yield`,
+                    // but stamp `last_yield` and `shed` now so a declined or
+                    // suppressed yield still respects the livelock guard.
+                    *shed = true;
+                    *critical_since = None;
+                    self.last_yield = Some(now_secs);
+                    Decision::Yield
+                }
+            },
         }
-
-        // Any non-Normal level clears a resume dwell in progress. The clock
-        // restarts from the next observed Normal, not from this reading: the
-        // dwell has to be evidence that the machine was quiet, and only an
-        // actual Normal observation is that evidence.
-        self.normal_since = None;
-
-        if self.yielded {
-            // Already given back everything there is to give.
-            return Decision::Hold;
-        }
-
-        if level == PressureLevel::Warn {
-            self.critical_since = None;
-            if self.shed {
-                return Decision::Hold;
-            }
-            self.shed = true;
-            return Decision::ShedCache;
-        }
-
-        // Critical, and not yet yielded.
-        let since = *self.critical_since.get_or_insert(now_secs);
-        // YIELD_DWELL_SECS is 0 by design (see its doc comment), so this is
-        // always false today; kept so a future non-zero dwell needs no other
-        // change here.
-        #[allow(clippy::absurd_extreme_comparisons)]
-        if now_secs.saturating_sub(since) < YIELD_DWELL_SECS {
-            return Decision::Hold;
-        }
-        if !self.yield_allowed_at(now_secs) {
-            return Decision::Hold;
-        }
-        self.yielded = true;
-        self.shed = true;
-        self.critical_since = None;
-        self.last_yield = Some(now_secs);
-        Decision::Yield
     }
 }
 
@@ -566,7 +563,8 @@ mod tests {
     #[test]
     fn resume_waits_for_the_full_dwell() {
         let mut h = Hysteresis::new();
-        h.observe(PressureLevel::Critical, 0);
+        assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
+        h.commit_yield(0);
         assert_eq!(
             h.observe(PressureLevel::Normal, 1),
             Decision::Hold,
@@ -586,7 +584,8 @@ mod tests {
     #[test]
     fn a_dip_back_to_critical_restarts_the_resume_dwell() {
         let mut h = Hysteresis::new();
-        h.observe(PressureLevel::Critical, 0);
+        assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
+        h.commit_yield(0);
         h.observe(PressureLevel::Normal, 1);
         assert_eq!(
             h.observe(PressureLevel::Critical, 2),
@@ -617,6 +616,7 @@ mod tests {
             (5, PressureLevel::Critical),
         ] {
             if h.observe(level, t) == Decision::Yield {
+                h.commit_yield(t);
                 yields += 1;
             }
         }
@@ -628,7 +628,7 @@ mod tests {
         let mut h = Hysteresis::new();
         // A mid-generation yield happens through the cancel callback, not
         // through observe(); the state machine has to be told.
-        h.note_external_yield(0);
+        h.commit_yield(0);
         assert!(h.is_yielded());
         assert_eq!(
             h.observe(PressureLevel::Critical, 1),
@@ -651,6 +651,7 @@ mod tests {
     fn min_interval_suppresses_a_second_yield() {
         let mut h = Hysteresis::new();
         assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
+        h.commit_yield(0);
         // Resume needs two Normals spanning the dwell, then go critical again
         // well inside the guard window.
         assert_eq!(
@@ -674,56 +675,30 @@ mod tests {
     }
 
     #[test]
-    fn a_declined_yield_can_be_retried() {
+    fn an_uncommitted_yield_stays_active_and_can_be_retried() {
         let mut h = Hysteresis::new();
         assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
-        h.note_yield_declined();
-        assert!(!h.is_yielded(), "nothing was freed, so nothing is yielded");
-        assert_eq!(
-            h.observe(PressureLevel::Critical, 1 + MIN_YIELD_INTERVAL_SECS),
-            Decision::Yield,
-            "a refusal must not wedge the machine against later pressure"
+        assert!(
+            !h.is_yielded(),
+            "observe never commits Yielded without commit_yield"
         );
-    }
-
-    #[test]
-    fn a_declined_yield_still_respects_the_min_interval() {
-        let mut h = Hysteresis::new();
-        assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
-        h.note_yield_declined();
         assert_eq!(
             h.observe(PressureLevel::Critical, 1),
             Decision::Hold,
-            "a refusal still cost a stop; the guard window still applies"
-        );
-    }
-
-    #[test]
-    fn a_suppressed_yield_rolls_back_without_losing_the_guard() {
-        // The caller suppressed the yield (first turn, or a sidechain) rather
-        // than refusing it, so nothing was freed and the machine must not sit
-        // in the yielded state — but the guard window still applies, exactly as
-        // for an engine refusal.
-        let mut h = Hysteresis::new();
-        assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
-        h.note_yield_declined();
-        assert!(!h.is_yielded(), "a suppressed yield freed nothing");
-        assert_eq!(
-            h.observe(PressureLevel::Critical, 1),
-            Decision::Hold,
-            "the min-interval guard survives a suppression rollback"
+            "an uncommitted yield still respects the min-interval guard"
         );
         assert_eq!(
             h.observe(PressureLevel::Critical, 1 + MIN_YIELD_INTERVAL_SECS),
             Decision::Yield,
-            "and past the window the episode is actionable again"
+            "past the guard window, pressure is actionable again"
         );
     }
 
     #[test]
     fn a_single_normal_reading_never_resumes() {
         let mut h = Hysteresis::new();
-        h.observe(PressureLevel::Critical, 0);
+        assert_eq!(h.observe(PressureLevel::Critical, 0), Decision::Yield);
+        h.commit_yield(0);
         assert_eq!(
             h.observe(PressureLevel::Normal, 10_000),
             Decision::Hold,

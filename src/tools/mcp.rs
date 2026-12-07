@@ -430,11 +430,22 @@ pub struct McpServerConfig {
     pub primary_tools: Option<Vec<String>>,
 }
 
+/// Liveness of a stdio MCP server's subprocess.
+enum StdioConn {
+    Alive(StdioTransport),
+    Dead { error: String },
+}
+
 /// The wire a server is reached over: a spawned subprocess speaking
-/// newline-delimited JSON-RPC (stdio), or a Streamable HTTP endpoint where
-/// each request is one POST answered with JSON or a short SSE stream.
-enum Transport {
-    Stdio(StdioTransport),
+/// newline-delimited JSON-RPC (stdio), a Streamable HTTP endpoint where
+/// each request is one POST answered with JSON or a short SSE stream, or an
+/// offline cached-advertisement shadow.
+enum ServerLink {
+    Stdio {
+        /// Config kept so a dead stdio server can be restarted ([`McpServer::revive`]).
+        config: McpServerConfig,
+        conn: StdioConn,
+    },
     Http(HttpTransport),
     /// No wire at all: a server whose advertisement was restored from cache
     /// because it failed to start. Rendered into the prompt like any other
@@ -454,6 +465,16 @@ struct StdioTransport {
     /// death indistinguishable from a timeout, so keep the last
     /// [`STDERR_TAIL_CAP`] bytes to quote back in the error.
     stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        // Mirror agent_mcp_server_close: SIGTERM, up to 1s grace, then SIGKILL.
+        // Runs both on server drop and whenever a failed stdio server
+        // transitions to `StdioConn::Dead`, so a timed-out subprocess never
+        // outlives plank or lingers as a zombie.
+        crate::tools::bash::kill_process_group(&mut self.child);
+    }
 }
 
 struct HttpTransport {
@@ -476,41 +497,17 @@ pub struct McpServer {
     pub instructions: String,
     /// Resources advertised at handshake time.
     resources: Vec<McpResource>,
-    transport: Transport,
-    alive: bool,
+    link: ServerLink,
     next_id: i64,
-    /// The config a stdio server was started from, kept so a server that
-    /// stops answering can be started again ([`McpServer::revive`]). `None`
-    /// for HTTP servers and offline shadows, which have no process to restart.
-    config: Option<McpServerConfig>,
-    /// Why the last request failed, for the error a failed restart reports.
-    last_error: Option<String>,
 }
 
 impl std::fmt::Debug for McpServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpServer")
             .field("name", &self.name)
-            .field("alive", &self.alive)
+            .field("alive", &self.alive())
             .field("tools", &self.tools.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for McpServer {
-    fn drop(&mut self) {
-        // Mirror agent_mcp_server_close: SIGTERM, up to 1s grace, then SIGKILL.
-        // HTTP servers are remote — nothing to reap.
-        //
-        // Unconditional on `alive`: a server marked dead because a request
-        // timed out is usually still running, and with `process_group(0)` it
-        // would outlive plank; a server that really crashed still needs its
-        // `wait()` or it lingers as a zombie. Signals to a gone pid are
-        // ignored, so the dead case costs nothing.
-        let Transport::Stdio(t) = &mut self.transport else {
-            return;
-        };
-        crate::tools::bash::kill_process_group(&mut t.child);
     }
 }
 
@@ -523,7 +520,7 @@ impl McpServer {
     /// # Errors
     /// Returns a message when the executable cannot be started.
     pub fn spawn(cfg: &McpServerConfig) -> Result<Self, String> {
-        let transport = if cfg.url.is_empty() {
+        let link = if cfg.url.is_empty() {
             let mut child = Command::new(&cfg.command)
                 .args(&cfg.args)
                 .envs(cfg.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
@@ -564,36 +561,35 @@ impl McpServer {
                     }
                 });
             }
-            Transport::Stdio(StdioTransport {
-                child,
-                stdin,
-                stdout,
-                rbuf: Vec::new(),
-                stderr_tail,
-            })
+            ServerLink::Stdio {
+                config: cfg.clone(),
+                conn: StdioConn::Alive(StdioTransport {
+                    child,
+                    stdin,
+                    stdout,
+                    rbuf: Vec::new(),
+                    stderr_tail,
+                }),
+            }
         } else {
             let agent: ureq::Agent = ureq::Agent::config_builder()
                 .timeout_global(Some(Duration::from_secs(mcp_timeout_sec())))
                 .build()
                 .into();
-            Transport::Http(HttpTransport {
+            ServerLink::Http(HttpTransport {
                 url: cfg.url.clone(),
                 headers: cfg.headers.clone(),
                 session_id: None,
                 agent,
             })
         };
-        let config = matches!(transport, Transport::Stdio(_)).then(|| cfg.clone());
         Ok(Self {
             name: cfg.name.clone(),
             tools: Vec::new(),
             instructions: String::new(),
             resources: Vec::new(),
-            transport,
-            alive: true,
+            link,
             next_id: 0,
-            config,
-            last_error: None,
         })
     }
 
@@ -608,13 +604,15 @@ impl McpServer {
     /// A message naming the server, why it stopped, and why the restart
     /// failed; or that it cannot be restarted (HTTP, offline shadow).
     fn revive(&mut self) -> Result<(), String> {
-        let why = self
-            .last_error
-            .clone()
-            .unwrap_or_else(|| "it stopped responding".to_string());
-        let Some(cfg) = self.config.clone() else {
-            return Err(format!("mcp server {} is not running ({why})", self.name));
+        let ServerLink::Stdio {
+            config,
+            conn: StdioConn::Dead { error },
+        } = &self.link
+        else {
+            return Err(format!("mcp server {} is not running", self.name));
         };
+        let cfg = config.clone();
+        let why = error.clone();
         match spawn_and_handshake(&cfg) {
             Ok(fresh) => {
                 *self = fresh;
@@ -641,18 +639,15 @@ impl McpServer {
             tools: rec.tools.clone(),
             instructions: rec.instructions.clone(),
             resources: rec.resources.clone(),
-            transport: Transport::Offline,
-            alive: false,
+            link: ServerLink::Offline,
             next_id: 0,
-            config: None,
-            last_error: None,
         }
     }
 
     /// True when this server is a cached-advertisement stand-in with no wire.
     #[must_use]
     pub fn is_offline(&self) -> bool {
-        matches!(self.transport, Transport::Offline)
+        matches!(self.link, ServerLink::Offline)
     }
 
     /// Snapshots everything this server contributes to the system prompt.
@@ -669,7 +664,13 @@ impl McpServer {
     /// True when the transport has not failed.
     #[must_use]
     pub fn alive(&self) -> bool {
-        self.alive
+        matches!(
+            self.link,
+            ServerLink::Stdio {
+                conn: StdioConn::Alive(_),
+                ..
+            } | ServerLink::Http(_)
+        )
     }
 
     /// Resources advertised at handshake time.
@@ -686,7 +687,7 @@ impl McpServer {
     /// # Errors
     /// Returns a message on transport failure or a JSON-RPC `error` reply.
     fn request(&mut self, method: &str, params_json: &str) -> Result<Json, String> {
-        // Bound before the match: the match mutably borrows `self.transport`,
+        // Bound before the match: the match mutably borrows `self.link`,
         // so `self.name` is not readable inside an arm.
         let name = self.name.clone();
         self.next_id += 1;
@@ -696,34 +697,41 @@ impl McpServer {
         req.push_str(",\"params\":");
         req.push_str(params_json);
         req.push('}');
-        match &mut self.transport {
-            Transport::Stdio(t) => {
-                let resp = t.round_trip(&req, id);
-                if let Err(e) = &resp {
-                    self.alive = false;
-                    self.last_error = Some(e.clone());
+        match &mut self.link {
+            ServerLink::Stdio { conn, .. } => match conn {
+                StdioConn::Alive(t) => {
+                    let resp = t.round_trip(&req, id);
+                    if let Err(e) = &resp {
+                        *conn = StdioConn::Dead { error: e.clone() };
+                    }
+                    resp
                 }
-                resp
-            }
-            Transport::Http(t) => t.round_trip(&req, Some(id)),
-            Transport::Offline => Err(offline_error(&name)),
+                StdioConn::Dead { error } => Err(error.clone()),
+            },
+            ServerLink::Http(t) => t.round_trip(&req, Some(id)),
+            ServerLink::Offline => Err(offline_error(&name)),
         }
     }
 
     fn notify(&mut self, method: &str) -> bool {
         let body = format!("{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{{}}}}");
-        match &mut self.transport {
-            Transport::Stdio(t) => {
-                let ok = t.write_line(&body);
-                if !ok {
-                    self.alive = false;
+        match &mut self.link {
+            ServerLink::Stdio { conn, .. } => match conn {
+                StdioConn::Alive(t) => {
+                    let ok = t.write_line(&body);
+                    if !ok {
+                        *conn = StdioConn::Dead {
+                            error: "it stopped responding".to_string(),
+                        };
+                    }
+                    ok
                 }
-                ok
-            }
+                StdioConn::Dead { .. } => false,
+            },
             // Streamable HTTP: a notification is a plain POST the server
             // acknowledges with 202 Accepted; any reply body is ignored.
-            Transport::Http(t) => t.round_trip(&body, None).is_ok(),
-            Transport::Offline => false,
+            ServerLink::Http(t) => t.round_trip(&body, None).is_ok(),
+            ServerLink::Offline => false,
         }
     }
 
@@ -1731,7 +1739,13 @@ fn usable_server<'a>(
     let Some(server) = servers.iter_mut().find(|s| s.name == name) else {
         return Ok(None);
     };
-    if !server.alive && !server.is_offline() {
+    if matches!(
+        server.link,
+        ServerLink::Stdio {
+            conn: StdioConn::Dead { .. },
+            ..
+        }
+    ) {
         server.revive()?;
     }
     Ok(Some(server))
@@ -1916,7 +1930,7 @@ pub fn tool_mcp_list_resources(servers: &[McpServer], call: &ToolCall) -> String
     }
     let mut out = String::new();
     let mut count = 0usize;
-    for server in servers.iter().filter(|s| s.alive) {
+    for server in servers.iter().filter(|s| s.alive()) {
         if filter.is_some_and(|f| f != server.name) {
             continue;
         }
@@ -3285,7 +3299,11 @@ done
         };
         let mut server = McpServer::spawn(&cfg).expect("spawn sh");
         let (leader, grandchild) = {
-            let Transport::Stdio(t) = &mut server.transport else {
+            let ServerLink::Stdio {
+                conn: StdioConn::Alive(t),
+                ..
+            } = &mut server.link
+            else {
                 panic!("stdio transport expected");
             };
             let line = t
@@ -3296,7 +3314,11 @@ done
             let leader = t.child.id() as libc::pid_t;
             (leader, grandchild)
         };
-        server.alive = false;
+        if let ServerLink::Stdio { conn, .. } = &mut server.link {
+            *conn = StdioConn::Dead {
+                error: "simulated timeout".to_string(),
+            };
+        }
         drop(server);
         let deadline = Instant::now() + Duration::from_secs(2);
         let gone = |pid: libc::pid_t| unsafe { libc::kill(pid, 0) } != 0;
@@ -3686,7 +3708,11 @@ done
         let shadow = McpServer::offline(&shadow_source.advert_record());
 
         let mut dead = one_tool_server("gamma");
-        dead.alive = false;
+        if let ServerLink::Stdio { conn, .. } = &mut dead.link {
+            *conn = StdioConn::Dead {
+                error: "simulated failure".to_string(),
+            };
+        }
 
         let servers = [connected, shadow, dead];
         let out = crate::ui::render_mcp_report(&servers, false);

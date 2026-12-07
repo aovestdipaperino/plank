@@ -82,15 +82,14 @@ impl FastInklingModel {
         };
         Ok(FastInklingSession {
             eng,
-            drafter,
+            drafter: drafter.map(|drafter| DrafterState {
+                drafter,
+                acc_ema: 0.55,
+                mode: DrafterMode::Probing { dyn_k: 3 },
+            }),
             tokens: Vec::new(),
-            broken: false,
-            pending_spec: None,
-            dyn_k: 3,
-            acc_ema: 0.55,
-            ar_cooldown: 0,
+            phase: SessionPhase::Idle,
             checkpoint: None,
-            in_prefill: false,
         })
     }
 }
@@ -182,17 +181,31 @@ struct PendingSpec {
     drafted: Vec<u32>,
 }
 
+enum SessionPhase {
+    Idle,
+    Prefilling,
+    SpecPending(PendingSpec),
+    #[allow(dead_code)]
+    Broken,
+}
+
+enum DrafterMode {
+    Probing { dyn_k: usize },
+    Cooldown { remaining: usize },
+}
+
+struct DrafterState {
+    drafter: DSparkDrafter,
+    acc_ema: f64,
+    mode: DrafterMode,
+}
+
 pub struct FastInklingSession {
     eng: Inkling2Engine,
-    drafter: Option<DSparkDrafter>,
+    drafter: Option<DrafterState>,
     tokens: Vec<i32>,
-    broken: bool,
-    pending_spec: Option<PendingSpec>,
-    dyn_k: usize,
-    acc_ema: f64,
-    ar_cooldown: usize,
+    phase: SessionPhase,
     checkpoint: Option<engine::SlidingCheckpoint>,
-    in_prefill: bool,
 }
 
 impl fmt::Debug for FastInklingSession {
@@ -201,7 +214,7 @@ impl fmt::Debug for FastInklingSession {
             .field("pos", &self.eng.pos)
             .field("max_ctx", &self.eng.config.max_ctx)
             .field("has_drafter", &self.drafter.is_some())
-            .field("broken", &self.broken)
+            .field("broken", &self.broken())
             .finish()
     }
 }
@@ -212,17 +225,25 @@ impl FastInklingSession {
     }
 
     pub fn broken(&self) -> bool {
-        self.broken
+        matches!(self.phase, SessionPhase::Broken)
     }
 
     pub fn has_drafter(&self) -> bool {
         self.drafter.is_some()
     }
 
-    pub fn feed(&mut self, toks: &[i32]) -> Result<Vec<f32>, String> {
-        if self.broken {
-            return Err("inkling-fast: session is broken".into());
+    fn ensure_not_broken_or_pending(&self) -> Result<(), String> {
+        match self.phase {
+            SessionPhase::Broken => Err("inkling-fast: session is broken".into()),
+            SessionPhase::SpecPending(_) => {
+                Err("inkling-fast: uncommitted speculative verify pending".into())
+            }
+            SessionPhase::Idle | SessionPhase::Prefilling => Ok(()),
         }
+    }
+
+    pub fn feed(&mut self, toks: &[i32]) -> Result<Vec<f32>, String> {
+        self.ensure_not_broken_or_pending()?;
         if toks.is_empty() {
             return Err("inkling-fast: empty feed".into());
         }
@@ -243,16 +264,16 @@ impl FastInklingSession {
         }
 
         if u32_toks.len() == 1 {
-            self.in_prefill = false;
+            self.phase = SessionPhase::Idle;
             let _ = self.eng.forward_token(u32_toks[0], true);
         } else {
-            if !self.in_prefill && !self.tokens.is_empty() {
+            if !matches!(self.phase, SessionPhase::Prefilling) && !self.tokens.is_empty() {
                 // Save lightweight sliding+conv checkpoint (~204 MiB, <1 ms) at the
                 // start of each new prefill/turn/memory-pass so rewinding to this
                 // boundary is instant instead of replaying from token 0.
                 self.checkpoint = Some(self.eng.save_sliding_checkpoint());
             }
-            self.in_prefill = true;
+            self.phase = SessionPhase::Prefilling;
             let _ = self.eng.prefill_with_taps(&u32_toks, true);
         }
         self.tokens.extend_from_slice(toks);
@@ -261,9 +282,7 @@ impl FastInklingSession {
 
     /// Zero-copy greedy AR step: feeds 1 token and returns GPU-computed argmax token directly.
     pub fn step_greedy(&mut self, tok: u32) -> Result<u32, String> {
-        if self.broken {
-            return Err("inkling-fast: session is broken".into());
-        }
+        self.ensure_not_broken_or_pending()?;
         if self.tokens.len() + 1 > self.eng.config.max_ctx {
             return Err(format!(
                 "inkling-fast: context overflow ({} + 1 > {})",
@@ -274,7 +293,7 @@ impl FastInklingSession {
         if (tok as usize) >= VOCAB_UNPADDED {
             return Err(format!("inkling-fast: token id {tok} out of range"));
         }
-        self.in_prefill = false;
+        self.phase = SessionPhase::Idle;
         let (next_tok, _) = self.eng.forward_token(tok, true);
         self.tokens.push(tok as i32);
         next_tok.ok_or_else(|| "inkling-fast: forward_token returned no argmax".into())
@@ -289,19 +308,18 @@ impl FastInklingSession {
         p: usize,
         interrupt: &dyn Fn() -> bool,
     ) -> Result<(), String> {
-        if self.broken {
+        if self.broken() {
             return Err("inkling-fast: session is broken".into());
         }
         if p >= self.tokens.len() {
             return Ok(());
         }
-        self.pending_spec = None;
-        self.in_prefill = false;
+        self.phase = SessionPhase::Idle;
         if p == 0 {
             self.checkpoint = None;
             self.eng.reset_cache();
-            if let Some(ref mut dr) = self.drafter {
-                dr.reset();
+            if let Some(ref mut ds) = self.drafter {
+                ds.drafter.reset();
             }
             self.tokens.clear();
             return Ok(());
@@ -318,8 +336,8 @@ impl FastInklingSession {
                 let cp_pos = cp.pos;
                 if cp_pos == p {
                     self.eng.restore_sliding_checkpoint(cp);
-                    if let Some(ref mut dr) = self.drafter {
-                        dr.rollback_to(p);
+                    if let Some(ref mut ds) = self.drafter {
+                        ds.drafter.rollback_to(p);
                     }
                     self.tokens.truncate(p);
                     return Ok(());
@@ -329,8 +347,8 @@ impl FastInklingSession {
                 }
                 let suffix: Vec<u32> = self.tokens[cp_pos..p].iter().map(|&t| t as u32).collect();
                 self.eng.restore_sliding_checkpoint(cp);
-                if let Some(ref mut dr) = self.drafter {
-                    dr.rollback_to(cp_pos);
+                if let Some(ref mut ds) = self.drafter {
+                    ds.drafter.rollback_to(cp_pos);
                 }
                 let chunk = self
                     .eng
@@ -344,9 +362,13 @@ impl FastInklingSession {
                         return Err("inkling-fast: truncate interrupted".into());
                     }
                     let end = (idx + chunk).min(suffix.len());
-                    let _ = self
-                        .eng
-                        .forward_batch_ex(&suffix[idx..end], false, true, false);
+                    let _ = self.eng.forward_batch_ex(
+                        &suffix[idx..end],
+                        engine::BatchMode::Prefill {
+                            compute_last_logits: false,
+                            record_taps: true,
+                        },
+                    );
                     idx = end;
                 }
                 self.tokens.truncate(p);
@@ -361,8 +383,8 @@ impl FastInklingSession {
         // so Ctrl-D or a new prompt during a background memory pass aborts within ~0.3s.
         let prefix: Vec<u32> = self.tokens[..p].iter().map(|&t| t as u32).collect();
         self.eng.reset_cache();
-        if let Some(ref mut dr) = self.drafter {
-            dr.reset();
+        if let Some(ref mut ds) = self.drafter {
+            ds.drafter.reset();
         }
         let chunk = self
             .eng
@@ -376,9 +398,13 @@ impl FastInklingSession {
                 return Err("inkling-fast: truncate interrupted".into());
             }
             let end = (idx + chunk).min(prefix.len());
-            let _ = self
-                .eng
-                .forward_batch_ex(&prefix[idx..end], false, true, false);
+            let _ = self.eng.forward_batch_ex(
+                &prefix[idx..end],
+                engine::BatchMode::Prefill {
+                    compute_last_logits: false,
+                    record_taps: true,
+                },
+            );
             idx = end;
         }
         self.tokens.truncate(p);
@@ -393,24 +419,27 @@ impl FastInklingSession {
         anchor: u32,
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>, String> {
-        if self.broken {
-            return Err("inkling-fast: session is broken".into());
-        }
-        if self.ar_cooldown > 0 {
-            self.ar_cooldown -= 1;
-            return Ok(None);
-        }
-        let Some(ref mut dr) = self.drafter else {
+        self.ensure_not_broken_or_pending()?;
+        let Some(ref mut ds) = self.drafter else {
             return Ok(None);
         };
+        let dyn_k = match &mut ds.mode {
+            DrafterMode::Cooldown { remaining } => {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    ds.mode = DrafterMode::Probing { dyn_k: 2 };
+                }
+                return Ok(None);
+            }
+            DrafterMode::Probing { dyn_k } => *dyn_k,
+        };
         let room = self.eng.config.max_ctx.saturating_sub(self.eng.pos + 1);
-        let cur_k = self.dyn_k.min(max_k).min(room).min(3);
+        let cur_k = dyn_k.min(max_k).min(room).min(3);
         if cur_k == 0 || self.eng.pos == 0 {
             return Ok(None);
         }
 
-        self.in_prefill = false;
-        let (drafted, _d_ms) = dr.draft(
+        let (drafted, _d_ms) = ds.drafter.draft(
             anchor,
             self.eng.pos,
             cur_k,
@@ -426,10 +455,12 @@ impl FastInklingSession {
         verify_in.extend_from_slice(&drafted);
 
         let old_pos = self.eng.pos;
-        let _ = self.eng.forward_batch_ex(&verify_in, false, true, true);
+        let _ = self
+            .eng
+            .forward_batch_ex(&verify_in, engine::BatchMode::Verify);
         let logits_rows = self.eng.verify_logits_rows(verify_in.len());
 
-        self.pending_spec = Some(PendingSpec {
+        self.phase = SessionPhase::SpecPending(PendingSpec {
             old_pos,
             anchor,
             drafted: drafted.clone(),
@@ -444,24 +475,27 @@ impl FastInklingSession {
         anchor: u32,
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>, String> {
-        if self.broken {
-            return Err("inkling-fast: session is broken".into());
-        }
-        if self.ar_cooldown > 0 {
-            self.ar_cooldown -= 1;
-            return Ok(None);
-        }
-        let Some(ref mut dr) = self.drafter else {
+        self.ensure_not_broken_or_pending()?;
+        let Some(ref mut ds) = self.drafter else {
             return Ok(None);
         };
+        let dyn_k = match &mut ds.mode {
+            DrafterMode::Cooldown { remaining } => {
+                *remaining -= 1;
+                if *remaining == 0 {
+                    ds.mode = DrafterMode::Probing { dyn_k: 2 };
+                }
+                return Ok(None);
+            }
+            DrafterMode::Probing { dyn_k } => *dyn_k,
+        };
         let room = self.eng.config.max_ctx.saturating_sub(self.eng.pos + 1);
-        let cur_k = self.dyn_k.min(max_k).min(room).min(3);
+        let cur_k = dyn_k.min(max_k).min(room).min(3);
         if cur_k == 0 || self.eng.pos == 0 {
             return Ok(None);
         }
 
-        self.in_prefill = false;
-        let (drafted, d_ms) = dr.draft(
+        let (drafted, d_ms) = ds.drafter.draft(
             anchor,
             self.eng.pos,
             cur_k,
@@ -477,7 +511,9 @@ impl FastInklingSession {
         verify_in.extend_from_slice(&drafted);
 
         let old_pos = self.eng.pos;
-        let (target_toks, v_ms) = self.eng.forward_batch_ex(&verify_in, false, true, true);
+        let (target_toks, v_ms) = self
+            .eng
+            .forward_batch_ex(&verify_in, engine::BatchMode::Verify);
 
         if std::env::var_os("PLANK_INKLING_PROFILE").is_some() {
             let mut n_m = 0usize;
@@ -492,7 +528,7 @@ impl FastInklingSession {
                 n_m + 1, cur_k + 1, d_ms + v_ms, (n_m + 1) as f64 / ((d_ms + v_ms) / 1000.0));
         }
 
-        self.pending_spec = Some(PendingSpec {
+        self.phase = SessionPhase::SpecPending(PendingSpec {
             old_pos,
             anchor,
             drafted: drafted.clone(),
@@ -504,13 +540,16 @@ impl FastInklingSession {
     /// call (before `spec_commit`) so non-greedy turns can sample the mismatch or bonus token
     /// without copying all `(k + 1)` logit rows to the CPU.
     pub fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
-        let ps = self.pending_spec.as_ref()?;
+        let SessionPhase::SpecPending(ref ps) = self.phase else {
+            return None;
+        };
         (slot <= ps.drafted.len()).then(|| self.eng.verify_logits_slot(slot))
     }
 
     /// Commit `accepted` tokens (1..=cur_k+1: anchor + `accepted - 1` matched drafts) from the last `spec_verify`.
     pub fn spec_commit(&mut self, accepted: usize) -> Result<(), String> {
-        let Some(ps) = self.pending_spec.take() else {
+        let SessionPhase::SpecPending(ps) = std::mem::replace(&mut self.phase, SessionPhase::Idle)
+        else {
             return Ok(());
         };
         let cur_k = ps.drafted.len();
@@ -526,37 +565,37 @@ impl FastInklingSession {
         // Update adaptive k (capped at 3 so verify batch <= 4 reads every dense weight matrix ONCE!)
         // When acceptance drops below AR breakeven, cool down in fast AR for 4 tokens before re-probing.
         if cur_k > 0 {
-            let rate = n_match as f64 / cur_k as f64;
-            self.acc_ema = 0.65 * self.acc_ema + 0.35 * rate;
-            if n_match == 0 && self.acc_ema < 0.28 {
-                self.ar_cooldown = 4;
-                self.dyn_k = 2;
-            } else if self.acc_ema >= 0.48 {
-                self.dyn_k = 3;
-            } else {
-                self.dyn_k = 2;
+            if let Some(ref mut ds) = self.drafter {
+                let rate = n_match as f64 / cur_k as f64;
+                ds.acc_ema = 0.65 * ds.acc_ema + 0.35 * rate;
+                if n_match == 0 && ds.acc_ema < 0.28 {
+                    ds.mode = DrafterMode::Cooldown { remaining: 4 };
+                } else if ds.acc_ema >= 0.48 {
+                    ds.mode = DrafterMode::Probing { dyn_k: 3 };
+                } else {
+                    ds.mode = DrafterMode::Probing { dyn_k: 2 };
+                }
             }
         }
         Ok(())
     }
 
     pub fn snapshot(&self) -> Result<Vec<u8>, String> {
-        if self.broken {
+        if self.broken() {
             return Err("inkling-fast: session is broken".into());
         }
         self.eng.snapshot_bytes(&self.tokens)
     }
 
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), String> {
-        if self.broken {
+        if self.broken() {
             return Err("inkling-fast: session is broken".into());
         }
-        self.pending_spec = None;
+        self.phase = SessionPhase::Idle;
         self.checkpoint = None;
-        self.in_prefill = false;
         let toks = self.eng.restore_bytes(bytes)?;
-        if let Some(ref mut dr) = self.drafter {
-            dr.reset();
+        if let Some(ref mut ds) = self.drafter {
+            ds.drafter.reset();
         }
         self.tokens = toks;
         Ok(())

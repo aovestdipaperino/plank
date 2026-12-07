@@ -94,6 +94,216 @@ pub enum Cancel {
     Delete,
 }
 
+/// Typed, phase-coupled state converted to and from the flat JSON wire struct
+/// [`State`]. Eliminates dummy-zero fields in inactive phases and the
+/// overloaded `error` string (`"keep"`/`"delete"` vs failure detail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhaseState {
+    Rehashing {
+        current: String,
+        index: usize,
+        of: usize,
+        done_bytes: u64,
+        total_bytes: u64,
+    },
+    Downloading {
+        current: String,
+        index: usize,
+        of: usize,
+        done_bytes: u64,
+        total_bytes: u64,
+        rate_bps: u64,
+    },
+    Verifying {
+        current: String,
+        index: usize,
+        of: usize,
+        done_bytes: u64,
+        total_bytes: u64,
+        rate_bps: u64,
+    },
+    Staged {
+        of: usize,
+    },
+    Failed {
+        current: String,
+        index: usize,
+        of: usize,
+        done_bytes: u64,
+        total_bytes: u64,
+        error: String,
+    },
+    Cancelled {
+        of: usize,
+        disposition: Cancel,
+    },
+    Unknown,
+}
+
+impl State {
+    /// Converts the flat wire struct into its typed [`PhaseState`].
+    #[must_use]
+    pub fn phase_state(&self) -> PhaseState {
+        match self.phase {
+            Phase::Rehashing => PhaseState::Rehashing {
+                current: self.current.clone(),
+                index: self.index,
+                of: self.of,
+                done_bytes: self.done_bytes,
+                total_bytes: self.total_bytes,
+            },
+            Phase::Downloading => PhaseState::Downloading {
+                current: self.current.clone(),
+                index: self.index,
+                of: self.of,
+                done_bytes: self.done_bytes,
+                total_bytes: self.total_bytes,
+                rate_bps: self.rate_bps,
+            },
+            Phase::Verifying => PhaseState::Verifying {
+                current: self.current.clone(),
+                index: self.index,
+                of: self.of,
+                done_bytes: self.done_bytes,
+                total_bytes: self.total_bytes,
+                rate_bps: self.rate_bps,
+            },
+            Phase::Staged => PhaseState::Staged { of: self.of },
+            Phase::Failed => PhaseState::Failed {
+                current: self.current.clone(),
+                index: self.index,
+                of: self.of,
+                done_bytes: self.done_bytes,
+                total_bytes: self.total_bytes,
+                error: self
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "unknown error".to_string()),
+            },
+            Phase::Cancelled => PhaseState::Cancelled {
+                of: self.of,
+                // A state that predates this distinction (no `error`, or an
+                // unrecognized value) is treated as `Delete` — the conservative
+                // reading, since re-declining costs nothing whereas silently
+                // re-downloading what the user stopped would be worse.
+                disposition: if self.error.as_deref() == Some("keep") {
+                    Cancel::Keep
+                } else {
+                    Cancel::Delete
+                },
+            },
+            Phase::Unknown => PhaseState::Unknown,
+        }
+    }
+
+    /// Encodes a typed [`PhaseState`] back onto the flat wire struct.
+    #[must_use]
+    pub fn from_phase(
+        set: String,
+        pid: u32,
+        version: u32,
+        updated: u64,
+        phase_state: PhaseState,
+    ) -> Self {
+        let mut out = Self {
+            set,
+            pid,
+            version,
+            current: String::new(),
+            index: 0,
+            of: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            rate_bps: 0,
+            phase: Phase::Unknown,
+            error: None,
+            updated,
+        };
+        match phase_state {
+            PhaseState::Rehashing {
+                current,
+                index,
+                of,
+                done_bytes,
+                total_bytes,
+            } => {
+                out.phase = Phase::Rehashing;
+                out.current = current;
+                out.index = index;
+                out.of = of;
+                out.done_bytes = done_bytes;
+                out.total_bytes = total_bytes;
+            }
+            PhaseState::Downloading {
+                current,
+                index,
+                of,
+                done_bytes,
+                total_bytes,
+                rate_bps,
+            } => {
+                out.phase = Phase::Downloading;
+                out.current = current;
+                out.index = index;
+                out.of = of;
+                out.done_bytes = done_bytes;
+                out.total_bytes = total_bytes;
+                out.rate_bps = rate_bps;
+            }
+            PhaseState::Verifying {
+                current,
+                index,
+                of,
+                done_bytes,
+                total_bytes,
+                rate_bps,
+            } => {
+                out.phase = Phase::Verifying;
+                out.current = current;
+                out.index = index;
+                out.of = of;
+                out.done_bytes = done_bytes;
+                out.total_bytes = total_bytes;
+                out.rate_bps = rate_bps;
+            }
+            PhaseState::Staged { of } => {
+                out.phase = Phase::Staged;
+                out.index = of;
+                out.of = of;
+            }
+            PhaseState::Failed {
+                current,
+                index,
+                of,
+                done_bytes,
+                total_bytes,
+                error,
+            } => {
+                out.phase = Phase::Failed;
+                out.current = current;
+                out.index = index;
+                out.of = of;
+                out.done_bytes = done_bytes;
+                out.total_bytes = total_bytes;
+                out.error = Some(error);
+            }
+            PhaseState::Cancelled { of, disposition } => {
+                out.phase = Phase::Cancelled;
+                out.of = of;
+                out.error = Some(
+                    match disposition {
+                        Cancel::Keep => "keep",
+                        Cancel::Delete => "delete",
+                    }
+                    .to_string(),
+                );
+            }
+            PhaseState::Unknown => {}
+        }
+        out
+    }
+}
+
 /// Current Unix time in whole seconds, or 0 if the clock predates the epoch.
 #[must_use]
 pub fn now_epoch() -> u64 {
@@ -682,18 +892,18 @@ pub fn run_job_with(
             Ok(None) => {}
             Ok(Some(how)) => return finish_cancel(root, set, how, manifest, &jobs),
             Err(e) => {
-                publish(
+                publish_phase(
                     root,
                     set,
                     manifest,
-                    kind,
-                    index + 1,
-                    of,
-                    0,
-                    entry.bytes,
-                    0,
-                    Phase::Failed,
-                    Some(e.clone()),
+                    PhaseState::Failed {
+                        current: kind.to_string(),
+                        index: index + 1,
+                        of,
+                        done_bytes: 0,
+                        total_bytes: entry.bytes,
+                        error: e.clone(),
+                    },
                 );
                 return Outcome::Failed(e);
             }
@@ -707,19 +917,7 @@ pub fn run_job_with(
     ) {
         return Outcome::Failed(format!("cannot stage the manifest: {e}"));
     }
-    publish(
-        root,
-        set,
-        manifest,
-        "",
-        of,
-        of,
-        0,
-        0,
-        0,
-        Phase::Staged,
-        None,
-    );
+    publish_phase(root, set, manifest, PhaseState::Staged { of });
     Outcome::Verified
 }
 
@@ -800,18 +998,17 @@ fn one_artifact(
     }
     let mut hasher = Sha256::new();
 
-    publish(
+    publish_phase(
         root,
         set,
         manifest,
-        kind,
-        index,
-        of,
-        0,
-        entry.bytes,
-        0,
-        Phase::Rehashing,
-        None,
+        PhaseState::Rehashing {
+            current: kind.to_string(),
+            index,
+            of,
+            done_bytes: 0,
+            total_bytes: entry.bytes,
+        },
     );
     let should_stop = || read_cancel_in(root).is_some();
     let Some(mut done) = rehash(&part, &mut hasher, &should_stop)
@@ -879,18 +1076,18 @@ fn one_artifact(
         File::create(&part).map_err(|e| e.to_string())?
     };
 
-    publish(
+    publish_phase(
         root,
         set,
         manifest,
-        kind,
-        index,
-        of,
-        done,
-        entry.bytes,
-        0,
-        Phase::Downloading,
-        None,
+        PhaseState::Downloading {
+            current: kind.to_string(),
+            index,
+            of,
+            done_bytes: done,
+            total_bytes: entry.bytes,
+            rate_bps: 0,
+        },
     );
     let mut buf = vec![0u8; CHUNK];
     let mut last_publish = Instant::now();
@@ -951,18 +1148,18 @@ fn one_artifact(
                 window_start = Instant::now();
                 window_bytes = 0;
                 last_publish = Instant::now();
-                publish(
+                publish_phase(
                     root,
                     set,
                     manifest,
-                    kind,
-                    index,
-                    of,
-                    done,
-                    entry.bytes,
-                    rate,
-                    Phase::Downloading,
-                    None,
+                    PhaseState::Downloading {
+                        current: kind.to_string(),
+                        index,
+                        of,
+                        done_bytes: done,
+                        total_bytes: entry.bytes,
+                        rate_bps: rate,
+                    },
                 );
             }
         }
@@ -1053,19 +1250,46 @@ struct Slot<'a> {
 
 impl Slot<'_> {
     fn publish(&self, done: u64, rate: u64, phase: Phase) {
-        publish(
-            self.root,
-            self.set,
-            self.manifest,
-            self.kind,
-            self.index,
-            self.of,
-            done,
-            self.entry.bytes,
-            rate,
-            phase,
-            None,
-        );
+        let state = match phase {
+            Phase::Rehashing => PhaseState::Rehashing {
+                current: self.kind.to_string(),
+                index: self.index,
+                of: self.of,
+                done_bytes: done,
+                total_bytes: self.entry.bytes,
+            },
+            Phase::Downloading => PhaseState::Downloading {
+                current: self.kind.to_string(),
+                index: self.index,
+                of: self.of,
+                done_bytes: done,
+                total_bytes: self.entry.bytes,
+                rate_bps: rate,
+            },
+            Phase::Verifying => PhaseState::Verifying {
+                current: self.kind.to_string(),
+                index: self.index,
+                of: self.of,
+                done_bytes: done,
+                total_bytes: self.entry.bytes,
+                rate_bps: rate,
+            },
+            Phase::Staged => PhaseState::Staged { of: self.of },
+            Phase::Failed => PhaseState::Failed {
+                current: self.kind.to_string(),
+                index: self.index,
+                of: self.of,
+                done_bytes: done,
+                total_bytes: self.entry.bytes,
+                error: String::new(),
+            },
+            Phase::Cancelled => PhaseState::Cancelled {
+                of: self.of,
+                disposition: Cancel::Delete,
+            },
+            Phase::Unknown => PhaseState::Unknown,
+        };
+        publish_phase(self.root, self.set, self.manifest, state);
     }
 }
 
@@ -1473,77 +1697,48 @@ fn finish_cancel(
         }
     }
     clear_cancel_in(root);
-    // The `error` slot doubles as which-kind-of-cancel here: `status_report_in`
-    // never reads it for `Phase::Cancelled`, so stashing it costs nothing, and
-    // `note_last_run_outcome_in` needs to tell a Keep cancel (resume next
-    // launch, must NOT be recorded as declined) from a Delete cancel (bytes
-    // are gone, declining is correct) apart.
-    publish(
+    publish_phase(
         root,
         set,
         manifest,
-        "",
-        0,
-        jobs.len(),
-        0,
-        0,
-        0,
-        Phase::Cancelled,
-        Some(
-            match how {
-                Cancel::Keep => "keep",
-                Cancel::Delete => "delete",
-            }
-            .to_string(),
-        ),
+        PhaseState::Cancelled {
+            of: jobs.len(),
+            disposition: how,
+        },
     );
     Outcome::Cancelled
 }
 
 /// Whether a `Phase::Cancelled` state was a Keep cancel (partial files stay,
 /// resumable via `/model download` or the next daily offer) rather than a Delete cancel.
-///
-/// A state that predates this distinction (no `error`, or a value that is not
-/// one of the two markers `finish_cancel` writes) is treated as `Delete` — the
-/// conservative reading, since re-declining a version costs nothing but
-/// silently re-downloading one the user asked to stop would be worse.
 #[must_use]
 pub fn cancelled_kept(state: &State) -> bool {
-    state.phase == Phase::Cancelled && state.error.as_deref() == Some("keep")
+    matches!(
+        state.phase_state(),
+        PhaseState::Cancelled {
+            disposition: Cancel::Keep,
+            ..
+        }
+    )
 }
 
-/// Publishes one state snapshot. Best-effort: a download that is going fine is
-/// not worth aborting over an unwritable status file.
-#[allow(clippy::too_many_arguments)]
-fn publish(
+/// Publishes one typed state snapshot. Best-effort: a download that is going
+/// fine is not worth aborting over an unwritable status file.
+fn publish_phase(
     root: &Path,
     set: crate::manifest::EngineId,
     manifest: &crate::manifest::Manifest,
-    current: &str,
-    index: usize,
-    of: usize,
-    done_bytes: u64,
-    total_bytes: u64,
-    rate_bps: u64,
-    phase: Phase,
-    error: Option<String>,
+    phase_state: PhaseState,
 ) {
     let _ = write_state_in(
         root,
-        &State {
-            set: set.as_str().to_string(),
-            pid: std::process::id(),
-            version: manifest.version,
-            current: current.to_string(),
-            index,
-            of,
-            done_bytes,
-            total_bytes,
-            rate_bps,
-            phase,
-            error,
-            updated: now_epoch(),
-        },
+        &State::from_phase(
+            set.as_str().to_string(),
+            std::process::id(),
+            manifest.version,
+            now_epoch(),
+            phase_state,
+        ),
     );
 }
 
@@ -1963,33 +2158,41 @@ pub fn swap_staged(set: crate::manifest::EngineId) -> Result<Option<u32>, String
 /// download is not the thing the user is doing. Detail belongs to `/model`.
 #[must_use]
 pub fn segment_text(state: &State) -> String {
-    let pos = format!("{}/{}", state.index, state.of);
-    match state.phase {
-        Phase::Staged => "⇩ model ready on restart".to_string(),
-        Phase::Cancelled => "⇩ model cancelled".to_string(),
-        Phase::Unknown => "⇩ model".to_string(),
-        Phase::Failed => "⇩ model failed".to_string(),
-        Phase::Rehashing => format!("⇩ model {pos} resuming"),
-        Phase::Verifying => format!("⇩ model {pos} verifying"),
-        Phase::Downloading => {
-            let pct = (100 * state.done_bytes)
-                .checked_div(state.total_bytes)
+    match state.phase_state() {
+        PhaseState::Staged { .. } => "⇩ model ready on restart".to_string(),
+        PhaseState::Cancelled { .. } => "⇩ model cancelled".to_string(),
+        PhaseState::Unknown => "⇩ model".to_string(),
+        PhaseState::Failed { .. } => "⇩ model failed".to_string(),
+        PhaseState::Rehashing { index, of, .. } => format!("⇩ model {index}/{of} resuming"),
+        PhaseState::Verifying { index, of, .. } => format!("⇩ model {index}/{of} verifying"),
+        PhaseState::Downloading {
+            index,
+            of,
+            done_bytes,
+            total_bytes,
+            rate_bps,
+            ..
+        } => {
+            let pct = (100 * done_bytes)
+                .checked_div(total_bytes)
                 .unwrap_or(0)
                 .min(100);
-            if state.rate_bps == 0 {
-                format!("⇩ model {pos} {pct}%")
+            if rate_bps == 0 {
+                format!("⇩ model {index}/{of} {pct}%")
             } else {
-                format!("⇩ model {pos} {pct}% {}MB/s", state.rate_bps / 1_000_000)
+                format!("⇩ model {index}/{of} {pct}% {}MB/s", rate_bps / 1_000_000)
             }
         }
     }
 }
 
 /// A phase where work is still outstanding, and cancelling means something.
-fn in_flight(phase: Phase) -> bool {
+fn in_flight(phase: &PhaseState) -> bool {
     matches!(
         phase,
-        Phase::Rehashing | Phase::Downloading | Phase::Verifying
+        PhaseState::Rehashing { .. }
+            | PhaseState::Downloading { .. }
+            | PhaseState::Verifying { .. }
     )
 }
 
@@ -2001,58 +2204,62 @@ pub fn status_report_in(root: &Path) -> String {
     let Some(state) = live_state_in(root) else {
         return "No model download is running.".to_string();
     };
-    let pct = state
-        .done_bytes
-        .saturating_mul(100)
-        .checked_div(state.total_bytes)
-        .unwrap_or(0)
-        .min(100);
+    let ps = state.phase_state();
     let mut out = format!("Model download, manifest version {}:\n", state.version);
-    match state.phase {
-        Phase::Staged => {
+    match &ps {
+        PhaseState::Staged { .. } => {
             out.push_str("  verified and staged; it installs the next time plank starts.\n");
         }
-        Phase::Cancelled => out.push_str("  cancelled.\n"),
-        Phase::Unknown => {
+        PhaseState::Cancelled { .. } => out.push_str("  cancelled.\n"),
+        PhaseState::Unknown => {
             out.push_str(
                 "  unrecognized phase (from a newer plank); a download may still be running.\n",
             );
         }
-        Phase::Failed => {
-            let why = state.error.as_deref().unwrap_or("unknown error");
-            let _ = writeln!(out, "  failed: {why}");
+        PhaseState::Failed { error, .. } => {
+            let _ = writeln!(out, "  failed: {error}");
         }
-        Phase::Rehashing => {
+        PhaseState::Rehashing {
+            current,
+            index,
+            of,
+            done_bytes,
+            ..
+        } => {
             let _ = writeln!(
                 out,
-                "  {} ({}/{}): re-reading {:.1} GB to resume",
-                state.current,
-                state.index,
-                state.of,
-                crate::download::gb(state.done_bytes)
+                "  {current} ({index}/{of}): re-reading {:.1} GB to resume",
+                crate::download::gb(*done_bytes)
             );
         }
-        Phase::Verifying => {
-            let _ = writeln!(
-                out,
-                "  {} ({}/{}): verifying checksum",
-                state.current, state.index, state.of
-            );
+        PhaseState::Verifying {
+            current, index, of, ..
+        } => {
+            let _ = writeln!(out, "  {current} ({index}/{of}): verifying checksum");
         }
-        Phase::Downloading => {
+        PhaseState::Downloading {
+            current,
+            index,
+            of,
+            done_bytes,
+            total_bytes,
+            rate_bps,
+        } => {
+            let pct = done_bytes
+                .saturating_mul(100)
+                .checked_div(*total_bytes)
+                .unwrap_or(0)
+                .min(100);
             let _ = writeln!(
                 out,
-                "  {} ({}/{}): {:.1} of {:.1} GB, {pct}%, {} MB/s",
-                state.current,
-                state.index,
-                state.of,
-                crate::download::gb(state.done_bytes),
-                crate::download::gb(state.total_bytes),
-                state.rate_bps / 1_000_000
+                "  {current} ({index}/{of}): {:.1} of {:.1} GB, {pct}%, {} MB/s",
+                crate::download::gb(*done_bytes),
+                crate::download::gb(*total_bytes),
+                rate_bps / 1_000_000
             );
         }
     }
-    if in_flight(state.phase) {
+    if in_flight(&ps) {
         out.push_str("  /model cancel [--delete] stops it (Alt-M in the TUI).");
     }
     out
@@ -2073,7 +2280,7 @@ pub fn status_report() -> String {
 #[must_use]
 pub fn quit_warning_in(root: &Path) -> Option<String> {
     let state = live_state_in(root)?;
-    in_flight(state.phase).then(|| {
+    in_flight(&state.phase_state()).then(|| {
         "A new model is still downloading. It will keep going in the background \
          after you quit. Quit anyway? [Y/n] "
             .to_string()
@@ -2109,7 +2316,7 @@ pub fn cancel_prompt_in(root: &Path) -> Option<String> {
     let state = live_state_in(root)?;
     let set = crate::manifest::EngineId::from_legacy_arg(&state.set)
         .unwrap_or(crate::manifest::EngineId::QWEN4FAST);
-    in_flight(state.phase).then(|| {
+    in_flight(&state.phase_state()).then(|| {
         format!(
             "Cancel the model download? {:.1} GB on disk in partial files.\n\
              [k] cancel, keep the partial files (resume via /model download, or the next offer)\n\
@@ -2163,7 +2370,10 @@ pub fn cancel_command_in(root: &Path, delete: bool) -> String {
     // `Unknown` is a phase this build does not recognize (from a newer
     // plank sharing the same `~/.plank`). The safe reading is "something may
     // be running", so a cancel is let through rather than refused.
-    if live_state_in(root).is_none_or(|s| !in_flight(s.phase) && s.phase != Phase::Unknown) {
+    if live_state_in(root).is_none_or(|s| {
+        let ps = s.phase_state();
+        !in_flight(&ps) && !matches!(ps, PhaseState::Unknown)
+    }) {
         return "No model download is running.".to_string();
     }
     let how = if delete { Cancel::Delete } else { Cancel::Keep };
@@ -2341,7 +2551,7 @@ pub(crate) mod tests {
 
         // Not in-flight for the quit warning: there is nothing concrete to
         // warn about.
-        assert!(!in_flight(back.phase));
+        assert!(!in_flight(&back.phase_state()));
         assert!(quit_warning_in(&dir).is_none());
 
         // But a cancel is still let through: the safe reading is "something

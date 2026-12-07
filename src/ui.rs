@@ -10307,19 +10307,6 @@ the original is frozen and listed in /tree"
         self.yield_policy.plan().is_some()
     }
 
-    /// True when the state machine committed a yield that never happened.
-    ///
-    /// `Hysteresis::observe` sets the yielded flag before the caller has tried
-    /// to act on it, so a decision that is suppressed — first turn, sidechain,
-    /// user abort — or that the engine refuses leaves the machine believing it
-    /// freed memory it never freed. It would then hold off every later
-    /// `Critical` until a full resume dwell elapsed, suppressing exactly the
-    /// retries that matter. A live restore plan is the discriminator: that
-    /// means a real yield, which still needs its matching `Resume`.
-    fn yield_is_phantom(&self) -> bool {
-        self.hysteresis.is_yielded() && !self.is_pressure_yielded()
-    }
-
     /// Latches whether the pass that just returned was stopped by memory
     /// pressure.
     ///
@@ -10399,20 +10386,9 @@ the original is frozen and listed in /tree"
     /// here and the printing is left to each path.
     fn poll_pressure(&mut self) -> Option<String> {
         use crate::mempressure::Decision;
-        let decision = self
-            .hysteresis
-            .observe(self.sensor.level(), Self::pressure_now());
+        let now = Self::pressure_now();
+        let decision = self.hysteresis.observe(self.sensor.level(), now);
         if !should_act(decision, self.first_turn_done, self.in_sidechain()) {
-            // Invariant: if the machine is in the yielded state and nothing was
-            // actually freed, roll it back. `observe` commits `yielded` before
-            // returning `Yield`, so a suppressed yield — the first turn, or a
-            // sub-agent sidechain — would otherwise leave the machine believing
-            // it holds no session, holding off every later Critical until a full
-            // resume dwell elapsed. Only `Yield` commits the flag; a suppressed
-            // `ShedCache` or `Resume` has nothing to roll back.
-            if decision == Decision::Yield {
-                self.hysteresis.note_yield_declined();
-            }
             return None;
         }
         match decision {
@@ -10422,12 +10398,9 @@ the original is frozen and listed in /tree"
             }
             Decision::Yield => {
                 if self.do_pressure_yield() {
+                    self.hysteresis.commit_yield(now);
                     Some(PRESSURE_YIELDED.to_owned())
                 } else {
-                    // Nothing was freed, so the machine must not believe it is
-                    // yielded: it would hold off every later Critical until a
-                    // full resume dwell had passed.
-                    self.hysteresis.note_yield_declined();
                     None
                 }
             }
@@ -10458,9 +10431,6 @@ the original is frozen and listed in /tree"
         // The user asked to stop between the raise and here: that ends the
         // turn, so leave the session alone and let the abort path run.
         if crate::interrupt::pending() {
-            if self.yield_is_phantom() {
-                self.hysteresis.note_yield_declined();
-            }
             crate::mempressure::clear_cancel();
             return None;
         }
@@ -10469,30 +10439,9 @@ the original is frozen and listed in /tree"
         // the raise was decided before the pass and the guard window may have
         // opened or closed since. The arithmetic lives in `Hysteresis`, never
         // here.
-        if self.pressure_gate().armed() {
-            if self.do_pressure_yield() {
-                line = Some(PRESSURE_YIELDED.to_owned());
-                // The state machine did not make this decision, so tell it — or
-                // it will never emit the matching Resume.
-                self.hysteresis.note_external_yield(Self::pressure_now());
-            } else {
-                // The engine declined. The machine never committed this yield
-                // (it came from the cancel hook, not from `observe`), but a
-                // `Yield` it *did* decide earlier in this same turn boundary
-                // may have left it committed; roll that back so the next
-                // Critical is actionable.
-                self.hysteresis.note_yield_declined();
-            }
-        } else if self.yield_is_phantom() {
-            // Same invariant as `poll_pressure`: yielded state with nothing
-            // freed must be rolled back. This path never commits a yield of its
-            // own (the stop came from the cancel hook), but an `observe` earlier
-            // in this turn boundary may have committed one that was then
-            // suppressed here, and no session was released either way. A live
-            // restore plan means a yield really did happen, and rolling that
-            // back would cost the machine its matching Resume — so it is left
-            // alone.
-            self.hysteresis.note_yield_declined();
+        if self.pressure_gate().armed() && self.do_pressure_yield() {
+            line = Some(PRESSURE_YIELDED.to_owned());
+            self.hysteresis.commit_yield(Self::pressure_now());
         }
         // Free first, clear second. Reversed, a racing turn can start a
         // generation against a session about to be freed underneath it.
@@ -29517,7 +29466,7 @@ mod tests {
         agent.session.push(Message::user("do a thing"));
 
         assert!(agent.do_pressure_yield(), "the scripted engine releases");
-        agent.hysteresis.note_external_yield(Agent::pressure_now());
+        agent.hysteresis.commit_yield(Agent::pressure_now());
         assert!(
             agent.is_pressure_yielded(),
             "precondition: a plan is pinned"
@@ -29562,7 +29511,7 @@ mod tests {
         agent.first_turn_done = true;
         agent.session.push(Message::user("do a thing"));
         assert!(agent.do_pressure_yield());
-        agent.hysteresis.note_external_yield(Agent::pressure_now());
+        agent.hysteresis.commit_yield(Agent::pressure_now());
 
         // Every transcript-identity change funnels through here.
         agent.discard_ladder();

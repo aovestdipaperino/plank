@@ -410,6 +410,20 @@ pub fn visit_map(v: usize) -> (usize, usize) {
     }
 }
 
+/// Execution mode for [`Inkling2Engine::forward_batch_ex`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchMode {
+    /// Batched prefill (B <= 64).
+    Prefill {
+        compute_last_logits: bool,
+        record_taps: bool,
+    },
+    /// Speculative verify (B <= 8): records conv history for exact rollback,
+    /// records all 4 DSpark taps, and computes target greedy predictions for
+    /// every token in the batch.
+    Verify,
+}
+
 impl Inkling2Engine {
     pub fn load(gguf: GgufFile, config: EngineConfig) -> Result<Self, String> {
         let shader_src = include_str!("shaders.metal");
@@ -3107,15 +3121,14 @@ impl Inkling2Engine {
     }
 
     /// Unified batched forward pass used by both Prefill (B <= 64) and Speculative Verify (B <= 8).
-    /// When `is_verify` is true: records conv history for exact rollback, records all 4 DSpark taps,
-    /// and computes target greedy predictions for ALL B tokens!
-    pub fn forward_batch_ex(
-        &mut self,
-        tokens: &[u32],
-        compute_last_logits: bool,
-        record_taps: bool,
-        is_verify: bool,
-    ) -> (Vec<u32>, f64) {
+    pub fn forward_batch_ex(&mut self, tokens: &[u32], mode: BatchMode) -> (Vec<u32>, f64) {
+        let (compute_last_logits, record_taps, is_verify) = match mode {
+            BatchMode::Prefill {
+                compute_last_logits,
+                record_taps,
+            } => (compute_last_logits, record_taps, false),
+            BatchMode::Verify => (false, true, true),
+        };
         let b_usize = tokens.len();
         assert!(b_usize >= 1 && b_usize <= MAX_PREFILL_BATCH);
         assert!(self.pos + b_usize <= self.config.max_ctx);
@@ -4254,7 +4267,13 @@ impl Inkling2Engine {
         while i < prompt_ids.len() {
             let end = (i + chunk).min(prompt_ids.len());
             let is_last = end == prompt_ids.len();
-            let (out, ms) = self.forward_batch_ex(&prompt_ids[i..end], is_last, record_taps, false);
+            let (out, ms) = self.forward_batch_ex(
+                &prompt_ids[i..end],
+                BatchMode::Prefill {
+                    compute_last_logits: is_last,
+                    record_taps,
+                },
+            );
             total_ms += ms;
             if let Some(&t) = out.first() {
                 next_tok = t;
