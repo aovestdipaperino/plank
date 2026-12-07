@@ -22,6 +22,8 @@
 //! model identity.
 
 pub mod args;
+pub mod attn;
+pub mod cache;
 pub mod dense;
 pub mod gdn;
 pub mod hc;
@@ -52,6 +54,8 @@ pub(crate) const LIN_V_DIM: usize = LIN_V_HEADS * LIN_HEAD_DIM;
 pub(crate) const N_HEAD: usize = 16;
 pub(crate) const N_HEAD_KV: usize = 2;
 pub(crate) const HEAD_DIM: usize = 256;
+pub(crate) const N_ROT: usize = 64;
+pub(crate) const ROPE_BASE: f32 = 10_000_000.0;
 pub(crate) const Q_DIM: usize = N_HEAD * HEAD_DIM;
 pub(crate) const KV_DIM: usize = N_HEAD_KV * HEAD_DIM;
 pub(crate) const IDX_HEADS: usize = 4;

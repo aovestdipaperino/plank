@@ -15,6 +15,7 @@
 
 mod qwen4_common;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
@@ -24,14 +25,20 @@ use std::time::Instant;
 use ds4_engine::Error;
 use ds4_engine::gguf::Gguf;
 use ds4_engine::metal::Context;
+use ds4_engine::metal::qwen4::attn::{self, RopeArgs};
+use ds4_engine::metal::qwen4::cache::LayerCache;
 use ds4_engine::metal::qwen4::weights::{Res, ResMixer, Weights};
 use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, gdn, hc, ple, probe};
+use ds4_engine::quant::f16;
+use ds4_engine::qwen4::attn as cpu_attn;
 use ds4_engine::qwen4::gdn as cpu_gdn;
 use ds4_engine::qwen4::hc as cpu_hc;
-use ds4_engine::qwen4::model::{Mixer, Model, TensorRef, WType};
+use ds4_engine::qwen4::model::{AttnWeights, Mixer, Model, TensorRef, WType};
 use ds4_engine::qwen4::ops as cpu_ops;
 use ds4_engine::qwen4::ple as cpu_ple;
 use ds4_engine::qwen4::pool::Pool;
+use ds4_engine::qwen4::rope::{Rope, text_pos3};
+use ds4_engine::qwen4::state::KvF16;
 use qwen4_common::{Rng, fixture, q4k_path, q8_path, seeded, shared_model};
 use serde_json::Value;
 
@@ -845,4 +852,373 @@ fn gdn_matches_the_cpu() {
         };
         check_gdn_case(&c, &scratch, m, w, case);
     }
+}
+
+/// Builds a seeded f16 attention cache of `pos` prior positions in the GPU's
+/// layout, mirroring `qwen4_layer_parity::attn_cache_f16`.
+fn seeded_kv_f16(
+    m: &Model,
+    w: &AttnWeights,
+    pos: usize,
+    hist_seed: u64,
+    hist_scale: f32,
+    pos3: &[[u32; 3]],
+) -> KvF16 {
+    let cfg = m.config();
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let di = cfg.idx_head_dim;
+    let mut r = Rng::new(hist_seed);
+    let k_f32 = r.fill(pos * kv_dim, hist_scale);
+    let v_f32 = r.fill(pos * kv_dim, hist_scale);
+    let idx_k = r.fill(pos * di, hist_scale);
+    let k_norm = m.f32s(&w.idx_k_norm).expect("idx_k_norm");
+    let rope = Rope::from_config(cfg, None);
+    let mut block_k = Vec::with_capacity((pos / 4) * di);
+    for b in 0..pos / 4 {
+        let key = cpu_attn::block_key(
+            &idx_k[b * 4 * di..(b + 1) * 4 * di],
+            &k_norm,
+            pos3[b * 4],
+            &rope,
+            cfg.rms_eps,
+        );
+        block_k.extend(key.iter().map(|&v| f16::from_f32(v)));
+    }
+    KvF16 {
+        k: k_f32.iter().map(|&v| f16::from_f32(v)).collect(),
+        v: v_f32.iter().map(|&v| f16::from_f32(v)).collect(),
+        idx_k,
+        block_k,
+    }
+}
+
+/// Uploads text positions `0..cap` as `uint4` (`[p, p, p, 0]`) into a Metal buffer.
+fn upload_text_pos3(c: &Context, cap: usize) -> ds4_engine::metal::Buffer {
+    let mut data = Vec::with_capacity(cap * 4);
+    for p in 0..cap {
+        let p32 = i32::try_from(p).expect("pos fits i32");
+        data.extend_from_slice(&[p32, p32, p32, 0]);
+    }
+    let buf = c.buffer(cap * 16).expect("pos3 buf");
+    buf.write_i32(0, &data);
+    buf
+}
+
+/// CPU block scores for `pos` over `kv.block_k` (widened), returning
+/// `(cpu_sel, score_512th, score_513th)` when sparse.
+fn cpu_sparse_selection(
+    m: &Model,
+    w: &AttnWeights,
+    kv: &KvF16,
+    pos3: &[[u32; 3]],
+    pos: usize,
+    x: &[f32],
+) -> (Vec<u32>, f32, f32) {
+    let cfg = m.config();
+    let di = cfg.idx_head_dim;
+    let heads = cfg.idx_heads;
+    let rope = Rope::from_config(cfg, None);
+    let idx_q = m.rows(&w.idx_q).expect("idx_q");
+    let qi_raw: Vec<f32> = (0..idx_q.rows).map(|r| idx_q.dot(r, x)).collect();
+    let q_norm = m.f32s(&w.idx_q_norm).expect("idx_q_norm");
+    let keys: Vec<f32> = kv.block_k.iter().map(|&h| f16::to_f32(h)).collect();
+    let sel = cpu_attn::select_from_keys(
+        &qi_raw,
+        &q_norm,
+        &keys,
+        pos3,
+        pos,
+        &rope,
+        cfg.rms_eps,
+        cfg.idx_top_k,
+    );
+    let n_blocks = (pos + 1) / 4;
+    let mut qi = vec![0.0f32; heads * di];
+    for h in 0..heads {
+        let span = h * di..(h + 1) * di;
+        cpu_ops::rms(
+            &mut qi[span.clone()],
+            &qi_raw[span.clone()],
+            Some(&q_norm),
+            cfg.rms_eps,
+        );
+        rope.apply(&mut qi[span], pos3[pos]);
+    }
+    let mut scores = vec![0.0f32; n_blocks];
+    for (b, sc) in scores.iter_mut().enumerate() {
+        let key = &keys[b * di..(b + 1) * di];
+        let mut sum = 0.0f64;
+        for h in 0..heads {
+            let mut dot = 0.0f64;
+            for (&q, &k) in qi[h * di..(h + 1) * di].iter().zip(key) {
+                dot += f64::from(q) * f64::from(k);
+            }
+            if dot > 0.0 {
+                sum += dot;
+            }
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "exact f32 score rounding")]
+        {
+            *sc = sum as f32;
+        }
+    }
+    scores.sort_by(|a, b| b.total_cmp(a));
+    (sel, scores[511], scores[512])
+}
+
+fn widen_f16(vals: &[u16]) -> Vec<f32> {
+    vals.iter().map(|&h| f16::to_f32(h)).collect()
+}
+
+#[expect(clippy::too_many_arguments, reason = "test helper")]
+fn check_sparse_sel(
+    tag: &str,
+    model: &Model,
+    cw: &AttnWeights,
+    ref_kv: &KvF16,
+    host_pos3: &[[u32; 3]],
+    scratch: &Scratch,
+    pos: usize,
+    input: &[f32],
+) -> String {
+    let sparse_pos = (scratch.k_blocks + 1) * 4 - 1;
+    if pos < sparse_pos {
+        return "dense".to_owned();
+    }
+    let n_sel = usize::try_from(scratch.n_sel.read_i32(0, 1)[0]).expect("n_sel");
+    let gpu_sel: BTreeSet<u32> = scratch
+        .sel_tokens
+        .read_i32(0, n_sel)
+        .into_iter()
+        .map(|v| u32::try_from(v).expect("tok >= 0"))
+        .collect();
+    let (cpu_sel_vec, s512, s513) = cpu_sparse_selection(model, cw, ref_kv, host_pos3, pos, input);
+    let cpu_sel: BTreeSet<u32> = cpu_sel_vec.into_iter().collect();
+    let sym_diff = gpu_sel.symmetric_difference(&cpu_sel).count();
+    let gap = s512 - s513;
+    if gap > 1e-4 * s512.abs() {
+        assert_eq!(
+            gpu_sel, cpu_sel,
+            "{tag}: selection differs (sym_diff={sym_diff}, gap={gap:.3e}, s512={s512:.3e})"
+        );
+    }
+    format!("sparse sel sym_diff={sym_diff} gap={gap:.2e}")
+}
+
+/// Checks one single-token attention case against CPU `step_f16`.
+#[expect(clippy::too_many_arguments, reason = "test helper")]
+fn check_attn_case(
+    ctx: &Context,
+    model: &Model,
+    weights: &Weights,
+    il: usize,
+    pos: usize,
+    hist_seed: u64,
+    hist_scale: f32,
+    x_seed: u64,
+    x_scale: f32,
+) {
+    let cfg = model.config();
+    let Mixer::Attn(cw) = &model.layer(il).mixer else {
+        panic!("layer {il} is not attention");
+    };
+    let ResMixer::Attn(gw) = &weights.layers[il].mixer else {
+        panic!("layer {il} is not attention");
+    };
+    let cap = pos + 1;
+    let host_pos3: Vec<[u32; 3]> = (0..=pos)
+        .map(|p| text_pos3(u32::try_from(p).expect("u32")))
+        .collect();
+    let dev_pos3 = upload_text_pos3(ctx, cap);
+    let rope = Rope::from_config(cfg, None);
+    let rope_args = RopeArgs::from_rope(&rope);
+    let mut ref_kv = seeded_kv_f16(model, cw, pos, hist_seed, hist_scale, &host_pos3);
+    let cache = LayerCache::new(ctx, cap).expect("LayerCache");
+    cache.upload(&ref_kv);
+    let scratch = Scratch::new(ctx, 2, cap).expect("Scratch");
+
+    let input = seeded(x_seed, cfg.n_embd, x_scale);
+    scratch.mixed.write_f32(0, &input);
+    let mut batch = ctx.batch().expect("batch");
+    attn::step(
+        &mut batch,
+        &scratch,
+        gw,
+        &cache,
+        dev_pos3.all(),
+        &rope_args,
+        pos,
+        1,
+    )
+    .expect("attn::step");
+    batch.finish().expect("finish");
+
+    let mut cpu_out = vec![0.0f32; cfg.n_embd];
+    cpu_attn::step_f16(
+        model,
+        pool(),
+        cw,
+        cfg,
+        &rope,
+        &mut ref_kv,
+        &host_pos3,
+        &input,
+        &mut cpu_out,
+    )
+    .expect("cpu step_f16");
+
+    let tag = format!("attn layer {il} pos {pos}");
+    let ratio_out = check_close(
+        &format!("{tag} out"),
+        &scratch.blk.read_f32(0, cfg.n_embd),
+        &cpu_out,
+        5e-4,
+    );
+
+    let got_kv = cache.download(pos + 1);
+    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    let di = cfg.idx_head_dim;
+    let kv_span = pos * kv_dim..(pos + 1) * kv_dim;
+    let ratio_key = check_close(
+        &format!("{tag} K"),
+        &widen_f16(&got_kv.k[kv_span.clone()]),
+        &widen_f16(&ref_kv.k[kv_span.clone()]),
+        1e-3,
+    );
+    let ratio_val = check_close(
+        &format!("{tag} V"),
+        &widen_f16(&got_kv.v[kv_span.clone()]),
+        &widen_f16(&ref_kv.v[kv_span]),
+        1e-3,
+    );
+    let ratio_raw_key = check_close(
+        &format!("{tag} ik"),
+        &got_kv.idx_k[pos * di..(pos + 1) * di],
+        &ref_kv.idx_k[pos * di..(pos + 1) * di],
+        3e-5,
+    );
+    let ratio_blk_key = if (pos + 1).is_multiple_of(4) {
+        let blk_span = (pos / 4) * di..(pos / 4 + 1) * di;
+        check_close(
+            &format!("{tag} block_k"),
+            &widen_f16(&got_kv.block_k[blk_span.clone()]),
+            &widen_f16(&ref_kv.block_k[blk_span]),
+            1e-3,
+        )
+    } else {
+        0.0
+    };
+
+    let sel_note = check_sparse_sel(&tag, model, cw, &ref_kv, &host_pos3, &scratch, pos, &input);
+    println!(
+        "{tag}: out={ratio_out:.4} (5e-4), K={ratio_key:.4} V={ratio_val:.4} \
+         bk={ratio_blk_key:.4} (1e-3), ik={ratio_raw_key:.4} (3e-5), {sel_note}"
+    );
+}
+
+/// `attn::step` matches CPU `attn::step_f16` over all M2 `attn` cases (layers
+/// 3 and 39 at positions 0, 5, 2050, 2051, 2054), extended positions 4095,
+/// 8191, and 16387 (exercising `kernel_qwen4_idx_select_pre` at `n_blocks` =
+/// 4097 > 8 * 512), and T = 2 at (2050, 2051) straddling the dense/sparse
+/// split in one call.
+#[test]
+fn attention_matches_the_cpu() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    for case in layers_fixture()["attn"].as_array().expect("attn cases") {
+        check_attn_case(
+            &c,
+            m,
+            w,
+            usize_of(&case["layer"]),
+            usize_of(&case["pos"]),
+            u64_of(&case["hist_seed"]),
+            f32_of(&case["hist_scale"]),
+            u64_of(&case["x_seed"]),
+            f32_of(&case["x_scale"]),
+        );
+    }
+    for pos in [4095usize, 8191, 16387] {
+        check_attn_case(&c, m, w, 3, pos, 8100, 0.5, 8200 + pos as u64, 1.0);
+    }
+
+    // T = 2 straddling the dense/sparse boundary at positions (2050, 2051).
+    let cfg = m.config();
+    let il = 3usize;
+    let Mixer::Attn(cw) = &m.layer(il).mixer else {
+        panic!("layer 3 is not attention");
+    };
+    let ResMixer::Attn(gw) = &w.layers[il].mixer else {
+        panic!("layer 3 is not attention");
+    };
+    let pos0 = 2050usize;
+    let cap = pos0 + 2;
+    let host_pos3: Vec<[u32; 3]> = (0..cap)
+        .map(|p| text_pos3(u32::try_from(p).expect("u32")))
+        .collect();
+    let dev_pos3 = upload_text_pos3(&c, cap);
+    let rope = Rope::from_config(cfg, None);
+    let rope_args = RopeArgs::from_rope(&rope);
+    let mut kv_cpu = seeded_kv_f16(m, cw, pos0, 8300, 0.5, &host_pos3);
+    let cache = LayerCache::new(&c, cap).expect("LayerCache");
+    cache.upload(&kv_cpu);
+    let scratch = Scratch::new(&c, 2, cap).expect("Scratch");
+
+    let x0 = seeded(8301, cfg.n_embd, 1.0);
+    let x1 = seeded(8302, cfg.n_embd, 1.0);
+    let mut x_both = x0.clone();
+    x_both.extend_from_slice(&x1);
+    scratch.mixed.write_f32(0, &x_both);
+    let mut batch = c.batch().expect("batch");
+    attn::step(
+        &mut batch,
+        &scratch,
+        gw,
+        &cache,
+        dev_pos3.all(),
+        &rope_args,
+        pos0,
+        2,
+    )
+    .expect("attn::step T=2");
+    batch.finish().expect("finish");
+
+    let mut out0 = vec![0.0f32; cfg.n_embd];
+    let mut out1 = vec![0.0f32; cfg.n_embd];
+    cpu_attn::step_f16(
+        m,
+        pool(),
+        cw,
+        cfg,
+        &rope,
+        &mut kv_cpu,
+        &host_pos3,
+        &x0,
+        &mut out0,
+    )
+    .expect("cpu 2050");
+    cpu_attn::step_f16(
+        m,
+        pool(),
+        cw,
+        cfg,
+        &rope,
+        &mut kv_cpu,
+        &host_pos3,
+        &x1,
+        &mut out1,
+    )
+    .expect("cpu 2051");
+
+    let got = scratch.blk.read_f32(0, 2 * cfg.n_embd);
+    let r0 = check_close("attn T=2 pos 2050 (dense)", &got[..cfg.n_embd], &out0, 5e-4);
+    let r1 = check_close(
+        "attn T=2 pos 2051 (sparse)",
+        &got[cfg.n_embd..],
+        &out1,
+        5e-4,
+    );
+    println!("attn T=2 straddle (2050, 2051): dense={r0:.4} sparse={r1:.4} (5e-4)");
 }

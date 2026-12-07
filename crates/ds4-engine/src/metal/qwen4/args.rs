@@ -213,3 +213,119 @@ pub struct GdnFrontArgs {
 // ds4_metal_args_qwen4_gdn_front: 12 uint32_t fields = 48 bytes.
 const _: () = assert!(size_of::<GdnFrontArgs>() == 48);
 pod!(GdnFrontArgs);
+
+/// `ds4_metal_args_qwen4_attn_prep` (`metal/qwen4.metal` line 1246;
+/// `ds4_gpu_qwen4_attn_prep_tensor`, `ds4_metal.m` ~49151).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AttnPrepArgs {
+    pub n_tokens: u32,
+    pub n_head: u32,
+    pub n_head_kv: u32,
+    pub head_dim: u32,
+    pub n_rot: u32,
+    pub n_idx_head: u32,
+    pub idx_dim: u32,
+    pub pos0: u32,
+    pub cache_cap: u32,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub pad0: u32,
+    pub rope_mscale: f32,
+    pub rope_freq: [f32; 32],
+}
+// ds4_metal_args_qwen4_attn_prep: 13 scalars + 32 floats = 180 bytes.
+const _: () = assert!(size_of::<AttnPrepArgs>() == 180);
+pod!(AttnPrepArgs);
+
+/// `ds4_metal_args_qwen4_idx_block` (`metal/qwen4.metal` line 1448;
+/// `ds4_gpu_qwen4_idx_block_key_tensor`, `ds4_metal.m` ~49194).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IdxBlockKeyArgs {
+    pub block0: u32,
+    pub n_blocks: u32,
+    pub ratio: u32,
+    pub idx_dim: u32,
+    pub n_rot: u32,
+    pub rope_base: f32,
+    pub eps: f32,
+    pub pad0: u32,
+    pub rope_mscale: f32,
+    pub rope_freq: [f32; 32],
+}
+// ds4_metal_args_qwen4_idx_block: 9 scalars + 32 floats = 164 bytes.
+const _: () = assert!(size_of::<IdxBlockKeyArgs>() == 164);
+pod!(IdxBlockKeyArgs);
+
+/// `ds4_metal_args_qwen4_idx_score` (`metal/qwen4.metal` line 1523;
+/// `ds4_gpu_qwen4_idx_score_tensor`, `ds4_metal.m` ~49216).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IdxScoreArgs {
+    pub n_tokens: u32,
+    pub n_blocks: u32,
+    pub n_idx_head: u32,
+    pub idx_dim: u32,
+    pub pos0: u32,
+    pub ratio: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+// ds4_metal_args_qwen4_idx_score: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<IdxScoreArgs>() == 32);
+pod!(IdxScoreArgs);
+
+/// `ds4_metal_args_qwen4_idx_select` (`metal/qwen4.metal` line 1712;
+/// `ds4_gpu_qwen4_idx_select_tensor`, `ds4_metal.m` ~49252).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IdxSelectArgs {
+    pub n_tokens: u32,
+    pub n_blocks: u32,
+    pub top_k: u32,
+    pub pad0: u32,
+}
+// ds4_metal_args_qwen4_idx_select: 4 uint32_t fields = 16 bytes.
+const _: () = assert!(size_of::<IdxSelectArgs>() == 16);
+pod!(IdxSelectArgs);
+
+/// `ds4_metal_args_qwen4_idx_expand` (`metal/qwen4.metal` line 2028;
+/// `ds4_gpu_qwen4_idx_expand_tensor`, `ds4_metal.m` ~49283).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IdxExpandArgs {
+    pub n_tokens: u32,
+    pub n_sel_blocks: u32,
+    pub ratio: u32,
+    pub pos0: u32,
+    pub sel_stride: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_idx_expand: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<IdxExpandArgs>() == 32);
+pod!(IdxExpandArgs);
+
+/// `ds4_metal_args_qwen4_attn_decode` (`metal/qwen4.metal` line 2090;
+/// `ds4_gpu_qwen4_attn_decode_tensor`, `ds4_metal.m` ~49322).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AttnDecodeArgs {
+    pub n_tokens: u32,
+    pub n_head: u32,
+    pub n_head_kv: u32,
+    pub head_dim: u32,
+    pub pos0: u32,
+    pub use_sel: u32,
+    pub sel_stride: u32,
+    pub scale: f32,
+    pub n_splits: u32,
+    pub keys_per_split: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+}
+// ds4_metal_args_qwen4_attn_decode: 12 x 4-byte fields = 48 bytes.
+const _: () = assert!(size_of::<AttnDecodeArgs>() == 48);
+pod!(AttnDecodeArgs);
