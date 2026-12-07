@@ -67,6 +67,15 @@ pub struct ProfileSpec {
     /// disk. Never downloaded and never asked about; `None` when absent or
     /// malformed.
     pub recommended_model: Option<String>,
+    /// `steering`: the named direction (from `~/.plank/models/vectors.json`)
+    /// and scales the run steers with when [`recommended_model`] is the
+    /// engine selected, `{"direction": NAME, "ffn": F, "attn": F}` with `ffn`
+    /// 1.0 and `attn` 0.0 when absent. A `--dir-steering` on the command line
+    /// wins. `None` when absent or malformed, or when no `recommendedModel`
+    /// names the engine it belongs to.
+    ///
+    /// [`recommended_model`]: Self::recommended_model
+    pub steering: Option<crate::steervec::Steering>,
     /// `grids`: MCP server name to WASM frame component id, for servers
     /// allowed to hand table data to a grid component. Empty unless the
     /// manifest declares routes; a malformed entry is dropped with a
@@ -329,6 +338,7 @@ pub fn parse(manifest_text: &str, root: &Path) -> Option<ProfileSpec> {
     let agents_md = bool_field(block, "agentsMd", &mut warnings);
 
     let recommended_model = recommended_model_field(block, &mut warnings);
+    let steering = steering_field(block, recommended_model.is_some(), &mut warnings);
 
     let grids = grids_field(block, &mut warnings);
 
@@ -347,6 +357,7 @@ pub fn parse(manifest_text: &str, root: &Path) -> Option<ProfileSpec> {
         folder_context,
         agents_md,
         recommended_model,
+        steering,
         grids,
         verbs,
         prefix,
@@ -543,6 +554,37 @@ fn recommended_model_field(obj: &Json, warnings: &mut Vec<String>) -> Option<Str
     }
 }
 
+/// `steering`: a direction and its scales (`crate::steervec::parse_steering`),
+/// or `None` with a warning when it is malformed or has no `recommendedModel`
+/// to belong to: a stored direction is tied to one model.
+fn steering_field(
+    obj: &Json,
+    has_model: bool,
+    warnings: &mut Vec<String>,
+) -> Option<crate::steervec::Steering> {
+    let value = obj.get("steering")?;
+    if !has_model {
+        warnings.push(
+            "profile: steering needs a recommendedModel naming the engine it belongs to; \
+             ignoring it"
+                .to_string(),
+        );
+        return None;
+    }
+    let mut text = String::new();
+    json_write(&mut text, value);
+    let parsed = serde_json::from_str::<serde_json::Value>(&text)
+        .map_err(|e| format!("steering: {e}"))
+        .and_then(|v| crate::steervec::parse_steering(&v));
+    match parsed {
+        Ok(st) => Some(st),
+        Err(e) => {
+            warnings.push(format!("profile: {e}; ignoring it"));
+            None
+        }
+    }
+}
+
 /// A boolean profile field: `false` when absent, and `false` with a warning
 /// when it is not a boolean, so a typo never turns a context source on.
 fn bool_field(obj: &Json, key: &str, warnings: &mut Vec<String>) -> bool {
@@ -647,6 +689,7 @@ pub fn install_barebone() {
             folder_context: false,
             agents_md: false,
             recommended_model: None,
+            steering: None,
             grids: BTreeMap::new(),
             verbs: None,
             prefix: None,
@@ -1049,17 +1092,40 @@ mod tests {
         format!(r#"{{"profile":{{"systemPrompt":"p.md",{extra}}}}}"#)
     }
 
-    /// Directional steering ran only on the removed C engine; a profile
-    /// that still declares it loads as if the key were absent.
     #[test]
-    fn a_leftover_steering_block_loads_silently() {
+    fn steering_pairs_a_direction_with_the_recommended_model() {
+        let root = Path::new("/p");
+        let spec = parse(
+            &manifest(
+                r#""recommendedModel":"qwen4fast","steering":{"direction":"abliterated","attn":1,"ffn":0}"#,
+            ),
+            root,
+        )
+        .unwrap();
+        assert!(spec.warnings.is_empty(), "{:?}", spec.warnings);
+        let st = spec.steering.unwrap();
+        assert_eq!(st.direction, "abliterated");
+        assert!((st.attn - 1.0).abs() < f32::EPSILON && st.ffn.abs() < f32::EPSILON);
+        // `ffn` defaults to 1.0.
+        let spec = parse(
+            &manifest(r#""recommendedModel":"qwen4fast","steering":{"direction":"heretic"}"#),
+            root,
+        )
+        .unwrap();
+        assert!((spec.steering.unwrap().ffn - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn steering_without_a_model_or_malformed_warns_and_is_ignored() {
         let root = Path::new("/p");
         for extra in [
-            r#""recommendedModel":"gemma4-e4b","steering":{"direction":"heretic"}"#,
-            r#""steering":"heretic""#,
+            r#""steering":{"direction":"heretic"}"#,
+            r#""recommendedModel":"qwen4fast","steering":{"ffn":2}"#,
+            r#""recommendedModel":"qwen4fast","steering":"heretic""#,
         ] {
             let spec = parse(&manifest(extra), root).unwrap();
-            assert!(spec.warnings.is_empty(), "{extra}: {:?}", spec.warnings);
+            assert_eq!(spec.steering, None, "{extra}");
+            assert_eq!(spec.warnings.len(), 1, "{extra}: {:?}", spec.warnings);
         }
     }
 
@@ -1544,6 +1610,7 @@ mod tests {
             folder_context: false,
             agents_md: false,
             recommended_model: None,
+            steering: None,
             grids: BTreeMap::new(),
             verbs: None,
             prefix: None,

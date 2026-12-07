@@ -374,6 +374,7 @@ fn active_recommendation() -> Option<plank::engines::Recommendation<'static>> {
     Some(plank::engines::Recommendation {
         profile: plank::profile::display_name(),
         engine: active.spec.recommended_model.as_deref()?,
+        steering: active.spec.steering.as_ref(),
     })
 }
 
@@ -691,9 +692,92 @@ fn resolve_selection(
     {
         cfg.model_spec = Some(rec.engine.to_string());
     }
+    apply_profile_steering(cfg, recommended, &sel);
     cfg.model_path = Some(sel.main.clone());
     cfg.selection = Some(sel);
     Ok(catalog)
+}
+
+/// Applies the steering a profile pairs with its `recommendedModel` as if it
+/// had been given on the command line, when that engine is the one selected.
+///
+/// A stored direction belongs to one model, so the pair applies only to the
+/// engine it was written for: a `--model` choosing another engine, or a
+/// recommendation that lost to a missing file, runs unsteered. A
+/// `--dir-steering` the user gave wins outright, scales included. Only the
+/// name is chosen here; [`resolve_steering`] turns it into a vector file once
+/// the final model file is known.
+fn apply_profile_steering(
+    cfg: &mut plank::config::AgentConfig,
+    recommended: Option<plank::engines::Recommendation<'_>>,
+    sel: &plank::engines::Selection,
+) {
+    if cfg.engine.dir_steering.is_some() {
+        return;
+    }
+    let Some(st) = recommended
+        .filter(|rec| sel.id.is_some_and(|id| id.as_str() == rec.engine))
+        .and_then(|rec| rec.steering)
+    else {
+        return;
+    };
+    cfg.engine.dir_steering = Some(st.direction.clone());
+    cfg.engine.dir_steering_ffn = st.ffn;
+    cfg.engine.dir_steering_attn = st.attn;
+    if !cfg.engine.dir_steering_from_explicit {
+        cfg.engine.dir_steering_from_user = st.from_user;
+    }
+}
+
+/// Decodes the chosen steering direction from `<root>/models/vectors.json`
+/// into the vector file the engine loads. It is looked up under the selected
+/// engine's name, then the final model file's name (`steervec::model_keys`),
+/// so a bare path that is no engine still finds vectors stored for its file.
+///
+/// Remote and provider runs load no local model and skip this. A direction
+/// the store does not hold is fatal: the user asked for it by name, and
+/// running unsteered instead would be a silent change of behaviour.
+///
+/// With no direction asked for, the model's first stored direction is loaded
+/// at scale zero, so the first `/steer` retargets it live instead of
+/// restarting to load it (the C binds the vector at open). Zero is no edit
+/// and keys the KV as unsteered, so this changes nothing until `/steer`; a
+/// store that cannot be read just leaves the run unsteered, as before.
+fn resolve_steering(
+    cfg: &mut plank::config::AgentConfig,
+    root: &std::path::Path,
+) -> Result<(), String> {
+    let local = cfg.remote_url.is_none() && cfg.provider.is_none();
+    let (Some(model), true) = (cfg.model_path.clone(), local) else {
+        return Ok(());
+    };
+    let engine = cfg
+        .selection
+        .as_ref()
+        .and_then(|s| s.id)
+        .map(plank::manifest::EngineId::as_str);
+    let keys = plank::steervec::model_keys(engine, &model);
+    let store = plank::steervec::store_path_in(root);
+    let cache = root.join("cache").join("steering");
+    if let Some(name) = cfg.engine.dir_steering.clone() {
+        let file = plank::steervec::materialize_in(&store, &cache, &keys, &name)?;
+        cfg.engine.dir_steering_file = Some(file);
+        return Ok(());
+    }
+    let preload = plank::steervec::directions_in(&store, &keys)
+        .ok()
+        .and_then(|names| names.into_iter().next())
+        .and_then(|name| {
+            let file = plank::steervec::materialize_in(&store, &cache, &keys, &name).ok()?;
+            Some((name, file))
+        });
+    if let Some((name, file)) = preload {
+        cfg.engine.dir_steering = Some(name);
+        cfg.engine.dir_steering_file = Some(file);
+        cfg.engine.dir_steering_ffn = 0.0;
+        cfg.engine.dir_steering_attn = 0.0;
+    }
+    Ok(())
 }
 
 /// Points the selection at the final `model_path`, and gives a `.ggd`
@@ -785,7 +869,10 @@ fn parse_config_in(
             match resolve_selection(&mut cfg, root, recommended)
                 .and_then(|catalog| resolve_model_delta(&mut cfg).map(|()| catalog))
             {
-                Ok(catalog) => finish_selection(&mut cfg, root, &catalog),
+                Ok(catalog) => {
+                    finish_selection(&mut cfg, root, &catalog);
+                    resolve_steering(&mut cfg, root)?;
+                }
                 Err(e) => {
                     if resolution_is_fatal(&cfg) {
                         return Err(e);
@@ -1378,6 +1465,7 @@ fn make_engine(cfg: &AgentConfig, plugins: &plank::plugins::PluginSet) -> Result
             None
         };
         let (local, reopen) = local.map_or((None, None), |(e, r)| (Some(e), r));
+        warn_if_steering_unsupported(cfg, &engine);
         return Ok(Engines {
             main: Box::new(engine),
             local,
@@ -1385,11 +1473,26 @@ fn make_engine(cfg: &AgentConfig, plugins: &plank::plugins::PluginSet) -> Result
         });
     }
     let (main, reopen) = make_local_engine(cfg)?;
+    warn_if_steering_unsupported(cfg, main.as_ref());
     Ok(Engines {
         main,
         local: None,
         reopen,
     })
+}
+
+/// Prints a stderr note when directional steering was requested with a
+/// non-zero scale but the selected engine does not support steering.
+fn warn_if_steering_unsupported(cfg: &AgentConfig, engine: &dyn Engine) {
+    if cfg.engine.dir_steering.is_some()
+        && (cfg.engine.dir_steering_ffn != 0.0 || cfg.engine.dir_steering_attn != 0.0)
+        && !engine.supports_steering()
+    {
+        eprintln!(
+            "plank: {} does not support directional steering; running unsteered",
+            engine.model_name()
+        );
+    }
 }
 
 /// Loads the local ds4 engine. Used both as the main engine and — when a
@@ -1617,7 +1720,8 @@ fn route_native_with(
     }
 }
 
-/// Loads a Qwen4 model on [`plank::qwen4engine::Qwen4Engine`].
+/// Loads a Qwen4 model on [`plank::qwen4engine::Qwen4Engine`], wiring
+/// directional steering from `cfg.engine` when a vector was resolved.
 ///
 /// # Errors
 /// As [`make_native_engine`].
@@ -1627,7 +1731,58 @@ fn make_qwen4_engine(
     sel: &plank::engines::Selection,
     model: std::path::PathBuf,
 ) -> Result<LocalEngine, String> {
-    make_native_engine::<plank::qwen4engine::Qwen4Family>(cfg, sel, model)
+    use plank::qwen4engine::{Qwen4Engine, SteeringInit};
+    plank::download::check_manifest_at_startup(sel);
+    plank::downloader::spawn_watcher();
+    plank::download::ensure_model(sel)?;
+    eprintln!("plank: loading model {}...", model.display());
+    let ctx = if cfg.ctx_size_explicit {
+        cfg.generation.ctx_size
+    } else {
+        0
+    };
+    let backend = cfg.backend;
+    let steering = cfg
+        .engine
+        .dir_steering_file
+        .clone()
+        .map(|file| SteeringInit {
+            file,
+            attn_scale: cfg.engine.dir_steering_attn,
+            ffn_scale: cfg.engine.dir_steering_ffn,
+            from_user: cfg.engine.dir_steering_from_user,
+        });
+    let engine = Qwen4Engine::open_with_steering(&model, ctx, backend, steering.as_ref())
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "plank: model ready: {} ({})",
+        engine.model_name(),
+        engine.device_name()
+    );
+    if let (Some(name), Some(st)) = (cfg.engine.dir_steering.as_deref(), steering.as_ref())
+        && (st.attn_scale != 0.0 || st.ffn_scale != 0.0)
+    {
+        let from = if st.from_user { "user" } else { "all" };
+        eprintln!(
+            "plank: directional steering: {name} (ffn {}, attn {}, from {from})",
+            st.ffn_scale, st.attn_scale
+        );
+    }
+    if ctx == 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let kv_gb = engine.kv_bytes_at_ctx() as f64 / f64::from(1u32 << 30);
+        eprintln!(
+            "plank: context {} tokens ({kv_gb:.1} GB of KV, sized to this machine's RAM up to the model's window; -c to change)",
+            engine.ctx_size()
+        );
+    }
+    let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
+        plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
+        Qwen4Engine::open_with_steering(&model, ctx, backend, steering.as_ref())
+            .map(|e| Box::new(e) as Box<dyn Engine>)
+            .map_err(|e| e.to_string())
+    });
+    Ok((Box::new(engine), Some(reopen)))
 }
 
 /// What a build without the `qwen4` feature says to a Qwen4 model.
@@ -2151,6 +2306,7 @@ mod tests {
         let rec = plank::engines::Recommendation {
             profile: "HAL",
             engine: "qwen",
+            steering: None,
         };
         resolve_selection(&mut cfg, &root, Some(rec)).expect("resolves");
         assert_eq!(cfg.model_spec.as_deref(), Some("qwen"));
@@ -2173,6 +2329,7 @@ mod tests {
         let rec = plank::engines::Recommendation {
             profile: "HAL",
             engine: "qwen",
+            steering: None,
         };
         resolve_selection(&mut cfg, &root, Some(rec)).expect("resolves");
         assert_eq!(cfg.model_spec.as_deref(), Some("ds41"));
@@ -2539,10 +2696,92 @@ mod tests {
         assert!(cfg.selection.is_none());
     }
 
+    #[test]
+    fn a_profile_steers_its_recommended_engine_unless_the_user_already_did() {
+        let root = std::env::temp_dir().join(format!("plank-profile-steer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("models")).unwrap();
+        std::fs::write(root.join("models").join("a.gguf"), b"x").unwrap();
+        std::fs::write(
+            root.join("engines.local.json"),
+            format!(
+                r#"{{"engines":{{"ds4-ab":{{"main":{{"path":"{}"}}}},
+                    "other":{{"main":{{"path":"{}"}}}}}}}}"#,
+                root.join("models").join("a.gguf").display(),
+                root.join("models").join("a.gguf").display(),
+            ),
+        )
+        .unwrap();
+        // [1.0, 0.0] and [0.0, 1.0] as little-endian f32, base64.
+        std::fs::write(
+            root.join("models").join("vectors.json"),
+            r#"[{"model":"ds4-ab","vectors":[
+                {"name":"heretic","value":"AACAPwAAAAA="},
+                {"name":"terse","value":"AAAAAAAAgD8="}]}]"#,
+        )
+        .unwrap();
+        let steering = plank::steervec::parse_steering(&serde_json::json!({
+            "direction": "heretic", "attn": 1, "ffn": 0
+        }))
+        .unwrap();
+        let rec = Some(plank::engines::Recommendation {
+            profile: "3v1l",
+            engine: "ds4-ab",
+            steering: Some(&steering),
+        });
+        let settings = plank::settings::Settings::default();
+        let parse = |extra: &[&str]| {
+            let args: Vec<String> = extra.iter().map(ToString::to_string).collect();
+            parse_config_in(&settings, &args, "plank", &root, rec, false, false)
+        };
+        let file = |cfg: &plank::config::AgentConfig| {
+            std::fs::read(cfg.engine.dir_steering_file.as_ref().expect("resolved")).unwrap()
+        };
+        let cfg = parse(&[]).expect("parses");
+        assert_eq!(cfg.engine.dir_steering.as_deref(), Some("heretic"));
+        assert_eq!(file(&cfg), [0, 0, 0x80, 0x3f, 0, 0, 0, 0]);
+        assert!(
+            cfg.engine
+                .dir_steering_file
+                .as_ref()
+                .unwrap()
+                .starts_with(root.join("cache").join("steering"))
+        );
+        assert!((cfg.engine.dir_steering_attn - 1.0).abs() < f32::EPSILON);
+        assert!(cfg.engine.dir_steering_ffn.abs() < f32::EPSILON);
+        assert!(
+            !cfg.engine.dir_steering_from_user,
+            "an attn edit steers every token"
+        );
+        // A direction named on the command line wins outright, scale included.
+        let cfg = parse(&["--dir-steering", "terse", "--dir-steering-ffn", "2"]).expect("parses");
+        assert_eq!(cfg.engine.dir_steering.as_deref(), Some("terse"));
+        assert_eq!(file(&cfg), [0, 0, 0, 0, 0, 0, 0x80, 0x3f]);
+        assert!((cfg.engine.dir_steering_ffn - 2.0).abs() < f32::EPSILON);
+        // Another engine runs unsteered: the direction belongs to `ds4-ab`.
+        let cfg = parse(&["--model", "other"]).expect("parses");
+        assert_eq!(cfg.engine.dir_steering, None);
+        // A name the store does not hold stops the launch.
+        assert!(parse(&["--dir-steering", "nope"]).is_err());
+        // No profile and no direction asked for: the model's first direction
+        // is loaded at zero, so the first `/steer` is a live change.
+        let args: Vec<String> = ["--model", "ds4-ab"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let cfg =
+            parse_config_in(&settings, &args, "plank", &root, None, false, false).expect("parses");
+        assert_eq!(cfg.engine.dir_steering.as_deref(), Some("heretic"));
+        assert_eq!(file(&cfg), [0, 0, 0x80, 0x3f, 0, 0, 0, 0]);
+        assert!(cfg.engine.dir_steering_ffn == 0.0 && cfg.engine.dir_steering_attn == 0.0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     const HAL: Option<plank::engines::Recommendation<'static>> =
         Some(plank::engines::Recommendation {
             profile: "HAL",
             engine: "qwen",
+            steering: None,
         });
 
     fn settings_model(spec: &str) -> plank::settings::Settings {

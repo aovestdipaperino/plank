@@ -171,6 +171,12 @@ pub fn parse(text: &str, layer: Layer, warn: &mut Vec<String>) -> Result<Catalog
     let mut engines = BTreeMap::new();
     if let Some(list) = obj.get("engines").and_then(serde_json::Value::as_object) {
         for (name, value) in list {
+            if value.get("steering").is_some() {
+                warn.push(format!(
+                    "engines: `{name}`: `steering` moved to profiles; put it in the \
+                     profile that recommends this engine instead"
+                ));
+            }
             match parse_entry(name, value, layer) {
                 Ok(e) => {
                     engines.insert(name.clone(), e);
@@ -594,6 +600,10 @@ pub struct Recommendation<'a> {
     pub profile: &'a str,
     /// The engine name it recommends.
     pub engine: &'a str,
+    /// The steering the profile pairs with that engine, applied only when
+    /// the engine is the one selected (a stored direction belongs to one
+    /// model).
+    pub steering: Option<&'a crate::steervec::Steering>,
 }
 
 /// Resolves the model a run loads when a profile may recommend one, and the
@@ -1111,7 +1121,8 @@ mod tests {
             "steering":{"direction":"heretic","ffn":3}}}}"#;
         let c = parse(text, Layer::Local, &mut w).unwrap();
         assert!(c.get("x").is_some(), "the engine itself still loads");
-        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("moved to profiles"), "{w:?}");
     }
 
     #[test]
@@ -1405,6 +1416,7 @@ mod tests {
     const HAL: Option<Recommendation<'static>> = Some(Recommendation {
         profile: "HAL",
         engine: "qwen",
+        steering: None,
     });
 
     fn compiled() -> Catalog {
@@ -1513,6 +1525,7 @@ mod tests {
         let rec = Some(Recommendation {
             profile: "EAP",
             engine: "mine",
+            steering: None,
         });
         let (s, notes) = choose_with_recommendation_in(&r, &c, None, rec, Choice::Default).unwrap();
         assert_eq!(s.id, Some(crate::manifest::EngineId::DS4VISION));
@@ -1544,6 +1557,7 @@ mod tests {
         let rec = Some(Recommendation {
             profile: "HAL",
             engine: "foo",
+            steering: None,
         });
         let (s, notes) =
             choose_with_recommendation_in(&r, &compiled(), None, rec, Choice::Spec("qwen"))

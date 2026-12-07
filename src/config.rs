@@ -123,6 +123,8 @@ pub struct AgentConfig {
     /// `--sandbox`/`--no-sandbox` override for the bash write sandbox;
     /// `None` defers to sandbox.json (default on).
     pub sandbox_override: Option<bool>,
+    /// Native-engine tuning knobs (MTP, SSD streaming, steering, ...).
+    pub engine: EngineTuning,
     /// `/btw` side-question behavior (mid-generation suspend).
     pub btw: BtwConfig,
     /// Remote plank host from `--remote URL` (flavor a, issue #26); selects
@@ -259,6 +261,48 @@ impl Default for BtwConfig {
 /// client's burst, small enough to evict a stalled one promptly.
 pub const DEFAULT_CONTROL_QUEUE_MAX: usize = 1 << 20; // 1 MiB
 
+/// Directional steering requested for this run (`--dir-steering*`, or a
+/// profile's `steering` block). Zero/`None` values mean no steering; the
+/// whole struct is ignored by an engine that cannot steer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineTuning {
+    /// The named steering direction from `--dir-steering NAME` (or the
+    /// selected engine's `steering.direction`), looked up for the model in
+    /// `~/.plank/models/vectors.json`.
+    pub dir_steering: Option<String>,
+    /// The vector file the engine loads: [`Self::dir_steering`] decoded by
+    /// `steervec::materialize` once the model is known. Never set from the
+    /// command line; `--dir-steering-file` was removed in favour of names.
+    pub dir_steering_file: Option<PathBuf>,
+    /// Attention steering scale from `--dir-steering-attn`.
+    pub dir_steering_attn: f32,
+    /// FFN steering scale from `--dir-steering-ffn`; defaults to 1.0 when a
+    /// steering file is given without an explicit scale, like the C.
+    pub dir_steering_ffn: f32,
+    /// `--dir-steering-from user` (the default): hold the FFN edit at zero
+    /// while the system prompt and session-start context prefill, and switch
+    /// it on for the user's first message onward. False (`all`) steers every
+    /// token. Falls back to `all` when an attention scale is set and the flag
+    /// was not given, since only the FFN edit can be deferred.
+    pub dir_steering_from_user: bool,
+    /// Whether `--dir-steering-from` was given, so an engine entry's own
+    /// `from` does not override the command line.
+    pub dir_steering_from_explicit: bool,
+}
+
+impl Default for EngineTuning {
+    fn default() -> Self {
+        Self {
+            dir_steering: None,
+            dir_steering_file: None,
+            dir_steering_attn: 0.0,
+            dir_steering_ffn: 0.0,
+            dir_steering_from_user: true,
+            dir_steering_from_explicit: false,
+        }
+    }
+}
+
 /// Front end selected by `--ui`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UiMode {
@@ -340,6 +384,7 @@ impl Default for AgentConfig {
             n_threads: 0,
             power_percent: 0,
             sandbox_override: None,
+            engine: EngineTuning::default(),
             btw: BtwConfig::default(),
             remote_url: None,
             remote_token: None,
@@ -479,6 +524,17 @@ Options:
                            with the engine's mtp companion (on by default;
                            defaults --temp to 0 unless --temp is given)
       --mtp-off            disable speculative decoding (target-only decode)
+      --dir-steering NAME           steer along direction NAME, stored for this
+                                    model in ~/.plank/models/vectors.json
+                                    (`pt vectorize -n NAME`); positive scales
+                                    push towards the vector's `to` prompts
+      --dir-steering-ffn F          FFN steering scale (-100..100)
+      --dir-steering-attn F         attention steering scale (-100..100)
+      --dir-steering-from all|user  steer from the user's first message (default):
+                                    the FFN edit is held off while the system
+                                    prompt and session context prefill; or `all`
+                                    to steer every token. `user` needs attn
+                                    scale 0, so a set attn scale implies `all`
       --remote URL         drive a remote `plank serve` host instead of a local
                            engine (https://, or http:// to localhost); token via
                            --remote-token or $PLANK_REMOTE_TOKEN
@@ -956,6 +1012,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         desc: "set the sampling temperature (not while mtp is on)",
     },
     SlashCommand {
+        name: "/steer",
+        args: "[name] [-100..100]",
+        desc: "set the steering scale, or switch to another named direction",
+    },
+    SlashCommand {
         name: "/mc",
         args: "[on|off]",
         desc: "toggle micro-compaction for this session, even mid-turn",
@@ -1151,6 +1212,7 @@ pub fn slash_command_known_with(cmd: &str, easter_eggs: bool) -> bool {
         || slash_command_with_args(cmd, "/debug")
         || slash_command_with_args(cmd, "/mtp")
         || slash_command_with_args(cmd, "/temp")
+        || slash_command_with_args(cmd, "/steer")
         || slash_command_with_args(cmd, "/mc")
         || slash_command_with_args(cmd, "/hints")
         || slash_command_with_args(cmd, "/buddy")
@@ -1222,6 +1284,54 @@ pub fn slash_command_remote_refusal(line: &str) -> Option<&'static str> {
     }
 }
 
+/// Parses one engine-tuning option that takes a value (already extracted as
+/// `v`). `steering_scale_set` tracks explicit steering scales so a steering
+/// direction alone can default the FFN scale to 1.0, like the C.
+fn parse_engine_option(
+    e: &mut EngineTuning,
+    arg: &str,
+    v: &str,
+    steering_scale_set: &mut bool,
+) -> Result<(), String> {
+    match arg {
+        "--dir-steering" => {
+            if v.trim().is_empty() {
+                return Err("--dir-steering needs a direction name".to_string());
+            }
+            e.dir_steering = Some(v.to_string());
+        }
+        "--dir-steering-file" => {
+            return Err(format!(
+                "--dir-steering-file was removed: store the vector by name in {} \
+                 (`pt vectorize <model> --to … --from … -n NAME`) and pass --dir-steering NAME",
+                crate::steervec::store_path().display()
+            ));
+        }
+        "--dir-steering-ffn" => {
+            e.dir_steering_ffn = parse_float_range(v, arg, -100.0, 100.0)?;
+            *steering_scale_set = true;
+        }
+        "--dir-steering-from" => {
+            e.dir_steering_from_explicit = true;
+            e.dir_steering_from_user = match v {
+                "all" => false,
+                "user" => true,
+                other => {
+                    return Err(format!(
+                        "--dir-steering-from: invalid value {other:?} (all|user)"
+                    ));
+                }
+            };
+        }
+        "--dir-steering-attn" => {
+            e.dir_steering_attn = parse_float_range(v, arg, -100.0, 100.0)?;
+            *steering_scale_set = true;
+        }
+        _ => return Err(format!("unknown option: {arg}")),
+    }
+    Ok(())
+}
+
 /// Parses command-line arguments (without the program name) into a config.
 ///
 /// # Errors
@@ -1247,6 +1357,9 @@ pub fn parse_options_with(
     args: &[String],
 ) -> Result<AgentConfig, String> {
     let mut c = AgentConfig::from_settings(settings);
+    // Tracks whether a steering scale was given explicitly; a steering file
+    // without one defaults the FFN scale to 1.0, like the C.
+    let mut steering_scale_set = false;
     let mut temp_set = false;
     let mut hooks_set = false;
     let mut tools_set = false;
@@ -1482,6 +1595,18 @@ pub fn parse_options_with(
             "--qwen" => return Err("`--qwen` was retired; use `--model qwen`".to_string()),
             "--mtp" => c.generation.mtp = true,
             "--mtp-off" => c.generation.mtp = false,
+            "--dir-steering"
+            | "--dir-steering-file"
+            | "--dir-steering-ffn"
+            | "--dir-steering-from"
+            | "--dir-steering-attn" => {
+                parse_engine_option(
+                    &mut c.engine,
+                    arg,
+                    need_arg(&mut i)?,
+                    &mut steering_scale_set,
+                )?;
+            }
             a if a.starts_with("--model:") => {
                 let name = &a["--model:".len()..];
                 if name.is_empty() {
@@ -1506,7 +1631,7 @@ pub fn parse_options_with(
     if c.barebone && c.profile.is_some() {
         return Err("--barebone cannot be combined with --profile".to_string());
     }
-    finalize(&mut c, temp_set)?;
+    finalize(&mut c, steering_scale_set, temp_set)?;
     Ok(c)
 }
 
@@ -1538,9 +1663,23 @@ pub fn temperature_without_speculation(
     GenerationOptions::default().temperature
 }
 
-/// Post-parse fixups: the `--mtp` temperature default and `--remote`
-/// validation.
-fn finalize(c: &mut AgentConfig, temp_set: bool) -> Result<(), String> {
+/// Post-parse fixups: the steering-scale default, the `--mtp` temperature
+/// default, and `--remote` validation.
+fn finalize(c: &mut AgentConfig, steering_scale_set: bool, temp_set: bool) -> Result<(), String> {
+    if c.engine.dir_steering.is_some() && !steering_scale_set {
+        c.engine.dir_steering_ffn = 1.0;
+    }
+    // Only the FFN scale can be retargeted on a live session, so a deferred
+    // start cannot carry an attention edit along with it.
+    if c.engine.dir_steering_from_user && c.engine.dir_steering_attn != 0.0 {
+        if c.engine.dir_steering_from_explicit {
+            return Err(
+                "--dir-steering-from user defers only the FFN edit; set --dir-steering-attn 0"
+                    .to_string(),
+            );
+        }
+        c.engine.dir_steering_from_user = false;
+    }
     // Speculative decoding only engages at temperature 0 (see
     // `nativeengine`'s draft gate), so DSpark defaults the temperature to 0. Done here rather
     // than at the flag because `--temp` may follow it; an explicit `--temp` in
@@ -2230,6 +2369,36 @@ mod tests {
     }
 
     #[test]
+    fn dir_steering_from_selects_when_the_edit_starts() {
+        // Deferred start is the default.
+        assert!(
+            parse_options(&args(&[]))
+                .unwrap()
+                .engine
+                .dir_steering_from_user
+        );
+        let c = parse_options(&args(&["--dir-steering-from", "user"])).unwrap();
+        assert!(c.engine.dir_steering_from_user);
+        let c = parse_options(&args(&["--dir-steering-from", "all"])).unwrap();
+        assert!(!c.engine.dir_steering_from_user);
+        let err = parse_options(&args(&["--dir-steering-from", "later"])).unwrap_err();
+        assert!(err.contains("all|user"), "{err}");
+        // A deferred start has no way to defer an attention edit.
+        let err = parse_options(&args(&[
+            "--dir-steering-from",
+            "user",
+            "--dir-steering-attn",
+            "2",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--dir-steering-attn 0"), "{err}");
+        // Without the flag, an attention scale quietly keeps the old
+        // steer-everything behaviour instead of failing existing command lines.
+        let c = parse_options(&args(&["--dir-steering-attn", "2"])).unwrap();
+        assert!(!c.engine.dir_steering_from_user);
+    }
+
+    #[test]
     fn hooks_flag_toggles_hook_loading() {
         assert!(parse_options(&args(&[])).unwrap().hooks);
         assert!(!parse_options(&args(&["--hooks", "off"])).unwrap().hooks);
@@ -2508,7 +2677,13 @@ mod tests {
         assert!(err.contains("unknown option: x.gguf"), "{err}");
     }
 
-    /// The C engine's tuning and steering flags went with it. They are refused as unknown
+    #[test]
+    fn engine_tuning_defaults_to_no_steering() {
+        let c = parse_options(&[]).unwrap();
+        assert_eq!(c.engine, EngineTuning::default());
+    }
+
+    /// The C engine's tuning flags went with it. They are refused as unknown
     /// rather than accepted and ignored, so a script that still passes one
     /// learns that it no longer does anything.
     #[test]
@@ -2528,11 +2703,6 @@ mod tests {
             "--simulate-used-memory",
             "--gpu-vram",
             "--gpu-devices",
-            "--dir-steering",
-            "--dir-steering-file",
-            "--dir-steering-ffn",
-            "--dir-steering-attn",
-            "--dir-steering-from",
         ] {
             let err = parse_options(&args(&[flag, "1"])).unwrap_err();
             assert_eq!(err, format!("unknown option: {flag}"));
@@ -2551,6 +2721,34 @@ mod tests {
         }
         let err = parse_options(&args(&["--backend", "tpu"])).unwrap_err();
         assert!(err.contains("invalid backend: tpu"));
+    }
+
+    #[test]
+    fn steering_direction_defaults_ffn_scale() {
+        let c = parse_options(&args(&["--dir-steering", "heretic"])).unwrap();
+        assert_eq!(c.engine.dir_steering.as_deref(), Some("heretic"));
+        assert_eq!(c.engine.dir_steering_file, None, "resolved later, by name");
+        assert!((c.engine.dir_steering_ffn - 1.0).abs() < 1e-6);
+        assert!((c.engine.dir_steering_attn - 0.0).abs() < 1e-6);
+        // An explicit scale suppresses the 1.0 default.
+        let c = parse_options(&args(&[
+            "--dir-steering",
+            "heretic",
+            "--dir-steering-attn",
+            "0.5",
+        ]))
+        .unwrap();
+        assert!((c.engine.dir_steering_ffn - 0.0).abs() < 1e-6);
+        assert!((c.engine.dir_steering_attn - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_steering_file_flag_is_gone_and_says_what_replaced_it() {
+        let err = parse_options(&args(&["--dir-steering-file", "v.f32"])).unwrap_err();
+        assert!(err.contains("--dir-steering NAME"), "{err}");
+        assert!(err.contains("vectors.json"), "{err}");
+        let err = parse_options(&args(&["--dir-steering", " "])).unwrap_err();
+        assert!(err.contains("direction name"), "{err}");
     }
 
     #[test]
