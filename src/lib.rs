@@ -99,8 +99,13 @@ pub mod mempressure;
 pub mod miniedit;
 pub mod names;
 /// A native-Rust model behind [`engine::Engine`], generic over its family
-/// (Gemma, Flint and Inkling): the transcript reconcile, the KV and the warm walk.
-#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+/// (Gemma, Flint, Inkling and Qwen4): the transcript reconcile, the KV and the warm walk.
+#[cfg(any(
+    feature = "gemma",
+    feature = "flint",
+    feature = "inkling",
+    feature = "qwen4"
+))]
 pub mod nativeengine;
 pub mod notify;
 #[cfg(feature = "use_obscura")]
@@ -113,6 +118,10 @@ pub mod profile;
 pub mod profileedit;
 pub mod profiles;
 pub mod provenance;
+/// Qwen4-35B-A3B behind [`engine::Engine`], over `crates/ds4-engine`'s `qwen4`
+/// module (Metal on macOS, CPU elsewhere). On by default.
+#[cfg(feature = "qwen4")]
+pub mod qwen4engine;
 pub mod remote;
 pub use trace_stream::render;
 pub mod filehistory;

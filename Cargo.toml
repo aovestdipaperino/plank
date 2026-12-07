@@ -33,7 +33,7 @@ rust-version = "1.93"
 exclude = ["assets/*", "refs/obscura/*", "refs/edit/*", "*.gguf", "ds4flash.gguf", "spike/*", "guests/*"]
 
 [features]
-default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling", "ds4-rust"]
+default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling", "ds4-rust", "qwen4"]
 # Image pasting (pasted clipboard images, image file paths). This was off while
 # the model had no way to act on an image-file reference — the attachment named
 # a path and nothing could read it. The `ocr-mcp` MCP server closes that gap
@@ -97,6 +97,11 @@ inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/cand
 # macOS (`ds4-engine/metal`, which compiles to nothing elsewhere), else on the
 # CPU (`PLANK_DS4_RUST_CPU=1` forces the CPU anywhere).
 ds4-rust = ["dep:ds4-engine", "ds4-engine/metal"]
+# Qwen4-35B-A3B in native Rust (`crates/ds4-engine`'s `qwen4` module): the
+# `Qwen4Engine` behind `NativeEngine`. On by default: runs on Metal on macOS
+# (`ds4-engine/metal`, which compiles to nothing elsewhere) and on the CPU
+# elsewhere (`PLANK_QWEN4_CPU=1` forces the CPU anywhere).
+qwen4 = ["dep:ds4-engine", "ds4-engine/metal", "dep:gemma-engine", "gemma-engine/candle"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
