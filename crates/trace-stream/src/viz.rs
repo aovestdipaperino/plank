@@ -2501,7 +2501,7 @@ mod tests {
         assert_eq!(
             fin.error,
             Some(
-                "<task> is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+                "<task> is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
             )
         );
     }
@@ -3594,7 +3594,7 @@ mod tests {
         let fin = sr.finished();
         assert!(!fin.ended_in_think, "in_think stayed stuck after </think>");
         assert!(
-            sr.sink().visible.contains("[tool call interrupted]"),
+            sr.sink().visible.contains("[invalid tool call:"),
             "{:?}",
             sr.sink()
         );
