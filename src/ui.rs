@@ -26271,11 +26271,11 @@ mod tests {
         ));
         let mut stream = StreamRenderer::new(sink);
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"search\">",
-            "<｜DSML｜parameter name=\"pattern\">**/x.rs a_b `c`</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=search>\n",
+            "<parameter=pattern>\n**/x.rs a_b `c`\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         stream.push(stanza);
         stream.finish();
@@ -28699,8 +28699,8 @@ mod tests {
         );
         // Dialect follows from the name, and the family follows from the
         // dialect; a DSML model must never be labelled qwen.
-        assert!(section.contains("- tool dialect: dsml"), "{section}");
-        assert!(section.contains("- family: ds4"), "{section}");
+        assert!(section.contains("- tool dialect: qwen"), "{section}");
+        assert!(section.contains("- family: qwen"), "{section}");
         // The artifact set line is always present, in one of its two shapes,
         // because "no manifest installed" is itself the answer.
         assert!(section.contains("- artifact set: "), "{section}");
@@ -29999,11 +29999,10 @@ mod tests {
         ScriptedEngine {
             replies: vec![
                 concat!(
-                    "Writing it.\n<\u{ff5c}DSML\u{ff5c}tool_calls>\n",
-                    "<\u{ff5c}DSML\u{ff5c}invoke name=\"write\">\n",
-                    "<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">CUT-PATH.txt",
-                    "</\u{ff5c}DSML\u{ff5c}parameter>\n",
-                    "<\u{ff5c}DSML\u{ff5c}parameter name=\"content\" string=\"true\">half of ",
+                    "Writing it.\n<tool_call>\n",
+                    "<function=write>\n",
+                    "<parameter=path>\nCUT-PATH.txt\n</parameter>\n",
+                    "<parameter=content>\nhalf of ",
                 )
                 .to_string(),
                 "<summary>durable state</summary>".to_string(),
@@ -30084,8 +30083,9 @@ mod tests {
         let t = &agent.session.transcript;
         assert!(t.iter().all(|m| m.text != CUT_TOOL_CALL_NOTICE));
         assert!(
-            t.iter()
-                .any(|m| m.text.contains("incomplete DSML tool call")),
+            t.iter().any(|m| m
+                .text
+                .contains("unterminated <parameter> in Qwen tool call")),
             "{t:?}"
         );
     }
@@ -30477,7 +30477,7 @@ mod tests {
                 // Round 0: a fat reply ending in an invalid stanza, so the
                 // turn continues with a tool-error round.
                 format!(
-                    "{}<\u{ff5c}DSML\u{ff5c}tool_calls><b>",
+                    "{}<tool_call><b>",
                     "x".repeat(4 * usize::try_from(fat).unwrap())
                 ),
                 // The compaction summary the mid-turn pass asks for.
@@ -31562,11 +31562,11 @@ mod tests {
     fn btw_denies_tools() {
         let dir = scratch_dir("btw-tools");
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo nope</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho nope\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![stanza.to_string()],
@@ -31599,11 +31599,11 @@ mod tests {
         let dir = scratch_dir("btw-boundary");
         let stanza = concat!(
             "Working.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hi\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
         let engine = ScriptedEngine {
@@ -31808,17 +31808,17 @@ mod tests {
         let mut agent = test_agent(&dir, engine, &cfg);
 
         let shared = TurnShared::default();
-        shared.push_btw("first".to_owned());
-        shared.push_btw("second".to_owned());
-        shared.push_btw("third".to_owned());
+        shared.push_btw("btw-first".to_owned());
+        shared.push_btw("btw-second".to_owned());
+        shared.push_btw("btw-third".to_owned());
         let (tx, rx) = std::sync::mpsc::channel();
 
         let framed = agent
             .multiplexable_aside(&tx, &shared, "partial reply")
             .expect("a fork-capable engine multiplexes");
-        assert!(framed.contains("first"), "it takes the next question");
+        assert!(framed.contains("btw-first"), "it takes the next question");
         assert!(
-            !framed.contains("second") && !framed.contains("third"),
+            !framed.contains("btw-second") && !framed.contains("btw-third"),
             "the others are not merged into one prompt"
         );
         assert!(
@@ -32142,11 +32142,11 @@ mod tests {
     fn changing_effort_discards_every_kv_rung() {
         let dir = scratch_dir("think-ladder-discard");
         let cfg = test_cfg();
-        let mut agent = test_agent(&dir, v41_engine(), &cfg);
+        let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
         seed_ladder(&mut agent, 3);
 
-        let out = agent.think_command("25", &mut || {});
-        assert!(out.contains("25"), "got: {out}");
+        let out = agent.think_command("low", &mut || {});
+        assert!(out.contains("low"), "got: {out}");
         assert!(
             agent.ladder.rungs().is_empty(),
             "a rung survived a reasoning-level change: {:?}",
@@ -32232,9 +32232,9 @@ mod tests {
         assert_eq!(agent.think, ThinkMode::Max);
         seed_ladder(&mut agent, 3);
 
-        let out = agent.think_command("7", &mut || {});
-        assert!(out.contains('7'), "got: {out}");
-        assert_eq!(agent.think, ThinkMode::Level(7));
+        let out = agent.think_command("low", &mut || {});
+        assert!(out.contains("low"), "got: {out}");
+        assert_eq!(agent.think, ThinkMode::Low);
         assert!(
             agent.ladder.rungs().is_empty(),
             "rungs seeded at a different effort survived the switch",
@@ -32474,34 +32474,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    // `/think N` on V4.1: the level is set, reported, and pushed to the engine,
-    // which is where it becomes `DS4_THINK_LEVEL_BASE + N`.
-    #[test]
-    fn think_command_accepts_a_numeric_level_on_v41() {
-        let dir = scratch_dir("think-level-v41");
-        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let engine = ScriptedEngine {
-            model: Some("DeepSeek V4.1 Flash".to_owned()),
-            think_modes: Some(std::sync::Arc::clone(&seen)),
-            ..ScriptedEngine::default()
-        };
-        let cfg = test_cfg();
-        let mut agent = test_agent(&dir, engine, &cfg);
-
-        let out = agent.think_command("25", &mut || {});
-        assert!(out.contains("25"), "got: {out}");
-        assert_eq!(agent.think, ThinkMode::Level(25));
-        assert_eq!(*seen.lock().unwrap(), vec![ThinkMode::Level(25)]);
-
-        // Zero is `off`, not a level, exactly as the C parses it.
-        let out = agent.think_command("0", &mut || {});
-        assert!(out.contains("off"), "got: {out}");
-        assert_eq!(agent.think, ThinkMode::Off);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    // On anything but V4.1 a numeric effort is refused rather than rounded to
-    // ordinary thinking, and the level is left alone.
+    // A numeric effort is refused rather than rounded to ordinary thinking,
+    // and the level is left alone.
     #[test]
     fn think_command_rejects_a_numeric_level_off_v41() {
         let dir = scratch_dir("think-level-v4");
@@ -33230,11 +33204,11 @@ mod tests {
         agent.session.push(Message::user("hi"));
         agent.session.push(Message::assistant(concat!(
             "<think>I should list the directory",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">echo hello</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hello\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
             "</think>",
         )));
 
@@ -33257,8 +33231,8 @@ mod tests {
             "the thinking text preceding the call should still render: {joined:?}"
         );
         assert!(
-            !joined.contains("DSML"),
-            "the DSML stanza should be parsed away, not leaked verbatim: {joined:?}"
+            !joined.contains("<tool_call>"),
+            "the tool-call stanza should be parsed away, not leaked verbatim: {joined:?}"
         );
         assert!(
             !joined.contains("tool call ignored"),
@@ -36211,10 +36185,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let engine = ScriptedEngine {
             // A legal opener, then a bogus tag the strict parser rejects.
-            replies: vec![
-                "<｜DSML｜tool_calls><b>".to_string(),
-                "Understood.\n".to_string(),
-            ],
+            replies: vec!["<tool_call><b>".to_string(), "Understood.\n".to_string()],
             ..ScriptedEngine::default()
         };
         let mut cfg = crate::config::AgentConfig::default();
@@ -36302,8 +36273,9 @@ mod tests {
         // user, assistant(bad stanza), user(tool error), assistant(final)
         let tool_result = &agent.session.transcript[2].text;
         assert!(
-            tool_result.contains("Tool error: invalid DSML tool call: unexpected DSML tag: <b>\n")
-                && tool_result.contains("DSML syntax reminder:"),
+            tool_result.contains(
+                "Tool error: invalid Qwen tool call: expected <function=...> in Qwen tool call\n"
+            ) && tool_result.contains("Tool-call syntax reminder:"),
             "got: {tool_result}"
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -36327,11 +36299,12 @@ mod tests {
     #[test]
     fn a_completed_stanza_stops_the_pass() {
         const STANZA: &str = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nls\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>\n",
+            "trailing",
         );
         let mut stream = StreamRenderer::new(NullSink);
         let mut guard = crate::insights::RepeatGuard::with_window(REPEAT_LOOP_WINDOW)
@@ -36385,11 +36358,11 @@ mod tests {
         // produces no calls. It must still report *why*, and the reason is
         // placement, not syntax — the markup here is perfectly well formed.
         const BASH_STANZA: &str = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls -la</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nls -la\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let mut stream = StreamRenderer::new(NullSink);
         stream.push(format!("<think>let me look{BASH_STANZA}"));
@@ -36566,11 +36539,11 @@ mod tests {
                 // A call fired mid-thought: no </think> before the stanza.
                 concat!(
                     "<think>I should list the directory",
-                    "<｜DSML｜tool_calls>",
-                    "<｜DSML｜invoke name=\"bash\">",
-                    "<｜DSML｜parameter name=\"command\">echo hello</｜DSML｜parameter｜>",
-                    "</｜DSML｜invoke｜>",
-                    "</｜DSML｜tool_calls｜>",
+                    "<tool_call>\n",
+                    "<function=bash>\n",
+                    "<parameter=command>\necho hello\n</parameter>\n",
+                    "</function>\n",
+                    "</tool_call>",
                 )
                 .to_string(),
                 "Done.\n".to_string(),
@@ -36691,9 +36664,9 @@ mod tests {
             replies: vec![
                 concat!(
                     "<think>let me check",
-                    "<｜DSML｜tool_calls>",
-                    "<｜DSML｜invoke name=\"bash\">",
-                    "<｜DSML｜parameter name=\"command\">echo hi",
+                    "<tool_call>\n",
+                    "<function=bash>\n",
+                    "<parameter=command>\necho hi",
                 )
                 .to_string(),
             ],
@@ -37169,13 +37142,13 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "alpha\nbeta\n").unwrap();
         let cfg = test_cfg();
         let stanza = concat!(
-            "<｜DSML｜tool_calls>\n",
-            "<｜DSML｜invoke name=\"edit\">\n",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">a.txt</｜DSML｜parameter>\n",
-            "<｜DSML｜parameter name=\"old\" string=\"true\">beta</｜DSML｜parameter>\n",
-            "<｜DSML｜parameter name=\"new\" string=\"true\">gamma</｜DSML｜parameter>\n",
-            "</｜DSML｜invoke>\n",
-            "</｜DSML｜tool_calls>\n",
+            "<tool_call>\n",
+            "<function=edit>\n",
+            "<parameter=path>\na.txt\n</parameter>\n",
+            "<parameter=old>\nbeta\n</parameter>\n",
+            "<parameter=new>\ngamma\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>\n",
         );
         let engine = ScriptedEngine {
             replies: vec![stanza.to_string(), "Edited it.\n".to_string()],
@@ -37423,11 +37396,11 @@ mod tests {
         enable_no_progress_guard();
         let cfg = test_cfg();
         let read_call = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"list\">",
-            "<｜DSML｜parameter name=\"path\">.</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=list>\n",
+            "<parameter=path>\n.\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         // Each pass reads, changes nothing, and generates 12 KB doing it, so
         // the third crosses the 32 KiB budget.
@@ -37461,11 +37434,11 @@ mod tests {
         enable_no_progress_guard();
         let cfg = test_cfg();
         let read_call = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"list\">",
-            "<｜DSML｜parameter name=\"path\">.</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=list>\n",
+            "<parameter=path>\n.\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let pass = format!("{}{read_call}", "x".repeat(12 * 1024));
         let engine = ScriptedEngine {
@@ -37511,11 +37484,11 @@ mod tests {
         let cfg = test_cfg();
         std::fs::write(dir.join("target.rs"), "present\n").unwrap();
         let edit_call = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"edit\">",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">target.rs</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=edit>\n",
+            "<parameter=path>\ntarget.rs\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let pass = format!("{}{edit_call}", "x".repeat(12 * 1024));
         let engine = ScriptedEngine {
@@ -37552,11 +37525,11 @@ mod tests {
         enable_no_progress_guard();
         let cfg = test_cfg();
         let bash_call = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">printf checked</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nprintf checked\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let pass = format!("{}{bash_call}", "x".repeat(12 * 1024));
         let engine = ScriptedEngine {
@@ -37595,11 +37568,11 @@ mod tests {
         // Appends, so each round grows the file: the digest moves on every
         // pass without depending on filesystem timestamp resolution.
         let bash_call = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">printf x >> grew.txt</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nprintf x >> grew.txt\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let pass = format!("{}{bash_call}", "x".repeat(12 * 1024));
         let engine = ScriptedEngine {
@@ -37630,12 +37603,12 @@ mod tests {
         let write_call = |i: usize| {
             format!(
                 concat!(
-                    "<｜DSML｜tool_calls>",
-                    "<｜DSML｜invoke name=\"write\">",
-                    "<｜DSML｜parameter name=\"path\">out{}.txt</｜DSML｜parameter>",
-                    "<｜DSML｜parameter name=\"content\">hi</｜DSML｜parameter>",
-                    "</｜DSML｜invoke>",
-                    "</｜DSML｜tool_calls>",
+                    "<tool_call>\n",
+                    "<function=write>\n",
+                    "<parameter=path>\nout{}.txt\n</parameter>\n",
+                    "<parameter=content>\nhi\n</parameter>\n",
+                    "</function>\n",
+                    "</tool_call>",
                 ),
                 i
             )
@@ -37710,7 +37683,7 @@ mod tests {
         // reach the loop guard, so nothing bounded them.
         let dir = scratch_dir("failed-pass-streak");
         let cfg = test_cfg();
-        let bad = "</think>\n\n<｜DSML｜tool_calls>\n<｜DSML｜invoke>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>".to_string();
+        let bad = "</think>\n\n<tool_call>\n<function=>\n</function>\n</tool_call>".to_string();
         let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
         let engine = ScriptedEngine {
             replies: vec![bad; 8],
@@ -39108,11 +39081,11 @@ or the user's next message aborts before its first token"
         let reply = concat!(
             "GOAL_VERDICT: ATTAINED\n",
             "GOAL_REASON: let me just check\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hi\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let mut agent = test_agent(
             &dir,
@@ -39357,11 +39330,11 @@ or the user's next message aborts before its first token"
             format!(
                 concat!(
                     "Still working.\n",
-                    "<｜DSML｜tool_calls>",
-                    "<｜DSML｜invoke name=\"bash\">",
-                    "<｜DSML｜parameter name=\"command\" string=\"true\">echo {}</｜DSML｜parameter｜>",
-                    "</｜DSML｜invoke｜>",
-                    "</｜DSML｜tool_calls｜>",
+                    "<tool_call>\n",
+                    "<function=bash>\n",
+                    "<parameter=command>\necho {}\n</parameter>\n",
+                    "</function>\n",
+                    "</tool_call>",
                 ),
                 i
             )
@@ -39391,11 +39364,11 @@ or the user's next message aborts before its first token"
         let cfg = test_cfg();
         let stanza = concat!(
             "Still working.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hi\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let mut agent = test_agent(
             &dir,
@@ -39639,20 +39612,20 @@ or the user's next message aborts before its first token"
         // Main turn delegates via the `agent` tool.
         let delegate = concat!(
             "Delegating.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"agent\">",
-            "<｜DSML｜parameter name=\"task\" string=\"true\">count the tests</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=agent>\n",
+            "<parameter=task>\ncount the tests\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         // The sub-agent runs a bash tool, then reports.
         let sub_tool = concat!(
             "Counting.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo 42</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho 42\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![
@@ -39806,11 +39779,11 @@ or the user's next message aborts before its first token"
         std::fs::create_dir_all(&dir).unwrap();
         let stanza = concat!(
             "Counting.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo 42</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho 42\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![stanza.to_string(), "There are 42 tests.\n".to_string()],
@@ -39928,11 +39901,11 @@ or the user's next message aborts before its first token"
         format!(
             concat!(
                 "Updating memory.\n",
-                "<｜DSML｜tool_calls>",
-                "<｜DSML｜invoke name=\"bash\">",
-                "<｜DSML｜parameter name=\"command\" string=\"true\">echo ran > {}</｜DSML｜parameter｜>",
-                "</｜DSML｜invoke｜>",
-                "</｜DSML｜tool_calls｜>",
+                "<tool_call>\n",
+                "<function=bash>\n",
+                "<parameter=command>\necho ran > {}\n</parameter>\n",
+                "</function>\n",
+                "</tool_call>",
             ),
             marker.display()
         )
@@ -40197,7 +40170,10 @@ or the user's next message aborts before its first token"
         assert_eq!(lines.len(), 12, "one progress line per span");
         assert!(text.contains("12 span(s) asked both ways"), "{text}");
         assert!(text.contains("letter bias: +0.200"), "{text}");
-        assert!(text.contains("suggested memory.gateBias.ds4: 20"), "{text}");
+        assert!(
+            text.contains("suggested memory.gateBias.qwen: 20"),
+            "{text}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -40212,7 +40188,7 @@ or the user's next message aborts before its first token"
         let text = agent.gate_calibrate_command("zero", &mut |_| {});
         assert!(text.starts_with("usage:"), "{text}");
         let text = agent.gate_calibrate_command("", &mut |_| {});
-        assert!(text.contains("no saved ds4 sessions"), "{text}");
+        assert!(text.contains("no saved qwen sessions"), "{text}");
         assert!(
             asked.lock().unwrap().is_empty(),
             "nothing asked without spans"
@@ -41223,11 +41199,11 @@ or the user's next message aborts before its first token"
         let dir = scratch_dir("test");
         let stanza = concat!(
             "I'll run a command.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo plank-e2e</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho plank-e2e\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![
@@ -41337,11 +41313,11 @@ or the user's next message aborts before its first token"
         std::fs::create_dir_all(&dir).unwrap();
         let stanza = concat!(
             "Checking.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hi\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![stanza.to_string(), "Done.\n".to_string()],
@@ -41416,11 +41392,11 @@ or the user's next message aborts before its first token"
         crate::settings::set_for_test(settings);
         let stanza = concat!(
             "Checking.\n",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hi\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![stanza.to_string(), "Done.\n".to_string()],
@@ -41486,11 +41462,11 @@ or the user's next message aborts before its first token"
         std::fs::create_dir_all(&dir).unwrap();
         crate::settings::set_for_test(crate::settings::Settings::default());
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">echo hi</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho hi\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         );
         let engine = ScriptedEngine {
             replies: vec![stanza.to_string(), "Done.\n".to_string()],
@@ -42864,9 +42840,9 @@ or the user's next message aborts before its first token"
 
     fn gpu_stanza(command: &str) -> String {
         format!(
-            "Generating.\n<｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">\
-             <｜DSML｜parameter name=\"command\" string=\"true\">{command}</｜DSML｜parameter｜>\
-             </｜DSML｜invoke｜></｜DSML｜tool_calls｜>"
+            "Generating.\n<tool_call>\n<function=bash>\n\
+             <parameter=command>\n{command}\n</parameter>\n\
+             </function>\n</tool_call>"
         )
     }
 

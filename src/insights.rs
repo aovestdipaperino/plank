@@ -292,7 +292,11 @@ fn classify_error(text: &str) -> &'static str {
         "Edit anchor missing"
     } else if t.contains("old text anchor is not unique") {
         "Edit anchor ambiguous"
-    } else if t.contains("invalid dsml tool call") || t.contains("unexpected dsml tag") {
+    } else if t.contains("invalid qwen tool call")
+        || t.contains("invalid gemma tool call")
+        || t.contains("invalid flint tool call")
+        || t.contains("invalid tool call")
+    {
         "Malformed tool call"
     } else if t.contains("unknown tool") || t.contains("missing tool name") {
         "Unknown tool"
@@ -3116,13 +3120,12 @@ mod tests {
     }
 
     fn tool_call(name: &str, args: &[(&str, &str)]) -> String {
-        let mut s = String::from("<｜DSML｜tool_calls>\n");
-        let _ = writeln!(s, "<｜DSML｜invoke name=\"{name}\">");
+        let mut s = String::from("<tool_call>\n");
+        let _ = writeln!(s, "<function={name}>");
         for (k, v) in args {
-            let _ = write!(s, "<｜DSML｜parameter name=\"{k}\" string=\"true\">{v}");
-            s.push_str("</｜DSML｜parameter>\n");
+            let _ = writeln!(s, "<parameter={k}>\n{v}\n</parameter>");
         }
-        s.push_str("</｜DSML｜invoke>\n</｜DSML｜tool_calls>");
+        s.push_str("</function>\n</tool_call>");
         s
     }
 

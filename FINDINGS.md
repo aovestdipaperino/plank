@@ -5033,6 +5033,20 @@ prefill (-18.6% at T=2048, -24.6% at T=6144) and lossless FP32 dense GEMM
 lossless; MTP depth `k=2` regressed -10.30%; blocked conv (`PREFILL_REUSE`) and
 `<8192` `HC_NORM_REUSE` regressed.
 
+### Qwen4 M6 completion (DeepSeek & Qwen3.8 removal, Qwen tool syntax default)
+
+M6 retired `crates/ds4-engine` and `src/ds4rustengine.rs`, removed `ds4vision`,
+`ds41`, and `qwen` (Qwen3.8-Flash-Next) from `engines.json` and `manifest.rs`
+along with `ds4.manifest`, `qwen.manifest`, `src/enginemigrate.rs`, and
+`qwen38-tune/`, and switched the local default to `qwen4fast` in
+`~/.plank/engines.local.json`. `trace-stream` extracted shared `ToolArg` /
+`ToolCall` / `ParseState` into `call.rs`, deleted `dsml.rs`, and made
+`ToolSyntax::Qwen` the default; internal bridges (`remote/provider.rs`, `ui.rs`,
+`export.rs`, `insights.rs`, `tests/provider_mock.rs`) now emit and parse Qwen
+`<tool_call>` XML. Removing the broken `crates/inkling-fast-engine/examples/fanout_bench.rs`
+restored `cargo clippy --workspace --all-targets -- -D warnings` with zero
+exclusions and zero warnings.
+
 
 
 

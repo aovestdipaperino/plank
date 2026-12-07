@@ -2119,9 +2119,9 @@ mod tests {
     /// `.ggd`: the selection must follow the clone and inherit the base
     /// engine's companions without becoming managed.
     #[test]
-    fn a_delta_on_the_managed_v4_base_inherits_its_companions() {
+    fn a_delta_on_a_managed_base_inherits_its_companions() {
         let root = scratch_root("delta-inherit");
-        let base = root.join("ds4vision.gguf");
+        let base = root.join("inkling2-fast.gguf");
         std::fs::write(&base, "m").expect("base");
         let clone = root.join("models/patched/abl.gguf");
         let mut cfg =
@@ -2140,56 +2140,49 @@ mod tests {
         let sel = cfg.selection.as_ref().expect("selection");
         assert_eq!(sel.main, clone);
         assert_eq!(cfg.model_path.as_ref(), Some(&sel.main));
-        assert_eq!(sel.id, Some(plank::manifest::EngineId::QWEN4FAST));
-        assert_eq!(sel.mtp, Some(root.join("ds4vision.mtp.gguf")));
-        assert_eq!(sel.vision, Some(root.join("ds4vision.vision.gguf")));
+        assert_eq!(
+            sel.id,
+            Some(plank::manifest::EngineId::new("inkling2-fast").unwrap())
+        );
+        assert_eq!(sel.mtp, Some(root.join("inkling2-fast.mtp.gguf")));
         assert!(!sel.managed_main);
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Finding 4: when a recommendation wins over `engine.model`, the
-    /// resolved `model_spec` must follow it, so anything that reports the
-    /// model choice (the startup note, the no-engine-build error) names the
-    /// engine that actually loaded rather than replaying the settings value
-    /// it overrode.
     #[test]
     fn a_winning_recommendation_updates_model_spec() {
         let root = scratch_root("rec-model-spec");
-        std::fs::write(root.join("qwen.gguf"), "q").expect("main");
-        std::fs::write(root.join("qwen.vision.gguf"), "v").expect("vision");
+        std::fs::write(root.join("flint.gguf"), "f").expect("main");
         let mut cfg =
             plank::config::AgentConfig::from_settings(&plank::settings::Settings::default());
-        cfg.model_spec = Some("ds41".to_string());
+        cfg.model_spec = Some("gemma4-12b".to_string());
         let rec = plank::engines::Recommendation {
             profile: "HAL",
-            engine: "qwen",
+            engine: "flint",
             steering: None,
         };
         resolve_selection(&mut cfg, &root, Some(rec)).expect("resolves");
-        assert_eq!(cfg.model_spec.as_deref(), Some("qwen"));
+        assert_eq!(cfg.model_spec.as_deref(), Some("flint"));
         assert_eq!(
             cfg.selection.as_ref().and_then(|s| s.id),
-            Some(plank::manifest::EngineId::new("qwen4").unwrap())
+            Some(plank::manifest::EngineId::new("flint").unwrap())
         );
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A recommendation that loses (its file, or a companion, is missing)
-    /// must leave `model_spec` alone: the settings value is still what is
-    /// actually loading.
     #[test]
     fn a_losing_recommendation_leaves_model_spec_alone() {
         let root = scratch_root("rec-model-spec-lose");
         let mut cfg =
             plank::config::AgentConfig::from_settings(&plank::settings::Settings::default());
-        cfg.model_spec = Some("ds41".to_string());
+        cfg.model_spec = Some("gemma4-12b".to_string());
         let rec = plank::engines::Recommendation {
             profile: "HAL",
-            engine: "qwen",
+            engine: "flint",
             steering: None,
         };
         resolve_selection(&mut cfg, &root, Some(rec)).expect("resolves");
-        assert_eq!(cfg.model_spec.as_deref(), Some("ds41"));
+        assert_eq!(cfg.model_spec.as_deref(), Some("gemma4-12b"));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2514,11 +2507,11 @@ mod tests {
         let root = std::env::temp_dir().join(format!("plank-pickresume-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("kvcache")).unwrap();
-        std::fs::write(root.join("kvcache").join("zany-curie.ds4.kv"), "x").unwrap();
+        std::fs::write(root.join("kvcache").join("zany-curie.qwn.kv"), "x").unwrap();
         assert!(resumable_under(
             &root,
             "zany-curie",
-            plank::gguf::ModelFamily::Unknown
+            plank::gguf::ModelFamily::Qwen
         ));
         assert!(!resumable_under(
             &root,
@@ -2629,7 +2622,7 @@ mod tests {
     const HAL: Option<plank::engines::Recommendation<'static>> =
         Some(plank::engines::Recommendation {
             profile: "HAL",
-            engine: "qwen",
+            engine: "flint",
             steering: None,
         });
 
@@ -2673,14 +2666,16 @@ mod tests {
     #[test]
     fn an_installed_recommendation_outranks_engine_model_but_not_the_flag() {
         let root = scratch_root("rec-precedence");
-        std::fs::write(root.join("qwen.gguf"), "q").expect("qwen main");
-        std::fs::write(root.join("qwen.vision.gguf"), "v").expect("qwen vision companion");
-        let settings = settings_model("ds41");
-        assert_eq!(picked(&settings, &[], &root), "qwen");
-        assert_eq!(picked(&settings, &["--model", "ds41"], &root), "ds41");
+        std::fs::write(root.join("flint.gguf"), "f").expect("flint main");
+        let settings = settings_model("gemma4-12b");
+        assert_eq!(picked(&settings, &[], &root), "flint");
         assert_eq!(
-            picked(&settings, &["--model:ds4vision"], &root),
-            "ds4vision"
+            picked(&settings, &["--model", "gemma4-12b"], &root),
+            "gemma4-12b"
+        );
+        assert_eq!(
+            picked(&settings, &["--model:gemma4-e4b"], &root),
+            "gemma4-e4b"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -2688,12 +2683,15 @@ mod tests {
     #[test]
     fn a_recommendation_not_on_disk_leaves_engine_model_in_charge() {
         let root = scratch_root("rec-absent");
-        assert_eq!(picked(&settings_model("ds41"), &[], &root), "ds41");
+        assert_eq!(
+            picked(&settings_model("gemma4-12b"), &[], &root),
+            "gemma4-12b"
+        );
         assert_eq!(
             picked(&plank::settings::Settings::default(), &[], &root),
-            "ds4vision"
+            "gemma4-e4b"
         );
-        assert!(!root.join("qwen.gguf").exists());
+        assert!(!root.join("flint.gguf").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 
