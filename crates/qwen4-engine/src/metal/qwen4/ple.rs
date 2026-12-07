@@ -39,6 +39,21 @@ pub(crate) fn apply_r(
     ple_hist: View<'_>,
     t: usize,
 ) -> Result<()> {
+    apply_r_snap(batch, scratch, weights, residual, ple_hist, None, t)
+}
+
+/// [`apply_r`] with an optional `snap_ple_hist` buffer that captures the PLE
+/// conv history right after token 0 (`snap_tok = 0`) for O(1) speculative
+/// rollback.
+pub(crate) fn apply_r_snap(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    weights: &ResPle,
+    residual: View<'_>,
+    ple_hist: View<'_>,
+    snap_ple_hist: Option<View<'_>>,
+    t: usize,
+) -> Result<()> {
     if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
             "qwen4::ple::apply requires T in 1..={} (got {t})",
@@ -49,6 +64,13 @@ pub(crate) fn apply_r(
     if !ple_hist.holds_f32(hist_rows * HC_DIM) {
         return Err(Error::Format(
             "qwen4 ple::apply: undersized ple_hist".into(),
+        ));
+    }
+    if let Some(snap) = snap_ple_hist
+        && !snap.holds_f32(hist_rows * HC_DIM)
+    {
+        return Err(Error::Format(
+            "qwen4 ple::apply: undersized snap_ple_hist".into(),
         ));
     }
     let weight_f16 = match weights.conv.ty {
@@ -118,15 +140,29 @@ pub(crate) fn apply_r(
         Grid::Groups([t, 1, 1], [256, 1, 1]),
     )?;
 
-    ple_conv(batch, scratch, weights, residual, ple_hist, t32, weight_f16)
+    ple_conv(
+        batch,
+        scratch,
+        weights,
+        residual,
+        ple_hist,
+        snap_ple_hist,
+        t32,
+        weight_f16,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches kernel_qwen4_ple_conv buffer bindings"
+)]
 fn ple_conv(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
     weights: &ResPle,
     residual: View<'_>,
     ple_hist: View<'_>,
+    snap_ple_hist: Option<View<'_>>,
     t32: u32,
     weight_f16: u32,
 ) -> Result<()> {
@@ -137,10 +173,11 @@ fn ple_conv(
             .map_err(|_| Error::Format("ple conv_kernel".into()))?,
         dilation: u32::try_from(PLE_NGRAM).map_err(|_| Error::Format("ple dilation".into()))?,
         weight_f16,
-        snap_tok: u32::MAX,
+        snap_tok: if snap_ple_hist.is_some() { 0 } else { u32::MAX },
         snap2_tok: u32::MAX,
         pad2: 0,
     };
+    let snap_view = snap_ple_hist.unwrap_or(ple_hist);
     batch.dispatch(
         "kernel_qwen4_ple_conv",
         0,
@@ -151,7 +188,7 @@ fn ple_conv(
             .buf(3, scratch.ple_normed.all())
             .buf(4, ple_hist)
             .buf(5, weights.conv.buf.all())
-            .buf(6, ple_hist)
+            .buf(6, snap_view)
             .buf(7, ple_hist),
         Grid::Groups([HC_DIM.div_ceil(256), 1, 1], [256, 1, 1]),
     )

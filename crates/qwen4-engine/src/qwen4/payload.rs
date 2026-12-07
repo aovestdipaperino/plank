@@ -90,9 +90,11 @@ pub fn header(ctx: u32, prefill_cap: u32, rows: u32) -> [u32; PAYLOAD_HEADER_WOR
 }
 
 /// Body bytes after the header, tokens and logits, as the C writes them:
-/// `mtp_rows` (0); per layer 0..41 a GDN layer's state and conv history, or
-/// an attention layer's (the MTP block 40 included, with 0 rows) K f16
-/// `[rows][512]`, V f16 `[rows][512]`, raw keys f32 `[rows][128]`, block
+/// `mtp_rows` (always `0`: MTP is proposal-only, so snapshots omit layer 40's
+/// cache and `restore()` resets MTP state, preserving full compatibility with
+/// M3/M4/M8 snapshot payloads); per layer 0..41 a GDN layer's state and conv
+/// history, or an attention layer's (the MTP block 40 included, with 0 rows)
+/// K f16 `[rows][512]`, V f16 `[rows][512]`, raw keys f32 `[rows][128]`, block
 /// keys f16 `[rows / 4][128]`; the PLE history; 8 previous-token words;
 /// `mrope_delta`; `pos3` `[rows][4]` u32 (the 4th word 0).
 #[must_use]

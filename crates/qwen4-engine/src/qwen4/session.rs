@@ -31,6 +31,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::qwen4::forward::{Forward, NoHooks};
 use crate::qwen4::model::Model;
+use crate::qwen4::mtp;
 use crate::qwen4::payload::{self, PAYLOAD_HEADER_WORDS, PAYLOAD_MAGIC, PAYLOAD_VERSION};
 use crate::qwen4::pool::Pool;
 use crate::qwen4::state::{Recurrent, State};
@@ -128,6 +129,53 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
             "stepper does not support steering".into(),
         ))
     }
+    /// Whether this backend can run MTP speculative verification.
+    fn supports_spec(&self) -> bool {
+        false
+    }
+    /// Runs speculative verification for `token` with up to `max_k` drafted
+    /// tokens; returns `Ok(Some((drafts, targets)))` on success or `Ok(None)`
+    /// to fall back to plain `forward_greedy(token)`.
+    ///
+    /// # Errors
+    /// A backend failure; the state is then undefined until `restore_ckpt`
+    /// or `reset`.
+    fn spec_verify_greedy(
+        &mut self,
+        _token: u32,
+        _max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        Ok(None)
+    }
+    /// Reads back the full `N_VOCAB` logits for verify slot `slot` from the
+    /// active uncommitted verify step (for non-greedy speculative sampling).
+    fn spec_verify_slot_logits(&self, _slot: usize) -> Option<Vec<f32>> {
+        None
+    }
+    /// Commits `accepted` tokens (`1` = draft rejected, `2` = draft accepted)
+    /// from the active verify step, rolling back if `accepted == 1` and
+    /// drafting the next token.
+    ///
+    /// # Errors
+    /// No active verify step, invalid `accepted`, or a backend failure.
+    fn spec_commit(&mut self, _accepted: usize) -> Result<()> {
+        Err(Error::Unsupported(
+            "stepper does not support speculative decoding".into(),
+        ))
+    }
+    /// Drops any pending speculative draft or uncommitted verify state.
+    fn invalidate_spec(&mut self) {}
+}
+
+#[derive(Debug)]
+struct CpuPendingVerify {
+    pos0: usize,
+    draft: u32,
+    targets: [u32; 2],
+    snap_after_row0: Recurrent,
+    r_row0: Vec<f32>,
+    r_row1: Vec<f32>,
+    logits: [Vec<f32>; 2],
 }
 
 /// The CPU backend: M2's forward pass over a session [`State`].
@@ -139,6 +187,9 @@ pub struct CpuStepper {
     cap: usize,
     st: State,
     steering: Option<SteeringConfig>,
+    last_r: Option<Vec<f32>>,
+    pending_draft: Option<(u32, u32)>,
+    active_verify: Option<CpuPendingVerify>,
 }
 
 impl CpuStepper {
@@ -153,6 +204,9 @@ impl CpuStepper {
             cap,
             st,
             steering: None,
+            last_r: None,
+            pending_draft: None,
+            active_verify: None,
         }
     }
 
@@ -195,15 +249,30 @@ impl Stepper for CpuStepper {
 
     fn forward(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
         self.check_room(toks.len())?;
+        self.pending_draft = None;
+        self.active_verify = None;
         let fwd = Forward::new(&self.model, &self.pool, self.yarn_factor)
             .with_steering(self.steering.as_ref());
         let n_vocab = self.model.config().n_vocab;
+        let hc_dim = self.model.config().hc_dim();
+        let capture_r = self.model.has_mtp();
         let mut logits = None;
         for (i, &t) in toks.iter().enumerate() {
-            if want_logits && i + 1 == toks.len() {
-                let mut row = vec![0.0f32; n_vocab];
-                fwd.token_session(&mut self.st, t, Some(&mut row), &mut NoHooks)?;
-                logits = Some(row);
+            let is_last = i + 1 == toks.len();
+            if is_last && (want_logits || capture_r) {
+                let mut row = want_logits.then(|| vec![0.0f32; n_vocab]);
+                let mut r_pre = capture_r.then(|| vec![0.0f32; hc_dim]);
+                fwd.token_session_with_stream(
+                    &mut self.st,
+                    t,
+                    row.as_deref_mut(),
+                    r_pre.as_deref_mut(),
+                    &mut NoHooks,
+                )?;
+                logits = row;
+                if let Some(r) = r_pre {
+                    self.last_r = Some(r);
+                }
             } else {
                 fwd.token_session(&mut self.st, t, None, &mut NoHooks)?;
             }
@@ -229,6 +298,9 @@ impl Stepper for CpuStepper {
             )));
         }
         self.st.rewind_to(c);
+        self.last_r = None;
+        self.pending_draft = None;
+        self.active_verify = None;
         Ok(())
     }
 
@@ -243,6 +315,9 @@ impl Stepper for CpuStepper {
 
     fn reset(&mut self) {
         self.st = State::new(self.model.config());
+        self.last_r = None;
+        self.pending_draft = None;
+        self.active_verify = None;
     }
 
     fn body_bytes(&self, rows: usize) -> usize {
@@ -350,6 +425,9 @@ impl Stepper for CpuStepper {
 
     fn install(&mut self, img: State) {
         self.st = img;
+        self.last_r = None;
+        self.pending_draft = None;
+        self.active_verify = None;
     }
 
     fn steering_variant(&self) -> String {
@@ -385,6 +463,153 @@ impl Stepper for CpuStepper {
             SteeringConfig::from_dirs(dirs, cfg.n_trunk(), cfg.n_embd, digest, attn_scale, ffn)?;
         self.steering = Some(next);
         Ok(())
+    }
+
+    fn supports_spec(&self) -> bool {
+        self.model.has_mtp() && mtp::mtp_enabled_from_env()
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.active_verify = None;
+        if !self.supports_spec() || max_k == 0 || self.st.len() + 2 > self.cap {
+            return Ok(None);
+        }
+        let n_vocab = self.model.config().n_vocab;
+        let hc_dim = self.model.config().hc_dim();
+        let draft_rows = mtp::draft_rows_from_env(n_vocab);
+        let draft = match self.pending_draft.take() {
+            Some((parent, d)) if parent == token => d,
+            _ => {
+                let Some(last_r) = self.last_r.as_deref() else {
+                    return Ok(None);
+                };
+                if self.st.is_empty() {
+                    return Ok(None);
+                }
+                let idx = self.st.len() - 1;
+                let fwd_mtp = Forward::new(&self.model, &self.pool, self.yarn_factor);
+                mtp::mtp_step_session(
+                    &fwd_mtp,
+                    &mut self.st,
+                    last_r,
+                    token,
+                    idx,
+                    mtp::MtpOut::Argmax { draft_rows },
+                )?
+                .expect("MtpOut::Argmax returns token")
+            }
+        };
+
+        let pos0 = self.st.len();
+        let fwd = Forward::new(&self.model, &self.pool, self.yarn_factor)
+            .with_steering(self.steering.as_ref());
+        let mut logits0 = vec![0.0f32; n_vocab];
+        let mut r0 = vec![0.0f32; hc_dim];
+        fwd.token_session_with_stream(
+            &mut self.st,
+            token,
+            Some(&mut logits0),
+            Some(&mut r0),
+            &mut NoHooks,
+        )?;
+        let snap_after_row0 = self.st.recurrent();
+
+        let mut logits1 = vec![0.0f32; n_vocab];
+        let mut r1 = vec![0.0f32; hc_dim];
+        fwd.token_session_with_stream(
+            &mut self.st,
+            draft,
+            Some(&mut logits1),
+            Some(&mut r1),
+            &mut NoHooks,
+        )?;
+        let t0 = argmax(&logits0);
+        let t1 = argmax(&logits1);
+        self.active_verify = Some(CpuPendingVerify {
+            pos0,
+            draft,
+            targets: [t0, t1],
+            snap_after_row0,
+            r_row0: r0,
+            r_row1: r1,
+            logits: [logits0, logits1],
+        });
+        Ok(Some((vec![draft], vec![t0, t1])))
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.active_verify
+            .as_ref()
+            .and_then(|v| v.logits.get(slot).cloned())
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<()> {
+        let v = self
+            .active_verify
+            .take()
+            .ok_or_else(|| Error::Format("qwen4 cpu: spec_commit without active verify".into()))?;
+        let n_vocab = self.model.config().n_vocab;
+        let draft_rows = mtp::draft_rows_from_env(n_vocab);
+        let fwd_mtp = Forward::new(&self.model, &self.pool, self.yarn_factor);
+        match accepted {
+            2 => {
+                if v.pos0 + 2 < self.cap {
+                    mtp::mtp_step_session(
+                        &fwd_mtp,
+                        &mut self.st,
+                        &v.r_row0,
+                        v.draft,
+                        v.pos0,
+                        mtp::MtpOut::None,
+                    )?;
+                    let next_draft = mtp::mtp_step_session(
+                        &fwd_mtp,
+                        &mut self.st,
+                        &v.r_row1,
+                        v.targets[1],
+                        v.pos0 + 1,
+                        mtp::MtpOut::Argmax { draft_rows },
+                    )?
+                    .expect("MtpOut::Argmax returns token");
+                    self.pending_draft = Some((v.targets[1], next_draft));
+                } else {
+                    self.pending_draft = None;
+                }
+                self.last_r = Some(v.r_row1);
+                Ok(())
+            }
+            1 => {
+                self.st.rewind_to(&v.snap_after_row0);
+                if v.pos0 + 1 < self.cap {
+                    let next_draft = mtp::mtp_step_session(
+                        &fwd_mtp,
+                        &mut self.st,
+                        &v.r_row0,
+                        v.targets[0],
+                        v.pos0,
+                        mtp::MtpOut::Argmax { draft_rows },
+                    )?
+                    .expect("MtpOut::Argmax returns token");
+                    self.pending_draft = Some((v.targets[0], next_draft));
+                } else {
+                    self.pending_draft = None;
+                }
+                self.last_r = Some(v.r_row0);
+                Ok(())
+            }
+            _ => Err(Error::Format(format!(
+                "qwen4 cpu: invalid spec_commit accepted={accepted} (expected 1 or 2)"
+            ))),
+        }
+    }
+
+    fn invalidate_spec(&mut self) {
+        self.pending_draft = None;
+        self.active_verify = None;
     }
 }
 
@@ -476,6 +701,7 @@ pub struct Session<S: Stepper> {
     ckpts: Vec<S::Ckpt>,
     logits: Option<Vec<f32>>,
     last_replay: usize,
+    pending_spec: Option<[u32; 2]>,
 }
 
 /// `n` as a span length.
@@ -511,6 +737,7 @@ impl<S: Stepper> Session<S> {
             ckpts: Vec::new(),
             logits: None,
             last_replay: 0,
+            pending_spec: None,
         })
     }
 
@@ -685,6 +912,7 @@ impl<S: Stepper> Session<S> {
         self.spans = spans;
         self.logits = Some(logits);
         self.last_replay = 0;
+        self.pending_spec = None;
         self.ckpts.clear();
         // A failed save only costs replay from zero later.
         if let Ok(c) = self.s.save_ckpt() {
@@ -741,6 +969,8 @@ impl<S: Stepper> Session<S> {
     /// # Errors
     /// A replay failure, after which the session is empty.
     pub fn truncate(&mut self, n: usize) -> Result<usize> {
+        self.pending_spec = None;
+        self.s.invalidate_spec();
         if n >= self.tokens.len() {
             self.last_replay = 0;
             return Ok(self.tokens.len());
@@ -813,6 +1043,7 @@ impl<S: Stepper> Session<S> {
         self.spans.clear();
         self.ckpts.clear();
         self.logits = None;
+        self.pending_spec = None;
     }
 
     fn check_room(&self, n: usize) -> Result<()> {
@@ -874,6 +1105,7 @@ impl<S: Stepper> Session<S> {
             return Ok(self.logits.clone());
         }
         self.check_room(toks.len())?;
+        self.pending_spec = None;
         let old = self.tokens.len();
         let logits = match self.s.forward(toks, true) {
             Ok(l) => l.expect("a prefill asks for logits"),
@@ -895,6 +1127,7 @@ impl<S: Stepper> Session<S> {
     /// If the backend returns no logits.
     pub fn step(&mut self, tok: u32) -> Result<Vec<f32>> {
         self.check_room(1)?;
+        self.pending_spec = None;
         let old = self.tokens.len();
         let logits = match self.s.forward(&[tok], true) {
             Ok(l) => l.expect("a step asks for logits"),
@@ -914,6 +1147,7 @@ impl<S: Stepper> Session<S> {
     /// As [`Self::prefill`].
     pub fn step_greedy(&mut self, tok: u32) -> Result<u32> {
         self.check_room(1)?;
+        self.pending_spec = None;
         let old = self.tokens.len();
         let next = match self.s.forward_greedy(tok) {
             Ok(t) => t,
@@ -924,6 +1158,77 @@ impl<S: Stepper> Session<S> {
             return Err(self.undo(old, e));
         }
         Ok(next)
+    }
+
+    /// Whether this session's backend can run MTP speculative decoding.
+    #[must_use]
+    pub fn supports_spec(&self) -> bool {
+        self.s.supports_spec()
+    }
+
+    /// Runs a depth-1 speculative verify step for `token`. Returns
+    /// `Ok(Some((drafts, targets)))` on success or `Ok(None)` when the caller
+    /// should fall back to [`Self::step_greedy`].
+    ///
+    /// # Errors
+    /// A backend failure, after which the session is rolled back to its prior
+    /// length (or emptied if that also fails).
+    pub fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.pending_spec = None;
+        if !self.s.supports_spec() || max_k == 0 || self.tokens.len() + 2 > self.cfg.ctx {
+            return Ok(None);
+        }
+        let old = self.tokens.len();
+        match self.s.spec_verify_greedy(token, max_k) {
+            Ok(Some((drafts, targets))) => {
+                if let Some(&draft) = drafts.first() {
+                    self.pending_spec = Some([token, draft]);
+                }
+                Ok(Some((drafts, targets)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(self.undo(old, e)),
+        }
+    }
+
+    /// Returns the full `N_VOCAB` logits for verify slot `slot` (`0` or `1`)
+    /// from the active uncommitted verify step.
+    #[must_use]
+    pub fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.s.spec_verify_slot_logits(slot)
+    }
+
+    /// Commits `accepted` tokens (`1` = draft rejected, `2` = draft accepted)
+    /// from the active verify step, updating the transcript, span log, and
+    /// checkpoints.
+    ///
+    /// # Errors
+    /// No active verify step, `accepted` outside `1..=2`, or a backend failure.
+    pub fn spec_commit(&mut self, accepted: usize) -> Result<()> {
+        let Some(toks) = self.pending_spec.take() else {
+            return Err(Error::Format(
+                "qwen4 session: spec_commit without active verify".into(),
+            ));
+        };
+        if !(1..=toks.len()).contains(&accepted) {
+            return Err(Error::Format(format!(
+                "qwen4 session: invalid spec_commit accepted={accepted} (expected 1..={})",
+                toks.len()
+            )));
+        }
+        let old = self.tokens.len();
+        if let Err(e) = self.s.spec_commit(accepted) {
+            return Err(self.undo(old, e));
+        }
+        self.logits = None;
+        if let Err(e) = self.after_span(&toks[..accepted], false) {
+            return Err(self.undo(old, e));
+        }
+        Ok(())
     }
 }
 

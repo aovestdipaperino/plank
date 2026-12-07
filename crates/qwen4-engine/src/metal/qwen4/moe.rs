@@ -1068,11 +1068,36 @@ pub fn argmax(
     logits: View<'_>,
     n_vocab: usize,
 ) -> Result<()> {
+    argmax_to(
+        batch,
+        scratch,
+        logits,
+        scratch.argmax_idx.view(0, 4),
+        n_vocab,
+    )
+}
+
+/// Like [`argmax`], writing the winning `i32` index into `out_idx` (at least
+/// 4 bytes), used for dual-row `Out::VerifyTwo` argmax.
+///
+/// # Errors
+/// `n_vocab == 0`, `n_vocab > i32::MAX`, undersized `logits`, `out_idx`, or
+/// `argmax_tmp`, or a Metal failure.
+pub fn argmax_to(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    logits: View<'_>,
+    out_idx: View<'_>,
+    n_vocab: usize,
+) -> Result<()> {
     if n_vocab == 0 || i32::try_from(n_vocab).is_err() {
         return Err(Error::Format("qwen4 argmax: bad n_vocab".into()));
     }
     if !logits.holds_f32(n_vocab) {
         return Err(Error::Format("qwen4 argmax: undersized logits".into()));
+    }
+    if out_idx.bytes() < 4 {
+        return Err(Error::Format("qwen4 argmax: undersized out_idx".into()));
     }
     let chunks = n_vocab.div_ceil(4096);
     if scratch.argmax_tmp.len() < chunks * 8 {
@@ -1086,7 +1111,7 @@ pub fn argmax(
         .val(0, &args1)
         .buf(1, logits)
         .buf(2, scratch.argmax_tmp.all())
-        .buf(3, scratch.argmax_idx.all());
+        .buf(3, out_idx);
     batch.dispatch(
         "kernel_qwen4_argmax",
         0,
@@ -1101,7 +1126,7 @@ pub fn argmax(
         .val(0, &args2)
         .buf(1, logits)
         .buf(2, scratch.argmax_tmp.all())
-        .buf(3, scratch.argmax_idx.all());
+        .buf(3, out_idx);
     batch.dispatch(
         "kernel_qwen4_argmax",
         0,

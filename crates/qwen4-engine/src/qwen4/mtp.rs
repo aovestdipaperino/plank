@@ -277,6 +277,32 @@ pub const fn resolve_draft_rows(draft_rows: usize, n_vocab: usize) -> usize {
     }
 }
 
+/// Active leading row count for argmax-only MTP drafting, honoring
+/// `PLANK_QWEN4_MTP_DRAFT_ROWS` (default `65_536`; `0` or `>= n_vocab` means
+/// full `n_vocab`).
+#[must_use]
+pub fn draft_rows_from_env(n_vocab: usize) -> usize {
+    let raw = std::env::var("PLANK_QWEN4_MTP_DRAFT_ROWS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MTP_DRAFT_ROWS);
+    resolve_draft_rows(raw, n_vocab)
+}
+
+/// Whether MTP speculative decoding is allowed by `PLANK_QWEN4_MTP` (default
+/// `true`; `"0"`, `"false"`, `"no"`, `"off"` disable it for A/B debugging).
+#[must_use]
+pub fn mtp_enabled_from_env() -> bool {
+    let Ok(val) = std::env::var("PLANK_QWEN4_MTP") else {
+        return true;
+    };
+    let s = val.trim();
+    !(s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+        || s.eq_ignore_ascii_case("off"))
+}
+
 /// Argmax over a non-empty f32 slice, breaking ties to the lowest index.
 ///
 /// # Panics

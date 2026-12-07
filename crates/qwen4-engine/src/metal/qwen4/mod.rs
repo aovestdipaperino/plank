@@ -234,7 +234,7 @@ impl Scratch {
             hc_u: alloc(t * HC_DIM)?,
             hc_lo_act: alloc(t * HC_LOWRANK)?,
             logits: alloc(N_VOCAB)?,
-            argmax_idx: alloc(1)?,
+            argmax_idx: alloc(2)?,
             argmax_tmp: alloc(N_VOCAB.div_ceil(4096) * 2)?,
             bytes: 0,
         };

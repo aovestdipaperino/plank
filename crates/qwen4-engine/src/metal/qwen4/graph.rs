@@ -84,6 +84,11 @@ pub enum Out<'a> {
     /// Run the output head on every token in the batch (`T <= 128`) and copy
     /// all `T * N_VOCAB` logits.
     AllRows(&'a mut [f32]),
+    /// Speculative `T = 2` verify: run the full `N_VOCAB` output head on both
+    /// rows into `all_logits`, run `kernel_qwen4_argmax` on each row, and read
+    /// back only the two 4-byte winning token ids (retaining `all_logits` for
+    /// optional [`Graph::read_verify_slot_logits`]).
+    VerifyTwo(&'a mut [u32; 2]),
 }
 
 /// One session's GPU state and the graph that advances it
@@ -103,6 +108,14 @@ pub struct Graph {
     mtp_scratch: Option<MtpScratch>,
     mtp_cache: Option<LayerCache>,
     mtp_pos: usize,
+    mtp_draft_rows_override: Option<usize>,
+    snap_lin_state: Vec<Option<Buffer>>,
+    snap_lin_hist: Vec<Option<Buffer>>,
+    snap_ple_hist: Option<Buffer>,
+    snap_ple_prev: Vec<u32>,
+    snap_pos: usize,
+    snap_mrope_delta: i32,
+    snap_valid: bool,
     ple_hist: Buffer,
     ple_prev: Vec<u32>,
     pos3: Buffer,
@@ -176,14 +189,33 @@ impl Graph {
         let ple_hist = ctx.buffer((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
         let ple_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
         let pos3 = ctx.buffer_lazy(ctx_cap * 16)?;
-        let (mtp_scratch, mtp_cache) = if w.mtp.is_some() {
-            (
-                Some(MtpScratch::new(&ctx)?),
-                Some(LayerCache::new(&ctx, ctx_cap)?),
-            )
-        } else {
-            (None, None)
-        };
+        let (mtp_scratch, mtp_cache, snap_lin_state, snap_lin_hist, snap_ple_hist) =
+            if w.mtp.is_some() {
+                let mut s_state = Vec::with_capacity(n_trunk);
+                let mut s_hist = Vec::with_capacity(n_trunk);
+                for il in 0..n_trunk {
+                    if cfg.is_linear(il) {
+                        s_state.push(Some(
+                            ctx.buffer_lazy(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM * 4)?,
+                        ));
+                        s_hist.push(Some(ctx.buffer_lazy((LIN_CONV - 1) * LIN_CONV_DIM * 4)?));
+                    } else {
+                        s_state.push(None);
+                        s_hist.push(None);
+                    }
+                }
+                let s_ple = ctx.buffer_lazy((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
+                (
+                    Some(MtpScratch::new(&ctx)?),
+                    Some(LayerCache::new(&ctx, ctx_cap)?),
+                    s_state,
+                    s_hist,
+                    Some(s_ple),
+                )
+            } else {
+                (None, None, Vec::new(), Vec::new(), None)
+            };
+        let snap_ple_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
 
         Ok(Self {
             ctx,
@@ -199,6 +231,14 @@ impl Graph {
             mtp_scratch,
             mtp_cache,
             mtp_pos: 0,
+            mtp_draft_rows_override: None,
+            snap_lin_state,
+            snap_lin_hist,
+            snap_ple_hist,
+            snap_ple_prev,
+            snap_pos: 0,
+            snap_mrope_delta: 0,
+            snap_valid: false,
             ple_hist,
             ple_prev,
             pos3,
@@ -255,6 +295,20 @@ impl Graph {
     #[must_use]
     pub fn mtp_draft_rows() -> usize {
         mtp::draft_rows_from_env()
+    }
+
+    /// Overrides the leading row count used by [`MtpOut::Argmax`] on this
+    /// graph (`Some(0)` or `Some(>= N_VOCAB)` -> full `N_VOCAB`; `None`
+    /// restores `PLANK_QWEN4_MTP_DRAFT_ROWS` / `65_536`).
+    pub fn set_mtp_draft_rows(&mut self, rows: Option<usize>) {
+        self.mtp_draft_rows_override = rows.map(|r| resolve_draft_rows(r, N_VOCAB));
+    }
+
+    /// Effective leading row count used by [`MtpOut::Argmax`] on this graph.
+    #[must_use]
+    pub fn effective_mtp_draft_rows(&self) -> usize {
+        self.mtp_draft_rows_override
+            .unwrap_or_else(Self::mtp_draft_rows)
     }
 
     /// Zeroes layer 40's MTP cache rows `pos..mtp_pos` and clamps `mtp_pos`
@@ -384,6 +438,10 @@ impl Graph {
             cache.zero_rows(0, self.mtp_pos);
         }
         self.mtp_pos = 0;
+        self.snap_valid = false;
+        self.snap_pos = 0;
+        self.snap_mrope_delta = 0;
+        self.snap_ple_prev.fill(self.m.config().ple_eos);
         self.pos = 0;
         self.mrope_delta = 0;
     }
@@ -533,7 +591,7 @@ impl Graph {
         let t1 = (timing > 0).then(Instant::now);
 
         let mut batch = self.ctx.batch()?;
-        let r_alt = self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer)?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer, false)?;
         self.encode_head(&mut batch, t, r_alt, &out)?;
 
         let t2 = (timing > 0).then(Instant::now);
@@ -547,6 +605,7 @@ impl Graph {
 
         self.read_out(t, out)?;
         self.pos += t;
+        self.snap_valid = false;
 
         if timing > 0
             && let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3)
@@ -568,6 +627,137 @@ impl Graph {
             }
         }
 
+        Ok(())
+    }
+
+    /// Speculative `T = 2` verify forward on `[tok0, tok1]`: runs all 40 trunk
+    /// layers while capturing row-0's recurrent state directly into the GPU
+    /// `snap_*` buffers (`snap_tok = 0`), evaluates the full `N_VOCAB` output
+    /// head on both rows into `all_logits`, runs dual-row GPU argmax, and reads
+    /// back only the two winning token ids `[target_0, target_1]`.
+    ///
+    /// On draft rejection, [`Self::swap_restore_snap`] rolls the recurrent
+    /// state back to `pos0 + 1` in O(1) without any GPU copy.
+    ///
+    /// # Errors
+    /// If the model has no MTP block, `cap_tokens < 2`, `pos + 2 > ctx_cap`,
+    /// a token is outside the vocabulary, or Metal or file-read fails.
+    pub fn forward_verify_two(&mut self, toks: [u32; 2]) -> Result<[u32; 2]> {
+        if self.snap_ple_hist.is_none() {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::forward_verify_two: model has no MTP block".into(),
+            ));
+        }
+        let mut targets = [0u32; 2];
+        let out = Out::VerifyTwo(&mut targets);
+        self.validate_forward(&toks, &out)?;
+
+        let pos0 = self.pos;
+        let flush_layer = default_flush_layer(self.w.layers.len(), 2);
+        self.stage_inputs_verify_two(toks)?;
+        self.snap_pos = pos0 + 1;
+        self.snap_mrope_delta = self.mrope_delta;
+
+        let mut batch = self.ctx.batch()?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, 2, false, flush_layer, true)?;
+        self.encode_head(&mut batch, 2, r_alt, &out)?;
+        batch.finish()?;
+
+        self.read_out(2, out)?;
+        self.pos = pos0 + 2;
+        self.snap_valid = true;
+        Ok(targets)
+    }
+
+    /// Reads back the `N_VOCAB` logits for verify row `slot` (`0` or `1`)
+    /// retained in `all_logits` by the most recent [`Self::forward_verify_two`].
+    #[must_use]
+    pub fn read_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        if slot >= 2 || !self.snap_valid {
+            return None;
+        }
+        let buf = self.all_logits.as_ref()?;
+        if buf.len() < 2 * N_VOCAB * 4 {
+            return None;
+        }
+        Some(buf.read_f32(slot * N_VOCAB, N_VOCAB))
+    }
+
+    /// O(1) swap-rollback after a rejected speculative draft: swaps the live
+    /// GDN states/histories and PLE history with the `snap_*` buffers captured
+    /// at `tok == 0` during [`Self::forward_verify_two`], and restores
+    /// `ple_prev`, `pos`, and `mrope_delta`. Zero GPU copies.
+    ///
+    /// # Errors
+    /// If no verify snapshot is currently valid.
+    pub fn swap_restore_snap(&mut self) -> Result<()> {
+        if !self.snap_valid {
+            return Err(Error::Format(
+                "qwen4 Graph::swap_restore_snap: no valid verify snapshot".into(),
+            ));
+        }
+        for (live, snap) in self.lin_state.iter_mut().zip(&mut self.snap_lin_state) {
+            if let (Some(a), Some(b)) = (live, snap) {
+                std::mem::swap(a, b);
+            }
+        }
+        for (live, snap) in self.lin_hist.iter_mut().zip(&mut self.snap_lin_hist) {
+            if let (Some(a), Some(b)) = (live, snap) {
+                std::mem::swap(a, b);
+            }
+        }
+        if let Some(snap_ple) = &mut self.snap_ple_hist {
+            std::mem::swap(&mut self.ple_hist, snap_ple);
+        }
+        self.ple_prev.copy_from_slice(&self.snap_ple_prev);
+        self.pos = self.snap_pos;
+        self.mrope_delta = self.snap_mrope_delta;
+        self.snap_valid = false;
+        Ok(())
+    }
+
+    fn stage_inputs_verify_two(&mut self, toks: [u32; 2]) -> Result<()> {
+        let cfg = self.m.config();
+        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
+        let mut r_host = vec![0.0f32; 2 * HC_DIM];
+        let mut pos3_host = [0i32; 8];
+        for (i, &tok) in toks.iter().enumerate() {
+            let base = i * HC_DIM;
+            self.m.embedding(tok, &mut r_host[base..base + N_EMBD])?;
+            for s in 1..cfg.n_hc {
+                r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
+            }
+            let p = text_pos3(
+                u32::try_from(self.pos + i).map_err(|_| Error::Format("pos fits u32".into()))?,
+            );
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&[
+                p[0].cast_signed(),
+                p[1].cast_signed(),
+                p[2].cast_signed(),
+                0,
+            ]);
+        }
+        self.s.r.write_f32(0, &r_host);
+        self.pos3.write_i32(self.pos * 4, &pos3_host);
+
+        let mut ids = [0u32; 64];
+        debug_assert!(2 * heads <= ids.len());
+        cpu_ple::step_rows(
+            &self.ple_hash,
+            toks[0],
+            &mut self.ple_prev,
+            &mut ids[..heads],
+        );
+        self.snap_ple_prev.copy_from_slice(&self.ple_prev);
+        cpu_ple::step_rows(
+            &self.ple_hash,
+            toks[1],
+            &mut self.ple_prev,
+            &mut ids[heads..2 * heads],
+        );
+        let mut ple_host = vec![0.0f32; 2 * N_EMBD];
+        self.m.ngram_rows(&ids[..2 * heads], &mut ple_host)?;
+        self.s.ple_emb.write_f32(0, &ple_host);
         Ok(())
     }
 
@@ -614,7 +804,7 @@ impl Graph {
         }
         let (head_rows, do_argmax) = match &out {
             MtpOut::None => (0, false),
-            MtpOut::Argmax(_) => (Self::mtp_draft_rows(), true),
+            MtpOut::Argmax(_) => (self.effective_mtp_draft_rows(), true),
             MtpOut::ArgmaxRows(_, r) => (resolve_draft_rows(*r, N_VOCAB), true),
             MtpOut::Last(dst) => {
                 if dst.len() < N_VOCAB {
@@ -733,6 +923,17 @@ impl Graph {
                     }
                 }
             }
+            Out::VerifyTwo(_) => {
+                if t != 2 {
+                    return Err(Error::Unsupported(format!(
+                        "qwen4 Graph::forward Out::VerifyTwo requires T == 2 (got {t})"
+                    )));
+                }
+                let need = 2 * N_VOCAB * 4;
+                if self.all_logits.as_ref().is_none_or(|b| b.len() < need) {
+                    self.all_logits = Some(self.ctx.buffer_lazy(need)?);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -780,6 +981,34 @@ impl Graph {
                     t,
                 )
             }
+            Out::VerifyTwo(_) => {
+                hc::mix(batch, &self.s, &self.w.output_hc, r_buf.all(), 2)?;
+                let logits_buf = self
+                    .all_logits
+                    .as_ref()
+                    .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?;
+                dense::gemv(
+                    batch,
+                    logits_buf.all(),
+                    &self.w.output,
+                    self.s.mixed.all(),
+                    2,
+                )?;
+                moe::argmax_to(
+                    batch,
+                    &self.s,
+                    logits_buf.f32s(0, N_VOCAB),
+                    self.s.argmax_idx.view(0, 4),
+                    N_VOCAB,
+                )?;
+                moe::argmax_to(
+                    batch,
+                    &self.s,
+                    logits_buf.f32s(N_VOCAB, N_VOCAB),
+                    self.s.argmax_idx.view(4, 4),
+                    N_VOCAB,
+                )
+            }
         }
     }
 
@@ -809,6 +1038,14 @@ impl Graph {
                 dst[..t * N_VOCAB].copy_from_slice(&rows);
                 Ok(())
             }
+            Out::VerifyTwo(dst) => {
+                let raw = self.s.argmax_idx.read_i32(0, 2);
+                for (slot, &v) in dst.iter_mut().zip(&raw) {
+                    *slot = u32::try_from(v)
+                        .map_err(|_| Error::Format(format!("qwen4 verify argmax returned {v}")))?;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -819,6 +1056,7 @@ impl Graph {
         t: usize,
         prof_on: bool,
         flush_layer: usize,
+        capture_snap: bool,
     ) -> Result<bool> {
         let mut prof_last = prof_on.then(Instant::now);
         // Never ping-pong R into hc_u when MTP is present so self.s.r always
@@ -828,7 +1066,20 @@ impl Graph {
         for (il, layer) in self.w.layers.iter().enumerate() {
             let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };
             if let Some(ple_w) = &layer.ple {
-                ple::apply_r(batch, &self.s, ple_w, cur_r.all(), self.ple_hist.all(), t)?;
+                let snap_ple = if capture_snap {
+                    self.snap_ple_hist.as_ref().map(Buffer::all)
+                } else {
+                    None
+                };
+                ple::apply_r_snap(
+                    batch,
+                    &self.s,
+                    ple_w,
+                    cur_r.all(),
+                    self.ple_hist.all(),
+                    snap_ple,
+                    t,
+                )?;
             }
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::Ple)?;
@@ -845,7 +1096,15 @@ impl Graph {
                 ResMixer::Gdn(gw) => {
                     let st = self.lin_state[il].as_ref().expect("GDN state");
                     let hi = self.lin_hist[il].as_ref().expect("GDN hist");
-                    gdn::step(batch, &self.s, gw, st.all(), hi.all(), t)?;
+                    let (snap_st, snap_hi) = if capture_snap {
+                        (
+                            self.snap_lin_state[il].as_ref().map(Buffer::all),
+                            self.snap_lin_hist[il].as_ref().map(Buffer::all),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    gdn::step_snap(batch, &self.s, gw, st.all(), hi.all(), snap_st, snap_hi, t)?;
                     Stage::Gdn
                 }
                 ResMixer::Attn(aw) => {
@@ -1020,6 +1279,7 @@ impl Graph {
     pub(crate) fn set_position(&mut self, pos: usize, mrope_delta: i32) {
         self.pos = pos;
         self.mrope_delta = mrope_delta;
+        self.snap_valid = false;
     }
 }
 

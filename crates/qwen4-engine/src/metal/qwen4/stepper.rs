@@ -15,8 +15,10 @@ use std::sync::Arc;
 
 use super::gdn;
 use super::graph::{Graph, Out};
+use super::mtp::MtpOut;
 use super::{LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_VOCAB};
 use crate::metal::Buffer;
+use crate::qwen4::mtp;
 use crate::qwen4::payload;
 use crate::qwen4::session::Stepper;
 use crate::qwen4::state::KvF16;
@@ -51,23 +53,44 @@ pub struct HostImage {
     pos3: Vec<i32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct MetalPendingVerify {
+    pos0: usize,
+    draft: u32,
+    targets: [u32; 2],
+}
+
 /// The Metal backend for M3's [`Session`](crate::qwen4::session::Session).
 #[derive(Debug)]
 pub struct MetalStepper {
     g: Graph,
+    last_r_row: Option<usize>,
+    pending_draft: Option<(u32, u32)>,
+    active_verify: Option<MetalPendingVerify>,
 }
 
 impl MetalStepper {
     /// Wraps an allocated [`Graph`].
     #[must_use]
     pub const fn new(g: Graph) -> Self {
-        Self { g }
+        Self {
+            g,
+            last_r_row: None,
+            pending_draft: None,
+            active_verify: None,
+        }
     }
 
     /// Underlying [`Graph`], for diagnostics and tests.
     #[must_use]
     pub const fn graph(&self) -> &Graph {
         &self.g
+    }
+
+    /// Mutable access to the underlying [`Graph`], for configuring MTP draft
+    /// rows or diagnostics.
+    pub fn graph_mut(&mut self) -> &mut Graph {
+        &mut self.g
     }
 
     /// Downloads rows `0..n` of attention layer `il`'s GPU cache as [`KvF16`].
@@ -108,12 +131,16 @@ impl Stepper for MetalStepper {
         if toks.is_empty() {
             return Ok(None);
         }
+        self.pending_draft = None;
+        self.active_verify = None;
         let chunk_cap = self.g.cap_tokens();
         let mut logits = None;
+        let mut last_chunk_len = 0usize;
         let mut start = 0;
         while start < toks.len() {
             let end = (start + chunk_cap).min(toks.len());
             let chunk = &toks[start..end];
+            last_chunk_len = chunk.len();
             if want_logits && end == toks.len() {
                 let mut row = vec![0.0f32; N_VOCAB];
                 self.g.forward(chunk, Out::Last(&mut row))?;
@@ -123,12 +150,16 @@ impl Stepper for MetalStepper {
             }
             start = end;
         }
+        self.last_r_row = Some(last_chunk_len - 1);
         Ok(logits)
     }
 
     fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
+        self.pending_draft = None;
+        self.active_verify = None;
         let mut next = 0u32;
         self.g.forward(&[tok], Out::Argmax(&mut next))?;
+        self.last_r_row = Some(0);
         Ok(next)
     }
 
@@ -203,6 +234,10 @@ impl Stepper for MetalStepper {
 
         self.g.ple_prev_mut().copy_from_slice(&c.ple_prev);
         self.g.set_position(c.depth, c.mrope_delta);
+        self.g.truncate_mtp(c.depth);
+        self.last_r_row = None;
+        self.pending_draft = None;
+        self.active_verify = None;
         Ok(())
     }
 
@@ -224,6 +259,9 @@ impl Stepper for MetalStepper {
 
     fn reset(&mut self) {
         self.g.reset();
+        self.last_r_row = None;
+        self.pending_draft = None;
+        self.active_verify = None;
     }
 
     fn body_bytes(&self, rows: usize) -> usize {
@@ -389,6 +427,10 @@ impl Stepper for MetalStepper {
             self.g.pos3().write_i32(0, &img.pos3);
         }
         self.g.set_position(img.rows, img.mrope_delta);
+        self.g.truncate_mtp(0);
+        self.last_r_row = None;
+        self.pending_draft = None;
+        self.active_verify = None;
     }
 
     fn steering_variant(&self) -> String {
@@ -405,5 +447,108 @@ impl Stepper for MetalStepper {
 
     fn set_steering_direction(&mut self, dirs: Arc<[f32]>, digest: String, ffn: f32) -> Result<()> {
         self.g.set_steering_direction(&dirs, digest, ffn)
+    }
+
+    fn supports_spec(&self) -> bool {
+        self.g.has_mtp() && mtp::mtp_enabled_from_env()
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.active_verify = None;
+        if !self.supports_spec() || max_k == 0 || self.g.pos() + 2 > self.g.ctx_cap() {
+            return Ok(None);
+        }
+        let draft = match self.pending_draft.take() {
+            Some((parent, d)) if parent == token => d,
+            _ => {
+                let Some(row) = self.last_r_row else {
+                    return Ok(None);
+                };
+                if self.g.pos() == 0 {
+                    return Ok(None);
+                }
+                let idx = self.g.pos() - 1;
+                if idx < self.g.mtp_pos() {
+                    self.g.truncate_mtp(idx);
+                }
+                let mut d = 0u32;
+                self.g
+                    .mtp_steps(row, &[token], idx, MtpOut::Argmax(&mut d))?;
+                d
+            }
+        };
+        let pos0 = self.g.pos();
+        let targets = self.g.forward_verify_two([token, draft])?;
+        self.active_verify = Some(MetalPendingVerify {
+            pos0,
+            draft,
+            targets,
+        });
+        Ok(Some((vec![draft], targets.to_vec())))
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.active_verify
+            .as_ref()
+            .and_then(|_| self.g.read_verify_slot_logits(slot))
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<()> {
+        let v = self.active_verify.take().ok_or_else(|| {
+            Error::Format("qwen4 metal: spec_commit without active verify".into())
+        })?;
+        match accepted {
+            2 => {
+                self.last_r_row = Some(1);
+                if v.pos0 + 2 < self.g.ctx_cap() {
+                    if v.pos0 < self.g.mtp_pos() {
+                        self.g.truncate_mtp(v.pos0);
+                    }
+                    let mut next_draft = 0u32;
+                    self.g.mtp_steps(
+                        0,
+                        &[v.draft, v.targets[1]],
+                        v.pos0,
+                        MtpOut::Argmax(&mut next_draft),
+                    )?;
+                    self.pending_draft = Some((v.targets[1], next_draft));
+                } else {
+                    self.pending_draft = None;
+                }
+                Ok(())
+            }
+            1 => {
+                self.g.swap_restore_snap()?;
+                self.last_r_row = Some(0);
+                if v.pos0 + 1 < self.g.ctx_cap() {
+                    if v.pos0 < self.g.mtp_pos() {
+                        self.g.truncate_mtp(v.pos0);
+                    }
+                    let mut next_draft = 0u32;
+                    self.g.mtp_steps(
+                        0,
+                        &[v.targets[0]],
+                        v.pos0,
+                        MtpOut::Argmax(&mut next_draft),
+                    )?;
+                    self.pending_draft = Some((v.targets[0], next_draft));
+                } else {
+                    self.pending_draft = None;
+                }
+                Ok(())
+            }
+            _ => Err(Error::Format(format!(
+                "qwen4 metal: invalid spec_commit accepted={accepted} (expected 1 or 2)"
+            ))),
+        }
+    }
+
+    fn invalidate_spec(&mut self) {
+        self.pending_draft = None;
+        self.active_verify = None;
     }
 }
