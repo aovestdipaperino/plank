@@ -33069,20 +33069,16 @@ mod tests {
     // A numeric effort is refused rather than rounded to ordinary thinking,
     // and the level is left alone.
     #[test]
-    fn think_command_rejects_a_numeric_level_off_v41() {
-        let dir = scratch_dir("think-level-v4");
-        let engine = ScriptedEngine {
-            model: Some("DeepSeek V4 Flash".to_owned()),
-            ..ScriptedEngine::default()
-        };
+    fn think_command_rejects_a_numeric_level() {
+        let dir = scratch_dir("think-level-numeric");
         let cfg = test_cfg();
-        let mut agent = test_agent(&dir, engine, &cfg);
+        let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
         let out = agent.think_command("25", &mut || {});
-        assert!(out.contains("V4.1"), "got: {out}");
+        assert!(out.contains("not a number"), "got: {out}");
         assert_eq!(agent.think, ThinkMode::Off, "level unchanged");
         // The named levels are unaffected.
         let out = agent.think_command("max", &mut || {});
-        assert!(!out.contains("V4.1"), "got: {out}");
+        assert!(!out.contains("not a number"), "got: {out}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
