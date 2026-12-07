@@ -2624,3 +2624,60 @@ fn moe_chunk_matches_the_cpu() {
 fn moe_chunk_2048() {
     run_moe_chunk_suite(&[2048]);
 }
+
+#[test]
+fn directional_steering_project_matches_cpu() {
+    let Some(ctx) = ctx() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    let n_layers = 40usize;
+    let width = 2048usize;
+    let mut rng = Rng::new(0x5157_3453_5445_4552);
+    let mut dirs = rng.fill(n_layers * width, 1.0);
+    // Unit-normalize each layer direction.
+    for il in 0..n_layers {
+        let row = &mut dirs[il * width..(il + 1) * width];
+        let norm = row.iter().map(|&v| v * v).sum::<f32>().sqrt();
+        for v in row {
+            *v /= norm;
+        }
+    }
+    let dirs_buf = ctx.buffer(dirs.len() * 4).expect("dirs_buf");
+    dirs_buf.write_f32(0, &dirs);
+
+    let mut worst_ratio = 0.0_f32;
+    for &rows in &[1usize, 4, 16] {
+        let x_init = rng.fill(rows * width, 3.0);
+        let x_buf = ctx.buffer(x_init.len() * 4).expect("x_buf");
+        for &il in &[0usize, 39] {
+            let dir_row = &dirs[il * width..(il + 1) * width];
+            for &scale in &[-1.5_f32, 0.5, 2.0] {
+                let mut cpu = x_init.clone();
+                ds4_engine::qwen4::steering::project_rows(&mut cpu, dir_row, scale);
+
+                x_buf.write_f32(0, &x_init);
+                let mut batch = ctx.batch().expect("batch");
+                ds4_engine::metal::qwen4::graph::encode_steering_project(
+                    &mut batch,
+                    x_buf.all(),
+                    dirs_buf.all(),
+                    il,
+                    rows,
+                    scale,
+                )
+                .expect("encode_steering_project");
+                batch.finish().expect("finish");
+
+                let got = x_buf.read_f32(0, x_init.len());
+                worst_ratio = worst_ratio.max(check_close(
+                    &format!("steering rows={rows} il={il} scale={scale}"),
+                    &got,
+                    &cpu,
+                    1e-5,
+                ));
+            }
+        }
+    }
+    println!("directional_steering_project worst ratio: {worst_ratio:.6} (bound 1e-5)");
+}

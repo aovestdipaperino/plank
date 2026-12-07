@@ -8,18 +8,20 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+use super::args::DirectionalSteeringProjectArgs;
 use super::attn::{self, RopeArgs};
 use super::cache::LayerCache;
 use super::profile::{self, Stage};
 use super::weights::{ResMixer, Weights};
 use super::{
-    HC_DIM, LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_EMBD, N_VOCAB, PLE_CONV,
+    HC_DIM, LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_EMBD, N_HC, N_VOCAB, PLE_CONV,
     PLE_NGRAM, Scratch, dense, gdn, hc, moe, ple,
 };
-use crate::metal::{Batch, Buffer, Context};
+use crate::metal::{Args, Batch, Buffer, Context, Grid, View};
 use crate::qwen4::model::{Model, WType};
 use crate::qwen4::ple::{self as cpu_ple, PleHash};
 use crate::qwen4::rope::{Rope, text_pos3};
+use crate::qwen4::steering::{self, SteeringConfig};
 use crate::{Error, Result};
 
 /// Default prefill chunk size (`cap_tokens`) for a Qwen4 Metal [`Graph`].
@@ -103,6 +105,10 @@ pub struct Graph {
     ctx_cap: usize,
     mrope_delta: i32,
     timing_calls: u64,
+    steer_dirs: Option<Buffer>,
+    steer_digest: String,
+    steer_attn_scale: f32,
+    steer_ffn_scale: f32,
 }
 
 impl Graph {
@@ -184,6 +190,10 @@ impl Graph {
             ctx_cap,
             mrope_delta: 0,
             timing_calls: 0,
+            steer_dirs: None,
+            steer_digest: String::new(),
+            steer_attn_scale: 0.0,
+            steer_ffn_scale: 0.0,
         })
     }
 
@@ -209,6 +219,103 @@ impl Graph {
     #[must_use]
     pub const fn scratch_bytes(&self) -> u64 {
         self.s.bytes()
+    }
+
+    /// Installs or clears directional steering on this graph.
+    ///
+    /// # Errors
+    /// If `cfg`'s direction length does not match `n_trunk * N_EMBD` or a
+    /// Metal buffer allocation fails.
+    pub fn set_steering(&mut self, cfg: Option<&SteeringConfig>) -> Result<()> {
+        let Some(cfg) = cfg else {
+            self.steer_dirs = None;
+            self.steer_digest.clear();
+            self.steer_attn_scale = 0.0;
+            self.steer_ffn_scale = 0.0;
+            return Ok(());
+        };
+        let want = self.w.layers.len() * N_EMBD;
+        if cfg.dirs().len() != want {
+            return Err(Error::Format(format!(
+                "qwen4 metal steering: got {} floats, expected {want}",
+                cfg.dirs().len()
+            )));
+        }
+        let buf = match &self.steer_dirs {
+            Some(b) => b,
+            None => self.steer_dirs.insert(self.ctx.buffer_lazy(want * 4)?),
+        };
+        buf.write_f32(0, cfg.dirs());
+        cfg.digest().clone_into(&mut self.steer_digest);
+        self.steer_attn_scale = cfg.attn_scale();
+        self.steer_ffn_scale = cfg.ffn_scale();
+        Ok(())
+    }
+
+    /// Canonical steering variant string (empty when unsteered or inactive).
+    #[must_use]
+    pub fn steering_variant(&self) -> String {
+        if self.steer_dirs.is_none() {
+            String::new()
+        } else {
+            steering::format_variant(
+                &self.steer_digest,
+                self.steer_attn_scale,
+                self.steer_ffn_scale,
+            )
+        }
+    }
+
+    /// Active FFN steering scale when a direction vector is loaded.
+    #[must_use]
+    pub const fn steering_ffn(&self) -> Option<f32> {
+        if self.steer_dirs.is_some() {
+            Some(self.steer_ffn_scale)
+        } else {
+            None
+        }
+    }
+
+    /// Updates the FFN steering scale live without resetting KV state.
+    ///
+    /// # Errors
+    /// [`Error::Format`] if `scale` is non-finite, outside `-100..=100`, or
+    /// non-zero when no direction vector is loaded.
+    pub fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        SteeringConfig::validate_scale(scale)?;
+        if self.steer_dirs.is_none() && scale != 0.0 {
+            return Err(Error::Format(
+                "qwen4 metal: cannot set non-zero steering scale without a loaded direction vector"
+                    .into(),
+            ));
+        }
+        self.steer_ffn_scale = if scale == 0.0 { 0.0 } else { scale };
+        Ok(())
+    }
+
+    /// Replaces the steering direction matrix and FFN scale live without
+    /// resetting KV state, lazily allocating the GPU buffer on first use.
+    ///
+    /// # Errors
+    /// [`Error::Format`] if `dirs.len() != n_trunk * N_EMBD` or `ffn` is
+    /// invalid, or a Metal buffer allocation failure.
+    pub fn set_steering_direction(&mut self, dirs: &[f32], digest: String, ffn: f32) -> Result<()> {
+        SteeringConfig::validate_scale(ffn)?;
+        let want = self.w.layers.len() * N_EMBD;
+        if dirs.len() != want {
+            return Err(Error::Format(format!(
+                "qwen4 metal steering: got {} floats, expected {want}",
+                dirs.len()
+            )));
+        }
+        let buf = match &self.steer_dirs {
+            Some(b) => b,
+            None => self.steer_dirs.insert(self.ctx.buffer_lazy(want * 4)?),
+        };
+        buf.write_f32(0, dirs);
+        self.steer_digest = digest;
+        self.steer_ffn_scale = if ffn == 0.0 { 0.0 } else { ffn };
+        Ok(())
     }
 
     /// Resets the recurrent state and position to 0 (`qwen4_graph_reset`,
@@ -589,54 +696,19 @@ impl Graph {
                     Stage::Attn
                 }
             };
-            // M8 steering hook (attention/GDN): in the C (ds4.c ~59995),
-            // `qwen4_graph_apply_steering_attn` projects `s.blk` (`t` rows of
-            // `N_EMBD`) here, right before `hc::combine` / `hc::combine_norm_mix`
-            // (so decode fusions do not disturb this hook point).
+            self.encode_steering_if_active(batch, self.s.blk.all(), il, t, self.steer_attn_scale)?;
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, mixer_stage)?;
             }
 
-            let can_fuse_hc = fuse_decode
-                && layer
-                    .hc_ffn
-                    .inject
-                    .as_ref()
-                    .is_some_and(|w| w.ty == WType::F16);
-            if can_fuse_hc {
-                let (next_r, cur_r) = if r_alt {
-                    (&self.s.r, &self.s.hc_u)
-                } else {
-                    (&self.s.hc_u, &self.s.r)
-                };
-                let (new_inj, old_inj) = if inj_alt {
-                    (&self.s.inj, &self.s.inj_alt)
-                } else {
-                    (&self.s.inj_alt, &self.s.inj)
-                };
-                hc::combine_norm_mix(
-                    batch,
-                    &self.s,
-                    &layer.hc_ffn,
-                    next_r.all(),
-                    cur_r.all(),
-                    self.s.blk.all(),
-                    old_inj.all(),
-                    new_inj.all(),
-                )?;
-                r_alt = !r_alt;
-                inj_alt = !inj_alt;
-            } else {
-                let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };
-                let cur_inj = if inj_alt {
-                    &self.s.inj_alt
-                } else {
-                    &self.s.inj
-                };
-                hc::combine(batch, cur_r.all(), self.s.blk.all(), cur_inj.all(), t)?;
-                hc::mix(batch, &self.s, &layer.hc_ffn, cur_r.all(), t)?;
-                inj_alt = false;
-            }
+            self.encode_hc_ffn(
+                batch,
+                &layer.hc_ffn,
+                t,
+                fuse_decode,
+                &mut r_alt,
+                &mut inj_alt,
+            )?;
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::HcFfn)?;
             }
@@ -648,12 +720,7 @@ impl Graph {
                 &self.s.inj
             };
             moe::step_with_r(batch, &self.s, &layer.ffn, cur_r.all(), cur_inj.all(), t)?;
-            // M8 steering hook (FFN/MoE): in the C (ds4.c ~60024),
-            // `qwen4_graph_apply_steering_ffn` projects the active residual
-            // stream `cur_r` (`t * N_HC` rows of `N_EMBD`, i.e. `s.r` or
-            // `s.hc_u` when `hc_combine_norm` ping-pongs) here, immediately
-            // after `moe::step_with_r` (whose `moe_reduce` folds the FFN
-            // `hc::combine` into `cur_r`).
+            self.encode_steering_if_active(batch, cur_r.all(), il, t * N_HC, self.steer_ffn_scale)?;
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::Moe)?;
             }
@@ -663,6 +730,69 @@ impl Graph {
             }
         }
         Ok(r_alt)
+    }
+
+    fn encode_hc_ffn<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        hc_ffn: &'a super::weights::ResHc,
+        t: usize,
+        fuse_decode: bool,
+        r_alt: &mut bool,
+        inj_alt: &mut bool,
+    ) -> Result<()> {
+        let can_fuse_hc = fuse_decode && hc_ffn.inject.as_ref().is_some_and(|w| w.ty == WType::F16);
+        if can_fuse_hc {
+            let (next_r, cur_r) = if *r_alt {
+                (&self.s.r, &self.s.hc_u)
+            } else {
+                (&self.s.hc_u, &self.s.r)
+            };
+            let (new_inj, old_inj) = if *inj_alt {
+                (&self.s.inj, &self.s.inj_alt)
+            } else {
+                (&self.s.inj_alt, &self.s.inj)
+            };
+            hc::combine_norm_mix(
+                batch,
+                &self.s,
+                hc_ffn,
+                next_r.all(),
+                cur_r.all(),
+                self.s.blk.all(),
+                old_inj.all(),
+                new_inj.all(),
+            )?;
+            *r_alt = !*r_alt;
+            *inj_alt = !*inj_alt;
+        } else {
+            let cur_r = if *r_alt { &self.s.hc_u } else { &self.s.r };
+            let cur_inj = if *inj_alt {
+                &self.s.inj_alt
+            } else {
+                &self.s.inj
+            };
+            hc::combine(batch, cur_r.all(), self.s.blk.all(), cur_inj.all(), t)?;
+            hc::mix(batch, &self.s, hc_ffn, cur_r.all(), t)?;
+            *inj_alt = false;
+        }
+        Ok(())
+    }
+
+    fn encode_steering_if_active<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        x: View<'a>,
+        il: usize,
+        rows: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if let Some(dirs) = &self.steer_dirs
+            && scale != 0.0
+        {
+            encode_steering_project(batch, x, dirs.all(), il, rows, scale)?;
+        }
+        Ok(())
     }
 
     fn prof_boundary<'a>(
@@ -728,4 +858,63 @@ impl Graph {
 
 fn elapsed_ns(end: Instant, start: Instant) -> u64 {
     u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Vendored Metal directional steering projection kernel
+/// (`metal/dsv4_misc.metal` line 406; `ds4_metal.m` ~31324).
+const STEER_KERNEL: &str = "kernel_dsv4_directional_steering_project_f32";
+
+/// Dispatches `kernel_dsv4_directional_steering_project_f32` into `batch`,
+/// projecting `rows` contiguous `N_EMBD`-wide rows of `x` against layer `il`
+/// of `dirs` scaled by `scale`.
+///
+/// # Errors
+/// If `x` or `dirs` is undersized, or if Metal dispatch fails.
+pub fn encode_steering_project<'a>(
+    batch: &mut Batch<'a>,
+    x: View<'a>,
+    dirs: View<'a>,
+    il: usize,
+    rows: usize,
+    scale: f32,
+) -> Result<()> {
+    if scale == 0.0 || rows == 0 {
+        return Ok(());
+    }
+    if !x.holds_f32(rows * N_EMBD) {
+        return Err(Error::Format(
+            "qwen4 steering project: undersized x view".into(),
+        ));
+    }
+    if !dirs.holds_f32((il + 1) * N_EMBD) {
+        return Err(Error::Format(
+            "qwen4 steering project: undersized dirs view".into(),
+        ));
+    }
+    let limit = batch
+        .context()
+        .max_threads(STEER_KERNEL, &[])?
+        .min(256)
+        .min(N_EMBD);
+    let mut nth = 256usize;
+    while nth > limit && nth > 1 {
+        nth >>= 1;
+    }
+    let args = DirectionalSteeringProjectArgs {
+        width: u32::try_from(N_EMBD).map_err(|_| Error::Format("steering width".into()))?,
+        rows: u32::try_from(rows).map_err(|_| Error::Format("steering rows".into()))?,
+        layer: u32::try_from(il).map_err(|_| Error::Format("steering layer".into()))?,
+        n_threads: u32::try_from(nth).map_err(|_| Error::Format("steering n_threads".into()))?,
+        scale,
+    };
+    batch.dispatch(
+        STEER_KERNEL,
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, x)
+            .buf(2, dirs)
+            .tg_mem(nth * 4),
+        Grid::Groups([rows, 1, 1], [nth, 1, 1]),
+    )
 }

@@ -11,6 +11,8 @@
 //! the snapshot signature beside the model identity so a steered snapshot never
 //! restores into an unsteered session (or vice versa).
 
+use std::sync::Arc;
+
 use super::gdn;
 use super::graph::{Graph, Out};
 use super::{LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_VOCAB};
@@ -387,5 +389,21 @@ impl Stepper for MetalStepper {
             self.g.pos3().write_i32(0, &img.pos3);
         }
         self.g.set_position(img.rows, img.mrope_delta);
+    }
+
+    fn steering_variant(&self) -> String {
+        self.g.steering_variant()
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.g.steering_ffn()
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        self.g.set_steering_ffn(scale)
+    }
+
+    fn set_steering_direction(&mut self, dirs: Arc<[f32]>, digest: String, ffn: f32) -> Result<()> {
+        self.g.set_steering_direction(&dirs, digest, ffn)
     }
 }

@@ -510,3 +510,17 @@ pub struct MulMvArgs {
 // ds4_metal_args_mul_mv: 112 bytes.
 const _: () = assert!(size_of::<MulMvArgs>() == 112);
 pod!(MulMvArgs);
+
+/// `ds4_metal_args_dsv4_directional_steering_project` (`metal/dsv4_misc.metal` line 392;
+/// `ds4_gpu_directional_steering_project_args`, `ds4_metal.m` ~31324).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DirectionalSteeringProjectArgs {
+    pub width: u32,
+    pub rows: u32,
+    pub layer: u32,
+    pub n_threads: u32,
+    pub scale: f32,
+}
+const _: () = assert!(size_of::<DirectionalSteeringProjectArgs>() == 20);
+pod!(DirectionalSteeringProjectArgs);
