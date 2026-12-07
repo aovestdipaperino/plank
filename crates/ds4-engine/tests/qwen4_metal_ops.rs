@@ -78,6 +78,19 @@ fn ctx() -> Option<Arc<Context>> {
     .clone()
 }
 
+fn ctx_nax() -> Option<Arc<Context>> {
+    static CTX_NAX: OnceLock<Option<Arc<Context>>> = OnceLock::new();
+    CTX_NAX
+        .get_or_init(|| {
+            let c = Context::with_options(ContextOptions {
+                tensor_api: TensorApi::Auto,
+            })
+            .ok()?;
+            c.tensor_api().then_some(c)
+        })
+        .clone()
+}
+
 /// Shared Q4K resident Metal weights (19.54 GiB), loaded once per test binary.
 fn q4k_weights() -> Option<(Arc<Context>, &'static Model, &'static Weights)> {
     static W: OnceLock<&'static Weights> = OnceLock::new();
@@ -1659,4 +1672,174 @@ fn tensor_api_builds_the_nax_pipelines() {
             "TensorApi::Off error for {name} should report missing function, got: {err}"
         );
     }
+}
+
+/// Parallel CPU reference for `gemv` over `n_tok` rows using `pool()`.
+fn cpu_gemv_par(m: &Model, t: &TensorRef, x: &[f32], n_tok: usize) -> Vec<f32> {
+    let wr = m.rows(t).expect("cpu rows");
+    let rows = wr.rows;
+    let cols = wr.cols;
+    let mut out = vec![0.0f32; n_tok * rows];
+    let p = pool();
+    for tok in 0..n_tok {
+        let xt = &x[tok * cols..(tok + 1) * cols];
+        let dst = &mut out[tok * rows..(tok + 1) * rows];
+        p.matvec(&wr, xt, dst);
+    }
+    out
+}
+
+fn check_gemv_thresholds(ts: &[usize]) {
+    let Some((c_off, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let mut contexts: Vec<(&str, Arc<Context>)> = vec![("nax=off", c_off)];
+    if let Some(c_on) = ctx_nax() {
+        contexts.push(("nax=on", c_on));
+    }
+
+    let Mixer::Gdn(g0) = &m.layer(0).mixer else {
+        panic!("layer 0 is GDN");
+    };
+    let ResMixer::Gdn(rg0) = &w.layers[0].mixer else {
+        panic!("layer 0 is GDN");
+    };
+    let Mixer::Attn(a3) = &m.layer(3).mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let ResMixer::Attn(ra3) = &w.layers[3].mixer else {
+        panic!("layer 3 is Attn");
+    };
+    let cases: [(&str, &TensorRef, &Res); 6] = [
+        ("blk.0.attn_qkv (Q8_0)", &g0.qkv, &rg0.qkv),
+        (
+            "blk.0.hc_attn_down (F16)",
+            &m.layer(0).hc_attn.down,
+            &w.layers[0].hc_attn.down,
+        ),
+        (
+            "blk.0.hc_attn_up (F16)",
+            &m.layer(0).hc_attn.up,
+            &w.layers[0].hc_attn.up,
+        ),
+        (
+            "blk.0.ffn_gate_inp (F32)",
+            &m.layer(0).ffn.router,
+            &w.layers[0].ffn.router,
+        ),
+        ("blk.3.indexer.k_proj (BF16)", &a3.idx_k, &ra3.idx_k),
+        ("blk.3.attn_output (Q8_0)", &a3.output, &ra3.out),
+    ];
+
+    for (label, tref, res) in cases {
+        let mut worst_f32 = [0.0f32; 2];
+        let mut worst_f16 = [0.0f32; 2];
+        for &t in ts {
+            let x = seeded(30 + t as u64, t * res.cols, 1.0);
+            let reference = cpu_gemv_par(m, tref, &x, t);
+            let is_f16_mm = (res.ty == WType::Q8_0 && t > 32) || (res.ty == WType::F16 && t > 64);
+            let tol = if is_f16_mm { 3e-3 } else { 3e-5 };
+            // Hold at least 32 rows so batch_mm_q8's 8/16-row tiles trigger at
+            // T in 5..=32 (matching Scratch::new with cap_tokens >= 32).
+            let buf_rows = t.max(32);
+            for (ci, (mode, c)) in contexts.iter().enumerate() {
+                let x_buf = c.buffer(buf_rows * res.cols * 4).expect("x_buf");
+                x_buf.write_f32(0, &x);
+                let out_buf = c.buffer(buf_rows * res.rows * 4).expect("out_buf");
+                let mut batch = c.batch().expect("batch");
+                dense::gemv(&mut batch, out_buf.all(), res, x_buf.all(), t).expect("gemv");
+                batch.finish().expect("finish");
+                let got = out_buf.read_f32(0, t * res.rows);
+                let tag = format!("{label} T={t} {mode}");
+                let ratio = check_close(&tag, &got, &reference, tol);
+                if is_f16_mm {
+                    worst_f16[ci] = worst_f16[ci].max(ratio);
+                } else {
+                    worst_f32[ci] = worst_f32[ci].max(ratio);
+                }
+            }
+        }
+        for (ci, (mode, _)) in contexts.iter().enumerate() {
+            println!(
+                "{label} [{mode}]: worst fp32-path {:.4} of 3e-5, fp16-mm {:.4} of 3e-3",
+                worst_f32[ci], worst_f16[ci]
+            );
+        }
+    }
+}
+
+#[test]
+fn gemv_matches_the_cpu_at_every_threshold() {
+    check_gemv_thresholds(&[1, 2, 3, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 192, 200]);
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn gemv_matches_the_cpu_at_2048() {
+    check_gemv_thresholds(&[2048]);
+}
+
+fn check_hc_mix_batched(ts: &[usize]) {
+    let Some((c_off, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let mut contexts: Vec<(&str, Arc<Context>)> = vec![("nax=off", c_off)];
+    if let Some(c_on) = ctx_nax() {
+        contexts.push(("nax=on", c_on));
+    }
+    let hc_dim = 4 * 2048usize;
+    let n_embd = 2048usize;
+    let p = pool();
+    for il in [0usize, 39] {
+        let cpu_w = &m.layer(il).hc_ffn;
+        let gpu_w = &w.layers[il].hc_ffn;
+        let mut worst = [0.0f32; 2];
+        for &t in ts {
+            let r = seeded(700 + (il as u64) * 100 + t as u64, t * hc_dim, 1.0);
+            let mut ref_mixed = vec![0.0f32; t * n_embd];
+            let mut inj = [0.0f32; 4];
+            for tok in 0..t {
+                let rt = &r[tok * hc_dim..(tok + 1) * hc_dim];
+                let dst = &mut ref_mixed[tok * n_embd..(tok + 1) * n_embd];
+                cpu_hc::mix(m, p, cpu_w, rt, dst, Some(&mut inj)).expect("cpu hc::mix");
+            }
+            let tol = if t > 64 { 3e-3 } else { 2e-5 };
+            let cap = t.max(32);
+            for (ci, (mode, c)) in contexts.iter().enumerate() {
+                let scratch = Scratch::new(c, cap, 64).expect("scratch");
+                scratch.r.write_f32(0, &r);
+                let mut batch = c.batch().expect("batch");
+                hc::mix(&mut batch, &scratch, gpu_w, scratch.r.all(), t).expect("hc::mix");
+                batch.finish().expect("finish");
+                let got = scratch.mixed.read_f32(0, t * n_embd);
+                let tag = format!("hc_ffn L{il} T={t} {mode}");
+                let ratio = check_close(&tag, &got, &ref_mixed, tol);
+                worst[ci] = worst[ci].max(ratio);
+            }
+        }
+        let tol_label = if ts.iter().all(|&t| t > 64) {
+            "3e-3"
+        } else {
+            "2e-5"
+        };
+        for (ci, (mode, _)) in contexts.iter().enumerate() {
+            println!(
+                "hc_ffn L{il} [{mode}]: worst ratio {:.4} of {tol_label}",
+                worst[ci]
+            );
+        }
+    }
+}
+
+#[test]
+fn hc_mix_matches_the_cpu_batched() {
+    check_hc_mix_batched(&[8, 9, 64]);
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn hc_mix_matches_the_cpu_batched_2048() {
+    check_hc_mix_batched(&[2048]);
 }

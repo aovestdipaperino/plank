@@ -155,6 +155,8 @@ pub struct Context {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     pipes: Mutex<HashMap<PipeKey, Pipe>>,
+    /// Growable scratch for `dense_mm` / `batch_mm_q8` k-split partials.
+    dense_partials: Mutex<Option<Arc<Buffer>>>,
     /// `ds4_gpu_device_is_m5_apple_silicon`, read once from the device name.
     m5: bool,
     /// Whether the library was compiled with `DS4_METAL_HAS_TENSOR=1`.
@@ -220,6 +222,7 @@ impl Context {
             queue,
             library,
             pipes: Mutex::new(HashMap::new()),
+            dense_partials: Mutex::new(None),
             m5,
             tensor_api,
         }))
@@ -376,6 +379,24 @@ impl Context {
         self.device.name().to_string()
     }
 
+    /// Growable shared scratch buffer for `dense_mm` / `batch_mm_q8` k-split
+    /// partials (`qwen4_dense_mm_partials_ensure`, `ds4_metal.m` ~50325).
+    pub(crate) fn dense_partials(&self, bytes: usize) -> Result<Arc<Buffer>> {
+        let mut slot = self
+            .dense_partials
+            .lock()
+            .map_err(|e| metal_err("dense_partials", e))?;
+        if let Some(buf) = slot.as_ref()
+            && buf.len() >= bytes
+        {
+            return Ok(Arc::clone(buf));
+        }
+        let grow = bytes.max(64 << 20);
+        let buf = Arc::new(self.buffer_lazy(grow)?);
+        *slot = Some(Arc::clone(&buf));
+        Ok(buf)
+    }
+
     /// A new command batch: one command buffer whose compute work shares one
     /// serial encoder, like the C's `ds4_gpu_begin_commands`.
     ///
@@ -391,6 +412,7 @@ impl Context {
             cb,
             enc: None,
             committed: Vec::new(),
+            retained: Vec::new(),
         })
     }
 }
@@ -698,6 +720,8 @@ pub struct Batch<'c> {
     enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     /// Buffers committed by `flush`, oldest first, not yet waited for.
     committed: Vec<CommandBuffer>,
+    /// Transient shared buffers kept alive until `finish` completes.
+    retained: Vec<Arc<Buffer>>,
 }
 
 /// The buffers, inline bytes and threadgroup memory of one dispatch.
@@ -808,6 +832,13 @@ impl Batch<'_> {
     #[must_use]
     pub fn context(&self) -> &Context {
         self.ctx
+    }
+
+    /// Keeps `buf` alive until this batch finishes.
+    pub(crate) fn retain(&mut self, buf: Arc<Buffer>) {
+        if !self.retained.iter().any(|b| Arc::ptr_eq(b, &buf)) {
+            self.retained.push(buf);
+        }
     }
 
     /// Encodes kernel `name` specialised with the function constants

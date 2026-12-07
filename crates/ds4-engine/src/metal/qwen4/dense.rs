@@ -1,19 +1,27 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Dense matrix-vector projections for Qwen4 at T = 1 and T = 2:
+//! Dense matrix projections for Qwen4 for any `n_tok` up to `cap_tokens`:
 //! - [`gemv`]: ports `qwen4_gemv_rows` (`ds4.c` ~59319), dispatching `Q8_0`,
-//!   `F16` and `F32` through `metal::ops::matmul` at T = 1 and `mul_mv_ext`
-//!   at T = 2 (`ds4_metal.m` ~19436, ~21106, ~22011), and `BF16` through
-//!   [`multi_gemv`].
+//!   `F16`, `F32`, and `BF16` through the C's exact T-threshold schedule:
+//!   `ops::matmul` (T = 1), `mul_mv_ext`, `batch_mm_q8`, `dense_mm` (with
+//!   k-split `dense_mm_reduce` and `dense_mm_f32_nax`), `mul_mm_q8_0` (with
+//!   Metal 4 NAX direct-RHS tiles and `split_nax_prefix` at T >= 192),
+//!   `mul_mm_f16` (with MPP direct-RHS tiles), and [`multi_gemv`] for `BF16`.
 //! - [`multi_gemv`]: ports `ds4_gpu_qwen4_multi_gemv_tensor` (`ds4_metal.m`
 //!   ~50266), projecting up to 4 matrices off one input in one dispatch.
 
-use super::args::{MulMvExtArgs, MultiGemvArgs};
+use std::sync::Arc;
+
+use super::args::{DenseMmArgs, MulMmArgs, MulMvExtArgs, MultiGemvArgs};
 use super::weights::Res;
 use crate::metal::{Args, Batch, Fc, Grid, View, ops};
 use crate::qwen4::model::WType;
 use crate::{Error, Result};
+
+/// `FC_MUL_MM`: base function-constant index of `FC_mul_mm_bc_inp` / `bc_out`
+/// (`metal/prelude.metal` line 22).
+const FC_MUL_MM: usize = 700;
 
 /// `ds4_gpu_mv_ext_nsg` (`ds4_metal.m` ~5565): default 2 simdgroups per
 /// threadgroup.
@@ -104,74 +112,419 @@ fn make_mv_ext_args(
     })
 }
 
-/// `qwen4_gemv_rows` (`ds4.c` ~59319) at T = 1 and T = 2:
-/// - `Q8_0`: `kernel_mul_mv_q8_0_f32` (T = 1, nsg 8 when `out_dim > 65536`
-///   else 4) or `mul_mv_ext` (T = 2).
-/// - `F16` / `F32`: `metal::ops::matmul` (T = 1) or `mul_mv_ext` (T = 2).
+/// `ds4_gpu_make_mm_args` (`ds4_metal.m` ~5502).
+fn make_mm_args(in_dim: usize, out_dim: usize, n_tok: usize, row_bytes: u64) -> Result<MulMmArgs> {
+    let ne00 = i32::try_from(in_dim).map_err(|_| Error::Format("mul_mm in_dim".into()))?;
+    let ne0 = i32::try_from(out_dim).map_err(|_| Error::Format("mul_mm out_dim".into()))?;
+    let ne1 = i32::try_from(n_tok).map_err(|_| Error::Format("mul_mm n_tok".into()))?;
+    let w_plane = row_bytes * out_dim as u64;
+    let x_row = (in_dim * 4) as u64;
+    let x_plane = x_row * n_tok as u64;
+    Ok(MulMmArgs {
+        ne00,
+        ne02: 1,
+        nb01: row_bytes,
+        nb02: w_plane,
+        nb03: w_plane,
+        ne12: 1,
+        pad0: 0,
+        nb10: 4,
+        nb11: x_row,
+        nb12: x_plane,
+        nb13: x_plane,
+        ne0,
+        ne1,
+        r2: 1,
+        r3: 1,
+        pad1: 0,
+    })
+}
+
+/// `mul_mv_ext` dispatch (`ds4_metal.m` ~19436, ~21106, ~22011).
+fn mul_mv_ext(b: &mut Batch<'_>, out: View<'_>, w: &Res, x: View<'_>, n_tok: usize) -> Result<()> {
+    if !w.cols.is_multiple_of(128) {
+        return Err(Error::Unsupported(format!(
+            "qwen4 mul_mv_ext requires in_dim % 128 == 0 (got {})",
+            w.cols
+        )));
+    }
+    let nsg = mv_ext_nsg();
+    let nxpsg = mv_ext_nxpsg(w.cols, n_tok);
+    let r1ptg = mv_ext_r1ptg(n_tok);
+    let fn_name = mv_ext_name(w.ty, r1ptg)
+        .ok_or_else(|| Error::Unsupported("qwen4 mul_mv_ext kernel".into()))?;
+    let rows_per_sg = 32 / nxpsg;
+    let r0ptg = usize::try_from(rows_per_sg * nsg)
+        .map_err(|_| Error::Format("qwen4 mul_mv_ext r0ptg".into()))?;
+    let r1 = usize::try_from(r1ptg).map_err(|_| Error::Format("qwen4 mul_mv_ext r1".into()))?;
+    let nsg_u = usize::try_from(nsg).map_err(|_| Error::Format("qwen4 mul_mv_ext nsg".into()))?;
+    let elem_bytes = match w.ty {
+        WType::Q8_0 => 34u64,
+        WType::F16 => 2u64,
+        WType::F32 => 4u64,
+        WType::Bf16 | WType::Q4K => unreachable!(),
+    };
+    let row_bytes = w.ty.row_bytes(w.cols) as u64;
+    let args = make_mv_ext_args(w.cols, w.rows, n_tok, elem_bytes, row_bytes)?;
+    b.dispatch_fc(
+        fn_name,
+        &[(600, Fc::Short(nsg)), (601, Fc::Short(nxpsg))],
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.buf.all())
+            .buf(2, x)
+            .buf(3, out),
+        Grid::Groups(
+            [w.rows.div_ceil(r0ptg), n_tok.div_ceil(r1), 1],
+            [32, nsg_u, 1],
+        ),
+    )
+}
+
+/// `ds4_gpu_qwen4_dense_mm_tensor` (`ds4_metal.m` ~50332): FP32 simdgroup GEMM
+/// (`kernel_qwen4_dense_mm` + `kernel_qwen4_dense_mm_reduce` when k-split) or
+/// `kernel_qwen4_dense_mm_f32_nax` for F32 at T >= 64 on M5 with Metal 4
+/// tensor API enabled.
+fn dense_mm(b: &mut Batch<'_>, out: View<'_>, w: &Res, x: View<'_>, n_tok: usize) -> Result<()> {
+    let row_bytes = w.ty.row_bytes(w.cols);
+    let mut args = DenseMmArgs {
+        n_tokens: u32::try_from(n_tok).map_err(|_| Error::Format("dense_mm n_tok".into()))?,
+        in_dim: u32::try_from(w.cols).map_err(|_| Error::Format("dense_mm in_dim".into()))?,
+        out_rows: u32::try_from(w.rows).map_err(|_| Error::Format("dense_mm out_rows".into()))?,
+        weight_type: w.ty.ggml_type(),
+        row_bytes: u32::try_from(row_bytes)
+            .map_err(|_| Error::Format("dense_mm row_bytes".into()))?,
+        n_split: 1,
+        pad1: 0,
+        pad2: 0,
+    };
+    let ctx = b.context();
+    if w.ty == WType::F32
+        && n_tok >= 64
+        && w.cols.is_multiple_of(32)
+        && ctx.tensor_api()
+        && ctx.is_m5()
+    {
+        return b.dispatch(
+            "kernel_qwen4_dense_mm_f32_nax",
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, w.buf.all())
+                .buf(2, x)
+                .buf(3, out),
+            Grid::Groups([w.rows.div_ceil(64), n_tok.div_ceil(64), 1], [128, 1, 1]),
+        );
+    }
+
+    let tiles = w.rows.div_ceil(32);
+    let tok_tiles = n_tok.div_ceil(32);
+    let threadgroups = tiles * tok_tiles;
+    let nk = w.cols.div_ceil(32);
+    let target = 128usize;
+    let want = if threadgroups >= target {
+        1
+    } else {
+        target.div_ceil(threadgroups)
+    };
+    let n_split = want.min((nk / 4).max(1)).min(64);
+    args.n_split = u32::try_from(n_split).map_err(|_| Error::Format("dense_mm n_split".into()))?;
+    if n_split <= 1 {
+        return b.dispatch(
+            "kernel_qwen4_dense_mm",
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, w.buf.all())
+                .buf(2, x)
+                .buf(3, out),
+            Grid::Groups([tiles, tok_tiles, 1], [128, 1, 1]),
+        );
+    }
+    let plane = n_tok * w.rows * 4;
+    let partials = ctx.dense_partials(plane * n_split)?;
+    b.retain(Arc::clone(&partials));
+    let pview = partials.view(0, plane * n_split);
+    b.dispatch(
+        "kernel_qwen4_dense_mm",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.buf.all())
+            .buf(2, x)
+            .buf(3, pview),
+        Grid::Groups([tiles, tok_tiles, n_split], [128, 1, 1]),
+    )?;
+    let n = n_tok * w.rows;
+    b.dispatch(
+        "kernel_qwen4_dense_mm_reduce",
+        0,
+        &Args::new().val(0, &args).buf(1, pview).buf(2, out),
+        Grid::Groups([n.div_ceil(256), 1, 1], [256, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_qwen4_batch_mm_q8_tensor` (`ds4_metal.m` ~50409): 8- or 16-row
+/// `Q8_0` batch GEMM (`kernel_qwen4_batch_mm_q8_t1` / `_t2`) with k-split into
+/// `kernel_qwen4_dense_mm_reduce`.
+fn batch_mm_q8(b: &mut Batch<'_>, out: View<'_>, w: &Res, x: View<'_>, n_tok: usize) -> Result<()> {
+    debug_assert!(n_tok == 8 || n_tok == 16);
+    let row_bytes = w.ty.row_bytes(w.cols);
+    let nk = w.cols / 32;
+    let simdgroups = w.rows / 32;
+    let target = 640usize;
+    let want = if simdgroups >= target {
+        1
+    } else {
+        target.div_ceil(simdgroups)
+    };
+    let n_split = want.min((nk / 4).max(1)).min(16);
+    let args = DenseMmArgs {
+        n_tokens: u32::try_from(n_tok).map_err(|_| Error::Format("batch_mm_q8 n_tok".into()))?,
+        in_dim: u32::try_from(w.cols).map_err(|_| Error::Format("batch_mm_q8 in_dim".into()))?,
+        out_rows: u32::try_from(w.rows)
+            .map_err(|_| Error::Format("batch_mm_q8 out_rows".into()))?,
+        weight_type: w.ty.ggml_type(),
+        row_bytes: u32::try_from(row_bytes)
+            .map_err(|_| Error::Format("batch_mm_q8 row_bytes".into()))?,
+        n_split: u32::try_from(n_split).map_err(|_| Error::Format("batch_mm_q8 n_split".into()))?,
+        pad1: 0,
+        pad2: 0,
+    };
+    let kernel = if n_tok == 16 {
+        "kernel_qwen4_batch_mm_q8_t2"
+    } else {
+        "kernel_qwen4_batch_mm_q8_t1"
+    };
+    let grid = Grid::Groups([w.rows.div_ceil(128), 1, n_split], [128, 1, 1]);
+    if n_split <= 1 {
+        return b.dispatch(
+            kernel,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, w.buf.all())
+                .buf(2, x)
+                .buf(3, out),
+            grid,
+        );
+    }
+    let plane = n_tok * w.rows * 4;
+    let partials = b.context().dense_partials(plane * n_split)?;
+    b.retain(Arc::clone(&partials));
+    let pview = partials.view(0, plane * n_split);
+    b.dispatch(
+        kernel,
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.buf.all())
+            .buf(2, x)
+            .buf(3, pview),
+        grid,
+    )?;
+    let n = n_tok * w.rows;
+    b.dispatch(
+        "kernel_qwen4_dense_mm_reduce",
+        0,
+        &Args::new().val(0, &args).buf(1, pview).buf(2, out),
+        Grid::Groups([n.div_ceil(256), 1, 1], [256, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_matmul_q8_0_legacy_tensor` mm path (`ds4_metal.m` ~19483-19594):
+/// Metal 4 NAX direct-RHS tiles (128 / 64 / 32) with `split_nax_prefix` at
+/// `n_tok >= 192 && n_tok % 32 != 0`, falling back to `kernel_mul_mm_q8_0_f32`
+/// for the remainder or when NAX is unavailable / unaligned.
+fn mul_mm_q8_0(b: &mut Batch<'_>, out: View<'_>, w: &Res, x: View<'_>, n_tok: usize) -> Result<()> {
+    let row_bytes = w.ty.row_bytes(w.cols) as u64;
+    let split_nax_prefix = n_tok >= 192 && !n_tok.is_multiple_of(32);
+    let nax_rows = if n_tok.is_multiple_of(32) {
+        n_tok
+    } else if split_nax_prefix {
+        n_tok - (n_tok % 32)
+    } else {
+        0
+    };
+    let mut tail_start = 0usize;
+    let mut tail_len = n_tok;
+    if b.context().tensor_api()
+        && nax_rows >= 32
+        && w.cols.is_multiple_of(64)
+        && w.rows.is_multiple_of(64)
+    {
+        let (tile_n, nax_fn) = if nax_rows.is_multiple_of(128) {
+            (128usize, "kernel_mul_mm_q8_0_f32_nax_direct_rhs_n128")
+        } else if nax_rows.is_multiple_of(64) {
+            (64usize, "kernel_mul_mm_q8_0_f32_nax_direct_rhs_n64")
+        } else {
+            (32usize, "kernel_mul_mm_q8_0_f32_nax_direct_rhs")
+        };
+        let args = make_mm_args(w.cols, w.rows, nax_rows, row_bytes)?;
+        b.dispatch(
+            nax_fn,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, w.buf.all())
+                .buf(2, x)
+                .buf(3, out)
+                .tg_mem(2 * 64 * 32 * 2),
+            Grid::Groups([nax_rows / tile_n, w.rows / 64, 1], [128, 1, 1]),
+        )?;
+        if nax_rows == n_tok {
+            return Ok(());
+        }
+        tail_start = nax_rows;
+        tail_len = n_tok - nax_rows;
+    }
+
+    let bc_inp = !w.cols.is_multiple_of(32);
+    let bc_out = !w.rows.is_multiple_of(64) || !tail_len.is_multiple_of(32);
+    let args = make_mm_args(w.cols, w.rows, tail_len, row_bytes)?;
+    let x_sub = x.f32s(tail_start * w.cols, tail_len * w.cols);
+    let out_sub = out.f32s(tail_start * w.rows, tail_len * w.rows);
+    b.dispatch_fc(
+        "kernel_mul_mm_q8_0_f32",
+        &[
+            (FC_MUL_MM, Fc::Bool(bc_inp)),
+            (FC_MUL_MM + 1, Fc::Bool(bc_out)),
+        ],
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.buf.all())
+            .buf(2, x_sub)
+            .buf(3, out_sub)
+            .tg_mem(if bc_out { 8192 } else { 6144 }),
+        Grid::Groups([tail_len.div_ceil(32), w.rows.div_ceil(64), 1], [128, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_matmul_f16_tensor_impl` mm path (`ds4_metal.m` ~21141-21203):
+/// Metal 4 MPP direct-RHS tiles (128 / 64 / 32) when aligned, else
+/// `kernel_mul_mm_f16_f32`.
+fn mul_mm_f16(b: &mut Batch<'_>, out: View<'_>, w: &Res, x: View<'_>, n_tok: usize) -> Result<()> {
+    let row_bytes = w.ty.row_bytes(w.cols) as u64;
+    if b.context().tensor_api()
+        && n_tok >= 32
+        && w.cols.is_multiple_of(32)
+        && w.rows.is_multiple_of(64)
+        && n_tok.is_multiple_of(32)
+    {
+        let (tile_n, nax_fn) = if n_tok.is_multiple_of(128) {
+            (128usize, "kernel_mul_mm_f16_f32_mpp_direct_rhs_n128")
+        } else if n_tok.is_multiple_of(64) {
+            (64usize, "kernel_mul_mm_f16_f32_mpp_direct_rhs_n64")
+        } else {
+            (32usize, "kernel_mul_mm_f16_f32_mpp_direct_rhs")
+        };
+        let args = make_mm_args(w.cols, w.rows, n_tok, row_bytes)?;
+        return b.dispatch(
+            nax_fn,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, w.buf.all())
+                .buf(2, x)
+                .buf(3, out)
+                .tg_mem(2 * 64 * 32 * 2),
+            Grid::Groups([n_tok / tile_n, w.rows / 64, 1], [128, 1, 1]),
+        );
+    }
+
+    let bc_inp = !w.cols.is_multiple_of(32);
+    let bc_out = !w.rows.is_multiple_of(64) || !n_tok.is_multiple_of(32);
+    let args = make_mm_args(w.cols, w.rows, n_tok, row_bytes)?;
+    b.dispatch_fc(
+        "kernel_mul_mm_f16_f32",
+        &[
+            (FC_MUL_MM, Fc::Bool(bc_inp)),
+            (FC_MUL_MM + 1, Fc::Bool(bc_out)),
+        ],
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.buf.all())
+            .buf(2, x)
+            .buf(3, out)
+            .tg_mem(if bc_out { 8192 } else { 6144 }),
+        Grid::Groups([n_tok.div_ceil(32), w.rows.div_ceil(64), 1], [128, 1, 1]),
+    )
+}
+
+/// `qwen4_gemv_rows` (`ds4.c` ~59319) for any `n_tok >= 1`:
+/// - `Q8_0`: `ops::matmul` at T = 1; `mul_mv_ext` at T in `2..=4`;
+///   `batch_mm_q8` (8- or 16-row tiles, two 16-row calls for `17..=32`) at T
+///   in `5..=32` when `in_dim % 32 == 0`, `out_dim % 32 == 0` and both views
+///   hold 32 rows; `mul_mm_q8_0` (NAX direct-RHS tiles + `split_nax_prefix`
+///   at T >= 192, else `kernel_mul_mm_q8_0_f32`) above 32.
+/// - `F16`: `ops::matmul` at T = 1; `dense_mm` for `3 < T <= 64` when
+///   `out_dim <= 512 || T > 8` and `in_dim % 32 == 0`; `mul_mv_ext` for the
+///   remaining `2..=8`; `mul_mm_f16` above 64.
+/// - `F32`: `ops::matmul` at T = 1; `mul_mv_ext` at T in `2..=8`; `dense_mm`
+///   (with `dense_mm_f32_nax` at T >= 64 on M5 with tensor API) above 8.
 /// - `BF16`: [`multi_gemv`] with one output.
 ///
 /// # Errors
-/// `n_tok` outside `1..=2`, `WType::Q4K`, undersized views, an unaligned
-/// `in_dim`, or a Metal failure.
+/// `n_tok == 0`, `WType::Q4K`, undersized views, an unaligned `in_dim`, or a
+/// Metal failure.
 pub fn gemv(b: &mut Batch<'_>, out: View<'_>, w: &Res, x: View<'_>, n_tok: usize) -> Result<()> {
-    if n_tok == 0 || n_tok > 2 {
-        return Err(Error::Unsupported(format!(
-            "qwen4::dense::gemv only supports T in 1..=2 (got {n_tok})"
-        )));
-    }
-    if w.cols == 0 || w.rows == 0 || !x.holds_f32(n_tok * w.cols) || !out.holds_f32(n_tok * w.rows)
+    if n_tok == 0
+        || w.cols == 0
+        || w.rows == 0
+        || !x.holds_f32(n_tok * w.cols)
+        || !out.holds_f32(n_tok * w.rows)
     {
         return Err(Error::Format("qwen4 gemv: bad arguments".into()));
     }
     match w.ty {
         WType::Bf16 => multi_gemv(b, x, n_tok, &[(out, w)]),
-        WType::Q8_0 | WType::F16 | WType::F32 if n_tok == 1 => {
-            ops::matmul(b, out, w.buf.all(), w.ty.ggml_type(), w.cols, w.rows, x)
-        }
-        WType::Q8_0 | WType::F16 | WType::F32 => {
-            if !w.cols.is_multiple_of(128) {
-                return Err(Error::Unsupported(format!(
-                    "qwen4 mul_mv_ext requires in_dim % 128 == 0 (got {})",
-                    w.cols
-                )));
-            }
-            let nsg = mv_ext_nsg();
-            let nxpsg = mv_ext_nxpsg(w.cols, n_tok);
-            let r1ptg = mv_ext_r1ptg(n_tok);
-            let fn_name = mv_ext_name(w.ty, r1ptg)
-                .ok_or_else(|| Error::Unsupported("qwen4 mul_mv_ext kernel".into()))?;
-            let rows_per_sg = 32 / nxpsg;
-            let r0ptg = usize::try_from(rows_per_sg * nsg)
-                .map_err(|_| Error::Format("qwen4 mul_mv_ext r0ptg".into()))?;
-            let r1 =
-                usize::try_from(r1ptg).map_err(|_| Error::Format("qwen4 mul_mv_ext r1".into()))?;
-            let nsg_u =
-                usize::try_from(nsg).map_err(|_| Error::Format("qwen4 mul_mv_ext nsg".into()))?;
-            let elem_bytes = match w.ty {
-                WType::Q8_0 => 34u64,
-                WType::F16 => 2u64,
-                WType::F32 => 4u64,
-                WType::Bf16 | WType::Q4K => unreachable!(),
-            };
-            let row_bytes = w.ty.row_bytes(w.cols) as u64;
-            let args = make_mv_ext_args(w.cols, w.rows, n_tok, elem_bytes, row_bytes)?;
-            b.dispatch_fc(
-                fn_name,
-                &[(600, Fc::Short(nsg)), (601, Fc::Short(nxpsg))],
-                &Args::new()
-                    .val(0, &args)
-                    .buf(1, w.buf.all())
-                    .buf(2, x)
-                    .buf(3, out),
-                Grid::Groups(
-                    [w.rows.div_ceil(r0ptg), n_tok.div_ceil(r1), 1],
-                    [32, nsg_u, 1],
-                ),
-            )
-        }
         WType::Q4K => Err(Error::Unsupported(
             "qwen4 dense gemv does not support Q4_K weights".into(),
         )),
+        WType::F32 => {
+            if n_tok > 8 && w.cols.is_multiple_of(32) {
+                dense_mm(b, out, w, x, n_tok)
+            } else if n_tok == 1 {
+                ops::matmul(b, out, w.buf.all(), w.ty.ggml_type(), w.cols, w.rows, x)
+            } else {
+                mul_mv_ext(b, out, w, x, n_tok)
+            }
+        }
+        WType::F16 => {
+            if n_tok > 3 && n_tok <= 64 && (w.rows <= 512 || n_tok > 8) && w.cols.is_multiple_of(32)
+            {
+                dense_mm(b, out, w, x, n_tok)
+            } else if n_tok == 1 {
+                ops::matmul(b, out, w.buf.all(), w.ty.ggml_type(), w.cols, w.rows, x)
+            } else if n_tok <= 8 && w.cols.is_multiple_of(128) {
+                mul_mv_ext(b, out, w, x, n_tok)
+            } else {
+                mul_mm_f16(b, out, w, x, n_tok)
+            }
+        }
+        WType::Q8_0 => {
+            if (5..=32).contains(&n_tok)
+                && w.cols.is_multiple_of(32)
+                && w.rows.is_multiple_of(32)
+                && x.holds_f32(32 * w.cols)
+                && out.holds_f32(32 * w.rows)
+            {
+                let first = if n_tok <= 8 { 8 } else { 16 };
+                batch_mm_q8(b, out, w, x, first)?;
+                if n_tok > 16 {
+                    let x2 = x.f32s(16 * w.cols, 16 * w.cols);
+                    let o2 = out.f32s(16 * w.rows, 16 * w.rows);
+                    batch_mm_q8(b, o2, w, x2, 16)?;
+                }
+                Ok(())
+            } else if n_tok == 1 {
+                ops::matmul(b, out, w.buf.all(), w.ty.ggml_type(), w.cols, w.rows, x)
+            } else if n_tok <= 16 && w.cols.is_multiple_of(128) {
+                mul_mv_ext(b, out, w, x, n_tok)
+            } else {
+                mul_mm_q8_0(b, out, w, x, n_tok)
+            }
+        }
     }
 }
 

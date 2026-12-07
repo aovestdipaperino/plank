@@ -37,6 +37,51 @@ pub struct MulMvExtArgs {
 const _: () = assert!(size_of::<MulMvExtArgs>() == 112);
 pod!(MulMvExtArgs);
 
+/// `ds4_metal_args_mul_mm` (`metal/dense.metal` line 35;
+/// `ds4_gpu_make_mm_args`, `ds4_metal.m` ~5502).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MulMmArgs {
+    pub ne00: i32,
+    pub ne02: i32,
+    pub nb01: u64,
+    pub nb02: u64,
+    pub nb03: u64,
+    pub ne12: i32,
+    pub pad0: i32,
+    pub nb10: u64,
+    pub nb11: u64,
+    pub nb12: u64,
+    pub nb13: u64,
+    pub ne0: i32,
+    pub ne1: i32,
+    pub r2: i16,
+    pub r3: i16,
+    pub pad1: i32,
+}
+// ds4_metal_args_mul_mm: 88 bytes with 8-byte alignment.
+const _: () = assert!(size_of::<MulMmArgs>() == 88);
+pod!(MulMmArgs);
+
+/// `ds4_metal_args_qwen4_dense_mm` (`metal/qwen4.metal` line 4514;
+/// `ds4_gpu_qwen4_dense_mm_tensor` ~50338, `ds4_gpu_qwen4_batch_mm_q8_tensor`
+/// ~50423).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DenseMmArgs {
+    pub n_tokens: u32,
+    pub in_dim: u32,
+    pub out_rows: u32,
+    pub weight_type: u32,
+    pub row_bytes: u32,
+    pub n_split: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_dense_mm: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<DenseMmArgs>() == 32);
+pod!(DenseMmArgs);
+
 /// `ds4_metal_args_qwen4_gemv` (`metal/qwen4.metal` line 2702;
 /// `ds4_gpu_qwen4_multi_gemv_tensor`, `ds4_metal.m` ~50270).
 #[repr(C)]

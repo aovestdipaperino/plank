@@ -4689,3 +4689,19 @@ occupy `66,158,604` bytes (identical to `CpuStepper`), truncate/replay and
 restore-then-step are bit-identical on Metal, and cross-backend CPU/Metal
 snapshots preserve all 10 attention layers' f16 K/V caches bit for bit with
 next-6-step worst ratios `0.1056` (CPU to Metal) and `0.1753` (Metal to CPU).
+
+## Qwen4 Metal batched prefill (milestone 4b): FP16-operand GEMM tolerances
+
+`kernel_mul_mm_q8_0_f32` (`T > 32`, and its NAX direct-RHS variants) and
+`kernel_mul_mm_f16_f32` (`T > 64`, and its MPP direct-RHS variants) stage weight
+and/or activation tiles in `half` (`simdgroup_half8x8` / `matmul2d<half, ...>`),
+so their error against FP32 CPU `WeightRows::dot` is bounded by FP16 operand
+rounding (~`2e-4` to `1.8e-3` relative on `K = 2048..8192`), matching the C's
+`tests/ds4_test.c` (~1036, ~1130) and the `3e-3` half-operand GEMM bound in
+`tests/test_qwen4_kernels.c` (~1825-1827). Only the FP32-operand kernels
+(`mul_mv`, `mul_mv_ext`, `batch_mm_q8`, `dense_mm`, `dense_mm_f32_nax`,
+`multi_gemv`) hold the `3e-5` bound (`test_qwen4_kernels.c` ~3451, ~3485), and
+`hc::mix` holds `2e-5` through `T <= 64` (FP32 `dense_mm`) and `3e-3` above 64
+where its F16 `down`/`up` projections switch to `mul_mm_f16`. Also confirmed
+against `ds4_metal.m` (~21106, ~22011): both F16 (`T in 2..=8` when not taken
+by `dense_mm`) and F32 (`T in 2..=8`) dispatch `mul_mv_ext`, not `mul_mv_*_4`.

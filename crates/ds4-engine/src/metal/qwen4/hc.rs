@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 //! Qwen4 hyper-connection mix and combine on Metal:
-//! - [`mix`]: ports `qwen4_graph_hc_mix` (`ds4.c` ~59491) for T = 1 and T = 2
-//!   (`ds4_gpu_qwen4_hc_norm_tensor` ~48611, `lo` gemv, and
-//!   `ds4_gpu_qwen4_hc_gate_mix_tensor` ~48656).
+//! - [`mix`]: ports `qwen4_graph_hc_mix` (`ds4.c` ~59491) for any `t` up to
+//!   `cap_tokens` (`ds4_gpu_qwen4_hc_norm_tensor` ~48611, `lo` gemv,
+//!   `ds4_gpu_qwen4_hc_gate_mix_tensor` ~48656 at `t <= 8`, and the batched
+//!   GEMM path `hc_lo_act` ~50604 + `up` gemv + `hc_mix_rows` ~50618 at
+//!   `t > 8`).
 //! - [`combine`]: ports `ds4_gpu_qwen4_hc_combine_tensor` (`ds4_metal.m`
 //!   ~48694).
 
@@ -15,18 +17,19 @@ use crate::metal::{Args, Batch, Grid, View};
 use crate::qwen4::model::WType;
 use crate::{Error, Result};
 
-/// `qwen4_graph_hc_mix` (`ds4.c` ~59491) for T in `1..=2`:
+/// `qwen4_graph_hc_mix` (`ds4.c` ~59491) for any `t` in `1..=scratch.cap_tokens`:
 /// 1. `kernel_qwen4_hc_norm_<W>` (`ds4_metal.m` ~48611): grouped RMS norm of
 ///    `r` into `s.xn`, plus chunked injection dot partials into `s.inj` when
 ///    `w.inject` is `Some`.
 /// 2. `dense::gemv` of `w.down` over `s.xn` into `s.lo`.
-/// 3. `kernel_qwen4_hc_gate_mix_<W>` (`ds4_metal.m` ~48656): low-rank gate and
-///    stream mix into `s.mixed` (using the pair kernel at T = 2 and the
-///    register-prefetched F16 kernel on M5, matching the C).
+/// 3. At `t <= 8`, `kernel_qwen4_hc_gate_mix_<W>` (`ds4_metal.m` ~48656):
+///    low-rank gate and stream mix into `s.mixed`. At `t > 8`, the batched
+///    GEMM path: `kernel_qwen4_hc_lo_act`, `dense::gemv` of `w.up` into
+///    `s.hc_u`, and `kernel_qwen4_hc_mix_rows` into `s.mixed`.
 ///
 /// # Errors
-/// `t` outside `1..=2` or above `s.cap_tokens`, unsupported weight types,
-/// undersized views, or a Metal failure.
+/// `t == 0`, `t > scratch.cap_tokens`, unsupported weight types, undersized
+/// views, or a Metal failure.
 pub fn mix(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
@@ -34,9 +37,10 @@ pub fn mix(
     r: View<'_>,
     t: usize,
 ) -> Result<()> {
-    if t == 0 || t > 2 || t > scratch.cap_tokens {
+    if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
-            "qwen4::hc::mix only supports T in 1..=2 within cap_tokens (got {t})"
+            "qwen4::hc::mix requires T in 1..={} (got {t})",
+            scratch.cap_tokens
         )));
     }
     if !r.holds_f32(t * HC_DIM) {
@@ -44,7 +48,13 @@ pub fn mix(
     }
     hc_norm(batch, scratch, w, r, t)?;
     dense::gemv(batch, scratch.lo.all(), &w.down, scratch.xn.all(), t)?;
-    hc_gate_mix(batch, scratch, w, t)
+    if t > 8 {
+        hc_lo_act(batch, scratch, w, t)?;
+        dense::gemv(batch, scratch.hc_u.all(), &w.up, scratch.hc_lo_act.all(), t)?;
+        hc_mix_rows(batch, scratch, t)
+    } else {
+        hc_gate_mix(batch, scratch, w, t)
+    }
 }
 
 /// `ds4_gpu_qwen4_hc_norm_tensor` (`ds4_metal.m` ~48611) for T <= 2 (`reuse`
@@ -143,6 +153,47 @@ fn hc_gate_mix(b: &mut Batch<'_>, s: &Scratch, w: &ResHc, t: usize) -> Result<()
             [N_EMBD.div_ceil(nsg), if pair { 1 } else { t }, 1],
             [nsg * 32, 1, 1],
         ),
+    )
+}
+
+/// `ds4_gpu_qwen4_hc_lo_act_tensor` (`ds4_metal.m` ~50604).
+fn hc_lo_act(batch: &mut Batch<'_>, scratch: &Scratch, w: &ResHc, t: usize) -> Result<()> {
+    let n_rank = w.down.rows;
+    let total = t * n_rank;
+    let args = HcGateMixArgs {
+        n_tokens: u32::try_from(t).map_err(|_| Error::Format("hc_lo_act n_tokens".into()))?,
+        n_embd: 0,
+        n_hc: u32::try_from(N_HC).map_err(|_| Error::Format("hc_lo_act n_hc".into()))?,
+        n_rank: u32::try_from(n_rank).map_err(|_| Error::Format("hc_lo_act n_rank".into()))?,
+    };
+    batch.dispatch(
+        "kernel_qwen4_hc_lo_act",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, scratch.lo.all())
+            .buf(2, scratch.hc_lo_act.all()),
+        Grid::Groups([total.div_ceil(256), 1, 1], [256, 1, 1]),
+    )
+}
+
+/// `ds4_gpu_qwen4_hc_mix_rows_tensor` (`ds4_metal.m` ~50618).
+fn hc_mix_rows(b: &mut Batch<'_>, s: &Scratch, t: usize) -> Result<()> {
+    let args = HcGateMixArgs {
+        n_tokens: u32::try_from(t).map_err(|_| Error::Format("hc_mix_rows n_tokens".into()))?,
+        n_embd: u32::try_from(N_EMBD).map_err(|_| Error::Format("hc_mix_rows n_embd".into()))?,
+        n_hc: u32::try_from(N_HC).map_err(|_| Error::Format("hc_mix_rows n_hc".into()))?,
+        n_rank: 0,
+    };
+    b.dispatch(
+        "kernel_qwen4_hc_mix_rows",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, s.hc_u.all())
+            .buf(2, s.xn.all())
+            .buf(3, s.mixed.all()),
+        Grid::Groups([N_EMBD.div_ceil(256), t, 1], [256, 1, 1]),
     )
 }
 
