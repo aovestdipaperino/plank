@@ -4836,3 +4836,76 @@ likewise tracks the C (`ple` 0.9/1.0%, `hc_attn` 11.8/11.0%, `gdn` 28.9/28.9%,
    with idle-GPU pacing in the final interleaved session, 32K decode cleared
    the strict ceiling gate outright (`87.65 tok/s`, `60.1%` of ceiling,
    `103.8%` of C). Approved as a recorded thermal caveat on this laptop.
+
+## Qwen4 plank integration (milestone 5): NativeEngine, chat format A/B and full-stack verification
+
+`Qwen4Family` (`src/qwen4engine.rs`, Cargo feature `qwen4`, default on) runs
+Qwen4-35B-A3B (`qwen4exp`) behind `NativeEngine<Qwen4Family>` over
+`ds4_engine::qwen4::session::Session` (`MetalStepper` on macOS with
+`TensorApi::Auto` for Metal 4 NAX, `CpuStepper` elsewhere or under
+`PLANK_QWEN4_CPU=1`), reusing plank's existing `TOOLS_PROMPT_QWEN`,
+`trace_stream::qwen::QwenParser`, `ModelFamily::Qwen`, and `.qwn.kv`
+transcripts unchanged.
+
+- **`Session::snapshot_kv` is required for `NativeEngine::get_kv`.**
+  `NativeEngine::generate` calls `step_greedy` when `temperature == 0.0` or
+  when `QwenParser::param_close_prefix()` latches greedy sampling on a closing
+  tag, and `sync_to_prefix` can truncate directly onto a checkpoint. Both leave
+  `Session::logits == None`, so `Session::snapshot()` (which requires logits
+  for M3 parity) would fail and `NativeEngine::get_kv()` would silently drop
+  the `.kv_raw` snapshot. `Session::snapshot_kv()` writes `N_VOCAB * 4` zero
+  bytes in the logits slot when `self.logits` is `None` (safe because
+  `NativeEngine::set_kv` never reads logits from a restored blob); live runs
+  now save `.kv_raw` snapshots cleanly (~797-803 MB at 29K tokens).
+- **Resident-weight RAM fit excludes the 38.15 GiB n-gram table.**
+  `Qwen4Model::open` sums `model.metal_resident()` byte lengths before loading
+  weights (~20.54 GiB Q4K, ~35.92 GiB Q8_0), and `src/enginefit.rs` uses
+  `residentBytes` or `main.bytes - QWEN4_NGRAM_BYTES` (`40_960_917_504`), plus
+  8K KV (`26_240 * 8_192`) plus `QWEN4_RECURRENT_BYTES` (`64 MiB`), checked
+  against 80% of physical RAM (`(min_need * 100).div_ceil(80)`). Both checks
+  agree byte for byte at the boundary (`the_menu_dims_qwen4_where_the_engine_refuses`),
+  and per-tensor Metal buffers ignore `metal_max_buffer`.
+- **Chat format A/B (`ChatFormat::C` vs `ChatFormat::Template`) and M1 hazards.**
+  Tested on 4 live Q4K prompts (`list` tool call, `read` tool call, `--nothink`
+  reply mentioning literal `</think>`, and a 5-line Rust function):
+  - Both formats parsed `<tool_call>` cleanly, executed tools accurately, and
+    achieved 100% live turn-2 KV reuse (`reused == live` in `PLANK_KV_DEBUG`:
+    C 29029/29029 and 28985/28985; Template 28921/28921 and 28923/28923),
+    because `NativeEngine::reconcile` retains recorded assistant span token IDs
+    verbatim rather than re-rendering them (resolving M1 hazard 2 on live
+    turns; on text-only re-renders such as `/resume` without `.kv_raw`,
+    `Template` calls `py_trim` while `C` preserves exact bytes).
+  - Prompt 3 (`--nothink`) reproduced M1 hazard 1 live: a reply mentioning
+    literal `</think>` has no leading `<think>`, which caused `Template`'s
+    `split_reasoning` to mis-split prose before `</think>` into reasoning on
+    text re-render. Fixed in `Qwen4Family::translator_for` by emitting
+    `"<think></think>"` on non-thinking `Template` replies so `split_reasoning`
+    always splits at index 0 with empty reasoning (pinned by
+    `template_nothink_reply_mentioning_close_think_does_not_missplit`, without
+    changing M1 fixtures).
+  - M1 hazard 3 (`chat_begin` + `append_think_prefix` pairing) is wired on
+    `prev.is_none()` in `Qwen4Family::render` and verified in both formats.
+  - **Decision:** keep `ChatFormat::C` as the default (oracle-pinned, no
+    `py_trim` drift on text re-render, followed the 5-line constraint on prompt
+    4 where `Template`'s `"low"` effort for `ThinkMode::Medium` wrote 3 lines).
+    `PLANK_QWEN4_CHAT_FORMAT=template` remains available as an opt-in.
+- **Full-stack verification and decode speed (M5 Max, release `plank`):**
+  - Live headless tool calls (`list` on `crates/ds4-engine/src/qwen4`): both
+    Q4K (8.2 s wall, `reused=28959/28959`) and Q8_0 (9.7 s wall,
+    `reused=28945/28945`) opened on Metal (`context 262144 tokens, 6.4 GB of KV`),
+    executed the tool call, returned 14 `.rs` files, and saved `.qwn.kv` +
+    `.kv_raw`.
+  - CPU fallback (`PLANK_QWEN4_CPU=1 --minimal-prompt --nothink -n 8`) opened
+    and streamed 8 tokens cleanly in 8.8 s without Metal.
+  - Full-stack 2K-context decode (`prompt=2120`, `-n 128`, `--ui chart`):
+    - Q4K greedy (`--temp 0`): **92.5 tok/s** decode, **2356.4 tok/s** prefill
+      (clears the >= 90 tok/s gate and matches/exceeds M4b's 91.88 tok/s).
+    - Q8_0 greedy (`--temp 0`): **74.7 tok/s** decode, **1717.3 tok/s** prefill.
+    - Q4K sampled (`--temp 0.7`): initially **55.9 tok/s** because Qwen4's GGUF
+      has no `general.sampling.top_k`, causing `gemma_engine::Sampler::sample`
+      to allocate a 4 MB `Vec` and run 248,320 `f64::exp()` calls per token.
+      Skipping logits more than `40*t` below `max` and applying `min_p` before
+      collecting lifted sampled Q4K to **69.3 tok/s** (+24%). The remaining
+      ~3.6 ms/tok gap vs greedy is the 1 MB GPU-to-CPU logits readback in
+      `Out::Last` plus `Session::step`'s logits clone (GPU-side sampling or a
+      reusable logits buffer is a follow-up optimization if needed).
