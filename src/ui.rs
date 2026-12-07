@@ -31352,14 +31352,16 @@ mod tests {
         // An assistant turn that issued two tool calls via a DSML stanza.
         session.push(Message::assistant(concat!(
             "Sure.\n",
-            "<｜DSML｜tool_calls>\n",
-            "<｜DSML｜invoke name=\"read\">\n",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">a.rs</｜DSML｜parameter>\n",
-            "</｜DSML｜invoke>\n",
-            "<｜DSML｜invoke name=\"read\">\n",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">b.rs</｜DSML｜parameter>\n",
-            "</｜DSML｜invoke>\n",
-            "</｜DSML｜tool_calls>\n",
+            "<tool_call>\n",
+            "<function=read>\n",
+            "<parameter=path>\na.rs\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>\n",
+            "<tool_call>\n",
+            "<function=read>\n",
+            "<parameter=path>\nb.rs\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>\n",
         )));
         // The combined tool_result dispatch_all produces for that batch.
         session.push(Message::user(concat!(
@@ -40148,7 +40150,7 @@ or the user's next message aborts before its first token"
         on.memory.extract_every_n_turns = 1;
         on.memory.gate = true;
         on.memory.gate_percent = 60;
-        on.memory.gate_bias.ds4 = 30;
+        on.memory.gate_bias.qwen = 30;
         crate::settings::set_for_test(on);
         let _restore = AutoExtractGuard::new();
         let dir = scratch_dir("memgate-bias");

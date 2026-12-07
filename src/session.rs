@@ -84,8 +84,6 @@ const HISTORY_TOOL_MAX_LINES: usize = 12;
 const HISTORY_TOOL_MAX_BYTES: usize = 3000;
 
 const MAGIC: &str = "plank-session 1";
-/// Transcript extension for a `DeepSeek` session.
-const DS4_FILE_EXT: &str = ".ds4.kv";
 /// Transcript extension for a Qwen session.
 const QWEN_FILE_EXT: &str = ".qwn.kv";
 /// Transcript extension for a Gemma 4 session.
@@ -94,32 +92,13 @@ const GEMMA_FILE_EXT: &str = ".gemma.kv";
 const FLINT_FILE_EXT: &str = ".flint.kv";
 /// Transcript extension for an Inkling session.
 const INKLING_FILE_EXT: &str = ".inkling.kv";
-/// Transcript extension for a `DeepSeek` V4.1 session.
-///
-/// Note it is not a suffix of, nor suffixed by, [`DS4_FILE_EXT`]: `.ds4.kv`
-/// and `.ds41.kv` differ before the final `.kv`, so the plain `ends_with`
-/// matching everything here does keeps the two families apart.
-const DS41_FILE_EXT: &str = ".ds41.kv";
-/// The untagged extension every transcript used before the families split.
-///
-/// Migrated to [`DS4_FILE_EXT`] on first launch; nothing writes it any more.
+/// Common `.kv` suffix shared by every transcript extension.
 const LEGACY_FILE_EXT: &str = ".kv";
 
 /// The live model family, for the transcript extension.
-///
-/// Process-global, like the footer's copy in `status`, and for the same
-/// reason: a `SessionStore` is opened from places that hold no engine handle
-/// (the `/kvcache` browser, the insights reader), and threading a family
-/// through every one of them to name a file extension is not worth it.
-/// A tag rather than a flag: this was a `FAMILY_IS_QWEN` bool until V4.1
-/// arrived, and a third family no longer fits in a yes/no. `0` is the unset
-/// value an untouched static holds, so it has to stay `Ds4` — every transcript
-/// written before the families split was a `DeepSeek` one.
-static FAMILY_TAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(FAMILY_TAG_DS4);
+static FAMILY_TAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(FAMILY_TAG_QWEN);
 
-const FAMILY_TAG_DS4: u8 = 0;
 const FAMILY_TAG_QWEN: u8 = 1;
-const FAMILY_TAG_DS41: u8 = 2;
 const FAMILY_TAG_GEMMA: u8 = 3;
 const FAMILY_TAG_FLINT: u8 = 4;
 const FAMILY_TAG_INKLING: u8 = 5;
@@ -127,9 +106,7 @@ const FAMILY_TAG_INKLING: u8 = 5;
 /// The [`FAMILY_TAG`] value stored for `family`.
 fn family_tag(family: crate::gguf::ModelFamily) -> u8 {
     match family {
-        crate::gguf::ModelFamily::Ds4 => FAMILY_TAG_DS4,
-        crate::gguf::ModelFamily::Qwen => FAMILY_TAG_QWEN,
-        crate::gguf::ModelFamily::Ds41 => FAMILY_TAG_DS41,
+        crate::gguf::ModelFamily::Qwen | crate::gguf::ModelFamily::Unknown => FAMILY_TAG_QWEN,
         crate::gguf::ModelFamily::Gemma => FAMILY_TAG_GEMMA,
         crate::gguf::ModelFamily::Flint => FAMILY_TAG_FLINT,
         crate::gguf::ModelFamily::Inkling => FAMILY_TAG_INKLING,
@@ -139,20 +116,15 @@ fn family_tag(family: crate::gguf::ModelFamily) -> u8 {
 /// The family a stored [`FAMILY_TAG`] value names.
 fn family_from_tag(tag: u8) -> crate::gguf::ModelFamily {
     match tag {
-        FAMILY_TAG_QWEN => crate::gguf::ModelFamily::Qwen,
-        FAMILY_TAG_DS41 => crate::gguf::ModelFamily::Ds41,
         FAMILY_TAG_GEMMA => crate::gguf::ModelFamily::Gemma,
         FAMILY_TAG_FLINT => crate::gguf::ModelFamily::Flint,
         FAMILY_TAG_INKLING => crate::gguf::ModelFamily::Inkling,
-        // Including any value never stored: unset and unknown both read as the
-        // pre-split family, never as a wrong one.
-        _ => crate::gguf::ModelFamily::Ds4,
+        _ => crate::gguf::ModelFamily::Qwen,
     }
 }
 
 /// Records the live model family. Called once at startup, before any store is
-/// opened; unset means `Ds4`, which is what every transcript written before
-/// the families split was.
+/// opened; unset defaults to `Qwen`.
 pub fn set_family(family: crate::gguf::ModelFamily) {
     FAMILY_TAG.store(family_tag(family), std::sync::atomic::Ordering::Relaxed);
 }
@@ -170,17 +142,10 @@ fn current_ext() -> &'static str {
 }
 
 /// Transcript extension for a model of this family.
-///
-/// The families share one directory and are told apart here. The tag sits
-/// *before* the extension so a name still ends in `.kv`, and the id remains
-/// the part before the first dot — `validate_name` rejects `.`, so a tag can
-/// never be mistaken for part of an id.
 #[must_use]
 pub fn family_ext(family: crate::gguf::ModelFamily) -> &'static str {
     match family {
-        crate::gguf::ModelFamily::Ds4 => DS4_FILE_EXT,
-        crate::gguf::ModelFamily::Qwen => QWEN_FILE_EXT,
-        crate::gguf::ModelFamily::Ds41 => DS41_FILE_EXT,
+        crate::gguf::ModelFamily::Qwen | crate::gguf::ModelFamily::Unknown => QWEN_FILE_EXT,
         crate::gguf::ModelFamily::Gemma => GEMMA_FILE_EXT,
         crate::gguf::ModelFamily::Flint => FLINT_FILE_EXT,
         crate::gguf::ModelFamily::Inkling => INKLING_FILE_EXT,
@@ -1199,7 +1164,7 @@ impl SessionStore {
         Some(reclaimed)
     }
 
-    /// Renames untagged `<id>.kv` transcripts to `<id>.ds4.kv`, once.
+    /// Renames untagged `<id>.kv` transcripts to `<id>.qwn.kv`, once.
     ///
     /// Every transcript written before the families split was a `DeepSeek`
     /// one, so the tag is not a guess. Returns how many were renamed.
@@ -1212,58 +1177,14 @@ impl SessionStore {
     /// this idempotent without a marker file — a second launch simply finds
     /// nothing left to rename.
     ///
-    /// A rename that cannot happen (a name already taken, a permission
-    /// problem) is left alone and not counted, so the transcript stays
-    /// readable under its old name rather than disappearing.
-    #[must_use]
-    pub fn migrate_untagged_transcripts(&self) -> usize {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return 0;
-        };
-        let mut renamed = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let Some(stem) = name.strip_suffix(LEGACY_FILE_EXT) else {
-                continue;
-            };
-            // `.ds4.kv`, `.qwn.kv` and `.ds41.kv` all end in `.kv`, so the tagged files
-            // reach here too; their "stem" still carries the tag, and a stem
-            // containing a dot is never a valid id.
-            if !is_valid_id_prefix(stem) {
-                continue;
-            }
-            let to = self.dir.join(format!("{stem}{DS4_FILE_EXT}"));
-            if to.exists() {
-                continue;
-            }
-            if fs::rename(entry.path(), &to).is_ok() {
-                renamed += 1;
-            }
-        }
-        renamed
-    }
-
     /// Runs [`Self::migrate_legacy_blobs`] only when `dir` already exists,
     /// returning the bytes reclaimed (`Some(0)` or more) or `None`.
-    ///
-    /// `SessionStore::open` does a `create_dir_all`, which would create the
-    /// cache directory as a side effect on a brand-new install — and a
-    /// freshly created directory with no version marker is exactly what
-    /// `upgrade::classify` reads as a major version change, so a first-ever
-    /// launch would wrongly announce "cleared the image cache". Gating on
-    /// the directory already existing keeps a fresh install a true no-op:
-    /// nothing is created, nothing is opened, nothing is migrated.
     #[must_use]
     pub fn migrate_kvcache_if_present(dir: &Path) -> Option<u64> {
         if !dir.is_dir() {
             return None;
         }
         let store = Self::open(dir).ok()?;
-        let renamed = store.migrate_untagged_transcripts();
-        if renamed > 0 {
-            eprintln!("kvcache: tagged {renamed} existing transcripts as .ds4.kv");
-        }
         store.migrate_legacy_blobs()
     }
 
@@ -1836,7 +1757,7 @@ impl SessionStore {
 /// launch of the other, which is the whole cost the tag exists to avoid.
 ///
 /// Judged from the model name the sidecar recorded at capture time. An empty
-/// or unreadable model reads as `Ds4`, matching the `.kv` to `.ds4.kv`
+/// or unreadable model reads as `Ds4`, matching the `.kv` to `.qwn.kv`
 /// migration: anything written before the split was a `DeepSeek` blob.
 fn blob_family(meta: &crate::kvmeta::KvMeta) -> crate::gguf::ModelFamily {
     crate::gguf::ModelFamily::from(trace_stream::syntax::ToolSyntax::for_model_name(
@@ -3022,14 +2943,17 @@ mod tests {
             family_from_tag(family_tag(ModelFamily::Gemma)),
             ModelFamily::Gemma
         );
-        for f in [ModelFamily::Ds4, ModelFamily::Qwen, ModelFamily::Ds41] {
-            assert_ne!(family_tag(f), family_tag(ModelFamily::Gemma));
-            assert_ne!(family_ext(f), family_ext(ModelFamily::Gemma));
-        }
+        assert_ne!(
+            family_tag(ModelFamily::Qwen),
+            family_tag(ModelFamily::Gemma)
+        );
+        assert_ne!(
+            family_ext(ModelFamily::Qwen),
+            family_ext(ModelFamily::Gemma)
+        );
     }
 
-    /// Flint is tag 4: tags 0 to 3 are already persisted for the other
-    /// families and must keep their meaning.
+    /// Flint is tag 4: tags 1, 3 are persisted for Qwen and Gemma.
     #[test]
     fn flint_transcripts_have_their_own_extension() {
         use crate::gguf::ModelFamily;
@@ -3039,19 +2963,13 @@ mod tests {
             family_from_tag(family_tag(ModelFamily::Flint)),
             ModelFamily::Flint
         );
-        for f in [
-            ModelFamily::Ds4,
-            ModelFamily::Qwen,
-            ModelFamily::Ds41,
-            ModelFamily::Gemma,
-        ] {
+        for f in [ModelFamily::Qwen, ModelFamily::Gemma] {
             assert_ne!(family_tag(f), family_tag(ModelFamily::Flint));
             assert_ne!(family_ext(f), family_ext(ModelFamily::Flint));
         }
     }
 
-    /// Inkling is tag 5: tags 0 to 4 are already persisted for the other
-    /// families and must keep their meaning.
+    /// Inkling is tag 5.
     #[test]
     fn inkling_transcripts_have_their_own_extension_and_tag() {
         use crate::gguf::ModelFamily;
@@ -3061,13 +2979,7 @@ mod tests {
             family_from_tag(family_tag(ModelFamily::Inkling)),
             ModelFamily::Inkling
         );
-        for f in [
-            ModelFamily::Ds4,
-            ModelFamily::Qwen,
-            ModelFamily::Ds41,
-            ModelFamily::Gemma,
-            ModelFamily::Flint,
-        ] {
+        for f in [ModelFamily::Qwen, ModelFamily::Gemma, ModelFamily::Flint] {
             assert_ne!(family_tag(f), family_tag(ModelFamily::Inkling));
             assert_ne!(family_ext(f), family_ext(ModelFamily::Inkling));
         }
@@ -3181,7 +3093,7 @@ mod tests {
         std::fs::write(proj.join("project-7c02.kv_raw"), vec![0u8; 50]).unwrap();
         std::fs::write(dir.join("cheeky-bell.kv_raw"), vec![0u8; 200]).unwrap();
         // Neither a transcript nor an in-flight temp file is a node.
-        std::fs::write(dir.join("cheeky-bell.ds4.kv"), b"plank-session 1\n").unwrap();
+        std::fs::write(dir.join("cheeky-bell.qwn.kv"), b"plank-session 1\n").unwrap();
         std::fs::write(dir.join("cheeky-bell.kv_raw.tmp.99"), b"x").unwrap();
 
         let mut nodes = store.kv_nodes();
@@ -3257,45 +3169,40 @@ mod tests {
     /// and diffing against it explains a DS4-family miss with a Qwen diff.
     #[test]
     fn the_system_prompt_note_is_named_per_family() {
-        let ds4 = sysprompt_note_name(crate::gguf::ModelFamily::Ds4);
         let qwen = sysprompt_note_name(crate::gguf::ModelFamily::Qwen);
-        assert_eq!(ds4, "sysprompt-last.ds4.prompt");
+        let gemma = sysprompt_note_name(crate::gguf::ModelFamily::Gemma);
         assert_eq!(qwen, "sysprompt-last.qwn.prompt");
-        assert_ne!(ds4, qwen, "one family's note must never shadow the other's");
+        assert_eq!(gemma, "sysprompt-last.gemma.prompt");
+        assert_ne!(
+            qwen, gemma,
+            "one family's note must never shadow the other's"
+        );
 
-        // Every spelling is swept, so switching families cannot leave the
-        // other's note behind as cache the tally never accounts for — and the
-        // untagged legacy name is swept too, since it can never be attributed.
-        assert!(is_sysprompt_note(&ds4));
         assert!(is_sysprompt_note(&qwen));
+        assert!(is_sysprompt_note(&gemma));
         assert!(is_sysprompt_note(LEGACY_SYSPROMPT_NOTE_NAME));
-        // A checkpoint blob is not a note: `.kv_raw` must keep reaching the
-        // byte-budget tally rather than being deleted as a diagnostic.
         assert!(!is_sysprompt_note("sysprompt-a19f.kv_raw"));
-        assert!(!is_sysprompt_note("cheeky-bell.ds4.kv"));
+        assert!(!is_sysprompt_note("cheeky-bell.qwn.kv"));
     }
 
-    /// A note written under one family is invisible to the other, so the miss
-    /// explanation either diffs against that family's own last prompt or says
-    /// nothing at all. Saying nothing beats saying something false.
     #[test]
     fn a_note_from_one_family_is_not_read_by_the_other() {
         let dir = std::env::temp_dir().join(format!("plank-spnote-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = SessionStore::open(&dir).unwrap();
         std::fs::write(
-            dir.join(sysprompt_note_name(crate::gguf::ModelFamily::Qwen)),
-            "the qwen prompt",
+            dir.join(sysprompt_note_name(crate::gguf::ModelFamily::Gemma)),
+            "the gemma prompt",
         )
         .unwrap();
-        // The live family is DeepSeek by default, so the Qwen note is not it.
-        assert_eq!(family(), crate::gguf::ModelFamily::Ds4);
+        // The live family is Qwen by default, so the Gemma note is not it.
+        assert_eq!(family(), crate::gguf::ModelFamily::Qwen);
         assert_eq!(store.system_prompt_note(), None);
 
-        store.store_system_prompt_note("the ds4 prompt").unwrap();
+        store.store_system_prompt_note("the qwen prompt").unwrap();
         assert_eq!(
             store.system_prompt_note().as_deref(),
-            Some("the ds4 prompt")
+            Some("the qwen prompt")
         );
         assert_eq!(
             std::fs::read_to_string(dir.join(sysprompt_note_name(crate::gguf::ModelFamily::Qwen)))
@@ -3320,7 +3227,7 @@ mod tests {
         std::fs::write(dir.join("cheeky-bell.payload"), vec![0u8; 200]).unwrap();
         std::fs::write(proj.join("project-7c02.kv"), vec![0u8; 50]).unwrap();
         std::fs::write(dir.join("sysprompt-last.prompt"), b"old prompt").unwrap();
-        std::fs::write(dir.join("cheeky-bell.ds4.kv"), b"plank-session 1\n").unwrap();
+        std::fs::write(dir.join("cheeky-bell.qwn.kv"), b"plank-session 1\n").unwrap();
 
         // Nested one level below the project directory: the sweep must not
         // recurse into it, so this legacy-named file must survive untouched.
@@ -3337,7 +3244,7 @@ mod tests {
         assert!(!proj.join("project-7c02.kv").exists());
         assert!(!dir.join("sysprompt-last.prompt").exists());
         assert!(
-            dir.join("cheeky-bell.ds4.kv").exists(),
+            dir.join("cheeky-bell.qwn.kv").exists(),
             "transcripts must survive: resuming pays one re-prefill, it does not lose the conversation"
         );
         assert!(
@@ -3429,7 +3336,7 @@ hello\n";
     fn a_pre_branching_session_file_loads_as_a_single_branch_tree() {
         let dir = temp_dir("legacyload");
         let store = SessionStore::open(&dir).unwrap();
-        fs::write(dir.join("old-session.ds4.kv"), LEGACY_SESSION).unwrap();
+        fs::write(dir.join("old-session.qwn.kv"), LEGACY_SESSION).unwrap();
 
         let s = store.load("old-session").unwrap();
         assert_eq!(s.title, "hello");
@@ -3457,7 +3364,7 @@ hello\n";
         s.push(Message::user("hello"));
         s.push(Message::assistant("hi"));
         let id = store.save(&mut s).unwrap();
-        let bytes = fs::read(dir.join(format!("{id}.ds4.kv"))).unwrap();
+        let bytes = fs::read(dir.join(format!("{id}.qwn.kv"))).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("\nnode "), "{text}");
         let _ = fs::remove_dir_all(&dir);
@@ -3501,7 +3408,7 @@ hello\n";
         let dir = temp_dir("badnode");
         let store = SessionStore::open(&dir).unwrap();
         fs::write(
-            dir.join("bad-session.ds4.kv"),
+            dir.join("bad-session.qwn.kv"),
             b"plank-session 1\ncreated 1\nused 2\ntitle 2\nhi\nmsg user 2\nhi\nnode 2 - bogus 1\nx\n",
         )
         .unwrap();
@@ -3586,7 +3493,7 @@ hello\n";
         let dir = temp_dir("danglingnode");
         let store = SessionStore::open(&dir).unwrap();
         fs::write(
-            dir.join("dangle-session.ds4.kv"),
+            dir.join("dangle-session.qwn.kv"),
             b"plank-session 1\ncreated 1\nused 2\ntitle 2\nhi\nmsg user 2\nhi\nnode 9 7 user 4\nlost\n",
         )
         .unwrap();
@@ -3604,7 +3511,7 @@ hello\n";
         s.push(Message::user("hi"));
         store.save(&mut s).unwrap();
         fs::write(dir.join("sysprompt.kv"), b"legacy").unwrap();
-        fs::write(dir.join("sysprompt-0123456789ab.ds4.kv"), b"kv").unwrap();
+        fs::write(dir.join("sysprompt-0123456789ab.qwn.kv"), b"kv").unwrap();
         let entries = store.list().unwrap();
         assert_eq!(entries.len(), 1, "checkpoints must be skipped: {entries:?}");
         assert_eq!(entries[0].id, s.id);
@@ -3837,96 +3744,20 @@ hello\n";
     #[test]
     fn the_families_tag_their_transcripts_differently() {
         use crate::gguf::ModelFamily;
-        assert_eq!(family_ext(ModelFamily::Ds4), ".ds4.kv");
         assert_eq!(family_ext(ModelFamily::Qwen), ".qwn.kv");
-        assert_ne!(family_ext(ModelFamily::Ds4), family_ext(ModelFamily::Qwen));
-        // Both still end in `.kv`, so anything matching on that keeps working.
-        for f in [ModelFamily::Ds4, ModelFamily::Qwen, ModelFamily::Ds41] {
+        assert_eq!(family_ext(ModelFamily::Gemma), ".gemma.kv");
+        assert_eq!(family_ext(ModelFamily::Flint), ".flint.kv");
+        assert_eq!(family_ext(ModelFamily::Inkling), ".inkling.kv");
+        for f in [
+            ModelFamily::Qwen,
+            ModelFamily::Gemma,
+            ModelFamily::Flint,
+            ModelFamily::Inkling,
+        ] {
             assert!(family_ext(f).ends_with(LEGACY_FILE_EXT));
         }
     }
 
-    /// V4.1 shares the cache directory with V4, and `.ds41.kv` also ends in
-    /// `.kv` — the one arrangement where a sloppy suffix match would let one
-    /// family read the other's transcripts.
-    #[test]
-    fn ds41_has_its_own_transcript_extension() {
-        use crate::gguf::ModelFamily;
-        assert_eq!(family_ext(ModelFamily::Ds41), ".ds41.kv");
-        // `.ds4.kv` must not match a `.ds41.kv` name by suffix.
-        assert!(!"wily-curie.ds41.kv".ends_with(family_ext(ModelFamily::Ds4)));
-        assert!(!"wily-curie.ds4.kv".ends_with(family_ext(ModelFamily::Ds41)));
-        assert_eq!(
-            sysprompt_note_name(ModelFamily::Ds41),
-            "sysprompt-last.ds41.prompt"
-        );
-    }
-
-    /// Untagged transcripts are renamed once, at the top level only.
-    #[test]
-    fn the_migration_tags_untagged_transcripts_without_recursing() {
-        let dir = temp_dir("tag-migrate");
-        let store = SessionStore::open(&dir).unwrap();
-        fs::write(dir.join("cheeky-bell.kv"), b"plank-session 1\n").unwrap();
-        fs::write(dir.join("zippy-kennedy.kv"), b"plank-session 1\n").unwrap();
-        // Already tagged: must be left exactly as it is.
-        fs::write(dir.join("wily-curie.qwn.kv"), b"plank-session 1\n").unwrap();
-        // Also already tagged, and the family whose transcripts the
-        // untagged-rename path must never mistake for the legacy `.kv`
-        // extension it targets.
-        fs::write(dir.join("plucky-turing.ds41.kv"), b"plank-session 1\n").unwrap();
-        // A per-project checkpoint tree. Transcripts never live here, and
-        // walking it at every launch would be scanning for nothing.
-        let proj = dir.join("abcdef123456");
-        fs::create_dir_all(&proj).unwrap();
-        fs::write(proj.join("project-7c02.kv"), b"blob").unwrap();
-
-        assert_eq!(store.migrate_untagged_transcripts(), 2);
-        assert!(dir.join("cheeky-bell.ds4.kv").exists());
-        assert!(dir.join("zippy-kennedy.ds4.kv").exists());
-        assert!(
-            !dir.join("cheeky-bell.kv").exists(),
-            "untagged name is gone"
-        );
-        assert!(
-            dir.join("wily-curie.qwn.kv").exists(),
-            "tagged file untouched"
-        );
-        assert!(
-            dir.join("plucky-turing.ds41.kv").exists(),
-            "ds41-tagged file untouched"
-        );
-        assert!(
-            proj.join("project-7c02.kv").exists(),
-            "the subdirectory must not be walked"
-        );
-
-        // Idempotent with no marker file: a second launch finds nothing left.
-        assert_eq!(store.migrate_untagged_transcripts(), 0);
-    }
-
-    /// A rename that cannot happen must leave the transcript readable under
-    /// its old name rather than losing it.
-    #[test]
-    fn a_blocked_rename_keeps_the_original() {
-        let dir = temp_dir("tag-collide");
-        let store = SessionStore::open(&dir).unwrap();
-        fs::write(dir.join("cheeky-bell.kv"), b"old\n").unwrap();
-        fs::write(dir.join("cheeky-bell.ds4.kv"), b"new\n").unwrap();
-        assert_eq!(store.migrate_untagged_transcripts(), 0);
-        assert!(dir.join("cheeky-bell.ds4.kv").exists(), "original kept");
-        assert_eq!(
-            fs::read_to_string(dir.join("cheeky-bell.ds4.kv")).unwrap(),
-            "new\n",
-            "the tagged file was not overwritten"
-        );
-    }
-
-    /// One directory, but the sweep must still only consider its own
-    /// family's blobs — otherwise each launch evicts the other model's
-    /// checkpoints under the shared byte budget, which is exactly what the
-    /// tag prevents. Kept a pure check on the metadata rather than a test that
-    /// flips the process-global family, which parallel tests read.
     #[test]
     fn a_blobs_family_comes_from_the_model_it_was_captured_under() {
         use crate::gguf::ModelFamily;
@@ -3935,17 +3766,10 @@ hello\n";
             model: m.into(),
             ..KvMeta::synthesized(KvRole::Session, "fp", 1, 0)
         };
-        assert_eq!(
-            blob_family(&with_model("Qwen3.8 Flash Next")),
-            ModelFamily::Qwen
-        );
-        assert_eq!(
-            blob_family(&with_model("DeepSeek V4 Flash")),
-            ModelFamily::Ds4
-        );
-        // Unknown or absent reads as ds4, matching the `.kv` -> `.ds4.kv`
-        // migration: anything written before the split was DeepSeek.
-        assert_eq!(blob_family(&with_model("")), ModelFamily::Ds4);
+        assert_eq!(blob_family(&with_model("Qwen4 35B A3B")), ModelFamily::Qwen);
+        assert_eq!(blob_family(&with_model("Gemma 4 E4B")), ModelFamily::Gemma);
+        assert_eq!(blob_family(&with_model("Flint NVFP4")), ModelFamily::Flint);
+        assert_eq!(blob_family(&with_model("")), ModelFamily::Qwen);
     }
 
     #[test]
@@ -4626,7 +4450,7 @@ hello\n";
         }
         // Force distinct last_used ordering by rewriting the "used" header.
         for (i, id) in ids.iter().enumerate() {
-            let path = dir.join(format!("{id}.ds4.kv"));
+            let path = dir.join(format!("{id}.qwn.kv"));
             let text = fs::read_to_string(&path).unwrap();
             let text = text
                 .lines()
@@ -4890,7 +4714,7 @@ hello\n";
             "\n",
             "hi\n",
         );
-        let path = dir.join("legacy-one.ds4.kv");
+        let path = dir.join("legacy-one.qwn.kv");
         fs::write(&path, legacy).unwrap();
 
         let mut loaded = store.load("legacy-one").unwrap();
@@ -4980,7 +4804,7 @@ hello\n";
 
         // A malformed record is corruption, not a silent default.
         let bad = text.replace("showThinking=true", "showThinking=yes!");
-        fs::write(dir.join("bad-render.ds4.kv"), bad).unwrap();
+        fs::write(dir.join("bad-render.qwn.kv"), bad).unwrap();
         assert!(store.load("bad-render").is_err());
         let _ = fs::remove_dir_all(&dir);
     }

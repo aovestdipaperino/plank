@@ -615,8 +615,6 @@ impl MemorySettings {
 /// typo cannot switch the gate fully on or off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct GateBias {
-    pub ds4: i32,
-    pub ds41: i32,
     pub qwen: i32,
     pub gemma: i32,
     pub flint: i32,
@@ -631,9 +629,7 @@ impl GateBias {
     #[must_use]
     pub fn key(family: crate::gguf::ModelFamily) -> &'static str {
         match family {
-            crate::gguf::ModelFamily::Ds4 => "ds4",
-            crate::gguf::ModelFamily::Ds41 => "ds41",
-            crate::gguf::ModelFamily::Qwen => "qwen",
+            crate::gguf::ModelFamily::Qwen | crate::gguf::ModelFamily::Unknown => "qwen",
             crate::gguf::ModelFamily::Gemma => "gemma",
             crate::gguf::ModelFamily::Flint => "flint",
             crate::gguf::ModelFamily::Inkling => "inkling",
@@ -644,12 +640,11 @@ impl GateBias {
     #[must_use]
     pub fn for_family(&self, family: crate::gguf::ModelFamily) -> i32 {
         match family {
-            crate::gguf::ModelFamily::Ds4 => self.ds4,
-            crate::gguf::ModelFamily::Ds41 => self.ds41,
             crate::gguf::ModelFamily::Qwen => self.qwen,
             crate::gguf::ModelFamily::Gemma => self.gemma,
             crate::gguf::ModelFamily::Flint => self.flint,
             crate::gguf::ModelFamily::Inkling => self.inkling,
+            crate::gguf::ModelFamily::Unknown => 0,
         }
     }
 }
@@ -1034,8 +1029,6 @@ impl Settings {
                     *field = v.clamp(-GateBias::MAX_ABS, GateBias::MAX_ABS);
                 }
             };
-            set("ds4", &mut self.memory.gate_bias.ds4);
-            set("ds41", &mut self.memory.gate_bias.ds41);
             set("qwen", &mut self.memory.gate_bias.qwen);
             set("gemma", &mut self.memory.gate_bias.gemma);
             set("flint", &mut self.memory.gate_bias.flint);
@@ -1674,8 +1667,6 @@ impl Settings {
                 "gateBias",
                 (b != GateBias::default()).then(|| {
                     Json::Obj(vec![
-                        ("ds4".to_string(), inum(b.ds4)),
-                        ("ds41".to_string(), inum(b.ds41)),
                         ("qwen".to_string(), inum(b.qwen)),
                         ("gemma".to_string(), inum(b.gemma)),
                         ("flint".to_string(), inum(b.flint)),
@@ -2943,9 +2934,10 @@ mod tests {
         let s = Settings::default();
         assert_eq!(s.memory.gate_bias, GateBias::default());
         for f in [
-            crate::gguf::ModelFamily::Ds4,
-            crate::gguf::ModelFamily::Ds41,
             crate::gguf::ModelFamily::Qwen,
+            crate::gguf::ModelFamily::Gemma,
+            crate::gguf::ModelFamily::Flint,
+            crate::gguf::ModelFamily::Inkling,
         ] {
             assert_eq!(s.memory.gate_threshold_percent(f), 60);
         }
@@ -2983,15 +2975,10 @@ mod tests {
     #[test]
     fn memory_gate_bias_overlay_is_per_family_signed_and_clamped() {
         let mut s = Settings::default();
-        s.overlay(r#"{"memory":{"gateBias":{"ds4":7,"qwen":-4,"ds41":500}}}"#);
-        assert_eq!(s.memory.gate_bias.ds4, 7);
+        // Legacy `ds4`/`ds41` keys in existing user settings files are ignored cleanly.
+        s.overlay(r#"{"memory":{"gateBias":{"ds4":7,"qwen":-4,"gemma":500}}}"#);
         assert_eq!(s.memory.gate_bias.qwen, -4);
-        assert_eq!(s.memory.gate_bias.ds41, GateBias::MAX_ABS);
-        assert_eq!(
-            s.memory
-                .gate_threshold_percent(crate::gguf::ModelFamily::Ds4),
-            67
-        );
+        assert_eq!(s.memory.gate_bias.gemma, GateBias::MAX_ABS);
         assert_eq!(
             s.memory
                 .gate_threshold_percent(crate::gguf::ModelFamily::Qwen),
@@ -3000,7 +2987,7 @@ mod tests {
         // 60 + 50 clamps to 100, not 110.
         assert_eq!(
             s.memory
-                .gate_threshold_percent(crate::gguf::ModelFamily::Ds41),
+                .gate_threshold_percent(crate::gguf::ModelFamily::Gemma),
             100
         );
     }
@@ -3050,13 +3037,13 @@ mod tests {
         assert!(!text.contains("gateBias"), "{text}");
 
         let mut s = Settings::default();
-        s.memory.gate_bias.ds4 = 7;
+        s.memory.gate_bias.qwen = 7;
         s.save_to(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let mut reloaded = Settings::default();
         reloaded.overlay(&text);
-        assert_eq!(reloaded.memory.gate_bias.ds4, 7);
-        assert_eq!(reloaded.memory.gate_bias.qwen, 0);
+        assert_eq!(reloaded.memory.gate_bias.qwen, 7);
+        assert_eq!(reloaded.memory.gate_bias.gemma, 0);
 
         std::fs::remove_dir_all(&dir).ok();
     }

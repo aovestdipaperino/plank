@@ -5015,4 +5015,13 @@ Once hosting URLs exist, bump `engines.json` to `"version": 3`, set
 }
 ```
 
+### Unrecognized GGUF architectures (`ModelFamily::Unknown`)
+
+After removing `ModelFamily::Ds4` and `ModelFamily::Ds41` in M6, `gguf::family_of`
+returns `ModelFamily::Unknown` for unrecognized, unreadable, or non-GGUF files
+rather than defaulting to `ModelFamily::Qwen`. Defaulting to `Qwen` would
+misclassify DeepSeek, Llama, or GLM files as Qwen4; `ModelFamily::Unknown` lets
+routing refuse them cleanly as unsupported.
+
+
 

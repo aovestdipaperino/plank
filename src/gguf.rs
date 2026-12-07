@@ -13,22 +13,17 @@ use std::path::Path;
 /// The model families plank treats differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ModelFamily {
-    /// `DeepSeek` V4 and anything else the C falls through to.
+    /// Qwen4 (`qwen4exp`), run on the native Rust engine (`qwen4engine`).
     #[default]
-    Ds4,
-    /// Qwen3.8-Flash-Next (`qwen4exp`).
     Qwen,
-    /// `DeepSeek` V4.1 Flash (`deepseek41`). A distinct family, not a revision
-    /// of V4: its weights, vision encoder and tokenizer are not interchangeable,
-    /// and it speaks its own DSML dialect, so nothing captured under one family
-    /// may be replayed under the other.
-    Ds41,
     /// Gemma 4 (`gemma4`), run on the native Rust engine (`gemmaengine`).
     Gemma,
     /// Flint (`flint`), run on the native Rust engine (`flintengine`).
     Flint,
     /// Inkling 2 (`inkling2`, `inkling2_loop`), run on the native Rust engine.
     Inkling,
+    /// Unrecognized or unreadable GGUF architecture (explicitly refused at open).
+    Unknown,
 }
 
 impl ModelFamily {
@@ -36,12 +31,11 @@ impl ModelFamily {
     #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Ds4 => "ds4",
-            Self::Ds41 => "ds41",
             Self::Qwen => "qwen",
             Self::Gemma => "gemma",
             Self::Flint => "flint",
             Self::Inkling => "inkling",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -62,14 +56,8 @@ impl From<trace_stream::syntax::ToolSyntax> for ModelFamily {
     }
 }
 
-/// The `general.architecture` value the C matches for Qwen3.8-Flash-Next.
+/// The `general.architecture` value for the `qwen4exp` family (Qwen4-35B-A3B).
 const QWEN_ARCH: &str = "qwen4exp";
-
-/// The `general.architecture` value the C matches for `DeepSeek` V4.1 Flash.
-///
-/// V4's is `deepseek4`, which is *not* a prefix match away: the C compares the
-/// whole string, so `deepseek41` must be listed on its own.
-const DS41_ARCH: &str = "deepseek41";
 
 /// The `general.architecture` value of a Gemma 4 GGUF.
 pub const GEMMA4_ARCH: &str = "gemma4";
@@ -92,21 +80,17 @@ const MAX_STRING_BYTES: u64 = 64 * 1024;
 /// one the engine would load either.
 const MAX_KV_PAIRS: u64 = 1 << 20;
 
-/// The family of the model at `path`, defaulting to [`ModelFamily::Ds4`].
-///
-/// Unreadable, truncated, or non-GGUF files read as `Ds4`, which is the same
-/// fallthrough the C takes for an unrecognized architecture. Getting a real
-/// answer is what matters here; a wrong file fails at open with the engine's
-/// own diagnostic, which is better than one invented here.
+/// The family of the model at `path`, returning [`ModelFamily::Unknown`] for
+/// unrecognized, unreadable, truncated, or non-GGUF files so unsupported models
+/// are refused explicitly rather than misclassified.
 #[must_use]
 pub fn family_of(path: &Path) -> ModelFamily {
     match architecture(path).as_deref() {
         Some(QWEN_ARCH) => ModelFamily::Qwen,
-        Some(DS41_ARCH) => ModelFamily::Ds41,
         Some(GEMMA4_ARCH) => ModelFamily::Gemma,
         Some(FLINT_ARCH) => ModelFamily::Flint,
         Some(INKLING_ARCH_LOOP | INKLING_ARCH) => ModelFamily::Inkling,
-        _ => ModelFamily::Ds4,
+        _ => ModelFamily::Unknown,
     }
 }
 
@@ -177,53 +161,10 @@ fn find_value<T>(
 
 /// The context window the model at `path` declares it supports, from its
 /// `<architecture>.context_length` key.
-///
-/// This is the window the model runs at without any extra rope scaling the
-/// user has to opt into: `DeepSeek` V4 declares 1048576 (its `YaRN` is built
-/// into the checkpoint), Qwen3.8 declares its native 262144. `None` when the
-/// file does not say (V4.1 carries the figure only inside its JSON config).
 #[must_use]
 pub fn context_length(path: &Path) -> Option<u64> {
     let arch = architecture(path)?;
     uint_value(path, &format!("{arch}.context_length"))
-}
-
-/// The C engine's window when the user did not pass `-c`: the configured
-/// default, capped at the window the model at `path` declares.
-///
-/// Opening Qwen3.8 at the 1048576-token default ran it past its native
-/// 262144 tokens without the `YaRN` that range needs, and planned ~33 GiB of KV
-/// for positions the model cannot use well. `DS4_QWEN4_YARN_FACTOR` is the
-/// user's own opt-in to static `YaRN`, which the C applies for a factor above 1,
-/// so it scales Qwen's cap by the same factor.
-#[must_use]
-pub fn default_ctx_size(path: &Path, configured: i32) -> i32 {
-    let yarn = if family_of(path) == ModelFamily::Qwen {
-        std::env::var("DS4_QWEN4_YARN_FACTOR")
-            .ok()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-    } else {
-        None
-    };
-    cap_ctx(configured, context_length(path), yarn)
-}
-
-/// [`default_ctx_size`] without the file and the environment: `configured`,
-/// capped at `native` scaled by a `YaRN` `factor` above 1.
-fn cap_ctx(configured: i32, native: Option<u64>, yarn_factor: Option<f64>) -> i32 {
-    let Some(native) = native.filter(|&n| n > 0) else {
-        return configured;
-    };
-    #[allow(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss
-    )]
-    let cap = match yarn_factor.filter(|f| f.is_finite() && *f > 1.0) {
-        Some(f) => (native as f64 * f) as u64,
-        None => native,
-    };
-    i32::try_from(cap).map_or(configured, |cap| configured.min(cap))
 }
 
 fn read_exact<const N: usize>(r: &mut impl Read) -> Option<[u8; N]> {
@@ -607,16 +548,12 @@ mod tests {
         use trace_stream::syntax::ToolSyntax;
         assert_eq!(ModelFamily::from(ToolSyntax::Qwen), ModelFamily::Qwen);
         assert_eq!(
-            ModelFamily::from(ToolSyntax::for_model_name("Qwen3.8 Flash Next")),
-            ModelFamily::Qwen
-        );
-        assert_eq!(
             ModelFamily::from(ToolSyntax::for_model_name("Qwen4 35B A3B")),
             ModelFamily::Qwen
         );
         assert_eq!(
-            ModelFamily::from(ToolSyntax::for_model_name("DeepSeek V4 Flash")),
-            ModelFamily::Ds4
+            ModelFamily::from(ToolSyntax::for_model_name("Gemma 4 E4B")),
+            ModelFamily::Gemma
         );
     }
 
@@ -637,25 +574,32 @@ mod tests {
     fn skips_preceding_values_of_every_shape() {
         let p = Gguf::default()
             .u32_val("general.file_type", 7)
-            .str_val("general.name", "DeepSeek V4 Flash")
+            .str_val("general.name", "Qwen4 35B A3B")
             .u32_array("some.dims", &[1, 2, 3, 4])
             .str_array("tokenizer.ggml.tokens", &["a", "bb", "ccc"])
-            .str_val("general.architecture", "deepseek4")
+            .str_val("general.architecture", "llama")
             .write("skip");
-        assert_eq!(architecture(&p).as_deref(), Some("deepseek4"));
-        assert_eq!(family_of(&p), ModelFamily::Ds4);
+        assert_eq!(architecture(&p).as_deref(), Some("llama"));
+        assert_eq!(family_of(&p), ModelFamily::Unknown);
         let _ = std::fs::remove_file(p);
     }
 
-    /// Anything the C would not recognize as Qwen must read as the `DeepSeek`
-    /// fallthrough, which is the same thing `config_validate_model` does.
+    /// Unrecognized architectures return [`ModelFamily::Unknown`] rather than
+    /// misclassifying unsupported models as Qwen.
     #[test]
-    fn unknown_architectures_fall_through_to_ds4() {
-        for arch in ["deepseek4", "glm-dsa", "glm5-next", "llama", ""] {
+    fn unknown_architectures_return_unknown() {
+        for arch in [
+            "deepseek4",
+            "deepseek41",
+            "glm-dsa",
+            "glm5-next",
+            "llama",
+            "",
+        ] {
             let p = Gguf::default()
                 .str_val("general.architecture", arch)
                 .write("other");
-            assert_eq!(family_of(&p), ModelFamily::Ds4, "{arch}");
+            assert_eq!(family_of(&p), ModelFamily::Unknown, "{arch}");
             let _ = std::fs::remove_file(p);
         }
     }
@@ -707,38 +651,14 @@ mod tests {
         assert_eq!(ModelFamily::Inkling.as_str(), "inkling");
     }
 
-    /// `deepseek41` is not a prefix match away from `deepseek4` and must not
-    /// fall through to it: it is its own family, with its own weights,
-    /// vision encoder, tokenizer and DSML dialect.
-    #[test]
-    fn deepseek41_arch_is_its_own_family() {
-        let p = Gguf::default()
-            .str_val("general.architecture", "deepseek41")
-            .write("ds41");
-        assert_eq!(family_of(&p), ModelFamily::Ds41);
-        let _ = std::fs::remove_file(p);
-    }
-
-    /// The probe and the dialect selector must agree for V4.1 too, the same
-    /// way `the_dialect_and_the_family_agree` checks it for V4 and Qwen.
-    #[test]
-    fn v41_dialect_maps_to_the_v41_family() {
-        use trace_stream::syntax::ToolSyntax;
-        assert_eq!(ModelFamily::from(ToolSyntax::Gemma), ModelFamily::Gemma);
-        assert_eq!(
-            ModelFamily::from(ToolSyntax::for_model_name("DeepSeek V4.1 Flash")),
-            ModelFamily::Ds41
-        );
-    }
-
     /// A probe is run on whatever path the user passed, so it has to survive
     /// files that are not models at all rather than panic or hang.
     #[test]
-    fn junk_and_missing_files_are_not_qwen() {
+    fn junk_and_missing_files_are_unknown() {
         assert_eq!(architecture(Path::new("/nonexistent/x.gguf")), None);
         assert_eq!(
             family_of(Path::new("/nonexistent/x.gguf")),
-            ModelFamily::Ds4
+            ModelFamily::Unknown
         );
 
         let junk = std::env::temp_dir().join(format!("plank-gguf-{}-junk", std::process::id()));
@@ -875,7 +795,7 @@ mod tests {
                 path: &model,
                 rc: 0,
                 engine_null: true,
-                family: ModelFamily::Ds4,
+                family: ModelFamily::Qwen,
                 backend: "Cpu",
                 ctx_size: 8192,
                 companions: &[],
@@ -895,7 +815,7 @@ mod tests {
         let path = Gguf::default()
             .str_val("general.architecture", QWEN_ARCH)
             .str_array("tokenizer.ggml.tokens", &["a", "b"])
-            .u32_val("deepseek4.context_length", 1_048_576)
+            .u32_val("other.context_length", 1_048_576)
             .u32_val("qwen4exp.context_length", 262_144)
             .write("ctxlen-qwen");
         assert_eq!(context_length(&path), Some(262_144));
@@ -907,29 +827,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let none = Gguf::default()
-            .str_val("general.architecture", DS41_ARCH)
+            .str_val("general.architecture", "llama")
             .write("ctxlen-none");
         assert_eq!(context_length(&none), None);
-        assert_eq!(default_ctx_size(&none, 1_048_576), 1_048_576);
         let _ = std::fs::remove_file(&none);
-    }
-
-    #[test]
-    fn the_default_window_stops_at_the_declared_one() {
-        // Qwen: 1M default, native 262144, no YaRN opt-in.
-        assert_eq!(cap_ctx(1_048_576, Some(262_144), None), 262_144);
-        // DeepSeek V4 declares the default itself.
-        assert_eq!(cap_ctx(1_048_576, Some(1_048_576), None), 1_048_576);
-        // A smaller configured window is never raised.
-        assert_eq!(cap_ctx(65_536, Some(262_144), None), 65_536);
-        // No declaration, or a zero one, leaves the configured window alone.
-        assert_eq!(cap_ctx(1_048_576, None, None), 1_048_576);
-        assert_eq!(cap_ctx(1_048_576, Some(0), None), 1_048_576);
-        // The YaRN opt-in scales the cap; a factor of 1 or less is no YaRN,
-        // exactly as the C reads it.
-        assert_eq!(cap_ctx(1_048_576, Some(262_144), Some(2.0)), 524_288);
-        assert_eq!(cap_ctx(1_048_576, Some(262_144), Some(4.0)), 1_048_576);
-        assert_eq!(cap_ctx(1_048_576, Some(262_144), Some(1.0)), 262_144);
-        assert_eq!(cap_ctx(1_048_576, Some(262_144), Some(f64::NAN)), 262_144);
     }
 }

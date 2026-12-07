@@ -948,7 +948,7 @@ fn selection_family(
     } else if sel.family.as_deref() == Some("qwen4") {
         plank::gguf::ModelFamily::Qwen
     } else {
-        plank::gguf::ModelFamily::Ds4
+        plank::gguf::ModelFamily::Unknown
     }
 }
 
@@ -2391,7 +2391,7 @@ mod tests {
         sel.family = None;
         assert_eq!(
             selection_family(&sel, &missing),
-            plank::gguf::ModelFamily::Ds4
+            plank::gguf::ModelFamily::Unknown
         );
     }
 
@@ -2595,7 +2595,7 @@ mod tests {
         assert!(resumable_under(
             &root,
             "zany-curie",
-            plank::gguf::ModelFamily::Ds4
+            plank::gguf::ModelFamily::Unknown
         ));
         assert!(!resumable_under(
             &root,

@@ -699,8 +699,7 @@ static LOCAL_FAMILY_TAG: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 /// Records the local engine's model family, once the model is open.
 pub fn set_local_family(family: crate::gguf::ModelFamily) {
     let tag = match family {
-        crate::gguf::ModelFamily::Ds4 | crate::gguf::ModelFamily::Ds41 => 0,
-        crate::gguf::ModelFamily::Qwen => 1,
+        crate::gguf::ModelFamily::Qwen | crate::gguf::ModelFamily::Unknown => 0,
         crate::gguf::ModelFamily::Gemma => 2,
         crate::gguf::ModelFamily::Flint => 3,
         crate::gguf::ModelFamily::Inkling => 4,
@@ -708,17 +707,16 @@ pub fn set_local_family(family: crate::gguf::ModelFamily) {
     LOCAL_FAMILY_TAG.store(tag, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The family tag the origin label carries: `ds`, `qwen`, `gemma`, `flint` or `inkling`.
+/// The family tag the origin label carries: `qwen`, `gemma`, `flint` or `inkling`.
 ///
 /// Short on purpose. It sits in the footer's tightest segment, and the point
 /// is to answer "which model is this" at a glance, not to name the release.
 fn local_family_tag() -> &'static str {
     match LOCAL_FAMILY_TAG.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => "qwen",
         2 => "gemma",
         3 => "flint",
         4 => "inkling",
-        _ => "ds",
+        _ => "qwen",
     }
 }
 
@@ -3923,23 +3921,18 @@ mod tests {
         set_local_family(crate::gguf::ModelFamily::Qwen);
         let line = build_status_text(&st, false, true);
         assert!(line.contains("(local:qwen"), "{line}");
-        assert!(!line.contains("(local:ds"), "one tag only: {line}");
-
-        set_local_family(crate::gguf::ModelFamily::Ds4);
-        let line = build_status_text(&st, false, true);
-        assert!(line.contains("(local:ds"), "{line}");
-        assert!(!line.contains("(local:qwen"), "one tag only: {line}");
+        assert!(!line.contains("(local:gemma"), "one tag only: {line}");
 
         set_local_family(crate::gguf::ModelFamily::Gemma);
         let line = build_status_text(&st, false, true);
         assert!(line.contains("(local:gemma"), "{line}");
-        assert!(!line.contains("(local:ds"), "Gemma is not DeepSeek: {line}");
+        assert!(!line.contains("(local:qwen"), "Gemma is not Qwen: {line}");
 
         set_local_family(crate::gguf::ModelFamily::Flint);
         let line = build_status_text(&st, false, true);
         assert!(line.contains("(local:flint"), "{line}");
         assert!(!line.contains("(local:gemma"), "Flint is not Gemma: {line}");
-        set_local_family(crate::gguf::ModelFamily::Ds4);
+        set_local_family(crate::gguf::ModelFamily::Qwen);
 
         // The bare form is the registration key, not a rendering: it must
         // never reach the bar, or the tag would be silently missing.
@@ -3963,7 +3956,7 @@ mod tests {
             !line.contains("(local:flint"),
             "Inkling is not Flint: {line}"
         );
-        set_local_family(crate::gguf::ModelFamily::Ds4);
+        set_local_family(crate::gguf::ModelFamily::Qwen);
     }
 
     // The two blink glyphs themselves, independent of any segment plumbing:
@@ -3994,7 +3987,7 @@ mod tests {
         set_local_power(50);
         let line = build_status_text(&st, false, true);
         // Inside the parentheses, so it reads as one label for one engine.
-        assert!(line.contains("(local:ds ⚡50%)"), "{line}");
+        assert!(line.contains("(local:qwen ⚡50%)"), "{line}");
         assert!(!line.contains("(local)"), "not left bare: {line}");
         assert!(!line.ends_with('%'), "not in the tail slot: {line}");
 
@@ -4003,17 +3996,17 @@ mod tests {
         set_engine_origin("regolo.ai");
         set_engine_origin(LOCAL_ORIGIN);
         let line = build_status_text(&st, false, true);
-        assert!(line.contains("regolo.ai, (local:ds ⚡50%)"), "{line}");
+        assert!(line.contains("regolo.ai, (local:qwen ⚡50%)"), "{line}");
 
         // Uncapped still reads: "all of it" is an answer, and a badge that
         // vanished at 100% would make its absence ambiguous between unlimited
         // and unsupported.
         set_local_power(100);
-        assert!(build_status_text(&st, false, true).contains("(local:ds ⚡100%)"));
+        assert!(build_status_text(&st, false, true).contains("(local:qwen ⚡100%)"));
         // Unset is the default and means uncapped, so it reads the same.
         set_local_power(0);
         let line = build_status_text(&st, false, true);
-        assert!(line.contains("(local:ds ⚡100%)"), "{line}");
+        assert!(line.contains("(local:qwen ⚡100%)"), "{line}");
         assert!(!line.contains("(local)"), "never the bare label: {line}");
         set_local_power(0);
         reset_engine_origins();
