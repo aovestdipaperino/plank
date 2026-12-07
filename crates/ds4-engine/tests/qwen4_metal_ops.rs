@@ -25,13 +25,14 @@ use ds4_engine::Error;
 use ds4_engine::gguf::Gguf;
 use ds4_engine::metal::Context;
 use ds4_engine::metal::qwen4::weights::{Res, ResMixer, Weights};
-use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, hc, ple, probe};
+use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, gdn, hc, ple, probe};
+use ds4_engine::qwen4::gdn as cpu_gdn;
 use ds4_engine::qwen4::hc as cpu_hc;
 use ds4_engine::qwen4::model::{Mixer, Model, TensorRef, WType};
 use ds4_engine::qwen4::ops as cpu_ops;
 use ds4_engine::qwen4::ple as cpu_ple;
 use ds4_engine::qwen4::pool::Pool;
-use qwen4_common::{fixture, q4k_path, q8_path, seeded, shared_model};
+use qwen4_common::{Rng, fixture, q4k_path, q8_path, seeded, shared_model};
 use serde_json::Value;
 
 fn pool() -> &'static Pool {
@@ -689,4 +690,159 @@ fn ple_matches_the_cpu() {
     worst_r = worst_r.max(check_close("ple T=2 R", &got_r, &r_ref, 2e-5));
     worst_h = worst_h.max(check_close("ple T=2 hist", &got_hist, &cpu_st.hist, 2e-5));
     println!("ple worst ratios: R={worst_r:.4} (2e-5), hist={worst_h:.4} (2e-5)");
+}
+
+/// Regenerates a GDN case's starting CPU `GdnState` from `layers.json`.
+fn gdn_case_state(m: &Model, case: &Value) -> cpu_gdn::GdnState {
+    let mut st = cpu_gdn::GdnState::new(m.config());
+    if case["state"].as_str() == Some("seeded") {
+        let mut r = Rng::new(u64_of(&case["state_seed"]));
+        st.s = r.fill(st.s.len(), f32_of(&case["state_scale"]));
+        st.hist = r.fill(st.hist.len(), f32_of(&case["hist_scale"]));
+    }
+    st
+}
+
+fn check_gdn_case(c: &Context, scratch: &Scratch, m: &Model, w: &Weights, case: &Value) {
+    let file = case["file"].as_str().expect("file");
+    let cfg = m.config();
+    let il = usize_of(&case["layer"]);
+    let Mixer::Gdn(cw) = &m.layer(il).mixer else {
+        panic!("layer {il} is not GDN");
+    };
+    let ResMixer::Gdn(gw) = &w.layers[il].mixer else {
+        panic!("layer {il} is not GDN");
+    };
+    let steps = case["steps"].as_array().expect("steps");
+    let xs: Vec<Vec<f32>> = steps
+        .iter()
+        .map(|st| seeded(u64_of(&st["x_seed"]), cfg.n_embd, f32_of(&st["x_scale"])))
+        .collect();
+
+    let init_st = gdn_case_state(m, case);
+    let mut cpu_st = init_st.clone();
+    let mut cpu_outs = Vec::with_capacity(xs.len());
+    for x in &xs {
+        let mut out = vec![0.0f32; cfg.n_embd];
+        cpu_gdn::step(m, pool(), cw, cfg, &mut cpu_st, x, &mut out).expect("cpu gdn");
+        cpu_outs.push(out);
+    }
+
+    let init_gpu_s = gdn::transpose_state(&init_st.s, cfg.lin_v_heads, cfg.lin_head_dim);
+    let state_buf = c.buffer(init_gpu_s.len() * 4).expect("state_buf");
+    let hist_buf = c.buffer(init_st.hist.len() * 4).expect("hist_buf");
+
+    let label = format!(
+        "gdn {file} layer {il} {} x_scale {}",
+        case["state"].as_str().expect("state"),
+        f32_of(&steps[0]["x_scale"])
+    );
+    let (mut w_out, mut w_st, mut w_hist, mut w_lin) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    let mut fused_lin_o: [Option<Vec<f32>>; 2] = [None, None];
+
+    for (mode_idx, fused) in [true, false].into_iter().enumerate() {
+        let mode = if fused { "fused" } else { "unfused" };
+        for (sched_idx, chunks) in [&[1usize, 1, 1][..], &[2usize, 1][..]]
+            .into_iter()
+            .enumerate()
+        {
+            let sched = if sched_idx == 0 { "T=1" } else { "T=2+1" };
+            state_buf.write_f32(0, &init_gpu_s);
+            hist_buf.write_f32(0, &init_st.hist);
+
+            let mut step_i = 0usize;
+            let mut lin_o_all = Vec::with_capacity(xs.len() * cfg.lin_v_heads * cfg.lin_head_dim);
+            for &t in chunks {
+                let mut x_cat = Vec::with_capacity(t * cfg.n_embd);
+                for row in 0..t {
+                    x_cat.extend_from_slice(&xs[step_i + row]);
+                }
+                scratch.mixed.write_f32(0, &x_cat);
+                let mut batch = c.batch().expect("batch");
+                let call = if fused { gdn::step } else { gdn::step_unfused };
+                call(&mut batch, scratch, gw, state_buf.all(), hist_buf.all(), t).expect("gdn");
+                batch.finish().expect("finish");
+
+                let got_blk = scratch.blk.read_f32(0, t * cfg.n_embd);
+                lin_o_all.extend_from_slice(
+                    &scratch
+                        .lin_o
+                        .read_f32(0, t * cfg.lin_v_heads * cfg.lin_head_dim),
+                );
+                for row in 0..t {
+                    w_out = w_out.max(check_close(
+                        &format!("{label} {mode} {sched} step {} out", step_i + row),
+                        &got_blk[row * cfg.n_embd..(row + 1) * cfg.n_embd],
+                        &cpu_outs[step_i + row],
+                        3e-5,
+                    ));
+                }
+                step_i += t;
+            }
+
+            if mode_idx == 0 {
+                fused_lin_o[sched_idx] = Some(lin_o_all);
+            } else if let Some(ref fl) = fused_lin_o[sched_idx] {
+                w_lin = w_lin.max(check_close(
+                    &format!("{label} {sched} lin_o fused vs unfused"),
+                    &lin_o_all,
+                    fl,
+                    5e-5,
+                ));
+            }
+
+            let got_s_gpu = state_buf.read_f32(0, init_gpu_s.len());
+            let got_s = gdn::transpose_state(&got_s_gpu, cfg.lin_v_heads, cfg.lin_head_dim);
+            w_st = w_st.max(check_close(
+                &format!("{label} {mode} {sched} state"),
+                &got_s,
+                &cpu_st.s,
+                5e-5,
+            ));
+            let got_hist = hist_buf.read_f32(0, init_st.hist.len());
+            w_hist = w_hist.max(check_close(
+                &format!("{label} {mode} {sched} hist"),
+                &got_hist,
+                &cpu_st.hist,
+                1e-6,
+            ));
+        }
+    }
+    println!(
+        "{label}: worst ratios out={w_out:.4} (3e-5), lin_o={w_lin:.4} (5e-5), \
+         state={w_st:.4} (5e-5), hist={w_hist:.4} (1e-6)"
+    );
+}
+
+/// `gdn::step` (fused front) and `gdn::step_unfused` match CPU `gdn::step` over
+/// every M2 `gdn` case (layers 0 and 38, zero and seeded state, x scales 1 and
+/// 8, and the Q8 case; three consecutive steps) at T = 1 and T = 2.
+#[test]
+fn gdn_matches_the_cpu() {
+    let Some((c, m_q4, w_q4)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let q8_loaded: Option<(&'static Model, Weights)> = q8_path().map(|p| {
+        let m8 = shared_model(&p);
+        let w8 = Weights::load(&c, m8, 0).expect("load Q8 Metal weights");
+        (m8, w8)
+    });
+    let scratch = Scratch::new(&c, 2, 256).expect("scratch");
+    let cases = layers_fixture()["gdn"].as_array().expect("gdn cases");
+
+    for case in cases {
+        let (m, w): (&Model, &Weights) = match case["file"].as_str().expect("file") {
+            "Q4K" => (m_q4, w_q4),
+            "Q8" => {
+                let Some((m8, w8)) = &q8_loaded else {
+                    println!("gdn_matches_the_cpu: Q8 GGUF absent, skipping Q8 case");
+                    continue;
+                };
+                (*m8, w8)
+            }
+            other => panic!("unexpected file {other}"),
+        };
+        check_gdn_case(&c, &scratch, m, w, case);
+    }
 }

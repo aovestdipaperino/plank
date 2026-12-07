@@ -23,6 +23,7 @@
 
 pub mod args;
 pub mod dense;
+pub mod gdn;
 pub mod hc;
 pub mod ple;
 pub mod probe;
@@ -45,6 +46,7 @@ pub(crate) const RMS_EPS: f32 = 1.0e-6;
 pub(crate) const LIN_K_HEADS: usize = 16;
 pub(crate) const LIN_V_HEADS: usize = 32;
 pub(crate) const LIN_HEAD_DIM: usize = 128;
+pub(crate) const LIN_CONV: usize = 4;
 pub(crate) const LIN_CONV_DIM: usize = (2 * LIN_K_HEADS + LIN_V_HEADS) * LIN_HEAD_DIM;
 pub(crate) const LIN_V_DIM: usize = LIN_V_HEADS * LIN_HEAD_DIM;
 pub(crate) const N_HEAD: usize = 16;

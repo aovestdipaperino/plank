@@ -131,3 +131,85 @@ pub struct PleConvArgs {
 // ds4_metal_args_qwen4_ple_conv: 8 uint32_t fields = 32 bytes.
 const _: () = assert!(size_of::<PleConvArgs>() == 32);
 pod!(PleConvArgs);
+
+/// `ds4_metal_args_qwen4_conv_stream` (`metal/qwen4.metal` line 462;
+/// `ds4_gpu_qwen4_conv_stream_tensor`, `ds4_metal.m` ~48722).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ConvStreamArgs {
+    pub n_tokens: u32,
+    pub n_channels: u32,
+    pub conv_kernel: u32,
+    pub apply_silu: u32,
+}
+// ds4_metal_args_qwen4_conv_stream: 4 uint32_t fields = 16 bytes.
+const _: () = assert!(size_of::<ConvStreamArgs>() == 16);
+pod!(ConvStreamArgs);
+
+/// `ds4_metal_args_qwen4_gdn_prep` (`metal/qwen4.metal` line 641;
+/// `ds4_gpu_qwen4_gdn_prep_tensor`, `ds4_metal.m` ~48767).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GdnPrepArgs {
+    pub n_tokens: u32,
+    pub n_k_head: u32,
+    pub n_v_head: u32,
+    pub head_dim: u32,
+}
+// ds4_metal_args_qwen4_gdn_prep: 4 uint32_t fields = 16 bytes.
+const _: () = assert!(size_of::<GdnPrepArgs>() == 16);
+pod!(GdnPrepArgs);
+
+/// `ds4_metal_args_qwen4_gdn_scan` (`metal/qwen4.metal` line 693;
+/// `ds4_gpu_qwen4_gdn_scan_tensor`, `ds4_metal.m` ~48789).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GdnScanArgs {
+    pub n_tokens: u32,
+    pub n_k_head: u32,
+    pub n_v_head: u32,
+    pub head_dim: u32,
+    pub snap_tok: u32,
+    pub snap2_tok: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_gdn_scan: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<GdnScanArgs>() == 32);
+pod!(GdnScanArgs);
+
+/// `ds4_metal_args_qwen4_gdn_out` (`metal/qwen4.metal` line 928;
+/// `ds4_gpu_qwen4_gdn_out_tensor`, `ds4_metal.m` ~49010).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GdnOutArgs {
+    pub n_tokens: u32,
+    pub n_head: u32,
+    pub head_dim: u32,
+    pub eps: f32,
+}
+// ds4_metal_args_qwen4_gdn_out: 4 x 4-byte fields = 16 bytes.
+const _: () = assert!(size_of::<GdnOutArgs>() == 16);
+pod!(GdnOutArgs);
+
+/// `ds4_metal_args_qwen4_gdn_front` (`metal/qwen4.metal` line 4903;
+/// `ds4_gpu_qwen4_gdn_front_tensor`, `ds4_metal.m` ~50223).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GdnFrontArgs {
+    pub n_tokens: u32,
+    pub n_k_head: u32,
+    pub n_v_head: u32,
+    pub head_dim: u32,
+    pub conv_kernel: u32,
+    pub weight_type: u32,
+    pub in_dim: u32,
+    pub row_bytes: u32,
+    pub snap_tok: u32,
+    pub snap2_tok: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_gdn_front: 12 uint32_t fields = 48 bytes.
+const _: () = assert!(size_of::<GdnFrontArgs>() == 48);
+pod!(GdnFrontArgs);
