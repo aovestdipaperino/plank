@@ -2981,8 +2981,8 @@ trait CycleRerun<'a> {
 /// The re-run of a model-issued `bash` call, through the tool dispatch.
 struct ToolRerun<'c> {
     call: &'c ToolCall,
-    /// The first run's sandbox decision, handed to the re-run once.
-    sandbox: Option<crate::tools::bash::DecidedSandbox>,
+    /// One-shot staging mode handed to the re-run once.
+    mode: crate::tools::bash::NextBashMode,
 }
 
 impl<'a> CycleRerun<'a> for ToolRerun<'_> {
@@ -2990,20 +2990,18 @@ impl<'a> CycleRerun<'a> for ToolRerun<'_> {
 
     fn rerun(&mut self, agent: &mut Agent<'a>) -> String {
         let bash = &mut agent.tool_ctx.bash;
-        bash.replay_sandbox = self.sandbox.take();
-        bash.last_foreground = None;
         // The model comes back as soon as this returns, so the re-run waits
         // for the command to exit rather than for the model's `refresh_sec`:
         // a long job handed back as `status=running` would still be on the
         // GPU when the reopen maps the model again.
-        bash.wait_to_exit = true;
+        bash.next_mode = std::mem::take(&mut self.mode);
+        bash.last_foreground = None;
         let out = dispatch(self.call, &mut agent.tool_ctx).output;
         // Consumed by the bash tool; cleared anyway in case a hook blocked the
         // call before it got there. The record is dropped so this result can
         // never start a second cycle.
         let bash = &mut agent.tool_ctx.bash;
-        bash.replay_sandbox = None;
-        bash.wait_to_exit = false;
+        bash.next_mode = crate::tools::bash::NextBashMode::Normal;
         bash.last_foreground = None;
         out
     }
@@ -4481,7 +4479,6 @@ impl Agent<'_> {
         if let Some(refusal) = crate::tools::bash::git_guard_refusal(&mut self.tool_ctx, command) {
             return refusal;
         }
-        self.tool_ctx.bash.git_guard_vetted = true;
         let slot = match self.gpu_slot() {
             None => Err(SUSPEND_IGNORED_NO_MODEL.to_owned()),
             Some(_) if crate::tools::bash::backgrounds_itself(command) => {
@@ -4496,7 +4493,14 @@ impl Agent<'_> {
         };
         let slot = match slot {
             Ok(slot) => slot,
-            Err(note) => return with_note_line(self.dispatch_tool_reactive(call), &note),
+            Err(note) => {
+                self.tool_ctx.bash.next_mode = crate::tools::bash::NextBashMode::GitGuardVetted {
+                    wait_to_exit: false,
+                };
+                let out = with_note_line(self.dispatch_tool_reactive(call), &note);
+                self.tool_ctx.bash.next_mode = crate::tools::bash::NextBashMode::Normal;
+                return out;
+            }
         };
         self.gpu_yield.cycles_this_turn += 1;
         let mut host = AgentCycle {
@@ -4504,12 +4508,10 @@ impl Agent<'_> {
             slot,
             rerun: ToolRerun {
                 call,
-                sandbox: None,
+                mode: crate::tools::bash::NextBashMode::GitGuardVetted { wait_to_exit: true },
             },
         };
         let (output, end) = crate::gpuyield::run_suspended(&mut host);
-        // Never leave the flag armed for an unrelated later call.
-        self.tool_ctx.bash.git_guard_vetted = false;
         crate::engine::kv_debug(|| format!("gpu yield: suspended run ended {end:?}"));
         output
     }
@@ -4548,7 +4550,9 @@ impl Agent<'_> {
             slot,
             rerun: ToolRerun {
                 call,
-                sandbox: Some(crate::tools::bash::DecidedSandbox(exit.sandbox)),
+                mode: crate::tools::bash::NextBashMode::GpuYieldReplay {
+                    sandbox: crate::tools::bash::DecidedSandbox(exit.sandbox),
+                },
             },
         };
         let (output, end) = crate::gpuyield::run_cycle(&mut host, &command, exit.signal.as_deref());
@@ -13449,10 +13453,81 @@ fn remember_words(arg: &str) -> (crate::memory::Scope, bool, &str) {
     (scope, all, rest)
 }
 
-/// The `/btw` side panel: `Some` while it splits the screen (main 60% / btw
-/// 40%). Owned by [`Agent::tui_loop`] so it persists across turn boundaries —
-/// a finished main task never closes it; only Esc does.
-type BtwPanel = Option<(OutputLog, tui::OutputView)>;
+/// Lifecycle of the `/btw` side panel (main 60% / btw 40%). Owned by
+/// [`Agent::tui_loop`] so it persists across turn boundaries — a finished main
+/// task never closes it; only Esc does.
+#[derive(Default)]
+enum BtwPanel {
+    #[default]
+    Closed,
+    Streaming {
+        log: OutputLog,
+        view: tui::OutputView,
+        /// Set when Esc is pressed mid-answer: the panel is torn down once the
+        /// cancelled answer's `BtwEnd` arrives (so late btw tokens don't leak).
+        close_on_end: bool,
+    },
+    Frozen {
+        log: OutputLog,
+        view: tui::OutputView,
+    },
+}
+
+impl BtwPanel {
+    fn is_open(&self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+
+    fn is_streaming(&self) -> bool {
+        matches!(self, Self::Streaming { .. })
+    }
+
+    fn as_mut(&mut self) -> Option<(&mut OutputLog, &mut tui::OutputView)> {
+        match self {
+            Self::Closed => None,
+            Self::Streaming { log, view, .. } | Self::Frozen { log, view } => Some((log, view)),
+        }
+    }
+
+    fn streaming_log_mut(&mut self) -> Option<&mut OutputLog> {
+        match self {
+            Self::Streaming { log, .. } => Some(log),
+            Self::Closed | Self::Frozen { .. } => None,
+        }
+    }
+
+    fn begin(&mut self) {
+        let prev = std::mem::take(self);
+        *self = match prev {
+            Self::Closed => Self::Streaming {
+                log: OutputLog::new(),
+                view: tui::OutputView::default(),
+                close_on_end: false,
+            },
+            Self::Frozen { log, view } | Self::Streaming { log, view, .. } => Self::Streaming {
+                log,
+                view,
+                close_on_end: false,
+            },
+        };
+    }
+
+    fn end(&mut self) {
+        let prev = std::mem::take(self);
+        *self = match prev {
+            Self::Streaming {
+                close_on_end: true, ..
+            }
+            | Self::Closed => Self::Closed,
+            Self::Streaming {
+                log,
+                view,
+                close_on_end: false,
+            }
+            | Self::Frozen { log, view } => Self::Frozen { log, view },
+        };
+    }
+}
 
 /// An engine taken out of the alt cache, paired with the key it must be put
 /// back under — the two always travel together, so a sidechain cannot lose one.
@@ -14239,7 +14314,7 @@ impl Agent<'_> {
         // The `/btw` side panel, owned here so it outlives any single turn:
         // once opened it stays until the user presses Esc, even after the main
         // task finishes and control returns to this idle loop.
-        let mut btw_panel: BtwPanel = None;
+        let mut btw_panel = BtwPanel::Closed;
         // A read-only report (`/usage`) parked at the bottom of the screen.
         // Owned here for the same reason as the btw panel: it outlives the
         // command that opened it and closes only when the user presses Esc.
@@ -15476,7 +15551,7 @@ impl Agent<'_> {
                 // the most modal-feeling, so Esc dismisses it first.
                 KeyCode::Esc if report.is_some() => report = None,
                 KeyCode::Esc if sub_pane.collapse() => {}
-                KeyCode::Esc if btw_panel.is_some() => btw_panel = None,
+                KeyCode::Esc if btw_panel.is_open() => btw_panel = BtwPanel::Closed,
                 // ESC ESC on an empty prompt: pick a past prompt to rewind to.
                 KeyCode::Esc
                     if input.buf.text().is_empty()
@@ -21433,24 +21508,19 @@ fn force_quit(stuck_at: &str) -> ! {
 
 /// Handles Esc / Ctrl-C during a worker job, with meaning that depends on the
 /// `/btw` panel state:
-/// - a side answer is **streaming** (`btw_active`): cancel it (interrupt) and
-///   flag the panel to close when its `BtwEnd` arrives;
+/// - a side answer is **streaming**: cancel it (interrupt) and flag the panel
+///   to close when its `BtwEnd` arrives;
 /// - the panel is **visible but frozen** (main task running behind it): just
 ///   dismiss the panel, leaving the main task running;
 /// - **no panel**: interrupt the main task, as before.
-fn close_or_interrupt(
-    shared: &TurnShared,
-    btw: &mut Option<(OutputLog, tui::OutputView)>,
-    btw_active: bool,
-    close_panel_on_end: &mut bool,
-) {
-    if btw_active {
-        raise_worker_interrupt(shared);
-        *close_panel_on_end = true;
-    } else if btw.is_some() {
-        *btw = None;
-    } else {
-        raise_worker_interrupt(shared);
+fn close_or_interrupt(shared: &TurnShared, btw: &mut BtwPanel) {
+    match btw {
+        BtwPanel::Streaming { close_on_end, .. } => {
+            raise_worker_interrupt(shared);
+            *close_on_end = true;
+        }
+        BtwPanel::Frozen { .. } => *btw = BtwPanel::Closed,
+        BtwPanel::Closed => raise_worker_interrupt(shared),
     }
 }
 
@@ -21532,17 +21602,6 @@ fn busy_ui_loop(
     // Latest task-list snapshot (issue #35), updated on every `UiEvent::Tasks`
     // and passed to `draw` for the status-bar counter and the contextual strip.
     let mut task_view = tui::TaskView::default();
-    // The `/btw` side panel (`btw`) is owned by `tui_loop`, so it survives
-    // across turns: it opens on the first BtwBegin and stays up — even after
-    // the answer finishes, the main task resumes, and the whole turn ends —
-    // until the user dismisses it with Esc. `btw_active` is true only while a
-    // side answer is actually streaming: it gates whether render events go to
-    // the panel or to the main log, which is what lets the main task keep
-    // rendering on the left while a finished answer stays frozen on the right.
-    let mut btw_active = false;
-    // Set when Esc is pressed mid-answer: the panel is torn down once the
-    // cancelled answer's BtwEnd arrives (so late btw tokens don't leak).
-    let mut close_panel_on_end = false;
     // Main-log length at the start of the current main pass; a preempting
     // `/btw` truncates back to it so the discarded partial output does not
     // duplicate when the pass re-runs.
@@ -21713,19 +21772,8 @@ fn busy_ui_loop(
                         panel.set_text(task_view.report());
                     }
                 }
-                UiEvent::BtwBegin => {
-                    if btw.is_none() {
-                        *btw = Some((OutputLog::new(), tui::OutputView::default()));
-                    }
-                    btw_active = true;
-                }
-                UiEvent::BtwEnd => {
-                    btw_active = false;
-                    if close_panel_on_end {
-                        *btw = None;
-                        close_panel_on_end = false;
-                    }
-                }
+                UiEvent::BtwBegin => btw.begin(),
+                UiEvent::BtwEnd => btw.end(),
                 // Checkpoint/rollback always act on the main log, regardless
                 // of a live side panel (a preempt fires only in a main pass).
                 UiEvent::MainCheckpoint => main_checkpoint = log.checkpoint(),
@@ -21770,7 +21818,7 @@ fn busy_ui_loop(
                 // it finishes the main task's output goes to the main log even
                 // though the (frozen) panel is still visible.
                 ev => {
-                    if let (true, Some((btw_log, _))) = (btw_active, btw.as_mut()) {
+                    if let Some(btw_log) = btw.streaming_log_mut() {
                         worker::apply(btw_log, ev);
                     } else if let (true, Some(sub_log)) = (sub.adopt_turn, sub.current_log_mut()) {
                         worker::apply(sub_log, ev);
@@ -21986,8 +22034,8 @@ fn busy_ui_loop(
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     UiEvent::Status(_) | UiEvent::MainCheckpoint | UiEvent::Tasks(_) => {}
-                    UiEvent::BtwBegin => btw_active = true,
-                    UiEvent::BtwEnd => btw_active = false,
+                    UiEvent::BtwBegin => btw.begin(),
+                    UiEvent::BtwEnd => btw.end(),
                     UiEvent::MainRollback => log.truncate_to(main_checkpoint),
                     UiEvent::SubStart { label, task } => {
                         sub.on_sub_start(label, &task, tui::roster_clock_ms());
@@ -22010,7 +22058,7 @@ fn busy_ui_loop(
                         }
                     }
                     ev => {
-                        if let (true, Some((btw_log, _))) = (btw_active, btw.as_mut()) {
+                        if let Some(btw_log) = btw.streaming_log_mut() {
                             worker::apply(btw_log, ev);
                         } else if let (true, Some(sub_log)) =
                             (sub.adopt_turn, sub.current_log_mut())
@@ -22187,7 +22235,7 @@ fn busy_ui_loop(
                     }
                     KeyCode::Esc if sub.collapse() => {}
                     KeyCode::Esc => {
-                        close_or_interrupt(shared, btw, btw_active, &mut close_panel_on_end);
+                        close_or_interrupt(shared, btw);
                         // Arms the escalation the same way Ctrl-C does, so an
                         // interrupt raised with Esc can still be escaped from.
                         interrupt_at = escalation_clock(
@@ -22214,7 +22262,7 @@ fn busy_ui_loop(
                             {
                                 force_quit(&force_quit_site(&status_line, interrupt_at));
                             }
-                            close_or_interrupt(shared, btw, btw_active, &mut close_panel_on_end);
+                            close_or_interrupt(shared, btw);
                             interrupt_at = escalation_clock(
                                 interrupt_at,
                                 shared.interrupt.load(Ordering::Relaxed),
@@ -22282,7 +22330,7 @@ fn busy_ui_loop(
                                     "[btw queue full — dropped oldest: {dropped}]"
                                 ));
                             }
-                            if btw_active {
+                            if btw.is_streaming() {
                                 log.push_dim("[/btw — answers next in the panel]");
                             } else {
                                 shared.preempt.store(true, Ordering::Relaxed);
@@ -33847,13 +33895,22 @@ mod tests {
     #[test]
     fn esc_cancels_a_streaming_answer_and_defers_the_panel_close() {
         let shared = TurnShared::default();
-        let mut p: BtwPanel = Some((OutputLog::new(), tui::OutputView::default()));
-        let mut close_pending = false;
-        close_or_interrupt(&shared, &mut p, true, &mut close_pending);
+        let mut p = BtwPanel::Closed;
+        p.begin();
+        close_or_interrupt(&shared, &mut p);
         // Cancel the answer now; the panel is torn down later on its BtwEnd.
         assert!(shared.interrupt.load(Ordering::Relaxed));
-        assert!(close_pending);
-        assert!(p.is_some());
+        assert!(matches!(
+            p,
+            BtwPanel::Streaming {
+                close_on_end: true,
+                ..
+            }
+        ));
+        // When BtwEnd arrives (whether in the live loop or the turn-end drain),
+        // the cancelled panel closes instead of freezing open.
+        p.end();
+        assert!(!p.is_open());
         // close_or_interrupt raises the process-wide interrupt flag; clear it
         // so it doesn't leak into tests that poll it (bash refresh_for, goal
         // loops, fan-out passes).
@@ -33863,25 +33920,25 @@ mod tests {
     #[test]
     fn esc_on_a_frozen_panel_dismisses_it_without_interrupting_the_task() {
         let shared = TurnShared::default();
-        let mut p: BtwPanel = Some((OutputLog::new(), tui::OutputView::default()));
-        let mut close_pending = false;
-        close_or_interrupt(&shared, &mut p, false, &mut close_pending);
+        let mut p = BtwPanel::Frozen {
+            log: OutputLog::new(),
+            view: tui::OutputView::default(),
+        };
+        close_or_interrupt(&shared, &mut p);
         assert!(
             !shared.interrupt.load(Ordering::Relaxed),
             "task keeps running"
         );
-        assert!(p.is_none(), "panel dismissed");
-        assert!(!close_pending);
+        assert!(!p.is_open(), "panel dismissed");
     }
 
     #[test]
     fn esc_with_no_panel_interrupts_the_task() {
         let shared = TurnShared::default();
-        let mut p: BtwPanel = None;
-        let mut close_pending = false;
-        close_or_interrupt(&shared, &mut p, false, &mut close_pending);
+        let mut p = BtwPanel::Closed;
+        close_or_interrupt(&shared, &mut p);
         assert!(shared.interrupt.load(Ordering::Relaxed));
-        assert!(p.is_none());
+        assert!(!p.is_open());
         // close_or_interrupt raises the process-wide interrupt flag; clear it
         // so it doesn't leak into tests that poll it (bash refresh_for, goal
         // loops, fan-out passes).
@@ -33894,9 +33951,8 @@ mod tests {
     fn esc_reaches_the_process_flag_a_sub_agent_pass_polls() {
         crate::interrupt::clear();
         let shared = TurnShared::default();
-        let mut p: BtwPanel = None;
-        let mut close_pending = false;
-        close_or_interrupt(&shared, &mut p, false, &mut close_pending);
+        let mut p = BtwPanel::Closed;
+        close_or_interrupt(&shared, &mut p);
         let seen_by_sidechain = crate::interrupt::clear();
         assert!(shared.interrupt.load(Ordering::Relaxed), "main pass route");
         assert!(

@@ -46,8 +46,6 @@ struct Shared {
 
 /// One tracked background shell command.
 #[derive(Debug)]
-// running/timed_out/sandboxed are independent process facts, not a state enum.
-#[allow(clippy::struct_excessive_bools)]
 struct BashJob {
     id: i64,
     pid: u32,
@@ -60,10 +58,25 @@ struct BashJob {
     timeout: Duration,
     shared: Arc<Shared>,
     observed_once: bool,
-    exit_status: i64,
-    running: bool,
-    timed_out: bool,
+    state: JobState,
     sandboxed: bool,
+}
+
+/// One-shot staging mode for the next `tool_bash` call, consumed once at entry
+/// so early returns (empty command, git-guard refusal, spawn failure) can never
+/// leak flags into an unrelated later `bash` call.
+#[derive(Debug, Default)]
+pub enum NextBashMode {
+    /// Normal `bash` call.
+    #[default]
+    Normal,
+    /// `suspend_model` call whose git guard already ran before unloading the
+    /// model. Runs with `wait_to_exit: true` when the model is unloaded, or
+    /// `false` when `suspend_model` falls back to reactive dispatch.
+    GitGuardVetted { wait_to_exit: bool },
+    /// GPU-yield re-run: reuses the first run's sandbox decision (skipping git
+    /// guard and `track_bash`) and waits for the command to exit.
+    GpuYieldReplay { sandbox: DecidedSandbox },
 }
 
 /// Table of live and finished asynchronous bash jobs.
@@ -75,19 +88,8 @@ pub struct BashJobs {
     /// call (`gpuyield`). Cleared by the agent before each dispatch; a job
     /// still running when the call returned leaves it `None`.
     pub last_foreground: Option<crate::gpuyield::ForegroundExit>,
-    /// Set by the agent for a GPU-yield re-run: the sandbox decision the first
-    /// run made, reused as-is so a one-command grant is not asked twice.
-    pub replay_sandbox: Option<DecidedSandbox>,
-    /// Set by the agent for a GPU-yield re-run: the next `bash` call waits
-    /// for its command to exit (or hit its own timeout, or be interrupted)
-    /// instead of returning after `refresh_sec`, because the model is reopened
-    /// right after and must not share the GPU with a command still running.
-    /// Consumed by that call.
-    pub wait_to_exit: bool,
-    /// Set by the agent once it has already run the git guard on the next
-    /// `bash` call's command (`suspend_model` asks before the model is
-    /// unloaded, not after). Consumed by that call so the user is asked once.
-    pub git_guard_vetted: bool,
+    /// One-shot staging mode for the next `tool_bash` invocation.
+    pub next_mode: NextBashMode,
 }
 
 /// A sandbox decision already made for one command: the policy it ran under,
@@ -258,9 +260,17 @@ impl BashJob {
         }
     }
 
-    fn finalize(&mut self, status: std::process::ExitStatus) {
-        self.exit_status = status_code(status);
-        self.running = false;
+    fn is_running(&self) -> bool {
+        matches!(self.state, JobState::Running)
+    }
+
+    fn finish_with(&mut self, status: Option<std::process::ExitStatus>, timed_out: bool) {
+        let code = status.map_or(-1, status_code);
+        self.state = if timed_out {
+            JobState::TimedOut(code)
+        } else {
+            JobState::Done(code)
+        };
     }
 
     /// Drains output, notices process exit, and enforces the timeout.
@@ -269,38 +279,33 @@ impl BashJob {
     /// mirroring `agent_bash_poll`. Output draining is continuous via the
     /// reader threads.
     fn poll(&mut self) {
-        if !self.running {
+        if !self.is_running() {
             return;
         }
         match self.child.try_wait() {
             Ok(Some(status)) => {
-                self.finalize(status);
+                self.finish_with(Some(status), false);
                 return;
             }
             Ok(None) => {}
             Err(_) => {
-                self.exit_status = -1;
-                self.running = false;
+                self.finish_with(None, false);
                 return;
             }
         }
         if self.start.elapsed() >= self.timeout {
-            self.timed_out = true;
-            self.terminate();
+            let status = kill_process_group(&mut self.child);
+            self.finish_with(status, true);
         }
     }
 
     /// Kills the job's whole process group and records its exit.
     fn terminate(&mut self) {
-        if !self.running {
+        if !self.is_running() {
             return;
         }
-        if let Some(status) = kill_process_group(&mut self.child) {
-            self.finalize(status);
-        } else {
-            self.exit_status = -1;
-            self.running = false;
-        }
+        let status = kill_process_group(&mut self.child);
+        self.finish_with(status, false);
     }
 
     /// Reads the first `max_lines` of output with a byte cap, mirroring
@@ -383,23 +388,27 @@ impl BashJob {
         let elapsed = self.start.elapsed().as_secs_f64();
 
         let mut out = String::new();
-        if self.running {
-            let _ = writeln!(
-                out,
-                "bash job={} pid={} status=running elapsed_sec={elapsed:.1} timeout_sec={:.0}",
-                self.id,
-                self.pid,
-                self.timeout.as_secs_f64()
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "bash job={} pid={} status=done elapsed_sec={elapsed:.1} timed_out={}",
-                self.id,
-                self.pid,
-                i32::from(self.timed_out)
-            );
-            let _ = writeln!(out, "exit_status={}", self.exit_status);
+        match self.state {
+            JobState::Running => {
+                let _ = writeln!(
+                    out,
+                    "bash job={} pid={} status=running elapsed_sec={elapsed:.1} timeout_sec={:.0}",
+                    self.id,
+                    self.pid,
+                    self.timeout.as_secs_f64()
+                );
+            }
+            JobState::Done(code) | JobState::TimedOut(code) => {
+                let timed_out = matches!(self.state, JobState::TimedOut(_));
+                let _ = writeln!(
+                    out,
+                    "bash job={} pid={} status=done elapsed_sec={elapsed:.1} timed_out={}",
+                    self.id,
+                    self.pid,
+                    i32::from(timed_out)
+                );
+                let _ = writeln!(out, "exit_status={code}");
+            }
         }
 
         if bytes == 0 {
@@ -408,7 +417,7 @@ impl BashJob {
             let (head, shown_lines, byte_limited) =
                 self.read_head(BASH_HEAD_LINES, BASH_HEAD_BYTES);
             let truncated = byte_limited || display_lines > shown_lines;
-            if !self.running && !truncated {
+            if !self.is_running() && !truncated {
                 out.push_str("<output>\n");
                 out.push_str(&head);
                 if !head.is_empty() && !head.ends_with('\n') {
@@ -429,7 +438,7 @@ impl BashJob {
                 out.push_str("</head>\n");
             }
         } else {
-            let tail_lines = if self.running {
+            let tail_lines = if self.is_running() {
                 BASH_PROGRESS_TAIL_LINES
             } else {
                 BASH_FINAL_TAIL_LINES
@@ -448,8 +457,7 @@ impl BashJob {
             out.push_str("</tail>\n");
         }
         if self.sandboxed
-            && !self.running
-            && self.exit_status != 0
+            && matches!(self.state, JobState::Done(c) | JobState::TimedOut(c) if c != 0)
             && self
                 .read_tail_lines(BASH_FINAL_TAIL_LINES)
                 .contains(crate::sandbox::Sandbox::denial_text())
@@ -463,7 +471,7 @@ impl BashJob {
                  own .plank/sandbox.json cannot widen the sandbox.]"
             );
         }
-        if self.running {
+        if self.is_running() {
             let _ = writeln!(
                 out,
                 "\nUse bash_status job={} to get info before refresh time; \
@@ -486,9 +494,9 @@ impl BashJob {
     /// loop, which is what stops the generation.
     fn refresh_for(&mut self, refresh_sec: u64) {
         let deadline = Instant::now() + Duration::from_secs(refresh_sec);
-        while self.running && Instant::now() < deadline {
+        while self.is_running() && Instant::now() < deadline {
             self.poll();
-            if !self.running {
+            if !self.is_running() {
                 break;
             }
             if crate::interrupt::pending() {
@@ -507,9 +515,9 @@ impl BashJob {
     /// else does. `refresh_sec` is capped at an hour while a timeout may run to
     /// a day, so the refresh wait cannot stand in for this.
     fn wait_for_exit(&mut self) {
-        while self.running {
+        while self.is_running() {
             self.poll();
-            if !self.running {
+            if !self.is_running() {
                 break;
             }
             if crate::interrupt::pending() {
@@ -606,10 +614,8 @@ impl BashJobs {
             timeout: Duration::from_secs(timeout_sec),
             shared,
             observed_once: false,
-            exit_status: -1,
-            running: true,
+            state: JobState::Running,
             sandboxed: sandbox.is_some(),
-            timed_out: false,
         });
         Ok(id)
     }
@@ -629,7 +635,7 @@ impl BashJobs {
     /// Number of jobs still running: the footer's job count.
     #[must_use]
     pub fn running_count(&self) -> usize {
-        self.jobs.iter().filter(|j| j.running).count()
+        self.jobs.iter().filter(|j| j.is_running()).count()
     }
 
     /// A snapshot of every tracked job, for `/jobs` and the UI thread's
@@ -642,13 +648,7 @@ impl BashJobs {
                 id: job.id,
                 pid: job.pid,
                 started: job.start,
-                state: if job.running {
-                    JobState::Running
-                } else if job.timed_out {
-                    JobState::TimedOut(job.exit_status)
-                } else {
-                    JobState::Done(job.exit_status)
-                },
+                state: job.state,
                 path: job.path.clone(),
             })
             .collect()
@@ -663,7 +663,7 @@ impl BashJobs {
     /// Whether any job in the table has finished (after a `sweep`).
     #[must_use]
     pub fn has_finished(&self) -> bool {
-        self.jobs.iter().any(|j| !j.running)
+        self.jobs.iter().any(|j| !j.is_running())
     }
 
     /// Polls every job and removes those that finished without the model
@@ -680,7 +680,7 @@ impl BashJobs {
         let mut out = Vec::new();
         let mut i = 0;
         while i < self.jobs.len() {
-            if self.jobs[i].running {
+            if self.jobs[i].is_running() {
                 i += 1;
                 continue;
             }
@@ -717,7 +717,7 @@ impl BashJobs {
             job.poll();
         }
         let obs = job.observation(true);
-        if remove_if_done && !job.running {
+        if remove_if_done && !job.is_running() {
             self.jobs.remove(idx);
         }
         obs
@@ -748,17 +748,20 @@ impl BashJobs {
         // asked to stop, not one that wants to try again. Esc/Ctrl-C must
         // never lead to a cycle.
         let interrupted = crate::interrupt::pending();
-        self.last_foreground = (!job.running).then(|| {
-            let signal = job.signal.as_deref().and_then(crate::gpuyield::take_signal);
-            crate::gpuyield::ForegroundExit {
-                exit_status: job.exit_status,
-                needs_gpu: !interrupted
-                    && (signal.is_some()
-                        || crate::gpuyield::output_file_needs_gpu(job.exit_status, &job.path)),
-                signal,
-                sandbox,
+        self.last_foreground = match job.state {
+            JobState::Running => None,
+            JobState::Done(exit_status) | JobState::TimedOut(exit_status) => {
+                let signal = job.signal.as_deref().and_then(crate::gpuyield::take_signal);
+                Some(crate::gpuyield::ForegroundExit {
+                    exit_status,
+                    needs_gpu: !interrupted
+                        && (signal.is_some()
+                            || crate::gpuyield::output_file_needs_gpu(exit_status, &job.path)),
+                    signal,
+                    sandbox,
+                })
             }
-        });
+        };
         self.job_tool_result(idx, false, 0, false, true)
     }
 }
@@ -992,6 +995,9 @@ fn bare_ampersand_backgrounds(chars: &[char], i: usize) -> bool {
 
 /// Implements the `bash` tool: start a job and wait up to `refresh_sec`.
 pub fn tool_bash(ctx: &mut ToolContext, call: &ToolCall) -> String {
+    // Consume the one-shot staging mode upfront so no early return (empty
+    // command, git-guard refusal, spawn error) can leak it into a later call.
+    let mode = std::mem::take(&mut ctx.bash.next_mode);
     let cmd = call.arg_value("command").unwrap_or("");
     if cmd.is_empty() {
         return "Tool error: bash requires command\n".to_string();
@@ -1004,25 +1010,27 @@ pub fn tool_bash(ctx: &mut ToolContext, call: &ToolCall) -> String {
         3600,
     ))
     .unwrap_or(60);
-    // A GPU-yield re-run (it carries the first run's sandbox decision) was
-    // already vetted; asking again would turn one answer into two prompts.
-    let vetted = std::mem::take(&mut ctx.bash.git_guard_vetted);
-    if !vetted
-        && ctx.bash.replay_sandbox.is_none()
-        && let Some(refusal) = git_guard_refusal(ctx, cmd)
-    {
-        return refusal;
-    }
-    // Save what the command names before it can change it. A GPU-yield re-run
-    // repeats a command already recorded by its first run.
-    if ctx.bash.replay_sandbox.is_none() {
-        ctx.track_bash(cmd);
-    }
-    // A GPU-yield re-run reuses the first run's decision verbatim: asking
-    // about a protected root again would turn one grant into two prompts.
-    let sandbox = match ctx.bash.replay_sandbox.take() {
-        Some(DecidedSandbox(decided)) => decided,
-        None => resolve_sandbox(ctx, cmd),
+    // A GPU-yield re-run or `suspend_model` call was already vetted; asking
+    // again would turn one answer into two prompts.
+    let (sandbox, wait) = match mode {
+        NextBashMode::Normal => {
+            if let Some(refusal) = git_guard_refusal(ctx, cmd) {
+                return refusal;
+            }
+            ctx.track_bash(cmd);
+            (resolve_sandbox(ctx, cmd), false)
+        }
+        NextBashMode::GitGuardVetted { wait_to_exit } => {
+            ctx.track_bash(cmd);
+            (resolve_sandbox(ctx, cmd), wait_to_exit)
+        }
+        NextBashMode::GpuYieldReplay {
+            sandbox: DecidedSandbox(decided),
+        } => {
+            // A GPU-yield re-run repeats a command already recorded by its
+            // first run and reuses the first run's sandbox decision verbatim.
+            (decided, true)
+        }
     };
     ctx.bash.sweep();
     if let Err(err) = ctx
@@ -1032,7 +1040,6 @@ pub fn tool_bash(ctx: &mut ToolContext, call: &ToolCall) -> String {
         return format!("Tool error: bash failed to start: {err}\n");
     }
     let idx = ctx.bash.jobs.len() - 1;
-    let wait = std::mem::take(&mut ctx.bash.wait_to_exit);
     ctx.bash.foreground_result(idx, refresh, sandbox, wait)
 }
 
@@ -1622,7 +1629,7 @@ mod tests {
     fn wait_to_exit_outlasts_the_refresh_and_is_consumed() {
         let _interrupt_guard = crate::interrupt::test_guard();
         let (mut ctx, dir) = test_ctx();
-        ctx.bash.wait_to_exit = true;
+        ctx.bash.next_mode = NextBashMode::GitGuardVetted { wait_to_exit: true };
         let call = test_call(
             "bash",
             &[("command", "sleep 2; echo late"), ("refresh_sec", "1")],
@@ -1630,11 +1637,27 @@ mod tests {
         let out = tool_bash(&mut ctx, &call);
         assert!(out.contains("status=done"), "got: {out}");
         assert!(out.contains("late"), "got: {out}");
-        assert!(!ctx.bash.wait_to_exit, "one call only");
+        assert!(
+            matches!(ctx.bash.next_mode, NextBashMode::Normal),
+            "one call only"
+        );
         assert!(
             ctx.bash.last_foreground.is_some(),
             "finished inside the call"
         );
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn early_return_consumes_next_mode() {
+        let _interrupt_guard = crate::interrupt::test_guard();
+        let (mut ctx, dir) = test_ctx();
+        ctx.bash.next_mode = NextBashMode::GitGuardVetted { wait_to_exit: true };
+        // Empty command hits the earliest return in `tool_bash`, yet must still
+        // clear `next_mode` so it cannot leak into the next call.
+        let out = tool_bash(&mut ctx, &test_call("bash", &[("command", "")]));
+        assert!(out.contains("requires command"), "got: {out}");
+        assert!(matches!(ctx.bash.next_mode, NextBashMode::Normal));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1837,10 +1860,15 @@ mod tests {
         let (mut ctx, dir) = test_ctx();
         ctx.asker = None;
         let call = test_call("bash", &[("command", "git reset --hard")]);
-        ctx.bash.git_guard_vetted = true;
+        ctx.bash.next_mode = NextBashMode::GitGuardVetted {
+            wait_to_exit: false,
+        };
         let out = tool_bash(&mut ctx, &call);
         assert!(!out.contains("not run:"), "a vetted call runs: {out}");
-        assert!(!ctx.bash.git_guard_vetted, "the flag is consumed");
+        assert!(
+            matches!(ctx.bash.next_mode, NextBashMode::Normal),
+            "the flag is consumed"
+        );
         let again = tool_bash(&mut ctx, &call);
         assert!(
             again.contains("not run:"),
@@ -2322,8 +2350,11 @@ mod tests {
         assert!(other.contains("status=done"), "got: {other}");
         let stale = &ctx.bash.jobs[0];
         assert_eq!(stale.id, 1);
-        assert!(!stale.running, "timed-out job still marked running");
-        assert!(stale.timed_out);
+        assert!(
+            matches!(stale.state, JobState::TimedOut(_)),
+            "timed-out job still marked running: {:?}",
+            stale.state
+        );
         assert!(
             wait_gone(grandchild),
             "sleep {grandchild} outlived the timeout"

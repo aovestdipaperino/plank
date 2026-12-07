@@ -19,13 +19,13 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 > Five original entries (#13, #14, #18, #36, #56 — including original latent bugs #1 and #5) belonged to `src/ds4engine.rs` and `src/host.rs`, which were deleted in `5e78aebd` and `27faa49d`. They are marked obsolete below.
 
 > [!WARNING]
-> **Four live latent bugs / leaks surfaced directly by these implicit state machines** (original #1 and #5 were removed with `ds4engine.rs` and `host.rs`):
+> **All live latent bugs / leaks have been fixed** (Phase 1; original #1 and #5 were removed with `ds4engine.rs` and `host.rs`):
 > 1. ~~**`Ds4Session::release_session()`**~~ — *obsolete (`src/ds4engine.rs` removed in `5e78aebd`)*.
-> 2. **`busy_ui_loop` `BtwEnd` drain** ([ui.rs](../src/ui.rs#L21995-L21996)) sets `btw_active = false` without checking `close_panel_on_end`, leaving a cancelled `/btw` panel open after turn end.
-> 3. **`ControlPolicy::grant()` / `release()`** ([control.rs](../src/remote/control.rs#L722-L754)) never clear `self.grace`, so a session re-granted control before its prior disconnect grace expires gets revoked by `expire_grace()`.
-> 4. **`LocalPass` / `ROUTED_TOKEN`** ([status.rs](../src/status.rs#L1509-L1627)) clears `LOCAL_PASS` on drop without resetting `ROUTED_TOKEN`, and `routing_seed()` reads `ROUTED_TOKEN` without checking `LOCAL_PASS` (returning a stale token after the pass ends).
+> 2. ~~**`busy_ui_loop` `BtwEnd` drain**~~ — *fixed in Phase 1 (`BtwPanel` enum in [ui.rs](../src/ui.rs))*.
+> 3. ~~**`ControlPolicy::grant()` / `release()`**~~ — *fixed in Phase 1 (`ControlHolder` enum in [control.rs](../src/remote/control.rs))*.
+> 4. ~~**`LocalPass` / `ROUTED_TOKEN`**~~ — *fixed in Phase 1 (`Mutex<LocalPassState>` in [status.rs](../src/status.rs))*.
 > 5. ~~**`SessionSlot::ctx_tokens`**~~ — *obsolete (`src/host.rs` removed in `27faa49d`)*.
-> 6. **`BashJobs` staging flags** ([bash.rs](../src/tools/bash.rs#L994-L1037)) are consumed at 3 separate lines in `tool_bash`; early returns leak unconsumed `wait_to_exit` / `replay_sandbox` / `git_guard_vetted` into the next unrelated `bash` call.
+> 6. ~~**`BashJobs` staging flags**~~ — *fixed in Phase 1 (`NextBashMode` in [bash.rs](../src/tools/bash.rs))*.
 
 ---
 
@@ -48,10 +48,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
    - **Problem:** `memory_pass` and `background_pass` are toggled in lockstep; two disjoint `quit_requested` flags share the same name; mutually exclusive stop reasons are 4 separate booleans.
    - **Suggested enum:** `enum WorkerMode { MainTurn, QuietPass { idle_status: String } }`, `enum StopReason { None, Interrupt, PreemptBtw, Quit }`, and `Option<ActiveRepro { base, live_pass }>`.
 
-4. **`/btw` Side-Panel Lifecycle (`busy_ui_loop`)** — [ui.rs](../src/ui.rs#L21447-L21461), [ui.rs](../src/ui.rs#L21995-L21996)
-   - **State:** `btw: Option<(OutputLog, OutputView)>`, `btw_active: bool`, `close_panel_on_end: bool`.
-   - **Problem:** Encodes `Closed | Streaming | Cancelling | Frozen`; `BtwEnd` in the turn-end drain forgets `close_panel_on_end`.
-   - **Suggested enum:** `enum BtwPanel { Closed, Streaming { log: OutputLog, view: OutputView, close_on_end: bool }, Frozen { log: OutputLog, view: OutputView } }`.
+4. ~~**`/btw` Side-Panel Lifecycle (`busy_ui_loop`)**~~ — *done (Phase 1: `BtwPanel` enum in [ui.rs](../src/ui.rs))*.
 
 5. **String-Title-Dispatched `ReportPanel` & Modal Exit Confirmation** — [ui.rs](../src/ui.rs#L21352-L21357), [ui.rs](../src/ui.rs#L22094-L22120)
    - **State:** `report: Option<ReportPanel>`, `bang_panel: Option<String>`, dispatched by matching `panel.title()` against 6 string constants (`EXIT_CONFIRM_TITLE`, `TOKS_REPORT_TITLE`, etc.).
@@ -70,10 +67,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
    - **Problem:** Allows `Idle` with `looping == true` or non-empty `error`, `memory_pass == false` with `memory_queue > 0`, etc.
    - **Suggested enum:** `enum WorkerPhase { Idle, Prefill { .. }, Generating { .. }, Compacting { .. }, Saving, Error(String), Stopped }` + `memory_pass: Option<NonZeroUsize>`.
 
-8. **Local-Pass Process Globals (`LOCAL_PASS` / `LOCAL_PASS_SINCE` / `ROUTED_TOKEN`)** — [status.rs](../src/status.rs#L1509-L1627)
-   - **State:** 3 independent `Relaxed` atomics (`LOCAL_PASS`, `LOCAL_PASS_SINCE`, `ROUTED_TOKEN` with `u64::MAX` sentinel).
-   - **Problem:** Torn reads across threads; `Drop for LocalPass` leaves `ROUTED_TOKEN` stale and `routing_seed()` reads it without checking `LOCAL_PASS`.
-   - **Suggested enum:** `Mutex<LocalPassState>` where `enum LocalPassState { Inactive, Active { started_ms: u64, routed_token: Option<u64> } }`.
+8. ~~**Local-Pass Process Globals (`LOCAL_PASS` / `LOCAL_PASS_SINCE` / `ROUTED_TOKEN`)**~~ — *done (Phase 1: `Mutex<LocalPassState>` in [status.rs](../src/status.rs))*.
 
 9. **`ResumePane` Interaction Modes** — [resumepane.rs](../src/resumepane.rs#L60-L83), [resumepane.rs](../src/resumepane.rs#L286-L380)
    - **State:** `preview_open: bool`, `pending_delete: bool`, `pending_wipe: bool`, `rename: Option<String>`.
@@ -103,10 +97,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 
 ### Tools & Remote Control
 
-15. **`ControlPolicy` Remote-Control Holder & Grace Window** — [control.rs](../src/remote/control.rs#L594-L755)
-    - **State:** `holder: Holder`, `local_present: bool`, `allow_control: bool`, `grace: Option<(u64, Instant)>`, `pending: Vec<u64>`.
-    - **Problem:** `grace` is a sub-state of `Holder::Remote(session)` stored separately; `grant()` and `release()` forget to clear `grace`, causing premature revocation.
-    - **Suggested enum:** `enum ControlHolder { Local { pending: Vec<u64> }, Free, Remote(u64), RemoteGrace { session: u64, deadline: Instant } }`.
+15. ~~**`ControlPolicy` Remote-Control Holder & Grace Window**~~ — *done (Phase 1: `ControlHolder` enum in [control.rs](../src/remote/control.rs))*.
 
 16. **`McpServer` Transport & Liveness** — [mcp.rs](../src/tools/mcp.rs#L436-L488), [mcp.rs](../src/tools/mcp.rs#L1727-L1738)
     - **State:** `transport: Transport`, `alive: bool`, `config: Option<McpServerConfig>`, `last_error: Option<String>`.
@@ -150,8 +141,8 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 34 | [nativeengine.rs](../src/nativeengine.rs#L336-L359) | `NativeEngine`: `warm_pending: bool`, `prefill_logits: Option<(usize, Vec<f32>)>` | `warm_reset()`/`warm_append()` don't clear `prefill_logits` | `enum EnginePhase { Ready, WarmResetPending, PrefilledLogits { pos, logits } }` |
 | 35 | [inklingengine.rs](../src/inklingengine.rs#L187-L300) | `InklingSession<S>`: `seq: Option<S>`, `mirror: Vec<u32>`, `seq.broken()` | `seq.is_none()` with non-empty `mirror` requires defensive clears | `enum SeqState<S> { Open { seq: S, mirror: Vec<u32> }, NeedsReopen }` |
 | 36 | ~~`ds4engine.rs`~~ | ~~`Ds4Session::reopened`~~ | *obsolete (`5e78aebd`)* | — |
-| 37 | [bash.rs](../src/tools/bash.rs#L51-L67) | `BashJob`: `running: bool`, `timed_out: bool`, `exit_status: i64` (`-1` sentinel) | Reconstructs already-existing `JobState` enum in `rows()` | Store `state: JobState` directly on `BashJob` |
-| 38 | [bash.rs](../src/tools/bash.rs#L71-L91), [bash.rs](../src/tools/bash.rs#L994-L1037) | `BashJobs`: `replay_sandbox`, `wait_to_exit`, `git_guard_vetted` | Consumed at 3 different lines; early returns leak flags into next call | `enum NextBashMode { Normal, SuspendModel { git_guard_vetted }, GpuYieldReplay { sandbox } }` taken once at entry |
+| 37 | ~~[bash.rs](../src/tools/bash.rs#L51-L67)~~ | ~~`BashJob`~~ | *done (Phase 1: `state: JobState`)* | — |
+| 38 | ~~[bash.rs](../src/tools/bash.rs#L71-L91)~~ | ~~`BashJobs` staging flags~~ | *done (Phase 1: `NextBashMode`)* | — |
 | 39 | [ask.rs](../src/tools/ask.rs#L437-L499) | `AskInner`: `request: Mutex<Option<_>>`, `response: Mutex<Option<_>>`, `pending: AtomicBool` | 4-phase rendezvous split across 3 sync primitives | Single `Mutex<AskSlot>` (`Idle \| Pending(Req) \| Prompting \| Answered(Outcome)`) |
 | 40 | [framebridge.rs](../src/framebridge.rs#L43-L102) | `FrameBridge::Inner`: `request`, `response`, `pending` | Same 4-phase rendezvous split across 2 mutexes + atomic | Single `Mutex<FrameSlot>` (`Idle \| Lent { .. } \| InUi \| Returned { .. }`) |
 | 41 | [wasmreg.rs](../src/wasmreg.rs#L1621-L1645) | `Session`: `frame_open: bool`, `pending_open`; `Registry::pending_frame` | `frame_open` manually cleared in 5 places; dropping `OpenFrame` wedges it | `enum FrameState { Closed, Open(OpenFrame) }` owned inside `Session` |

@@ -1464,32 +1464,80 @@ pub fn tool_blink_on(tick_ms: u64) -> bool {
     tick_ms % TOOL_BLINK_MS < TOOL_BLINK_MS / 2
 }
 
+/// State of the in-flight local-engine pass, held under one lock so `started_ms`
+/// and `routed_token` never tear or outlive the pass.
+#[derive(Debug, Clone, Copy)]
+enum LocalPassState {
+    Inactive,
+    Active {
+        started_ms: u64,
+        routed_token: Option<u64>,
+        #[cfg(test)]
+        override_ms: Option<u64>,
+    },
+}
+
+impl LocalPassState {
+    fn is_active(self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+
+    fn elapsed_ms(self, now_ms: u64) -> u64 {
+        match self {
+            Self::Inactive => 0,
+            #[cfg(test)]
+            Self::Active {
+                override_ms: Some(ms),
+                ..
+            } => ms,
+            Self::Active { started_ms, .. } => now_ms.saturating_sub(started_ms),
+        }
+    }
+
+    fn note_routed_token(&mut self, token: i32) {
+        if let Self::Active { routed_token, .. } = self {
+            *routed_token = Some(u64::from(token.unsigned_abs()));
+        }
+    }
+
+    fn routing_seed(self, now_ms: u64) -> u64 {
+        match self {
+            Self::Inactive => 0,
+            Self::Active {
+                routed_token: Some(token),
+                ..
+            } => token,
+            Self::Active { .. } => self.elapsed_ms(now_ms) / EXPERT_FRAME_MS,
+        }
+    }
+}
+
 /// Whether the engine currently prefilling or generating runs on this machine's
 /// own weights. Process-global for the same reason the tool label is: the TUI
 /// draws on the UI thread while the pass runs on the worker, and the renderer
 /// only ever receives the *rendered* status string, not the engine.
 ///
-/// True for exactly the span of a local pass, which is what lets the think
+/// Active for exactly the span of a local pass, which is what lets the think
 /// segment's brain blink mean "the local model is working right now" — including
 /// a `provider: local` sub-agent sidechain under a remote main agent, since the
 /// engine swap happens before the pass begins.
-static LOCAL_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LOCAL_PASS: std::sync::Mutex<LocalPassState> =
+    std::sync::Mutex::new(LocalPassState::Inactive);
 
 /// Whether a local-engine pass is in flight.
 #[must_use]
 pub fn local_pass_active() -> bool {
-    LOCAL_PASS.load(std::sync::atomic::Ordering::Relaxed)
+    LOCAL_PASS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_active()
 }
-
-/// When the live local pass began, as milliseconds on [`crate::anim`]'s shared
-/// epoch. Meaningless unless `LOCAL_PASS` is set.
-static LOCAL_PASS_SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Marks a local-engine pass as running for as long as the guard lives.
 ///
 /// A guard rather than a set/clear pair for the same reason [`ToolActivity`] is
-/// one: a pass has several early returns and can panic, and a leaked `true`
-/// would leave the brain blinking forever.
+/// one: a pass has several early returns and can panic, and a leaked active
+/// state would leave the brain blinking forever.
 #[derive(Debug)]
 pub struct LocalPass;
 
@@ -1497,21 +1545,25 @@ impl LocalPass {
     /// Marks a pass as local; the returned guard clears it.
     #[must_use]
     pub fn begin() -> Self {
-        #[cfg(test)]
-        LOCAL_PASS_OVERRIDE.store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
-        LOCAL_PASS_SINCE.store(
-            crate::anim::epoch_ms(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        ROUTED_TOKEN.store(NO_ROUTED_TOKEN, std::sync::atomic::Ordering::Relaxed);
-        LOCAL_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut guard = LOCAL_PASS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = LocalPassState::Active {
+            started_ms: crate::anim::epoch_ms(),
+            routed_token: None,
+            #[cfg(test)]
+            override_ms: None,
+        };
         Self
     }
 }
 
 impl Drop for LocalPass {
     fn drop(&mut self) {
-        LOCAL_PASS.store(false, std::sync::atomic::Ordering::Relaxed);
+        let mut guard = LOCAL_PASS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = LocalPassState::Inactive;
     }
 }
 
@@ -1525,18 +1577,10 @@ impl Drop for LocalPass {
 /// be in when it started.
 #[must_use]
 pub fn local_pass_ms() -> u64 {
-    if !local_pass_active() {
-        return 0;
-    }
-    #[cfg(test)]
-    {
-        let pinned = LOCAL_PASS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-        if pinned != u64::MAX {
-            return pinned;
-        }
-    }
-    crate::anim::epoch_ms()
-        .saturating_sub(LOCAL_PASS_SINCE.load(std::sync::atomic::Ordering::Relaxed))
+    LOCAL_PASS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .elapsed_ms(crate::anim::epoch_ms())
 }
 
 /// Pins how long the live local pass has been running, so a test can place the
@@ -1544,25 +1588,13 @@ pub fn local_pass_ms() -> u64 {
 /// [`LocalPass::begin`].
 #[cfg(test)]
 pub(crate) fn set_local_pass_ms(ms: u64) {
-    LOCAL_PASS_OVERRIDE.store(ms, std::sync::atomic::Ordering::Relaxed);
+    if let LocalPassState::Active { override_ms, .. } = &mut *LOCAL_PASS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        *override_ms = Some(ms);
+    }
 }
-
-/// Test override for [`local_pass_ms`]; `u64::MAX` means "not overridden", a
-/// value no real pass can reach.
-#[cfg(test)]
-static LOCAL_PASS_OVERRIDE: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(u64::MAX);
-
-/// Sentinel for "no token has been decoded in this pass yet".
-const NO_ROUTED_TOKEN: u64 = u64::MAX;
-
-/// The token whose expert routing the think segment is currently drawing.
-///
-/// Process-global for the same reason [`LOCAL_PASS`] is: the pass runs on the
-/// worker thread while the TUI draws on the UI thread, and the renderer only
-/// ever receives the rendered status string.
-static ROUTED_TOKEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(NO_ROUTED_TOKEN);
 
 /// Records the token just decoded, so [`crate::experts`] can draw its routing.
 ///
@@ -1570,10 +1602,10 @@ static ROUTED_TOKEN: std::sync::atomic::AtomicU64 =
 /// any engine but the native one) falls back to the pass clock in
 /// [`routing_seed`], so the glyph still animates on the `EchoEngine` path.
 pub fn note_routed_token(token: i32) {
-    ROUTED_TOKEN.store(
-        u64::from(token.unsigned_abs()),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+    LOCAL_PASS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .note_routed_token(token);
 }
 
 /// How long one expert frame holds when the seed comes from the clock rather
@@ -1585,12 +1617,10 @@ pub const EXPERT_FRAME_MS: u64 = 120;
 /// when the decode loop is reporting them, else the pass clock in frame steps.
 #[must_use]
 pub fn routing_seed() -> u64 {
-    let token = ROUTED_TOKEN.load(std::sync::atomic::Ordering::Relaxed);
-    if token == NO_ROUTED_TOKEN {
-        local_pass_ms() / EXPERT_FRAME_MS
-    } else {
-        token
-    }
+    LOCAL_PASS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .routing_seed(crate::anim::epoch_ms())
 }
 
 /// Sets the running-tools label for as long as the guard lives, then hands it
@@ -4066,5 +4096,28 @@ mod tests {
         // panicking: a stale global must degrade cosmetically, never crash a
         // repaint.
         assert_eq!(VerbPhase::from_u8(200), VerbPhase::Generating);
+    }
+
+    #[test]
+    fn local_pass_state_clears_routed_token_when_inactive() {
+        let mut st = LocalPassState::Inactive;
+        assert!(!st.is_active());
+        assert_eq!(st.routing_seed(1_000), 0);
+        // Recording a token while inactive is ignored.
+        st.note_routed_token(42);
+        assert_eq!(st.routing_seed(1_000), 0);
+
+        st = LocalPassState::Active {
+            started_ms: 1_000,
+            routed_token: None,
+            override_ms: None,
+        };
+        assert_eq!(st.routing_seed(1_000 + 3 * EXPERT_FRAME_MS), 3);
+        st.note_routed_token(99);
+        assert_eq!(st.routing_seed(1_000 + 3 * EXPERT_FRAME_MS), 99);
+
+        // Ending the pass drops the routed token too.
+        st = LocalPassState::Inactive;
+        assert_eq!(st.routing_seed(5_000), 0);
     }
 }

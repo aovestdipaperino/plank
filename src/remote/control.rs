@@ -588,21 +588,30 @@ pub enum RequestOutcome {
 /// released to the local user / freed (design §4.8 reconnect grace window).
 pub const CONTROL_GRACE: Duration = Duration::from_secs(15);
 
+/// Internal holder + grace + pending-request state machine for [`ControlPolicy`].
+#[derive(Debug)]
+enum ControlHolder {
+    /// Local operator holds control; remote sessions may queue for `/grant`.
+    Local { pending: Vec<u64> },
+    /// No local operator and no remote controller.
+    Free,
+    /// A live remote session holds control.
+    Remote(u64),
+    /// A controller dropped and its slot is reserved until `deadline` for a
+    /// reconnecting client to reclaim via `resume_from` (design §4.8).
+    RemoteGrace {
+        session: u64,
+        deadline: std::time::Instant,
+    },
+}
+
 /// The single-controller coexistence policy (design §4.4): one controller,
 /// many mirrors. Pure state machine; the server holds it behind a `Mutex`.
 #[derive(Debug)]
 pub struct ControlPolicy {
-    holder: Holder,
+    state: ControlHolder,
     local_present: bool,
     allow_control: bool,
-    /// A controller that dropped and whose slot is reserved until the deadline
-    /// for a reconnecting client to reclaim via `resume_from` (design §4.8).
-    grace: Option<(u64, std::time::Instant)>,
-    /// Sessions that asked for control and got [`RequestOutcome::NeedsLocalGrant`],
-    /// oldest first. The local `/grant` command reads this: without it the
-    /// requester's id lives only in the dim line broadcast at request time, and
-    /// there is nothing for the operator to say yes *to*.
-    pending: Vec<u64>,
 }
 
 impl ControlPolicy {
@@ -612,39 +621,48 @@ impl ControlPolicy {
     #[must_use]
     pub fn new(local_present: bool, allow_control: bool) -> Self {
         Self {
-            holder: if local_present {
-                Holder::Local
+            state: if local_present {
+                ControlHolder::Local {
+                    pending: Vec::new(),
+                }
             } else {
-                Holder::Free
+                ControlHolder::Free
             },
             local_present,
             allow_control,
-            grace: None,
-            pending: Vec::new(),
+        }
+    }
+
+    fn default_idle(&self) -> ControlHolder {
+        if self.local_present {
+            ControlHolder::Local {
+                pending: Vec::new(),
+            }
+        } else {
+            ControlHolder::Free
         }
     }
 
     /// Current holder.
     #[must_use]
     pub fn holder(&self) -> Holder {
-        self.holder
+        match self.state {
+            ControlHolder::Local { .. } => Holder::Local,
+            ControlHolder::Free => Holder::Free,
+            ControlHolder::Remote(id) | ControlHolder::RemoteGrace { session: id, .. } => {
+                Holder::Remote(id)
+            }
+        }
     }
 
     /// Drops a stale grace reservation once its window has elapsed, releasing
     /// the reserved slot to the local user (if present) or freeing it. Called
     /// at the start of every decision so a lapsed reconnect never blocks.
     fn expire_grace(&mut self) {
-        if let Some((session, deadline)) = self.grace
+        if let ControlHolder::RemoteGrace { deadline, .. } = self.state
             && std::time::Instant::now() >= deadline
         {
-            self.grace = None;
-            if self.holder == Holder::Remote(session) {
-                self.holder = if self.local_present {
-                    Holder::Local
-                } else {
-                    Holder::Free
-                };
-            }
+            self.state = self.default_idle();
         }
     }
 
@@ -653,13 +671,17 @@ impl ControlPolicy {
     /// reconnecting client reclaim it with [`ControlPolicy::reclaim`]. A
     /// non-controller disconnect just releases as before (design §4.8).
     pub fn disconnect(&mut self, session: u64) {
-        // A client that hangs up while waiting is no longer waiting: otherwise
-        // `/grant` hands control to a socket that is already gone.
-        self.pending.retain(|s| *s != session);
-        if self.holder == Holder::Remote(session) {
-            self.grace = Some((session, std::time::Instant::now() + CONTROL_GRACE));
-        } else {
-            self.release(session);
+        match &mut self.state {
+            // A client that hangs up while waiting is no longer waiting: otherwise
+            // `/grant` hands control to a socket that is already gone.
+            ControlHolder::Local { pending } => pending.retain(|s| *s != session),
+            ControlHolder::Remote(id) if *id == session => {
+                self.state = ControlHolder::RemoteGrace {
+                    session,
+                    deadline: std::time::Instant::now() + CONTROL_GRACE,
+                };
+            }
+            _ => {}
         }
     }
 
@@ -668,11 +690,8 @@ impl ControlPolicy {
     /// reclaimed (design §4.8).
     pub fn reclaim(&mut self, new_session: u64) -> bool {
         self.expire_grace();
-        if let Some((prev, _)) = self.grace
-            && self.holder == Holder::Remote(prev)
-        {
-            self.holder = Holder::Remote(new_session);
-            self.grace = None;
+        if matches!(self.state, ControlHolder::RemoteGrace { .. }) {
+            self.state = ControlHolder::Remote(new_session);
             return true;
         }
         false
@@ -681,27 +700,31 @@ impl ControlPolicy {
     /// Whether the given remote session may currently submit control frames.
     #[must_use]
     pub fn remote_can_control(&self, session: u64) -> bool {
-        self.holder == Holder::Remote(session)
+        self.holder() == Holder::Remote(session)
     }
 
     /// A remote session requests control.
     pub fn request(&mut self, session: u64) -> RequestOutcome {
         self.expire_grace();
-        if self.holder == Holder::Remote(session) {
-            return RequestOutcome::Granted;
-        }
-        match self.holder {
-            Holder::Remote(_) => RequestOutcome::Denied("another client holds control".to_owned()),
-            Holder::Local if self.local_present && !self.allow_control => {
+        match &mut self.state {
+            ControlHolder::Remote(id) if *id == session => RequestOutcome::Granted,
+            ControlHolder::RemoteGrace { session: id, .. } if *id == session => {
+                self.state = ControlHolder::Remote(session);
+                RequestOutcome::Granted
+            }
+            ControlHolder::Remote(_) | ControlHolder::RemoteGrace { .. } => {
+                RequestOutcome::Denied("another client holds control".to_owned())
+            }
+            ControlHolder::Local { pending } if self.local_present && !self.allow_control => {
                 // Remember the asker so `/grant` has a target. Re-requesting is
                 // idempotent rather than a queue of duplicates.
-                if !self.pending.contains(&session) {
-                    self.pending.push(session);
+                if !pending.contains(&session) {
+                    pending.push(session);
                 }
                 RequestOutcome::NeedsLocalGrant
             }
-            _ => {
-                self.holder = Holder::Remote(session);
+            ControlHolder::Local { .. } | ControlHolder::Free => {
+                self.state = ControlHolder::Remote(session);
                 RequestOutcome::Granted
             }
         }
@@ -710,7 +733,10 @@ impl ControlPolicy {
     /// Sessions awaiting a local `/grant`, oldest request first.
     #[must_use]
     pub fn pending(&self) -> &[u64] {
-        &self.pending
+        match &self.state {
+            ControlHolder::Local { pending } => pending,
+            _ => &[],
+        }
     }
 
     /// The local operator grants control to a remote session (via `/grant`).
@@ -720,14 +746,13 @@ impl ControlPolicy {
     /// request with "no". Those clients already hold a `control_denied`, and a
     /// fresh `request_control` re-queues them.
     pub fn grant(&mut self, session: u64) {
-        self.holder = Holder::Remote(session);
-        self.pending.clear();
+        self.state = ControlHolder::Remote(session);
     }
 
     /// Grants the oldest pending request, returning the session that got it.
     /// `None` when nothing is waiting — what `/grant` with no argument uses.
     pub fn grant_next(&mut self) -> Option<u64> {
-        let session = self.pending.first().copied()?;
+        let session = self.pending().first().copied()?;
         self.grant(session);
         Some(session)
     }
@@ -736,20 +761,23 @@ impl ControlPolicy {
     /// operator declining, or the client disconnecting before an answer.
     /// Returns whether a request was actually dropped.
     pub fn deny(&mut self, session: u64) -> bool {
-        let before = self.pending.len();
-        self.pending.retain(|s| *s != session);
-        self.pending.len() != before
+        let ControlHolder::Local { pending } = &mut self.state else {
+            return false;
+        };
+        let before = pending.len();
+        pending.retain(|s| *s != session);
+        pending.len() != before
     }
 
     /// A remote session releases control (explicitly or on disconnect). Control
     /// returns to the local user if present, else becomes free.
     pub fn release(&mut self, session: u64) {
-        if self.holder == Holder::Remote(session) {
-            self.holder = if self.local_present {
-                Holder::Local
-            } else {
-                Holder::Free
-            };
+        if matches!(
+            self.state,
+            ControlHolder::Remote(id) | ControlHolder::RemoteGrace { session: id, .. }
+                if id == session
+        ) {
+            self.state = self.default_idle();
         }
     }
 }
@@ -1804,12 +1832,12 @@ mod tests {
         p.disconnect(1);
         // Force the grace deadline into the past, then a new request succeeds
         // and a stale reclaim fails.
-        p.grace = Some((
-            1,
-            std::time::Instant::now()
+        p.state = ControlHolder::RemoteGrace {
+            session: 1,
+            deadline: std::time::Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap(),
-        ));
+        };
         assert_eq!(p.request(2), RequestOutcome::Granted);
         assert!(!p.reclaim(3));
         assert!(p.remote_can_control(2));
@@ -1824,14 +1852,32 @@ mod tests {
         assert!(p.remote_can_control(1));
         p.disconnect(1);
         // Holder drop reserves; local user reclaims after expiry.
-        p.grace = Some((
-            1,
-            std::time::Instant::now()
+        p.state = ControlHolder::RemoteGrace {
+            session: 1,
+            deadline: std::time::Instant::now()
                 .checked_sub(Duration::from_secs(1))
                 .unwrap(),
-        ));
+        };
         p.request(2); // triggers expire_grace
         assert_eq!(p.holder(), Holder::Local);
+    }
+
+    #[test]
+    fn grant_and_release_clear_prior_grace() {
+        let mut p = ControlPolicy::new(true, false);
+        p.grant(1);
+        p.disconnect(1);
+        // Re-granting control to session 1 before grace expires must clear the
+        // grace reservation so a subsequent request cannot expire it.
+        p.grant(1);
+        assert!(!p.reclaim(2), "grant must clear any pending grace window");
+        assert_eq!(p.holder(), Holder::Remote(1));
+
+        // Explicit release during grace must also clear grace.
+        p.disconnect(1);
+        p.release(1);
+        assert_eq!(p.holder(), Holder::Local);
+        assert!(!p.reclaim(2), "release must clear any pending grace window");
     }
 
     // --- integration: a real loopback server + tungstenite client ---
