@@ -201,20 +201,15 @@ built in:</p>
 </thead>
 <tbody>
 <tr>
-<td><code>ds4vision</code></td>
-<td>DeepSeek V4 Flash with its DSpark drafter and vision encoder. The
-default.</td>
-<td>~87 GB, needs 96 GB of RAM</td>
+<td><code>qwen4fast</code></td>
+<td>Qwen4-35B-A3B (Q4_K experts, directional steering), on plank's own
+Rust engine. The default.</td>
+<td>~63 GB (~20 GiB resident)</td>
 </tr>
 <tr>
-<td><code>ds41</code></td>
-<td>DeepSeek V4.1 Flash with its vision encoder.</td>
-<td>~366 GB, streams from SSD</td>
-</tr>
-<tr>
-<td><code>qwen</code></td>
-<td>Qwen3.8-Flash-Next.</td>
-<td>~177 GB</td>
+<td><code>qwen4</code></td>
+<td>Qwen4-35B-A3B (Q8_0 experts), on the same engine.</td>
+<td>~80 GB (~35 GiB resident)</td>
 </tr>
 <tr>
 <td><code>gemma4-e4b</code></td>
@@ -236,8 +231,9 @@ Rust engine.</td>
 </table>
 <p>Pick one with <code>--model &lt;name&gt;</code>, for example
 <code>plank --model gemma4-e4b</code>. Real inference with no choice at
-all runs the default engine. On first run, with nothing at its path
-(<code>~/.plank/ds4vision.gguf</code>), plank opens an engine menu on a
+all runs the default engine (<code>qwen4fast</code>, or the catalog
+default in <code>engines.json</code>). On first run, with nothing at its path,
+plank opens an engine menu on a
 terminal: every engine is listed, the ones this machine cannot run are
 dimmed with the reason beside them (not enough RAM, not enough free
 disk, not in this build), and the one you pick downloads in the
@@ -407,9 +403,9 @@ if you launch on an unsupported platform.</p>
 <tbody>
 <tr>
 <td><code>~/.plank/&lt;engine&gt;.gguf</code></td>
-<td>an engine's main model, for example <code>ds4vision.gguf</code> (the
-default), <code>ds41.gguf</code>, <code>qwen.gguf</code>,
-<code>gemma4-e4b.gguf</code> or <code>flint.gguf</code></td>
+<td>an engine's main model, for example <code>qwen4fast.gguf</code>,
+<code>gemma4-e4b.gguf</code>, <code>flint.gguf</code> or
+<code>inkling2.gguf</code></td>
 </tr>
 <tr>
 <td><code>~/.plank/&lt;engine&gt;.mtp.gguf</code></td>

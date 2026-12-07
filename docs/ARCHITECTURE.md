@@ -219,11 +219,10 @@ at a time: `state.json`, `declined` and `lock` are shared by every engine.
 level up at `~/.plank/manifest-check`, also shared by every engine.
 
 Every engine in `engines.json` is managed this way, keyed by its own
-monotonic `version`; `gemma4-e4b` is the catalog's `default` and is what a
-fresh install resolves to with no `--model` given. The catalog lists no
-DeepSeek engine (eda4da04 dropped them), so V4.1 is reached by pointing `-m`
-at a V4.1 GGUF path or by declaring it in `engines.local.json` with
-`"family": "ds41"`. Loaded by path, the family, dialect and transcript
+monotonic `version`; `qwen4fast` is the default engine (configured in
+`~/.plank/engines.local.json` until download URLs are published in
+`engines.json`, where `gemma4-e4b` remains the published fallback). Loaded by
+path, the family, dialect and transcript
 extension still follow from the file, but a bare path has no install paths:
 plank neither downloads nor upgrades it, and looks up no companions beside it.
 The exception is a path to a managed engine's main file under another name
@@ -325,21 +324,19 @@ loop — with piped stdin there is no live input to multiplex.
   current session (tokens and wall-clock seconds), printed in the exit message
   as a time plus the session average rate for each phase. Session-scoped and
   never persisted.
-- `ds4rustengine.rs`: `Ds4RustEngine`, DeepSeek V4.1 behind `Engine` on the
-  pure-Rust `crates/ds4-engine` (feature `ds4-rust`, default on). It keeps the
-  C path's token discipline, rebuilt over the Rust tokenizer's chat builders,
-  and one live `ds4_engine::session::Session` whose undo journal rewinds a
-  diverging prompt exactly (`kv_truncates_exactly` is true while the journal
-  reaches). It decodes on the Metal `GpuStepper` on macOS (prefill in chunks
-  of `PLANK_DS4_RUST_CHUNK`, default 64, bit-identical to token-by-token
-  decode) and on the CPU stepper elsewhere or under `PLANK_DS4_RUST_CPU=1`.
-  Its snapshots use the C's payload layout. It has no MTP, vision, steering
-  or `decide`, takes no model lock and has no RAM floor: experts stream
-  through a cache of a third of RAM (`PLANK_DS4_RUST_EXPERT_SLOTS`).
+- `qwen4engine.rs` — `Qwen4Family` and `Qwen4Engine`
+  (`NativeEngine<Qwen4Family>`), Qwen4-35B-A3B (`qwen4exp`) behind `Engine`
+  (feature `qwen4`, default on) on `crates/qwen4-engine`. Runs on Metal on macOS
+  and on CPU threads elsewhere (`PLANK_QWEN4_CPU=1` forces CPU), with all 256
+  experts resident and the 38 GiB n-gram PLE table read on demand from disk.
+  Supports directional steering (`Engine::supports_steering() == true`,
+  `--dir-steering*`, `/steer`, v2 snapshot trailer carrying the steering
+  variant).
 - `nativeengine.rs` — `NativeEngine<F: NativeFamily>`, the one `Engine`
   implementation for models that run in native Rust. The live session is a
-  `NativeSession` (a trait: gemma-engine's `Session` for Gemma and Flint, the
-  Inkling engine's `OwnedSession` behind `InklingSession` for Inkling). It owns the model, the
+  `NativeSession` (a trait: `Qwen4Session` for Qwen4, gemma-engine's `Session`
+  for Gemma and Flint, the Inkling engine's `OwnedSession` behind
+  `InklingSession` for Inkling). It owns the model, the
   live session and the token transcript, and does everything that does not
   depend on the chat format: span reconciliation, exact truncation,
   `kv_reuse_probe`, snapshots (`get_kv`/`set_kv`), the warm walk, sampling,
@@ -927,7 +924,7 @@ groups:
 
 | Group | Keys | Replaces |
 |---|---|---|
-| `engine` | `model`, `threads`, `backend`, `power`, `ctx` | `-m`/`-t`/`--backend`/`--power`/`-c`, and the catalog default (`gemma4-e4b`) fallback |
+| `engine` | `model`, `threads`, `backend`, `power`, `ctx` | `-m`/`-t`/`--backend`/`--power`/`-c`, and the default engine (`qwen4fast` / catalog `default`) fallback |
 | `ui` | `respectGitignore`, `popupRows`, `indexRefreshSecs`, `historySize`, `showToolCalls`, `showToolResults`, `showThinking`, `screensaver`, `screensaverFace` | magic numbers in `complete.rs` and `ui.rs` |
 | `safety` | `sandbox`, `btwSuspend` | the defaults behind `--sandbox`/`--no-sandbox` and `--btw-suspend`/`--disable-btw-suspend` |
 | `mcp` | `timeoutSecs` | `MCP_TIMEOUT_SEC` in `tools/mcp.rs` |

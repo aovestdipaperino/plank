@@ -7,16 +7,16 @@ plank talks to every model through one trait, `Engine` (`src/engine.rs`). Everyt
 ```
  agent core (ui.rs, session.rs, compact.rs, kvladder.rs)
         │  Engine trait: generate, warm_*, get_kv/set_kv, count_tokens, ctx_size
- ┌──────┴───────────────────────────────────────────────────────────────┐
- │ EchoEngine   FakeGpuEngine   UnloadedEngine   Ds4RustEngine   NativeEngine<F>
- └──────────────────────────────────────────────┬──────────────┬────────┘
-                                                │              │ F: NativeFamily
-                          ds4-engine crate ◄────┘     ┌────────┼─────────┐
-                          (Stepper, Session)       Gemma     Flint    Inkling*
-                                                gemma-engine flint-engine inkling-engine
+ ┌──────┴────────────────────────────────────────────────────────────────┐
+ │ EchoEngine   FakeGpuEngine   UnloadedEngine   NativeEngine<F>         │
+ └────────────────────────────────────────────────────┬──────────────────┘
+                                                      │ F: NativeFamily
+                           ┌──────────────┬───────────┼──────────┐
+                         Qwen4          Gemma       Flint     Inkling*
+                     qwen4-engine   gemma-engine flint-engine inkling-engine
 ```
 
-`*` Inkling has its own `InklingSession` over `OwnedSession` but plugs into the same adapter.
+`*` Qwen4 and Inkling wrap their own session types (`Qwen4Session`, `InklingSession`) behind `NativeSession` and plug into the same `NativeEngine<F>` adapter.
 
 ## The `Engine` trait
 
@@ -35,8 +35,7 @@ Defaults make an engine small: only `generate` and `ctx_size` are required.
 | --- | --- | --- |
 | `EchoEngine` | `engine.rs` | Always available stub. Keeps the app and every `cargo test --lib` runnable with no model. |
 | `FakeGpuEngine`, `UnloadedEngine` | `fakegpu.rs`, `gpuyield.rs` | Test double and the placeholder left while the GPU is yielded to a foreground command. |
-| `Ds4RustEngine` | `ds4rustengine.rs` | DeepSeek V4.1 on `crates/ds4-engine`. Implements `Engine` directly. |
-| `NativeEngine<F>` | `nativeengine.rs` | Shared adapter for native Rust families (below). |
+| `NativeEngine<F>` | `nativeengine.rs` | Shared adapter for all native Rust families (below). |
 
 ## `NativeEngine<F: NativeFamily>`
 
@@ -49,24 +48,25 @@ A family implements two traits:
 
 | Family | Module | Crate | Backends |
 | --- | --- | --- | --- |
+| Qwen4 (`qwen4exp`) | `qwen4engine.rs` | `qwen4-engine` | Metal, CPU |
 | Gemma 4 | `gemmaengine.rs` | `gemma-engine` (candle) | Metal, CUDA, CPU |
 | Flint | `flintengine.rs` | `flint-engine` (NVFP4 kernels over gemma-engine's session and sampler) | Metal, CPU |
 | Inkling 2 | `inklingengine.rs` | `inkling-engine` | Metal (macOS only) |
 
 Per-family detail lives in `GEMMA.md`, `FLINT.md` and `INKLING.md`.
 
-## The ds4 engine
+## The Qwen4 engine
 
-`crates/ds4-engine` is a pure-Rust DeepSeek V4.1 Flash runtime. Its seam is the `Stepper` trait (`session.rs`): one decode step plus the Engram history a token prefix leaves, with an optional batched `step_many` for prefill chunks. `Model` is the CPU stepper; on macOS the Metal `GpuStepper` runs the same graph on the vendored `.metal` kernels (`crates/ds4-engine/metal/`, assembled by `build.rs`), with host-side routing and an LRU of expert slots streamed from the GGUF. `Session` adds KV, an undo journal for exact rewind, and blobs byte-compatible with the old C format. `Ds4RustEngine` wraps that `Session` behind `Engine`. It has no MTP, vision or steering.
+`crates/qwen4-engine` is a pure-Rust Qwen4-35B-A3B (`qwen4exp`) runtime. Its seam is the `Stepper` trait (`src/qwen4/session.rs`): `CpuStepper` runs on std threads on any platform (`PLANK_QWEN4_CPU=1` forces CPU), and on macOS `MetalStepper` runs one-encoder decode and batched prefill graphs on the vendored `.metal` kernels (`crates/qwen4-engine/metal/`, assembled by `build.rs`) with all 256 experts resident and the 38 GiB n-gram PLE table read on demand from disk. `Session` manages f16 KV + GDN recurrent checkpoints (geometric retention) and v2 snapshot trailers carrying the active directional-steering variant. `Qwen4Family` and `Qwen4Session` (`src/qwen4engine.rs`) plug it into `NativeEngine<Qwen4Family>` with `Engine::supports_steering() == true`.
 
-Correctness is pinned by fixture-replay tests (kernels, MoE, Engram, logits, session, tokenizer, chat) recorded from the C engine before it was removed; they cannot be regenerated.
+Correctness is pinned by fixture-replay tests (kernels, tokenizer, chat, CPU forward, session, Metal decode/prefill, and directional steering) recorded from the C oracle before it was removed; they cannot be regenerated from the repo.
 
 ## From a model file to an engine
 
-1. **Catalog** (`engines.rs`, `engines.json`): an *engine* is a named main model plus optional companions. Layers: compiled-in baseline, a fetched cache, then `~/.plank/engines.local.json` (the only layer that may point at a local `path`). `--model <name|path>` or `engine.model` selects one.
-2. **Fit** (`enginefit.rs`): per engine, can this machine run it? Checks build support, memory (weights plus KV at the 8K minimum window within 80% of RAM for native families), disk for missing bytes, and refuses families the build does not support ("not supported by the Rust engine"). The menu (`enginepick.rs`) dims what does not fit.
+1. **Catalog** (`engines.rs`, `engines.json`): an *engine* is a named main model plus optional companions. Layers: compiled-in baseline, a fetched cache, then `~/.plank/engines.local.json` (the only layer that may point at a local `path`). `--model <name|path>` or `engine.model` selects one; `qwen4fast` is the default engine (in `~/.plank/engines.local.json` until download URLs are published in `engines.json`).
+2. **Fit** (`enginefit.rs`): per engine, can this machine run it? Checks build support, memory (resident weights plus KV at the 8K minimum window within 80% of RAM for native families; for Qwen4 the 38.15 GiB n-gram PLE table stays on disk), disk for missing bytes, and refuses families the build does not support. The menu (`enginepick.rs`) dims what does not fit.
 3. **Family** (`gguf.rs`, `ModelFamily`): a catalog `"family"` hint routes a not-yet-downloaded file; a file given by path is classified by its own `general.architecture`.
-4. **Routing** (`main.rs`): `make_local_engine` runs `route_before_ds4`: `route_native` for Gemma, Flint and Inkling, then `route_ds4_rust` for V4.1, which also refuses every other DeepSeek, Qwen or GLM file before any download. Nothing claimed the model: `EchoEngine`.
+4. **Routing** (`main.rs`): `make_local_engine` routes through `route_native` for Qwen4, Gemma, Flint and Inkling, refusing unsupported architectures cleanly. Nothing claimed the model: `EchoEngine`.
 5. **Download** (`downloader.rs`, `download.rs`): a detached helper streams artifacts into staging, SHA-256 verified; the install manifest moves last so its presence proves the whole set landed.
 
 ## Invariants
@@ -84,5 +84,3 @@ Correctness is pinned by fixture-replay tests (kernels, MoE, Engram, logits, ses
 4. An arm in `route_native_with` (or its own router) and its fit rules in `enginefit.rs`.
 5. Catalog entries with a `"family"` hint and `kvBytesPerToken`.
 6. A chat/tool-call translator in `trace-stream`, and parity fixtures for anything the model was trained on byte-for-byte.
-
-Qwen4 (`qwen4exp`) is planned as the next family on this path; see `docs/superpowers/specs/` once its design lands.

@@ -54,13 +54,15 @@ plank knows its models as named *engines*: a main model plus the companions it r
 
 | Engine | What |
 |---|---|
-| `gemma4-e4b` | Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine. The default. |
+| `qwen4fast` | Qwen4-35B-A3B (`Q4_K` experts, ~20 GiB resident), on plank's own Rust engine with directional steering. The default (configured via `~/.plank/engines.local.json` until download URLs are published). |
+| `qwen4` | Qwen4-35B-A3B (`Q8_0` experts), on the same engine. |
+| `gemma4-e4b` | Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine (the published `engines.json` fallback). |
 | `gemma4-12b` | Gemma 4 12B instruct (QAT Q4_0), on the same engine. |
 | `flint` | Flint, Recursive's 40B mixture-of-experts (NVFP4), on plank's own Rust engine. |
 | `inkling2` | Inkling-2-Mini (Q8_0) with its DSpark drafter, on Metal. |
 | `inkling2-fast` | Inkling-2-Mini (IQ4_NL experts) with its DSpark drafter, on Metal. |
 
-Pick one with `--model <name>`, for example `plank --model gemma4-12b`. Real inference with no choice at all runs the default engine. On first run, with nothing at its path (`~/.plank/gemma4-e4b.gguf`), plank opens an engine menu on a terminal: every engine is listed, the ones this machine cannot run are dimmed with the reason beside them (not enough RAM, not enough free disk, not in this build), and the one you pick downloads in the background while a wait screen shows its progress. When it finishes, plank installs it and records it as your `engine.model`. Esc leaves the download running; a later launch tells you once it has finished, and picking it then installs it. With `--model` on the command line plank offers just that engine, and with no terminal it exits with instructions. `--pick-engine` opens the menu even when the selected engine is installed, and `/engines` restarts into it from a running session.
+Pick one with `--model <name>`, for example `plank --model gemma4-12b`. Real inference with no choice at all runs the default engine (`qwen4fast`, or the catalog `default` in `engines.json`). On first run, with nothing at its path, plank opens an engine menu on a terminal: every engine is listed, the ones this machine cannot run are dimmed with the reason beside them (not enough RAM, not enough free disk, not in this build), and the one you pick downloads in the background while a wait screen shows its progress. When it finishes, plank installs it and records it as your `engine.model`. Esc leaves the download running; a later launch tells you once it has finished, and picking it then installs it. With `--model` on the command line plank offers just that engine, and with no terminal it exits with instructions. `--pick-engine` opens the menu even when the selected engine is installed, and `/engines` restarts into it from a running session.
 
 Downloads come from Hugging Face. With `HF_API_KEY` set, plank authenticates to Hugging Face (and only to Hugging Face) and fetches four ranges of a file in parallel, resuming a partial range rather than starting over and checking the whole file again at the end.
 
@@ -130,7 +132,7 @@ Without a model file, or in a build with no engine that can load it, plank runs 
 
 | Path | What |
 |---|---|
-| `~/.plank/<engine>.gguf` | an engine's main model, for example `gemma4-e4b.gguf` (the default), `flint.gguf` or `inkling2.gguf` |
+| `~/.plank/<engine>.gguf` | an engine's main model, for example `qwen4fast.gguf`, `gemma4-e4b.gguf`, `flint.gguf` or `inkling2.gguf` |
 | `~/.plank/<engine>.mtp.gguf` | an engine's drafter, for speculation (`--mtp`): `inkling2.mtp.gguf` is Inkling's DSpark model |
 | `~/.plank/<engine>.vision.gguf` | an engine's vision encoder, for an engine that declares one (none in the catalog does today) |
 | `~/.plank/engines/` | one `<engine>.installed.json` per installed engine, recording which version is on disk |

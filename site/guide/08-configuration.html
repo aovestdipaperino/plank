@@ -177,7 +177,7 @@ form.</p>
 <tbody>
 <tr>
 <td><code>model</code></td>
-<td>the catalog default, <code>ds4vision</code></td>
+<td><code>qwen4fast</code> (or <code>default</code> in <code>engines.json</code> / <code>engines.local.json</code>)</td>
 <td>an engine name from <code>engines.json</code>, or a model file path
 (<code>~</code> expanded). Same as <code>-m</code>.</td>
 </tr>
@@ -653,9 +653,9 @@ likely to want:</p>
 <tbody>
 <tr>
 <td><code>-m, --model NAME|PATH</code></td>
-<td>run a named engine (<code>ds4vision</code>, <code>ds41</code>,
-<code>qwen</code>, <code>gemma4-e4b</code>, <code>gemma4-12b</code>,
-<code>flint</code>, or one of yours from
+<td>run a named engine (<code>qwen4fast</code>, <code>qwen4</code>,
+<code>gemma4-e4b</code>, <code>gemma4-12b</code>, <code>flint</code>,
+<code>inkling2</code>, <code>inkling2-fast</code>, or one of yours from
 <code>~/.plank/engines.local.json</code>) with its companions, or load a
 GGUF file on its own</td>
 </tr>
@@ -921,14 +921,14 @@ named directions. A direction's <code>value</code> is base64 of the raw
 little-endian <code>f32</code> matrix the engine loads, one unit vector
 per layer:</p>
 <pre class="json"><code>[
-  { &quot;model&quot;: &quot;ds4vision&quot;,
+  { &quot;model&quot;: &quot;qwen4fast&quot;,
     &quot;vectors&quot;: [
       { &quot;name&quot;: &quot;succinct&quot;, &quot;value&quot;: &quot;Pq3vPLnF...&quot;, &quot;emoji&quot;: &quot;📖&quot; },
       { &quot;name&quot;: &quot;heretic&quot;, &quot;value&quot;: &quot;u0Kz/D2p...&quot; }
     ] }
 ]</code></pre>
 <p>An entry's <code>model</code> is the engine name, so a direction
-built for <code>ds4vision</code> follows that engine whatever its file
+built for <code>qwen4fast</code> follows that engine whatever its file
 is called. A model loaded by a path that is no engine is looked up by
 its file name instead, and plank tries the engine name first and the
 file name second. A direction belongs to the model it was built on: the

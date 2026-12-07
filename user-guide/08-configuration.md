@@ -47,7 +47,7 @@ Changes write `./.plank/settings.json` and apply immediately. The one-key form b
 
 | Key | Default | What |
 |---|---|---|
-| `model` | the catalog default, `gemma4-e4b` | an engine name from `engines.json`, or a model file path (`~` expanded). Same as `-m`. |
+| `model` | `qwen4fast` (or `default` in `engines.json` / `engines.local.json`) | an engine name from `engines.json`, or a model file path (`~` expanded). Same as `-m`. |
 | `threads` | engine default | worker threads. Same as `-t`. |
 | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. |
 | `power` | unset | GPU power cap percent. Same as `--power`. |
@@ -167,7 +167,7 @@ One limitation: settings come from the directory plank launches in, so project s
 
 | Flag | What |
 |---|---|
-| `-m, --model NAME\|PATH` | run a named engine (`gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`, or one of yours from `~/.plank/engines.local.json`) with its companions, or load a GGUF file on its own |
+| `-m, --model NAME\|PATH` | run a named engine (`qwen4fast`, `qwen4`, `gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`, or one of yours from `~/.plank/engines.local.json`) with its companions, or load a GGUF file on its own |
 | `--model:NAME` | run a named engine, and fail rather than read `NAME` as a path |
 | `--pick-engine` | open the engine menu at launch even when the selected engine is installed |
 | `-t, --threads N` | worker thread count |

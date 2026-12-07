@@ -55,11 +55,11 @@ cd plank
 cargo build --release
 ```
 
-- **Every engine is Rust:** the default features build Gemma 4 (`crates/gemma-engine`, candle), Flint (`crates/flint-engine`), Inkling (`crates/inkling-engine`) and DeepSeek V4.1 (`crates/ds4-engine`, whose Metal kernels are vendored in `crates/ds4-engine/metal/`). Without a model plank falls back to the echo stub (useful for development/CI).
+- **Every engine is Rust:** the default features build Qwen4 (`crates/qwen4-engine`, whose Metal kernels are vendored in `crates/qwen4-engine/metal/`), Gemma 4 (`crates/gemma-engine`, candle), Flint (`crates/flint-engine`), and Inkling (`crates/inkling-engine`). Without a model plank falls back to the echo stub (useful for development/CI).
 - **Linux and Windows (experimental, [#89](https://github.com/aovestdipaperino/plank/issues/89)):** plank builds and its unit tests pass with the default features: every engine runs on the CPU, and `--provider` / `--remote` work as on a Mac. `docparse` needs `cmake` on `PATH` (on Windows, the copy bundled with the Visual Studio Build Tools works). On Windows the shell tool needs a POSIX shell: plank uses `PLANK_SHELL` when set, else an `sh.exe` or `bash.exe` on `PATH`, else Git for Windows' `sh.exe`. Set `"tools": {"shell": "powershell"}` in `settings.json` to run the shell tool and `!` escapes in PowerShell instead (`pwsh` when on `PATH`, else Windows PowerShell; the model is told in its system prompt). [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the rest.
-- **Five model families, one build.** Gemma 4 (`gemma4-e4b`, `gemma4-12b`, `.gemma.kv` transcripts and its own `<|tool_call>` dialect) runs on the Rust engine; see [docs/GEMMA.md](docs/GEMMA.md). So does Flint (`flint`, Recursive's 40B NVFP4 mixture-of-experts, `.flint.kv` transcripts and its `<tool_call>` dialect); see [docs/FLINT.md](docs/FLINT.md). DeepSeek V4.1 Flash runs on the pure-Rust ds4 engine (`.ds41.kv` transcripts); a DeepSeek V4 Flash, Qwen or GLM GGUF is told apart by its `general.architecture` and refused as not supported by the Rust engine.
+- **Four model families, one build.** Qwen4 (`qwen4fast` Q4_K experts, `qwen4` Q8_0 experts, `.qwn.kv` transcripts, `<tool_call>` dialect, and directional steering) runs on the native Rust engine. Gemma 4 (`gemma4-e4b`, `gemma4-12b`, `.gemma.kv` transcripts and its own `<|tool_call>` dialect) runs on the Rust engine; see [docs/GEMMA.md](docs/GEMMA.md). So does Flint (`flint`, Recursive's 40B NVFP4 mixture-of-experts, `.flint.kv` transcripts and its `<tool_call>` dialect); see [docs/FLINT.md](docs/FLINT.md). Inkling-2-Mini (`inkling2`, `inkling2-fast`, `.inkling.kv` transcripts) runs on Metal on macOS; see [docs/INKLING.md](docs/INKLING.md).
 
-You will also need a GGUF model file for real inference; use `--model <name|path>` to pick one, either a catalog engine name (`gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`) or a path of your own, such as a DeepSeek V4.1 GGUF.
+You will also need a GGUF model file for real inference; use `--model <name|path>` to pick one, either a catalog engine name (`qwen4fast`, `qwen4`, `gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`) or a path of your own.
 
 ## Usage
 
@@ -72,9 +72,7 @@ Run with a prompt argument for one-shot headless mode.
 
 ### Model download
 
-Gemma 4 is the light option: `plank --model gemma4-e4b` downloads about 5 GB, and `gemma4-12b` about 7 GB, sized for a laptop. `plank --model flint` downloads about 23 GB and wants a Mac with room for it. When the selected engine is missing and plank runs on a terminal without `--model`, it opens an engine menu instead, with every engine this machine cannot run dimmed and explained (RAM, free disk, build support); the pick downloads in the background behind a wait screen. `--pick-engine` opens the menu on demand and `/engines` restarts into it mid-session. With `HF_API_KEY` set, Hugging Face downloads authenticate and fetch four ranges in parallel.
-
-DeepSeek V4.1 Flash runs on the pure-Rust ds4 engine, but the catalog no longer lists a DeepSeek engine: point plank at a V4.1 GGUF with `-m <path>`, or declare it in `~/.plank/engines.local.json` with `"family": "ds41"`. DeepSeek V4 Flash/Pro, Qwen and GLM ran only on the C engine, which was removed after commit 323ea7d7, and are refused as not supported by the Rust engine. With no `--model`, plank uses the catalog default, `gemma4-e4b`.
+`qwen4fast` (Qwen4-35B-A3B with Q4_K experts; ~20 GiB resident weights, with its 38 GiB n-gram PLE table read from disk) is the default engine (configured in `~/.plank/engines.local.json` until download URLs are published in `engines.json`, where `gemma4-e4b` remains the published fallback). Gemma 4 is the light option: `plank --model gemma4-e4b` downloads about 5 GB, and `gemma4-12b` about 7 GB, sized for a laptop. `plank --model flint` downloads about 23 GB and wants a Mac with room for it. When the selected engine is missing and plank runs on a terminal without `--model`, it opens an engine menu instead, with every engine this machine cannot run dimmed and explained (RAM, free disk, build support); the pick downloads in the background behind a wait screen. `--pick-engine` opens the menu on demand and `/engines` restarts into it mid-session. With `HF_API_KEY` set, Hugging Face downloads authenticate and fetch four ranges in parallel.
 
 <p align="center">
   <img src="assets/model-download.gif" alt="Model download progress UI" width="700">
@@ -218,7 +216,7 @@ A few keys cannot take effect until you restart, because what they configure is 
 
 | Group | Key | Default | What it does |
 |---|---|---|---|
-| `engine` | `model` | the catalog default (`gemma4-e4b`) | An engine name or a path (`~` expanded). Same as `-m`/`--model`. |
+| `engine` | `model` | `qwen4fast` (or `default` in `engines.json` / `engines.local.json`) | An engine name or a path (`~` expanded). Same as `-m`/`--model`. |
 | | `threads` | engine default | Worker threads. Same as `-t`. |
 | | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. The default is Metal on macOS and the CPU elsewhere; native engines try Metal, then CUDA, then the CPU. A ROCm build is selected with `cuda`. |
 | | `power` | unset | GPU power cap percent. Same as `--power`. |
