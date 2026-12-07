@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 
 use super::{MoreState, ToolContext, parse_bool_default, parse_int_default};
 

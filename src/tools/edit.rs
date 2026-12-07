@@ -12,7 +12,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 
 use super::files::{LineSpan, read_file_bytes, split_lines};
 use super::{ToolContext, parse_bool_default, parse_int_default};

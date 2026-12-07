@@ -11,13 +11,15 @@
 
 use std::fmt::Write as _;
 
-use crate::dsml::{DsmlParser, DsmlState, ToolCall};
+use trace_stream::qwen::QwenParser;
+
+use crate::call::{ParseState, ToolCall};
 use crate::session::{Message, Role};
 
-/// Opening marker of a DSML tool-call stanza.
-const DSML_OPEN: &str = "<｜DSML｜tool_calls>";
-/// Closing marker of a DSML tool-call stanza.
-const DSML_CLOSE: &str = "</｜DSML｜tool_calls｜>";
+/// Opening marker of a Qwen tool-call stanza.
+const TOOL_CALL_OPEN: &str = "<tool_call>";
+/// Closing marker of a Qwen tool-call stanza.
+const TOOL_CALL_CLOSE: &str = "</tool_call>";
 /// Opening tag of a thinking block.
 const THINK_OPEN: &str = "<think>";
 /// Closing tag of a thinking block.
@@ -97,8 +99,8 @@ fn split_assistant(text: &str, out: &mut Vec<Segment>) {
     let mut rest = text;
     while !rest.is_empty() {
         let think = rest.find(THINK_OPEN);
-        let dsml = rest.find(DSML_OPEN);
-        let Some(at) = min_opt(think, dsml) else {
+        let tool = rest.find(TOOL_CALL_OPEN);
+        let Some(at) = min_opt(think, tool) else {
             push_prose(rest, out);
             return;
         };
@@ -116,13 +118,14 @@ fn split_assistant(text: &str, out: &mut Vec<Segment>) {
             rest = tail;
         } else {
             let after = &rest[at..];
-            let (stanza, tail) = match after.find(DSML_CLOSE) {
-                Some(end) => after.split_at(end + DSML_CLOSE.len()),
+            let (stanza, tail) = match after.find(TOOL_CALL_CLOSE) {
+                Some(end) => after.split_at(end + TOOL_CALL_CLOSE.len()),
                 None => (after, ""),
             };
-            let mut parser = DsmlParser::new();
+            let mut parser = QwenParser::new();
             parser.feed(stanza);
-            if parser.state() == DsmlState::Done && !parser.calls().is_empty() {
+            parser.finish();
+            if parser.state() == ParseState::Done && !parser.calls().is_empty() {
                 for call in parser.calls() {
                     out.push(Segment::ToolCall(call.clone()));
                 }
@@ -370,9 +373,9 @@ mod tests {
             Message::assistant(concat!(
                 "<think>needs a look</think>",
                 "Reading it now.",
-                "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read_file\">",
-                "<｜DSML｜parameter name=\"path\" string=\"true\">src/a.rs",
-                "</｜DSML｜parameter｜></｜DSML｜invoke｜></｜DSML｜tool_calls｜>",
+                "<tool_call>\n<function=read_file>\n",
+                "<parameter=path>\nsrc/a.rs\n</parameter>\n",
+                "</function>\n</tool_call>",
             )),
             Message::user("<tool_result>fn main() {}</tool_result>"),
             Message::assistant("Done."),
@@ -436,9 +439,9 @@ mod tests {
     #[test]
     fn html_escapes_tool_call_names_and_args() {
         let segs = segments(&[Message::assistant(concat!(
-            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"cmd\" string=\"true\">echo \"<b>\" & true",
-            "</｜DSML｜parameter｜></｜DSML｜invoke｜></｜DSML｜tool_calls｜>",
+            "<tool_call>\n<function=bash>\n",
+            "<parameter=cmd>\necho \"<b>\" & true\n</parameter>\n",
+            "</function>\n</tool_call>",
         ))]);
         let html = render_html(&segs, "t");
         assert!(!html.contains("<b>"));
@@ -449,8 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn unparsable_dsml_falls_back_to_prose() {
-        let segs = segments(&[Message::assistant("<｜DSML｜tool_calls>garbage")]);
+    fn unparsable_tool_call_falls_back_to_prose() {
+        let segs = segments(&[Message::assistant("<tool_call>garbage")]);
         assert!(matches!(segs.as_slice(), [Segment::Assistant(_)]));
     }
 

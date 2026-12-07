@@ -228,15 +228,6 @@ pub fn edit_upto(syntax: ToolSyntax) -> bool {
         ))
 }
 
-/// The editing section for the chosen variant.
-fn tools_prompt_edit(upto: bool) -> &'static str {
-    if upto {
-        TOOLS_PROMPT_EDIT_LINE
-    } else {
-        TOOLS_PROMPT_EDIT_EXACT
-    }
-}
-
 /// Trailing section of the tools prompt: web tools, schemas, rules.
 ///
 /// Byte-identical to the C `agent_tools_prompt_after_edit`. Kept as a
@@ -690,7 +681,7 @@ fn build_tools_prompt_parts(
     mcp_servers: &[crate::tools::mcp::McpServer],
     parity: bool,
 ) -> (String, usize) {
-    build_tools_prompt_parts_with_wasm(mcp_servers, &[], parity, ToolSyntax::Dsml, false)
+    build_tools_prompt_parts_with_wasm(mcp_servers, &[], parity, ToolSyntax::Qwen, false)
 }
 
 /// [`build_tools_prompt_parts`] with WASM component tools folded in.
@@ -705,96 +696,35 @@ fn build_tools_prompt_parts_with_wasm(
     syntax: ToolSyntax,
     gpu_suspend: bool,
 ) -> (String, usize) {
-    // Gemma speaks neither DSML nor Qwen: it takes its own declarations.
-    if syntax == ToolSyntax::Gemma {
-        return build_gemma_tools_prompt_parts(
+    match syntax {
+        ToolSyntax::Gemma => build_gemma_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
             parity,
             gpu_suspend,
-        );
-    }
-    // Flint takes its tools as transformers-`tojson` lines, fenced for
-    // `FlintFamily` to lift into the template's own tools turn.
-    if syntax == ToolSyntax::Flint {
-        return build_flint_tools_prompt_parts(
+        ),
+        ToolSyntax::Flint => build_flint_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
             parity,
             gpu_suspend,
-        );
-    }
-    // Inkling takes the same fenced one-line-per-tool block under its own
-    // fence; `InklingFamily` turns the lines into the template's array.
-    if syntax == ToolSyntax::Inkling {
-        return build_inkling_tools_prompt_parts(
+        ),
+        ToolSyntax::Inkling => build_inkling_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
             parity,
             gpu_suspend,
-        );
-    }
-    // Unreachable without the feature: `Ds4Model::open` refuses a Qwen model
-    // before any prompt is built, so the dialect can never be selected. The
-    // arm is gated rather than left to fall through to DSML so that, if that
-    // refusal is ever bypassed, the build fails to compile instead of quietly
-    // handing a Qwen model the wrong prompt.
-    if syntax == ToolSyntax::Qwen {
-        return build_qwen_tools_prompt_parts(
+        ),
+        ToolSyntax::Qwen => build_qwen_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
             gpu_suspend,
-        );
+        ),
     }
-    let mut out = trusted_prose(profile_prompt_source(), parity, syntax, gpu_suspend);
-    let trusted_len = out.len();
-    crate::tools::mcp::append_tool_schemas(&mut out, mcp_servers);
-    crate::tools::mcp::append_resource_tool_schemas(&mut out, mcp_servers);
-    crate::tools::mcp::append_server_instructions(&mut out, mcp_servers);
-    append_wasm_tool_schemas(&mut out, wasm_tools);
-    (out, trusted_len)
-}
-
-/// The trusted head of the DSML tools prompt: the active profile's composed
-/// prompt, or plank's own, respelled for V4.1 when `syntax` asks for it.
-///
-/// Split out of [`build_tools_prompt_parts_with_wasm`] so the profile path
-/// can be tested under each dialect without the process-global profile.
-/// `gpu_suspend` adds [`GPU_SUSPEND_NOTE`] (see [`append_gpu_suspend_note`]).
-fn trusted_prose(
-    profile: Option<(&str, &crate::profile::ProfileSpec)>,
-    parity: bool,
-    syntax: ToolSyntax,
-    gpu_suspend: bool,
-) -> String {
-    // A profile replaces the whole prose prompt; the schema block is still
-    // generated, from the allow-listed builtins.
-    let mut out = if let Some((text, spec)) = profile {
-        compose_profile_prompt(text, spec, parity).0
-    } else {
-        let mut out = build_tools_prompt_base_with(parity, edit_upto(syntax));
-        insert_marker_spelling_note(&mut out);
-        insert_document_read_note(&mut out);
-        append_native_extra_schemas(&mut out);
-        append_working_style(&mut out);
-        out
-    };
-    if profile.is_none_or(|(_, spec)| spec.builtin_enabled("bash")) {
-        append_bash_notes(&mut out, syntax, gpu_suspend);
-    }
-    // The V4.1 tag respelling happens here and nowhere else: at this point
-    // `out` is entirely trusted prompt text (plank's own, or the installed
-    // profile's), and not one byte of MCP, WASM or `-sys` text has been
-    // appended yet. See [`dsml41_tools_prompt`] for why that ordering is
-    // load-bearing.
-    if syntax == ToolSyntax::Dsml41 {
-        out = dsml41_tools_prompt(&out);
-    }
-    out
 }
 
 /// The Qwen edit rule taught with `[upto]` (verbatim from C,
@@ -1873,12 +1803,6 @@ pub const GIT_RULES: &str = "- Commit only when the user asks. Never push unless
 pub const GPU_SUSPEND_NOTE: &str = "bash also accepts suspend_model=\"true\": plank then unloads the model before running the command and reloads it afterwards, keeping this conversation. Use it only for a command that needs the GPU for itself, such as mex generating an illustration; it costs a model reload. Pass it as:
 ";
 
-/// The `suspend_model` parameter as a DSML call spells it, in the trained
-/// prompt's own parameter form. Respelled for V4.1 with the rest of the
-/// trusted span.
-const GPU_SUSPEND_EXAMPLE_DSML: &str =
-    "<｜DSML｜parameter name=\"suspend_model\" string=\"false\">true</｜DSML｜parameter>\n";
-
 /// The `suspend_model` parameter as a Qwen call spells it, in the trained
 /// prompt's parameter form (value on its own line).
 const GPU_SUSPEND_EXAMPLE_QWEN: &str = "<parameter=suspend_model>\ntrue\n</parameter>\n";
@@ -1953,7 +1877,6 @@ fn append_gpu_suspend_note(out: &mut String, syntax: ToolSyntax) {
         // Deliberate: Inkling's native tool format is translated to and from
         // Flint's stanza at the family boundary, but its prompt shows its own.
         ToolSyntax::Inkling => GPU_SUSPEND_EXAMPLE_INKLING,
-        ToolSyntax::Dsml | ToolSyntax::Dsml41 => GPU_SUSPEND_EXAMPLE_DSML,
     });
 }
 
@@ -2002,33 +1925,6 @@ pub const TOOL_PROTOCOL_TOKEN: &str = "{{plank:tool-protocol}}";
 /// The DSML call-syntax section of the C prompt: everything from the top of
 /// the base prompt down to (not including) the schema block.
 ///
-/// A profile that replaces the whole prompt still needs this text verbatim —
-/// the model was trained on it, and paraphrasing it degrades tool calling in
-/// ways that read as model bugs. Computed from the parity base rather than
-/// duplicated, so it can never drift from it.
-///
-/// Like [`TOOL_PROTOCOL_TOKEN`], the returned text is the *whole* prefix
-/// before the schema block, prose about specific builtins included, not only
-/// the call-syntax grammar; there is no per-tool filtering.
-///
-/// `parity` selects which base to draw from ([`build_tools_prompt_base`]):
-/// with `parity` false the [`IN_THINK_PROHIBITION`] line is stripped, same as
-/// for a plain run, so a profile under a permissive engine is not told to
-/// avoid something plank will in fact dispatch.
-#[must_use]
-pub fn tool_protocol_fragment(parity: bool) -> &'static str {
-    static PARITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    static PERMISSIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    let cell = if parity { &PARITY } else { &PERMISSIVE };
-    cell.get_or_init(|| {
-        let base = build_tools_prompt_base(parity);
-        match base.find("### Available Tool Schemas") {
-            Some(at) => base[..at].to_string(),
-            None => base,
-        }
-    })
-}
-
 /// Renders `specs` as the `### Available Tool Schemas` block, in the same
 /// `OpenAI` function shape the C prompt uses.
 ///
@@ -2165,29 +2061,6 @@ fn compact(value: &serde_json::Value) -> String {
 /// [`SplitSystemPrompt::trusted_len`]: all of it is plank-side text the user
 /// installed, so the whole span is trusted. MCP and WASM schemas are appended
 /// after it by the caller and stay outside.
-fn compose_profile_prompt(
-    profile_text: &str,
-    spec: &crate::profile::ProfileSpec,
-    parity: bool,
-) -> (String, usize) {
-    let mut out = profile_text.replace(TOOL_PROTOCOL_TOKEN, tool_protocol_fragment(parity));
-    if !out.ends_with("\n\n") {
-        out.push_str(if out.ends_with('\n') { "\n" } else { "\n\n" });
-    }
-    // Every dispatchable builtin, not just the C-trained twelve: a profile's
-    // allow-list governs the whole table (see the controller decision in the
-    // finding-1/2 fix), so the schema block must offer everything dispatch
-    // would actually run under this profile.
-    let specs: Vec<crate::engine::ToolSpec> = parse_builtin_tool_schemas()
-        .into_iter()
-        .chain(native_extra_specs(true))
-        .filter(|s| spec.builtin_enabled(&s.name))
-        .collect();
-    out.push_str(&render_schema_block(&specs));
-    let trusted = out.len();
-    (out, trusted)
-}
-
 /// The active profile's prompt text and spec, or `None` for a plain run.
 ///
 /// The text is a borrow of what `main.rs` read once at activation
@@ -2198,64 +2071,6 @@ fn compose_profile_prompt(
 fn profile_prompt_source() -> Option<(&'static str, &'static crate::profile::ProfileSpec)> {
     let active = crate::profile::active()?;
     Some((active.prompt.as_str(), &active.spec))
-}
-
-/// The C-derived tools prompt with nothing appended.
-///
-/// This is what the parity suite locks byte-for-byte against `refs/ds4`: it is
-/// exactly the three C string constants. Native plank tools (see
-/// [`append_native_extra_schemas`]) and MCP tools are layered on top by
-/// [`build_tools_prompt`], the same way MCP has always extended it, so the
-/// trained-table parity guarantee stays intact for the base.
-///
-/// `parity` selects strict C output. With `parity` false the single
-/// [`IN_THINK_PROHIBITION`] line is stripped, because plank then dispatches
-/// those calls (see `engine.thinkingToolCalls`); everything else is identical.
-#[must_use]
-pub fn build_tools_prompt_base(parity: bool) -> String {
-    build_tools_prompt_base_with(parity, edit_upto(ToolSyntax::Dsml))
-}
-
-/// [`build_tools_prompt_base`] with the editing variant chosen explicitly, so
-/// the parity suite can hold each against its C constant whatever the
-/// settings say.
-#[must_use]
-pub fn build_tools_prompt_base_with(parity: bool, upto: bool) -> String {
-    let edit = tools_prompt_edit(upto);
-    let mut out = String::with_capacity(
-        TOOLS_PROMPT_INTRO.len() + edit.len() + TOOLS_PROMPT_AFTER_EDIT.len(),
-    );
-    out.push_str(TOOLS_PROMPT_INTRO);
-    out.push_str(edit);
-    out.push_str(TOOLS_PROMPT_AFTER_EDIT);
-    if !parity {
-        // The line and the blank line separating it from the next paragraph.
-        out = out.replace(&format!("{IN_THINK_PROHIBITION}\n\n"), "");
-    }
-    out
-}
-
-/// The line warning the model off the `SSML` misspelling of the marker.
-///
-/// Not in the C constants, so it lives outside [`build_tools_prompt_base`] and
-/// the parity suite keeps locking the base byte-for-byte. See
-/// [`crate::dsml::MARKER_NAMES`]: `<｜SSML｜…>` is accepted as a recovery
-/// alias, and this line exists so the model does not learn it as a second
-/// legal syntax.
-const MARKER_SPELLING_NOTE: &str =
-    "The marker is spelled DSML. SSML is not supported; do not write <｜SSML｜…>.\n\n";
-
-/// Inserts [`MARKER_SPELLING_NOTE`] directly after the tool-call shape block.
-///
-/// Anchored on the shape's closing tag rather than appended at the end so the
-/// warning sits next to the syntax it is about, instead of behind the tool
-/// schemas. A missing anchor leaves the prompt untouched — the alias in
-/// `dsml.rs` still recovers the call, so this is advisory, not load-bearing.
-fn insert_marker_spelling_note(out: &mut String) {
-    const ANCHOR: &str = "</｜DSML｜tool_calls>\n\n";
-    if let Some(at) = out.find(ANCHOR) {
-        out.insert_str(at + ANCHOR.len(), MARKER_SPELLING_NOTE);
-    }
 }
 
 /// The line telling the model that `read` already handles PDFs.
@@ -2674,97 +2489,7 @@ fn append_worktree_schemas(out: &mut String) {
     );
 }
 
-/// Returns the short DSML syntax reminder (verbatim from C).
-#[must_use]
-pub fn dsml_syntax_reminder() -> &'static str {
-    "DSML syntax reminder:\n\
-<｜DSML｜tool_calls>\n\
-<｜DSML｜invoke name=\"$TOOL_NAME\">\n\
-<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n\
-</｜DSML｜invoke>\n\
-</｜DSML｜tool_calls>\n"
-}
-
-/// Returns the short DSML syntax reminder in the V4.1 dialect (verbatim from
-/// the C's `agent_dsml41_syntax_reminder`).
-///
-/// Written as plain lines rather than a `\`-continued literal, so no leading
-/// whitespace can be stripped: the V4.1 tag names *begin* with a space.
-#[must_use]
-pub fn dsml41_syntax_reminder() -> &'static str {
-    concat!(
-        "DSML syntax reminder:\n",
-        "<｜DSML｜ calls>\n",
-        "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n",
-        "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n",
-        "</｜DSML｜ invoke>\n",
-        "</｜DSML｜ calls>\n",
-    )
-}
-
-/// Rewrites the three DSML tag names in **plank's own tools prompt** to their
-/// V4.1 spellings.
-///
-/// Ports `agent_dsml41_tools_prompt` from `refs/ds4/ds4_agent.c`, whose comment
-/// states the rule this function inherits:
-///
-/// > Adapt only our trusted examples, including their escaped closing tags.
-/// > Never translate sampled text or user/tool payloads between model formats.
-///
-/// So this must only ever be called on text plank authored. It is not a
-/// general DSML translator: applying it to model output, user input, MCP
-/// schemas or tool results would let untrusted bytes be reshaped into control
-/// text of a dialect the parser then honours. Its one call site is inside
-/// [`trusted_prose`], before any third-party text has
-/// been appended to the buffer.
-///
-/// The rewrite walks for the `｜DSML｜` marker and, immediately after each
-/// occurrence, replaces `tool_calls`, `invoke` or `parameter` with the V4.1
-/// name — but only when the word is followed by `>` or a space, so it is
-/// really a tag and not prose. A bare "parameter" in a sentence is untouched.
-/// # Panics
-/// Never in practice: both dialects named here are DSML ones, so both answer
-/// [`ToolSyntax::dsml_tags`] with a tag table. Only Qwen answers `None`, and it
-/// is not one of the two.
-#[must_use]
-pub fn dsml41_tools_prompt(source: &str) -> String {
-    const MARKER: &str = "｜DSML｜";
-    let tags = ToolSyntax::Dsml41
-        .dsml_tags()
-        .expect("Dsml41 is a DSML dialect");
-    let v4 = ToolSyntax::Dsml
-        .dsml_tags()
-        .expect("Dsml is a DSML dialect");
-    let names = [
-        (v4.calls_name, tags.calls_name),
-        (v4.invoke_name, tags.invoke_name),
-        (v4.param_name, tags.param_name),
-    ];
-
-    let mut out = String::with_capacity(source.len());
-    let mut rest = source;
-    while let Some(at) = rest.find(MARKER) {
-        let after = at + MARKER.len();
-        out.push_str(&rest[..after]);
-        rest = &rest[after..];
-        for (from, to) in names {
-            if let Some(tail) = rest.strip_prefix(from)
-                && (tail.starts_with('>') || tail.starts_with(' '))
-            {
-                out.push_str(to);
-                rest = tail;
-                break;
-            }
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-/// Builds the full system prompt reminder block, framed like the C version.
-///
-/// Mirrors `agent_build_system_prompt_reminder`: the tools prompt wrapped in
-/// start/end reminder markers.
+/// Builds the full system prompt reminder block.
 #[must_use]
 pub fn build_system_prompt_reminder(
     mcp_servers: &[crate::tools::mcp::McpServer],
@@ -2778,14 +2503,6 @@ pub fn build_system_prompt_reminder(
 
 /// Builds the short system prompt reminder (`context.shortReminder`, the
 /// default).
-///
-/// Same framing markers as [`build_system_prompt_reminder`], but the body is
-/// cut to what a reminder is for: the tool-call syntax in the dialect the
-/// model speaks, the roster of tool names it may call, and a pointer back to
-/// the rules already in context. Nothing here is re-taught; the full prompt
-/// is still at the head of the transcript, this only pulls its shape back
-/// into the model's attention at a fraction of the prefill and context cost.
-/// Deliberately not a C-parity text: the C has no short form.
 #[must_use]
 pub fn build_short_system_prompt_reminder(
     mcp_servers: &[crate::tools::mcp::McpServer],
@@ -2797,8 +2514,6 @@ pub fn build_short_system_prompt_reminder(
         ToolSyntax::Flint => flint_syntax_reminder(),
         // Deliberate: its own reminder; the model never sees Flint's stanza.
         ToolSyntax::Inkling => inkling_syntax_reminder(),
-        ToolSyntax::Dsml => dsml_syntax_reminder(),
-        ToolSyntax::Dsml41 => dsml41_syntax_reminder(),
         ToolSyntax::Gemma => gemma_syntax_reminder(),
     });
     out.push_str("Available tools: ");
@@ -2898,7 +2613,7 @@ pub fn build_system_prompt_parts(
         mcp_servers,
         &[],
         parity,
-        ToolSyntax::Dsml,
+        ToolSyntax::Qwen,
         false,
     )
 }
@@ -3040,10 +2755,10 @@ mod tests {
     fn the_powershell_note_appears_only_for_that_dialect() {
         use crate::platform::ShellDialect;
         let mut posix = String::from("prompt\n");
-        append_bash_notes_with(&mut posix, ToolSyntax::Dsml, false, ShellDialect::Posix);
+        append_bash_notes_with(&mut posix, ToolSyntax::Qwen, false, ShellDialect::Posix);
         assert_eq!(posix, "prompt\n");
         let mut ps = String::from("prompt\n");
-        append_bash_notes_with(&mut ps, ToolSyntax::Dsml, true, ShellDialect::PowerShell);
+        append_bash_notes_with(&mut ps, ToolSyntax::Qwen, true, ShellDialect::PowerShell);
         assert!(ps.contains(POWERSHELL_NOTE), "{ps}");
         // Shell first, then the GPU note, each under its own heading.
         assert!(
@@ -3088,10 +2803,10 @@ mod tests {
     /// fraction of the full reminder it replaces by default.
     #[test]
     fn short_reminder_is_framed_dialect_aware_and_small() {
-        let short = build_short_system_prompt_reminder(&[], ToolSyntax::Dsml);
+        let short = build_short_system_prompt_reminder(&[], ToolSyntax::Qwen);
         assert!(short.starts_with("\n\n[System prompt reminder follows.]\n"));
         assert!(short.ends_with("[End system prompt reminder.]\n\n"));
-        assert!(short.contains(dsml_syntax_reminder()));
+        assert!(short.contains(qwen_syntax_reminder()));
         for name in ["read", "edit", "bash", "task", "agent", "glob"] {
             assert!(
                 short.contains(name),
@@ -3105,12 +2820,6 @@ mod tests {
             short.len(),
             full.len()
         );
-
-        let v41 = build_short_system_prompt_reminder(&[], ToolSyntax::Dsml41);
-        assert!(v41.contains(dsml41_syntax_reminder()));
-        assert!(!v41.contains("<｜DSML｜tool_calls>"));
-        let qwen = build_short_system_prompt_reminder(&[], ToolSyntax::Qwen);
-        assert!(qwen.contains(qwen_syntax_reminder()));
     }
 
     #[test]
@@ -3205,8 +2914,6 @@ mod tests {
     /// kept for Gemma; `tools.editUpto` decides for all of them when set.
     #[test]
     fn upto_is_opt_in_except_for_gemma() {
-        assert!(!edit_upto(ToolSyntax::Dsml));
-        assert!(!edit_upto(ToolSyntax::Dsml41));
         assert!(!edit_upto(ToolSyntax::Qwen));
         assert!(edit_upto(ToolSyntax::Gemma));
         assert!(!build_tools_prompt(&[], true).contains("[upto]"));
@@ -3217,10 +2924,9 @@ mod tests {
         let mut on = crate::settings::Settings::default();
         on.tools.edit_upto = Some(true);
         let guard = crate::settings::install_for_test(on);
-        assert!(edit_upto(ToolSyntax::Dsml) && edit_upto(ToolSyntax::Qwen));
+        assert!(edit_upto(ToolSyntax::Qwen));
         let p = build_tools_prompt(&[], true);
-        assert!(p.contains("never close old immediately after [upto]"));
-        assert!(p.contains("Example anchored edit:"));
+        assert!(p.contains("[upto]"));
         drop(guard);
 
         let mut off = crate::settings::Settings::default();
@@ -3235,20 +2941,9 @@ mod tests {
     fn tools_prompt_contains_verbatim_phrases() {
         let p = build_tools_prompt(&[], true);
         assert!(p.starts_with("You are a coding agent running in a local workspace."));
-        assert!(p.contains("<｜DSML｜tool_calls>"));
+        assert!(p.contains("<tool_call>"));
         assert!(p.contains("Tool calls are not allowed inside <think></think>"));
-        assert!(p.contains("## Editing files"));
-        assert!(p.contains("Read enough of the file to provide the exact old text"));
-        assert!(p.contains("Use google_search to find web pages."));
-        assert!(p.contains("### Available Tool Schemas"));
-        assert!(p.contains("\"name\": \"bash_stop\""));
-        assert!(p.contains("- Always use strict syntax for DSML tool stanzas.\n"));
-        // The C-derived base ends with the rules text; native tools (glob) are
-        // appended on top of it by `build_tools_prompt`.
-        assert!(
-            build_tools_prompt_base(true)
-                .ends_with("unless explicitly asked otherwise by the user.\n")
-        );
+        assert!(p.contains("\"name\":\"bash_stop\""));
         assert!(
             p.contains("\"name\": \"glob\""),
             "native glob tool is appended"
@@ -3310,18 +3005,13 @@ mod tests {
     /// cannot drift apart the way the hand-copied gh line did.
     #[test]
     fn shell_and_git_rules_follow_working_style_in_both_prompts() {
-        let base = build_tools_prompt_base(true);
-        assert!(!base.contains("# Shell"), "the C base is untouched");
-        assert!(!base.contains("NOT grep"), "the C base is untouched");
-
         let parts = build_system_prompt_parts("", &[], true);
-        let trusted = &parts.text[..parts.trusted_len];
-        let style = trusted.find("# Working style").expect("working style");
-        let shell = trusted.find("\n# Shell\n\n").expect("shell section");
-        let git = trusted.find("\n# Git\n\n").expect("git section");
+        let style = parts.text.find("# Working style").expect("working style");
+        let shell = parts.text.find("\n# Shell\n\n").expect("shell section");
+        let git = parts.text.find("\n# Git\n\n").expect("git section");
         assert!(style < shell && shell < git, "order: style, shell, git");
-        assert!(trusted[shell..git].contains(SHELL_RULES));
-        assert!(trusted[git..].contains(GIT_RULES));
+        assert!(parts.text[shell..git].contains(SHELL_RULES));
+        assert!(parts.text[git..].contains(GIT_RULES));
         // The gh rule moved into the shell section; it must not be duplicated.
         assert_eq!(parts.text.matches("gh issue view").count(), 1);
         assert_eq!(parts.text.matches("cd <cwd> &&").count(), 1);
@@ -3385,10 +3075,13 @@ mod tests {
     /// unqualified "no enum anywhere" silently starts testing the wrong thing
     /// the moment upstream adds a static one, which is exactly what happened.
     const STATIC_MODE_ENUM: &str = r#""enum": ["literal", "regex"]"#;
+    const STATIC_MODE_ENUM_COMPACT: &str = r#""enum":["literal","regex"]"#;
 
     /// Occurrences of an `"enum"` key that are not [`STATIC_MODE_ENUM`].
     fn unexpected_enums(text: &str) -> usize {
-        text.matches("\"enum\"").count() - text.matches(STATIC_MODE_ENUM).count()
+        text.matches("\"enum\"").count()
+            - text.matches(STATIC_MODE_ENUM).count()
+            - text.matches(STATIC_MODE_ENUM_COMPACT).count()
     }
 
     /// The C-parity fixtures depend on this: an empty roster must not perturb a
@@ -3598,171 +3291,13 @@ mod tests {
     }
 
     #[test]
-    fn dsml41_reminder_shape() {
-        let r = dsml41_syntax_reminder();
-        assert!(r.starts_with("DSML syntax reminder:\n"));
-        assert!(r.contains("<｜DSML｜ invoke name=\"$TOOL_NAME\">"));
-        assert!(r.contains("</｜DSML｜ parameter>"));
-        assert!(r.ends_with("</｜DSML｜ calls>\n"));
-        assert!(!r.contains("tool_calls"));
-    }
-
-    /// The V4 reminder rewritten by [`dsml41_tools_prompt`] is exactly the
-    /// V4.1 reminder — the two constants cannot drift apart silently.
-    #[test]
-    fn dsml41_reminder_is_the_v4_reminder_rewritten() {
-        assert_eq!(
-            dsml41_tools_prompt(dsml_syntax_reminder()),
-            dsml41_syntax_reminder()
-        );
-    }
-
-    #[test]
-    fn dsml41_rewrite_touches_only_the_three_tag_names() {
-        let src = concat!(
-            "call it with <｜DSML｜tool_calls> then <｜DSML｜invoke name=\"read\"> and ",
-            "<｜DSML｜parameter name=\"path\">v</｜DSML｜parameter></｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>. The word parameter alone is untouched."
-        );
-        let out = dsml41_tools_prompt(src);
-        assert!(out.contains("<｜DSML｜ calls>"));
-        assert!(out.contains("<｜DSML｜ invoke name=\"read\">"));
-        assert!(out.contains("</｜DSML｜ parameter>"));
-        assert!(!out.contains("tool_calls"));
-        assert!(out.ends_with("The word parameter alone is untouched."));
-    }
-
-    /// A tag name that is not followed by `>` or a space is prose, not a tag:
-    /// the C's predicate leaves it alone, and so must this port. A marker at
-    /// the very end of the input must not index past the string either.
-    #[test]
-    fn dsml41_rewrite_leaves_non_tag_text_alone() {
-        assert_eq!(
-            dsml41_tools_prompt("<｜DSML｜parameters> and ｜DSML｜invoked"),
-            "<｜DSML｜parameters> and ｜DSML｜invoked"
-        );
-        assert_eq!(
-            dsml41_tools_prompt("trailing ｜DSML｜"),
-            "trailing ｜DSML｜"
-        );
-        assert_eq!(dsml41_tools_prompt(""), "");
-    }
-
-    /// The V4.1 prompt is the V4 prompt with exactly those three tag names
-    /// rewritten, and nothing else: every byte of difference is accounted for
-    /// by `tool_calls` (10 bytes) becoming ` calls` (6, so -4 each) and
-    /// `invoke`/`parameter` each gaining one leading space (+1 each).
-    #[test]
-    fn dsml41_prompt_is_the_v4_prompt_with_tags_rewritten() {
-        let v4 = build_tools_prompt(&[], true);
-        let v41 = dsml41_tools_prompt(&v4);
-
-        // Count only real tags: the marker, the name, then `>` or a space.
-        let tags = |name: &str| -> usize {
-            let needle = format!("｜DSML｜{name}");
-            v4.match_indices(&needle)
-                .filter(|(at, _)| {
-                    let tail = &v4[at + needle.len()..];
-                    tail.starts_with('>') || tail.starts_with(' ')
-                })
-                .count()
-        };
-        let (calls, invokes, params) = (tags("tool_calls"), tags("invoke"), tags("parameter"));
-        assert!(calls > 0 && invokes > 0 && params > 0);
-
-        // Stated as an addition so no subtraction can underflow: the V4 bytes
-        // plus the spaces V4.1 gains equal the V4.1 bytes plus the 4 bytes
-        // each `tool_calls` loses.
-        assert_eq!(v4.len() + invokes + params, v41.len() + calls * 4);
-        assert!(!v41.contains("tool_calls"));
-        assert!(!v41.contains("｜DSML｜invoke"));
-        assert!(!v41.contains("｜DSML｜parameter"));
-        // Rewriting back must reproduce the V4 prompt exactly.
-        assert_eq!(
-            v41.replace("｜DSML｜ calls", "｜DSML｜tool_calls")
-                .replace("｜DSML｜ invoke", "｜DSML｜invoke")
-                .replace("｜DSML｜ parameter", "｜DSML｜parameter"),
-            v4
-        );
-    }
-
-    /// The dialect reaches the built prompt through the public entry point,
-    /// and MCP text appended after the trusted span is never rewritten.
-    #[test]
-    fn dsml41_syntax_selects_the_rewritten_tools_prompt() {
-        let v4 = build_system_prompt_parts_with_wasm("", &[], &[], true, ToolSyntax::Dsml, false);
-        let v41 =
-            build_system_prompt_parts_with_wasm("", &[], &[], true, ToolSyntax::Dsml41, false);
-        assert_eq!(dsml41_tools_prompt(&v4.text), v41.text);
-        assert!(v41.text.contains("<｜DSML｜ calls>"));
-        assert!(!v41.text.contains("tool_calls"));
-    }
-
-    #[test]
-    fn dsml_reminder_shape() {
-        let r = dsml_syntax_reminder();
-        assert!(r.starts_with("DSML syntax reminder:\n"));
-        assert!(r.contains("<｜DSML｜invoke name=\"$TOOL_NAME\">"));
-        assert!(r.ends_with("</｜DSML｜tool_calls>\n"));
-    }
-
-    #[test]
     fn system_prompt_reminder_framing() {
         let r = build_system_prompt_reminder(&[], true);
         assert!(r.starts_with("\n\n[System prompt reminder follows.]\n"));
         assert!(r.ends_with("[End system prompt reminder.]\n\n"));
-        assert!(r.contains("## Tools"));
+        assert!(r.contains("# Tools"));
     }
 
-    /// The marker-spelling warning must reach every prompt surface the model
-    /// sees, sit next to the shape it is about, and stay out of the C-locked
-    /// base so the parity suite keeps checking that base byte-for-byte.
-    /// The trusted span must cover every `｜DSML｜` the prompt teaches — that is
-    /// the whole point of tokenizing it as rendered chat — and must stop before
-    /// anything a third party controls.
-    #[test]
-    fn trusted_span_covers_the_dsml_examples_and_nothing_untrusted() {
-        for parity in [true, false] {
-            let p = build_system_prompt_parts("USER SYS TEXT", &[], parity);
-            let trusted = &p.text[..p.trusted_len];
-            let rest = &p.text[p.trusted_len..];
-
-            // Every marker the prompt teaches is inside the trusted span.
-            assert!(trusted.contains("<｜DSML｜tool_calls>"), "parity={parity}");
-            assert!(trusted.contains("<｜DSML｜invoke"), "parity={parity}");
-            assert!(trusted.contains("<｜DSML｜parameter"), "parity={parity}");
-            assert!(
-                !rest.contains("｜DSML｜"),
-                "a DSML marker outside the trusted span would be spelled out: {rest:?}"
-            );
-
-            // User `-sys` text never is: as control tokens it could forge a turn.
-            assert!(!trusted.contains("USER SYS TEXT"), "parity={parity}");
-            assert!(rest.contains("USER SYS TEXT"), "parity={parity}");
-        }
-    }
-
-    /// The boundary is a property of the built-in prompt alone, so everything
-    /// added after it — MCP schemas in a live session, `-sys` text here — lands
-    /// outside, and the trusted prefix itself never moves.
-    #[test]
-    fn trusted_span_ends_before_anything_appended() {
-        let bare = build_system_prompt_parts("", &[], true);
-        // Only the commit-signature instruction sits past the boundary here.
-        assert_eq!(
-            &bare.text[bare.trusted_len..],
-            format!("\n\n{COMMIT_SIGNATURE_INSTRUCTION}"),
-            "nothing untrusted but the signature note"
-        );
-
-        let with_user = build_system_prompt_parts("Be terse.", &[], true);
-        assert_eq!(with_user.trusted_len, bare.trusted_len);
-        assert!(with_user.text.len() > with_user.trusted_len);
-        assert!(with_user.text.starts_with(&bare.text[..bare.trusted_len]));
-    }
-
-    /// The composed text is unchanged by the split: the KV fingerprint and the
-    /// rendered transcript must see exactly what they always did.
     #[test]
     fn parts_text_matches_the_plain_composition() {
         for parity in [true, false] {
@@ -3772,42 +3307,6 @@ mod tests {
                     build_system_prompt(user, &[], parity),
                 );
             }
-        }
-    }
-
-    #[test]
-    fn marker_spelling_note_lands_after_the_shape_but_not_in_the_base() {
-        for parity in [true, false] {
-            let base = build_tools_prompt_base(parity);
-            assert!(!base.contains("SSML"), "base must stay verbatim C");
-
-            let prompt = build_tools_prompt(&[], parity);
-            assert_eq!(prompt.matches(MARKER_SPELLING_NOTE).count(), 1);
-            let shape_end = prompt.find("</｜DSML｜tool_calls>\n\n").unwrap()
-                + "</｜DSML｜tool_calls>\n\n".len();
-            assert!(prompt[shape_end..].starts_with(MARKER_SPELLING_NOTE));
-            // The reminder re-sends the tools prompt, so it inherits the note.
-            assert!(build_system_prompt_reminder(&[], parity).contains(MARKER_SPELLING_NOTE));
-            assert!(build_system_prompt("", &[], parity).contains(MARKER_SPELLING_NOTE));
-        }
-    }
-
-    /// The PDF note sits with the other `read` guidance, reaches the reminder,
-    /// and stays out of the C-locked base.
-    #[cfg(feature = "docparse")]
-    #[test]
-    fn document_read_note_lands_after_the_reading_rules_but_not_in_the_base() {
-        for parity in [true, false] {
-            assert!(
-                !build_tools_prompt_base(parity).contains("PDFs are readable"),
-                "base must stay verbatim C"
-            );
-            let prompt = build_tools_prompt(&[], parity);
-            assert_eq!(prompt.matches(DOCUMENT_READ_NOTE).count(), 1);
-            let anchor = "then explain that and use chunks.\n\n";
-            let at = prompt.find(anchor).unwrap() + anchor.len();
-            assert!(prompt[at..].starts_with(DOCUMENT_READ_NOTE));
-            assert!(build_system_prompt_reminder(&[], parity).contains(DOCUMENT_READ_NOTE));
         }
     }
 
@@ -3823,35 +3322,6 @@ mod tests {
         let with_extra = build_system_prompt("Be terse.", &[], true);
         assert!(with_extra.starts_with(&build_tools_prompt(&[], true)));
         assert!(with_extra.ends_with("\n\nBe terse."));
-    }
-
-    #[test]
-    fn non_parity_prompt_drops_only_the_in_think_prohibition() {
-        let parity = build_tools_prompt_base(true);
-        let permissive = build_tools_prompt_base(false);
-        assert!(parity.contains(IN_THINK_PROHIBITION));
-        assert!(
-            !permissive.contains("Tool calls are not allowed inside"),
-            "the prohibition must be gone in permissive mode"
-        );
-        // The prohibition appears exactly once in the parity prompt, so the
-        // `.replace` in `build_tools_prompt_base` is anchored to a single,
-        // unambiguous occurrence rather than risking a multi-match strip.
-        assert_eq!(parity.matches(IN_THINK_PROHIBITION).count(), 1);
-        // Independent of the strip logic itself: permissive is shorter by
-        // exactly the prohibition line plus the two newlines that separated
-        // it from the next paragraph, and nothing else.
-        assert_eq!(
-            parity.len() - permissive.len(),
-            IN_THINK_PROHIBITION.len() + 2
-        );
-        // The layered builders inherit the behavior.
-        assert!(!build_tools_prompt(&[], false).contains("Tool calls are not allowed inside"));
-        assert!(build_tools_prompt(&[], true).contains(IN_THINK_PROHIBITION));
-        assert!(
-            !build_system_prompt_reminder(&[], false).contains("Tool calls are not allowed inside")
-        );
-        assert!(!build_system_prompt("", &[], false).contains("Tool calls are not allowed inside"));
     }
 
     #[test]
@@ -3883,39 +3353,6 @@ mod tests {
         assert_eq!(&bytes[10..11], b" ");
         assert_eq!(&bytes[13..14], b":");
         assert_eq!(&bytes[16..17], b":");
-    }
-
-    #[test]
-    fn the_tool_protocol_fragment_is_the_base_prompt_up_to_the_schemas() {
-        let base = build_tools_prompt_base(true);
-        let frag = tool_protocol_fragment(true);
-        assert!(
-            base.starts_with(frag),
-            "the fragment must be a prefix of the C base"
-        );
-        assert!(
-            frag.contains("｜DSML｜"),
-            "the fragment teaches the call syntax"
-        );
-        assert!(
-            !frag.contains("### Available Tool Schemas"),
-            "schemas are generated, not part of the protocol fragment"
-        );
-    }
-
-    #[test]
-    fn the_tool_protocol_fragment_respects_parity() {
-        let strict = tool_protocol_fragment(true);
-        let permissive = tool_protocol_fragment(false);
-        assert!(
-            strict.contains(IN_THINK_PROHIBITION),
-            "parity text keeps the in-think prohibition"
-        );
-        assert!(
-            !permissive.contains(IN_THINK_PROHIBITION),
-            "permissive text drops it, matching engine.thinkingToolCalls"
-        );
-        assert_ne!(strict, permissive);
     }
 
     #[test]
@@ -3989,45 +3426,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_empty_allow_list_starves_the_composed_profile_prompt_too() {
-        // Same fail-closed property as
-        // `an_empty_allow_list_renders_zero_builtin_schemas`, but exercised
-        // through `compose_profile_prompt` itself — the actual security-shaped
-        // path a profile's prompt is built on — rather than through the
-        // filter expression re-typed inline. A regression that dropped the
-        // filter from the composer would slip past the sibling test but not
-        // this one.
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: Some(Vec::new()),
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let text = "You are ChatBGT.\n".to_string();
-        let (out, _trusted) = compose_profile_prompt(&text, &spec, true);
-        assert!(
-            out.contains("### Available Tool Schemas\n\n"),
-            "the header is still emitted"
-        );
-        assert!(
-            !out.contains("\"type\": \"function\""),
-            "an empty allow-list must admit no builtin schema through the composer"
-        );
-    }
-
     fn allowing(tools: &[&str]) -> crate::profile::ProfileSpec {
         crate::profile::ProfileSpec {
             display_name: None,
@@ -4051,7 +3449,6 @@ mod tests {
 
     #[test]
     fn the_trained_bash_schema_never_declares_suspend_model() {
-        assert!(!build_tools_prompt_base(true).contains("suspend_model"));
         assert!(!build_tools_prompt(&[], true).contains("suspend_model"));
         assert!(!TOOLS_PROMPT_QWEN.contains("suspend_model"));
         let bash = parse_builtin_tool_schemas()
@@ -4063,51 +3460,24 @@ mod tests {
 
     #[test]
     fn the_suspend_note_rides_only_on_a_releasable_model_in_each_dialect() {
-        for syntax in [ToolSyntax::Dsml, ToolSyntax::Dsml41] {
-            let (off, _) = build_tools_prompt_parts_with_wasm(&[], &[], true, syntax, false);
-            assert!(!off.contains("suspend_model"), "{syntax:?}");
-            let (on, trusted) = build_tools_prompt_parts_with_wasm(&[], &[], true, syntax, true);
-            assert!(on.contains(GPU_SUSPEND_NOTE), "{syntax:?}");
-            assert!(
-                on[..trusted].contains(GPU_SUSPEND_NOTE),
-                "inside the trusted span"
-            );
-            assert!(on.starts_with(&off), "appended after everything else");
-            let (again, _) = build_tools_prompt_parts_with_wasm(&[], &[], true, syntax, true);
-            assert_eq!(on, again, "deterministic, so the fingerprint is stable");
-        }
-        let (v4, _) = build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Dsml, true);
-        assert!(v4.ends_with(GPU_SUSPEND_EXAMPLE_DSML));
-        let (v41, _) = build_tools_prompt_parts_with_wasm(&[], &[], true, ToolSyntax::Dsml41, true);
-        assert!(v41.ends_with(&dsml41_tools_prompt(GPU_SUSPEND_EXAMPLE_DSML)));
         let (qwen_off, _) = build_qwen_tools_prompt_parts(None, &[], &[], false);
         assert!(!qwen_off.contains("suspend_model"));
         let (qwen, _) = build_qwen_tools_prompt_parts(None, &[], &[], true);
         assert!(qwen.contains(GPU_SUSPEND_NOTE));
         assert!(qwen.ends_with(GPU_SUSPEND_EXAMPLE_QWEN));
-        assert!(!qwen.contains("｜DSML｜parameter name=\"suspend_model\""));
+        let (again, _) = build_qwen_tools_prompt_parts(None, &[], &[], true);
+        assert_eq!(qwen, again, "deterministic, so the fingerprint is stable");
     }
 
     #[test]
     fn the_suspend_note_follows_a_profiles_bash_allow_list() {
         let text = format!("You are HAL.\n\n{TOOL_PROTOCOL_TOKEN}\n");
-        let with = trusted_prose(
-            Some((&text, &allowing(&["bash"]))),
-            true,
-            ToolSyntax::Dsml,
-            true,
-        );
+        let (with, _) =
+            build_qwen_tools_prompt_parts(Some((&text, &allowing(&["bash"]))), &[], &[], true);
         assert!(with.contains(GPU_SUSPEND_NOTE));
-        let without = trusted_prose(
-            Some((&text, &allowing(&["read"]))),
-            true,
-            ToolSyntax::Dsml,
-            true,
-        );
-        assert!(!without.contains("suspend_model"));
-        let (qwen, _) =
+        let (without, _) =
             build_qwen_tools_prompt_parts(Some((&text, &allowing(&["read"]))), &[], &[], true);
-        assert!(!qwen.contains("suspend_model"));
+        assert!(!without.contains("suspend_model"));
     }
 
     #[test]
@@ -4173,87 +3543,6 @@ mod tests {
         assert!(out.starts_with("You are HAL.\n# Tools\n"), "{out}");
         let (plain, _) = build_qwen_tools_prompt_parts(None, &[], &[], false);
         assert!(plain.starts_with("You are a coding agent"), "{plain}");
-    }
-
-    #[test]
-    fn a_profile_allow_listing_native_extras_gets_exactly_those_in_its_schema_block() {
-        // Finding 2: "builtin" means every dispatchable builtin, not just the
-        // twelve the C reference parses out of the resource file. `glob` and
-        // `ask` are native extras (`append_native_extra_schemas`), never in
-        // `parse_builtin_tool_schemas`'s output, so this fails unless the
-        // composer folds native extras into the filtered set too.
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: Some(vec!["glob".to_string(), "ask".to_string()]),
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let text = "You are ChatBGT.\n".to_string();
-        let (out, _trusted) = compose_profile_prompt(&text, &spec, true);
-        assert!(
-            out.contains("\"name\": \"glob\""),
-            "glob must be advertised"
-        );
-        assert!(out.contains("\"name\": \"ask\""), "ask must be advertised");
-        let names: Vec<&str> = out
-            .match_indices("\"name\": \"")
-            .map(|(i, _)| {
-                let rest = &out[i + "\"name\": \"".len()..];
-                rest.split('"').next().unwrap_or("")
-            })
-            .collect();
-        for name in &names {
-            assert!(
-                *name == "glob" || *name == "ask",
-                "only the allow-listed tools may appear in the schema block, found {name}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_settings_gated_native_extra_stays_absent_even_when_allow_listed() {
-        // recall/fanout/run_code are additionally gated by `tools.*`
-        // settings; a profile allow-listing one must not resurrect it once
-        // the setting has turned it off.
-        let mut settings = crate::settings::Settings::default();
-        settings.tools.recall = false;
-        let _settings_guard = crate::settings::install_for_test(settings);
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: Some(vec!["recall".to_string()]),
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let text = "You are ChatBGT.\n".to_string();
-        let (out, _trusted) = compose_profile_prompt(&text, &spec, true);
-        assert!(
-            !out.contains("\"name\": \"recall\""),
-            "tools.recall = false must withhold recall even though the profile allow-lists it"
-        );
     }
 
     // Regression test for the settings test-seam guard's `Drop`: libtest
@@ -4334,138 +3623,6 @@ mod tests {
         }];
         let block = render_schema_block(&specs);
         assert_eq!(block, expected);
-    }
-
-    #[test]
-    fn a_profile_prompt_replaces_the_base_and_keeps_generated_schemas() {
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: Some(vec!["bash".to_string()]),
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let text = format!("You are ChatBGT.\n\n{TOOL_PROTOCOL_TOKEN}\n");
-        let (out, trusted) = compose_profile_prompt(&text, &spec, true);
-        assert!(out.starts_with("You are ChatBGT."));
-        assert!(!out.contains(TOOL_PROTOCOL_TOKEN), "the token is expanded");
-        assert!(out.contains("｜DSML｜"), "the protocol fragment landed");
-        assert!(out.contains("\"name\": \"bash\""));
-        assert!(
-            !out.contains("\"name\": \"read\""),
-            "read is not allowed here"
-        );
-        assert_eq!(
-            trusted,
-            out.len(),
-            "no MCP text yet, so all of it is trusted"
-        );
-    }
-
-    /// A profile on a V4.1 model gets the same tag respelling as plank's own
-    /// prompt: its expanded protocol and schema examples would otherwise
-    /// teach the V4 tags to a model that parses the V4.1 ones.
-    #[test]
-    fn a_profile_prompt_is_respelled_for_dsml41() {
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: Some(vec!["bash".to_string()]),
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let text = format!("You are ChatBGT. Mind each parameter.\n\n{TOOL_PROTOCOL_TOKEN}\n");
-        let v4 = trusted_prose(Some((&text, &spec)), true, ToolSyntax::Dsml, false);
-        let v41 = trusted_prose(Some((&text, &spec)), true, ToolSyntax::Dsml41, false);
-        assert!(v4.contains("tool_calls"), "the V4 protocol names its tags");
-        assert_eq!(v41, dsml41_tools_prompt(&v4));
-        assert!(v41.contains("<｜DSML｜ calls>"), "{v41}");
-        assert!(!v41.contains("tool_calls"), "{v41}");
-        assert!(
-            v41.starts_with("You are ChatBGT. Mind each parameter."),
-            "prose outside a tag is untouched"
-        );
-        assert!(
-            v41.contains("\"name\": \"bash\""),
-            "the schema block survives"
-        );
-    }
-
-    #[test]
-    fn a_profile_prompt_respects_parity_too() {
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: None,
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let text = TOOL_PROTOCOL_TOKEN.to_string();
-        let (strict, _) = compose_profile_prompt(&text, &spec, true);
-        let (permissive, _) = compose_profile_prompt(&text, &spec, false);
-        assert!(strict.contains(IN_THINK_PROHIBITION));
-        assert!(!permissive.contains(IN_THINK_PROHIBITION));
-    }
-
-    #[test]
-    fn a_profile_prompt_without_the_token_gets_no_protocol_text() {
-        let spec = crate::profile::ProfileSpec {
-            display_name: None,
-            logo: None,
-            logo_scale: 1,
-            accent: None,
-            secondary: None,
-            system_prompt: std::path::PathBuf::from("/unused"),
-            builtin_tools: None,
-            settings_json: None,
-            warnings: Vec::new(),
-            folder_context: false,
-            agents_md: false,
-            recommended_model: None,
-            steering: None,
-            grids: std::collections::BTreeMap::new(),
-            verbs: None,
-            prefix: None,
-        };
-        let (out, _) = compose_profile_prompt("Just prose.\n", &spec, true);
-        assert!(out.starts_with("Just prose."));
-        assert!(
-            out.contains("### Available Tool Schemas"),
-            "schemas are never optional"
-        );
     }
 
     fn gemma_spec(

@@ -55,8 +55,6 @@ impl From<trace_stream::syntax::ToolSyntax> for ModelFamily {
     fn from(syntax: trace_stream::syntax::ToolSyntax) -> Self {
         match syntax {
             trace_stream::syntax::ToolSyntax::Qwen => Self::Qwen,
-            trace_stream::syntax::ToolSyntax::Dsml41 => Self::Ds41,
-            trace_stream::syntax::ToolSyntax::Dsml => Self::Ds4,
             trace_stream::syntax::ToolSyntax::Gemma => Self::Gemma,
             trace_stream::syntax::ToolSyntax::Flint => Self::Flint,
             trace_stream::syntax::ToolSyntax::Inkling => Self::Inkling,
@@ -608,7 +606,6 @@ mod tests {
     fn the_dialect_and_the_family_agree() {
         use trace_stream::syntax::ToolSyntax;
         assert_eq!(ModelFamily::from(ToolSyntax::Qwen), ModelFamily::Qwen);
-        assert_eq!(ModelFamily::from(ToolSyntax::Dsml), ModelFamily::Ds4);
         assert_eq!(
             ModelFamily::from(ToolSyntax::for_model_name("Qwen3.8 Flash Next")),
             ModelFamily::Qwen
@@ -727,7 +724,7 @@ mod tests {
     #[test]
     fn v41_dialect_maps_to_the_v41_family() {
         use trace_stream::syntax::ToolSyntax;
-        assert_eq!(ModelFamily::from(ToolSyntax::Dsml41), ModelFamily::Ds41);
+        assert_eq!(ModelFamily::from(ToolSyntax::Gemma), ModelFamily::Gemma);
         assert_eq!(
             ModelFamily::from(ToolSyntax::for_model_name("DeepSeek V4.1 Flash")),
             ModelFamily::Ds41

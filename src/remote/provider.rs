@@ -12,7 +12,7 @@
 //! The design's "no second tool-call source" rule (§2.1) is honored: native
 //! provider tool calls are **re-emitted as DSML text** into the
 //! [`EngineEvent::Text`] stream, so everything downstream of `generate`
-//! ([`crate::viz::StreamRenderer`] → [`crate::dsml::DsmlParser`] →
+//! ([`crate::viz::StreamRenderer`] → [`trace_stream::qwen::QwenParser`] →
 //! `dispatch_all`) is byte-identical to the local path. One tool dispatch path,
 //! one renderer, regardless of backend.
 //!
@@ -98,39 +98,30 @@ pub struct NativeToolCall {
     pub arguments: String,
 }
 
-/// Synthesizes the canonical DSML `tool_calls` stanza for a batch of native
-/// provider tool calls, so [`crate::dsml::DsmlParser`] produces the same
-/// executable `ToolCall`s a local model would emit (design §4.2/§4.3).
-///
-/// Each JSON argument becomes a `<｜DSML｜parameter>`; string values carry
-/// `string="true"` with the raw text, all other JSON values carry
-/// `string="false"` with compact JSON text — matching the syntax the DS4 tools
-/// prompt documents.
+/// Synthesizes canonical Qwen `<tool_call>` XML stanzas for a batch of native
+/// provider tool calls, so [`trace_stream::qwen::QwenParser`] produces the same
+/// executable `ToolCall`s a local model would emit.
 #[must_use]
-pub fn synthesize_dsml(calls: &[NativeToolCall]) -> String {
+pub fn synthesize_tool_calls(calls: &[NativeToolCall]) -> String {
     use std::fmt::Write as _;
-    let mut out = String::from("<｜DSML｜tool_calls>\n");
+    let mut out = String::new();
     for call in calls {
-        let _ = writeln!(out, "<｜DSML｜invoke name=\"{}\">", call.name);
+        let _ = writeln!(out, "<tool_call>\n<function={}>", call.name);
         // Arguments arrive as a JSON object string; degrade to no parameters if
         // the provider emitted something unparseable rather than aborting.
         if let Ok(serde_json::Value::Object(map)) =
             serde_json::from_str::<serde_json::Value>(call.arguments.trim())
         {
             for (key, value) in &map {
-                let (is_string, rendered) = match value {
-                    serde_json::Value::String(s) => (true, s.clone()),
-                    other => (false, other.to_string()),
+                let rendered = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
                 };
-                let _ = writeln!(
-                    out,
-                    "<｜DSML｜parameter name=\"{key}\" string=\"{is_string}\">{rendered}</｜DSML｜parameter>"
-                );
+                let _ = writeln!(out, "<parameter={key}>\n{rendered}\n</parameter>");
             }
         }
-        out.push_str("</｜DSML｜invoke>\n");
+        out.push_str("</function>\n</tool_call>\n");
     }
-    out.push_str("</｜DSML｜tool_calls>\n");
     out
 }
 
@@ -298,7 +289,7 @@ impl OpenAiTranslator {
             .cloned()
             .collect();
         if !calls.is_empty() {
-            on_event(EngineEvent::Text(synthesize_dsml(&calls)));
+            on_event(EngineEvent::Text(synthesize_tool_calls(&calls)));
         }
     }
 
@@ -580,7 +571,7 @@ impl ResponsesTranslator {
         self.flushed = true;
         self.close_thinking(on_event);
         if !self.tool_calls.is_empty() {
-            on_event(EngineEvent::Text(synthesize_dsml(&self.tool_calls)));
+            on_event(EngineEvent::Text(synthesize_tool_calls(&self.tool_calls)));
         }
     }
 
@@ -838,7 +829,7 @@ impl AnthropicTranslator {
             .cloned()
             .collect();
         if !calls.is_empty() {
-            on_event(EngineEvent::Text(synthesize_dsml(&calls)));
+            on_event(EngineEvent::Text(synthesize_tool_calls(&calls)));
         }
     }
 }
@@ -1910,7 +1901,8 @@ impl Engine for ProviderEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsml::{DsmlParser, DsmlState};
+    use crate::call::ParseState;
+    use trace_stream::qwen::QwenParser;
 
     fn collect_text(events: &[EngineEvent]) -> String {
         events
@@ -2057,9 +2049,10 @@ mod tests {
 
         let dsml = collect_text(&events);
         // The synthesized stanza parses into the exact executable ToolCall.
-        let mut parser = DsmlParser::new();
+        let mut parser = QwenParser::new();
         parser.feed(dsml.as_bytes());
-        assert_eq!(parser.state(), DsmlState::Done, "raw: {dsml}");
+        parser.finish();
+        assert_eq!(parser.state(), ParseState::Done, "raw: {dsml}");
         let calls = parser.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");
@@ -2307,9 +2300,11 @@ mod tests {
         assert!(text.contains("Reading the file."), "{text}");
 
         // The stanza the shared dispatcher parses.
-        let mut parser = DsmlParser::new();
-        parser.feed(text.as_bytes());
-        assert_eq!(parser.state(), DsmlState::Done, "raw: {text}");
+        let mut parser = QwenParser::new();
+        let at = text.find("<tool_call>").expect("synthesized tool call");
+        parser.feed(&text.as_bytes()[at..]);
+        parser.finish();
+        assert_eq!(parser.state(), ParseState::Done, "raw: {text}");
         let calls = parser.calls();
         assert_eq!(calls.len(), 1, "{text}");
         assert_eq!(calls[0].name, "read");
@@ -2693,9 +2688,10 @@ mod tests {
         ];
         let dsml = collect_anthropic(&frames);
         // The synthesized stanza parses into the exact executable ToolCall.
-        let mut parser = DsmlParser::new();
+        let mut parser = QwenParser::new();
         parser.feed(dsml.as_bytes());
-        assert_eq!(parser.state(), DsmlState::Done, "raw: {dsml}");
+        parser.finish();
+        assert_eq!(parser.state(), ParseState::Done, "raw: {dsml}");
         let calls = parser.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");

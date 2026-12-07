@@ -19,12 +19,13 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
-use plank::dsml::{DsmlParser, DsmlState, ToolCall};
+use plank::call::{ParseState, ToolCall};
 use plank::engine::{
     ChatMessage, ChatRole, Engine, EngineEvent, GenerationOptions, Prompt, StructuredTurn,
     ToolCallRef, ToolSpec,
 };
 use plank::remote::provider::{ProviderEngine, ProviderKind};
+use trace_stream::qwen::QwenParser;
 
 // ---------------------------------------------------------------------------
 // Fake provider server
@@ -256,13 +257,17 @@ fn run_turn(
 
 /// Parses the synthesized DSML out of a streamed text blob into executable
 /// `ToolCall`s, proving it round-trips through the REAL parser.
-fn parse_dsml(text: &str) -> Vec<ToolCall> {
-    let mut parser = DsmlParser::new();
-    parser.feed(text.as_bytes());
+fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
+    let mut parser = QwenParser::new();
+    let at = text
+        .find("<tool_call>")
+        .unwrap_or_else(|| panic!("no <tool_call> in output: {text}"));
+    parser.feed(&text.as_bytes()[at..]);
+    parser.finish();
     assert_eq!(
         parser.state(),
-        DsmlState::Done,
-        "DSML did not complete: {text}"
+        ParseState::Done,
+        "tool calls did not complete: {text}"
     );
     parser.calls().to_vec()
 }
@@ -299,7 +304,7 @@ fn openai_generate_end_to_end() {
     );
 
     // The synthesized DSML round-trips through the real parser.
-    let calls = parse_dsml(&text);
+    let calls = parse_tool_calls(&text);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "read");
     assert_eq!(calls[0].arg_value("path"), Some("src/main.rs"));
@@ -355,7 +360,7 @@ fn anthropic_generate_end_to_end() {
         "thinking wrap: {text}"
     );
 
-    let calls = parse_dsml(&text);
+    let calls = parse_tool_calls(&text);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "read");
     assert_eq!(calls[0].arg_value("path"), Some("src/main.rs"));
@@ -438,7 +443,7 @@ fn openai_multiturn_tool_id_threading_over_socket() {
     // provider id so the caller can thread it.
     let turn1 = vec![ChatMessage::new(ChatRole::User, "read a.rs")];
     let (text1, _) = run_turn(&mut engine, "sys", &turn1, &[read_tool()]);
-    let calls = parse_dsml(&text1);
+    let calls = parse_tool_calls(&text1);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "read");
     let _turn1_body = server.next_body();
@@ -503,7 +508,7 @@ fn tool_only_pass_still_records_prefill_and_steady_generation() {
     let (text, stats) = run_turn(&mut engine, "sys", &messages, &[read_tool()]);
 
     // The synthesized DSML stanza is the only output.
-    assert_eq!(parse_dsml(&text).len(), 1);
+    assert_eq!(parse_tool_calls(&text).len(), 1);
     // Prompt tokens counted, and the wall-clock until the first output byte —
     // the DSML stanza — recorded.
     assert_eq!(stats.prefill_tokens, 20);

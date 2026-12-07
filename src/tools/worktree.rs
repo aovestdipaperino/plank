@@ -16,7 +16,7 @@
 use std::fmt::Write as _;
 
 use super::ToolContext;
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 use crate::worktree::{self, WorktreeSession};
 
 /// Handles `EnterWorktree`: creates (or resumes) a worktree and moves the
@@ -194,7 +194,7 @@ fn take_session(ctx: &mut ToolContext) -> WorktreeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsml::ToolArg;
+    use crate::call::ToolArg;
 
     fn call(name: &str, args: &[(&str, &str)]) -> ToolCall {
         ToolCall {

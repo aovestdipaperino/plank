@@ -14,10 +14,10 @@
 //! ```
 //!
 //! This is a port of that function, sharing [`ToolCall`]/[`ToolArg`] and the
-//! state enum with [`crate::dsml`] exactly as the C shares one
+//! state enum with [`crate::call`] exactly as the C shares one
 //! `agent_dsml_parser` across all three dialects.
 
-use crate::dsml::{DsmlState, ToolArg, ToolCall};
+use crate::call::{ParseState, ToolArg, ToolCall};
 
 const START: &[u8] = b"<tool_call>";
 const CLOSE: &[u8] = b"</tool_call>";
@@ -29,7 +29,7 @@ const PARAM_CLOSE: &[u8] = b"</parameter>";
 /// Incremental parser for one or more `<tool_call>` stanzas.
 #[derive(Debug, Default)]
 pub struct QwenParser {
-    state: DsmlState,
+    state: ParseState,
     raw: Vec<u8>,
     parse_pos: usize,
     current: Option<ToolCall>,
@@ -44,7 +44,7 @@ pub struct QwenParser {
 impl QwenParser {
     /// A parser waiting for the first byte.
     ///
-    /// Starts in `Search`, like `DsmlParser`, and *must*: the renderer reads
+    /// Starts in `Search` and *must*: the renderer reads
     /// `Structural` as "a stanza is open and unfinished" and reports an
     /// incomplete tool call for it. Starting there made every plain-prose
     /// generation report a phantom incomplete call, which fed an error back to
@@ -57,7 +57,7 @@ impl QwenParser {
 
     /// Parser progress.
     #[must_use]
-    pub fn state(&self) -> DsmlState {
+    pub fn state(&self) -> ParseState {
         self.state
     }
 
@@ -67,7 +67,7 @@ impl QwenParser {
         &self.calls
     }
 
-    /// The error message, once [`DsmlState::Error`] is reached.
+    /// The error message, once [`ParseState::Error`] is reached.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -92,7 +92,7 @@ impl QwenParser {
     /// the last `<` in the value.
     #[must_use]
     pub fn param_close_prefix(&self) -> bool {
-        if self.state != DsmlState::ParamValue {
+        if self.state != ParseState::ParamValue {
             return false;
         }
         let value = &self.raw[self.param_value_start.min(self.raw.len())..];
@@ -110,7 +110,7 @@ impl QwenParser {
     /// would swallow them (a `<think>` right after a call lost its `<th`).
     #[must_use]
     pub fn awaits_another_stanza(&self) -> bool {
-        self.after_call && self.state == DsmlState::Structural
+        self.after_call && self.state == ParseState::Structural
     }
 
     /// Resets to a fresh parser, discarding all results.
@@ -122,10 +122,10 @@ impl QwenParser {
     ///
     /// Incomplete input leaves the state alone until enough bytes arrive;
     /// input that cannot become a valid stanza switches to
-    /// [`DsmlState::Error`] so the model gets a retryable tool error. A no-op
-    /// once terminal, matching `DsmlParser::feed`.
+    /// [`ParseState::Error`] so the model gets a retryable tool error. A no-op
+    /// once terminal.
     pub fn feed(&mut self, bytes: impl AsRef<[u8]>) {
-        if matches!(self.state, DsmlState::Done | DsmlState::Error) {
+        if matches!(self.state, ParseState::Done | ParseState::Error) {
             return;
         }
         self.raw.extend_from_slice(bytes.as_ref());
@@ -140,15 +140,15 @@ impl QwenParser {
     /// trailing content rules a second call out. At end of generation there is
     /// no trailing content to read, so the caller has to say so.
     pub fn finish(&mut self) {
-        if self.state == DsmlState::Structural && !self.calls.is_empty() {
-            self.state = DsmlState::Done;
-        } else if self.state == DsmlState::ParamValue {
+        if self.state == ParseState::Structural && !self.calls.is_empty() {
+            self.state = ParseState::Done;
+        } else if self.state == ParseState::ParamValue {
             self.set_error("unterminated <parameter> in Qwen tool call");
         }
     }
 
     fn set_error(&mut self, msg: &str) {
-        self.state = DsmlState::Error;
+        self.state = ParseState::Error;
         self.error = Some(msg.to_owned());
     }
 
@@ -160,18 +160,18 @@ impl QwenParser {
             // Still short enough to become the opener: keep waiting. Anything
             // else is prose, and stays prose.
             if !START.starts_with(&self.raw) {
-                self.state = DsmlState::Search;
+                self.state = ParseState::Search;
             }
             return;
         }
-        if self.state == DsmlState::Search {
-            self.state = DsmlState::Structural;
+        if self.state == ParseState::Search {
+            self.state = ParseState::Structural;
         }
         if self.parse_pos == 0 {
             self.parse_pos = START.len();
         }
-        while matches!(self.state, DsmlState::Structural | DsmlState::ParamValue) {
-            if self.state == DsmlState::ParamValue {
+        while matches!(self.state, ParseState::Structural | ParseState::ParamValue) {
+            if self.state == ParseState::ParamValue {
                 if !self.parse_param_value() {
                     return;
                 }
@@ -223,7 +223,7 @@ impl QwenParser {
             .args
             .push(arg);
         self.parse_pos = value_end + PARAM_CLOSE.len();
-        self.state = DsmlState::Structural;
+        self.state = ParseState::Structural;
         true
     }
 
@@ -253,7 +253,7 @@ impl QwenParser {
                 return false;
             }
             self.after_call = false;
-            self.state = DsmlState::Done;
+            self.state = ParseState::Done;
             return false;
         }
 
@@ -320,7 +320,7 @@ impl QwenParser {
         self.param_name = Some(key.text);
         self.param_value_start = self.parse_pos + PARAM_OPEN.len() + key.consumed;
         self.parse_pos = self.param_value_start;
-        self.state = DsmlState::ParamValue;
+        self.state = ParseState::ParamValue;
         true
     }
 }
@@ -488,7 +488,7 @@ mod tests {
         let mut p = QwenParser::new();
         feed_all(&mut p, C_LITERAL_MARKUP);
         p.finish();
-        assert_eq!(p.state(), DsmlState::Done, "error: {:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "error: {:?}", p.error());
         assert_eq!(p.calls().len(), 1);
         assert_eq!(p.calls()[0].name, "write");
         assert_eq!(
@@ -502,7 +502,7 @@ mod tests {
         let mut p = QwenParser::new();
         feed_bytewise(&mut p, C_LITERAL_MARKUP);
         p.finish();
-        assert_eq!(p.state(), DsmlState::Done, "error: {:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "error: {:?}", p.error());
         assert_eq!(
             p.calls()[0].arg_value("content"),
             Some(C_LITERAL_MARKUP_EXPECTED)
@@ -519,7 +519,7 @@ mod tests {
              </function>\n</tool_call>",
         );
         p.finish();
-        assert_eq!(p.state(), DsmlState::Done, "error: {:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "error: {:?}", p.error());
         let names: Vec<&str> = p.calls()[0].args.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["path", "old", "new"]);
         assert_eq!(p.calls()[0].arg_value("new"), Some("two"));
@@ -536,7 +536,7 @@ mod tests {
              <tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>",
         );
         p.finish();
-        assert_eq!(p.state(), DsmlState::Done, "error: {:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "error: {:?}", p.error());
         assert_eq!(p.calls().len(), 2);
         assert_eq!(p.calls()[1].name, "read");
     }
@@ -552,7 +552,7 @@ mod tests {
              <parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
         );
         p.finish();
-        assert_eq!(p.state(), DsmlState::Done, "error: {:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "error: {:?}", p.error());
         let args = &p.calls()[0].args;
         assert!(!args[0].is_string, "30 is JSON");
         assert!(args[1].is_string, "ls is not JSON");
@@ -578,7 +578,7 @@ mod tests {
             feed_all(&mut p, &C_LITERAL_MARKUP[..cut]);
             assert_ne!(
                 p.state(),
-                DsmlState::Error,
+                ParseState::Error,
                 "errored on a {cut}-byte prefix: {:?}",
                 p.error()
             );
@@ -589,7 +589,7 @@ mod tests {
     fn a_missing_function_tag_errors() {
         let mut p = QwenParser::new();
         feed_all(&mut p, "<tool_call>\n<parameter=path>\na\n</parameter>\n");
-        assert_eq!(p.state(), DsmlState::Error);
+        assert_eq!(p.state(), ParseState::Error);
         assert!(p.error().unwrap().contains("<function="));
     }
 
@@ -600,7 +600,7 @@ mod tests {
             &mut p,
             "<tool_call>\n<function=write>\n<parameter=>\nv\n</parameter>\n",
         );
-        assert_eq!(p.state(), DsmlState::Error);
+        assert_eq!(p.state(), ParseState::Error);
         assert!(p.error().unwrap().contains("empty"));
     }
 
@@ -611,7 +611,7 @@ mod tests {
             &mut p,
             "<tool_call>\n<function=write>\n<parameter=path>\na\n</tool_call>",
         );
-        assert_eq!(p.state(), DsmlState::Error);
+        assert_eq!(p.state(), ParseState::Error);
         assert!(p.error().unwrap().contains("unterminated"));
     }
 
@@ -704,7 +704,7 @@ mod tests {
         let mut p = QwenParser::new();
         feed_all(&mut p, C_LITERAL_MARKUP);
         p.finish();
-        assert_eq!(p.state(), DsmlState::Done);
+        assert_eq!(p.state(), ParseState::Done);
         feed_all(
             &mut p,
             "<tool_call>\n<function=rm>\n</function>\n</tool_call>",
@@ -734,7 +734,7 @@ mod tests {
             &mut p,
             "<tool_call>\n<function=list>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>\nDone.",
         );
-        assert_eq!(p.state(), DsmlState::Done, "error: {:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "error: {:?}", p.error());
         assert_eq!(p.calls().len(), 1);
     }
 
@@ -747,9 +747,9 @@ mod tests {
             &mut p,
             "<tool_call>\n<function=write>\n<parameter=path>\nsrc/a.rs",
         );
-        assert_eq!(p.state(), DsmlState::ParamValue);
+        assert_eq!(p.state(), ParseState::ParamValue);
         p.finish();
-        assert_eq!(p.state(), DsmlState::Error);
+        assert_eq!(p.state(), ParseState::Error);
         assert!(p.error().unwrap().contains("unterminated"));
     }
 
@@ -758,14 +758,14 @@ mod tests {
     #[test]
     fn a_fresh_parser_is_searching_not_mid_stanza() {
         let p = QwenParser::new();
-        assert_eq!(p.state(), DsmlState::Search);
+        assert_eq!(p.state(), ParseState::Search);
         let mut p = QwenParser::new();
         feed_all(&mut p, "Here is my answer, no tools needed.");
-        assert_eq!(p.state(), DsmlState::Search);
+        assert_eq!(p.state(), ParseState::Search);
         p.finish();
         assert_eq!(
             p.state(),
-            DsmlState::Search,
+            ParseState::Search,
             "finish must not invent a call"
         );
         assert!(p.calls().is_empty());
@@ -775,7 +775,7 @@ mod tests {
     fn free_text_before_the_stanza_is_not_a_tool_call() {
         let mut p = QwenParser::new();
         feed_all(&mut p, "Let me read that file.\n");
-        assert_ne!(p.state(), DsmlState::Done);
+        assert_ne!(p.state(), ParseState::Done);
         assert!(p.calls().is_empty());
     }
 }

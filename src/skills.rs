@@ -337,7 +337,7 @@ pub fn tool_skill(
     skills: &[Skill],
     invocations: &mut usize,
     cap: usize,
-    call: &crate::dsml::ToolCall,
+    call: &crate::call::ToolCall,
 ) -> String {
     // The second of the two invocation routes, gated on the same switch as the
     // slash path: gating only the slash command would leave skills running as
@@ -576,12 +576,12 @@ mod tests {
         }
     }
 
-    fn skill_call(args: &[(&str, &str)]) -> crate::dsml::ToolCall {
-        crate::dsml::ToolCall {
+    fn skill_call(args: &[(&str, &str)]) -> crate::call::ToolCall {
+        crate::call::ToolCall {
             name: "skill".to_string(),
             args: args
                 .iter()
-                .map(|(k, v)| crate::dsml::ToolArg {
+                .map(|(k, v)| crate::call::ToolArg {
                     name: (*k).to_string(),
                     value: (*v).to_string(),
                     is_string: true,

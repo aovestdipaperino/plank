@@ -25,7 +25,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 use crate::grid::{GridStaging, WriteBack};
 use crate::platform::CommandExt as _;
 
@@ -2014,7 +2014,7 @@ pub fn tool_mcp_read_resource(servers: &mut [McpServer], call: &ToolCall) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsml::ToolArg;
+    use crate::call::ToolArg;
 
     #[test]
     fn json_parse_refuses_pathological_nesting_without_overflowing() {

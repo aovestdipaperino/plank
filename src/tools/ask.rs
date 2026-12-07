@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 
 /// Minimum number of options `ask` accepts: a choice needs at least two arms.
 pub const MIN_OPTIONS: usize = crate::settings::ASK_MIN_OPTIONS;

@@ -4,9 +4,9 @@
 //! Strings sit between `<|"|>` delimiters with no escaping inside, which is
 //! what lets a multi-line code body survive; every other value is a bare
 //! scalar or a balanced `[…]`/`{…}`. Shares [`ToolCall`]/[`ToolArg`] and the
-//! state enum with [`crate::dsml`], as the Qwen parser does.
+//! state enum with [`crate::call`], as the Qwen parser does.
 
-use crate::dsml::{DsmlState, ToolArg, ToolCall};
+use crate::call::{ParseState, ToolArg, ToolCall};
 
 pub const START: &[u8] = b"<|tool_call>";
 pub const CLOSE: &[u8] = b"<tool_call|>";
@@ -23,7 +23,7 @@ const HEAD: &[u8] = b"<|tool_call>call:";
 /// boundary parses identically to one fed whole.
 #[derive(Debug, Default)]
 pub struct GemmaParser {
-    state: DsmlState,
+    state: ParseState,
     raw: Vec<u8>,
     /// Offset in `raw` where the stanza not yet folded into `calls` starts.
     stanza_start: usize,
@@ -56,7 +56,7 @@ impl GemmaParser {
 
     /// Parser progress.
     #[must_use]
-    pub fn state(&self) -> DsmlState {
+    pub fn state(&self) -> ParseState {
         self.state
     }
 
@@ -66,7 +66,7 @@ impl GemmaParser {
         &self.calls
     }
 
-    /// The error message, once [`DsmlState::Error`] is reached.
+    /// The error message, once [`ParseState::Error`] is reached.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -108,9 +108,9 @@ impl GemmaParser {
     }
 
     /// Feeds streamed bytes. Safe to call a byte at a time; a no-op once
-    /// [`DsmlState::Error`] or the run has finished.
+    /// [`ParseState::Error`] or the run has finished.
     pub fn feed(&mut self, bytes: impl AsRef<[u8]>) {
-        if matches!(self.state, DsmlState::Error) || self.finished {
+        if matches!(self.state, ParseState::Error) || self.finished {
             return;
         }
         self.raw.extend_from_slice(bytes.as_ref());
@@ -120,7 +120,7 @@ impl GemmaParser {
     /// Marks the generation finished: a stanza still open at this point can
     /// never complete, so it is reported as an error rather than left waiting.
     pub fn finish(&mut self) {
-        if self.finished || matches!(self.state, DsmlState::Error) {
+        if self.finished || matches!(self.state, ParseState::Error) {
             return;
         }
         self.finished = true;
@@ -134,12 +134,12 @@ impl GemmaParser {
             };
             self.fail(msg);
         } else if !self.calls.is_empty() {
-            self.state = DsmlState::Done;
+            self.state = ParseState::Done;
         }
     }
 
     fn fail(&mut self, msg: String) {
-        self.state = DsmlState::Error;
+        self.state = ParseState::Error;
         self.error = Some(msg);
     }
 
@@ -159,14 +159,14 @@ impl GemmaParser {
                     // owns that text, not this parser.
                     self.after_call = false;
                     self.finished = true;
-                    self.state = DsmlState::Done;
+                    self.state = ParseState::Done;
                     return;
                 }
                 self.stanza_start += skip;
                 self.after_call = false;
                 continue;
             }
-            self.state = DsmlState::Structural;
+            self.state = ParseState::Structural;
             match parse_stanza(&self.raw[self.stanza_start..]) {
                 Stanza::Incomplete(_) => return,
                 Stanza::Malformed(m) => {
@@ -177,7 +177,7 @@ impl GemmaParser {
                     self.calls.push(call);
                     self.stanza_start += used;
                     self.after_call = true;
-                    self.state = DsmlState::Done;
+                    self.state = ParseState::Done;
                 }
             }
         }
@@ -482,7 +482,7 @@ mod tests {
     #[test]
     fn single_string_argument() {
         let p = parse_all("<|tool_call>call:read{path:<|\"|>src/main.rs<|\"|>}<tool_call|>");
-        assert_eq!(p.state(), DsmlState::Done, "{:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "{:?}", p.error());
         assert_eq!(p.calls().len(), 1);
         let c = &p.calls()[0];
         assert_eq!(c.name, "read");
@@ -502,7 +502,7 @@ mod tests {
             "<|tool_call>call:edit{path:<|\"|>a.rs<|\"|>,old:<|\"|>fn a() {\n    x, y\n}<|\"|>,",
             "count:3,ratio:0.5,replace_all:false,extra:null}<tool_call|>"
         ));
-        assert_eq!(p.state(), DsmlState::Done, "{:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "{:?}", p.error());
         let c = &p.calls()[0];
         assert_eq!(c.arg_value("old"), Some("fn a() {\n    x, y\n}"));
         let count = c.args.iter().find(|a| a.name == "count").unwrap();
@@ -518,7 +518,7 @@ mod tests {
             "<|tool_call>call:fanout{subtasks:[{name:<|\"|>a<|\"|>,task:<|\"|>say \"hi\"<|\"|>}],",
             "tags:[<|\"|>x<|\"|>,<|\"|>y<|\"|>]}<tool_call|>"
         ));
-        assert_eq!(p.state(), DsmlState::Done, "{:?}", p.error());
+        assert_eq!(p.state(), ParseState::Done, "{:?}", p.error());
         let c = &p.calls()[0];
         let sub: serde_json::Value =
             serde_json::from_str(c.arg_value("subtasks").unwrap()).unwrap();
@@ -536,7 +536,7 @@ mod tests {
             "<|tool_call>call:read{path:<|\"|>a<|\"|>}<tool_call|>\n",
             "<|tool_call>call:read{path:<|\"|>b<|\"|>}<tool_call|>"
         ));
-        assert_eq!(p.state(), DsmlState::Done);
+        assert_eq!(p.state(), ParseState::Done);
         let paths: Vec<_> = p
             .calls()
             .iter()
@@ -558,7 +558,7 @@ mod tests {
             assert_eq!(p.calls(), whole.calls(), "split at {cut}");
             assert_eq!(
                 p.state(),
-                DsmlState::Done,
+                ParseState::Done,
                 "split at {cut}: {:?}",
                 p.error()
             );
@@ -577,7 +577,7 @@ mod tests {
             ("<|tool_call>call:x{a:1} junk<tool_call|>", "junk after '}'"),
         ] {
             let p = parse_all(input);
-            assert_eq!(p.state(), DsmlState::Error, "{input}");
+            assert_eq!(p.state(), ParseState::Error, "{input}");
             assert!(
                 p.error().unwrap().contains(needle),
                 "{input}: {:?}",
@@ -585,7 +585,7 @@ mod tests {
             );
         }
         let p = parse_all("<|tool_call>call:x{a:<|\"|>never closed");
-        assert_eq!(p.state(), DsmlState::Error);
+        assert_eq!(p.state(), ParseState::Error);
         assert!(p.error().unwrap().contains("unterminated string"));
     }
 

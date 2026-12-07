@@ -6,15 +6,15 @@
 //!
 //! The pipeline is three layers, each usable on its own:
 //!
-//! - [`dsml`] — the strict parser for the DSML tool-call syntax the model was
-//!   trained on.
+//! - [`call`], [`qwen`], [`gemma`], [`flint`] — shared tool-call types and
+//!   strict streaming parsers for the supported tool-call dialects.
 //! - [`viz`] — [`viz::StreamRenderer`], which splits a raw byte stream into
 //!   visible text, thinking text, tool banners and error banners, driving a
 //!   [`viz::RenderSink`].
 //! - [`render`] — [`render::TokenRenderer`], the byte-at-a-time ANSI markdown
-//!   and syntax-highlighting renderer (the ds4 C parity path).
+//!   and syntax-highlighting renderer.
 
-pub mod dsml;
+pub mod call;
 pub mod flint;
 pub mod gemma;
 pub mod qwen;

@@ -99,46 +99,7 @@ fn assert_masked_eq(pattern: &str, actual: &str, what: &str) {
 // passed at plank commit 323ea7d7 with `refs/ds4` at 68ba9aa5.
 // ---------------------------------------------------------------------------
 
-#[test]
-fn tools_prompt_matches_fixture() {
-    assert_fixture_eq(
-        "tools_prompt.txt",
-        &plank::sysprompt::build_tools_prompt(&[], true),
-    );
-}
-
-#[test]
-fn dsml_syntax_reminder_matches_fixture() {
-    assert_fixture_eq(
-        "dsml_reminder.txt",
-        plank::sysprompt::dsml_syntax_reminder(),
-    );
-}
-
-#[test]
-fn dsml41_tools_prompt_matches_fixture() {
-    assert_fixture_eq(
-        "tools_prompt_dsml41.txt",
-        &plank::sysprompt::dsml41_tools_prompt(&plank::sysprompt::build_tools_prompt(&[], true)),
-    );
-}
-
-#[test]
-fn dsml41_syntax_reminder_matches_fixture() {
-    assert_fixture_eq(
-        "dsml41_reminder.txt",
-        plank::sysprompt::dsml41_syntax_reminder(),
-    );
-}
-
-#[test]
-fn system_prompt_reminder_matches_fixture() {
-    assert_fixture_eq(
-        "system_prompt_reminder.txt",
-        // Empty roster: an agent roster must never perturb the parity bytes.
-        &plank::sysprompt::build_system_prompt_reminder(&[], true),
-    );
-}
+/// `tests/wire_parity.rs` tests Qwen, Gemma, Flint, and tool-result framing.
 
 #[test]
 fn datetime_context_matches_fixture_modulo_timestamp() {
@@ -146,21 +107,6 @@ fn datetime_context_matches_fixture_modulo_timestamp() {
     let line =
         plank::sysprompt::datetime_context_line(UNIX_EPOCH + Duration::from_secs(1_700_000_000));
     assert_masked_fixture_eq("datetime_context.txt", &line);
-}
-
-/// Both edit variants of the tools prompt base (`agent_tools_prompt_intro`
-/// up to the contracts block, the `edit_exact`/`edit_upto` text, then the
-/// after-edit block with the vision schema spliced in).
-#[test]
-fn tools_prompt_base_matches_fixtures() {
-    assert_fixture_eq(
-        "tools_prompt_base_exact.txt",
-        &plank::sysprompt::build_tools_prompt_base_with(true, false),
-    );
-    assert_fixture_eq(
-        "tools_prompt_base_upto.txt",
-        &plank::sysprompt::build_tools_prompt_base_with(true, true),
-    );
 }
 
 /// `agent_hints_prompt`.
@@ -194,7 +140,7 @@ fn qwen_prompts_match_fixtures() {
 /// them.
 #[test]
 fn tool_result_framing_matches_reference() {
-    use plank::dsml::ToolCall;
+    use plank::call::ToolCall;
     use plank::tools::{ToolContext, dispatch_all};
 
     let mut ctx = ToolContext::new(std::env::temp_dir());

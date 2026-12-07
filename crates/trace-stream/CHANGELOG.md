@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased (0.2.0)
+
+- **Breaking:** Extracted shared tool-call types (`ToolArg`, `ToolCall`,
+  `ParseState`, renamed from `DsmlState`) into `call.rs` and removed the
+  `dsml` module (`DsmlParser`, `find_tool_start`, `TOOL_START_SCAN_HOLD`) and
+  `ToolSyntax::{Dsml, Dsml41}` / `DsmlTags`.
+- **Breaking:** `ToolSyntax::Qwen` is now the default `ToolSyntax` and the
+  default dialect in `StreamRenderer::new` and `ToolSyntax::for_model_name`.
+
 ## 0.1.9
 
 - Flint tool calls (`<tool_call>NAME<arg_key>K</arg_key><arg_value>V</arg_value></tool_call>`)

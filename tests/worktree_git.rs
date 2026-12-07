@@ -169,7 +169,7 @@ fn a_traversing_name_never_reaches_git() {
 
 #[test]
 fn the_tools_move_the_working_directory_in_and_out() {
-    use plank::dsml::{ToolArg, ToolCall};
+    use plank::call::{ToolArg, ToolCall};
     use plank::tools::{ToolContext, dispatch};
 
     fn call(name: &str, args: &[(&str, &str)]) -> ToolCall {

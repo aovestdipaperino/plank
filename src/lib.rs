@@ -34,7 +34,7 @@ pub mod downloader;
 /// Token-primary transcript core for the native engines (issue #58).
 pub mod ds4tokens;
 pub mod dump;
-pub use trace_stream::dsml;
+pub use trace_stream::call;
 pub mod editor;
 pub mod engine;
 pub mod enginefit;

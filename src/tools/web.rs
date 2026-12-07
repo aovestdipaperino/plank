@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 #[cfg(not(feature = "use_obscura"))]
 use std::process::Command;
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 
 use super::ToolContext;
 

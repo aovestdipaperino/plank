@@ -22,10 +22,10 @@ use ratatui::crossterm::event::{
     MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 
+use crate::call::ToolCall;
 use crate::compact;
 use crate::config::{AgentConfig, UiMode, slash_command_known};
 use crate::context::{ContextContent, ContextTokens};
-use crate::dsml::ToolCall;
 use crate::editor::{History, LineBuffer, default_history_path};
 use crate::engine::{Engine, EngineEvent};
 use crate::home::plank_home_in;
@@ -685,14 +685,6 @@ fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax)
             sysprompt::ToolSyntax::Qwen => format!(
                 "Tool error: invalid Qwen tool call: {err}\n{}",
                 sysprompt::qwen_syntax_reminder()
-            ),
-            sysprompt::ToolSyntax::Dsml => format!(
-                "Tool error: invalid DSML tool call: {err}\n{}",
-                sysprompt::dsml_syntax_reminder()
-            ),
-            sysprompt::ToolSyntax::Dsml41 => format!(
-                "Tool error: invalid DSML tool call: {err}\n{}",
-                sysprompt::dsml41_syntax_reminder()
             ),
             sysprompt::ToolSyntax::Gemma => format!(
                 "Tool error: invalid Gemma tool call: {err}\n{}",
@@ -2000,11 +1992,11 @@ struct StructuredBufs {
     rendered: String,
 }
 
-/// Removes DSML tool-call stanzas from assistant text so a provider engine
-/// sees only natural language (the DSML is plank-internal framing, §4.4).
-fn strip_dsml(text: &str) -> String {
-    const OPEN: &str = "<｜DSML｜tool_calls>";
-    const CLOSE: &str = "</｜DSML｜tool_calls>";
+/// Removes Qwen `<tool_call>` stanzas from assistant text so a provider engine
+/// sees only natural language.
+fn strip_tool_calls(text: &str) -> String {
+    const OPEN: &str = "<tool_call>";
+    const CLOSE: &str = "</tool_call>";
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find(OPEN) {
@@ -2020,11 +2012,11 @@ fn strip_dsml(text: &str) -> String {
     out.trim().to_string()
 }
 
-/// Reconstructs a JSON-object arguments string for one DSML tool call, so the
+/// Reconstructs a JSON-object arguments string for one tool call, so the
 /// provider request carries the same arguments the model chose. String args
 /// become JSON strings; anything flagged non-string is parsed as raw JSON
 /// (falling back to a string when it does not parse).
-fn dsml_args_to_json(call: &crate::dsml::ToolCall) -> String {
+fn tool_args_to_json(call: &crate::call::ToolCall) -> String {
     let mut map = serde_json::Map::new();
     for arg in &call.args {
         let value = if arg.is_string {
@@ -2529,11 +2521,14 @@ fn session_to_messages(session: &Session) -> Vec<crate::engine::ChatMessage> {
             crate::session::Role::Assistant => {
                 turn += 1;
                 pending_ids.clear();
-                let clean = strip_dsml(&m.text);
-                // Recover the DSML tool calls this turn issued, assigning
+                let clean = strip_tool_calls(&m.text);
+                // Recover the tool calls this turn issued, assigning
                 // deterministic ids paired to the results that follow.
-                let mut parser = crate::dsml::DsmlParser::new();
-                parser.feed(m.text.as_bytes());
+                let mut parser = trace_stream::qwen::QwenParser::new();
+                if let Some(at) = m.text.find("<tool_call>") {
+                    parser.feed(&m.text.as_bytes()[at..]);
+                    parser.finish();
+                }
                 let mut tool_calls = Vec::new();
                 for (i, call) in parser.calls().iter().enumerate() {
                     if call.name.is_empty() {
@@ -2543,7 +2538,7 @@ fn session_to_messages(session: &Session) -> Vec<crate::engine::ChatMessage> {
                     tool_calls.push(ToolCallRef {
                         id: id.clone(),
                         name: call.name.clone(),
-                        arguments: dsml_args_to_json(call),
+                        arguments: tool_args_to_json(call),
                     });
                     pending_ids.push(id);
                 }
@@ -5049,12 +5044,12 @@ impl Agent<'_> {
             let agent_call = ToolCall {
                 name: "agent".to_string(),
                 args: vec![
-                    crate::dsml::ToolArg {
+                    crate::call::ToolArg {
                         name: "name".to_string(),
                         value: st.name.clone(),
                         is_string: true,
                     },
-                    crate::dsml::ToolArg {
+                    crate::call::ToolArg {
                         name: "task".to_string(),
                         value: st.task.clone(),
                         is_string: true,
@@ -11865,9 +11860,7 @@ the original is frozen and listed in /tree"
                 name: &model_name,
                 family: family.as_str(),
                 syntax: match syntax {
-                    crate::sysprompt::ToolSyntax::Dsml => "dsml",
                     crate::sysprompt::ToolSyntax::Qwen => "qwen",
-                    crate::sysprompt::ToolSyntax::Dsml41 => "dsml41",
                     crate::sysprompt::ToolSyntax::Gemma => "gemma",
                     crate::sysprompt::ToolSyntax::Flint => "flint",
                     crate::sysprompt::ToolSyntax::Inkling => "inkling",
@@ -25472,7 +25465,7 @@ mod tests {
     fn a_single_familiar_call_names_what_it_touched() {
         let call = |name: &str, key: &str, value: &str| ToolCall {
             name: name.to_string(),
-            args: vec![crate::dsml::ToolArg {
+            args: vec![crate::call::ToolArg {
                 name: key.to_string(),
                 value: value.to_string(),
                 is_string: true,
@@ -25486,7 +25479,7 @@ mod tests {
             let mut c = call("read", "path", "src/main.rs");
             for (k, v) in [("start_line", start), ("max_lines", count)] {
                 if let Some(v) = v {
-                    c.args.push(crate::dsml::ToolArg {
+                    c.args.push(crate::call::ToolArg {
                         name: k.to_string(),
                         value: v.to_string(),
                         is_string: false,
@@ -25524,7 +25517,7 @@ mod tests {
     fn read_call(path: &str) -> ToolCall {
         ToolCall {
             name: "read".to_string(),
-            args: vec![crate::dsml::ToolArg {
+            args: vec![crate::call::ToolArg {
                 name: "path".to_string(),
                 value: path.to_string(),
                 is_string: true,
@@ -25535,7 +25528,7 @@ mod tests {
     fn poll_call() -> ToolCall {
         ToolCall {
             name: "bash_status".to_string(),
-            args: vec![crate::dsml::ToolArg {
+            args: vec![crate::call::ToolArg {
                 name: "job_id".to_string(),
                 value: "1".to_string(),
                 is_string: true,
@@ -25782,7 +25775,7 @@ mod tests {
         let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
         let call = ToolCall {
             name: "fanout".to_string(),
-            args: vec![crate::dsml::ToolArg {
+            args: vec![crate::call::ToolArg {
                 name: "subtasks".to_string(),
                 value: r#"[{"name":"scout","task":"look"}]"#.to_string(),
                 is_string: true,
@@ -25800,7 +25793,7 @@ mod tests {
             crate::settings::install_for_test(crate::settings::Settings::default());
         let empty = ToolCall {
             name: "fanout".to_string(),
-            args: vec![crate::dsml::ToolArg {
+            args: vec![crate::call::ToolArg {
                 name: "subtasks".to_string(),
                 value: "[]".to_string(),
                 is_string: true,
@@ -36434,8 +36427,8 @@ mod tests {
     fn the_in_think_payload_talks_about_placement_not_syntax() {
         let payload = tool_error_payload(
             PassError::InThink,
-            "incomplete DSML tool call",
-            sysprompt::ToolSyntax::Dsml,
+            "incomplete tool call",
+            sysprompt::ToolSyntax::Qwen,
         );
         assert!(
             payload.contains(crate::sysprompt::IN_THINK_PROHIBITION),
@@ -36445,34 +36438,29 @@ mod tests {
             payload,
             concat!(
                 "Tool error: Tool calls are not allowed inside <think></think>;",
-                " finish thinking before emitting DSML.\n",
+                " finish thinking before emitting <tool_call>.\n",
                 "The tool call was not run. Close the thinking block with ",
                 "</think>, then emit the same call again.\n",
             ),
             "exact model-facing wording"
         );
-        assert!(!payload.contains("invalid DSML"), "{payload:?}");
-        assert!(!payload.contains("incomplete DSML"), "{payload:?}");
-        assert!(
-            !payload.contains("DSML syntax reminder"),
-            "the syntax was fine: {payload:?}"
-        );
+        assert!(!payload.contains("invalid Qwen"), "{payload:?}");
 
         // A genuine syntax failure is untouched: prefix and reminder both.
-        let dsml = tool_error_payload(
+        let qwen = tool_error_payload(
             PassError::Dsml,
             "unclosed parameter",
-            sysprompt::ToolSyntax::Dsml,
+            sysprompt::ToolSyntax::Qwen,
         );
-        assert!(dsml.contains("invalid DSML tool call: unclosed parameter"));
-        assert!(dsml.contains("DSML syntax reminder"));
+        assert!(qwen.contains("invalid Qwen tool call: unclosed parameter"));
+        assert!(qwen.contains("<tool_call>"));
 
         // A preflight failure is still fed back verbatim.
         assert_eq!(
             tool_error_payload(
                 PassError::Preflight,
                 "old not found",
-                sysprompt::ToolSyntax::Dsml
+                sysprompt::ToolSyntax::Qwen
             ),
             "Tool error: old not found\n"
         );
@@ -37071,13 +37059,13 @@ mod tests {
 
     /// Builds an `agent` tool call, optionally naming a definition.
     fn agent_call(task: &str, name: Option<&str>) -> ToolCall {
-        let mut args = vec![crate::dsml::ToolArg {
+        let mut args = vec![crate::call::ToolArg {
             name: "task".to_string(),
             value: task.to_string(),
             is_string: true,
         }];
         if let Some(n) = name {
-            args.push(crate::dsml::ToolArg {
+            args.push(crate::call::ToolArg {
                 name: "name".to_string(),
                 value: n.to_string(),
                 is_string: true,
@@ -38158,7 +38146,7 @@ mod tests {
             "{}",
             pass.assistant_text
         );
-        assert_eq!(pass.calls, [] as [trace_stream::dsml::ToolCall; 0]);
+        assert_eq!(pass.calls, [] as [trace_stream::call::ToolCall; 0]);
         assert!(pass.tool_error.is_none());
     }
 
@@ -38693,7 +38681,7 @@ mod tests {
             agent_call("work", Some("a0")),
             ToolCall {
                 name: "read".to_string(),
-                args: vec![crate::dsml::ToolArg {
+                args: vec![crate::call::ToolArg {
                     name: "path".to_string(),
                     value: "Cargo.toml".to_string(),
                     is_string: true,
@@ -39502,7 +39490,7 @@ or the user's next message aborts before its first token"
         agent.sub_sink = SubSinkTarget::Events(tx);
         let call = ToolCall {
             name: "agent".to_string(),
-            args: vec![crate::dsml::ToolArg {
+            args: vec![crate::call::ToolArg {
                 name: "task".to_string(),
                 value: "say hi".to_string(),
                 is_string: true,

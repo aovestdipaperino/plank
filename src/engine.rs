@@ -258,18 +258,13 @@ pub fn deepseek41_effort_text(level: u8) -> String {
 /// because plank's error path prefixes `plank: ` itself.
 pub const THINK_LEVEL_REQUIRES_V41: &str = "--think-level requires a DeepSeek V4.1 model";
 
-/// The single answer to "does this model have a native numeric reasoning-effort
-/// knob?" — today that is `DeepSeek` V4.1 and nothing else.
+/// Whether `model_name` has a native numeric reasoning-effort knob.
 ///
-/// Every decision that turns on the numeric-effort family goes through here,
-/// rather than each site re-deriving it from [`crate::sysprompt::ToolSyntax`]:
-/// refusing `/think <n>` elsewhere ([`think_level_unsupported`]), showing the
-/// effort number in the footer ([`ThinkMode::for_display`]), and suppressing
-/// plank's own reasoning prose ([`injects_low_preamble`]). One predicate, so a
-/// future family that gains the knob is added in exactly one place.
+/// No currently supported engine exposes a numeric reasoning-effort knob, so
+/// this always returns `false`.
 #[must_use]
-pub fn numeric_thinking_model(model_name: &str) -> bool {
-    crate::sysprompt::ToolSyntax::for_model_name(model_name) == crate::sysprompt::ToolSyntax::Dsml41
+pub fn numeric_thinking_model(_model_name: &str) -> bool {
+    false
 }
 
 /// Whether `mode` is a numeric level the named model cannot honour, in which
@@ -1602,87 +1597,6 @@ pub const THINK_RECOVERY_TEXT: &str = "</think>\n\n";
 /// counterproductive: with the dangling opening right before the close and a
 /// forced copy right after it, the model reads the call as already made and
 /// ends the turn. The dangling opening stays harmlessly inside reasoning.
-///
-/// The caller owns the actual injection (tokenizing and evaluating
-/// [`THINK_RECOVERY_TEXT`], and checking it has the budget to do so); this type
-/// only tracks think state and answers [`should_recover`](Self::should_recover).
-#[derive(Debug)]
-pub struct ThinkToolRecovery {
-    inside: bool,
-    /// Offset into the accumulated text where the next scan starts. Held back
-    /// by [`crate::dsml::TOOL_START_SCAN_HOLD`] so an opening split across
-    /// future tokens is still seen from its first byte.
-    scan_from: usize,
-}
-
-impl ThinkToolRecovery {
-    /// Starts a tracker. `inside` is whether the prompt's assistant prefix
-    /// already opened a thinking block.
-    #[must_use]
-    pub fn new(inside: bool) -> Self {
-        Self {
-            inside,
-            scan_from: 0,
-        }
-    }
-
-    /// True when the model is currently inside an unclosed `<think>`.
-    #[must_use]
-    pub fn inside_think(&self) -> bool {
-        self.inside
-    }
-
-    /// Re-examines the accumulated reply and reports whether to inject now.
-    ///
-    /// Call after every decoded token with the whole reply so far; detection
-    /// works on accumulated text, so the marker's tokenization does not matter.
-    /// A lone `<` or a partial marker leaves decoding untouched.
-    pub fn should_recover(&mut self, text: &str) -> bool {
-        // `</think>` anywhere in the reply ends the block, including one the
-        // model closed on its own after we decided to wait.
-        if self.inside && text.contains("</think>") {
-            self.inside = false;
-        } else if !self.inside && text.contains("<think>") {
-            // A block reopened after a close (or opened mid-reply under
-            // ThinkMode::Auto) counts again.
-            self.inside = !text
-                .rsplit("<think>")
-                .next()
-                .unwrap_or("")
-                .contains("</think>");
-        }
-        if !self.inside {
-            return false;
-        }
-        let scan_from = self.scan_from.min(text.len());
-        // Never split a UTF-8 character: the markers are multi-byte.
-        let scan_from = (0..=scan_from)
-            .rev()
-            .find(|i| text.is_char_boundary(*i))
-            .unwrap_or(0);
-        if crate::dsml::find_tool_start(&text[scan_from..]).is_none() {
-            self.scan_from = text.len().saturating_sub(crate::dsml::TOOL_START_SCAN_HOLD);
-            return false;
-        }
-        true
-    }
-
-    /// Records a completed injection: thinking is closed and the scan resumes
-    /// past the marker that triggered it. `text_len` is the length of the
-    /// accumulated reply *including* the appended [`THINK_RECOVERY_TEXT`].
-    pub fn injected(&mut self, text_len: usize) {
-        self.scan_from = text_len;
-        self.inside = false;
-    }
-
-    /// Records that the caller could not recover here (no context or token
-    /// budget). The stream is left as generated for the parse-time fallback;
-    /// skipping past the marker stops the scan retrying it every token.
-    pub fn skipped(&mut self, text_len: usize) {
-        self.scan_from = text_len;
-    }
-}
-
 /// Incremental UTF-8 decoder for byte-level token streams.
 ///
 /// Byte-level BPE tokenizers split multi-byte characters (emoji, CJK) across
@@ -2011,10 +1925,9 @@ mod spec_stats_tests {
 mod tests {
     use super::{
         EchoEngine, Engine, EngineError, EngineEvent, GenLimit, GenerationOptions, PrefillProgress,
-        THINK_LOW_EFFORT_LEVEL, THINK_LOW_PREFIX, THINK_MAX_PREFIX, ThinkMode, ThinkToolRecovery,
-        Utf8Stream, V41_MAX_EFFORT, V41_MEDIUM_EFFORT, deepseek41_effort_text,
-        injects_low_preamble, numeric_thinking_model, pass_budget, pass_limit, reusable_prefix,
-        think_level_unsupported,
+        THINK_LOW_EFFORT_LEVEL, THINK_LOW_PREFIX, THINK_MAX_PREFIX, ThinkMode, Utf8Stream,
+        V41_MAX_EFFORT, V41_MEDIUM_EFFORT, deepseek41_effort_text, injects_low_preamble,
+        numeric_thinking_model, pass_budget, pass_limit, reusable_prefix, think_level_unsupported,
     };
 
     #[test]
@@ -2122,12 +2035,6 @@ mod tests {
         assert_eq!(second.index, 0);
         assert_eq!(e.decisions_asked().len(), 2, "one prefill per question");
     }
-
-    /// A model name the family resolver reads as `DeepSeek` V4.1 — the one
-    /// family with a native numeric reasoning-effort knob.
-    const V41: &str = "DeepSeek V4.1 Flash";
-    /// A model name from a family with no such knob.
-    const V4: &str = "DeepSeek V4 Flash";
 
     // A KV-backed engine holds one live session, so concurrent sidechains on it
     // would interleave and corrupt the shared prefix. 1 is the honest default.
@@ -2289,11 +2196,9 @@ mod tests {
     // must not be reported as a prefix change (which would cost a re-prefill).
     #[test]
     fn low_and_level_25_share_a_prefix_on_a_numeric_family() {
-        let numeric = numeric_thinking_model(V41);
-        assert!(numeric);
         assert_eq!(
-            ThinkMode::Low.effort_prefix(numeric),
-            ThinkMode::Level(THINK_LOW_EFFORT_LEVEL).effort_prefix(numeric),
+            ThinkMode::Low.effort_prefix(true),
+            ThinkMode::Level(THINK_LOW_EFFORT_LEVEL).effort_prefix(true),
         );
         // And on a family without the knob they genuinely differ: there `low`
         // really does emit plank's prose.
@@ -2326,58 +2231,31 @@ mod tests {
         assert_eq!(ThinkMode::Off.effort_prefix(true), None);
     }
 
-    // A numeric effort is a V4.1 knob; the named levels are everyone's.
     #[test]
-    fn only_a_numeric_level_is_refused_off_v41() {
+    fn numeric_levels_are_refused_without_a_numeric_family() {
         assert!(think_level_unsupported(
             ThinkMode::Level(50),
-            "DeepSeek V4 Flash"
+            "Qwen4 35B A3B"
         ));
-        assert!(!think_level_unsupported(
-            ThinkMode::Level(50),
-            "DeepSeek V4.1 Flash"
-        ));
-        for m in ThinkMode::ALL {
-            assert!(!think_level_unsupported(m, "DeepSeek V4 Flash"), "{m:?}");
-        }
-    }
-
-    // One predicate answers "does this family have a native effort knob", and
-    // every feature that turns on it goes through that one predicate.
-    #[test]
-    fn one_predicate_identifies_the_numeric_thinking_family() {
-        assert!(numeric_thinking_model(V41));
-        assert!(!numeric_thinking_model(V4));
+        assert!(!numeric_thinking_model("Qwen4 35B A3B"));
         assert!(!numeric_thinking_model("Qwen3 Coder"));
-        // `think_level_unsupported` is now a thin wrapper over it, so the two
-        // can never disagree about which family is which.
-        for n in [1u8, 25, 75, 100] {
-            assert!(!think_level_unsupported(ThinkMode::Level(n), V41));
-            assert!(think_level_unsupported(ThinkMode::Level(n), V4));
+        for m in ThinkMode::ALL {
+            assert!(!think_level_unsupported(m, "Qwen4 35B A3B"), "{m:?}");
         }
     }
 
-    // CHANGE 1: on a numeric-thinking family the footer shows the effort
-    // number actually in force; elsewhere it shows plank's name unchanged.
     #[test]
     fn the_footer_shows_the_effort_number_on_a_numeric_family() {
-        let short = |m: ThinkMode, model: &str| {
-            m.for_display(numeric_thinking_model(model))
-                .short_name()
-                .into_owned()
-        };
-        // V4.1: the numbers the model is actually told.
-        assert_eq!(short(ThinkMode::Low, V41), " 25");
-        assert_eq!(short(ThinkMode::Medium, V41), " 75");
-        assert_eq!(short(ThinkMode::Max, V41), "100");
-        assert_eq!(short(ThinkMode::Level(7), V41), "  7");
-        // Thinking-disabled is a distinct state, not effort zero.
-        assert_eq!(short(ThinkMode::Off, V41), "off");
-        // Every other family is untouched.
-        assert_eq!(short(ThinkMode::Off, V4), "off");
-        assert_eq!(short(ThinkMode::Low, V4), "low");
-        assert_eq!(short(ThinkMode::Medium, V4), "med");
-        assert_eq!(short(ThinkMode::Max, V4), "max");
+        let short = |m: ThinkMode, numeric: bool| m.for_display(numeric).short_name().into_owned();
+        assert_eq!(short(ThinkMode::Low, true), " 25");
+        assert_eq!(short(ThinkMode::Medium, true), " 75");
+        assert_eq!(short(ThinkMode::Max, true), "100");
+        assert_eq!(short(ThinkMode::Level(7), true), "  7");
+        assert_eq!(short(ThinkMode::Off, true), "off");
+        assert_eq!(short(ThinkMode::Off, false), "off");
+        assert_eq!(short(ThinkMode::Low, false), "low");
+        assert_eq!(short(ThinkMode::Medium, false), "med");
+        assert_eq!(short(ThinkMode::Max, false), "max");
     }
 
     // The footer segment must not change width as the level changes, on
@@ -2425,21 +2303,15 @@ mod tests {
         assert_eq!(ThinkMode::Level(42).effort_level(), Some(42));
     }
 
-    // CHANGE 2: plank's invented brief-reasoning prose is injected only where
-    // the model has no effort dial of its own. On V4.1 the C's
-    // `Reasoning Effort: 25` line is the whole of what `low` emits.
     #[test]
-    fn the_low_preamble_is_suppressed_on_a_numeric_family() {
-        assert!(!injects_low_preamble(ThinkMode::Low, V41));
-        assert!(injects_low_preamble(ThinkMode::Low, V4));
+    fn the_low_preamble_is_injected_only_for_low() {
+        assert!(injects_low_preamble(ThinkMode::Low, "Qwen4 35B A3B"));
         assert!(injects_low_preamble(ThinkMode::Low, "Qwen3 Coder"));
-        // No other level ever carried it, on any family.
         for m in [ThinkMode::Off, ThinkMode::Medium, ThinkMode::Max] {
-            assert!(!injects_low_preamble(m, V4), "{m:?}");
-            assert!(!injects_low_preamble(m, V41), "{m:?}");
+            assert!(!injects_low_preamble(m, "Qwen4 35B A3B"), "{m:?}");
         }
         for n in [1u8, 25, 100] {
-            assert!(!injects_low_preamble(ThinkMode::Level(n), V41));
+            assert!(!injects_low_preamble(ThinkMode::Level(n), "Qwen4 35B A3B"));
         }
     }
 
@@ -2519,99 +2391,6 @@ mod tests {
             !THINK_LOW_PREFIX.lines().any(|l| l.starts_with(' ')),
             "leading whitespace in model-facing text: {THINK_LOW_PREFIX:?}"
         );
-    }
-
-    // The trigger: a complete stanza opening while thinking is still open.
-    #[test]
-    fn think_recovery_fires_on_a_stanza_opened_inside_think() {
-        let mut r = ThinkToolRecovery::new(true);
-        assert!(!r.should_recover("let me check the file"));
-        assert!(r.should_recover(
-            "let me check the file<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">"
-        ));
-    }
-
-    // A partial marker must not force a close: the C explicitly keeps decoding
-    // until the opening is complete.
-    #[test]
-    fn think_recovery_ignores_partial_markers() {
-        let mut r = ThinkToolRecovery::new(true);
-        assert!(!r.should_recover("thinking <"));
-        assert!(!r.should_recover("thinking <｜DSML｜tool_call"));
-        assert!(!r.should_recover("thinking <｜DSML｜invoke name=\"read\">"));
-    }
-
-    // Detection is on accumulated text, so an opening split across tokens is
-    // still seen — the scan window is held back past the longest opening.
-    #[test]
-    fn think_recovery_sees_an_opening_split_across_tokens() {
-        let mut r = ThinkToolRecovery::new(true);
-        let mut text = String::new();
-        let full = format!("{}<｜DSML｜tool_calls>", "reasoning ".repeat(40));
-        let mut fired = false;
-        for c in full.chars() {
-            text.push(c);
-            if r.should_recover(&text) {
-                fired = true;
-                break;
-            }
-        }
-        assert!(fired, "the opening must be detected across many pushes");
-        assert_eq!(
-            text, full,
-            "it must fire exactly when the opening completes"
-        );
-    }
-
-    // Outside thinking there is nothing to recover: a normal stanza is already
-    // on the executable side.
-    #[test]
-    fn think_recovery_is_inert_outside_think() {
-        let mut r = ThinkToolRecovery::new(false);
-        assert!(!r.should_recover("<｜DSML｜tool_calls>"));
-
-        let mut closed = ThinkToolRecovery::new(true);
-        assert!(!closed.should_recover("done</think>"));
-        assert!(!closed.inside_think());
-        assert!(!closed.should_recover("done</think><｜DSML｜tool_calls>"));
-    }
-
-    // After an injection thinking is closed, so a stanza that continues past
-    // the forced close does not trigger a second one.
-    #[test]
-    fn think_recovery_does_not_re_fire_after_injecting() {
-        let mut r = ThinkToolRecovery::new(true);
-        let mut text = "hmm<｜DSML｜tool_calls>".to_owned();
-        assert!(r.should_recover(&text));
-        text.push_str(super::THINK_RECOVERY_TEXT);
-        r.injected(text.len());
-        assert!(!r.inside_think());
-        text.push_str("<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">");
-        assert!(!r.should_recover(&text));
-    }
-
-    // No budget to recover: the marker is skipped rather than retried on every
-    // subsequent token, and thinking stays open for the parse-time fallback.
-    #[test]
-    fn think_recovery_skip_does_not_retry_the_same_marker() {
-        let mut r = ThinkToolRecovery::new(true);
-        let text = "hmm<｜DSML｜tool_calls>".to_owned();
-        assert!(r.should_recover(&text));
-        r.skipped(text.len());
-        assert!(r.inside_think(), "thinking is still open");
-        assert!(!r.should_recover(&text), "the same marker must not re-fire");
-    }
-
-    // The markers are multi-byte, so the held-back scan window must never be
-    // cut mid-character.
-    #[test]
-    fn think_recovery_scan_window_respects_char_boundaries() {
-        let mut r = ThinkToolRecovery::new(true);
-        let mut text = String::new();
-        for _ in 0..200 {
-            text.push('｜');
-            assert!(!r.should_recover(&text));
-        }
     }
 
     // Cold prefill: nothing cached, so the absolute position is the progress

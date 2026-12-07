@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use crate::platform::CommandExt as _;
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 use crate::sandbox::Protected;
 
 use super::{ToolContext, parse_int_default, parse_timeout};
@@ -1369,35 +1369,8 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    fn parse_dsml(stanza: &str) -> ToolCall {
-        let mut p = crate::dsml::DsmlParser::new();
-        p.feed(stanza);
-        assert!(p.error().is_empty(), "{}", p.error());
-        p.calls().first().cloned().expect("one call")
-    }
-
-    fn dsml_bash(value: &str) -> String {
-        format!(
-            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n\
-             <｜DSML｜parameter name=\"command\" string=\"true\">mex post.md</｜DSML｜parameter>\n\
-             <｜DSML｜parameter name=\"suspend_model\" string=\"false\">{value}</｜DSML｜parameter>\n\
-             </｜DSML｜invoke>\n</｜DSML｜tool_calls>"
-        )
-    }
-
     #[test]
-    fn the_dsml_parser_hands_suspend_model_through_on_bash() {
-        for yes in ["true", "TRUE", " True ", "1", "yes", "Yes"] {
-            let call = parse_dsml(&dsml_bash(yes));
-            assert_eq!(call.arg_value("command"), Some("mex post.md"));
-            assert!(suspend_model_requested(&call), "{yes:?}");
-        }
-        for no in ["false", "0", "no", "", "y", "truee"] {
-            assert!(
-                !suspend_model_requested(&parse_dsml(&dsml_bash(no))),
-                "{no:?}"
-            );
-        }
+    fn suspend_model_absent_or_non_bash_is_false() {
         let plain = test_call("bash", &[("command", "mex post.md")]);
         assert!(!suspend_model_requested(&plain), "absent is false");
         let other = test_call("read", &[("path", "x"), ("suspend_model", "true")]);

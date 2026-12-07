@@ -12,8 +12,9 @@ needing the whole message first.
 
 Three layers, each usable alone:
 
-- **`dsml`** — a strict parser for the DSML tool-call syntax, recognising
-  complete stanzas in a stream that arrives a few bytes at a time.
+- **`call` / `qwen` / `gemma` / `flint`** — shared tool-call types and strict
+  parsers for the supported tool-call syntaxes, recognising complete stanzas in
+  a stream that arrives a few bytes at a time.
 - **`viz`** — [`StreamRenderer`], which splits raw bytes into visible text,
   thinking text, tool banners and error banners, and drives a [`RenderSink`].
 - **`render`** — [`TokenRenderer`], a byte-at-a-time renderer emitting ANSI:

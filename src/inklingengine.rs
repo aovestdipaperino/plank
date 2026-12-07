@@ -4436,7 +4436,7 @@ mod real_tests {
     fn translate_and_parse<S: InklingSeq>(
         f: &InklingFamily<S>,
         ids: &[u32],
-    ) -> (String, Vec<trace_stream::dsml::ToolCall>, Option<String>) {
+    ) -> (String, Vec<trace_stream::call::ToolCall>, Option<String>) {
         let mut tr = InklingTranslator::default();
         let mut utf8 = Utf8Stream::default();
         let mut text = String::new();
@@ -4451,7 +4451,7 @@ mod real_tests {
     /// What `FlintParser` reads in `text`: fed from the first `<tool_call>`
     /// as the renderer does, or the whole text when there is none, so a
     /// no-call verdict is the parser's and not this helper's.
-    fn parse(text: &str) -> (Vec<trace_stream::dsml::ToolCall>, Option<String>) {
+    fn parse(text: &str) -> (Vec<trace_stream::call::ToolCall>, Option<String>) {
         let mut p = FlintParser::new();
         p.feed(&text.as_bytes()[text.find(CALL_OPEN).unwrap_or(0)..]);
         p.finish();

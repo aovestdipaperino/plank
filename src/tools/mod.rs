@@ -5,7 +5,7 @@
 //!
 //! Port of the "Tool Argument Parsing And File Tool Helpers" and "Tool
 //! Dispatch" sections of `ds4_agent.c`. Tool calls arrive as parsed
-//! [`crate::dsml::ToolCall`] values; each tool returns the exact text the C
+//! [`crate::call::ToolCall`] values; each tool returns the exact text the C
 //! agent would feed back to the model as the tool-role result, including the
 //! `Tool error: ...` convention for failures. The browser web tools
 //! (`google_search`, `visit_page`) live in [`web`].
@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::dsml::ToolCall;
+use crate::call::ToolCall;
 
 /// Default timeout for bash commands, in seconds.
 const BASH_DEFAULT_TIMEOUT_SEC: u64 = 3600;
@@ -1452,7 +1452,7 @@ fn tool_run_code(ctx: &mut ToolContext, call: &ToolCall) -> String {
             name: name.to_string(),
             args: args
                 .iter()
-                .map(|(n, v)| crate::dsml::ToolArg {
+                .map(|(n, v)| crate::call::ToolArg {
                     name: (*n).to_string(),
                     value: (*v).to_string(),
                     is_string: true,
@@ -1478,7 +1478,7 @@ pub(crate) fn test_call(name: &str, args: &[(&str, &str)]) -> ToolCall {
         name: name.to_string(),
         args: args
             .iter()
-            .map(|(n, v)| crate::dsml::ToolArg {
+            .map(|(n, v)| crate::call::ToolArg {
                 name: (*n).to_string(),
                 value: (*v).to_string(),
                 is_string: true,

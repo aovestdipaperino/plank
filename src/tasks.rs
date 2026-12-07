@@ -324,7 +324,7 @@ impl TaskList {
 pub fn tool_task(
     tasks: &mut TaskList,
     completions: &mut Vec<String>,
-    call: &crate::dsml::ToolCall,
+    call: &crate::call::ToolCall,
 ) -> String {
     let op = call
         .arg_value("op")
@@ -406,7 +406,7 @@ pub fn tool_task(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsml::{ToolArg, ToolCall};
+    use crate::call::{ToolArg, ToolCall};
 
     fn call(args: &[(&str, &str)]) -> ToolCall {
         ToolCall {

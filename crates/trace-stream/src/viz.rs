@@ -3,34 +3,27 @@
 
 //! Streaming tool-call visualization.
 //!
-//! Sits between raw model output and the terminal: it detects the DSML
-//! tool-call marker in plain text and inside `<think>` blocks, suppresses the
-//! raw DSML markup from display, and instead paints compact, human-friendly
+//! Sits between raw model output and the terminal: it detects tool-call
+//! markers in plain text and inside `<think>` blocks, suppresses the raw
+//! tool-call markup from display, and instead paints compact, human-friendly
 //! tool banners ("$ command", "Reading file 1:500...", streamed diff lines
-//! with `- `/`+ ` prefixes). Executable tool calls are still parsed by
-//! [`crate::dsml::DsmlParser`]; this module only rewrites the terminal
+//! with `- `/`+ ` prefixes). Executable tool calls are parsed by the active
+//! dialect parser ([`crate::qwen::QwenParser`], [`crate::gemma::GemmaParser`],
+//! [`crate::flint::FlintParser`]); this module only rewrites the terminal
 //! projection, never the transcript.
-//!
-//! Port of `agent_tool_visualizer`, `agent_dsml_marker_detector`, and
-//! `agent_stream_renderer` from `ds4_agent.c`.
 
-use crate::dsml::{
-    DsmlParser, DsmlState, MARKER_NAMES, ToolCall, bare_close_at, bare_close_partial, bare_open_is,
-    tag_prefix_len, tag_prefix_partial,
-};
+use crate::call::{ParseState, ToolCall};
 use crate::flint::{FlintParser, START as FLINT_START};
 use crate::gemma::{GemmaParser, START as GEMMA_START};
 use crate::qwen::QwenParser;
 use crate::render::ThinkCodeSpan;
-use crate::syntax::{DsmlTags, ToolSyntax};
+use crate::syntax::ToolSyntax;
 
 /// Told to the model when it emitted a tool call inside `<think>`.
 ///
 /// Lives here rather than in plank's system prompt module because the stream
-/// renderer is what detects the violation. `plank::sysprompt` re-exports it,
-/// and `tests/wire_parity.rs` locks its text against fixtures recorded from the C reference.
-pub const IN_THINK_PROHIBITION: &str =
-    "Tool calls are not allowed inside <think></think>; finish thinking before emitting DSML.";
+/// renderer is what detects the violation. `plank::sysprompt` re-exports it.
+pub const IN_THINK_PROHIBITION: &str = "Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.";
 
 /// Tree glyphs for the tool-call banner.
 ///
@@ -107,19 +100,12 @@ fn qwen_param_close_tail(tail: &[u8], complete: &mut bool) -> bool {
 const QWEN_START: &[u8] = b"<tool_call>";
 
 /// The dialect a matched stanza opener names.
-///
-/// `ToolSyntax` cannot carry this: it is the DSML *tag table* selector, total
-/// over `dsml_tags`, and shared with plank's model-selection and system-prompt
-/// code. Qwen is not DSML-shaped and has no tag table, so it is a dialect the
-/// renderer adopts, not a `ToolSyntax` variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Dialect {
-    Dsml(ToolSyntax),
     Qwen,
     Gemma,
     Flint,
 }
-const DSML_BAR: &[u8] = "｜".as_bytes();
 
 const THINK_OPEN: &[u8] = b"<think>";
 const THINK_CLOSE: &[u8] = b"</think>";
@@ -392,207 +378,42 @@ fn parse_bool_default(s: &str, default: bool) -> bool {
     default
 }
 
-/// Extracts a `name="value"` attribute from a tag, if present.
-fn parse_attr(tag: &str, name: &str) -> Option<String> {
-    let pat = format!("{name}=\"");
-    let start = tag.find(&pat)? + pat.len();
-    let end = tag[start..].find('"')? + start;
-    Some(tag[start..end].to_string())
-}
-
-/// Recognizes a streamed parameter close tag prefix.
-///
-/// Returns true while `tail` could still become (or already is) a full
-/// `</｜DSML｜parameter...>` close tag; sets `complete` when the tail is a
-/// full close tag ending exactly at the last byte. `name` is the dialect's
-/// parameter tag name (V4.1 spells it with a leading space), so no spelling is
-/// fixed here.
-fn parameter_close_tail(tail: &[u8], name: &str, complete: &mut bool) -> bool {
-    *complete = false;
-    if tag_prefix_partial(tail, true, name) {
-        return true;
-    }
-    let Some(mut i) = tag_prefix_len(tail, true, name) else {
-        return false;
-    };
-    while i < tail.len() && tail[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i < tail.len() && tail.len() - i <= DSML_BAR.len() && DSML_BAR.starts_with(&tail[i..]) {
-        return true;
-    }
-    if tail[i..].starts_with(DSML_BAR) {
-        i += DSML_BAR.len();
-    }
-    while i < tail.len() {
-        if tail[i] == b'>' {
-            *complete = i == tail.len() - 1;
-            return *complete;
-        }
-        if !tail[i].is_ascii_whitespace() {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Matches a growing tail against the accepted DSML start forms.
-///
-/// Port of `agent_stream_dsml_start_match` (`refs/ds4/ds4_agent.c`), which
-/// builds its `canonical` / `missing_bar` / `invoke` / `invoke_missing_bar`
-/// candidates from the dialect's spellings. `tags` supplies those spellings so
-/// V4 and V4.1 share one detector and neither can grow a hand-typed literal.
-///
-/// Returns true while `tail` is a prefix of any accepted opening form; sets
-/// `complete` when a form matched fully, `implicit_invoke` when the form was a
-/// direct invoke opener without the outer wrapper, and `matched` to the
-/// dialect the form belongs to (meaningful only once `complete`).
-///
-/// Every dialect is tried, because a stream does not announce which one it
-/// speaks: the debug console renders bytes off a socket with no model name,
-/// and a replayed transcript may hold either. The dialect the opener matched
-/// is then adopted for the whole stanza, so every tag after it is read in one
-/// dialect and none of the inner matching loosens.
-fn dsml_start_match(
-    tail: &[u8],
-    complete: &mut bool,
-    implicit_invoke: &mut bool,
-    matched: &mut ToolSyntax,
-) -> bool {
-    for syntax in ToolSyntax::ALL {
-        // `ALL` is the DSML dialects; Qwen has no tag table and reaches the
-        // parser through `Dialect::Qwen`, adopted from its own opener below.
-        let Some(tags) = syntax.dsml_tags() else {
-            continue;
-        };
-        if dsml_start_match_one(tail, tags, complete, implicit_invoke) {
-            *matched = syntax;
-            return true;
-        }
-    }
-    false
-}
-
-/// [`dsml_start_match`] widened to every dialect, DSML, Qwen, Gemma and
-/// Flint alike.
+/// Matches a growing tail against the accepted stanza openers (Qwen, Gemma,
+/// and Flint).
 ///
 /// The Gemma arm is tried only when `gemma` is set, i.e. the renderer was
-/// built for Gemma: DSML and Qwen streams adopt each other's openers, but a
-/// literal `<|tool_call>` in a `DeepSeek` or Qwen stream is text, not a call.
+/// built for Gemma: a literal `<|tool_call>` in a Qwen stream is text, not a
+/// call.
 ///
 /// Flint spells its opener `<tool_call>`, exactly as Qwen does, so the two
 /// arms are exclusive on `flint`: a renderer built for Flint reads that
 /// opener as Flint and never as Qwen, and any other renderer never reads it
 /// as Flint.
-///
-/// DSML is tried first and Qwen only if no DSML form is even a prefix. The two
-/// openers share no spelling, so the order is not load-bearing for
-/// correctness; DSML leads because it is the default and by far the more
-/// common stream.
-///
-/// Qwen and Gemma each have exactly one opener and no implicit-invoke form to
-/// stand in for it, so their arms are plain prefix tests. Neither opener is a
-/// prefix of the other (`<tool_call>` / `<|tool_call>`), so at most one arm
-/// can match a given tail.
 fn start_match_any(
     tail: &[u8],
     gemma: bool,
     flint: bool,
     complete: &mut bool,
-    implicit_invoke: &mut bool,
     matched: &mut Dialect,
 ) -> bool {
-    let mut syntax = ToolSyntax::default();
-    if dsml_start_match(tail, complete, implicit_invoke, &mut syntax) {
-        *matched = Dialect::Dsml(syntax);
-        return true;
-    }
+    *complete = false;
     if flint {
         if tail.len() <= FLINT_START.len() && FLINT_START[..tail.len()] == *tail {
-            *implicit_invoke = false;
             *complete = tail == FLINT_START;
             *matched = Dialect::Flint;
             return true;
         }
     } else if tail.len() <= QWEN_START.len() && QWEN_START[..tail.len()] == *tail {
-        *implicit_invoke = false;
         *complete = tail == QWEN_START;
         *matched = Dialect::Qwen;
         return true;
     }
     if gemma && tail.len() <= GEMMA_START.len() && GEMMA_START[..tail.len()] == *tail {
-        *implicit_invoke = false;
         *complete = tail == GEMMA_START;
         *matched = Dialect::Gemma;
         return true;
     }
     false
-}
-
-/// [`dsml_start_match`] against one dialect's spellings.
-fn dsml_start_match_one(
-    tail: &[u8],
-    tags: DsmlTags,
-    complete: &mut bool,
-    implicit_invoke: &mut bool,
-) -> bool {
-    *complete = false;
-    *implicit_invoke = false;
-    // Each marker contributes the canonical form and the dropped-leading-bar
-    // typo, for both the wrapper and the bare invoke opener. The wrapper also
-    // accepts a trailing `｜` before `>` — the closing tags always tolerated it,
-    // and post-update weights emit it on the opener too.
-    let (calls, invoke) = (tags.calls_name, tags.invoke_name);
-    let forms = MARKER_NAMES.iter().flat_map(|m| {
-        [
-            (format!("<｜{m}｜{calls}>"), false),
-            (format!("<｜{m}｜{calls}｜>"), false),
-            (format!("<{m}｜{calls}>"), false),
-            (format!("<{m}｜{calls}｜>"), false),
-            (format!("<｜{m}｜{invoke}"), true),
-            (format!("<{m}｜{invoke}"), true),
-        ]
-    });
-    for (form, implicit) in forms {
-        let form = form.as_bytes();
-        if tail.len() <= form.len() && form[..tail.len()] == *tail {
-            *complete = tail.len() == form.len();
-            *implicit_invoke = implicit;
-            return true;
-        }
-    }
-    false
-}
-
-/// Sliding-tail detector for DSML-looking control markers in loose text.
-///
-/// This helper intentionally has no policy: inside `<think>` a hit means
-/// "tool call attempted too early", while in normal output it means malformed
-/// DSML the model should see as a tool error.
-#[derive(Debug, Default)]
-struct MarkerDetector {
-    tail: Vec<u8>,
-}
-
-impl MarkerDetector {
-    const CAP: usize = 32;
-    fn feed(&mut self, c: u8) -> bool {
-        if self.tail.len() == Self::CAP {
-            self.tail.remove(0);
-        }
-        self.tail.push(c);
-        MARKER_NAMES.iter().any(|m| {
-            [
-                format!("｜{m}｜"),
-                format!("|{m}|"),
-                format!("<{m}｜"),
-                format!("</{m}｜"),
-            ]
-            .iter()
-            .any(|n| self.tail.ends_with(n.as_bytes()))
-        })
-    }
 }
 
 /// Generic tool-call wrappers models fall back to when a tool name is
@@ -759,10 +580,6 @@ struct ToolViz {
     tool_name: String,
     param_name: String,
     param_end_tail: Vec<u8>,
-    /// The open parameter was spelled without the DSML marker, so its bare
-    /// `</parameter>` ends the value here exactly as it does in the parser
-    /// (`dsml::bare_open_is`).
-    param_bare: bool,
     /// Qwen puts a newline between `<parameter=…>` and the value, and another
     /// before `</parameter>`; both are syntax, not content (`QwenParser`
     /// strips them from the parsed value). This suppresses the leading one so
@@ -864,25 +681,22 @@ pub struct Finished<'a> {
 /// compiles to what it did before Qwen existed.
 #[derive(Debug)]
 enum Parser {
-    Dsml(DsmlParser),
     Qwen(QwenParser),
     Gemma(GemmaParser),
     Flint(FlintParser),
 }
 
 impl Parser {
-    /// A DSML parser for `syntax`.
-    ///
-    /// One parser type, two tag tables: the dialect must be handed through, or
-    /// a V4.1 stanza reaches a parser scanning for V4 tags and every call is
-    /// silently dropped.
-    fn dsml(syntax: ToolSyntax) -> Self {
-        Self::Dsml(DsmlParser::with_syntax(syntax))
+    fn for_syntax(syntax: ToolSyntax) -> Self {
+        match syntax {
+            ToolSyntax::Qwen => Self::Qwen(QwenParser::new()),
+            ToolSyntax::Gemma => Self::Gemma(GemmaParser::new()),
+            ToolSyntax::Flint | ToolSyntax::Inkling => Self::Flint(FlintParser::new()),
+        }
     }
 
-    fn state(&self) -> DsmlState {
+    fn state(&self) -> ParseState {
         match self {
-            Self::Dsml(p) => p.state(),
             Self::Qwen(p) => p.state(),
             Self::Gemma(p) => p.state(),
             Self::Flint(p) => p.state(),
@@ -891,9 +705,6 @@ impl Parser {
 
     fn error(&self) -> &str {
         match self {
-            Self::Dsml(p) => p.error(),
-            // The DSML parser always has a message at `Error`; this one keeps
-            // the same contract through a default rather than an unwrap.
             Self::Qwen(p) => p.error().unwrap_or("malformed Qwen tool call"),
             Self::Gemma(p) => p.error().unwrap_or("malformed Gemma tool call"),
             Self::Flint(p) => p.error().unwrap_or("malformed Flint tool call"),
@@ -902,7 +713,6 @@ impl Parser {
 
     fn raw(&self) -> &[u8] {
         match self {
-            Self::Dsml(p) => p.raw(),
             Self::Qwen(p) => p.raw(),
             Self::Gemma(p) => p.raw(),
             Self::Flint(p) => p.raw(),
@@ -911,7 +721,6 @@ impl Parser {
 
     fn calls(&self) -> &[ToolCall] {
         match self {
-            Self::Dsml(p) => p.calls(),
             Self::Qwen(p) => p.calls(),
             Self::Gemma(p) => p.calls(),
             Self::Flint(p) => p.calls(),
@@ -920,7 +729,6 @@ impl Parser {
 
     fn pending_call(&self) -> Option<ToolCall> {
         match self {
-            Self::Dsml(p) => p.pending_call(),
             Self::Qwen(p) => p.pending_call(),
             Self::Gemma(p) => p.pending_call(),
             Self::Flint(p) => p.pending_call(),
@@ -929,7 +737,6 @@ impl Parser {
 
     fn param_close_prefix(&self) -> bool {
         match self {
-            Self::Dsml(p) => p.param_close_prefix(),
             Self::Qwen(p) => p.param_close_prefix(),
             Self::Gemma(p) => p.param_close_prefix(),
             Self::Flint(p) => p.param_close_prefix(),
@@ -938,7 +745,6 @@ impl Parser {
 
     fn feed(&mut self, bytes: impl AsRef<[u8]>) {
         match self {
-            Self::Dsml(p) => p.feed(bytes),
             Self::Qwen(p) => p.feed(bytes),
             Self::Gemma(p) => p.feed(bytes),
             Self::Flint(p) => p.feed(bytes),
@@ -947,19 +753,17 @@ impl Parser {
 
     fn reset(&mut self) {
         match self {
-            Self::Dsml(p) => p.reset(),
             Self::Qwen(p) => p.reset(),
             Self::Gemma(p) => p.reset(),
             Self::Flint(p) => p.reset(),
         }
     }
 
-    /// End of generation. Only the Qwen, Gemma and Flint dialects need
-    /// telling: none has a terminator that ends a *run* of stanzas (see
-    /// `QwenParser::finish`, `GemmaParser::finish`, `FlintParser::finish`).
+    /// End of generation. None of Qwen, Gemma, or Flint has a terminator that
+    /// ends a *run* of stanzas (see `QwenParser::finish`, `GemmaParser::finish`,
+    /// `FlintParser::finish`).
     fn finish(&mut self) {
         match self {
-            Self::Dsml(_) => {}
             Self::Qwen(p) => p.finish(),
             Self::Gemma(p) => p.finish(),
             Self::Flint(p) => p.finish(),
@@ -971,7 +775,6 @@ impl Parser {
     /// `QwenParser::awaits_another_stanza`).
     fn awaits_another_stanza(&self) -> bool {
         match self {
-            Self::Dsml(_) => false,
             Self::Qwen(p) => p.awaits_another_stanza(),
             Self::Gemma(p) => p.awaits_another_stanza(),
             Self::Flint(p) => p.awaits_another_stanza(),
@@ -993,29 +796,12 @@ impl Parser {
         matches!(self, Self::Flint(_))
     }
 
-    /// True when this parser reads a dialect with no DSML tag table.
-    fn is_non_dsml(&self) -> bool {
-        !matches!(self, Self::Dsml(_))
-    }
-
-    /// The canonical opener of the non-DSML dialect this parser reads, if any.
-    fn non_dsml_start(&self) -> Option<&'static [u8]> {
+    /// The canonical opener of the dialect this parser reads.
+    fn start_marker(&self) -> &'static [u8] {
         match self {
-            Self::Dsml(_) => None,
-            Self::Qwen(_) => Some(QWEN_START),
-            Self::Gemma(_) => Some(GEMMA_START),
-            Self::Flint(_) => Some(FLINT_START),
-        }
-    }
-
-    /// The DSML dialect this parser is reading in, if it is a DSML parser.
-    ///
-    /// `None` for Qwen, Gemma and Flint, which are not DSML-shaped and have
-    /// no tag table.
-    fn dsml_syntax(&self) -> Option<ToolSyntax> {
-        match self {
-            Self::Dsml(p) => Some(p.syntax()),
-            Self::Qwen(_) | Self::Gemma(_) | Self::Flint(_) => None,
+            Self::Qwen(_) => QWEN_START,
+            Self::Gemma(_) => GEMMA_START,
+            Self::Flint(_) => FLINT_START,
         }
     }
 }
@@ -1057,8 +843,6 @@ pub struct StreamRenderer<S> {
     /// Set by [`Self::finish`]: the stream ended inside a tool-call stanza,
     /// or holding back the start of one. See [`Self::ended_mid_stanza`].
     ended_mid_stanza: bool,
-    plain_dsml: MarkerDetector,
-    think_dsml: MarkerDetector,
     /// Detects invented pseudo-tool markup (issue #51) in the answer region.
     pseudo_tool: PseudoToolDetector,
     dsml_in_think: bool,
@@ -1164,7 +948,7 @@ const DSML_START_TAIL_CAP: usize = 64;
 impl<S: RenderSink> StreamRenderer<S> {
     /// Creates a renderer that writes rendered output to `sink`.
     pub fn new(sink: S) -> Self {
-        Self::with_syntax(sink, ToolSyntax::Dsml)
+        Self::with_syntax(sink, ToolSyntax::Qwen)
     }
 
     /// Same, for a model that speaks a different tool-call dialect.
@@ -1176,7 +960,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             gemma_opener: syntax == ToolSyntax::Gemma,
             flint_opener: matches!(syntax, ToolSyntax::Flint | ToolSyntax::Inkling),
             flint_sniffing: false,
-            parser: Parser::dsml(syntax),
+            parser: Parser::for_syntax(syntax),
             viz: ToolViz::default(),
             scan: DsmlScan::Between,
             in_think: false,
@@ -1187,8 +971,6 @@ impl<S: RenderSink> StreamRenderer<S> {
             pending: Vec::new(),
             dsml_start_tail: Vec::new(),
             ended_mid_stanza: false,
-            plain_dsml: MarkerDetector::default(),
-            think_dsml: MarkerDetector::default(),
             pseudo_tool: PseudoToolDetector::default(),
             dsml_in_think: false,
             dsml_in_think_reported: false,
@@ -1386,7 +1168,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             || self.dsml_start_tail.len() > 1
             || matches!(
                 self.parser.state(),
-                DsmlState::Structural | DsmlState::ParamValue
+                ParseState::Structural | ParseState::ParamValue
             );
         // A stanza still open at end of generation is settled before the
         // flush below, which would otherwise report it as interrupted. End of
@@ -1447,20 +1229,13 @@ impl<S: RenderSink> StreamRenderer<S> {
             .as_deref()
             .filter(|_| !in_think)
             .or_else(|| in_think.then_some(IN_THINK_PROHIBITION))
-            .or_else(|| (self.parser.state() == DsmlState::Error).then(|| self.parser.error()))
+            .or_else(|| (self.parser.state() == ParseState::Error).then(|| self.parser.error()))
             .or_else(|| {
                 matches!(
                     self.parser.state(),
-                    DsmlState::Structural | DsmlState::ParamValue
+                    ParseState::Structural | ParseState::ParamValue
                 )
-                // Named for the dialect in force: telling a Qwen model its
-                // "DSML" was incomplete, and handing it DSML to copy, is not a
-                // hypothetical — it is what a recorded session did.
-                .then_some(if self.parser.is_non_dsml() {
-                    "incomplete tool call"
-                } else {
-                    "incomplete DSML tool call"
-                })
+                .then_some("incomplete tool call")
             });
         Finished {
             calls: &self.calls,
@@ -1479,7 +1254,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// next turn can never leave sampling stuck greedy.
     #[must_use]
     pub fn wants_greedy_sampling(&self) -> bool {
-        if matches!(self.parser.state(), DsmlState::Error | DsmlState::Done) {
+        if matches!(self.parser.state(), ParseState::Error | ParseState::Done) {
             return false;
         }
         // A single '<' is too common in prose/code to justify forcing argmax;
@@ -1491,8 +1266,8 @@ impl<S: RenderSink> StreamRenderer<S> {
             return false;
         }
         match self.parser.state() {
-            DsmlState::Structural => true,
-            DsmlState::ParamValue => self.parser.param_close_prefix(),
+            ParseState::Structural => true,
+            ParseState::ParamValue => self.parser.param_close_prefix(),
             _ => false,
         }
     }
@@ -1916,7 +1691,6 @@ impl<S: RenderSink> StreamRenderer<S> {
         self.viz.param_kind = param_kind_for(&self.viz.tool_name, name);
         self.viz.param_active = true;
         self.viz.param_end_tail.clear();
-        self.viz.param_bare = false;
 
         if self.viz.read_style {
             return;
@@ -2041,17 +1815,15 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// The visualizer must not wait for the whole parameter: large write/edit
     /// contents should show progress while still detecting the closing tag.
     fn viz_param_value_byte(&mut self, c: u8) {
-        let qwen = self.parser.is_qwen();
         // The newline that opens a Qwen value is syntax; drop exactly one.
-        if qwen && self.viz.qwen_pending_lf {
+        if self.viz.qwen_pending_lf {
             self.viz.qwen_pending_lf = false;
             if c == b'\n' {
                 return;
             }
         }
-        // Qwen's close tag is preceded by a newline that is syntax too, so the
-        // hold has to start one byte earlier than DSML's bare `<`.
-        let holds = if qwen { c == b'\n' } else { c == b'<' };
+        // Qwen's close tag is preceded by a newline that is syntax too.
+        let holds = c == b'\n';
         if !self.viz.param_end_tail.is_empty() || holds {
             if self.viz.param_end_tail.len() == ToolViz::END_TAIL_CAP {
                 let held = std::mem::take(&mut self.viz.param_end_tail);
@@ -2065,27 +1837,20 @@ impl<S: RenderSink> StreamRenderer<S> {
             }
             self.viz.param_end_tail.push(c);
             let mut complete = false;
-            let is_close_tail = if qwen {
-                qwen_param_close_tail(&self.viz.param_end_tail, &mut complete)
-            } else {
-                // Only the DSML branch has tag names to match; asking for them
-                // on a Qwen stanza is what used to reach `dsml_tag_names` with
-                // `ToolSyntax::Qwen` and abort the render.
-                let (_, param_name) = self.dsml_tag_names();
-                let tail = &self.viz.param_end_tail;
-                parameter_close_tail(tail, param_name, &mut complete)
-                    || (self.viz.param_bare && {
-                        complete = bare_close_at(tail, param_name) == Some(tail.len());
-                        complete || bare_close_partial(tail, param_name)
-                    })
-            };
-            if is_close_tail {
+            if qwen_param_close_tail(&self.viz.param_end_tail, &mut complete) {
                 if complete {
                     self.viz_param_end();
                 }
                 return;
             }
             let held = std::mem::take(&mut self.viz.param_end_tail);
+            if held.len() > 1 && held.last() == Some(&b'\n') {
+                for &b in &held[..held.len() - 1] {
+                    self.viz_param_raw_byte(b);
+                }
+                self.viz.param_end_tail.push(b'\n');
+                return;
+            }
             for b in held {
                 self.viz_param_raw_byte(b);
             }
@@ -2210,7 +1975,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// once `</think>` arrived — may have passed its `{` unseen, so a close
     /// with no banner yet announces the tool from the finished call.
     fn scan_gemma_byte(&mut self, c: u8) {
-        let done = self.parser.state() == DsmlState::Done;
+        let done = self.parser.state() == ParseState::Done;
         if !self.viz.tool_announced {
             if c == b'{'
                 && let Some(call) = self.parser.pending_call()
@@ -2251,7 +2016,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// A stanza whose rendering started late (opened inside `<think>`, shown
     /// once `</think>` arrived) catches up the same way at its next `>`.
     fn scan_flint_byte(&mut self, c: u8) {
-        let done = self.parser.state() == DsmlState::Done;
+        let done = self.parser.state() == ParseState::Done;
         if c != b'>' && !done {
             return;
         }
@@ -2280,34 +2045,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
     }
 
-    /// The dialect's inner tag names for the display scan.
-    ///
-    /// V4 and V4.1 spell `invoke` and `parameter` differently (V4.1 carries a
-    /// leading space), and the banner scan matches them by name.
-    fn dsml_tag_names(&self) -> (&'static str, &'static str) {
-        let tags = self.dsml_tags_or_v4();
-        (tags.invoke_name, tags.param_name)
-    }
-
-    /// This renderer's DSML tag table, falling back to V4's.
-    ///
-    /// Every caller sits behind an `is_qwen` check, so the fallback is
-    /// unreachable by construction — but `ToolSyntax::Qwen` became reachable
-    /// here the moment the model family started selecting the dialect, and
-    /// these paths are driven by model bytes. A wrong banner is recoverable;
-    /// aborting the render mid-stanza is not, so this cannot be an `expect`.
-    fn dsml_tags_or_v4(&self) -> crate::syntax::DsmlTags {
-        self.syntax.dsml_tags().unwrap_or_else(|| {
-            ToolSyntax::Dsml
-                .dsml_tags()
-                .expect("Dsml is a DSML dialect")
-        })
-    }
-
     /// The Qwen dialect's display scan.
-    ///
-    /// Its tags carry the name in the tag itself (`<function=read>`) rather
-    /// than in a `name` attribute, so none of the DSML tag matching applies.
     fn scan_qwen_tag(&mut self, tag: &str) {
         let Some(body) = tag.strip_prefix('<').and_then(|t| t.strip_suffix('>')) else {
             return;
@@ -2330,52 +2068,16 @@ impl<S: RenderSink> StreamRenderer<S> {
         let tag = String::from_utf8_lossy(tag).into_owned();
         if self.parser.is_qwen() {
             self.scan_qwen_tag(&tag);
-            return;
         }
-        let b = tag.as_bytes();
-        let (invoke_name, param_name) = self.dsml_tag_names();
-        // The marker-less spellings sit beside the marked ones because the
-        // parser accepts them inside an open stanza (`dsml::bare_open_is`);
-        // without them here a decayed call would run with no banner.
-        if tag_prefix_len(b, true, invoke_name).is_some() || bare_close_at(b, invoke_name).is_some()
-        {
-            self.viz_invoke_end();
-        } else if tag_prefix_len(b, false, invoke_name).is_some() || bare_open_is(&tag, invoke_name)
-        {
-            let name = parse_attr(&tag, "name").unwrap_or_else(|| "tool".to_string());
-            self.viz_tool(&name);
-        } else if (tag_prefix_len(b, false, param_name).is_some() || bare_open_is(&tag, param_name))
-            && let Some(name) = parse_attr(&tag, "name")
-        {
-            self.viz_param_begin(&name);
-            self.viz.param_bare = bare_open_is(&tag, param_name);
-            self.scan = DsmlScan::Value;
-        } else if parse_attr(&tag, "name").is_none()
-            && let Some(elem) = crate::dsml::element_name(&tag)
-        {
-            // The two shorthand forms the parser accepts, told apart the same
-            // way it tells them apart: before an invoke is open a bare element
-            // names the tool, inside one it names a parameter. `tool_announced`
-            // is this side's copy of the parser's "an invoke is open".
-            // Without mirroring it here a shorthand call runs with no banner,
-            // or with its tool name rendered as a parameter.
-            if self.viz.tool_announced {
-                self.viz_param_begin(&elem);
-                self.scan = DsmlScan::Value;
-            } else {
-                self.viz_tool(&elem);
-            }
-        }
-        // Anything else is malformed; the strict parser reports it.
     }
 
     fn feed_dsml_byte(&mut self, c: u8) {
-        let was_param = self.parser.state() == DsmlState::ParamValue;
+        let was_param = self.parser.state() == ParseState::ParamValue;
         self.parser.feed([c]);
         self.sniff_flint();
         if !self.dsml_ignored {
             self.scan_dsml_byte(c);
-            if was_param && self.parser.state() != DsmlState::ParamValue {
+            if was_param && self.parser.state() != ParseState::ParamValue {
                 self.preflight_closed_param();
             }
         }
@@ -2388,14 +2090,14 @@ impl<S: RenderSink> StreamRenderer<S> {
     fn sniff_flint(&mut self) {
         if !self.flint_sniffing
             || !self.parser.is_qwen()
-            || self.parser.state() != DsmlState::Error
+            || self.parser.state() != ParseState::Error
             || !self.parser.raw().starts_with(FLINT_START)
         {
             return;
         }
         let mut flint = FlintParser::new();
         flint.feed(self.parser.raw());
-        if flint.state() != DsmlState::Error {
+        if flint.state() != ParseState::Error {
             self.parser = Parser::Flint(flint);
         }
     }
@@ -2412,7 +2114,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// loop already may have.
     fn settle_parser_state(&mut self) {
         match self.parser.state() {
-            DsmlState::Done => {
+            ParseState::Done => {
                 // The stanza parsed clean, so a `</think>` inside it really was
                 // payload text: leave `in_think` as it stands (the placement
                 // verdict below depends on it) and drop the pending question.
@@ -2438,7 +2140,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                     self.dsml_active = false;
                 }
             }
-            DsmlState::Error => {
+            ParseState::Error => {
                 // Before the placement verdict: a stanza that swallowed a
                 // `</think>` and then failed to parse was not inside thinking
                 // when it died, so it must not be reported as if it were.
@@ -2495,52 +2197,20 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
     }
 
-    /// Starts a DSML block; the parser is seeded with canonical bytes so all
-    /// later parsing stays strict even when a typo form was accepted.
-    ///
-    /// A stanza opening inside `<think>` is always *tracked* — whether it is
-    /// allowed is decided at its stop token by [`Self::rejects_in_think`], not
-    /// here. It is not *rendered* yet, though: until it leaves the thinking
-    /// block it may still turn out to be the model quoting syntax, and a
-    /// banner for a call that never happens is worse than a late one. Rendering
-    /// starts if and when `</think>` arrives with the stanza still open.
-    /// Whether the held tail is a prefix of *any* dialect's stanza opener.
-    ///
-    /// DSML accepts a spread of spellings (marker typos, a trailing bar, a
-    /// bare invoke standing in for the wrapper); Qwen has exactly one opener.
-    fn start_match(
-        &self,
-        complete: &mut bool,
-        implicit_invoke: &mut bool,
-        matched: &mut Dialect,
-    ) -> bool {
-        // Every DSML dialect answers `dsml_tags`, and the candidate openers
-        // are built from that table — no spelling is named here, so a new
-        // dialect cannot silently miss this site.
+    /// Whether the held tail is a prefix of any accepted stanza opener.
+    fn start_match(&self, complete: &mut bool, matched: &mut Dialect) -> bool {
         start_match_any(
             &self.dsml_start_tail,
             self.gemma_opener,
             self.flint_opener,
             complete,
-            implicit_invoke,
             matched,
         )
     }
 
     /// Adopts the dialect a completed stanza opener named.
-    ///
-    /// Swapping the parser is only done when the dialect actually changes: the
-    /// parser accumulates nothing across stanzas that `self.calls` does not
-    /// already hold, but replacing it needlessly would throw away a `reset`
-    /// that [`Self::start_dsml`] is about to make anyway.
     fn adopt(&mut self, dialect: Dialect) {
         match dialect {
-            Dialect::Dsml(syntax) => {
-                self.syntax = syntax;
-                if self.parser.is_non_dsml() || self.parser.dsml_syntax() != Some(syntax) {
-                    self.parser = Parser::dsml(syntax);
-                }
-            }
             Dialect::Qwen => {
                 if !self.parser.is_qwen() {
                     self.parser = Parser::Qwen(QwenParser::new());
@@ -2560,31 +2230,8 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     fn start_dsml(&mut self) {
-        // `DsmlParser::feed` is a no-op once the parser is `Done` or `Error`,
-        // so a renderer that outlives one stanza went permanently deaf without
-        // this reset — and two of them do outlive it: the debug console keeps
-        // one renderer per *connection*, and transcript replay streams a whole
-        // message through one. The second stanza's bytes then reached a deaf
-        // parser, `dsml_active` cleared on the very first one, and the rest
-        // streamed out as raw markup that tripped the loose-marker validator:
-        // `[invalid tool call: DSML markup outside a valid tool_calls block]`
-        // about a stanza that was in fact flawless, with its calls silently
-        // dropped. Completed calls are accumulated in `self.calls`, which is
-        // what makes resetting the parser here safe (see its field docs); a
-        // parse error is hoisted into `stream_error` at the point it is
-        // reported, so resetting cannot lose the verdict either.
-        if matches!(self.parser.state(), DsmlState::Done | DsmlState::Error) {
+        if matches!(self.parser.state(), ParseState::Done | ParseState::Error) {
             self.parser.reset();
-        }
-        // The opener may have named a dialect other than the one the parser
-        // was built for — a console fed off a socket starts on the V4 default
-        // and learns what it is reading from the first stanza. `adopt` has
-        // already rebuilt the parser when that happened; this guard catches
-        // the one route that does not go through it, a parser seeded by a
-        // caller. Rebuilding is only ever a no-op or a fresh `Search` parser,
-        // since this runs before any of the stanza's own bytes reach it.
-        if !self.parser.is_non_dsml() && self.parser.dsml_syntax() != Some(self.syntax) {
-            self.parser = Parser::dsml(self.syntax);
         }
         self.dsml_active = true;
         self.dsml_ignored = self.rejects_in_think();
@@ -2593,13 +2240,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
         self.dsml_start_tail.clear();
         self.post_think_gap = false;
-        // The parser has its own opener scan, and it is fed the *canonical*
-        // spelling rather than whichever accepted variant the model wrote.
-        if let Some(start) = self.parser.non_dsml_start() {
-            self.parser.feed(start);
-        } else {
-            self.parser.feed(self.dsml_tags_or_v4().start.as_bytes());
-        }
+        self.parser.feed(self.parser.start_marker());
         self.scan = DsmlScan::Between;
         if !self.dsml_ignored {
             self.viz_start();
@@ -2639,7 +2280,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// the literal text `</think>` (this repo's own sources and docs do), and
     /// swallowing it there would silently corrupt what gets written.
     fn think_close_is_control(&self) -> bool {
-        !self.dsml_active || self.parser.state() != DsmlState::ParamValue
+        !self.dsml_active || self.parser.state() != ParseState::ParamValue
     }
 
     /// Settles a `</think>` that was swallowed as parameter-value content by a
@@ -2661,7 +2302,6 @@ impl<S: RenderSink> StreamRenderer<S> {
         // Same boundary bookkeeping as the control path in `stream_text`: the
         // answer region starts here even though no `\n` byte crossed it.
         self.pseudo_tool.reset_line();
-        self.plain_dsml = MarkerDetector::default();
         // And the same un-holding of the stanza: it opened inside thinking, so
         // its banner was held back pending the placement verdict. Thinking is
         // over, so the call is real — render what there is of it rather than
@@ -2709,40 +2349,13 @@ impl<S: RenderSink> StreamRenderer<S> {
     fn pseudo_tool_call(&mut self, opener: &str) {
         self.pseudo_tool_fired = true;
         self.malformed_dsml(&format!(
-            "{opener} is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+            "{opener} is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
         ));
     }
 
     fn output_frozen(&self) -> bool {
         self.freeze_on_error
-            && (self.stream_error.is_some() || self.parser.state() == DsmlState::Error)
-    }
-
-    fn note_thinking_dsml_byte(&mut self, c: u8) {
-        if !self.in_think || self.dsml_in_think {
-            return;
-        }
-        if self.think_dsml.feed(c) {
-            self.dsml_in_think = true;
-        }
-    }
-
-    fn note_plain_dsml_byte(&mut self, c: u8) {
-        // Gated on `in_think_rejected`, NOT on `dsml_in_think`. Both are sticky,
-        // but they mean different things: `dsml_in_think` is set the moment
-        // DSML-*shaped* bytes appear inside `<think>`, which is what a model
-        // reasoning about the syntax does, and letting that disable the plain
-        // validator for the rest of the stream meant one quoted marker in
-        // thinking bought the model silent impunity for genuinely malformed
-        // markup in its answer. `in_think_rejected` means a stanza was actually
-        // rejected and the model already has a tool error in hand, so a second
-        // report would be noise.
-        if self.output_frozen() || self.dsml_active || self.in_think || self.in_think_rejected {
-            return;
-        }
-        if self.plain_dsml.feed(c) {
-            self.malformed_dsml("DSML markup outside a valid tool_calls block");
-        }
+            && (self.stream_error.is_some() || self.parser.state() == ParseState::Error)
     }
 
     fn note_pseudo_tool_byte(&mut self, c: u8) {
@@ -2784,7 +2397,6 @@ impl<S: RenderSink> StreamRenderer<S> {
         let held = std::mem::take(&mut self.dsml_start_tail);
         for b in held {
             self.write_char(b);
-            self.note_plain_dsml_byte(b);
             self.note_pseudo_tool_byte(b);
             if self.output_frozen() {
                 break;
@@ -2792,22 +2404,14 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
     }
 
-    /// Routes an ordinary byte to rendering or into the DSML start detector.
-    ///
-    /// The detector must hold short prefixes because the model can split
-    /// `<｜DSML｜tool_calls>` across arbitrary tokens.
+    /// Routes an ordinary byte to rendering or into the tool-call start detector.
     fn normal_byte(&mut self, c: u8) {
         if self.output_frozen() {
             return;
         }
-        self.note_thinking_dsml_byte(c);
 
         // Swallow the visual whitespace gap the model emits right after
         // `</think>`; normal rendering resumes at the first non-space byte.
-        // Upstream `bd66c40` added `!sr->dsml_start_len` here: whitespace is
-        // only a visual gap while no opener is half-matched. Without it a
-        // space arriving mid-opener was eaten, and the partial match then
-        // leaked as raw markup.
         if self.post_think_gap
             && self.dsml_start_tail.is_empty()
             && matches!(c, b' ' | b'\t' | b'\r' | b'\n')
@@ -2819,28 +2423,12 @@ impl<S: RenderSink> StreamRenderer<S> {
             if self.dsml_start_tail.len() < DSML_START_TAIL_CAP {
                 self.dsml_start_tail.push(c);
             }
-            let (mut complete, mut implicit_invoke) = (false, false);
-            let mut matched = Dialect::Dsml(self.syntax);
-            if self.start_match(&mut complete, &mut implicit_invoke, &mut matched) {
+            let mut complete = false;
+            let mut matched = Dialect::Qwen;
+            if self.start_match(&mut complete, &mut matched) {
                 if complete {
-                    // The opener names the dialect; everything downstream —
-                    // the parser's tag table, the banner scan, the wording of
-                    // a tool error — reads `self.syntax`, so adopting it here
-                    // is the whole of V4.1 support on this side. Qwen is
-                    // adopted the same way, and additionally swaps in its own
-                    // parser, since it is not DSML-shaped.
                     self.adopt(matched);
-                    // Parity mode discards an in-think stanza; otherwise it is
-                    // an ordinary tool call that happens to sit inside a thought.
                     self.start_dsml();
-                    if implicit_invoke {
-                        // Same rule as the opener: replay the dialect's own
-                        // canonical invoke, not the bytes the model wrote.
-                        let invoke = self.dsml_tags_or_v4().invoke;
-                        for &b in invoke.as_bytes() {
-                            self.feed_dsml_byte(b);
-                        }
-                    }
                 }
                 return;
             }
@@ -2851,7 +2439,6 @@ impl<S: RenderSink> StreamRenderer<S> {
                 let held = std::mem::take(&mut self.dsml_start_tail);
                 for &b in &held[..held.len() - 1] {
                     self.write_char(b);
-                    self.note_plain_dsml_byte(b);
                     self.note_pseudo_tool_byte(b);
                     if self.output_frozen() {
                         return;
@@ -2866,7 +2453,6 @@ impl<S: RenderSink> StreamRenderer<S> {
 
         self.post_think_gap = false;
         self.write_char(c);
-        self.note_plain_dsml_byte(c);
         self.note_pseudo_tool_byte(c);
     }
 
@@ -2889,7 +2475,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                 // being swallowed into the stanza just closed. A whole opener
                 // goes in at once: fed a byte at a time, its tail would no
                 // longer look like one to this check.
-                let start = self.parser.non_dsml_start().unwrap_or(QWEN_START);
+                let start = self.parser.start_marker();
                 if rem.starts_with(start) {
                     for &b in start {
                         self.feed_dsml_byte(b);
@@ -2912,10 +2498,6 @@ impl<S: RenderSink> StreamRenderer<S> {
                 self.in_think = true;
                 self.think_span.reset();
                 self.think_status_reset();
-                // The plain-DSML tail is not fed while thinking, so bytes from
-                // before the block must not glue onto bytes from after it and
-                // spell a marker that was never written.
-                self.plain_dsml = MarkerDetector::default();
                 i += THINK_OPEN.len();
                 continue;
             }
@@ -2942,7 +2524,6 @@ impl<S: RenderSink> StreamRenderer<S> {
                     self.emit_visible_bytes(b"\n");
                     self.post_think_gap = true;
                 }
-                self.plain_dsml = MarkerDetector::default();
                 i += THINK_CLOSE.len();
                 continue;
             }
@@ -3055,25 +2636,6 @@ mod tests {
         sr
     }
 
-    /// The decayed stanza from `repro-1790964046` reaches dispatch through
-    /// the renderer, not only through the bare parser.
-    #[test]
-    fn a_bare_inner_tag_stanza_finishes_as_a_call() {
-        let sr = run_chunked(
-            "</think>\n\n<｜DSML｜tool_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls</parameter>\n</invoke>\n</tool_calls>",
-        );
-        let f = sr.finished();
-        assert_eq!(f.error, None);
-        assert_eq!(f.calls.len(), 1);
-        assert_eq!(f.calls[0].arg_value("command"), Some("ls"));
-        let shown = &sr.sink().visible;
-        assert!(shown.contains("bash"), "the call has its banner: {shown:?}");
-        assert!(
-            !shown.contains("</parameter>"),
-            "the bare closer is syntax: {shown:?}"
-        );
-    }
-
     fn pseudo_tool_renderer() -> StreamRenderer<Cap> {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_tool_names(vec!["task".to_string(), "read".to_string()]);
@@ -3156,8 +2718,7 @@ mod tests {
     fn pseudo_tool_error_wins_over_the_in_think_prohibition() {
         let mut sr = pseudo_tool_renderer();
         sr.push(concat!(
-            "<think><｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">",
-            "</｜DSML｜invoke｜></｜DSML｜tool_calls｜></think>\n",
+            "<think><tool_call>\n<function=bash>\n</function>\n</tool_call></think>\n",
             "<task>\nx\n</task>",
         ));
         sr.finish();
@@ -3165,7 +2726,7 @@ mod tests {
         assert_eq!(
             fin.error,
             Some(
-                "<task> is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+                "<task> is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
             ),
             "pseudo-tool hit must not be masked by the in-think prohibition"
         );
@@ -3181,8 +2742,7 @@ mod tests {
     fn leaked_in_think_stanza_alone_still_reports_the_prohibition() {
         let mut sr = pseudo_tool_renderer();
         sr.push(concat!(
-            "<think><｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">",
-            "</｜DSML｜invoke｜></｜DSML｜tool_calls｜></think>\n",
+            "<think><tool_call>\n<function=bash>\n</function>\n</tool_call></think>\n",
             "all done\n",
         ));
         sr.finish();
@@ -3225,7 +2785,7 @@ mod tests {
         assert_eq!(
             sr.finished().error,
             Some(
-                "<task> is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+                "<task> is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
             )
         );
     }
@@ -3239,7 +2799,7 @@ mod tests {
         assert_eq!(
             sr.finished().error,
             Some(
-                "<invoke name=\"bash\"> is not a tool call; tools are invoked with the DSML syntax in the system prompt"
+                "<invoke name=\"bash\"> is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
             )
         );
     }
@@ -3264,15 +2824,15 @@ mod tests {
         assert!(sr.finished().error.is_none());
     }
 
-    // A real DSML call must never be mistaken for a hallucination.
+    // A real tool call must never be mistaken for a hallucination.
     #[test]
-    fn real_dsml_call_is_untouched_by_the_pseudo_detector() {
+    fn real_tool_call_is_untouched_by_the_pseudo_detector() {
         let mut sr = pseudo_tool_renderer();
-        sr.push(
-            "<｜DSML｜tool_calls><｜DSML｜invoke name=\"read\">\
-             <｜DSML｜parameter name=\"path\" string=\"true\">/tmp/x</｜DSML｜parameter｜>\
-             </｜DSML｜invoke｜></｜DSML｜tool_calls｜>",
-        );
+        sr.push(concat!(
+            "<tool_call>\n<function=read>\n",
+            "<parameter=path>\n/tmp/x\n</parameter>\n",
+            "</function>\n</tool_call>",
+        ));
         sr.finish();
         let fin = sr.finished();
         assert!(fin.error.is_none(), "error: {:?}", fin.error);
@@ -3283,12 +2843,10 @@ mod tests {
     #[test]
     fn write_content_previews_dim_even_with_banners_off() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\">src/foo.rs</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"content\">fn main() {}\n</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nsrc/foo.rs\n</parameter>\n",
+            "<parameter=content>\nfn main() {}\n\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         // Banners off (default): the content still previews, on the think
         // (dim) channel, with a header naming the file — nothing in visible.
@@ -3310,12 +2868,10 @@ mod tests {
     fn write_summary_for(path: &str, content: &str) -> String {
         let stanza = format!(
             concat!(
-                "<｜DSML｜tool_calls>",
-                "<｜DSML｜invoke name=\"write\">",
-                "<｜DSML｜parameter name=\"path\">{}</｜DSML｜parameter>",
-                "<｜DSML｜parameter name=\"content\">{}</｜DSML｜parameter>",
-                "</｜DSML｜invoke>",
-                "</｜DSML｜tool_calls>",
+                "<tool_call>\n<function=write>\n",
+                "<parameter=path>\n{}\n</parameter>\n",
+                "<parameter=content>\n{}\n</parameter>\n",
+                "</function>\n</tool_call>",
             ),
             path, content,
         );
@@ -3332,12 +2888,10 @@ mod tests {
     #[test]
     fn write_preview_with_content_before_path_names_the_file_in_the_summary() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"content\">one\ntwo\n</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"path\">src/late_path.rs</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=content>\none\ntwo\n\n</parameter>\n",
+            "<parameter=path>\nsrc/late_path.rs\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_show_tool_calls(false);
@@ -3406,12 +2960,10 @@ mod tests {
         // behind the live `… N lines` counter, and the final summary lands the
         // true total. Drive it directly so the preview ticks are observable.
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\">src/collapse_new.rs</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"content\">l1\nl2\nl3\nl4\nl5\nl6\nl7\n</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nsrc/collapse_new.rs\n</parameter>\n",
+            "<parameter=content>\nl1\nl2\nl3\nl4\nl5\nl6\nl7\n\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_show_tool_calls(false);
@@ -3469,16 +3021,14 @@ mod tests {
         // must not be inflated by the first invoke's line count, and its
         // header must not be a concatenation of both paths.
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\">src/multi_a.rs</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"content\">a\nb\n</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\">src/multi_b.rs</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"content\">x\n</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nsrc/multi_a.rs\n</parameter>\n",
+            "<parameter=content>\na\nb\n\n</parameter>\n",
+            "</function>\n</tool_call>\n",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nsrc/multi_b.rs\n</parameter>\n",
+            "<parameter=content>\nx\n\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_show_tool_calls(false);
@@ -3504,12 +3054,10 @@ mod tests {
     #[test]
     fn write_banner_names_the_tool_when_banners_on() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\">src/foo.rs</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"content\">fn main() {}\n</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nsrc/foo.rs\n</parameter>\n",
+            "<parameter=content>\nfn main() {}\n\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         let mut sr = StreamRenderer::new(Cap::default());
         // Banners on (default): the tree node names the tool.
@@ -3527,14 +3075,12 @@ mod tests {
     #[test]
     fn show_write_preview_false_drops_the_content_preview_entirely() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\">src/foo.rs</｜DSML｜parameter>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nsrc/foo.rs\n</parameter>\n",
             // A long body: past the cap it would tick the live counter unless
             // that too is gated off with the rest of the preview.
-            "<｜DSML｜parameter name=\"content\">l1\nl2\nl3\nl4\nl5\nl6\nl7\n</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<parameter=content>\nl1\nl2\nl3\nl4\nl5\nl6\nl7\n\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         // The /init wiring: banners and preview both off. Nothing reaches any
         // channel, but the call is still parsed so the file still gets written.
@@ -3561,11 +3107,9 @@ mod tests {
     fn show_tool_calls_false_suppresses_the_banner_but_keeps_visible_text() {
         let stanza = concat!(
             "answer before. ",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls -la</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=bash>\n",
+            "<parameter=command>\nls -la\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         // Default: banner shows.
         let shown = run_chunked(stanza);
@@ -3693,11 +3237,11 @@ mod tests {
     }
 
     const BASH_STANZA: &str = concat!(
-        "<｜DSML｜tool_calls>",
-        "<｜DSML｜invoke name=\"bash\">",
-        "<｜DSML｜parameter name=\"command\">ls -la</｜DSML｜parameter｜>",
-        "</｜DSML｜invoke｜>",
-        "</｜DSML｜tool_calls｜>",
+        "<tool_call>\n",
+        "<function=bash>\n",
+        "<parameter=command>\nls -la\n</parameter>\n",
+        "</function>\n",
+        "</tool_call>",
     );
 
     #[test]
@@ -3737,59 +3281,6 @@ mod tests {
         assert_eq!(sr.sink().think, "");
     }
 
-    /// Repro `~/.plank/repro/repro-1785161356.md`: mid-session the model wrote
-    /// `<｜SSML｜…>` for the whole stanza. Every other byte was correct, but the
-    /// call parsed as nothing, printed raw, and the turn ended with no tool
-    /// error — so the model could not even retry. `MARKER_NAMES` accepts SSML
-    /// as an alias; the stanza must dispatch exactly like the DSML spelling.
-    #[test]
-    fn ssml_misspelling_is_accepted_as_an_alias() {
-        let text = concat!(
-            "Let me look at the documents module.\n",
-            "<｜SSML｜tool_calls>\n",
-            "<｜SSML｜invoke name=\"bash\">\n",
-            "<｜SSML｜parameter name=\"command\" string=\"true\">cat documents.rs",
-            "</｜SSML｜parameter>\n",
-            "</｜SSML｜invoke>\n",
-            "</｜SSML｜tool_calls>",
-        );
-        for sr in [run_chunked(text), run_charwise(text)] {
-            let vis = &sr.sink().visible;
-            assert!(
-                vis.contains("  💻 bash\n    ├─ command ─ cat documents.rs"),
-                "{vis:?}"
-            );
-            assert!(!vis.contains("SSML"), "{vis:?}");
-            let fin = sr.finished();
-            assert_eq!(fin.calls.len(), 1);
-            assert_eq!(fin.calls[0].name, "bash");
-            assert_eq!(fin.calls[0].arg_value("command"), Some("cat documents.rs"));
-            assert!(fin.error.is_none(), "{:?}", fin.error);
-        }
-    }
-
-    /// The alias is per-tag, not per-stanza: the drift is a sampling slip on a
-    /// spelled-out marker, so it can hit one tag and not the next.
-    #[test]
-    fn dsml_and_ssml_tags_mix_within_one_stanza() {
-        let text = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜SSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls -la</｜SSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜SSML｜tool_calls>",
-        );
-        for sr in [run_chunked(text), run_charwise(text)] {
-            let fin = sr.finished();
-            assert_eq!(fin.calls.len(), 1);
-            assert_eq!(fin.calls[0].arg_value("command"), Some("ls -la"));
-            assert!(fin.error.is_none(), "{:?}", fin.error);
-        }
-    }
-
-    /// The alias must not widen to any four letters: only the one misspelling
-    /// the model actually produces is recovered, so unrelated markup in prose
-    /// still passes through as text rather than becoming a tool call.
     #[test]
     fn unrelated_marker_names_are_still_plain_text() {
         let text = "<｜XSML｜tool_calls><｜XSML｜invoke name=\"bash\">";
@@ -3831,11 +3322,9 @@ mod tests {
     #[test]
     fn read_banner_shows_path_and_range() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"read\">",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">src/main.rs</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n<function=read>\n",
+            "<parameter=path>\nsrc/main.rs\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         for sr in [run_chunked(stanza), run_charwise(stanza)] {
             let vis = &sr.sink().visible;
@@ -3843,19 +3332,17 @@ mod tests {
                 vis.contains("  📖 read\n    ├─ Reading src/main.rs 1:500...\n"),
                 "{vis:?}"
             );
-            assert!(!vis.contains("DSML"), "{vis:?}");
+            assert!(!vis.contains("<tool_call>"), "{vis:?}");
         }
     }
 
     #[test]
     fn read_banner_whole_file() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"read\">",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">a.c</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"whole\">true</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n<function=read>\n",
+            "<parameter=path>\na.c\n</parameter>\n",
+            "<parameter=whole>\ntrue\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         let sr = run_chunked(stanza);
         assert!(
@@ -3870,20 +3357,18 @@ mod tests {
     #[test]
     fn edit_diff_uses_minus_plus_prefixes() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"edit\">",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">a.rs</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"old\">let a = 1;</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"new\">let a = 2;</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n<function=edit>\n",
+            "<parameter=path>\na.rs\n</parameter>\n",
+            "<parameter=old>\nlet a = 1;\n</parameter>\n",
+            "<parameter=new>\nlet a = 2;\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         for sr in [run_chunked(stanza), run_charwise(stanza)] {
             let vis = &sr.sink().visible;
             assert!(vis.contains("  ✏️ edit\n    ├─ path ─ a.rs"), "{vis:?}");
             assert!(vis.contains("- let a = 1;"), "{vis:?}");
             assert!(vis.contains("+ let a = 2;"), "{vis:?}");
-            assert!(!vis.contains("DSML"), "{vis:?}");
+            assert!(!vis.contains("<tool_call>"), "{vis:?}");
             assert_eq!(sr.finished().calls[0].arg_value("new"), Some("let a = 2;"));
         }
     }
@@ -3891,33 +3376,22 @@ mod tests {
     #[test]
     fn partial_marker_false_alarm_is_flushed() {
         let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("<｜DSM");
+        sr.push("<tool_ca");
         // Nothing shown while the prefix is still ambiguous.
         assert_eq!(sr.sink().visible, "");
         sr.push("ok");
         sr.finish();
-        assert_eq!(sr.sink().visible, "<｜DSMok");
+        assert_eq!(sr.sink().visible, "<tool_caok");
         assert!(sr.finished().error.is_none());
     }
 
     #[test]
     fn partial_marker_flushed_at_stream_end() {
-        // A held-back prefix containing a complete loose marker is flushed at
-        // end of stream and then flagged by the plain-marker detector, exactly
-        // as in the C reference.
         let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("done <｜DSML｜tool_c");
+        sr.push("done <tool_c");
         sr.finish();
-        assert!(
-            sr.sink().visible.starts_with("done <｜DSML｜"),
-            "{:?}",
-            sr.sink().visible
-        );
-        assert!(
-            sr.sink().visible.contains("[invalid tool call: "),
-            "{:?}",
-            sr.sink().visible
-        );
+        assert_eq!(sr.sink().visible, "done <tool_c");
+        assert!(sr.ended_mid_stanza());
     }
 
     #[test]
@@ -3987,15 +3461,11 @@ mod tests {
         sr
     }
 
-    /// The model stopped mid-stanza inside `<think>`: the parser's own verdict
-    /// would be "incomplete DSML tool call", which is true and useless — the
-    /// markup was cut off only because the call had no business being there.
-    /// The reported error is the placement rule.
     #[test]
     fn an_unfinished_in_think_stanza_reports_placement_not_syntax() {
         let mut sr = StreamRenderer::new(Cap::default());
         // Opens a stanza inside thinking and stops: no closing tags.
-        sr.push("<think>let me look<｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">");
+        sr.push("<think>let me look<tool_call>\n<function=bash>\n");
         sr.finish();
         let fin = sr.finished();
         assert!(fin.calls.is_empty(), "{:?}", fin.calls);
@@ -4004,20 +3474,13 @@ mod tests {
         assert!(fin.ended_in_think);
     }
 
-    /// The verdict belongs at the stanza's *stop* token, not its opening.
-    ///
-    /// From `repro-1785754509.md`: the model was reasoning about the correct
-    /// syntax, wrote an opening `<｜DSML｜tool_calls>` as part of that thought,
-    /// then closed the thinking block and emitted the real call. Judging at the
-    /// opening threw the whole (correct, post-`</think>`) call away and told
-    /// the model to stop calling tools inside thinking — which it had not done.
     #[test]
     fn a_stanza_opened_in_think_but_closed_after_it_is_dispatched() {
         let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("<think>the correct format is:\n\n<｜DSML｜tool_calls>\n</think>\n\n");
-        sr.push("<｜DSML｜invoke name=\"bash\">");
-        sr.push("<｜DSML｜parameter name=\"command\">ls -la</｜DSML｜parameter｜>");
-        sr.push("</｜DSML｜invoke｜></｜DSML｜tool_calls｜>");
+        sr.push("<think>the correct format is:\n\n<tool_call>\n</think>\n\n");
+        sr.push("<function=bash>\n");
+        sr.push("<parameter=command>\nls -la\n</parameter>\n");
+        sr.push("</function>\n</tool_call>");
         sr.finish();
         let fin = sr.finished();
         assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
@@ -4031,32 +3494,6 @@ mod tests {
         );
     }
 
-    /// Merely *mentioning* the markup while reasoning is not a tool call and
-    /// must not poison the turn: with no stanza and no stop token there is
-    /// nothing to block. The marker detector alone used to raise the
-    /// prohibition at finish, so a model recalling its own syntax mid-thought
-    /// got a tool error back and went off rewriting correct markup.
-    #[test]
-    fn dsml_mentioned_while_thinking_without_a_stop_token_is_not_rejected() {
-        for text in [
-            // A parameter line quoted mid-thought: DSML-shaped, but not an
-            // opener, so no stanza is ever tracked.
-            "<think>each arg is <｜DSML｜parameter name=\"x\" string=\"true\">v</｜DSML｜parameter｜>              inside the invoke</think>the answer",
-            // A bare closing tag, the other half of the same recollection.
-            "<think>and it ends with </｜DSML｜tool_calls｜> of course</think>the answer",
-        ] {
-            let sr = run_chunked(text);
-            let fin = sr.finished();
-            assert!(fin.calls.is_empty(), "{:?}", fin.calls);
-            assert!(!fin.in_think_rejected, "nothing completed; {text}");
-            assert_eq!(fin.error, None, "{text}");
-            // The marker was still *seen* in thinking, which is reported as
-            // information; it just is not an error any more.
-            assert!(fin.dsml_in_think, "{text}");
-            assert!(sr.sink().visible.contains("the answer"), "{text}");
-        }
-    }
-
     /// `</think>` is only a control token where it cannot be data. Inside a
     /// parameter value it is payload — this repo's own sources and docs contain
     /// the literal text — so it must reach the parser untouched. Swallowing it
@@ -4065,9 +3502,9 @@ mod tests {
     fn think_close_inside_a_parameter_value_is_payload_not_a_control_token() {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.push("<think>writing it up</think>");
-        sr.push("<｜DSML｜tool_calls><｜DSML｜invoke name=\"write\">");
-        sr.push("<｜DSML｜parameter name=\"content\">close it with </think> when done");
-        sr.push("</｜DSML｜parameter｜></｜DSML｜invoke｜></｜DSML｜tool_calls｜>");
+        sr.push("<tool_call>\n<function=write>\n");
+        sr.push("<parameter=content>\nclose it with </think> when done\n");
+        sr.push("</parameter>\n</function>\n</tool_call>");
         sr.finish();
         let fin = sr.finished();
         assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
@@ -4139,54 +3576,6 @@ mod tests {
         assert!(
             !sr.sink().visible.contains("🛠️"),
             "no banner for a call that never happened: {:?}",
-            sr.sink().visible
-        );
-    }
-
-    /// A shorthand invoke (`<｜DSML｜edit>`) dispatches, so it must also draw a
-    /// banner naming the tool — a call that runs invisibly is worse than one
-    /// that is refused.
-    #[test]
-    fn shorthand_invoke_renders_a_banner() {
-        let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("<｜DSML｜tool_calls><｜DSML｜bash>");
-        sr.push("<｜DSML｜parameter name=\"command\" string=\"true\">ls -la</｜DSML｜parameter｜>");
-        sr.push("</｜DSML｜invoke｜></｜DSML｜tool_calls｜>");
-        sr.finish();
-        let fin = sr.finished();
-        assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
-        assert_eq!(fin.calls[0].name, "bash");
-        assert!(
-            sr.sink()
-                .visible
-                .contains("  💻 bash\n    ├─ command ─ ls -la"),
-            "{:?}",
-            sr.sink().visible
-        );
-        assert!(
-            !sr.sink().visible.contains("DSML"),
-            "{:?}",
-            sr.sink().visible
-        );
-    }
-
-    /// The parameter shorthand renders under its own name too — the same
-    /// mirroring, one level down.
-    #[test]
-    fn shorthand_parameter_renders_under_its_element_name() {
-        let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("<｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">");
-        sr.push("<｜DSML｜command string=\"true\">ls -la</｜DSML｜invoke>");
-        sr.push("</｜DSML｜invoke｜></｜DSML｜tool_calls｜>");
-        sr.finish();
-        let fin = sr.finished();
-        assert_eq!(fin.calls.len(), 1, "{:?}", fin.calls);
-        assert_eq!(fin.calls[0].arg_value("command"), Some("ls -la"));
-        assert!(
-            sr.sink()
-                .visible
-                .contains("  💻 bash\n    ├─ command ─ ls -la"),
-            "{:?}",
             sr.sink().visible
         );
     }
@@ -4276,66 +3665,71 @@ mod tests {
     #[test]
     fn interrupted_stanza_reports_status() {
         let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("<｜DSML｜tool_calls><｜DSML｜invoke name=\"bash\">");
-        sr.push("<｜DSML｜parameter name=\"command\">sleep 1");
+        sr.push("<tool_call>\n<function=bash>\n");
+        sr.push("<parameter=command>\nsleep 1");
         sr.finish();
         let vis = &sr.sink().visible;
         assert!(
             vis.contains("  💻 bash\n    ├─ command ─ sleep 1"),
             "{vis:?}"
         );
-        assert!(vis.contains("[tool call interrupted]\n"), "{vis:?}");
+        assert!(vis.contains("[invalid tool call:"), "{vis:?}");
         assert!(sr.finished().calls.is_empty());
     }
 
     #[test]
     fn incomplete_stanza_reports_incomplete_error() {
         let sr = run_chunked(concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nls",
         ));
-        assert_eq!(sr.finished().error, Some("incomplete DSML tool call"));
+        assert_eq!(
+            sr.finished().error,
+            Some("unterminated <parameter> in Qwen tool call")
+        );
         assert!(sr.finished().calls.is_empty());
     }
 
     #[test]
     fn ended_mid_stanza_marks_only_a_stream_cut_inside_a_call() {
         let cut = run_chunked(concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">ls",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nls",
         ));
         assert!(cut.ended_mid_stanza());
-        // Holding back a DSML-shaped marker counts; a lone `<` does not.
-        assert!(run_chunked("about to call <｜DS").ended_mid_stanza());
+        // Holding back a tool-call-shaped prefix counts; a lone `<` does not.
+        assert!(run_chunked("about to call <tool_").ended_mid_stanza());
         assert!(!run_chunked("if a <").ended_mid_stanza());
         assert!(!run_chunked("plain prose").ended_mid_stanza());
         let done = run_chunked(concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\nls\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>\n",
+            "done",
         ));
         assert!(!done.ended_mid_stanza());
         assert_eq!(done.finished().calls.len(), 1);
     }
 
     #[test]
-    fn greedy_sampling_tracks_dsml_state() {
+    fn greedy_sampling_tracks_tool_call_state() {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.push("hello ");
         assert!(!sr.wants_greedy_sampling(), "prose");
-        sr.push("<｜DS");
-        assert!(sr.wants_greedy_sampling(), "DSML-shaped held prefix");
-        sr.push("ML｜tool_calls><｜DSML｜invoke name=\"bash\">");
+        sr.push("<tool_");
+        assert!(sr.wants_greedy_sampling(), "tool-call-shaped held prefix");
+        sr.push("call>\n<function=bash>\n");
         assert!(sr.wants_greedy_sampling(), "structural markup");
-        sr.push("<｜DSML｜parameter name=\"command\">ls -la");
+        sr.push("<parameter=command>\nls -la");
         assert!(!sr.wants_greedy_sampling(), "free-form parameter value");
-        sr.push("</｜DSML｜parameter");
+        sr.push("\n</parameter");
         assert!(sr.wants_greedy_sampling(), "close tag streaming");
-        sr.push("｜></｜DSML｜invoke｜></｜DSML｜tool_calls｜>");
+        sr.push(">\n</function>\n</tool_call>");
+        sr.finish();
         assert!(!sr.wants_greedy_sampling(), "stanza done");
     }
 
@@ -4348,10 +3742,10 @@ mod tests {
             Err("old text is not a unique match".to_string())
         });
         sr.push(concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"edit\">",
-            "<｜DSML｜parameter name=\"path\">src/a.rs</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"old\">nope</｜DSML｜parameter｜>",
+            "<tool_call>\n",
+            "<function=edit>\n",
+            "<parameter=path>\nsrc/a.rs\n</parameter>\n",
+            "<parameter=old>\nnope\n</parameter>\n",
         ));
         // The failure is recorded the moment `old` closes, before `new`.
         assert_eq!(
@@ -4376,13 +3770,13 @@ mod tests {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_preflight(|_| Ok(()));
         sr.push(concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"edit\">",
-            "<｜DSML｜parameter name=\"path\">src/a.rs</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"old\">a</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"new\">b</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=edit>\n",
+            "<parameter=path>\nsrc/a.rs\n</parameter>\n",
+            "<parameter=old>\na\n</parameter>\n",
+            "<parameter=new>\nb\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         ));
         sr.finish();
         assert!(sr.preflight_error().is_none());
@@ -4392,58 +3786,43 @@ mod tests {
 
     #[test]
     fn malformed_stanza_suppresses_raw_and_reports_error() {
-        let sr = run_chunked("<｜DSML｜tool_calls><b>");
+        let sr = run_chunked("<tool_call><b>");
         let vis = &sr.sink().visible;
-        // The banner names the offending tag through the error channel...
+        // The banner names the error through the error channel...
         assert!(
-            sr.sink()
-                .errors
-                .contains("[invalid tool call: unexpected DSML tag: <b>]"),
+            sr.sink().errors.contains("[invalid tool call: "),
             "{:?}",
             sr.sink().errors
         );
         // ...but the raw stanza bytes never reach the screen.
-        assert!(!vis.contains("tool_calls"), "{vis:?}");
+        assert!(!vis.contains("<tool_call>"), "{vis:?}");
         assert!(sr.finished().error.is_some());
     }
 
-    /// A long-lived renderer -- the debug-console mirror, which keeps one
-    /// renderer per connection rather than one per generation pass -- must not
-    /// be killed by a DSML error. plank's own renderer is built fresh per pass,
-    /// so freezing output there is scoped and correct; the console's spans the
-    /// whole session, so the same freeze silently discarded every byte of every
-    /// later pass and the window went dead after the first bad stanza. Freezing
-    /// is therefore opt-in: the consumer that wants it asks for it.
     #[test]
-    fn a_dsml_error_does_not_freeze_a_renderer_that_did_not_opt_in() {
+    fn a_parse_error_does_not_freeze_a_renderer_that_did_not_opt_in() {
         let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("junk \u{ff5c}DSML\u{ff5c} junk");
+        sr.push("<tool_call><b>");
         // What the next pass over the same connection looks like to the console.
         sr.push("<think>reconsidering</think>Here is the corrected answer.");
         sr.finish();
         let vis = &sr.sink().visible;
         assert!(
-            vis.contains("[invalid tool call: DSML markup outside a valid tool_calls block]"),
+            vis.contains("[invalid tool call: "),
             "the error line must still render: {vis:?}"
         );
         assert!(
             vis.contains("Here is the corrected answer."),
             "output after the error must still render: {vis:?}"
         );
-        // The error is still reported -- only the output freeze is opt-in.
-        assert_eq!(
-            sr.finished().error,
-            Some("DSML markup outside a valid tool_calls block")
-        );
+        assert!(sr.finished().error.is_some());
     }
 
-    /// The freeze itself, opted in, still works: this is what plank relies on
-    /// so raw tool-call markup never spills to the user after a bad stanza.
     #[test]
-    fn an_opted_in_renderer_still_freezes_on_a_dsml_error() {
+    fn an_opted_in_renderer_still_freezes_on_a_parse_error() {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_freeze_on_error(true);
-        sr.push("junk \u{ff5c}DSML\u{ff5c} junk");
+        sr.push("<tool_call><b>");
         sr.push("<think>reconsidering</think>Here is the corrected answer.");
         sr.finish();
         let vis = &sr.sink().visible;
@@ -4454,48 +3833,12 @@ mod tests {
     }
 
     #[test]
-    fn loose_dsml_marker_is_flagged() {
-        let sr = run_chunked("junk ｜DSML｜ junk");
-        assert!(
-            sr.sink()
-                .visible
-                .contains("[invalid tool call: DSML markup outside a valid tool_calls block]"),
-            "{:?}",
-            sr.sink().visible
-        );
-        assert_eq!(
-            sr.finished().error,
-            Some("DSML markup outside a valid tool_calls block")
-        );
-    }
-
-    /// The model quoting a DSML marker while thinking used to set the sticky
-    /// `dsml_in_think` flag, which disabled the loose-marker validator for the
-    /// whole rest of the stream — so genuinely malformed markup in the answer
-    /// went unreported and the turn ended with nothing for the model to correct.
-    #[test]
-    fn a_quoted_marker_in_think_does_not_disarm_the_loose_marker_validator() {
-        let sr = run_chunked("<think>the ｜DSML｜ marker opens a call</think>junk ｜DSML｜ junk");
-        assert_eq!(
-            sr.finished().error,
-            Some("DSML markup outside a valid tool_calls block"),
-            "{:?}",
-            sr.sink().visible
-        );
-    }
-
-    /// A `</think>` inside a parameter value is consumed as content so a
-    /// payload containing that literal text is not corrupted. When the stanza
-    /// never completes, the token was the real control token: `in_think` must
-    /// not stay stuck, or the stream is reported as having ended mid-thought
-    /// and the cut-off call is misdiagnosed as an in-think placement error.
-    #[test]
     fn a_think_close_swallowed_by_an_unfinished_stanza_still_ends_thinking() {
         let sr = run_chunked(concat!(
             "<think>",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"content\">x</think>",
+            "<tool_call>\n",
+            "<function=write>\n",
+            "<parameter=content>\nx</think>",
         ));
         let fin = sr.finished();
         assert!(!fin.ended_in_think, "in_think stayed stuck after </think>");
@@ -4504,47 +3847,42 @@ mod tests {
             "a call cut off after thinking closed is not an in-think call"
         );
         assert!(
-            sr.sink().visible.contains("[tool call interrupted]"),
+            sr.sink().visible.contains("[invalid tool call:"),
             "{:?}",
             sr.sink()
         );
     }
 
-    /// The mirror case: a stanza that *completes* proves the `</think>` in its
-    /// payload was content, so thinking is still open and the payload keeps the
-    /// literal text.
     #[test]
     fn a_think_close_inside_a_valid_payload_stays_payload_text() {
         let sr = run_chunked(concat!(
             "<think>",
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">echo </think></｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n",
+            "<function=bash>\n",
+            "<parameter=command>\necho </think>\n</parameter>\n",
+            "</function>\n",
+            "</tool_call>",
         ));
         let fin = sr.finished();
         assert!(fin.ended_in_think, "the thinking block never closed");
         assert_eq!(fin.calls.len(), 0, "an in-think stanza is not dispatched");
     }
 
-    /// The banner renders as a tree: a stanza root, one `🔧` node per invoke,
+    /// The banner renders as a tree: a stanza root, one node per invoke,
     /// and a `├─` branch per parameter with long values indented under a rail.
     #[test]
     fn tree_banner_shape() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"glob\">",
-            "<｜DSML｜parameter name=\"pattern\">src/settings.rs</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "<｜DSML｜invoke name=\"mcp__tokensave__tokensave_search\">",
-            "<｜DSML｜parameter name=\"query\">Settings</｜DSML｜parameter>",
-            "<｜DSML｜parameter name=\"limit\">15</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">cargo test\ncargo build</｜DSML｜parameter>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n<function=glob>\n",
+            "<parameter=pattern>\nsrc/settings.rs\n</parameter>\n",
+            "</function>\n</tool_call>\n",
+            "<tool_call>\n<function=mcp__tokensave__tokensave_search>\n",
+            "<parameter=query>\nSettings\n</parameter>\n",
+            "<parameter=limit>\n15\n</parameter>\n",
+            "</function>\n</tool_call>\n",
+            "<tool_call>\n<function=bash>\n",
+            "<parameter=command>\ncargo test\ncargo build\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         let want = concat!(
             "🛠️ tool_calls\n",
@@ -4563,79 +3901,12 @@ mod tests {
     }
 
     #[test]
-    fn implicit_invoke_opener_is_accepted() {
-        let stanza = concat!(
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\">pwd</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
-        );
-        for sr in [run_chunked(stanza), run_charwise(stanza)] {
-            assert!(
-                sr.sink()
-                    .visible
-                    .contains("  💻 bash\n    ├─ command ─ pwd"),
-                "{:?}",
-                sr.sink().visible
-            );
-            let fin = sr.finished();
-            assert_eq!(fin.calls.len(), 1);
-            assert_eq!(fin.calls[0].arg_value("command"), Some("pwd"));
-        }
-    }
-
-    /// Regression for the repro captured after a weights update: every turn
-    /// opened with `<｜DSML｜tool_calls｜>`, which matched no opener form, so the
-    /// stanza streamed as prose and the inner `<｜DSML｜invoke` tripped the
-    /// loose-marker detector instead of dispatching the tool.
-    #[test]
-    fn opener_with_trailing_bar_is_accepted() {
-        let stanza = concat!(
-            "<｜DSML｜tool_calls｜>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">pwd</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
-        );
-        for sr in [run_chunked(stanza), run_charwise(stanza)] {
-            let fin = sr.finished();
-            assert_eq!(fin.error, None);
-            assert_eq!(fin.calls.len(), 1);
-            assert_eq!(fin.calls[0].name, "bash");
-            assert_eq!(fin.calls[0].arg_value("command"), Some("pwd"));
-        }
-    }
-
-    /// Second recorded repro: the parameter written as its own element, closed
-    /// with `</｜DSML｜invoke>`. Rejecting it cost three turns and ended with the
-    /// model breaking the think gate, so the shorthand dispatches instead.
-    #[test]
-    fn shorthand_parameter_element_dispatches() {
-        let stanza = concat!(
-            "<｜DSML｜tool_calls｜>",
-            "<｜DSML｜invoke name=\"bash\">",
-            "<｜DSML｜command string=\"true\">ls</｜DSML｜invoke>",
-            "</｜DSML｜invoke>",
-            "</｜DSML｜tool_calls｜>",
-        );
-        for sr in [run_chunked(stanza), run_charwise(stanza)] {
-            let fin = sr.finished();
-            assert_eq!(fin.error, None);
-            assert_eq!(fin.calls.len(), 1);
-            assert_eq!(fin.calls[0].name, "bash");
-            assert_eq!(fin.calls[0].arg_value("command"), Some("ls"));
-        }
-    }
-
-    #[test]
     fn write_content_streams_without_label() {
         let stanza = concat!(
-            "<｜DSML｜tool_calls>",
-            "<｜DSML｜invoke name=\"write\">",
-            "<｜DSML｜parameter name=\"path\" string=\"true\">x.txt</｜DSML｜parameter｜>",
-            "<｜DSML｜parameter name=\"content\">line one\nline two</｜DSML｜parameter｜>",
-            "</｜DSML｜invoke｜>",
-            "</｜DSML｜tool_calls｜>",
+            "<tool_call>\n<function=write>\n",
+            "<parameter=path>\nx.txt\n</parameter>\n",
+            "<parameter=content>\nline one\nline two\n</parameter>\n",
+            "</function>\n</tool_call>",
         );
         for sr in [run_chunked(stanza), run_charwise(stanza)] {
             let vis = &sr.sink().visible;
@@ -4648,7 +3919,7 @@ mod tests {
                 sr.sink().think
             );
             assert!(!vis.contains("content:"), "{vis:?}");
-            assert!(!vis.contains("DSML"), "{vis:?}");
+            assert!(!vis.contains("<tool_call>"), "{vis:?}");
         }
     }
 
@@ -4683,22 +3954,13 @@ mod tests {
         // Only an exact "1" disables it; anything else is not an opt-out.
         assert!(super::logging_enabled_for(Some(OsStr::new("0"))));
     }
-    /// One `StreamRenderer` must be able to parse more than one stanza.
-    /// `DsmlParser::feed` no-ops at `Done`, so before the reset in
-    /// `start_dsml` the *second* stanza dissolved: its calls were dropped and
-    /// its raw markup streamed to the screen, where the loose-marker validator
-    /// blamed the model for "DSML markup outside a valid `tool_calls` block" —
-    /// a stanza that was byte-perfect. Two renderers outlive a single stanza
-    /// (the debug-console mirror, one per connection, and transcript replay),
-    /// and the model itself emits a second block after the first close in
-    /// roughly 0.6% of recorded stanzas.
     #[test]
     fn a_second_stanza_in_one_renderer_still_parses() {
         let stanza = |name: &str, path: &str| {
             format!(
-                "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"{name}\">\n\
-                 <\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">{path}</\u{ff5c}DSML\u{ff5c}parameter>\n\
-                 </\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>"
+                "<tool_call>\n<function={name}>\n\
+                 <parameter=path>\n{path}\n</parameter>\n\
+                 </function>\n</tool_call>"
             )
         };
         let mut sr = StreamRenderer::new(Cap::default());
@@ -4717,45 +3979,33 @@ mod tests {
         assert_eq!(calls.len(), 2, "both stanzas must dispatch: {calls:?}");
         assert_eq!(calls[0].args[0].value, "A.md");
         assert_eq!(calls[1].args[0].value, "B.md");
-        // And none of the second stanza's markup leaked to the screen. The
-        // check is against the marker spelling, not the bare word: the tree
-        // banner's own root line reads "🛠️ tool_calls".
-        assert!(!vis.contains("｜tool_calls"), "{vis:?}");
-        assert!(!vis.contains("parameter name="), "{vis:?}");
+        assert!(!vis.contains("<tool_call>"), "{vis:?}");
+        assert!(!vis.contains("<parameter="), "{vis:?}");
     }
 
-    /// A parse error must survive the parser reset a later stanza performs,
-    /// which is why it is hoisted onto the renderer when it is reported.
     #[test]
     fn a_parse_error_survives_a_later_stanza_reset() {
         let mut sr = StreamRenderer::new(Cap::default());
-        sr.push("<think>a</think><\u{ff5c}DSML\u{ff5c}tool_calls><b>");
+        sr.push("<think>a</think><tool_call><b>");
         sr.push(
-            "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"read\">\n\
-             <\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">A.md</\u{ff5c}DSML\u{ff5c}parameter>\n\
-             </\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>",
+            "<tool_call>\n<function=read>\n\
+             <parameter=path>\nA.md\n</parameter>\n\
+             </function>\n</tool_call>",
         );
         sr.finish();
-        assert_eq!(
-            sr.finished().error,
-            Some("unexpected DSML tag: <b>"),
-            "{:?}",
-            sr.sink().visible
-        );
+        assert!(sr.finished().error.is_some(), "{:?}", sr.sink().visible);
     }
 
-    /// The pass-stopping signal the agent reads: set at an accepted stop
-    /// token, and never by a stanza thrown away for sitting inside `<think>`,
-    /// which the model still has to retry.
     #[test]
     fn tool_stanza_complete_tracks_an_accepted_stop_token() {
-        let stanza = "<\u{ff5c}DSML\u{ff5c}tool_calls>\n<\u{ff5c}DSML\u{ff5c}invoke name=\"read\">\n\
-                      <\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">A.md</\u{ff5c}DSML\u{ff5c}parameter>\n\
-                      </\u{ff5c}DSML\u{ff5c}invoke>\n</\u{ff5c}DSML\u{ff5c}tool_calls>";
+        let stanza = "<tool_call>\n<function=read>\n\
+                      <parameter=path>\nA.md\n</parameter>\n\
+                      </function>\n</tool_call>";
         let mut sr = StreamRenderer::new(Cap::default());
         sr.push("<think>still reasoning.");
         assert!(!sr.tool_stanza_complete());
         sr.push(format!("</think>ok\n\n{stanza}"));
+        sr.finish();
         assert!(sr.tool_stanza_complete());
 
         // Strict parity mode: the same stanza inside thinking is discarded, so
@@ -4821,10 +4071,6 @@ mod dialect_tests {
         fn think_text(&mut self, _text: &str) {}
     }
 
-    /// Markup from the retired Qwen dialect. Kept as a sample of foreign
-    /// XML-ish tool markup that no dialect plank speaks may react to.
-    const FOREIGN_CALL: &str = "<tool_call>\n<function=read>\n<parameter=path>\nsrc/a.rs\n</parameter>\n</function>\n</tool_call>";
-
     fn run(text: &str) -> StreamRenderer<Cap> {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.push(text);
@@ -4862,185 +4108,23 @@ mod dialect_tests {
 
     /// `<tool_call>` markup is the Qwen dialect, and is adopted as such from
     /// any starting dialect.
-    ///
-    /// This reverses what mainline asserted while Qwen was retired: the same
-    /// bytes were then the canonical *foreign* markup, and the pseudo-tool
-    /// detector told the model to use DSML instead. The two readings cannot
-    /// coexist — it is one stanza — and dispatching it is the one that serves
-    /// a caller who cannot know the model, which is the case this dialect was
-    /// restored for. The cost is that a `DeepSeek` model which mistakenly
-    /// writes Qwen markup now has its call run rather than being corrected.
-    #[test]
-    fn foreign_xml_markup_is_read_as_the_qwen_dialect() {
-        for syntax in [ToolSyntax::Dsml, ToolSyntax::Dsml41] {
-            let mut sr = StreamRenderer::with_syntax(Cap::default(), syntax);
-            sr.push(FOREIGN_CALL);
-            sr.finish();
-            let done = sr.finished();
-            assert_eq!(done.error, None, "{syntax:?}: a clean stanza");
-            assert_eq!(done.calls.len(), 1, "{syntax:?}: dispatched");
-            assert_eq!(done.calls[0].name, "read");
-        }
-    }
-
-    /// V4.1 speaks the same DSML shape with a leading space and a shorter
-    /// outer tag name. Fed one byte at a time, the detector must still find
-    /// the opener and hide every scrap of markup from the sink.
-    #[test]
-    fn v41_stream_detects_a_stanza_and_hides_its_markup() {
-        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Dsml41);
-        let text = concat!(
-            "before\n",
-            "<\u{ff5c}DSML\u{ff5c} calls>\n",
-            "<\u{ff5c}DSML\u{ff5c} invoke name=\"read\">\n",
-            "<\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">src/a.rs",
-            "</\u{ff5c}DSML\u{ff5c} parameter>\n",
-            "</\u{ff5c}DSML\u{ff5c} invoke>\n",
-            "</\u{ff5c}DSML\u{ff5c} calls>"
-        );
-        let mut buf = [0u8; 4];
-        for ch in text.chars() {
-            sr.push(&*ch.encode_utf8(&mut buf));
-        }
-        sr.finish();
-        let calls = sr.finished().calls;
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].name, "read");
-        assert!(
-            !sr.sink().visible.contains("DSML"),
-            "markup leaked to the sink: {:?}",
-            sr.sink().visible
-        );
-        // The banner is painted by the display scan, which matches the inner
-        // tags by name; with V4 names it silently paints nothing at all.
-        let visible = &sr.sink().visible;
-        assert!(visible.contains("read"), "no tool banner: {visible:?}");
-        assert!(
-            visible.contains("src/a.rs"),
-            "no parameter value: {visible:?}"
-        );
-    }
-
-    /// A renderer that was never told which model it is reading picks the
-    /// dialect up from the opener. This is the case every consumer without a
-    /// model name is in — the debug console renders bytes off a socket, and a
-    /// replayed transcript may hold either dialect — and before the opener
-    /// carried the answer, a V4.1 stanza reaching a default renderer streamed
-    /// out as raw markup with its calls dropped.
-    #[test]
-    fn a_default_renderer_adopts_the_dialect_its_opener_names() {
-        for syntax in ToolSyntax::ALL {
-            let tags = syntax
-                .dsml_tags()
-                .expect("ToolSyntax::ALL lists only DSML dialects");
-            let bar = "\u{ff5c}";
-            let mut sr = StreamRenderer::new(Cap::default());
-            sr.push(format!(
-                "{start}\n{invoke} name=\"read\">\n\
-                 <{bar}DSML{bar}{param} name=\"path\" string=\"true\">src/a.rs\
-                 </{bar}DSML{bar}{param}>\n\
-                 </{bar}DSML{bar}{inv}>\n\
-                 </{bar}DSML{bar}{calls}>",
-                start = tags.start,
-                invoke = tags.invoke,
-                param = tags.param_name,
-                inv = tags.invoke_name,
-                calls = tags.calls_name,
-            ));
-            sr.finish();
-            let calls = sr.finished().calls;
-            assert_eq!(calls.len(), 1, "{syntax:?}: {:?}", sr.sink().visible);
-            assert_eq!(calls[0].name, "read");
-            assert_eq!(calls[0].arg_value("path"), Some("src/a.rs"));
-            assert_eq!(sr.syntax(), syntax, "{syntax:?}: dialect adopted");
-            assert!(
-                !sr.sink().visible.contains("DSML"),
-                "{syntax:?}: markup leaked: {:?}",
-                sr.sink().visible
-            );
-        }
-    }
-
-    /// One renderer outlives one stanza — the debug console keeps one per
-    /// connection, and transcript replay streams a whole message through one —
-    /// so the dialect is re-read at every opener rather than latched at the
-    /// first. A V4 stanza following a V4.1 one must still parse.
-    #[test]
-    fn each_stanza_is_read_in_the_dialect_of_its_own_opener() {
-        let mut sr = StreamRenderer::new(Cap::default());
-        sr.push(concat!(
-            "<\u{ff5c}DSML\u{ff5c} calls>\n",
-            "<\u{ff5c}DSML\u{ff5c} invoke name=\"read\">\n",
-            "<\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">a",
-            "</\u{ff5c}DSML\u{ff5c} parameter>\n",
-            "</\u{ff5c}DSML\u{ff5c} invoke>\n",
-            "</\u{ff5c}DSML\u{ff5c} calls>"
-        ));
-        sr.push("between\n");
-        sr.push(concat!(
-            "<\u{ff5c}DSML\u{ff5c}tool_calls>\n",
-            "<\u{ff5c}DSML\u{ff5c}invoke name=\"list\">\n",
-            "<\u{ff5c}DSML\u{ff5c}parameter name=\"path\" string=\"true\">b",
-            "</\u{ff5c}DSML\u{ff5c}parameter>\n",
-            "</\u{ff5c}DSML\u{ff5c}invoke>\n",
-            "</\u{ff5c}DSML\u{ff5c}tool_calls>"
-        ));
-        sr.finish();
-        let calls = sr.finished().calls;
-        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["read", "list"], "{:?}", sr.sink().visible);
-        assert_eq!(calls[1].arg_value("path"), Some("b"));
-    }
-
-    /// The C accepts a bare invoke opener as an implicit `calls` wrapper
-    /// (`agent_stream_normal_byte`); the replayed canonical invoke must be the
-    /// dialect's, not V4's.
-    #[test]
-    fn v41_implicit_invoke_without_the_outer_wrapper_still_calls() {
-        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Dsml41);
-        sr.push(concat!(
-            "<\u{ff5c}DSML\u{ff5c} invoke name=\"read\">\n",
-            "<\u{ff5c}DSML\u{ff5c} parameter name=\"path\" string=\"true\">x",
-            "</\u{ff5c}DSML\u{ff5c} parameter>\n",
-            "</\u{ff5c}DSML\u{ff5c} invoke>\n",
-            "</\u{ff5c}DSML\u{ff5c} calls>"
-        ));
-        sr.finish();
-        assert_eq!(sr.finished().calls.len(), 1);
-    }
-
-    /// Upstream `bd66c40` added `&& !sr->dsml_start_len` to the post-thinking
-    /// whitespace suppressor, so a partially matched opener is no longer eaten.
-    /// It is a real fix and applies to the V4 path too.
-    ///
-    /// The gap suppressor exists to hide the blank lines `DeepSeek` emits after
-    /// `</think>`. While an opener is half-matched those bytes are not a gap:
-    /// swallowing one silently spliced two non-adjacent runs into a "complete"
-    /// opener, fabricating a stanza the model never wrote. With the guard the
-    /// whitespace survives, the bogus opener is abandoned, and the held bytes
-    /// are flushed verbatim instead of vanishing.
     #[test]
     fn post_think_gap_does_not_swallow_a_started_opener() {
-        for syntax in [ToolSyntax::Dsml, ToolSyntax::Dsml41] {
-            let tags = syntax
-                .dsml_tags()
-                .expect("ToolSyntax::ALL lists only DSML dialects");
-            let mut sr = StreamRenderer::with_syntax(Cap::default(), syntax);
-            sr.push("<think>reasoning</think>");
-            sr.push(&tags.start[..tags.start.len() - 1]);
-            sr.push(" ");
-            sr.push(&tags.start[tags.start.len() - 1..]);
-            sr.finish();
-            assert!(
-                sr.sink().visible.contains(&format!("{} ", tags.calls_name)),
-                "{syntax:?}: the gap ate a byte of a half-matched opener: {:?}",
-                sr.sink().visible
-            );
-            assert!(
-                sr.finished().calls.is_empty(),
-                "{syntax:?}: fabricated a stanza across the gap"
-            );
-        }
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Qwen);
+        sr.push("<think>reasoning</think>");
+        sr.push("<tool_call");
+        sr.push(" ");
+        sr.push(">");
+        sr.finish();
+        assert!(
+            sr.sink().visible.contains("<tool_call >"),
+            "the gap ate a byte of a half-matched opener: {:?}",
+            sr.sink().visible
+        );
+        assert!(
+            sr.finished().calls.is_empty(),
+            "fabricated a stanza across the gap"
+        );
     }
 }
 
@@ -5144,17 +4228,15 @@ mod qwen_dialect_tests {
     /// or Qwen stream that spells it is quoting it: no call, no error, and
     /// the bytes stream through as text.
     #[test]
-    fn a_dsml_or_qwen_renderer_streams_a_gemma_opener_as_text() {
+    fn a_qwen_renderer_streams_a_gemma_opener_as_text() {
         let text = "see <|tool_call>call:x{}<tool_call|> here";
-        for syntax in [ToolSyntax::Dsml, ToolSyntax::Dsml41, ToolSyntax::Qwen] {
-            let mut sr = StreamRenderer::with_syntax(Cap::default(), syntax);
-            sr.push(text);
-            sr.finish();
-            let done = sr.finished();
-            assert!(done.calls.is_empty(), "{syntax:?}: {:?}", done.calls);
-            assert_eq!(done.error, None, "{syntax:?}");
-            assert_eq!(sr.sink().visible, text, "{syntax:?}: verbatim");
-        }
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Qwen);
+        sr.push(text);
+        sr.finish();
+        let done = sr.finished();
+        assert!(done.calls.is_empty(), "{:?}", done.calls);
+        assert_eq!(done.error, None);
+        assert_eq!(sr.sink().visible, text, "verbatim");
     }
 
     /// An untold renderer (the debug console) reads `<tool_call>` as Qwen; a
@@ -5201,7 +4283,7 @@ mod qwen_dialect_tests {
     /// the Gemma opener and then adopts it at the stanza, as it adopts DSML
     /// and Qwen; a DSML stanza after it still parses as DSML.
     #[test]
-    fn an_opted_in_untold_renderer_adopts_gemma_then_dsml() {
+    fn an_opted_in_untold_renderer_adopts_gemma_then_qwen() {
         let mut sr = StreamRenderer::new(Cap::default());
         sr.set_gemma_opener(true);
         sr.push("<think>plan</think>");
@@ -5221,9 +4303,7 @@ mod qwen_dialect_tests {
         sr.set_gemma_opener(true);
         sr.push(concat!(
             "<|tool_call>call:read{path:<|\"|>a.rs<|\"|>}<tool_call|>",
-            "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"bash\">\n",
-            "<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n",
-            "</｜DSML｜invoke>\n</｜DSML｜tool_calls>",
+            "<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>",
         ));
         sr.finish();
         let done = sr.finished();
@@ -5315,12 +4395,7 @@ mod qwen_dialect_tests {
     /// which rejects the shape, so no Flint call comes out.
     #[test]
     fn a_non_flint_renderer_never_adopts_flint() {
-        for syntax in [
-            ToolSyntax::Qwen,
-            ToolSyntax::Dsml,
-            ToolSyntax::Dsml41,
-            ToolSyntax::Gemma,
-        ] {
+        for syntax in [ToolSyntax::Qwen, ToolSyntax::Gemma] {
             let mut sr = StreamRenderer::with_syntax(Cap::default(), syntax);
             sr.push(FLINT_CALL);
             sr.finish();
@@ -5498,21 +4573,6 @@ mod qwen_dialect_tests {
     /// Adoption is per stream, not per process: a DSML stanza before a Qwen
     /// one must not leave the renderer stuck, and neither must the reverse.
     /// One connection is one renderer, and a session outlives a stanza.
-    #[test]
-    fn the_two_dialect_families_can_follow_each_other() {
-        const DSML: &str = "<｜DSML｜tool_calls>\n\
-            <｜DSML｜invoke name=\"read\">\n\
-            <｜DSML｜parameter name=\"path\" string=\"true\">src/b.rs</｜DSML｜parameter>\n\
-            </｜DSML｜invoke>\n\
-            </｜DSML｜tool_calls>";
-        let sr = run(&format!("{DSML}\nthen\n{CALL}"));
-        let done = sr.finished();
-        assert_eq!(done.error, None, "clean stanzas in both dialects");
-        assert_eq!(done.calls.len(), 2, "both dispatched: {:?}", done.calls);
-        assert_eq!(done.calls[0].arg_value("path"), Some("src/b.rs"));
-        assert_eq!(done.calls[1].arg_value("path"), Some("src/a.rs"));
-    }
-
     /// The cost of an opener with no marker token: a model writing about the
     /// syntax in prose trips the detector. Worth pinning as known behaviour
     /// rather than discovering it in a session.

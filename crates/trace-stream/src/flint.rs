@@ -6,9 +6,9 @@
 //! escaping, so a multi-line code body survives verbatim; a value that is
 //! itself JSON (an object, array, number, boolean or null) is typed as
 //! non-string by the Qwen parser's rule. Shares [`ToolCall`]/[`ToolArg`] and
-//! the state enum with [`crate::dsml`], as the Qwen and Gemma parsers do.
+//! the state enum with [`crate::call`], as the Qwen and Gemma parsers do.
 
-use crate::dsml::{DsmlState, ToolArg, ToolCall};
+use crate::call::{ParseState, ToolArg, ToolCall};
 
 pub const START: &[u8] = b"<tool_call>";
 pub const CLOSE: &[u8] = b"</tool_call>";
@@ -25,7 +25,7 @@ pub const VALUE_CLOSE: &[u8] = b"</arg_value>";
 /// byte boundary parses identically to one fed whole.
 #[derive(Debug, Default)]
 pub struct FlintParser {
-    state: DsmlState,
+    state: ParseState,
     raw: Vec<u8>,
     /// Offset in `raw` where the stanza not yet folded into `calls` starts.
     stanza_start: usize,
@@ -65,10 +65,10 @@ impl FlintParser {
         Self::default()
     }
 
-    /// Parser progress. [`DsmlState::ParamValue`] while inside an
+    /// Parser progress. [`ParseState::ParamValue`] while inside an
     /// `<arg_value>`, so a literal `</think>` there stays payload.
     #[must_use]
-    pub fn state(&self) -> DsmlState {
+    pub fn state(&self) -> ParseState {
         self.state
     }
 
@@ -78,7 +78,7 @@ impl FlintParser {
         &self.calls
     }
 
-    /// The error message, once [`DsmlState::Error`] is reached.
+    /// The error message, once [`ParseState::Error`] is reached.
     #[must_use]
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -107,7 +107,7 @@ impl FlintParser {
     /// the renderer holds those bytes back and sampling stays greedy.
     #[must_use]
     pub fn param_close_prefix(&self) -> bool {
-        if self.state != DsmlState::ParamValue {
+        if self.state != ParseState::ParamValue {
             return false;
         }
         let rest = &self.raw[self.stanza_start..];
@@ -137,9 +137,9 @@ impl FlintParser {
     }
 
     /// Feeds streamed bytes. Safe to call a byte at a time; a no-op once
-    /// [`DsmlState::Error`] or the run has finished.
+    /// [`ParseState::Error`] or the run has finished.
     pub fn feed(&mut self, bytes: impl AsRef<[u8]>) {
-        if matches!(self.state, DsmlState::Error) || self.finished {
+        if matches!(self.state, ParseState::Error) || self.finished {
             return;
         }
         self.raw.extend_from_slice(bytes.as_ref());
@@ -149,7 +149,7 @@ impl FlintParser {
     /// Marks the generation finished: a stanza still open at this point can
     /// never complete, so it is reported as an error rather than left waiting.
     pub fn finish(&mut self) {
-        if self.finished || matches!(self.state, DsmlState::Error) {
+        if self.finished || matches!(self.state, ParseState::Error) {
             return;
         }
         self.finished = true;
@@ -162,12 +162,12 @@ impl FlintParser {
             };
             self.fail(msg);
         } else if !self.calls.is_empty() {
-            self.state = DsmlState::Done;
+            self.state = ParseState::Done;
         }
     }
 
     fn fail(&mut self, msg: String) {
-        self.state = DsmlState::Error;
+        self.state = ParseState::Error;
         self.error = Some(msg);
     }
 
@@ -187,7 +187,7 @@ impl FlintParser {
                     // owns that text, not this parser.
                     self.after_call = false;
                     self.finished = true;
-                    self.state = DsmlState::Done;
+                    self.state = ParseState::Done;
                     return;
                 }
                 self.stanza_start += skip;
@@ -197,9 +197,9 @@ impl FlintParser {
             match parse_stanza(&self.raw[self.stanza_start..]) {
                 Stanza::Incomplete(p) => {
                     self.state = if p.value_start.is_some() {
-                        DsmlState::ParamValue
+                        ParseState::ParamValue
                     } else {
-                        DsmlState::Structural
+                        ParseState::Structural
                     };
                     return;
                 }
@@ -211,7 +211,7 @@ impl FlintParser {
                     self.calls.push(call);
                     self.stanza_start += used;
                     self.after_call = true;
-                    self.state = DsmlState::Done;
+                    self.state = ParseState::Done;
                 }
             }
         }
@@ -356,7 +356,7 @@ mod tests {
         let p = parse_all(
             "<tool_call>bash<arg_key>command</arg_key><arg_value>ls -la | head</arg_value><arg_key>timeout</arg_key><arg_value>30</arg_value></tool_call>",
         );
-        assert_eq!(p.state(), DsmlState::Done);
+        assert_eq!(p.state(), ParseState::Done);
         let c = &p.calls()[0];
         assert_eq!(c.name, "bash");
         assert_eq!(c.args[0].name, "command");
@@ -372,7 +372,7 @@ mod tests {
         let p = parse_all(&format!(
             "<tool_call>write<arg_key>path</arg_key><arg_value>a.rs</arg_value><arg_key>content</arg_key><arg_value>{body}</arg_value></tool_call>"
         ));
-        assert_eq!(p.state(), DsmlState::Done);
+        assert_eq!(p.state(), ParseState::Done);
         assert_eq!(p.calls()[0].arg_value("content"), Some(body));
     }
 
@@ -416,7 +416,7 @@ mod tests {
              <arg_key>new</arg_key><arg_value>y</arg_value>\
              <arg_key>path</arg_key><arg_value>/a.rs</arg_value></tool_call>",
         );
-        assert_eq!(p.state(), DsmlState::Done);
+        assert_eq!(p.state(), ParseState::Done);
         let calls = p.calls();
         assert_eq!(calls.len(), 1);
         let names: Vec<&str> = calls[0].args.iter().map(|a| a.name.as_str()).collect();
@@ -445,7 +445,7 @@ mod tests {
             ),
         ] {
             let p = parse_all(s);
-            assert_eq!(p.state(), DsmlState::Error, "{s}");
+            assert_eq!(p.state(), ParseState::Error, "{s}");
             assert!(
                 p.error().unwrap_or_default().contains(why),
                 "{s}: {:?}",
@@ -457,7 +457,7 @@ mod tests {
     #[test]
     fn an_unclosed_stanza_at_finish_is_an_error() {
         let p = parse_all("<tool_call>bash<arg_key>command</arg_key><arg_value>ls");
-        assert_eq!(p.state(), DsmlState::Error);
+        assert_eq!(p.state(), ParseState::Error);
     }
 
     #[test]
@@ -476,13 +476,13 @@ mod tests {
     fn param_close_prefix_tracks_a_partial_close_tag() {
         let mut p = FlintParser::new();
         p.feed("<tool_call>write<arg_key>content</arg_key><arg_value>a < b");
-        assert_eq!(p.state(), DsmlState::ParamValue);
+        assert_eq!(p.state(), ParseState::ParamValue);
         assert!(!p.param_close_prefix(), "plain value text");
         p.feed("</arg_");
         assert!(p.param_close_prefix(), "partial close tag");
         p.feed("value>");
         assert!(!p.param_close_prefix(), "close tag consumed");
-        assert_eq!(p.state(), DsmlState::Structural);
+        assert_eq!(p.state(), ParseState::Structural);
     }
 
     #[test]
@@ -492,7 +492,7 @@ mod tests {
         assert!(p.awaits_another_stanza());
         p.feed("done");
         assert!(!p.awaits_another_stanza());
-        assert_eq!(p.state(), DsmlState::Done);
+        assert_eq!(p.state(), ParseState::Done);
         assert_eq!(p.calls().len(), 1);
     }
 }
