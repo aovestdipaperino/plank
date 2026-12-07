@@ -400,6 +400,51 @@ impl Graph {
         }
         Ok(())
     }
+
+    pub(crate) fn context(&self) -> &Context {
+        &self.ctx
+    }
+
+    pub(crate) fn model(&self) -> &Model {
+        &self.m
+    }
+
+    pub(crate) fn lin_states(&self) -> &[Option<Buffer>] {
+        &self.lin_state
+    }
+
+    pub(crate) fn lin_hists(&self) -> &[Option<Buffer>] {
+        &self.lin_hist
+    }
+
+    pub(crate) fn caches(&self) -> &[Option<LayerCache>] {
+        &self.caches
+    }
+
+    pub(crate) fn ple_hist(&self) -> &Buffer {
+        &self.ple_hist
+    }
+
+    pub(crate) fn ple_prev(&self) -> &[u32] {
+        &self.ple_prev
+    }
+
+    pub(crate) fn ple_prev_mut(&mut self) -> &mut [u32] {
+        &mut self.ple_prev
+    }
+
+    pub(crate) fn pos3(&self) -> &Buffer {
+        &self.pos3
+    }
+
+    pub(crate) const fn mrope_delta(&self) -> i32 {
+        self.mrope_delta
+    }
+
+    pub(crate) fn set_position(&mut self, pos: usize, mrope_delta: i32) {
+        self.pos = pos;
+        self.mrope_delta = mrope_delta;
+    }
 }
 
 fn elapsed_ns(end: Instant, start: Instant) -> u64 {

@@ -6,11 +6,13 @@
 //! [`Context`](super::Context) and library as the V4.1 code. The 89 Qwen4
 //! kernels are vendored unchanged in `metal/qwen4.metal`.
 //!
-//! Milestone 4a builds it up in this order: the bench harness and the
-//! bandwidth probe ([`probe`], [`profile`]); resident weights and the dense
-//! matvecs; the hyper-connection mix and PLE; Gated `DeltaNet`; attention
-//! with the QSA indexer; the `MoE` and the GPU argmax; the one-batch decode
-//! graph; the `MetalStepper` that runs M3's session on the GPU.
+//! Milestone 4a implements the complete single-batch Metal decode stack:
+//! the bench harness and bandwidth probe ([`probe`], [`profile`]); resident
+//! weights with all 256 experts ([`weights`]) and dense matvecs ([`dense`]);
+//! hyper-connection mix/combine ([`hc`]) and PLE ([`ple`]); Gated `DeltaNet`
+//! ([`gdn`]); gated GQA attention with the QSA block indexer ([`attn`],
+//! [`cache`]); `MoE` and GPU argmax ([`moe`]); the one-batch decode graph
+//! ([`graph`]); and [`stepper::MetalStepper`] so M3's session runs on the GPU.
 //!
 //! Steering (milestone 8) is not implemented, but the shape it needs is
 //! kept: the graph's per-layer loop will have one named point after the
@@ -32,6 +34,7 @@ pub mod moe;
 pub mod ple;
 pub mod probe;
 pub mod profile;
+pub mod stepper;
 pub mod weights;
 
 use crate::Result;

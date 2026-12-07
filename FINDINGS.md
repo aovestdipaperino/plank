@@ -4628,3 +4628,64 @@ their commands, beside the two long ones; `--ignored` runs all seven in
 1,961 s in release. The default gate (`cargo test -p ds4-engine`, debug)
 now takes 3 min 14 s, of which `qwen4_session_parity` is 29 s and M2's
 `qwen4_logits_parity` 158 s.
+
+## Qwen4 Metal decode (milestone 4a): kernel selection, resident weights, parity and first decode speed
+
+**The C's decode kernel selection on Apple M5 Max (`T <= 2`).** Decode fusions
+(`ds4_gpu_qwen4_decode_fusions_enabled`) default off on M5 (enabled only on M3
+Ultra). `gdn_front` (1024 threads on M5, 256 elsewhere) and `multi_gemv` (4
+outputs for attention k/v/idx_q/idx_k, 1 output for BF16 projections) are on at
+`T <= 2`. Dense `Q8_0` decode uses `kernel_mul_mv_q8_0_f32` (`nsg = 8` for
+`output`'s 248,320 rows, `4` otherwise) at `T = 1` and `mul_mv_ext` (`nsg = 2`,
+`nxpsg = 16/8/4`, `r1ptg = 2`) at `T = 2`, not MPP. On M5, hyper-connection
+mix selects `kernel_qwen4_hc_gate_mix_*_pf` (register-prefetched F16);
+attention selects `kernel_qwen4_idx_score_vec`, `kernel_qwen4_idx_select_pre`
+when `n_blocks > 8 * top_k` (first triggered at `pos = 16387`, 4097 blocks, not
+8191), and `kernel_qwen4_attn_merge_wide_npt8`; `MoE` selects
+`kernel_qwen4_moe_mid_q4k_nr1` (`nr = 1, nsg = 4`) for `Q4_K`, and specialises
+`kernel_qwen4_moe_mid`/`kernel_qwen4_moe_down` with `MTLDataTypeUInt` function
+constants `901..=904` (`nr = 1, nsg = 2`) for `Q8_0`. Kernels declaring
+optional `function_constant`s (`is_function_constant_defined`) fail Metal
+pipeline validation if built via `newFunctionWithName:` without
+`constantValues:`, so `metal::Context::pipeline` now always passes an
+`MTLFunctionConstantValues` (empty when unspecialised).
+
+**Resident weights and all-experts layout.** All 256 routed experts of every
+trunk layer stay resident on the GPU (one shared buffer per tensor, read via
+8-thread `pread` without a host-RAM copy; no slot cache, LRU, or host routing).
+Measured resident totals match independent GGUF header sums byte for byte:
+`20,981,125,632` bytes (`19.54 GiB`) for `Q4K` and `37,087,252,992` bytes
+(`34.54 GiB`) for `Q8_0`, well within the M5 Max's `107.5 GiB` recommended max
+working set (even with the 6.4 GiB 262K f16 K/V cache and scratch). `Weights::load`
+refuses with `Error::Unsupported` before reading when `resident + extra` exceeds
+the working set. Metal's `gdn_scan*` stores each GDN head state as `[Hv][Dv][Dk]`
+whereas the CPU stores `[Hv][Dk][Dv]`, so `MetalStepper` transposes per-head
+states on `write_body` and `read_body` so snapshots round-trip cleanly across
+CPU and Metal backends.
+
+**Measured bandwidth, ceiling and first decode speed (M5 Max).** The 4 GiB
+Metal blit probe (`Batch::copy`; `kernel_cpy_f32_f32` is ALU-bound at 100.7
+GB/s by 64-bit integer divisions) measured **552.2 GB/s** (`548.8 GB/s` during
+the decode bench). From the Q4K tensor table, one decode token reads
+`3,607,532,032` B (`3.608 GB`, ceiling **153.1 tok/s**) at 2K and
+`3,784,540,672` B (`3.785 GB`, ceiling **145.9 tok/s**, within 5.1% of the
+spec's 3.6 GB prior) at 32K. First untuned `--decode` benchmark on Q4K at
+`ctx = 2048` (128 greedy tokens, 5 runs, untimed T=1 prefill, flush after layer
+2): **77.36 tok/s median**, **81.96 tok/s p90** (`50.9%` of the 152.1 tok/s
+ceiling, `86.2%` of the C Metal baseline's `89.71 tok/s`; 32K decode bench and
+tuning to the M4b gates wait for M4b batched prefill).
+
+**End-to-end parity against the C Metal oracle and the CPU session.** Against
+`fixtures/qwen4/metal_c.json` (`refs/ds4` `68ba9aa5`, Metal build,
+`tensor_api: true`), all 5 decode cases are **100.0% bit-identical** on both
+full-vocab FNV-1a hashes and all top-64 logits: Q4K `chat` (52/52), `eos`
+(15/15), `code` (47/47), `edges` (15/15) and Q8 `chat` (52/52), `worst_diff = 0`.
+Against the Rust CPU f16 session (`Session<CpuStepper>`), all four Q4K short
+cases stay well within the C's end-to-end bound (`2e-3 + 1e-4 * |c|`) with 0
+argmax mismatches: worst ratio `0.2795` (`chat`, `8.478e-4`; C's own
+`c_gpu_vs_cpu` `3.117e-1`), `0.1876` (`eos`, `5.989e-4`), `0.1490` (`code`,
+`4.616e-4`), and `0.2430` (`edges`, `7.019e-4`). `MetalStepper` checkpoints
+occupy `66,158,604` bytes (identical to `CpuStepper`), truncate/replay and
+restore-then-step are bit-identical on Metal, and cross-backend CPU/Metal
+snapshots preserve all 10 attention layers' f16 K/V caches bit for bit with
+next-6-step worst ratios `0.1056` (CPU to Metal) and `0.1753` (Metal to CPU).

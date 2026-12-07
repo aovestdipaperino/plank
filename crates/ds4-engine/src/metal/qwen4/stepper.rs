@@ -1,0 +1,383 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! [`MetalStepper`]: the Metal backend for M3's [`Session`](crate::qwen4::session::Session),
+//! driving [`Graph`] so checkpoints, truncation by replay, greedy stepping, and
+//! cross-backend snapshots work on the GPU.
+//!
+//! Steering note (M8): when directional steering is added, the active steering
+//! variant (vector id + attention/FFN scales) will be carried alongside the
+//! graph configuration here and will enter both the session's KV cache key and
+//! the snapshot signature beside the model identity so a steered snapshot never
+//! restores into an unsteered session (or vice versa).
+
+use super::gdn;
+use super::graph::{Graph, Out};
+use super::{LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_VOCAB};
+use crate::metal::Buffer;
+use crate::qwen4::payload;
+use crate::qwen4::session::Stepper;
+use crate::qwen4::state::KvF16;
+use crate::{Error, Result};
+
+/// A recurrent checkpoint held in GPU buffers: blit copies of every GDN state
+/// and conv history and the PLE history, plus `ple_prev`, `mrope_delta`, and
+/// `depth`.
+#[derive(Debug)]
+pub struct MetalCkpt {
+    depth: usize,
+    lin_state: Vec<Option<Buffer>>,
+    lin_hist: Vec<Option<Buffer>>,
+    ple_hist: Buffer,
+    ple_prev: Vec<u32>,
+    mrope_delta: i32,
+}
+
+/// Validated, decoded snapshot body ready to upload into [`Graph`].
+#[derive(Debug)]
+pub struct HostImage {
+    rows: usize,
+    /// Per trunk layer: GPU-layout `[Hv][Dv][Dk]` GDN state (`None` on attention layers).
+    lin_state: Vec<Option<Vec<f32>>>,
+    /// Per trunk layer: GDN conv history (`None` on attention layers).
+    lin_hist: Vec<Option<Vec<f32>>>,
+    /// Per trunk layer: f16 K/V and indexer caches (`None` on GDN layers).
+    kv: Vec<Option<KvF16>>,
+    ple_hist: Vec<f32>,
+    ple_prev: Vec<u32>,
+    mrope_delta: i32,
+    pos3: Vec<i32>,
+}
+
+/// The Metal backend for M3's [`Session`](crate::qwen4::session::Session).
+#[derive(Debug)]
+pub struct MetalStepper {
+    g: Graph,
+}
+
+impl MetalStepper {
+    /// Wraps an allocated [`Graph`].
+    #[must_use]
+    pub const fn new(g: Graph) -> Self {
+        Self { g }
+    }
+
+    /// Underlying [`Graph`], for diagnostics and tests.
+    #[must_use]
+    pub const fn graph(&self) -> &Graph {
+        &self.g
+    }
+
+    /// Downloads rows `0..n` of attention layer `il`'s GPU cache as [`KvF16`].
+    ///
+    /// # Panics
+    /// If `il` is not an attention layer or `n` exceeds `cap()`.
+    #[must_use]
+    pub fn download_kv(&self, il: usize, n: usize) -> KvF16 {
+        self.g.caches()[il]
+            .as_ref()
+            .expect("not an attention layer")
+            .download(n)
+    }
+}
+
+impl Stepper for MetalStepper {
+    type Ckpt = MetalCkpt;
+    type Image = HostImage;
+
+    fn len(&self) -> usize {
+        self.g.pos()
+    }
+
+    fn cap(&self) -> usize {
+        self.g.ctx_cap()
+    }
+
+    /// Runs `toks` at `len()`. In M4a every span runs as T = 1 forwards (M4b
+    /// replaces multi-token spans with batched prefill chunks).
+    fn forward(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
+        if self.g.pos() + toks.len() > self.g.ctx_cap() {
+            return Err(Error::Format(format!(
+                "qwen4 metal: {} tokens past the {} the graph holds",
+                self.g.pos() + toks.len(),
+                self.g.ctx_cap()
+            )));
+        }
+        let mut logits = None;
+        for (i, &tok) in toks.iter().enumerate() {
+            if want_logits && i + 1 == toks.len() {
+                let mut row = vec![0.0f32; N_VOCAB];
+                self.g.forward(&[tok], Out::Last(&mut row))?;
+                logits = Some(row);
+            } else {
+                self.g.forward(&[tok], Out::None)?;
+            }
+        }
+        Ok(logits)
+    }
+
+    fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
+        let mut next = 0u32;
+        self.g.forward(&[tok], Out::Argmax(&mut next))?;
+        Ok(next)
+    }
+
+    fn save_ckpt(&self) -> Result<MetalCkpt> {
+        let ctx = self.g.context();
+        let mut lin_state = Vec::with_capacity(self.g.lin_states().len());
+        let mut lin_hist = Vec::with_capacity(self.g.lin_hists().len());
+        for buf in self.g.lin_states() {
+            lin_state.push(match buf {
+                Some(b) => Some(ctx.buffer(b.len())?),
+                None => None,
+            });
+        }
+        for buf in self.g.lin_hists() {
+            lin_hist.push(match buf {
+                Some(b) => Some(ctx.buffer(b.len())?),
+                None => None,
+            });
+        }
+        let ple_hist = ctx.buffer(self.g.ple_hist().len())?;
+
+        let mut batch = ctx.batch()?;
+        for (dst, src) in lin_state.iter().zip(self.g.lin_states()) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                batch.copy(d.all(), s.all())?;
+            }
+        }
+        for (dst, src) in lin_hist.iter().zip(self.g.lin_hists()) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                batch.copy(d.all(), s.all())?;
+            }
+        }
+        batch.copy(ple_hist.all(), self.g.ple_hist().all())?;
+        batch.finish()?;
+
+        Ok(MetalCkpt {
+            depth: self.g.pos(),
+            lin_state,
+            lin_hist,
+            ple_hist,
+            ple_prev: self.g.ple_prev().to_vec(),
+            mrope_delta: self.g.mrope_delta(),
+        })
+    }
+
+    /// Restores the recurrent GPU buffers via blits and sets `pos` back to
+    /// `c.depth`. K/V rows past the restored depth are left in place and never
+    /// read: causal attention reads rows below `pos` only, and `idx_block_key`
+    /// rebuilds block keys for every block a replay completes
+    /// (`qwen4_graph_attention_tail`, `ds4.c` ~59642).
+    fn restore_ckpt(&mut self, c: &MetalCkpt) -> Result<()> {
+        if c.depth > self.g.pos() {
+            return Err(Error::Format(format!(
+                "qwen4 metal: checkpoint at {} is past the state's {} tokens",
+                c.depth,
+                self.g.pos()
+            )));
+        }
+        let mut batch = self.g.context().batch()?;
+        for (dst, src) in self.g.lin_states().iter().zip(&c.lin_state) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                batch.copy(d.all(), s.all())?;
+            }
+        }
+        for (dst, src) in self.g.lin_hists().iter().zip(&c.lin_hist) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                batch.copy(d.all(), s.all())?;
+            }
+        }
+        batch.copy(self.g.ple_hist().all(), c.ple_hist.all())?;
+        batch.finish()?;
+
+        self.g.ple_prev_mut().copy_from_slice(&c.ple_prev);
+        self.g.set_position(c.depth, c.mrope_delta);
+        Ok(())
+    }
+
+    fn ckpt_depth(c: &MetalCkpt) -> usize {
+        c.depth
+    }
+
+    fn ckpt_bytes(&self) -> usize {
+        let gdn_bytes: usize = self
+            .g
+            .lin_states()
+            .iter()
+            .flatten()
+            .map(Buffer::len)
+            .chain(self.g.lin_hists().iter().flatten().map(Buffer::len))
+            .sum();
+        gdn_bytes + self.g.ple_hist().len() + self.g.ple_prev().len() * 4 + size_of::<i32>()
+    }
+
+    fn reset(&mut self) {
+        self.g.reset();
+    }
+
+    fn body_bytes(&self, rows: usize) -> usize {
+        payload::body_bytes(rows)
+    }
+
+    /// Downloads the GPU state in the C payload order, transposing each GDN
+    /// state from GPU `[Hv][Dv][Dk]` to CPU `[Hv][Dk][Dv]` so snapshots are
+    /// interchangeable between [`CpuStepper`](crate::qwen4::session::CpuStepper)
+    /// and [`MetalStepper`].
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
+        let cfg = self.g.model().config();
+        let rows = self.g.pos();
+        let state_len = LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM;
+        let hist_len = (LIN_CONV - 1) * LIN_CONV_DIM;
+
+        payload::put_u32(out, 0); // mtp_rows
+        for il in 0..cfg.n_layer {
+            if cfg.is_nextn(il) {
+                continue;
+            }
+            if cfg.is_linear(il) {
+                let st_buf = self.g.lin_states()[il]
+                    .as_ref()
+                    .ok_or_else(|| Error::Format(format!("missing GDN state layer {il}")))?;
+                let hi_buf = self.g.lin_hists()[il]
+                    .as_ref()
+                    .ok_or_else(|| Error::Format(format!("missing GDN hist layer {il}")))?;
+                let gpu_s = st_buf.read_f32(0, state_len);
+                let cpu_s = gdn::transpose_state(&gpu_s, LIN_V_HEADS, LIN_HEAD_DIM);
+                payload::put_f32s(out, &cpu_s);
+                let hist = hi_buf.read_f32(0, hist_len);
+                payload::put_f32s(out, &hist);
+            } else {
+                let cache = self.g.caches()[il]
+                    .as_ref()
+                    .ok_or_else(|| Error::Format(format!("missing attention cache layer {il}")))?;
+                let kv = cache.download(rows);
+                payload::put_u16s(out, &kv.k);
+                payload::put_u16s(out, &kv.v);
+                payload::put_f32s(out, &kv.idx_k);
+                payload::put_u16s(out, &kv.block_k);
+            }
+        }
+        let ple_f32s = self.g.ple_hist().len() / 4;
+        payload::put_f32s(out, &self.g.ple_hist().read_f32(0, ple_f32s));
+        for i in 0..payload::PLE_PREV_WORDS {
+            payload::put_u32(
+                out,
+                self.g.ple_prev().get(i).copied().unwrap_or(cfg.ple_eos),
+            );
+        }
+        payload::put_u32(out, self.g.mrope_delta().cast_unsigned());
+        if rows > 0 {
+            let pos_words = self.g.pos3().read_i32(0, rows * 4);
+            for w in pos_words {
+                payload::put_u32(out, w.cast_unsigned());
+            }
+        }
+        Ok(())
+    }
+
+    fn read_body(&self, rows: usize, body: &[u8]) -> Result<HostImage> {
+        if body.len() != payload::body_bytes(rows) {
+            return Err(Error::Format("qwen4 snapshot: body length".into()));
+        }
+        let cfg = self.g.model().config();
+        let n_trunk = cfg.n_trunk();
+        let state_len = LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM;
+        let hist_len = (LIN_CONV - 1) * LIN_CONV_DIM;
+        let kv_row = cfg.n_head_kv * cfg.head_dim;
+
+        let mut r = payload::Reader::new(body);
+        if r.u32()? != 0 {
+            return Err(Error::Format(
+                "qwen4 snapshot: MTP rows are not supported".into(),
+            ));
+        }
+
+        let mut lin_state = Vec::with_capacity(n_trunk);
+        let mut lin_hist = Vec::with_capacity(n_trunk);
+        let mut kv = Vec::with_capacity(n_trunk);
+        for il in 0..cfg.n_layer {
+            if cfg.is_nextn(il) {
+                continue;
+            }
+            if cfg.is_linear(il) {
+                let cpu_s = r.f32s(state_len)?;
+                let gpu_s = gdn::transpose_state(&cpu_s, LIN_V_HEADS, LIN_HEAD_DIM);
+                let hist = r.f32s(hist_len)?;
+                lin_state.push(Some(gpu_s));
+                lin_hist.push(Some(hist));
+                kv.push(None);
+            } else {
+                let k = r.u16s(rows * kv_row)?;
+                let v = r.u16s(rows * kv_row)?;
+                let idx_k = r.f32s(rows * cfg.idx_head_dim)?;
+                let block_k = r.u16s(rows / 4 * cfg.idx_head_dim)?;
+                lin_state.push(None);
+                lin_hist.push(None);
+                kv.push(Some(KvF16 {
+                    k,
+                    v,
+                    idx_k,
+                    block_k,
+                }));
+            }
+        }
+        let ple_hist = r.f32s(self.g.ple_hist().len() / 4)?;
+        let n_prev = self.g.ple_prev().len();
+        let mut ple_prev = vec![cfg.ple_eos; n_prev];
+        for i in 0..payload::PLE_PREV_WORDS {
+            let t = r.u32()?;
+            if t >= payload::N_VOCAB {
+                return Err(Error::Format(
+                    "qwen4 snapshot: n-gram history outside the vocabulary".into(),
+                ));
+            }
+            if let Some(slot) = ple_prev.get_mut(i) {
+                *slot = t;
+            }
+        }
+        let mrope_delta = r.u32()?.cast_signed();
+        let mut pos3 = Vec::with_capacity(rows * 4);
+        for _ in 0..rows {
+            for _ in 0..4 {
+                pos3.push(r.u32()?.cast_signed());
+            }
+        }
+        debug_assert_eq!(r.remaining(), 0);
+
+        Ok(HostImage {
+            rows,
+            lin_state,
+            lin_hist,
+            kv,
+            ple_hist,
+            ple_prev,
+            mrope_delta,
+            pos3,
+        })
+    }
+
+    fn install(&mut self, img: HostImage) {
+        for (dst, src) in self.g.lin_states().iter().zip(&img.lin_state) {
+            if let (Some(buf), Some(vals)) = (dst, src) {
+                buf.write_f32(0, vals);
+            }
+        }
+        for (dst, src) in self.g.lin_hists().iter().zip(&img.lin_hist) {
+            if let (Some(buf), Some(vals)) = (dst, src) {
+                buf.write_f32(0, vals);
+            }
+        }
+        for (dst, src) in self.g.caches().iter().zip(&img.kv) {
+            if let (Some(cache), Some(kv)) = (dst, src) {
+                cache.upload(kv);
+            }
+        }
+        self.g.ple_hist().write_f32(0, &img.ple_hist);
+        self.g.ple_prev_mut().copy_from_slice(&img.ple_prev);
+        if !img.pos3.is_empty() {
+            self.g.pos3().write_i32(0, &img.pos3);
+        }
+        self.g.set_position(img.rows, img.mrope_delta);
+    }
+}
