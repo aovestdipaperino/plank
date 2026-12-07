@@ -614,6 +614,10 @@ mod tests {
             ModelFamily::Qwen
         );
         assert_eq!(
+            ModelFamily::from(ToolSyntax::for_model_name("Qwen4 35B A3B")),
+            ModelFamily::Qwen
+        );
+        assert_eq!(
             ModelFamily::from(ToolSyntax::for_model_name("DeepSeek V4 Flash")),
             ModelFamily::Ds4
         );

@@ -858,6 +858,8 @@ fn selection_family(
         plank::gguf::ModelFamily::Flint
     } else if sel.family.as_deref() == Some("inkling") {
         plank::gguf::ModelFamily::Inkling
+    } else if sel.family.as_deref() == Some("qwen4") {
+        plank::gguf::ModelFamily::Qwen
     } else if sel.family.as_deref() == Some("ds41") {
         plank::gguf::ModelFamily::Ds41
     } else {
@@ -1436,20 +1438,30 @@ fn make_fake_engine(cfg: &AgentConfig) -> Box<dyn Engine> {
 /// the model to the C engine (or the echo stub).
 fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     // The native families first, in both cfgs: none of the DeepSeek-sized
-    // gates below apply to Gemma, Flint or Inkling.
-    #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+    // gates below apply to Gemma, Flint, Inkling or Qwen4.
+    #[cfg(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "qwen4"
+    ))]
     if let Some(native) = route_native(cfg) {
         return Some(native);
     }
     // With no native engine built there is no `route_native`; an Inkling file
     // must still never reach the C engine, which exits on a file it cannot
     // load.
-    #[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
+    #[cfg(not(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "qwen4"
+    )))]
     if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
         return Some(Err(refusal));
     }
-    // The pure-Rust DeepSeek engine: V4.1 opens, every other DeepSeek, Qwen
-    // or GLM model is refused here.
+    // The pure-Rust DeepSeek engine: V4.1 opens, every other DeepSeek or GLM
+    // model is refused here.
     #[cfg(feature = "ds4-rust")]
     if let Some(rust) = route_ds4_rust(cfg) {
         return Some(rust);
@@ -1481,14 +1493,14 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
 
 /// Why the pure-Rust ds4 engine cannot run a model of `family`, or `None`
-/// for `DeepSeek` V4.1, the one family it runs. V4 Flash/Pro, Qwen and GLM
-/// ran on the C engine, which plank no longer builds.
+/// for `DeepSeek` V4.1, the one family it runs. V4 Flash/Pro and GLM ran on
+/// the C engine, which plank no longer builds.
 #[cfg(feature = "ds4-rust")]
 fn ds4_rust_refusal(family: plank::gguf::ModelFamily, model: &std::path::Path) -> Option<String> {
     (family != plank::gguf::ModelFamily::Ds41).then(|| {
         format!(
             "{}: not supported by the Rust engine (it runs DeepSeek V4.1 only; \
-             DeepSeek V4 Flash/Pro, Qwen and GLM ran on the removed C engine)",
+             DeepSeek V4 Flash/Pro and GLM ran on the removed C engine)",
             model.display()
         )
     })
@@ -1538,11 +1550,16 @@ fn route_ds4_rust(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     )
 }
 
-/// Opens the model on its native Rust engine when it is a Gemma, Flint or
-/// Inkling model, `None` when it is none of them. Decided ahead of every
-/// DeepSeek-sized gate in [`make_local_engine`] (the RAM floor and the
+/// Opens the model on its native Rust engine when it is a Gemma, Flint,
+/// Inkling or Qwen4 model, `None` when it is none of them. Decided ahead of
+/// every DeepSeek-sized gate in [`make_local_engine`] (the RAM floor and the
 /// single-instance model lock).
-#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+#[cfg(any(
+    feature = "gemma",
+    feature = "flint",
+    feature = "inkling",
+    feature = "qwen4"
+))]
 fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     #[cfg(all(feature = "inkling", target_os = "macos"))]
     let inkling = make_inkling_engine;
@@ -1559,7 +1576,12 @@ fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
 /// [`route_native`] with the Inkling loader injected: the macOS arm calls
 /// it (elsewhere the arm is a runtime error and it is never called), so a
 /// test takes that arm without downloading or opening anything.
-#[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+#[cfg(any(
+    feature = "gemma",
+    feature = "flint",
+    feature = "inkling",
+    feature = "qwen4"
+))]
 fn route_native_with(
     cfg: &AgentConfig,
     inkling: impl FnOnce(
@@ -1587,9 +1609,30 @@ fn route_native_with(
         }
         #[cfg(not(feature = "inkling"))]
         plank::gguf::ModelFamily::Inkling => Some(Err(INKLING_NOT_BUILT.to_string())),
+        #[cfg(feature = "qwen4")]
+        plank::gguf::ModelFamily::Qwen => Some(make_qwen4_engine(cfg, sel, model)),
+        #[cfg(not(feature = "qwen4"))]
+        plank::gguf::ModelFamily::Qwen => Some(Err(QWEN4_NOT_BUILT.to_string())),
         _ => None,
     }
 }
+
+/// Loads a Qwen4 model on [`plank::qwen4engine::Qwen4Engine`].
+///
+/// # Errors
+/// As [`make_native_engine`].
+#[cfg(feature = "qwen4")]
+fn make_qwen4_engine(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: std::path::PathBuf,
+) -> Result<LocalEngine, String> {
+    make_native_engine::<plank::qwen4engine::Qwen4Family>(cfg, sel, model)
+}
+
+/// What a build without the `qwen4` feature says to a Qwen4 model.
+#[cfg(not(feature = "qwen4"))]
+const QWEN4_NOT_BUILT: &str = "this build has no Qwen4 engine; rebuild with the qwen4 feature";
 
 /// Loads a Gemma 4 model on [`plank::gemmaengine::GemmaEngine`].
 ///
@@ -1695,7 +1738,12 @@ const INKLING_NOT_BUILT: &str =
 
 /// [`INKLING_NOT_BUILT`] when the selection is an Inkling model, on a build
 /// with no native engine at all (so no `route_native`).
-#[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
+#[cfg(not(any(
+    feature = "gemma",
+    feature = "flint",
+    feature = "inkling",
+    feature = "qwen4"
+)))]
 fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
     let model = cfg.model_path.as_ref()?;
     let sel = cfg.selection.as_ref()?;
@@ -1718,7 +1766,8 @@ fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
 #[cfg(any(
     feature = "gemma",
     feature = "flint",
-    all(feature = "inkling", target_os = "macos")
+    all(feature = "inkling", target_os = "macos"),
+    feature = "qwen4"
 ))]
 fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     cfg: &AgentConfig,
@@ -2346,7 +2395,12 @@ mod tests {
     /// the download, which the injected loader proves is never reached), and
     /// is a runtime error everywhere else. Every call made here is pure, so
     /// the test never reads or writes the real `~/.plank`.
-    #[cfg(any(feature = "gemma", feature = "flint", feature = "inkling"))]
+    #[cfg(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "qwen4"
+    ))]
     #[test]
     fn route_native_takes_every_inkling_selection() {
         let absent = std::env::temp_dir().join(format!(
@@ -2383,7 +2437,12 @@ mod tests {
 
     /// With no native engine built there is no `route_native`, and an
     /// Inkling model is still refused ahead of the C engine.
-    #[cfg(not(any(feature = "gemma", feature = "flint", feature = "inkling")))]
+    #[cfg(not(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "qwen4"
+    )))]
     #[test]
     fn a_build_without_native_engines_refuses_an_inkling_model() {
         let absent = std::env::temp_dir().join(format!(
@@ -2397,6 +2456,51 @@ mod tests {
         );
         let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
         assert_eq!(refuse_unbuilt_inkling(&ds4), None);
+    }
+
+    #[test]
+    fn selection_family_maps_qwen4_hint_to_qwen() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-qwen4-hint-{}-absent.gguf",
+            std::process::id()
+        ));
+        let sel = inkling_test_selection(&absent, Some("qwen4"));
+        let family = selection_family(&sel, &absent);
+        assert_eq!(family, plank::gguf::ModelFamily::Qwen);
+        assert_eq!(plank::session::family_ext(family), ".qwn.kv");
+    }
+
+    #[cfg(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "qwen4"
+    ))]
+    #[test]
+    fn route_native_claims_qwen_before_ds4_rust() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-qwen4-route-{}-absent.gguf",
+            std::process::id()
+        ));
+        let mut sel = inkling_test_selection(&absent, Some("qwen4"));
+        // Unmanaged path so `ensure_model` fails fast without downloading.
+        sel.managed_main = false;
+        let cfg = inkling_test_config(sel, Some(plank::config::Backend::Cpu));
+        let Some(Err(err)) = route_native(&cfg) else {
+            panic!("route_native must claim ModelFamily::Qwen");
+        };
+        assert!(
+            !err.contains("removed C engine"),
+            "Qwen must not fall through to ds4_rust_refusal: {err}"
+        );
+        #[cfg(feature = "ds4-rust")]
+        {
+            let msg = ds4_rust_refusal(plank::gguf::ModelFamily::Ds4, &absent).unwrap();
+            assert!(
+                !msg.contains("Qwen"),
+                "ds4_rust_refusal still mentions Qwen: {msg}"
+            );
+        }
     }
 
     #[test]
