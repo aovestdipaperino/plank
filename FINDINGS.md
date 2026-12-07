@@ -5032,6 +5032,16 @@ cannot route. 8.0 carries the entries compiled in, so it needs no fetch; bump
 the version only once no 7.x install should see the change (or once the
 entries are harmless to it).
 
+Two more reasons surfaced when the bump was reconsidered after the release.
+A fetched catalog *replaces* the compiled-in one rather than merging with it,
+and 8.0's `engines.json` no longer lists `ds4vision` or `ds41`, so a 3 would
+take the DeepSeek engines out of every 7.x user's menu, the only build that
+can still run them. And 7.0.x routes any family other than `gemma` as ds4, so
+it would offer the 63 GB `qwen4fast` download to a C engine that cannot open
+it (7.1.x at least dims it as "needs a newer plank"). The bump has to wait
+until 7.x has aged out, or until a 3 can keep the ds4 entries for the old
+clients.
+
 The original plan was to bump `engines.json` to `"version": 3`, set
 `"default": "qwen4fast"`, and add these two entries:
 
