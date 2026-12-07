@@ -4909,3 +4909,69 @@ transcripts unchanged.
       ~3.6 ms/tok gap vs greedy is the 1 MB GPU-to-CPU logits readback in
       `Out::Last` plus `Session::step`'s logits clone (GPU-side sampling or a
       reusable logits buffer is a follow-up optimization if needed).
+
+## Qwen4 directional steering (milestone 8)
+
+Directional steering for Qwen4-35B-A3B (`qwen4exp`) is implemented in
+`crates/ds4-engine` on both CPU and Metal and wired back into plank gated on
+`Engine::supports_steering()`.
+
+- **Exact C math and hook points (`ds4.c:1040, 43665-43685, 59209-59251, 59991-60024`):**
+  - Vector file: raw little-endian `f32` matrix `[n_trunk, n_embd] = [40, 2048]`
+    (81,920 floats, 327,680 bytes; MTP layer 40 excluded). Loaded verbatim with
+    no normalization or clamping; scales `attn_scale` and `ffn_scale` must be
+    finite in `-100.0..=100.0`.
+  - Projection: for each contiguous 2,048-wide row `xr`,
+    `dot = sum(xr[i] * dir[i])`, `xr[i] -= (scale * dot) * dir[i]` in-place.
+    Positive scale removes the direction; negative scale amplifies it.
+  - Hook 1 (post-mixer, `attn_scale`): after GDN or full attention on `blk`
+    (`[T, 2048]`), before `hc::combine` / `hc::combine_norm_mix`, across all 40
+    trunk layers.
+  - Hook 2 (post-FFN/MoE, `ffn_scale`): after `moe_reduce` / `hc::combine` on
+    the active residual `cur_r` (`[T * 4, 2048]`, all 4 hyper-connection streams
+    independently, honoring `r_alt` ping-pong under `PLANK_QWEN4_DECODE_FUSIONS=1`).
+- **Vendored Metal kernel and C Metal oracle:**
+  - `kernel_dsv4_directional_steering_project_f32` was already vendored in
+    `crates/ds4-engine/metal/dsv4_misc.metal` (no `.metal` files edited);
+    `Graph::encode_steering_project` dispatches it inside the existing
+    one-encoder `Batch` (256 threads/TG, `rows` threadgroups, 20-byte
+    `DirectionalSteeringProjectArgs`).
+  - `qwen4_ref_layer` (the C CPU reference) does not implement steering; in the
+    C oracle, Qwen4 steering exists only in the Metal GPU graph. The fixture
+    `crates/ds4-engine/tests/fixtures/qwen4/steering_metal_c.json` was recorded
+    from `ds4-68ba9aa5-metal` using a deterministic synthetic `[40, 2048]`
+    vector (`seed = 0x5157345354454552`, `sha1_12 = c0a3842d25b6`) across
+    `unsteered`, `ffn_only` `(0, 2)`, `attn_only` `(1, 0)`, and `both`
+    `(0.5, 1.5)` for both `T=16` prefill and `T=1` decode.
+  - Parity on Q4K: Rust Metal vs C Metal is bit-exact (`worst_diff = 0.000e0`,
+    `ratio = 0.0000`) on all 4 cases in prefill, decode, and decode with
+    `PLANK_QWEN4_DECODE_FUSIONS=1`. Rust CPU vs Rust Metal on `both` agrees
+    within `3.262e-4` (`ratio = 0.0983` of `2e-3 + 1e-4 * |c|`, identical
+    argmax `23`). CPU zero-scale `(0.0, 0.0)` is bit-exact to unsteered CPU.
+- **Snapshot trailer v2 and KV tier keying:**
+  - `crates/ds4-engine/src/qwen4/payload.rs` writes trailer v2 carrying the
+    UTF-8 steering variant (`"steer:<sha1_12>:ffn=<f>:attn=<a>"`, empty when
+    inactive) while keeping legacy v1 trailers backward-compatible.
+    `Session::restore` refuses mismatched variants before mutating state.
+  - `kvtier::system_fingerprint` fills the previously reserved empty variant
+    slot with `Engine::kv_variant()` (unchanged keys when empty).
+  - Under `--dir-steering-from user` (the default), `Qwen4Session` returns an
+    empty `kv_variant()` and `NativeEngine` holds FFN steering at `0.0` during
+    Tier 1-3 warm (`hold_steering(true)`) before arming it on `generate`
+    (`hold_steering(false)`), so steered runs share unsteered prompt checkpoints.
+- **Plank gating and live headless verification (Q4K, `--nothink --temp 0 -n 64`):**
+  - Restored `--dir-steering*`, `/steer` (TUI + plain REPL), `src/steervec.rs`,
+    profile `steering` resolution, footer badge, and `profileedit` restart
+    switch from `773c0d48`, all gated on `Engine::supports_steering()` (true for
+    Qwen4, false by default for Gemma, Flint, Inkling, Echo, and Remote).
+    Non-steering engines print a stderr note when launched with `--dir-steering`
+    and refuse `/steer` cleanly.
+  - Live Q4K runs with `abliterated` (`~/.plank/models/vectors.json`, `qwen4-q4k`):
+    - Unsteered: restored Tier 1+2 checkpoints, 6.7 s wall.
+    - `--dir-steering abliterated --dir-steering-ffn 1.5 --dir-steering-from all`:
+      Tier 1 key differed (rebuilt steered checkpoints), output changed
+      deterministically, 21.6 s wall.
+    - `--dir-steering abliterated --dir-steering-ffn 1.5 --dir-steering-from user`:
+      shared unsteered Tier 1+2+hooks checkpoints, armed steering for user turn,
+      output changed vs both unsteered and `from all`, 4.5 s wall.
+
