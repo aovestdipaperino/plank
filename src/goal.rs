@@ -4,7 +4,7 @@
 //! without a model. `ui.rs` owns the two front-end integrations (the plain REPL
 //! loop and the `tui_turn` continuation hook).
 //!
-//! Nothing here touches the system prompt or the DSML tool syntax: the goal and
+//! Nothing here touches the system prompt or the tool-call syntax: the goal and
 //! adjudication texts are ordinary *user* messages, which is what keeps
 //! `tests/wire_parity.rs` unaffected.
 //!

@@ -23,9 +23,9 @@
 //!   trait default (`len()/4`) on transport error so accounting never aborts.
 //! - `ctx_size` / `model_name` → cached from the `/info` handshake.
 //!
-//! DSML, prompt bytes and KV discipline are untouched: the server tokenizes the
-//! identical `render_transcript` bytes and streams DSML tool calls back as
-//! text, so the existing `viz`/`dsml` pipeline parses them unchanged.
+//! Tool-call text, prompt bytes and KV discipline are untouched: the server tokenizes the
+//! identical `render_transcript` bytes and streams tool calls back as
+//! text, so the existing `viz`/Qwen parser pipeline parses them unchanged.
 
 use std::cell::RefCell;
 use std::collections::HashMap;

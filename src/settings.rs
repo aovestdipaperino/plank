@@ -130,7 +130,7 @@ pub struct UiSettings {
     /// Prompt history entries retained.
     pub history_size: usize,
     /// Show the model's tool-call banners (`🛠️ …`). Off by default so the UI
-    /// stays uncluttered; the DSML is always parsed regardless.
+    /// stays uncluttered; tool-call markup is always parsed regardless.
     pub show_tool_calls: bool,
     /// Echo tool result text (observations) into the scrollback. Off by
     /// default; the model always receives the results either way.
@@ -369,7 +369,7 @@ pub struct ToolsSettings {
     pub remember: bool,
     /// Whether the edit tool takes `[upto]`-anchored old text, and the tools
     /// prompt teaches it. `None` (the default) follows the model family: off
-    /// for the DSML dialects and Qwen, as in the C since `--edit-upto` became
+    /// for Qwen, as in the C since `--edit-upto` became
     /// opt-in (upstream `b030961`: the V4 Flash checkpoint struggles with
     /// anchored edits), on for Gemma, whose prompt is plank's own. Resolved by
     /// [`crate::sysprompt::edit_upto`]. Feeds the system prompt, so it takes

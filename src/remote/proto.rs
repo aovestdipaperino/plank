@@ -7,7 +7,7 @@
 //! These serde types are the shared contract between the server (`serve.rs`,
 //! macOS/ds4-only) and the client (`ds4_client.rs`, all platforms). The
 //! transcript sent over the wire is the *exact* `render_transcript` byte string
-//! plank would feed a local `Ds4Engine`, so byte parity and DSML framing are
+//! plank would feed a local `Ds4Engine`, so byte parity and tool-call framing are
 //! untouched: the client is a dumb transport, the server is just `Ds4Engine`.
 
 use serde::{Deserialize, Serialize};

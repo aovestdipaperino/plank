@@ -624,13 +624,25 @@ pub fn current_entries(
     include_project: bool,
     active: Option<&str>,
 ) -> Vec<(Scope, Entry)> {
+    current_entries_in(cwd, None, include_project, active)
+}
+
+/// As [`current_entries`], with the user file read from `user_root` when
+/// given instead of `~/.plank`, so a test never reads the real memory.
+#[must_use]
+pub fn current_entries_in(
+    cwd: &std::path::Path,
+    user_root: Option<&std::path::Path>,
+    include_project: bool,
+    active: Option<&str>,
+) -> Vec<(Scope, Entry)> {
     let mut out = Vec::new();
-    let user = crate::memory::path_for(Scope::User, cwd);
+    let user = crate::memory::scoped_path_for(Scope::User, cwd, user_root);
     for scope in [Scope::User, Scope::Project] {
         if scope == Scope::Project && !include_project {
             continue;
         }
-        let Some(path) = crate::memory::path_for(scope, cwd) else {
+        let Some(path) = crate::memory::scoped_path_for(scope, cwd, user_root) else {
             continue;
         };
         if scope == Scope::Project && user.as_ref() == Some(&path) {

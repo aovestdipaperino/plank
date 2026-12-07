@@ -6,11 +6,11 @@
 //! v1 wires the **OpenAI-compatible** chat-completions API (which also covers
 //! `vLLM`, `Ollama`, `OpenRouter`, `Together` and any gateway speaking that shape). The
 //! Anthropic Messages API is sequenced next; the translation core here is
-//! written so a second provider reuses the DSML-synthesis and structured-input
+//! written so a second provider reuses the tool-call synthesis and structured-input
 //! machinery.
 //!
 //! The design's "no second tool-call source" rule (§2.1) is honored: native
-//! provider tool calls are **re-emitted as DSML text** into the
+//! provider tool calls are **re-emitted as Qwen `<tool_call>` text** into the
 //! [`EngineEvent::Text`] stream, so everything downstream of `generate`
 //! ([`crate::viz::StreamRenderer`] → [`trace_stream::qwen::QwenParser`] →
 //! `dispatch_all`) is byte-identical to the local path. One tool dispatch path,
@@ -84,7 +84,7 @@ impl ProviderKind {
 }
 
 // ---------------------------------------------------------------------------
-// DSML synthesis (the crux: native tool call -> DSML the dispatcher expects)
+// Tool-call synthesis (the crux: native tool call -> the Qwen stanza the dispatcher expects)
 // ---------------------------------------------------------------------------
 
 /// A finalized native tool call from a provider: its name and JSON arguments.
@@ -147,11 +147,11 @@ pub struct ProviderUsage {
 
 /// Accumulator that turns an OpenAI-compatible SSE stream into the
 /// [`EngineEvent`] shape the renderer expects, with native tool calls
-/// re-emitted as synthesized DSML at finalization.
+/// re-emitted as synthesized Qwen at finalization.
 ///
 /// Feed each SSE `data:` payload with [`feed`](Self::feed); call
 /// [`finish`](Self::finish) once the stream ends (either a `[DONE]` frame or
-/// end of body) to flush any open thinking block and the DSML tool stanza.
+/// end of body) to flush any open thinking block and the Qwen tool stanza.
 #[derive(Debug, Default)]
 pub struct OpenAiTranslator {
     /// Tool calls accumulated by streamed `index`.
@@ -162,7 +162,7 @@ pub struct OpenAiTranslator {
     usage: Option<ProviderUsage>,
     /// True once a `[DONE]` frame or `finish_reason` was seen.
     done: bool,
-    /// True once the DSML tool stanza has been flushed by `finish`.
+    /// True once the Qwen tool stanza has been flushed by `finish`.
     flushed: bool,
 }
 
@@ -271,7 +271,7 @@ impl OpenAiTranslator {
         }
     }
 
-    /// Flushes an open thinking block and the synthesized DSML tool stanza.
+    /// Flushes an open thinking block and the synthesized Qwen tool stanza.
     /// Idempotent: safe to call once at end of stream.
     pub fn finish(&mut self, on_event: &mut dyn FnMut(EngineEvent)) {
         if self.flushed {
@@ -366,7 +366,7 @@ pub trait SseTranslator {
     /// Feeds one SSE `data:` payload; returns `false` when the stream is
     /// complete so the reader can stop.
     fn feed(&mut self, payload: &str, on_event: &mut dyn FnMut(EngineEvent)) -> bool;
-    /// Flushes an open thinking block and the synthesized DSML tool stanza.
+    /// Flushes an open thinking block and the synthesized Qwen tool stanza.
     fn finish(&mut self, on_event: &mut dyn FnMut(EngineEvent));
     /// Usage reported so far, if any.
     fn usage(&self) -> Option<ProviderUsage>;
@@ -396,8 +396,8 @@ impl SseTranslator for OpenAiTranslator {
 
 /// Accumulator that turns an `OpenAI` **Responses** SSE stream into the
 /// [`EngineEvent`] shape the renderer expects, re-emitting native
-/// `function_call` items as the SAME canonical DSML stanza the other two
-/// translators emit, so `viz`/`dsml`/`dispatch` stay backend-agnostic.
+/// `function_call` items as the SAME canonical Qwen stanza the other two
+/// translators emit, so `viz`/the Qwen parser/`dispatch` stay backend-agnostic.
 ///
 /// Events dispatch on the JSON `type` field (`response.output_text.delta`,
 /// `response.output_item.done`, `response.completed`, …), so the shared
@@ -417,7 +417,7 @@ pub struct ResponsesTranslator {
     usage: Option<ProviderUsage>,
     /// True once a terminal event was seen.
     done: bool,
-    /// True once the DSML tool stanza has been flushed by `finish`.
+    /// True once the Qwen tool stanza has been flushed by `finish`.
     flushed: bool,
     /// Set when the stream ended on `response.failed`/`error`, so the pass
     /// fails with the provider's message instead of passing for an answer.
@@ -562,7 +562,7 @@ impl ResponsesTranslator {
         }
     }
 
-    /// Flushes an open thinking block and the synthesized DSML tool stanza.
+    /// Flushes an open thinking block and the synthesized Qwen tool stanza.
     /// Idempotent: safe to call once at end of stream.
     pub fn finish(&mut self, on_event: &mut dyn FnMut(EngineEvent)) {
         if self.flushed {
@@ -636,8 +636,8 @@ fn parse_responses_usage(value: &serde_json::Value) -> Option<ProviderUsage> {
 
 /// Accumulator that turns an Anthropic Messages SSE stream into the
 /// [`EngineEvent`] shape the renderer expects, with native `tool_use` blocks
-/// re-emitted as synthesized DSML at finalization — the SAME canonical stanza
-/// the `OpenAI` path emits, so `viz`/`dsml`/`dispatch` stay backend-agnostic.
+/// re-emitted as synthesized Qwen at finalization — the SAME canonical stanza
+/// the `OpenAI` path emits, so `viz`/the Qwen parser/`dispatch` stay backend-agnostic.
 ///
 /// Events dispatch on the JSON `type` field (`content_block_start`,
 /// `content_block_delta`, `message_delta`, …), so the shared [`read_sse`]
@@ -661,7 +661,7 @@ pub struct AnthropicTranslator {
     cache_read_input_tokens: i32,
     /// True once a usage figure has been seen.
     saw_usage: bool,
-    /// True once the DSML tool stanza has been flushed.
+    /// True once the Qwen tool stanza has been flushed.
     flushed: bool,
 }
 
@@ -812,7 +812,7 @@ impl AnthropicTranslator {
         }
     }
 
-    /// Flushes an open thinking block and the synthesized DSML tool stanza.
+    /// Flushes an open thinking block and the synthesized Qwen tool stanza.
     pub fn finish(&mut self, on_event: &mut dyn FnMut(EngineEvent)) {
         if self.flushed {
             return;
@@ -1817,7 +1817,7 @@ impl Engine for ProviderEngine {
         }
 
         // Flush the translator through the same first-text tap, so a tool-only
-        // pass — whose only output is the synthesized DSML stanza, emitted here —
+        // pass — whose only output is the synthesized Qwen stanza, emitted here —
         // still gets its prefill clock and steady decode rate. Without this the
         // pass reads as zero text, `prefill_secs` stays 0, and the prefill
         // tokens are dropped by `note_prefill_pass`'s `secs > 0` guard.
@@ -2031,7 +2031,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_toolcall_to_dsml() {
+    fn provider_toolcall_to_qwen_stanza() {
         // A tool call streamed in fragments across chunks (name once, arguments
         // in pieces), the OpenAI streaming shape.
         let mut t = OpenAiTranslator::new();
@@ -2047,12 +2047,12 @@ mod tests {
         }
         t.finish(&mut |e| events.push(e));
 
-        let dsml = collect_text(&events);
+        let stanza = collect_text(&events);
         // The synthesized stanza parses into the exact executable ToolCall.
         let mut parser = QwenParser::new();
-        parser.feed(dsml.as_bytes());
+        parser.feed(stanza.as_bytes());
         parser.finish();
-        assert_eq!(parser.state(), ParseState::Done, "raw: {dsml}");
+        assert_eq!(parser.state(), ParseState::Done, "raw: {stanza}");
         let calls = parser.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");
@@ -2272,9 +2272,9 @@ mod tests {
 
     /// A `/responses` stream becomes the same events as the other providers:
     /// reasoning wrapped in one `<think>` block, answer text plain, and native
-    /// `function_call` items re-emitted as the canonical DSML stanza.
+    /// `function_call` items re-emitted as the canonical Qwen stanza.
     #[test]
-    fn responses_stream_to_events_and_dsml() {
+    fn responses_stream_to_events_and_qwen_stanza() {
         let frames = [
             r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
             r#"{"type":"response.reasoning_summary_text.delta","delta":"weighing"}"#,
@@ -2678,7 +2678,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_tooluse_to_dsml() {
+    fn anthropic_tooluse_to_qwen_stanza() {
         // A tool_use block with input_json streamed in fragments.
         let frames = [
             r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"read","input":{}}}"#,
@@ -2686,12 +2686,12 @@ mod tests {
             r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"/main.rs\",\"start_line\":42}"}}"#,
             r#"{"type":"message_stop"}"#,
         ];
-        let dsml = collect_anthropic(&frames);
+        let stanza = collect_anthropic(&frames);
         // The synthesized stanza parses into the exact executable ToolCall.
         let mut parser = QwenParser::new();
-        parser.feed(dsml.as_bytes());
+        parser.feed(stanza.as_bytes());
         parser.finish();
-        assert_eq!(parser.state(), ParseState::Done, "raw: {dsml}");
+        assert_eq!(parser.state(), ParseState::Done, "raw: {stanza}");
         let calls = parser.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read");

@@ -6,7 +6,7 @@
 //! The server is a thin adapter: it wraps whatever [`Engine`] `make_engine`
 //! built (the selected local engine, or `EchoEngine` without a model) and
 //! exposes the wire protocol in [`crate::remote::proto`]. All prompt bytes,
-//! DSML framing and KV discipline live inside that engine, unchanged — the
+//! tool-call framing and KV discipline live inside that engine, unchanged — the
 //! client (`RemoteDs4Engine`) is a dumb transport.
 //!
 //! v1 is single-tenant: one shared engine behind a `Mutex`, so generations are

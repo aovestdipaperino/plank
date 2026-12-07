@@ -1841,7 +1841,7 @@ fn is_sysprompt_note(name: &str) -> bool {
 ///
 /// The families share one cache directory, so an untagged note is whichever
 /// family launched last. Diffing a `DeepSeek` prompt against a note left by a
-/// Qwen run explains a Tier 1 miss with a Qwen-to-DSML diff that has nothing
+/// Qwen run explains a Tier 1 miss with a cross-dialect diff that has nothing
 /// to do with why the checkpoint missed — a confidently wrong diagnosis
 /// exactly when families are being alternated.
 fn sysprompt_note_name(family: crate::gguf::ModelFamily) -> String {

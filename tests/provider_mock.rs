@@ -1,6 +1,6 @@
 //! CI-safe end-to-end tests for [`plank::remote::provider::ProviderEngine`]
 //! (issue #26) that drive the REAL socket path — `ureq` → HTTP POST → SSE
-//! reader → translator → DSML synthesis → `DsmlParser` — against a LOCAL FAKE
+//! reader → translator → Qwen synthesis → `QwenParser` — against a LOCAL FAKE
 //! provider server bound on a loopback ephemeral port.
 //!
 //! No API key, no network egress, no model: the fake server (a
@@ -255,7 +255,7 @@ fn run_turn(
     (text, stats)
 }
 
-/// Parses the synthesized DSML out of a streamed text blob into executable
+/// Parses the synthesized Qwen out of a streamed text blob into executable
 /// `ToolCall`s, proving it round-trips through the REAL parser.
 fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
     let mut parser = QwenParser::new();
@@ -277,8 +277,8 @@ fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
 // ---------------------------------------------------------------------------
 
 /// `OpenAI` end-to-end: visible text streams as `Text`, reasoning is wrapped in
-/// `<think>`, and the native tool call is synthesized to canonical DSML that
-/// the real `DsmlParser` turns into the expected executable `ToolCall`. Usage
+/// `<think>`, and the native tool call is synthesized to canonical Qwen that
+/// the real `QwenParser` turns into the expected executable `ToolCall`. Usage
 /// populates `GenerationStats`.
 #[test]
 fn openai_generate_end_to_end() {
@@ -303,7 +303,7 @@ fn openai_generate_end_to_end() {
         "reasoning wrap: {text}"
     );
 
-    // The synthesized DSML round-trips through the real parser.
+    // The synthesized Qwen round-trips through the real parser.
     let calls = parse_tool_calls(&text);
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].name, "read");
@@ -336,7 +336,7 @@ fn openai_generate_end_to_end() {
 
 /// Anthropic end-to-end over the Messages SSE shape (`message_start` /
 /// `content_block_delta` / `tool_use` / `message_delta`): text + thinking
-/// surface, the tool call synthesizes to DSML, and the streamed cache-token
+/// surface, the tool call synthesizes to a Qwen stanza, and the streamed cache-token
 /// usage folds into `ctx_used` (input + `cache_creation` + `cache_read` + output).
 #[test]
 fn anthropic_generate_end_to_end() {
@@ -439,7 +439,7 @@ fn openai_multiturn_tool_id_threading_over_socket() {
     )
     .expect("engine builds");
 
-    // Turn 1: model emits a tool call; confirm the synthesized DSML carries the
+    // Turn 1: model emits a tool call; confirm the synthesized Qwen carries the
     // provider id so the caller can thread it.
     let turn1 = vec![ChatMessage::new(ChatRole::User, "read a.rs")];
     let (text1, _) = run_turn(&mut engine, "sys", &turn1, &[read_tool()]);
@@ -487,7 +487,7 @@ fn openai_multiturn_tool_id_threading_over_socket() {
     assert_eq!(result["content"], "file body");
 }
 
-/// A tool-only pass (no visible text, just a synthesized DSML stanza) must
+/// A tool-only pass (no visible text, just a synthesized Qwen stanza) must
 /// still record its prefill and its steady decode rate: the stanza is the
 /// pass's only output, emitted at finalization, so the first-text clock has
 /// to see it or `prefill_secs` stays 0 and the prefill tokens are dropped.
@@ -507,10 +507,10 @@ fn tool_only_pass_still_records_prefill_and_steady_generation() {
     let messages = vec![ChatMessage::new(ChatRole::User, "read a.rs")];
     let (text, stats) = run_turn(&mut engine, "sys", &messages, &[read_tool()]);
 
-    // The synthesized DSML stanza is the only output.
+    // The synthesized Qwen stanza is the only output.
     assert_eq!(parse_tool_calls(&text).len(), 1);
     // Prompt tokens counted, and the wall-clock until the first output byte —
-    // the DSML stanza — recorded.
+    // the Qwen stanza — recorded.
     assert_eq!(stats.prefill_tokens, 20);
     assert!(stats.prefill_secs > 0.0, "prefill_secs must be measured");
     // The steady decode rate is measured from that same first byte, so it is

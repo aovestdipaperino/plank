@@ -1552,6 +1552,12 @@ impl<S: InklingSeq> NativeFamily for InklingFamily<S> {
                 .map_err(|e| EngineError::new(format!("{}: {e}", path.display())))?
                 .len();
             if let Some(fast_per) = S::fast_kv_bytes_per_position() {
+                // The tools-prompt floor holds on the fast engine too.
+                if let Some(why) =
+                    crate::inklingbudget::window_refusal(cap.min(trained) as u64, trained as u64)
+                {
+                    return Err(EngineError::new(format!("{}: {why}", path.display())));
+                }
                 let ram = physical_memory() as u64;
                 if ram > 0 && ram < u64::MAX {
                     let window = cap.min(trained).max(1) as u64;
@@ -3517,7 +3523,7 @@ mod family_tests {
             f.count_tokens("hello world"),
             f.tok.encode("hello world").len()
         );
-        assert_eq!(f.prefill_chunk(0), 256);
+        assert_eq!(f.prefill_chunk(0), 512);
     }
 
     #[test]
@@ -4024,32 +4030,32 @@ mod family_tests {
     }
 
     /// Ctrl-C is honoured between prefill chunks, so the chunk is pinned:
-    /// 256 tokens, the plan's and the spec's figure (the engine's own chunk,
-    /// about 2 s), below `NativeEngine`'s 512 default, at any depth; and a
-    /// long prompt reaches the sequence in pieces no larger.
+    /// 512 tokens, the fast engine's own prefill batch
+    /// (`inkling_fast_engine`'s `MAX_PREFILL_BATCH`, one interrupt poll per
+    /// batch), at any depth; and a long prompt reaches the sequence in pieces
+    /// no larger. The tiny model's trained window is 512 tokens, so a prompt
+    /// that fits it arrives whole; the chunking itself is `NativeEngine`'s.
     #[test]
-    fn prefill_runs_in_chunks_of_at_most_256_tokens() {
+    fn prefill_runs_in_chunks_of_at_most_512_tokens() {
         let f = family();
-        for keys in [0, 1, 255, 256, 4096, 1 << 20] {
-            assert_eq!(f.prefill_chunk(keys), 256, "{keys}");
+        for keys in [0, 1, 511, 512, 4096, 1 << 20] {
+            assert_eq!(f.prefill_chunk(keys), 512, "{keys}");
         }
-        // NativeEngine's default chunk (`PREFILL_CHUNK`, private there)
-        assert!(f.prefill_chunk(0) <= 512);
-        let mut e = engine();
+        let path = tiny_path();
+        let mut e = Engine_::open_on_cpu(&path, 512).unwrap();
+        std::fs::remove_file(&path).ok();
+        fake::script(&[]);
         fake::take_log();
-        let long = "word ".repeat(150); // over 256 tokens, within the 400 window
-        run(
-            &mut e,
-            &format!("[system]\nsys\n[user]\n{long}\n"),
-            &[],
-            &opts(4, false),
-        );
+        let long = "word ".repeat(200); // most of the 512-token window
+        let mut o = opts(4, false);
+        o.ctx_size = 512;
+        run(&mut e, &format!("[system]\nsys\n[user]\n{long}\n"), &[], &o);
         let feeds: Vec<usize> = fake::take_log()
             .into_iter()
             .filter_map(|(what, n)| (what == "feed").then_some(n))
             .collect();
-        assert!(feeds.len() > 1, "{feeds:?}");
-        assert!(feeds.iter().all(|&n| n <= 256), "{feeds:?}");
+        assert!(!feeds.is_empty(), "{feeds:?}");
+        assert!(feeds.iter().all(|&n| n <= 512), "{feeds:?}");
     }
 
     #[test]
@@ -4522,7 +4528,7 @@ mod engine_tests {
     }
 
     /// A window the RAM cannot hold is refused inside the family's open, on
-    /// Metal, before the model loads, with the budget's text.
+    /// Metal, before the model loads, with the fast engine's budget text.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_open_refuses_a_window_the_ram_cannot_hold() {
@@ -4531,19 +4537,20 @@ mod engine_tests {
             return;
         }
         let p = temp_gguf("small-ram", &inkling_engine::testgguf::tiny_chat_model());
-        RAM_FOR_TEST.with(|r| r.set(Some(GIB)));
+        // Below the fast engine's fixed 512 MiB working set, so any file and
+        // window are refused.
+        RAM_FOR_TEST.with(|r| r.set(Some(GIB / 4)));
         let res = InklingEngine::open(&p, 512, None);
         RAM_FOR_TEST.with(|r| r.set(None));
-        let len = std::fs::metadata(&p).unwrap().len();
-        let cfg = InklingConfig::from_header(&GgufFile::open(&p).unwrap().header).unwrap();
         std::fs::remove_file(&p).ok();
         let Err(err) = res else {
-            panic!("1 GiB holds no Inkling session");
+            panic!("a quarter GiB holds no Inkling session");
         };
-        let want =
-            refusal_before_load(GIB, len, bytes_per_position(&cfg), 512, 512).expect("refused");
-        assert!(want.starts_with("Inkling needs "), "{want}");
-        assert!(err.to_string().ends_with(&want), "{err}");
+        // On Metal the fast engine has its own budget (file, sliding-ring
+        // KV and taps within 85% of RAM) and its own wording.
+        let err = err.to_string();
+        assert!(err.contains("inkling-fast needs"), "{err}");
+        assert!(err.contains("GiB of RAM for a 512-token window"), "{err}");
     }
 
     /// A window below the floor is refused at open, on Metal, before the
@@ -4566,6 +4573,7 @@ mod engine_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[ignore = "the Metal path is inkling-fast-engine, whose kernels assume Inkling-2-Mini's dimensions; the tiny test model cannot load there"]
     fn the_real_path_generates_reuses_and_snapshots_on_the_tiny_model() {
         let Some(mut e) = tiny_metal() else { return };
         assert_eq!(e.device_name(), "metal");

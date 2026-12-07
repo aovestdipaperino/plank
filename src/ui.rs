@@ -728,25 +728,23 @@ pub enum SubSinkTarget {
 enum PassError {
     /// A tool argument was rejected before the call completed.
     Preflight,
-    /// The DSML itself was wrong.
-    Dsml,
+    /// The tool-call markup itself was wrong.
+    Markup,
 }
 
 /// Builds the model-visible payload for a failed generation pass, matching
-/// the C worker loop: a preflight failure is fed back verbatim, a DSML parse
-/// failure gets the C's `invalid DSML tool call: ` prefix plus the syntax
-/// reminder so the model can correct its markup.
+/// the C worker loop: a preflight failure is fed back verbatim, a markup
+/// parse failure gets an `invalid <dialect> tool call: ` prefix plus the
+/// syntax reminder so the model can correct its markup.
 fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax) -> String {
     match kind {
         PassError::Preflight => format!("Tool error: {err}\n"),
         // Named for the dialect the model actually speaks, with its own
-        // reminder text, each pinned against the C (`agent_dsml_syntax_reminder`
-        // / `agent_dsml41_syntax_reminder` / `agent_qwen_syntax_reminder`) as is
-        // the per-dialect error prefix. Telling a model its "DSML" was invalid,
-        // and handing it DSML to copy when it speaks something else, is how a
-        // recorded session ended with the model insisting the harness was broken
-        // rather than fixing its markup.
-        PassError::Dsml => match syntax {
+        // reminder text. Telling a model another dialect's name, and handing
+        // it another dialect's syntax to copy, is how a recorded session ended
+        // with the model insisting the harness was broken rather than fixing
+        // its markup.
+        PassError::Markup => match syntax {
             sysprompt::ToolSyntax::Qwen => format!(
                 "Tool error: invalid Qwen tool call: {err}\n{}",
                 sysprompt::qwen_syntax_reminder()
@@ -1188,7 +1186,7 @@ fn pass_error_kind(preflight: bool) -> PassError {
     if preflight {
         PassError::Preflight
     } else {
-        PassError::Dsml
+        PassError::Markup
     }
 }
 
@@ -2220,10 +2218,10 @@ fn split_tool_results(payload: &str, n: usize) -> Vec<String> {
 
 /// Maps a session transcript to provider chat messages: tool-result pseudo-user
 /// turns become [`ChatRole::Tool`], other user turns stay user, and assistant
-/// turns are stripped of DSML framing (empty ones dropped).
+/// turns are stripped of tool-call framing (empty ones dropped).
 ///
 /// Provider-native tool-call ids are threaded across turns (§4.4): each
-/// assistant DSML tool-call is assigned a deterministic id
+/// assistant tool call is assigned a deterministic id
 /// (`call_{turn}_{i}`), carried on the assistant [`ChatMessage`], and echoed
 /// onto the [`ChatRole::Tool`] message(s) that answer it — so multi-turn tool
 /// conversations are well-formed for both the `OpenAI` and Anthropic schemas.
@@ -4369,7 +4367,7 @@ impl Agent<'_> {
         // is not a user interrupt — the caller feeds the error to the model.
         let preflight_stop = AtomicBool::new(false);
         // Mirrors the C's worker greedy flag: argmax sampling while the
-        // stream renderer is inside a DSML tool-call stanza.
+        // stream renderer is inside a tool-call stanza.
         let greedy = AtomicBool::new(false);
         let mut repeat = self.pass_repeat_guard();
         // Provider engines take a structured turn; local engines keep the flat
@@ -4481,7 +4479,7 @@ impl Agent<'_> {
         Some(format!("  {}", tool_activity_summary(calls)))
     }
 
-    /// Executes one DSML block's tool calls, routing any `agent` call through
+    /// Executes one tool-call block's tool calls, routing any `agent` call through
     /// the sub-agent driver (issue #50) and everything else through the normal
     /// [`dispatch_all`]. Frames results identically to [`dispatch_all`] so the
     /// model sees the same `Tool result K (name):` headers regardless of path.
@@ -6852,7 +6850,7 @@ impl Agent<'_> {
                 return outcome.map(|_| ());
             }
             // A real interrupt lands regardless of what the parser made of
-            // the partial stanza it cut off (often an "incomplete DSML tool
+            // the partial stanza it cut off (often an "incomplete tool
             // call" parse error): it never continues with a <tool_result>,
             // so it must win over `finished.error` here.
             let turn_continues = !real_interrupt
@@ -11709,11 +11707,11 @@ the original is frozen and listed in /tree"
         let Some(level) = ThinkMode::parse(arg) else {
             return format!("/think: expected off|low|medium|max|0..100, got `{arg}`");
         };
-        // A numeric effort is a V4.1 knob; on any other family the C refuses it
-        // rather than rounding it to `high`.
+        // A numeric effort needs a model with that dial (no engine plank
+        // runs has one); refused rather than rounded to `high`.
         if crate::engine::think_level_unsupported(level, &self.engine.model_name()) {
             return format!(
-                "/think {arg} requires a DeepSeek V4.1 model; still {}",
+                "/think {arg}: this model takes off|low|medium|max, not a number; still {}",
                 current.name()
             );
         }
@@ -18567,7 +18565,12 @@ impl Agent<'_> {
         }
         let project_scope = crate::profile::folder_context_enabled();
         let active = crate::memory::active_profile();
-        let entries = crate::memextract::current_entries(&self.tool_ctx.cwd, project_scope, active);
+        let entries = crate::memextract::current_entries_in(
+            &self.tool_ctx.cwd,
+            self.tool_ctx.memory_user_root.as_deref(),
+            project_scope,
+            active,
+        );
         let slice = self.session.transcript[from.min(depth)..depth].to_vec();
 
         // The System-1 gate. Skipped entirely when off, and skipped once the
@@ -18779,7 +18782,7 @@ impl Agent<'_> {
                     &verdicts,
                     &date,
                     self.tool_ctx.memory_log_path.as_deref(),
-                    None,
+                    self.tool_ctx.memory_user_root.as_deref(),
                 );
                 // Reported on every successful pass, changes or not: the
                 // mark in the footer said notes were being taken, and this
@@ -19331,7 +19334,7 @@ impl Agent<'_> {
         // is not a user interrupt — the turn loop feeds the error to the model.
         let preflight_stop = AtomicBool::new(false);
         // Mirrors the C's worker greedy flag: argmax sampling while the
-        // stream renderer is inside a DSML tool-call stanza.
+        // stream renderer is inside a tool-call stanza.
         let greedy = AtomicBool::new(false);
         let mut repeat = self.pass_repeat_guard();
         // Bound before the event closure, which cannot borrow `self` while
@@ -23625,7 +23628,7 @@ fn new_agent(
             reopen.is_some(),
         )
     } else {
-        // `--tools off`: no tools prompt, so no trusted DSML span either.
+        // `--tools off`: no tools prompt, so no trusted tool-call span either.
         sysprompt::SplitSystemPrompt {
             text: cfg.system.clone(),
             trusted_len: 0,
@@ -27847,6 +27850,9 @@ mod tests {
         // engine that cannot speculate has the temperature production would
         // give it.
         agent.settle_speculation_temperature(cfg.temp_explicit);
+        // The memory pass reads and rewrites a scratch user memory, never
+        // the real `~/.plank/MEMORY.md`.
+        agent.tool_ctx.memory_user_root = Some(dir.join("user-plank"));
         agent
     }
 
@@ -31935,7 +31941,7 @@ mod tests {
         use crate::session::Message;
         let mut session = Session::new();
         session.push(Message::user("read a.rs and b.rs"));
-        // An assistant turn that issued two tool calls via a DSML stanza.
+        // An assistant turn that issued two tool calls via a tool-call stanza.
         session.push(Message::assistant(concat!(
             "Sure.\n",
             "<tool_call>\n",
@@ -33702,7 +33708,7 @@ mod tests {
 
     /// Under default settings `show_tool_calls` is off, so this asserts what is
     /// actually observable rather than the banner text (see
-    /// `bash_stanza_hides_dsml_and_shows_banner` in `viz.rs` for that case).
+    /// `bash_stanza_hides_markup_and_shows_banner` in `viz.rs` for that case).
     #[test]
     fn replay_history_shows_tool_results_only_when_tool_calls_are_shown() {
         // A live turn never puts a tool-result payload on screen, so replay
@@ -33809,7 +33815,7 @@ mod tests {
         // Under default settings `ui.show_tool_calls` is false, so the banner
         // itself legitimately does not render here — this pins down what
         // *is* observable: the stanza was parsed and consumed as a tool call
-        // (thinking text survives, no raw DSML markup leaks), not printed
+        // (thinking text survives, no raw tool-call markup leaks), not printed
         // verbatim or flagged as ignored.
         assert!(
             joined.contains("I should list the directory"),
@@ -36952,7 +36958,7 @@ mod tests {
     #[test]
     fn tool_error_payloads_follow_the_pass_error_kind() {
         let qwen = tool_error_payload(
-            PassError::Dsml,
+            PassError::Markup,
             "unclosed parameter",
             sysprompt::ToolSyntax::Qwen,
         );
@@ -36973,7 +36979,7 @@ mod tests {
     #[test]
     fn a_malformed_gemma_call_gets_the_gemma_reminder() {
         let p = tool_error_payload(
-            PassError::Dsml,
+            PassError::Markup,
             "duplicate key a",
             crate::sysprompt::ToolSyntax::Gemma,
         );
@@ -36987,7 +36993,7 @@ mod tests {
     #[test]
     fn inkling_tool_errors_name_no_tag_of_another_dialect() {
         let p = tool_error_payload(
-            PassError::Dsml,
+            PassError::Markup,
             "junk",
             crate::sysprompt::ToolSyntax::Inkling,
         );
@@ -36997,8 +37003,12 @@ mod tests {
 
     /// A malformed Flint call is named for Flint and never speaks DSML.
     #[test]
-    fn tool_error_for_flint_names_no_dsml() {
-        let p = tool_error_payload(PassError::Dsml, "junk", crate::sysprompt::ToolSyntax::Flint);
+    fn tool_error_for_flint_names_no_other_dialect() {
+        let p = tool_error_payload(
+            PassError::Markup,
+            "junk",
+            crate::sysprompt::ToolSyntax::Flint,
+        );
         assert!(
             p.starts_with("Tool error: invalid Flint tool call: junk\n"),
             "{p}"
@@ -40702,7 +40712,9 @@ or the user's next message aborts before its first token"
         assert!(agent.memory_jobs_pending());
         assert!(agent.process_memory_job(), "the idle moment reads it");
         assert_eq!(prompts.lock().unwrap().len(), 1);
-        assert!(prompts.lock().unwrap()[0].contains("user: hello"));
+        // The transcript has not moved since the span was queued, so the
+        // pass reads it from the live render (`live_task`, no excerpt).
+        assert!(prompts.lock().unwrap()[0].contains("[user]\nhello"));
         assert!(!agent.memory_jobs_pending());
         assert!(!agent.process_memory_job(), "an empty queue runs nothing");
         std::fs::remove_dir_all(&dir).ok();
@@ -41192,7 +41204,7 @@ or the user's next message aborts before its first token"
         let job = agent.memory_jobs.front().expect("back on the queue");
         assert_eq!(job.attempts, 0, "an interrupt is not a fault");
         let resume = job.resume.as_ref().expect("the prefill was kept");
-        assert!(resume.prompt.contains("user: hello"));
+        assert!(resume.prompt.contains("[user]\nhello"));
         let stored_prompt = resume.prompt.clone();
         {
             let ev = kv_events.lock().unwrap();
@@ -41513,11 +41525,11 @@ or the user's next message aborts before its first token"
         let prompts = prompts.lock().unwrap();
         let prompt = prompts.last().expect("second generation");
         assert!(
-            prompt.contains("user: new-q"),
+            prompt.contains("[user]\nnew-q"),
             "the unread message was skipped"
         );
         assert!(
-            prompt.contains("assistant: new-a"),
+            prompt.contains("[assistant]\nnew-a"),
             "the unread message was skipped"
         );
         std::fs::remove_dir_all(&dir).ok();
@@ -41622,16 +41634,13 @@ or the user's next message aborts before its first token"
         // New material above the retired depth is still read.
         agent.session.push(Message::user("more"));
         agent.session.push(Message::assistant("ok"));
-        assert!(
-            agent.maybe_extract_memories(std::time::Duration::MAX),
-            "later spans still run"
-        );
-        let prompts = prompts.lock().unwrap();
-        assert_eq!(prompts.len(), 1);
-        // The sidechain prompt is the whole live transcript plus the task,
-        // so the retired message is present as history; what must not
-        // happen is its reappearance in the *excerpt* the pass reads.
-        let excerpt = prompts[0]
+        assert!(agent.enqueue_memory_job(std::time::Duration::MAX));
+        // The job's span starts above the retired depth: its self-contained
+        // excerpt (what the pass reads once the transcript moves on) holds
+        // the new pair and not the retired message.
+        let job = agent.memory_jobs.front().expect("queued");
+        let excerpt = job
+            .task
             .rsplit("Conversation excerpt:\n")
             .next()
             .expect("the task ends with the excerpt");
@@ -41640,6 +41649,13 @@ or the user's next message aborts before its first token"
             "the retired span is not re-read: {excerpt}"
         );
         assert!(excerpt.contains("user: more"), "{excerpt}");
+        assert!(agent.process_memory_job(), "later spans still run");
+        let prompts = prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        // Unmoved since queuing, the pass reads the live render: the retired
+        // message is there as history, the task carries no excerpt.
+        assert!(prompts[0].contains("[user]\nmore"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("Conversation excerpt:"));
         let notice = agent.pending_memory_notice.take().expect("reported");
         assert!(
             notice.starts_with("memory completed in "),
@@ -41685,7 +41701,7 @@ or the user's next message aborts before its first token"
                 .unwrap()
                 .last()
                 .unwrap()
-                .contains("user: hello"),
+                .contains("[user]\nhello"),
             "the retried span is the same one"
         );
         std::fs::remove_dir_all(&dir).ok();

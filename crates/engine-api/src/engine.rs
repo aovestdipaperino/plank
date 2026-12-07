@@ -254,10 +254,10 @@ pub fn deepseek41_effort_text(level: u8) -> String {
     )
 }
 
-/// The C's rejection of a numeric reasoning effort on a model that has no such
-/// knob: `ds4_agent.c`'s message word for word, minus its `ds4-agent: ` prefix,
-/// because plank's error path prefixes `plank: ` itself.
-pub const THINK_LEVEL_REQUIRES_V41: &str = "--think-level requires a DeepSeek V4.1 model";
+/// The rejection of a numeric reasoning effort on a model that has no such
+/// knob, without a `plank: ` prefix (the error path adds it). `DeepSeek` V4.1
+/// was the only model with one, and no engine plank runs today has it.
+pub const THINK_LEVEL_UNSUPPORTED: &str = "--think-level needs a model with a numeric reasoning dial, and none of plank's engines has one; use --think-low, --think, --think-max or --nothink";
 
 /// Whether `model_name` has a native numeric reasoning-effort knob.
 ///

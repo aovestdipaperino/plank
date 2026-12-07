@@ -86,7 +86,7 @@ fn qwen_param_close_tail(tail: &[u8], complete: &mut bool) -> bool {
 
 /// The Qwen dialect's one and only stanza opener.
 ///
-/// Unlike the DSML openers it carries no marker token, so it is also a string
+/// Unlike a real tool-call opener it carries no marker token, so it is also a string
 /// a model can plausibly write in prose. It is still matched here, because the
 /// alternative — telling the renderer which dialect to expect — is not
 /// available to every caller: `plank-console` is handed bytes off a socket
@@ -167,7 +167,7 @@ fn tool_error_logging_enabled() -> bool {
 
 /// Best-effort append of a rejected tool call to `$HOME/.plank/tool-call-errors.log`.
 ///
-/// Records the rejection reason plus the raw DSML stanza the model emitted so a
+/// Records the rejection reason plus the raw stanza the model emitted so a
 /// rejected tool call can be inspected after the fact. Always on; any IO error
 /// (missing HOME, unwritable dir, …) is silently swallowed so the parse path is
 /// never affected.
@@ -202,7 +202,7 @@ fn log_tool_error(reason: &str, raw: &[u8]) {
 
 /// Destination for rendered output; the UI layer routes this to its renderer.
 ///
-/// The stream renderer never emits raw DSML through this trait: DSML bytes are
+/// The stream renderer never emits raw tool-call markup through this trait: stanza bytes are
 /// replaced by tool banners, which always arrive via
 /// [`visible_text`](Self::visible_text).
 ///
@@ -414,7 +414,7 @@ fn start_match_any(
 /// unfamiliar. Matched regardless of the configured tool list.
 const GENERIC_PSEUDO_OPENERS: [&str; 3] = ["<tool_call>", "<function_call>", "<invoke "];
 
-/// Detects invented, non-DSML tool-call markup: a bare `<name>` opening a line
+/// Detects invented, non-tool-call markup: a bare `<name>` opening a line
 /// where `name` is a registered tool, or one of the generic wrappers above.
 ///
 /// Anchored at line start (the tail resets on newline) so prose mentioning
@@ -544,9 +544,9 @@ fn is_lone_tag(text: &str) -> bool {
     text.ends_with('>') && !text[..text.len() - 1].contains('>')
 }
 
-/// Scanner state mirroring the DSML parser for display purposes only.
+/// Scanner state mirroring the tool-call parser for display purposes only.
 #[derive(Debug, Default)]
-enum DsmlScan {
+enum StanzaScan {
     /// Between tags; whitespace is skipped, `<` opens a tag.
     #[default]
     Between,
@@ -626,12 +626,12 @@ impl ToolViz {
 /// Returned by [`StreamRenderer::finished`].
 #[derive(Debug, Clone, Copy)]
 pub struct Finished<'a> {
-    /// Executable tool calls completed by the DSML parser, in stream order.
+    /// Executable tool calls completed by the tool-call parser, in stream order.
     pub calls: &'a [ToolCall],
-    /// Error message from malformed or misplaced DSML, if any.
+    /// Error message from malformed or misplaced tool-call markup, if any.
     pub error: Option<&'a str>,
-    /// True when a DSML marker was seen inside a `<think>` block.
-    pub dsml_in_think: bool,
+    /// True when a tool-call marker was seen inside a `<think>` block.
+    pub stanza_in_think: bool,
     /// True when the stream ended with a `<think>` block still open — the model
     /// emitted a tool call mid-thought and stopped for the dispatch. The caller
     /// closes the block in the transcript before appending the tool result.
@@ -642,8 +642,8 @@ pub struct Finished<'a> {
 ///
 /// Feed model text with [`push`](Self::push) and call
 /// [`finish`](Self::finish) once when the stream ends. Ordinary prose passes
-/// through to the sink; raw DSML is hidden and replaced by tool banners.
-/// Partial `<｜DSML｜` prefixes are held back until disambiguated, then either
+/// through to the sink; raw tool-call markup is hidden and replaced by tool banners.
+/// Partial opener prefixes are held back until disambiguated, then either
 /// consumed (real tool call) or flushed verbatim (false alarm).
 ///
 /// # Examples
@@ -666,7 +666,7 @@ pub struct Finished<'a> {
 /// The active tool-call parser, one variant per dialect.
 ///
 /// An enum rather than a trait object: the renderer needs a handful of small
-/// accessors and no extensibility, and keeping it concrete means the DSML path
+/// accessors and no extensibility, and keeping it concrete means the tool-call path
 /// compiles to what it did before Qwen existed.
 #[derive(Debug)]
 enum Parser {
@@ -804,7 +804,7 @@ pub struct StreamRenderer<S> {
     /// Whether the renderer recognizes Gemma's `<|tool_call>` opener: true
     /// when built for Gemma, or when a consumer that cannot know the dialect
     /// opts in ([`StreamRenderer::set_gemma_opener`]). Unlike `syntax`, it
-    /// does not follow DSML adoption: a DSML or Qwen stream that spells the
+    /// does not follow stanza adoption: a Qwen stream that spells the
     /// Gemma opener is quoting it, and must stream it as text.
     gemma_opener: bool,
     /// Whether `<tool_call>` opens a Flint stanza rather than a Qwen one:
@@ -818,22 +818,22 @@ pub struct StreamRenderer<S> {
     flint_sniffing: bool,
     parser: Parser,
     viz: ToolViz,
-    scan: DsmlScan,
+    scan: StanzaScan,
     in_think: bool,
     /// Inline code spans in the current thought; a `</think>` inside one is
     /// quoted text, not the control token.
     think_span: ThinkCodeSpan,
-    dsml_active: bool,
+    stanza_active: bool,
     /// Held-back bytes that may begin `<think>` / `</think>`.
     pending: Vec<u8>,
-    /// Held-back bytes that may begin a DSML opening marker.
-    dsml_start_tail: Vec<u8>,
+    /// Held-back bytes that may begin a tool-call opening marker.
+    stanza_start_tail: Vec<u8>,
     /// Set by [`Self::finish`]: the stream ended inside a tool-call stanza,
     /// or holding back the start of one. See [`Self::ended_mid_stanza`].
     ended_mid_stanza: bool,
     /// Detects invented pseudo-tool markup (issue #51) in the answer region.
     pseudo_tool: PseudoToolDetector,
-    dsml_in_think: bool,
+    stanza_in_think: bool,
     /// A `</think>` was consumed as parameter-value *content* while a stanza
     /// was open (see [`Self::think_close_is_control`]). Cleared when that
     /// stanza parses clean; if it instead dies malformed or is cut off, the
@@ -841,7 +841,7 @@ pub struct StreamRenderer<S> {
     /// [`Self::resolve_swallowed_think_close`] un-sticks `in_think`.
     think_close_swallowed: bool,
     post_think_gap: bool,
-    /// Error from DSML markup outside a valid stanza. Freezes further output
+    /// Error from tool-call markup outside a valid stanza. Freezes further output
     /// only when [`Self::set_freeze_on_error`] opted in.
     stream_error: Option<String>,
     /// Whether an error freezes all further output (default false). See
@@ -864,7 +864,7 @@ pub struct StreamRenderer<S> {
     preflight: Preflight,
     preflight_error: Option<String>,
     /// When false, tool-call visualization (banners, params, read/diff lines)
-    /// is dropped — the DSML is still parsed and hidden, just not shown. Gated
+    /// is dropped — the stanza is still parsed and hidden, just not shown. Gated
     /// by `ui.showToolCalls`; defaults true so tests and callers that don't set
     /// it keep the banners. See [`StreamRenderer::set_show_tool_calls`].
     show_tool_calls: bool,
@@ -912,7 +912,7 @@ impl std::fmt::Debug for Preflight {
     }
 }
 
-const DSML_START_TAIL_CAP: usize = 64;
+const STANZA_START_TAIL_CAP: usize = 64;
 
 impl<S: RenderSink> StreamRenderer<S> {
     /// Creates a renderer that writes rendered output to `sink`.
@@ -931,16 +931,16 @@ impl<S: RenderSink> StreamRenderer<S> {
             flint_sniffing: false,
             parser: Parser::for_syntax(syntax),
             viz: ToolViz::default(),
-            scan: DsmlScan::Between,
+            scan: StanzaScan::Between,
             in_think: false,
             think_span: ThinkCodeSpan::default(),
             freeze_on_error: false,
-            dsml_active: false,
+            stanza_active: false,
             pending: Vec::new(),
-            dsml_start_tail: Vec::new(),
+            stanza_start_tail: Vec::new(),
             ended_mid_stanza: false,
             pseudo_tool: PseudoToolDetector::default(),
-            dsml_in_think: false,
+            stanza_in_think: false,
             think_close_swallowed: false,
             post_think_gap: false,
             stream_error: None,
@@ -985,8 +985,8 @@ impl<S: RenderSink> StreamRenderer<S> {
     ///
     /// For a consumer that renders a stream without knowing which model
     /// wrote it, such as a debug console: with this on, a Gemma stanza is
-    /// adopted at its opener the way DSML and Qwen stanzas already are. The
-    /// price is that a DSML or Qwen stream quoting `<|tool_call>` in prose is
+    /// adopted at its opener the way Qwen stanzas already are. The
+    /// price is that a Qwen stream quoting `<|tool_call>` in prose is
     /// read as a call. plank always knows the dialect and must leave it alone.
     pub fn set_gemma_opener(&mut self, on: bool) {
         self.gemma_opener = on;
@@ -1000,13 +1000,13 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// with this on, a stanza whose next bytes are not `<function=` restarts
     /// as Flint over the same bytes instead of failing as a malformed Qwen
     /// call. plank always knows the dialect and must leave it alone: on, a
-    /// DSML model's stray `<tool_call>` text could parse as a Flint call.
+    /// Qwen model's stray `<tool_call>` text could parse as a Flint call.
     pub fn set_flint_sniffing(&mut self, on: bool) {
         self.flint_sniffing = on;
     }
 
     /// Sets whether tool-call visualization is shown (default true). Production
-    /// wires this from `ui.showToolCalls`; when false the DSML is still parsed
+    /// wires this from `ui.showToolCalls`; when false the stanza is still parsed
     /// and hidden but no banner, param, read, or diff line is emitted.
     pub fn set_show_tool_calls(&mut self, show: bool) {
         self.show_tool_calls = show;
@@ -1043,7 +1043,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         self.show_write_preview = show;
     }
 
-    /// Sets whether a DSML error freezes all further output (default false).
+    /// Sets whether a tool-call parse error freezes all further output (default false).
     ///
     /// Opt-in, and deliberately so: freezing is only correct for a renderer
     /// whose life is one generation pass. plank builds one per pass, so the
@@ -1115,13 +1115,13 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// Signals end of stream, flushing held-back bytes and open banners.
     ///
     /// An interrupted tool call is closed with a `[tool call interrupted]`
-    /// status line; DSML seen inside thinking is reported as ignored.
+    /// status line; tool-call markup seen inside thinking is reported as ignored.
     pub fn finish(&mut self) {
         // Read before the settle below erases it, as the C reads its
         // `partial_tool` before compacting (`worker_run_turn`). A one-byte
         // tail is a lone `<`, far likelier prose than a marker.
-        self.ended_mid_stanza = self.dsml_active
-            || self.dsml_start_tail.len() > 1
+        self.ended_mid_stanza = self.stanza_active
+            || self.stanza_start_tail.len() > 1
             || matches!(
                 self.parser.state(),
                 ParseState::Structural | ParseState::ParamValue
@@ -1132,10 +1132,10 @@ impl<S: RenderSink> StreamRenderer<S> {
         // told first.
         //
         // Guarded on a stanza still being open: both terminal arms of
-        // `settle_parser_state` clear `dsml_active`, and the Done arm
+        // `settle_parser_state` clear `stanza_active`, and the Done arm
         // *accumulates* into `self.calls`, so settling an already-settled
         // stanza here would dispatch every one of its calls twice.
-        if self.dsml_active {
+        if self.stanza_active {
             self.parser.finish();
             self.settle_parser_state();
         }
@@ -1160,7 +1160,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// Results after the stream ends: completed calls and error state.
     ///
     /// A stream that ends mid-stanza (parser still structural or inside a
-    /// parameter value) reports `incomplete DSML tool call`, like the C's
+    /// parameter value) reports `incomplete tool call`, like the C's
     /// worker loop; callers must check user interruption first, since an
     /// interrupted stanza is not a model error.
     #[must_use]
@@ -1179,7 +1179,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         Finished {
             calls: &self.calls,
             error,
-            dsml_in_think: self.dsml_in_think,
+            stanza_in_think: self.stanza_in_think,
             ended_in_think: self.in_think,
         }
     }
@@ -1187,7 +1187,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// True while the sampler should run greedy (argmax), mirroring
     /// `agent_stream_wants_greedy_sampling`: inside a tool-call stanza's
     /// structural markup, while a parameter close tag is streaming, or once
-    /// the start detector holds a DSML-shaped prefix longer than one byte.
+    /// the start detector holds an opener-shaped prefix longer than one byte.
     /// Derived purely from per-round parser state, so EOS, errors, or the
     /// next turn can never leave sampling stuck greedy.
     #[must_use]
@@ -1196,11 +1196,11 @@ impl<S: RenderSink> StreamRenderer<S> {
             return false;
         }
         // A single '<' is too common in prose/code to justify forcing argmax;
-        // a longer held-back prefix is specifically DSML-shaped.
-        if self.dsml_start_tail.len() > 1 {
+        // a longer held-back prefix is specifically opener-shaped.
+        if self.stanza_start_tail.len() > 1 {
             return true;
         }
-        if !self.dsml_active {
+        if !self.stanza_active {
             return false;
         }
         match self.parser.state() {
@@ -1222,7 +1222,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     /// True once a tool-call stanza has reached its stop token and been
-    /// accepted, mirroring the C worker's `stop_block` at `AGENT_DSML_DONE`
+    /// accepted, mirroring the C worker's `stop_block` at its tool-calls-done state
     /// (`ds4_agent.c`): the turn's useful output is over, so the caller stops
     /// the pass rather than letting the model sample past a call it already
     /// finished. Everything after the close is waste at best — in ~0.6% of
@@ -1283,7 +1283,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
         // Tool-call visualization goes through the tool_text channel (that is
         // what `self.viz.active` selects below). When banners are off, drop it
-        // entirely — parsing and DSML hiding are unaffected.
+        // entirely — parsing and stanza hiding are unaffected.
         if self.viz.active && !self.show_tool_calls {
             return;
         }
@@ -1412,7 +1412,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             at_line_start: true,
             ..ToolViz::default()
         };
-        self.scan = DsmlScan::Between;
+        self.scan = StanzaScan::Between;
         if line_open {
             self.viz_puts("\n");
         }
@@ -1720,7 +1720,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
         self.viz.param_active = false;
         self.viz.param_name.clear();
-        self.scan = DsmlScan::Between;
+        self.scan = StanzaScan::Between;
     }
 
     fn viz_param_raw_byte(&mut self, c: u8) {
@@ -1855,9 +1855,9 @@ impl<S: RenderSink> StreamRenderer<S> {
 
     /// Suppresses the rejected stanza's on-screen rendering: only the red
     /// `[invalid tool call: ...]` banner (which names the offending tag) is
-    /// shown, never the raw DSML bytes. The full raw output still reaches the
+    /// shown, never the raw stanza bytes. The full raw output still reaches the
     /// transcript, so failures stay debuggable there.
-    fn viz_drop_invalid_dsml(&mut self) {
+    fn viz_drop_invalid_stanza(&mut self) {
         if !self.viz.active {
             return;
         }
@@ -1869,10 +1869,10 @@ impl<S: RenderSink> StreamRenderer<S> {
         self.viz_newline_if_open();
     }
 
-    // ---- DSML scanning ----------------------------------------------------
+    // ---- stanza scanning ---------------------------------------------------
 
     /// Mirrors parser progress into the visualizer from the raw byte stream.
-    fn scan_dsml_byte(&mut self, c: u8) {
+    fn scan_stanza_byte(&mut self, c: u8) {
         if self.parser.is_gemma() {
             self.scan_gemma_byte(c);
             return;
@@ -1882,20 +1882,20 @@ impl<S: RenderSink> StreamRenderer<S> {
             return;
         }
         match &mut self.scan {
-            DsmlScan::Between => {
+            StanzaScan::Between => {
                 if c == b'<' {
-                    self.scan = DsmlScan::Tag(vec![c]);
+                    self.scan = StanzaScan::Tag(vec![c]);
                 }
             }
-            DsmlScan::Tag(tag) => {
+            StanzaScan::Tag(tag) => {
                 tag.push(c);
                 if c == b'>' {
                     let tag = std::mem::take(tag);
-                    self.scan = DsmlScan::Between;
-                    self.scan_dsml_tag(&tag);
+                    self.scan = StanzaScan::Between;
+                    self.scan_stanza_tag(&tag);
                 }
             }
-            DsmlScan::Value => self.viz_param_value_byte(c),
+            StanzaScan::Value => self.viz_param_value_byte(c),
         }
     }
 
@@ -1995,25 +1995,25 @@ impl<S: RenderSink> StreamRenderer<S> {
         } else if let Some(name) = body.strip_prefix("parameter=") {
             self.viz_param_begin(name);
             self.viz.qwen_pending_lf = true;
-            self.scan = DsmlScan::Value;
+            self.scan = StanzaScan::Value;
         }
         // `<tool_call>` and `</tool_call>` bound the stanza and have no banner
         // of their own; anything else is malformed, and the strict parser is
         // what reports it.
     }
 
-    fn scan_dsml_tag(&mut self, tag: &[u8]) {
+    fn scan_stanza_tag(&mut self, tag: &[u8]) {
         let tag = String::from_utf8_lossy(tag).into_owned();
         if self.parser.is_qwen() {
             self.scan_qwen_tag(&tag);
         }
     }
 
-    fn feed_dsml_byte(&mut self, c: u8) {
+    fn feed_stanza_byte(&mut self, c: u8) {
         let was_param = self.parser.state() == ParseState::ParamValue;
         self.parser.feed([c]);
         self.sniff_flint();
-        self.scan_dsml_byte(c);
+        self.scan_stanza_byte(c);
         if was_param && self.parser.state() != ParseState::ParamValue {
             self.preflight_closed_param();
         }
@@ -2040,9 +2040,10 @@ impl<S: RenderSink> StreamRenderer<S> {
 
     /// Acts on a terminal parser state: banner, verdict, and collected calls.
     ///
-    /// Split out of [`Self::feed_dsml_byte`] because a stanza can reach a
-    /// terminal state at two moments, and the dialects differ on which. DSML
-    /// lands on `Done` on the byte that closes its stanza; the Qwen dialect has
+    /// Split out of [`Self::feed_stanza_byte`] because a stanza can reach a
+    /// terminal state at two moments, and the dialects differ on which. A
+    /// dialect with a run terminator lands on `Done` on the byte that closes
+    /// its stanza; the Qwen dialect has
     /// no terminator that ends a run of stanzas, so it is [`Self::finish`] that
     /// settles it at end of generation (see `QwenParser::finish`). Both routes
     /// have to do this same work, or a Qwen call would parse cleanly and then
@@ -2056,13 +2057,13 @@ impl<S: RenderSink> StreamRenderer<S> {
                 // pending question.
                 self.think_close_swallowed = false;
                 // Accumulated, not assigned: the parser is reset when a
-                // later stanza opens (see `start_dsml`), so an assignment
+                // later stanza opens (see `start_stanza`), so an assignment
                 // would drop the first stanza's calls on the floor the
                 // moment a second one arrived.
                 self.calls.extend_from_slice(self.parser.calls());
                 self.stanza_complete = true;
                 self.viz_finish(None);
-                self.dsml_active = false;
+                self.stanza_active = false;
             }
             ParseState::Error => {
                 // Settle a swallowed `</think>` first: a stanza that swallowed
@@ -2079,15 +2080,15 @@ impl<S: RenderSink> StreamRenderer<S> {
                 let status = format!("[invalid tool call: {err}]\n");
                 // Held on the renderer rather than left to be read back off
                 // the parser in `finished`, because a later stanza resets
-                // the parser (`start_dsml`) and the verdict has to survive
+                // the parser (`start_stanza`) and the verdict has to survive
                 // that. `finished` already prefers `stream_error`, and the
                 // text is the same, so what callers see is unchanged.
                 if self.stream_error.is_none() {
                     self.stream_error = Some(err);
                 }
-                self.viz_drop_invalid_dsml();
+                self.viz_drop_invalid_stanza();
                 self.viz_finish(Some(&status));
-                self.dsml_active = false;
+                self.stanza_active = false;
             }
             _ => {}
         }
@@ -2120,7 +2121,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// Whether the held tail is a prefix of any accepted stanza opener.
     fn start_match(&self, complete: &mut bool, matched: &mut Dialect) -> bool {
         start_match_any(
-            &self.dsml_start_tail,
+            &self.stanza_start_tail,
             self.gemma_opener,
             self.flint_opener,
             complete,
@@ -2149,18 +2150,18 @@ impl<S: RenderSink> StreamRenderer<S> {
         }
     }
 
-    fn start_dsml(&mut self) {
+    fn start_stanza(&mut self) {
         if matches!(self.parser.state(), ParseState::Done | ParseState::Error) {
             self.parser.reset();
         }
-        self.dsml_active = true;
+        self.stanza_active = true;
         if self.in_think {
-            self.dsml_in_think = true;
+            self.stanza_in_think = true;
         }
-        self.dsml_start_tail.clear();
+        self.stanza_start_tail.clear();
         self.post_think_gap = false;
         self.parser.feed(self.parser.start_marker());
-        self.scan = DsmlScan::Between;
+        self.scan = StanzaScan::Between;
         self.viz_start();
     }
 
@@ -2172,7 +2173,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// the literal text `</think>` (this repo's own sources and docs do), and
     /// swallowing it there would silently corrupt what gets written.
     fn think_close_is_control(&self) -> bool {
-        !self.dsml_active || self.parser.state() != ParseState::ParamValue
+        !self.stanza_active || self.parser.state() != ParseState::ParamValue
     }
 
     /// Settles a `</think>` that was swallowed as parameter-value content by a
@@ -2196,7 +2197,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         self.pseudo_tool.reset_line();
     }
 
-    fn malformed_dsml(&mut self, msg: &str) {
+    fn malformed_stanza(&mut self, msg: &str) {
         if self.stream_error.is_some() {
             return;
         }
@@ -2208,7 +2209,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     fn pseudo_tool_call(&mut self, opener: &str) {
-        self.malformed_dsml(&format!(
+        self.malformed_stanza(&format!(
             "{opener} is not a tool call; tools are invoked with the tool-call syntax in the system prompt"
         ));
     }
@@ -2219,8 +2220,8 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     fn note_pseudo_tool_byte(&mut self, c: u8) {
-        // Deliberately NOT gated on `dsml_in_think`: that flag is sticky for
-        // the whole stream, so a generation in which the model tried DSML
+        // Deliberately NOT gated on `stanza_in_think`: that flag is sticky for
+        // the whole stream, so a generation in which the model tried a tool call
         // inside <think> and then fell back to `<task>` XML in its answer —
         // the exact issue #51 scenario — would go unreported.
         //
@@ -2230,7 +2231,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         // `PseudoToolDetector::feed`). `in_think` is passed through instead
         // so tag matching, and thus reporting, is still skipped while
         // thinking.
-        if self.output_frozen() || self.dsml_active || self.replay {
+        if self.output_frozen() || self.stanza_active || self.replay {
             return;
         }
         if let Some(opener) = self.pseudo_tool.feed(c, self.in_think) {
@@ -2241,7 +2242,7 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// Matches the last line at end of stream: a hallucinated tag as the final
     /// line, with no trailing newline, is still a hallucinated call.
     fn flush_pseudo_tool(&mut self) {
-        if self.output_frozen() || self.dsml_active || self.replay {
+        if self.output_frozen() || self.stanza_active || self.replay {
             return;
         }
         if let Some(opener) = self.pseudo_tool.finish_line(self.in_think) {
@@ -2250,11 +2251,11 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     fn flush_start_tail(&mut self) {
-        if self.dsml_start_tail.is_empty() {
+        if self.stanza_start_tail.is_empty() {
             return;
         }
         self.post_think_gap = false;
-        let held = std::mem::take(&mut self.dsml_start_tail);
+        let held = std::mem::take(&mut self.stanza_start_tail);
         for b in held {
             self.write_char(b);
             self.note_pseudo_tool_byte(b);
@@ -2273,30 +2274,30 @@ impl<S: RenderSink> StreamRenderer<S> {
         // Swallow the visual whitespace gap the model emits right after
         // `</think>`; normal rendering resumes at the first non-space byte.
         if self.post_think_gap
-            && self.dsml_start_tail.is_empty()
+            && self.stanza_start_tail.is_empty()
             && matches!(c, b' ' | b'\t' | b'\r' | b'\n')
         {
             return;
         }
 
-        if !self.dsml_start_tail.is_empty() || c == b'<' {
-            if self.dsml_start_tail.len() < DSML_START_TAIL_CAP {
-                self.dsml_start_tail.push(c);
+        if !self.stanza_start_tail.is_empty() || c == b'<' {
+            if self.stanza_start_tail.len() < STANZA_START_TAIL_CAP {
+                self.stanza_start_tail.push(c);
             }
             let mut complete = false;
             let mut matched = Dialect::Qwen;
             if self.start_match(&mut complete, &mut matched) {
                 if complete {
                     self.adopt(matched);
-                    self.start_dsml();
+                    self.start_stanza();
                 }
                 return;
             }
             // The mismatching byte may itself start a new marker: flush all
             // but the trailing '<' and keep matching from there.
-            if self.dsml_start_tail.len() > 1 && self.dsml_start_tail.last() == Some(&b'<') {
+            if self.stanza_start_tail.len() > 1 && self.stanza_start_tail.last() == Some(&b'<') {
                 self.post_think_gap = false;
-                let held = std::mem::take(&mut self.dsml_start_tail);
+                let held = std::mem::take(&mut self.stanza_start_tail);
                 for &b in &held[..held.len() - 1] {
                     self.write_char(b);
                     self.note_pseudo_tool_byte(b);
@@ -2304,7 +2305,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                         return;
                     }
                 }
-                self.dsml_start_tail.push(b'<');
+                self.stanza_start_tail.push(b'<');
                 return;
             }
             self.flush_start_tail();
@@ -2324,7 +2325,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         let mut i = 0;
         while i < buf.len() {
             let rem = &buf[i..];
-            if self.dsml_active
+            if self.stanza_active
                 && self.parser.awaits_another_stanza()
                 && !matches!(rem[0], b' ' | b'\t' | b'\r' | b'\n')
             {
@@ -2338,7 +2339,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                 let start = self.parser.start_marker();
                 if rem.starts_with(start) {
                     for &b in start {
-                        self.feed_dsml_byte(b);
+                        self.feed_stanza_byte(b);
                     }
                     i += start.len();
                     continue;
@@ -2351,8 +2352,8 @@ impl<S: RenderSink> StreamRenderer<S> {
                 self.settle_parser_state();
                 continue;
             }
-            let quoted = self.in_think && !self.dsml_active && self.think_span.quoted();
-            if !self.dsml_active && !quoted && rem.starts_with(THINK_OPEN) {
+            let quoted = self.in_think && !self.stanza_active && self.think_span.quoted();
+            if !self.stanza_active && !quoted && rem.starts_with(THINK_OPEN) {
                 self.flush_start_tail();
                 self.post_think_gap = false;
                 self.in_think = true;
@@ -2362,7 +2363,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                 continue;
             }
             if !quoted && rem.starts_with(THINK_CLOSE) && self.think_close_is_control() {
-                if self.dsml_active {
+                if self.stanza_active {
                     // The model closed its thought part-way through a stanza.
                     // `</think>` is a control token, never stanza content, so
                     // it is consumed without reaching the parser and the call
@@ -2401,13 +2402,13 @@ impl<S: RenderSink> StreamRenderer<S> {
             }
 
             let c = rem[0];
-            if self.dsml_active {
-                self.feed_dsml_byte(c);
+            if self.stanza_active {
+                self.feed_stanza_byte(c);
             } else {
                 if self.in_think {
                     self.think_span.feed(c);
                 }
-                // In-think bytes still flow through the DSML start detector so
+                // In-think bytes still flow through the stanza start detector so
                 // an accidental in-think tool stanza is suppressed cleanly.
                 self.normal_byte(c);
             }
@@ -2417,7 +2418,7 @@ impl<S: RenderSink> StreamRenderer<S> {
         if finish {
             self.flush_start_tail();
             self.post_think_gap = false;
-            if self.dsml_active {
+            if self.stanza_active {
                 // A stanza cut off after swallowing a `</think>` never got to
                 // prove the token was payload text, so it is settled as the
                 // control token it most likely was.
@@ -2427,10 +2428,10 @@ impl<S: RenderSink> StreamRenderer<S> {
                 } else {
                     "[tool call interrupted]\n"
                 }));
-                self.dsml_active = false;
+                self.stanza_active = false;
             }
-            // Deliberately nothing here for `dsml_in_think` alone. That flag is
-            // set by `note_thinking_dsml_byte` the moment DSML-shaped bytes
+            // Deliberately nothing here for `stanza_in_think` alone. That flag is
+            // set by `note_thinking_stanza_byte` the moment opener-shaped bytes
             // appear inside `<think>`, which happens whenever the model reasons
             // *about* the syntax — quoting a marker is not calling a tool. Only
             // a stanza that reaches its stop token (or is cut off mid-flight)
@@ -3124,7 +3125,7 @@ mod tests {
     }
 
     #[test]
-    fn bash_stanza_hides_dsml_and_shows_banner() {
+    fn bash_stanza_hides_markup_and_shows_banner() {
         let text = format!("Let me look.\n{BASH_STANZA}");
         for sr in [run_chunked(&text), run_charwise(&text)] {
             let vis = &sr.sink().visible;
@@ -3133,7 +3134,7 @@ mod tests {
                 vis.contains("  💻 bash\n    ├─ command ─ ls -la"),
                 "{vis:?}"
             );
-            assert!(!vis.contains("DSML"), "{vis:?}");
+            assert!(!vis.contains("<tool_call>"), "{vis:?}");
             let fin = sr.finished();
             assert_eq!(fin.calls.len(), 1);
             assert_eq!(fin.calls[0].name, "bash");
@@ -3359,11 +3360,11 @@ mod tests {
         let fin = sr.finished();
         assert_eq!(fin.calls.len(), 1);
         assert!(fin.error.is_none(), "{:?}", fin.error);
-        assert!(fin.dsml_in_think, "the marker was still seen in thinking");
+        assert!(fin.stanza_in_think, "the marker was still seen in thinking");
     }
 
     #[test]
-    fn dsml_inside_think_is_executed() {
+    fn stanza_inside_think_is_executed() {
         let text = format!("<think>{BASH_STANZA}</think>ok");
         for sr in [run_chunked(&text), run_charwise(&text)] {
             let fin = sr.finished();
@@ -3376,7 +3377,7 @@ mod tests {
                 "{:?}",
                 sr.sink().visible
             );
-            // The banner renders like any other tool call, and raw DSML never
+            // The banner renders like any other tool call, and the raw stanza never
             // reaches either sink.
             assert!(
                 sr.sink()
@@ -3386,11 +3387,15 @@ mod tests {
                 sr.sink().visible
             );
             assert!(
-                !sr.sink().visible.contains("DSML"),
+                !sr.sink().visible.contains("<tool_call>"),
                 "{:?}",
                 sr.sink().visible
             );
-            assert!(!sr.sink().think.contains("DSML"), "{:?}", sr.sink().think);
+            assert!(
+                !sr.sink().think.contains("<tool_call>"),
+                "{:?}",
+                sr.sink().think
+            );
         }
     }
 
@@ -3407,7 +3412,7 @@ mod tests {
         assert!(!run_chunked("plain answer").finished().ended_in_think);
 
         // A stanza inside a think block that then closes: the DSML marker
-        // sets `dsml_active` mid-block, but `</think>` still arrives before
+        // sets `stanza_active` mid-block, but `</think>` still arrives before
         // the stream ends, so the block is not open at finish.
         let stanza_then_close = run_chunked(&format!("<think>a{BASH_STANZA}</think>tail"));
         assert!(!stanza_then_close.finished().ended_in_think);

@@ -561,7 +561,7 @@ Options:
       --think              ordinary thinking (default); same as /think medium
       --think-low          ask for brief reasoning (experimental; prompt-only)
       --think-max          maximum reasoning effort; needs --ctx 393216 or more
-      --think-level N      explicit reasoning effort 0..100 (DeepSeek V4.1 only)
+      --think-level N      explicit reasoning effort 0..100 (no current engine takes it)
       --nothink            disable thinking
       --chdir PATH         change working directory before starting
       --worktree NAME      start inside an isolated git worktree of this repo

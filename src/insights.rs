@@ -42,7 +42,7 @@
 //! # What the transcript can and cannot say
 //!
 //! plank stores a session as flat role-tagged text, so the statistics are
-//! recovered by re-parsing it: tool calls come from the DSML stanzas in
+//! recovered by re-parsing it: tool calls come from the tool-call stanzas in
 //! assistant turns (via [`crate::export::segments`], the same parse the HTML
 //! export uses), and tool outcomes from the `Tool result N (name):` framing
 //! [`crate::tools::dispatch_all`] writes, where a failure is any payload
@@ -398,7 +398,7 @@ fn result_blocks(payload: &str) -> Vec<&str> {
 /// Folds the tool calls of one assistant turn into `meta`, appending any
 /// newly touched file to `files`.
 ///
-/// The calls come back out of the message text through the same DSML parse
+/// The calls come back out of the message text through the same tool-call parse
 /// the HTML export uses, so a stanza the exporter would not render as a tool
 /// call is not counted as one here either.
 fn count_tool_calls(m: &Message, meta: &mut SessionMeta, files: &mut Vec<String>) {

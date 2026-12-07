@@ -14,7 +14,7 @@
 //!   LLM APIs (OpenAI-compatible in v1; Anthropic reserved). It reads the
 //!   structured-input boundary from §4.4 ([`crate::engine::Prompt::Structured`],
 //!   [`crate::sysprompt::provider_system_prompt`], and the tool registry) and
-//!   re-emits native tool calls as synthesized DSML, so the dispatch/renderer
+//!   re-emits native tool calls as synthesized Qwen, so the dispatch/renderer
 //!   stack stays backend-agnostic. It reuses the same blocking `ureq` transport
 //!   and [`read_sse`] reader as flavor (a); no async runtime is pulled in
 //!   (`refs/llms-sdk` is the wire-format reference, not a runtime dependency —

@@ -562,7 +562,7 @@ const PROMPT_BODY: &str = "Internal plank-agent context compaction request. This
 /// The closing instruction, kept **last** in the prompt so it is the final thing
 /// the model reads before it starts writing: any caller-supplied instructions go
 /// above it and cannot displace the no-tools rule.
-const PROMPT_TRAILER: &str = "After the summary, stop. Do not continue the user task, do not call tools, and do not output thinking tags or DSML markup.\n";
+const PROMPT_TRAILER: &str = "After the summary, stop. Do not continue the user task, do not call tools, and do not output thinking tags or tool-call markup.\n";
 
 /// Builds the private prompt used to ask the model for durable state.
 ///

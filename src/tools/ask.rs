@@ -158,7 +158,7 @@ pub fn tool_ask(asker: Option<&mut Box<dyn Asker>>, call: &ToolCall) -> String {
 ///
 /// Options arrive as a JSON array in the `options` argument — a list of
 /// `{"label": "...", "description": "..."}` objects; the array carries the
-/// structure DSML's flat string parameters cannot. A count outside
+/// structure the tool-call syntax's flat string parameters cannot. A count outside
 /// [`MIN_OPTIONS`]..=[`max_options`] is a dispatch error.
 fn parse_options(call: &ToolCall) -> Result<Vec<AskOption>, String> {
     let raw = call.arg_value("options").unwrap_or("").trim();

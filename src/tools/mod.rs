@@ -217,6 +217,10 @@ pub struct ToolContext {
     /// `memory::apply_verdicts_to`'s `log_dest`, and for the same reason: it
     /// lets a test redirect the audit log without ever setting `HOME`.
     pub memory_log_path: Option<PathBuf>,
+    /// Overrides the directory holding the user-scope `MEMORY.md` the
+    /// background memory pass reads and rewrites; `None` uses the real
+    /// `~/.plank` (production behavior). A test points it at a scratch dir.
+    pub memory_user_root: Option<PathBuf>,
     /// Overrides where tool-side failures (a trapping `tool_resume`) are
     /// appended; `None` uses the real `~/.plank/errors.log` (production
     /// behavior). Same reason as `memory_log_path`: a test redirects it
@@ -409,6 +413,7 @@ impl ToolContext {
             editor_refusal: None,
             wrote_memory: false,
             memory_log_path: None,
+            memory_user_root: None,
             error_log_path: None,
             grid_routes: BTreeMap::new(),
             edit_upto: true,
@@ -1086,7 +1091,7 @@ fn tool_exit_plan_mode(ctx: &mut ToolContext, call: &ToolCall) -> String {
     }
 }
 
-/// Executes all calls of one DSML block, framing each result with its label.
+/// Executes all calls of one tool-call block, framing each result with its label.
 ///
 /// Mirrors `agent_execute_tool_calls`, so the model can associate
 /// observations with calls.

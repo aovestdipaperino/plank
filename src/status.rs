@@ -1476,7 +1476,7 @@ pub const TOOL_BLINK_MS: u64 = 800;
 /// The tools currently executing, as a display label (e.g. `read_file, bash`),
 /// paired with the moment the run ended (`None` while still running).
 ///
-/// Unlike a flash tip a running label has no expiry: it is posted when a DSML
+/// Unlike a flash tip a running label has no expiry: it is posted when a tool-call
 /// block's tool calls start and stays up for exactly as long as they run, then
 /// for [`TOOL_LINGER_MS`] more. While it is set it owns the status bar's tail
 /// Lifecycle of the footer's running-tools label.

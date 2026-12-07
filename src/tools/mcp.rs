@@ -1538,7 +1538,7 @@ pub fn append_server_instructions(out: &mut String, servers: &[McpServer]) {
 // Tool dispatch
 // ============================================================================
 
-/// Converts DSML call arguments into a JSON `arguments` object.
+/// Converts tool-call arguments into a JSON `arguments` object.
 ///
 /// Per the tools-prompt contract, `string=true` args are raw text needing
 /// JSON escaping and `string=false` args are already-valid JSON literals
@@ -1709,7 +1709,7 @@ pub fn tool_mcp_call(servers: &mut [McpServer], call: &ToolCall) -> McpOutput {
 /// constrained tool calling — will not let the model emit a function name that
 /// was never declared. Without this escape hatch, narrowing the declared set
 /// would make every directory tool unreachable rather than merely unschema'd.
-/// The text path needs no equivalent: there the model writes DSML, which is
+/// The text path needs no equivalent: there the model writes tool-call markup, which is
 /// free text and can name any tool.
 #[must_use]
 pub fn tool_mcp_invoke(servers: &mut [McpServer], call: &ToolCall) -> McpOutput {

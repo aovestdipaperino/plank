@@ -895,7 +895,7 @@ pub fn resolve_profile(
 /// protocol, or `None` when it does.
 ///
 /// Without [`crate::sysprompt::TOOL_PROTOCOL_TOKEN`] the model is handed the
-/// schema block but not the DSML call syntax, so it can see its tools and
+/// schema block but not the tool-call syntax, so it can see its tools and
 /// has no way to call them. That can be a deliberate chat-only profile, so
 /// it warns rather than refusing.
 #[must_use]

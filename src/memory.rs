@@ -60,7 +60,11 @@ pub fn path_for(scope: Scope, cwd: &Path) -> Option<PathBuf> {
 /// `~/.plank/MEMORY.md` — the `Scope::Project` branch is untouched, since
 /// that scope already gets its own hermetic redirection through `cwd`.
 #[must_use]
-fn scoped_path_for(scope: Scope, cwd: &Path, user_root: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn scoped_path_for(
+    scope: Scope,
+    cwd: &Path,
+    user_root: Option<&Path>,
+) -> Option<PathBuf> {
     match (scope, user_root) {
         (Scope::User, Some(root)) => Some(root.join("MEMORY.md")),
         _ => path_for(scope, cwd),

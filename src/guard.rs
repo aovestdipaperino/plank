@@ -266,7 +266,7 @@ impl Nudge {
 
 /// Consecutive byte-identical failed passes before the turn is ended.
 ///
-/// A failed pass is one whose output never reached dispatch: malformed DSML,
+/// A failed pass is one whose output never reached dispatch: malformed tool-call markup,
 /// a preflight refusal. Those never reach [`LoopGuard::observe`], so before
 /// this cap nothing bounded them at all, and `repro-1790964046` spent 22
 /// minutes on 256 copies of one malformed call. Three is the same
