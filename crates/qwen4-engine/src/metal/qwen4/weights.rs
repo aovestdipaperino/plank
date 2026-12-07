@@ -111,10 +111,24 @@ pub struct ResLayer {
     pub ffn: ResFfn,
 }
 
+/// Resident layer-40 MTP predictor weights (`blk.40.*` and `blk.40.nextn.*`).
+#[derive(Debug)]
+pub struct ResMtpLayer {
+    pub hc_attn: ResHc,
+    pub hc_ffn: ResHc,
+    pub attn: ResAttn,
+    pub ffn: ResFfn,
+    pub eh_proj: Res,
+    pub enorm: Res,
+    pub hnorm: Res,
+    pub hc_head: ResHc,
+}
+
 /// Every Qwen4 weight kept resident on Metal.
 #[derive(Debug)]
 pub struct Weights {
     pub layers: Vec<ResLayer>,
+    pub mtp: Option<ResMtpLayer>,
     pub output: Res,
     pub output_hc: ResHc,
     bytes: u64,
@@ -198,10 +212,29 @@ impl Weights {
                 ffn,
             });
         }
+        let mtp = match m.mtp() {
+            Some(mtp) => {
+                let Mixer::Attn(attn_w) = &mtp.layer.mixer else {
+                    return Err(Error::Format("MTP layer 40 mixer must be attention".into()));
+                };
+                Some(ResMtpLayer {
+                    hc_attn: take_hc(&mut map, &mtp.layer.hc_attn)?,
+                    hc_ffn: take_hc(&mut map, &mtp.layer.hc_ffn)?,
+                    attn: take_attn(&mut map, attn_w)?,
+                    ffn: take_ffn(&mut map, &mtp.layer.ffn)?,
+                    eh_proj: take_res(&mut map, &mtp.eh_proj)?,
+                    enorm: take_res(&mut map, &mtp.enorm)?,
+                    hnorm: take_res(&mut map, &mtp.hnorm)?,
+                    hc_head: take_hc(&mut map, &mtp.hc_head)?,
+                })
+            }
+            None => None,
+        };
         debug_assert!(map.is_empty(), "unclaimed Metal weight buffers");
 
         Ok(Self {
             layers,
+            mtp,
             output,
             output_hc,
             bytes: total,

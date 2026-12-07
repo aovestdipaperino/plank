@@ -495,6 +495,60 @@ mod tests {
         parse(&header("", |b| b)).unwrap()
     }
 
+    /// A GGUF [`Builder`] pre-populated with the A3B metadata for `n_nextn`
+    /// (`0` or `1`), for synthetic `Model::open` tests.
+    pub(super) fn a3b_header_builder(n_nextn: u32) -> Builder {
+        let n_layer = a3b::N_TRUNK + n_nextn;
+        let ratios: Vec<i32> = (0..n_layer)
+            .map(|il| if il == 40 || (il + 1) % 4 == 0 { 4 } else { 0 })
+            .collect();
+        let u32s: [(&str, u32); 30] = [
+            ("embedding_length", 2048),
+            ("nextn_predict_layers", n_nextn),
+            ("block_count", n_layer),
+            ("attention.head_count", 16),
+            ("attention.head_count_kv", 2),
+            ("attention.key_length", 256),
+            ("attention.value_length", 256),
+            ("rope.dimension_count", 64),
+            ("context_length", 1_048_576),
+            ("expert_count", 256),
+            ("expert_used_count", 8),
+            ("expert_feed_forward_length", 512),
+            ("expert_shared_feed_forward_length", 512),
+            ("ssm.conv_kernel", 4),
+            ("ssm.state_size", 128),
+            ("ssm.group_count", 16),
+            ("ssm.time_step_rank", 32),
+            ("ssm.inner_size", 4096),
+            ("full_attention_interval", 4),
+            ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 256),
+            ("attention.indexer.head_count", 4),
+            ("attention.indexer.key_length", 128),
+            ("attention.indexer.top_k", 2048),
+            ("ple.ngram_size", 3),
+            ("ple.heads_per_ngram", 8),
+            ("ple.conv_kernel", 4),
+            ("ple.eos_token_id", 248_044),
+            ("embedding_length_per_layer_input", 128),
+            ("ple.row_dimension", 128),
+        ];
+        let mut b = Builder::new().kv_string("general.architecture", ARCH);
+        for (key, v) in u32s {
+            b = b.kv_u32(&format!("{ARCH}.{key}"), v);
+        }
+        let tokens = vec![""; a3b::N_VOCAB];
+        b.kv_f32("qwen4exp.rope.freq_base", 1.0e7)
+            .kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1.0e-6)
+            .kv_i32s("qwen4exp.attention.compress_ratios", &ratios)
+            .kv_i32s("qwen4exp.ple.layers", &[1])
+            .kv_u64s("qwen4exp.ple.layer_multipliers", &MULTIPLIERS)
+            .kv_u64s("qwen4exp.ple.head_offsets", &OFFSETS)
+            .kv_u64s("qwen4exp.ple.head_vocab_sizes", &VOCAB)
+            .kv_strings("tokenizer.ggml.tokens", &tokens)
+    }
+
     fn parse(bytes: &[u8]) -> Result<Config> {
         Config::from_gguf(&Gguf::parse(bytes).unwrap())
     }

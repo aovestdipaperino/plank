@@ -263,7 +263,11 @@ pub fn bytes_per_token(m: &Model, ctx: usize) -> u64 {
     let cfg = m.config();
     let mut dense = 0u64;
     let mut experts = 0u64;
+    let mtp_prefix = format!("blk.{}.", cfg.n_trunk());
     for t in m.metal_resident() {
+        if t.name.starts_with(&mtp_prefix) {
+            continue;
+        }
         if is_expert(t) {
             experts += t.byte_len();
         } else {

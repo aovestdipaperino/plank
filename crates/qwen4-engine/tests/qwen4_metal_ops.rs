@@ -142,14 +142,14 @@ fn gguf_planned_resident_bytes(path: &Path) -> u64 {
     let g = Gguf::open(path).expect("open gguf");
     let mut sum = 0u64;
     for t in &g.tensors {
-        let is_trunk = t
+        let is_layer = t
             .name
             .strip_prefix("blk.")
             .and_then(|s| s.split('.').next())
             .and_then(|n| n.parse::<usize>().ok())
-            .is_some_and(|il| il < 40);
+            .is_some_and(|il| il <= 40);
         let is_out = t.name == "output.weight" || t.name.starts_with("output_hc_");
-        if is_trunk || is_out {
+        if is_layer || is_out {
             let ty = WType::from_ggml(t.ggml_type)
                 .unwrap_or_else(|| panic!("unexpected type {} for {}", t.ggml_type, t.name));
             let cols = usize::try_from(t.dims[0]).expect("cols");
@@ -220,8 +220,8 @@ fn resident_set_is_the_planned_one() {
         w.bytes()
     );
     assert!(
-        (gib - 19.54).abs() <= 0.1,
-        "Q4K resident {gib:.2} GiB not within 0.1 of 19.54"
+        (gib - 20.02).abs() <= 0.1,
+        "Q4K resident {gib:.2} GiB not within 0.1 of 20.02"
     );
     for (il, l) in w.layers.iter().enumerate() {
         assert_eq!(l.ffn.gate_exps.rows, 512 * 256, "layer {il} gate_exps");

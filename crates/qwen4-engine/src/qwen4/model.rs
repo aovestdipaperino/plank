@@ -10,7 +10,8 @@
 //! every expert. `token_embd` is never resident: [`Model::embedding`] reads
 //! one row per call. The 38 GiB n-gram table is never resident either:
 //! [`Model::ngram_rows`] reads 128-value BF16 rows by `pread`, as
-//! `qwen4_ngram_read` does. The MTP block (`blk.40.*`) is not bound.
+//! `qwen4_ngram_read` does. When `qwen4exp.nextn_predict_layers == 1`,
+//! the MTP block (`blk.40.*`) is bound into [`MtpLayerWeights`].
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -284,6 +285,16 @@ pub struct Layer {
     pub ffn: FfnWeights,
 }
 
+/// The layer-40 MTP predictor block (`blk.40.*` and `blk.40.nextn.*`).
+#[derive(Debug)]
+pub struct MtpLayerWeights {
+    pub layer: Layer,
+    pub eh_proj: TensorRef,
+    pub enorm: TensorRef,
+    pub hnorm: TensorRef,
+    pub hc_head: HcWeights,
+}
+
 /// An open Qwen4 checkpoint.
 #[derive(Debug)]
 pub struct Model {
@@ -294,6 +305,7 @@ pub struct Model {
     output: TensorRef,
     output_hc: HcWeights,
     layers: Vec<Layer>,
+    mtp: Option<MtpLayerWeights>,
     ngram: TensorRef,
     resident: AtomicU64,
 }
@@ -396,6 +408,37 @@ fn expected(il: usize, cfg: &Config, experts: WType) -> Vec<Expect> {
     v
 }
 
+/// The 6 MTP-specific `nextn.*` tensors on layer `il` (`cfg.n_trunk()`).
+fn expected_mtp_extra(il: usize, cfg: &Config) -> Vec<Expect> {
+    let e = u(cfg.n_embd);
+    let hc = u(cfg.hc_dim());
+    let lr = u(cfg.hc_lowrank);
+    vec![
+        (
+            format!("blk.{il}.nextn.eh_proj.weight"),
+            WType::Q8_0,
+            vec![2 * e, e],
+        ),
+        (format!("blk.{il}.nextn.enorm.weight"), WType::F32, vec![e]),
+        (format!("blk.{il}.nextn.hnorm.weight"), WType::F32, vec![hc]),
+        (
+            format!("blk.{il}.nextn.hc_head_norm.weight"),
+            WType::F32,
+            vec![hc],
+        ),
+        (
+            format!("blk.{il}.nextn.hc_head_down.weight"),
+            WType::F16,
+            vec![hc, lr],
+        ),
+        (
+            format!("blk.{il}.nextn.hc_head_up.weight"),
+            WType::F16,
+            vec![lr, hc],
+        ),
+    ]
+}
+
 /// The global tensors other than the n-gram table.
 fn expected_globals(cfg: &Config) -> Vec<Expect> {
     let e = u(cfg.n_embd);
@@ -474,6 +517,11 @@ impl Model {
         for il in 0..cfg.n_trunk() {
             layers.push(bind_layer(&g, &cfg, il, experts)?);
         }
+        let mtp = if cfg.n_nextn == 1 {
+            Some(bind_mtp(&g, &cfg, cfg.n_trunk(), experts)?)
+        } else {
+            None
+        };
         let mut globals = Binder {
             g: &g,
             list: expected_globals(&cfg).into_iter(),
@@ -495,6 +543,7 @@ impl Model {
             output,
             output_hc,
             layers,
+            mtp,
             ngram,
             resident: AtomicU64::new(0),
         })
@@ -514,6 +563,18 @@ impl Model {
     #[must_use]
     pub fn layer(&self, il: usize) -> &Layer {
         &self.layers[il]
+    }
+
+    /// The bound MTP predictor block (`blk.40.*`), when present.
+    #[must_use]
+    pub fn mtp(&self) -> Option<&MtpLayerWeights> {
+        self.mtp.as_ref()
+    }
+
+    /// Whether the checkpoint carries an MTP predictor block (`blk.40.*`).
+    #[must_use]
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// The output head (`output.weight`).
@@ -674,66 +735,32 @@ impl Model {
     }
 
     /// Every tensor the Metal graph keeps resident, in file order: all trunk
-    /// layer tensors (all 256 experts of each), `output` and `output_hc_*`.
-    /// Not `token_embd` (staged per token on the host, as
-    /// `qwen4_graph_stage_inputs` does), not the n-gram table, not the MTP
-    /// block 40 (never bound).
+    /// layer tensors (all 256 experts of each), the MTP block 40 (when
+    /// present), `output` and `output_hc_*`. Not `token_embd` (staged per
+    /// token on the host, as `qwen4_graph_stage_inputs` does), not the n-gram
+    /// table.
     #[must_use]
     pub fn metal_resident(&self) -> Vec<&TensorRef> {
         let mut v: Vec<&TensorRef> = vec![&self.output];
         push_hc(&mut v, &self.output_hc);
         for l in &self.layers {
-            push_hc(&mut v, &l.hc_attn);
-            push_hc(&mut v, &l.hc_ffn);
-            match &l.mixer {
-                Mixer::Gdn(w) => v.extend([
-                    &w.qkv, &w.gate, &w.alpha, &w.beta, &w.conv, &w.a, &w.dt_bias, &w.norm, &w.out,
-                ]),
-                Mixer::Attn(w) => v.extend([
-                    &w.q,
-                    &w.k,
-                    &w.v,
-                    &w.q_norm,
-                    &w.k_norm,
-                    &w.output,
-                    &w.idx_q,
-                    &w.idx_k,
-                    &w.idx_q_norm,
-                    &w.idx_k_norm,
-                ]),
-            }
-            if let Some(p) = &l.ple {
-                v.extend([
-                    &p.key,
-                    &p.value,
-                    &p.norm_key,
-                    &p.norm_query,
-                    &p.norm_conv,
-                    &p.conv,
-                ]);
-            }
-            let f = &l.ffn;
-            v.extend([
-                &f.router,
-                &f.shexp_gate_inp,
-                &f.gate_shexp,
-                &f.up_shexp,
-                &f.down_shexp,
-                &f.gate_exps.tensor,
-                &f.up_exps.tensor,
-                &f.down_exps.tensor,
-            ]);
+            push_layer(&mut v, l);
+        }
+        if let Some(m) = &self.mtp {
+            push_layer(&mut v, &m.layer);
+            v.extend([&m.eh_proj, &m.enorm, &m.hnorm]);
+            push_hc(&mut v, &m.hc_head);
         }
         v.sort_by_key(|t| t.offset);
         v
     }
 
-    /// Loads every trunk tensor and expert slice, and the output head and
-    /// output mix, each the way the forward pass reads it: F32 tensors as
-    /// values ([`Model::f32s`]), except the two F32 matrices the `MoE` runs
-    /// through matvecs (the router and the shared-expert gate input), which
-    /// load as rows like every other matrix. `token_embd` and the n-gram
-    /// table stay on disk.
+    /// Loads every trunk tensor and expert slice, the MTP block (when
+    /// present), and the output head and output mix, each the way the forward
+    /// pass reads it: F32 tensors as values ([`Model::f32s`]), except the two
+    /// F32 matrices the `MoE` runs through matvecs (the router and the
+    /// shared-expert gate input), which load as rows like every other matrix.
+    /// `token_embd` and the n-gram table stay on disk.
     ///
     /// # Errors
     /// `Error::Io` when a read fails.
@@ -743,38 +770,12 @@ impl Model {
         let mut matrices: Vec<&TensorRef> = Vec::new();
         push_hc(&mut tensors, &self.output_hc);
         for l in &self.layers {
-            push_hc(&mut tensors, &l.hc_attn);
-            push_hc(&mut tensors, &l.hc_ffn);
-            match &l.mixer {
-                Mixer::Gdn(w) => tensors.extend([
-                    &w.qkv, &w.gate, &w.alpha, &w.beta, &w.conv, &w.a, &w.dt_bias, &w.norm, &w.out,
-                ]),
-                Mixer::Attn(w) => tensors.extend([
-                    &w.q,
-                    &w.k,
-                    &w.v,
-                    &w.q_norm,
-                    &w.k_norm,
-                    &w.output,
-                    &w.idx_q,
-                    &w.idx_k,
-                    &w.idx_q_norm,
-                    &w.idx_k_norm,
-                ]),
-            }
-            if let Some(p) = &l.ple {
-                tensors.extend([
-                    &p.key,
-                    &p.value,
-                    &p.norm_key,
-                    &p.norm_query,
-                    &p.norm_conv,
-                    &p.conv,
-                ]);
-            }
-            let f = &l.ffn;
-            tensors.extend([&f.gate_shexp, &f.up_shexp, &f.down_shexp]);
-            matrices.extend([&f.router, &f.shexp_gate_inp]);
+            push_layer_preload(&mut tensors, &mut matrices, l);
+        }
+        if let Some(m) = &self.mtp {
+            push_layer_preload(&mut tensors, &mut matrices, &m.layer);
+            tensors.extend([&m.eh_proj, &m.enorm, &m.hnorm]);
+            push_hc(&mut tensors, &m.hc_head);
         }
         for t in matrices {
             self.rows(t)?;
@@ -786,7 +787,7 @@ impl Model {
                 self.rows(t)?;
             }
         }
-        for l in &self.layers {
+        for l in self.layers.iter().chain(self.mtp.iter().map(|m| &m.layer)) {
             for x in [&l.ffn.gate_exps, &l.ffn.up_exps, &l.ffn.down_exps] {
                 for e in 0..x.slices.len() {
                     self.expert_rows(x, e)?;
@@ -802,6 +803,88 @@ fn push_hc<'a>(v: &mut Vec<&'a TensorRef>, w: &'a HcWeights) {
     if let Some(i) = &w.inject {
         v.push(i);
     }
+}
+
+fn push_layer<'a>(v: &mut Vec<&'a TensorRef>, l: &'a Layer) {
+    push_hc(v, &l.hc_attn);
+    push_hc(v, &l.hc_ffn);
+    match &l.mixer {
+        Mixer::Gdn(w) => v.extend([
+            &w.qkv, &w.gate, &w.alpha, &w.beta, &w.conv, &w.a, &w.dt_bias, &w.norm, &w.out,
+        ]),
+        Mixer::Attn(w) => v.extend([
+            &w.q,
+            &w.k,
+            &w.v,
+            &w.q_norm,
+            &w.k_norm,
+            &w.output,
+            &w.idx_q,
+            &w.idx_k,
+            &w.idx_q_norm,
+            &w.idx_k_norm,
+        ]),
+    }
+    if let Some(p) = &l.ple {
+        v.extend([
+            &p.key,
+            &p.value,
+            &p.norm_key,
+            &p.norm_query,
+            &p.norm_conv,
+            &p.conv,
+        ]);
+    }
+    let f = &l.ffn;
+    v.extend([
+        &f.router,
+        &f.shexp_gate_inp,
+        &f.gate_shexp,
+        &f.up_shexp,
+        &f.down_shexp,
+        &f.gate_exps.tensor,
+        &f.up_exps.tensor,
+        &f.down_exps.tensor,
+    ]);
+}
+
+fn push_layer_preload<'a>(
+    tensors: &mut Vec<&'a TensorRef>,
+    matrices: &mut Vec<&'a TensorRef>,
+    l: &'a Layer,
+) {
+    push_hc(tensors, &l.hc_attn);
+    push_hc(tensors, &l.hc_ffn);
+    match &l.mixer {
+        Mixer::Gdn(w) => tensors.extend([
+            &w.qkv, &w.gate, &w.alpha, &w.beta, &w.conv, &w.a, &w.dt_bias, &w.norm, &w.out,
+        ]),
+        Mixer::Attn(w) => tensors.extend([
+            &w.q,
+            &w.k,
+            &w.v,
+            &w.q_norm,
+            &w.k_norm,
+            &w.output,
+            &w.idx_q,
+            &w.idx_k,
+            &w.idx_q_norm,
+            &w.idx_k_norm,
+        ]),
+    }
+    if let Some(p) = &l.ple {
+        tensors.extend([
+            &p.key,
+            &p.value,
+            &p.norm_key,
+            &p.norm_query,
+            &p.norm_conv,
+            &p.conv,
+        ]);
+    }
+    let f = &l.ffn;
+    tensors.extend([&f.gate_shexp, &f.up_shexp, &f.down_shexp]);
+    matrices.extend([&f.router, &f.shexp_gate_inp]);
 }
 
 /// The routed experts' type: all `Q4_K` or all `Q8_0` over every trunk layer.
@@ -910,6 +993,30 @@ fn bind_layer(g: &Gguf, cfg: &Config, il: usize, experts: WType) -> Result<Layer
         mixer,
         ple,
         ffn,
+    })
+}
+
+fn bind_mtp(g: &Gguf, cfg: &Config, il: usize, experts: WType) -> Result<MtpLayerWeights> {
+    let layer = bind_layer(g, cfg, il, experts)?;
+    let mut b = Binder {
+        g,
+        list: expected_mtp_extra(il, cfg).into_iter(),
+    };
+    let eh_proj = b.take()?;
+    let enorm = b.take()?;
+    let hnorm = b.take()?;
+    let hc_head = HcWeights {
+        norm: b.take()?,
+        down: b.take()?,
+        up: b.take()?,
+        inject: None,
+    };
+    Ok(MtpLayerWeights {
+        layer,
+        eh_proj,
+        enorm,
+        hnorm,
+        hc_head,
     })
 }
 
@@ -1168,6 +1275,20 @@ mod tests {
         assert!(m.layer(1).ple.is_some());
         assert_eq!(m.layers.iter().filter(|l| l.ple.is_some()).count(), 1);
         assert_eq!(m.layer(0).ffn.gate_exps.tensor.ty, WType::Q4K);
+        assert!(m.has_mtp());
+        let mtp = m.mtp().expect("Q4K checkpoint carries blk.40 MTP");
+        assert!(matches!(mtp.layer.mixer, Mixer::Attn(_)));
+        assert!(mtp.layer.ple.is_none());
+        assert_eq!(mtp.eh_proj.dims, vec![4096, 2048]);
+        assert_eq!(mtp.enorm.dims, vec![2048]);
+        assert_eq!(mtp.hnorm.dims, vec![8192]);
+        assert!(mtp.hc_head.inject.is_none());
+        let res = m.metal_resident();
+        // 40 trunk layers (30*25 + 10*26 + 6 PLE = 1016) + 1 MTP layer (26 + 6 = 32)
+        // + output (1) + output_hc (3) = 1052 resident tensors.
+        assert_eq!(res.len(), 1052);
+        let res_bytes: u64 = res.iter().map(|t| t.byte_len()).sum();
+        assert!(res_bytes > 20_000_000_000, "res_bytes={res_bytes}");
 
         let k = kernels();
         let mut emb = vec![0.0f32; 2048];
@@ -1250,6 +1371,8 @@ mod tests {
         assert_eq!(m.resident_bytes(), 0);
         assert_eq!(m.layers.len(), 40);
         assert_eq!(m.layer(39).ffn.down_exps.tensor.ty, WType::Q8_0);
+        assert!(m.has_mtp());
+        assert_eq!(m.metal_resident().len(), 1052);
         let k = kernels();
         // Row 130000 of the 2-D view is expert 253, row 464.
         let gate = m
@@ -1259,5 +1382,92 @@ mod tests {
         gate.dequant(130_000 % 512, &mut out);
         let want = kernel_row(&k, "Q8", "blk.0.ffn_gate_exps.weight", 130_000);
         assert!(same_bits(&out, &want));
+    }
+
+    fn write_synthetic_gguf(
+        tag: &str,
+        n_nextn: u32,
+        drop_tensor: Option<&str>,
+        bad_shape: Option<(&str, &[u64])>,
+    ) -> PathBuf {
+        let mut cfg = a3b_config();
+        cfg.n_nextn = n_nextn as usize;
+        cfg.n_layer = 40 + cfg.n_nextn;
+        let mut b = crate::qwen4::tests::a3b_header_builder(n_nextn);
+        let mut all: Vec<Expect> = Vec::new();
+        for il in 0..40 {
+            all.extend(expected(il, &cfg, WType::Q4K));
+        }
+        if n_nextn == 1 {
+            all.extend(expected(40, &cfg, WType::Q4K));
+            all.extend(expected_mtp_extra(40, &cfg));
+        }
+        all.extend(expected_globals(&cfg));
+        all.push((
+            "per_layer_token_embd.weight".into(),
+            WType::Bf16,
+            vec![128, 160_003_584],
+        ));
+        let mut off = 0u64;
+        for (name, ty, dims) in all {
+            if drop_tensor == Some(name.as_str()) {
+                continue;
+            }
+            let d: &[u64] = match bad_shape {
+                Some((target, override_dims)) if target == name => override_dims,
+                _ => &dims,
+            };
+            b = b.tensor(&name, d, ty.ggml_type(), off);
+            off += 64;
+        }
+        let path =
+            std::env::temp_dir().join(format!("qwen4_mtp_synth_{tag}_{}.gguf", std::process::id()));
+        std::fs::write(&path, b.build()).expect("write synthetic gguf");
+        path
+    }
+
+    #[test]
+    fn synthetic_mtp_binds_and_validates() {
+        // (a) n_nextn == 1 binds blk.40.* and includes all 32 MTP tensors in metal_resident().
+        let p1 = write_synthetic_gguf("nextn1", 1, None, None);
+        let m1 = Model::open(&p1).expect("open synthetic n_nextn=1");
+        std::fs::remove_file(&p1).ok();
+        assert!(m1.has_mtp());
+        let mtp = m1.mtp().expect("mtp bound");
+        assert!(matches!(mtp.layer.mixer, Mixer::Attn(_)));
+        assert!(mtp.layer.ple.is_none());
+        assert_eq!(mtp.eh_proj.name, "blk.40.nextn.eh_proj.weight");
+        assert_eq!(mtp.eh_proj.dims, vec![4096, 2048]);
+        assert_eq!(mtp.enorm.dims, vec![2048]);
+        assert_eq!(mtp.hnorm.dims, vec![8192]);
+        assert!(mtp.hc_head.inject.is_none());
+        let res1 = m1.metal_resident();
+        assert_eq!(res1.len(), 1052);
+        assert!(res1.iter().any(|t| t.name == "blk.40.nextn.eh_proj.weight"));
+
+        // (b1) missing blk.40.nextn.eh_proj.weight returns Error::Format.
+        let p_miss = write_synthetic_gguf("miss_eh", 1, Some("blk.40.nextn.eh_proj.weight"), None);
+        let err = Model::open(&p_miss).unwrap_err();
+        std::fs::remove_file(&p_miss).ok();
+        assert!(matches!(err, Error::Format(_)), "got {err:?}");
+
+        // (b2) wrong shape on blk.40.nextn.eh_proj.weight returns Error::Format.
+        let p_bad = write_synthetic_gguf(
+            "bad_eh",
+            1,
+            None,
+            Some(("blk.40.nextn.eh_proj.weight", &[2048, 2048])),
+        );
+        let err = Model::open(&p_bad).unwrap_err();
+        std::fs::remove_file(&p_bad).ok();
+        assert!(matches!(err, Error::Format(_)), "got {err:?}");
+
+        // (c) n_nextn == 0 succeeds with mtp == None and 1020 resident tensors.
+        let p0 = write_synthetic_gguf("nextn0", 0, None, None);
+        let m0 = Model::open(&p0).expect("open synthetic n_nextn=0");
+        std::fs::remove_file(&p0).ok();
+        assert!(!m0.has_mtp());
+        assert!(m0.mtp().is_none());
+        assert_eq!(m0.metal_resident().len(), 1020);
     }
 }
