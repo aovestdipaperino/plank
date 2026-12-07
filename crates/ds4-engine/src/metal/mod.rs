@@ -49,6 +49,8 @@ pub enum Fc {
     Short(i16),
     /// `MTLDataTypeInt`.
     Int(i32),
+    /// `MTLDataTypeUInt`.
+    UInt(u32),
 }
 
 /// A pipeline cache key: the function name and its constants.
@@ -129,37 +131,36 @@ impl Context {
             return Ok(p.clone());
         }
         let fname = NSString::from_str(name);
-        let function = if consts.is_empty() {
-            self.library
-                .newFunctionWithName(&fname)
-                .ok_or_else(|| metal_err(name, "function not found"))?
-        } else {
-            let values = MTLFunctionConstantValues::new();
-            for &(index, fc) in consts {
-                let (b, s, i);
-                let (ptr, ty) = match fc {
-                    Fc::Bool(v) => {
-                        b = v;
-                        (NonNull::from(&b).cast(), MTLDataType::Bool)
-                    }
-                    Fc::Short(v) => {
-                        s = v;
-                        (NonNull::from(&s).cast(), MTLDataType::Short)
-                    }
-                    Fc::Int(v) => {
-                        i = v;
-                        (NonNull::from(&i).cast(), MTLDataType::Int)
-                    }
-                };
-                // SAFETY: `ptr` points at a live local of the Rust type
-                // matching `ty` (bool is one byte like Metal's bool); Metal
-                // copies the value before returning.
-                unsafe { values.setConstantValue_type_atIndex(ptr, ty, index) };
-            }
-            self.library
-                .newFunctionWithName_constantValues_error(&fname, &values)
-                .map_err(|e| metal_err(name, e))?
-        };
+        let values = MTLFunctionConstantValues::new();
+        for &(index, fc) in consts {
+            let (vb, vs, vi, vu);
+            let (ptr, ty) = match fc {
+                Fc::Bool(v) => {
+                    vb = v;
+                    (NonNull::from(&vb).cast(), MTLDataType::Bool)
+                }
+                Fc::Short(v) => {
+                    vs = v;
+                    (NonNull::from(&vs).cast(), MTLDataType::Short)
+                }
+                Fc::Int(v) => {
+                    vi = v;
+                    (NonNull::from(&vi).cast(), MTLDataType::Int)
+                }
+                Fc::UInt(v) => {
+                    vu = v;
+                    (NonNull::from(&vu).cast(), MTLDataType::UInt)
+                }
+            };
+            // SAFETY: `ptr` points at a live local of the Rust type
+            // matching `ty` (bool is one byte like Metal's bool); Metal
+            // copies the value before returning.
+            unsafe { values.setConstantValue_type_atIndex(ptr, ty, index) };
+        }
+        let function = self
+            .library
+            .newFunctionWithName_constantValues_error(&fname, &values)
+            .map_err(|e| metal_err(name, e))?;
         let pipe = self
             .device
             .newComputePipelineStateWithFunction_error(&function)

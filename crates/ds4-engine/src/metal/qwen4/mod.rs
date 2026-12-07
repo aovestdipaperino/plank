@@ -27,6 +27,7 @@ pub mod cache;
 pub mod dense;
 pub mod gdn;
 pub mod hc;
+pub mod moe;
 pub mod ple;
 pub mod probe;
 pub mod profile;

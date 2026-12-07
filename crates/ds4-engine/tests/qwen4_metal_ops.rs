@@ -28,16 +28,18 @@ use ds4_engine::metal::Context;
 use ds4_engine::metal::qwen4::attn::{self, RopeArgs};
 use ds4_engine::metal::qwen4::cache::LayerCache;
 use ds4_engine::metal::qwen4::weights::{Res, ResMixer, Weights};
-use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, gdn, hc, ple, probe};
+use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, gdn, hc, moe, ple, probe};
 use ds4_engine::quant::f16;
 use ds4_engine::qwen4::attn as cpu_attn;
 use ds4_engine::qwen4::gdn as cpu_gdn;
 use ds4_engine::qwen4::hc as cpu_hc;
 use ds4_engine::qwen4::model::{AttnWeights, Mixer, Model, TensorRef, WType};
+use ds4_engine::qwen4::moe as cpu_moe;
 use ds4_engine::qwen4::ops as cpu_ops;
 use ds4_engine::qwen4::ple as cpu_ple;
 use ds4_engine::qwen4::pool::Pool;
 use ds4_engine::qwen4::rope::{Rope, text_pos3};
+use ds4_engine::qwen4::session::argmax as cpu_argmax;
 use ds4_engine::qwen4::state::KvF16;
 use qwen4_common::{Rng, fixture, q4k_path, q8_path, seeded, shared_model};
 use serde_json::Value;
@@ -1221,4 +1223,362 @@ fn attention_matches_the_cpu() {
         5e-4,
     );
     println!("attn T=2 straddle (2050, 2051): dense={r0:.4} sparse={r1:.4} (5e-4)");
+}
+
+struct MoeRef {
+    logits: Vec<f32>,
+    route: cpu_moe::Route,
+    sh_gate_logit: f32,
+    mid: Vec<Vec<f32>>,
+    part: Vec<Vec<f32>>,
+    r_out: Vec<f32>,
+}
+
+#[derive(Default)]
+struct MoeRatios {
+    w_diff: f32,
+    sh: f32,
+    mid: f32,
+    part: f32,
+    r: f32,
+}
+
+impl MoeRatios {
+    fn merge(&mut self, other: &Self) {
+        self.w_diff = self.w_diff.max(other.w_diff);
+        self.sh = self.sh.max(other.sh);
+        self.mid = self.mid.max(other.mid);
+        self.part = self.part.max(other.part);
+        self.r = self.r.max(other.r);
+    }
+}
+
+/// CPU per-slot `mid` (`silu(gate(x)) * up(x)`), `part` (`down(mid)`),
+/// `sh_gate_logit`, router logits, and `moe::step` + `hc::combine` on `r`.
+fn cpu_moe_reference(m: &Model, il: usize, x: &[f32], r_in: &[f32], inj_w: &[f32]) -> MoeRef {
+    let cfg = m.config();
+    let ffn = &m.layer(il).ffn;
+    let mut logits = vec![0.0f32; cfg.n_expert];
+    pool().matvec(&m.rows(&ffn.router).expect("router"), x, &mut logits);
+    let route = cpu_moe::route(&logits, cfg.n_expert_used);
+
+    let sh_gate_w = m.rows(&ffn.shexp_gate_inp).expect("shexp_gate_inp");
+    let sh_gate_logit = sh_gate_w.dot(0, x);
+
+    let n_slots = cfg.n_expert_used;
+    let mut mid = vec![vec![0.0f32; cfg.n_ff_exp]; n_slots + 1];
+    let mut part = vec![vec![0.0f32; cfg.n_embd]; n_slots + 1];
+    for s in 0..=n_slots {
+        let (gw, uw, dw) = if s < n_slots {
+            let e = route.experts[s];
+            (
+                m.expert_rows(&ffn.gate_exps, e).expect("gate_exps"),
+                m.expert_rows(&ffn.up_exps, e).expect("up_exps"),
+                m.expert_rows(&ffn.down_exps, e).expect("down_exps"),
+            )
+        } else {
+            (
+                m.rows(&ffn.gate_shexp).expect("gate_shexp"),
+                m.rows(&ffn.up_shexp).expect("up_shexp"),
+                m.rows(&ffn.down_shexp).expect("down_shexp"),
+            )
+        };
+        let mut g = vec![0.0f32; cfg.n_ff_exp];
+        let mut u = vec![0.0f32; cfg.n_ff_exp];
+        pool().matvec(&gw, x, &mut g);
+        pool().matvec(&uw, x, &mut u);
+        for d in 0..cfg.n_ff_exp {
+            mid[s][d] = cpu_ops::silu(g[d]) * u[d];
+        }
+        pool().matvec(&dw, &mid[s], &mut part[s]);
+    }
+
+    let mut blk = vec![0.0f32; cfg.n_embd];
+    cpu_moe::step(m, pool(), ffn, cfg, x, &mut blk, None).expect("cpu moe::step");
+    let mut r_out = r_in.to_vec();
+    cpu_hc::combine(&mut r_out, &blk, inj_w);
+    MoeRef {
+        logits,
+        route,
+        sh_gate_logit,
+        mid,
+        part,
+        r_out,
+    }
+}
+
+fn check_moe_row(
+    tag: &str,
+    m: &Model,
+    il: usize,
+    reference: &MoeRef,
+    scratch: &Scratch,
+    row: usize,
+) -> MoeRatios {
+    let cfg = m.config();
+    let n_slots = cfg.n_expert_used;
+    let n_out = n_slots + 1;
+    let hc_dim = cfg.n_hc * cfg.n_embd;
+
+    let gpu_sel_i32 = scratch.selected.read_i32(row * n_slots, n_slots);
+    let gpu_sel: Vec<usize> = gpu_sel_i32
+        .iter()
+        .map(|&v| usize::try_from(v).expect("non-negative expert id"))
+        .collect();
+    let gpu_w = scratch.weights.read_f32(row * n_slots, n_slots);
+    let gpu_sh_gate = scratch.sh_gate_logit.read_f32(row, 1)[0];
+    let gpu_mid = scratch
+        .mid
+        .read_f32(row * n_out * cfg.n_ff_exp, n_out * cfg.n_ff_exp);
+    let gpu_part = scratch
+        .part
+        .read_f32(row * n_out * cfg.n_embd, n_out * cfg.n_embd);
+    let gpu_r = scratch.r.read_f32(row * hc_dim, hc_dim);
+
+    let mut sorted = reference.logits.clone();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let margin = (sorted[n_slots - 1] - sorted[n_slots]).abs();
+    if gpu_sel != reference.route.experts {
+        assert!(
+            margin < 1e-5,
+            "{tag} L{il}: selected experts differ with 8th/9th margin {margin:.3e}: \
+             gpu={gpu_sel:?} cpu={:?}",
+            reference.route.experts
+        );
+        println!(
+            "{tag} L{il}: near-tie at 8th/9th router logit (margin {margin:.3e}): \
+             gpu={gpu_sel:?} cpu={:?}",
+            reference.route.experts
+        );
+    }
+
+    let mut w_diff = 0.0f32;
+    for (s, (&g, &r)) in gpu_w.iter().zip(&reference.route.weights).enumerate() {
+        let d = (g - r).abs();
+        assert!(
+            d <= 1e-6,
+            "{tag}: router weight[{s}] diff {d:.3e} (got {g}, ref {r}) exceeds 1e-6"
+        );
+        w_diff = w_diff.max(d);
+    }
+
+    let sh = check_close(
+        &format!("{tag} sh_gate_logit"),
+        &[gpu_sh_gate],
+        &[reference.sh_gate_logit],
+        1e-5,
+    );
+
+    let mut mid = 0.0f32;
+    let mut part = 0.0f32;
+    for s in 0..n_out {
+        let mr = check_close(
+            &format!("{tag} mid[{s}]"),
+            &gpu_mid[s * cfg.n_ff_exp..(s + 1) * cfg.n_ff_exp],
+            &reference.mid[s],
+            2e-5,
+        );
+        let pr = check_close(
+            &format!("{tag} part[{s}]"),
+            &gpu_part[s * cfg.n_embd..(s + 1) * cfg.n_embd],
+            &reference.part[s],
+            2e-5,
+        );
+        mid = mid.max(mr);
+        part = part.max(pr);
+    }
+
+    let r = check_close(&format!("{tag} R"), &gpu_r, &reference.r_out, 2e-5);
+    MoeRatios {
+        w_diff,
+        sh,
+        mid,
+        part,
+        r,
+    }
+}
+
+fn run_moe_case(c: &Context, scratch: &Scratch, m: &Model, w: &Weights, case: &Value) {
+    let file = case["file"].as_str().expect("file");
+    let cfg = m.config();
+    let il = usize_of(&case["layer"]);
+    let seed = u64_of(&case["x_seed"]);
+    let scale = f32_of(&case["x_scale"]);
+    let hc_dim = cfg.n_hc * cfg.n_embd;
+
+    let x0 = seeded(seed, cfg.n_embd, scale);
+    let r0 = seeded(seed + 500, hc_dim, 1.0);
+    let x1 = seeded(seed + 1000, cfg.n_embd, scale);
+    let r1 = seeded(seed + 1500, hc_dim, 1.0);
+
+    let mut inj0 = vec![0.0f32; cfg.n_hc];
+    let mut mixed_tmp = vec![0.0f32; cfg.n_embd];
+    cpu_hc::mix(
+        m,
+        pool(),
+        &m.layer(il).hc_ffn,
+        &r0,
+        &mut mixed_tmp,
+        Some(&mut inj0),
+    )
+    .expect("cpu hc_ffn mix 0");
+    let mut inj1 = vec![0.0f32; cfg.n_hc];
+    cpu_hc::mix(
+        m,
+        pool(),
+        &m.layer(il).hc_ffn,
+        &r1,
+        &mut mixed_tmp,
+        Some(&mut inj1),
+    )
+    .expect("cpu hc_ffn mix 1");
+
+    let ref0 = cpu_moe_reference(m, il, &x0, &r0, &inj0);
+    let ref1 = cpu_moe_reference(m, il, &x1, &r1, &inj1);
+
+    // T = 1: run hc_ffn mix to populate scratch.inj, then overwrite
+    // scratch.mixed with the exact M2 moe test vector x0.
+    scratch.r.write_f32(0, &r0);
+    let mut batch = c.batch().expect("batch hc1");
+    hc::mix(
+        &mut batch,
+        scratch,
+        &w.layers[il].hc_ffn,
+        scratch.r.all(),
+        1,
+    )
+    .expect("hc::mix T=1");
+    batch.finish().expect("finish hc1");
+
+    scratch.mixed.write_f32(0, &x0);
+    let mut batch = c.batch().expect("batch moe1");
+    moe::step(&mut batch, scratch, &w.layers[il].ffn, 1).expect("moe::step T=1");
+    batch.finish().expect("finish moe1");
+
+    let mut worst = check_moe_row(
+        &format!("{file} L{il} seed={seed} T=1"),
+        m,
+        il,
+        &ref0,
+        scratch,
+        0,
+    );
+
+    // T = 2: same for two tokens in one dispatch.
+    let mut r_both = r0.clone();
+    r_both.extend_from_slice(&r1);
+    scratch.r.write_f32(0, &r_both);
+    let mut batch = c.batch().expect("batch hc2");
+    hc::mix(
+        &mut batch,
+        scratch,
+        &w.layers[il].hc_ffn,
+        scratch.r.all(),
+        2,
+    )
+    .expect("hc::mix T=2");
+    batch.finish().expect("finish hc2");
+
+    let mut x_both = x0.clone();
+    x_both.extend_from_slice(&x1);
+    scratch.mixed.write_f32(0, &x_both);
+    let mut batch = c.batch().expect("batch moe2");
+    moe::step(&mut batch, scratch, &w.layers[il].ffn, 2).expect("moe::step T=2");
+    batch.finish().expect("finish moe2");
+
+    worst.merge(&check_moe_row(
+        &format!("{file} L{il} seed={seed} T=2[0]"),
+        m,
+        il,
+        &ref0,
+        scratch,
+        0,
+    ));
+    worst.merge(&check_moe_row(
+        &format!("{file} L{il} seed={seed} T=2[1]"),
+        m,
+        il,
+        &ref1,
+        scratch,
+        1,
+    ));
+    println!(
+        "moe {file} L{il} seed={seed}: w_diff={:.2e} sh={:.4} mid={:.4} part={:.4} R={:.4}",
+        worst.w_diff, worst.sh, worst.mid, worst.part, worst.r,
+    );
+}
+
+#[test]
+fn moe_matches_the_cpu() {
+    let Some((c, m_q4, w_q4)) = q4k_weights() else {
+        return;
+    };
+    let q8_loaded: Option<(&'static Model, Weights)> = q8_path().map(|p| {
+        let m8 = shared_model(&p);
+        let w8 = Weights::load(&c, m8, 0).expect("load Q8 Metal weights");
+        (m8, w8)
+    });
+    let scratch = Scratch::new(&c, 2, 256).expect("scratch");
+    let cases = layers_fixture()["moe"].as_array().expect("moe cases");
+
+    for case in cases {
+        let (m, w): (&Model, &Weights) = match case["file"].as_str().expect("file") {
+            "Q4K" => (m_q4, w_q4),
+            "Q8" => {
+                let Some((m8, w8)) = &q8_loaded else {
+                    println!("moe_matches_the_cpu: Q8 GGUF absent, skipping Q8 case");
+                    continue;
+                };
+                (*m8, w8)
+            }
+            other => panic!("unexpected file {other}"),
+        };
+        run_moe_case(&c, &scratch, m, w, case);
+    }
+}
+
+#[test]
+fn argmax_follows_the_kernel_rule() {
+    let Some(c) = ctx() else { return };
+    let n_vocab = 248_320usize;
+    let scratch = Scratch::new(&c, 1, 64).expect("scratch");
+
+    let run = |label: &str, row: &[f32]| {
+        scratch.logits.write_f32(0, row);
+        let mut batch = c.batch().expect("batch");
+        moe::argmax(&mut batch, &scratch, scratch.logits.all(), n_vocab).expect("moe::argmax");
+        batch.finish().expect("finish");
+        let gpu = u32::try_from(scratch.argmax_idx.read_i32(0, 1)[0]).expect("non-negative idx");
+        let cpu = cpu_argmax(row);
+        assert_eq!(gpu, cpu, "{label}: gpu={gpu} != cpu={cpu}");
+    };
+
+    // Maximum at index 0.
+    let mut row = vec![-10.0f32; n_vocab];
+    row[0] = 42.5;
+    run("max at 0", &row);
+
+    // Maximum at last index 248,319.
+    row[0] = -10.0;
+    row[n_vocab - 1] = 42.5;
+    run("max at 248319", &row);
+
+    // Duplicated maximum across the 4096-chunk boundary (4095 and 4096): lower wins.
+    row[n_vocab - 1] = -10.0;
+    row[4095] = 99.0;
+    row[4096] = 99.0;
+    run("tie 4095 vs 4096", &row);
+    assert_eq!(cpu_argmax(&row), 4095);
+
+    // NaN at the true maximum's place is skipped; second-highest wins.
+    row[4095] = f32::NAN;
+    row[4096] = f32::NAN;
+    row[123_456] = 55.0;
+    run("nan skipped", &row);
+    assert_eq!(cpu_argmax(&row), 123_456);
+
+    // All -inf answers 0 (matching host argmax's -1e30 floor).
+    let neg_inf = vec![f32::NEG_INFINITY; n_vocab];
+    run("all -inf", &neg_inf);
+    assert_eq!(cpu_argmax(&neg_inf), 0);
 }

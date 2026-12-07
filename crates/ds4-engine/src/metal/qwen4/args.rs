@@ -329,3 +329,74 @@ pub struct AttnDecodeArgs {
 // ds4_metal_args_qwen4_attn_decode: 12 x 4-byte fields = 48 bytes.
 const _: () = assert!(size_of::<AttnDecodeArgs>() == 48);
 pod!(AttnDecodeArgs);
+
+/// `ds4_metal_args_qwen4_router` (`metal/qwen4.metal` line 1102;
+/// `ds4_gpu_qwen4_router_topk_tensor`, `ds4_metal.m` ~49097).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RouterTopkArgs {
+    pub n_tokens: u32,
+    pub n_expert: u32,
+    pub n_used: u32,
+    pub gate_type: u32,
+    pub in_dim: u32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_router: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<RouterTopkArgs>() == 32);
+pod!(RouterTopkArgs);
+
+/// `ds4_metal_args_qwen4_moe` (`metal/qwen4.metal` line 2568;
+/// `qwen4_moe_args`, `ds4_metal.m` ~48395).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeArgs {
+    pub n_tokens: u32,
+    pub n_slots: u32,
+    pub in_dim: u32,
+    pub out_rows: u32,
+    pub weight_type: u32,
+    pub row_bytes: u32,
+    pub expert_bytes: u64,
+    pub has_shared: u32,
+    pub shared_type: u32,
+    pub shared_row_bytes: u32,
+    pub n_total_expert: u32,
+    pub list_cap: u32,
+    pub pad0: u32,
+}
+// ds4_metal_args_qwen4_moe: 6 u32 + 1 u64 + 6 u32 = 56 bytes.
+const _: () = assert!(size_of::<MoeArgs>() == 56);
+pod!(MoeArgs);
+
+/// `ds4_metal_args_qwen4_moe_reduce` (`metal/qwen4.metal` line 3306;
+/// `ds4_gpu_qwen4_moe_reduce_tensor`, `ds4_metal.m` ~49780).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeReduceArgs {
+    pub n_tokens: u32,
+    pub n_slots: u32,
+    pub dim: u32,
+    pub shared_src: u32,
+    pub n_hc: u32,
+    pub part_stride: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_moe_reduce: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<MoeReduceArgs>() == 32);
+pod!(MoeReduceArgs);
+
+/// `qwen4_argmax_args` (`metal/qwen4.metal` line 4996;
+/// `ds4_gpu_qwen4_argmax_tensor`, `ds4_metal.m` ~50168).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ArgmaxArgs {
+    pub n: u32,
+    pub finish: u32,
+}
+// qwen4_argmax_args: 2 uint32_t fields = 8 bytes.
+const _: () = assert!(size_of::<ArgmaxArgs>() == 8);
+pod!(ArgmaxArgs);
