@@ -13,7 +13,8 @@
 //! tokens   rows x u32
 //! logits   n_vocab x f32
 //! body     `body_bytes(rows)`
-//! trailer  TRAILER_MAGIC, TRAILER_VERSION, span count, span lengths (u32)
+//! trailer  TRAILER_MAGIC, TRAILER_VERSION (2), span count, span lengths (u32),
+//!          variant byte length (u32), variant UTF-8 bytes
 //! ```
 
 use crate::error::{Error, Result};
@@ -23,8 +24,17 @@ use crate::session::{PAYLOAD_HEADER_WORDS, PAYLOAD_MAGIC, PAYLOAD_VERSION};
 pub const PAYLOAD_TAG: u32 = 0x5157_3802;
 /// `"QW4X"` read as a little-endian u32.
 pub const TRAILER_MAGIC: u32 = 0x5834_5751;
-/// The trailer's version.
-pub const TRAILER_VERSION: u32 = 1;
+/// The trailer's current version (v2 adds the UTF-8 steering variant).
+pub const TRAILER_VERSION: u32 = 2;
+/// Legacy trailer version (spans only; empty steering variant).
+const TRAILER_VERSION_V1: u32 = 1;
+
+/// Parsed plank snapshot trailer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trailer {
+    pub spans: Vec<u32>,
+    pub steering_variant: String,
+}
 
 /// `DS4_MAX_PLE_NGRAM`: previous-token words the payload carries.
 pub const PLE_PREV_WORDS: usize = 8;
@@ -89,7 +99,7 @@ pub fn body_bytes(rows: usize) -> usize {
         + rows * 16
 }
 
-/// The trailer for `spans`.
+/// The legacy v1 trailer for `spans` (empty steering variant).
 ///
 /// # Panics
 /// If there are more than `u32::MAX` spans.
@@ -97,7 +107,7 @@ pub fn body_bytes(rows: usize) -> usize {
 pub fn trailer(spans: &[u32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(12 + 4 * spans.len());
     let count = u32::try_from(spans.len()).expect("span count fits u32");
-    for w in [TRAILER_MAGIC, TRAILER_VERSION, count] {
+    for w in [TRAILER_MAGIC, TRAILER_VERSION_V1, count] {
         out.extend_from_slice(&w.to_le_bytes());
     }
     for &s in spans {
@@ -106,23 +116,78 @@ pub fn trailer(spans: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Parses a whole trailer (nothing may follow it).
+/// Writes v2 trailer: `TRAILER_MAGIC`, `2`, `span_count`, `spans..`,
+/// `variant_len`, `variant_bytes`.
+///
+/// # Panics
+/// If there are more than `u32::MAX` spans or `steering_variant` exceeds `u32::MAX` bytes.
+#[must_use]
+pub fn trailer_v2(spans: &[u32], steering_variant: &str) -> Vec<u8> {
+    let variant_bytes = steering_variant.as_bytes();
+    let mut out = Vec::with_capacity(16 + 4 * spans.len() + variant_bytes.len());
+    let count = u32::try_from(spans.len()).expect("span count fits u32");
+    let variant_len = u32::try_from(variant_bytes.len()).expect("variant length fits u32");
+    for w in [TRAILER_MAGIC, TRAILER_VERSION, count] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for &s in spans {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out.extend_from_slice(&variant_len.to_le_bytes());
+    out.extend_from_slice(variant_bytes);
+    out
+}
+
+/// Parses a whole v1 or v2 trailer (nothing may follow it).
+///
+/// Legacy v1 trailers decode with an empty `steering_variant`.
 ///
 /// # Errors
-/// Another magic or version, or a length that does not match the count.
-pub fn parse_trailer(b: &[u8]) -> Result<Vec<u32>> {
+/// Another magic or version, a length that does not match the counts, or
+/// non-UTF-8 variant bytes.
+pub fn parse_trailer_v2(b: &[u8]) -> Result<Trailer> {
     let mut r = Reader::new(b);
     if r.u32()? != TRAILER_MAGIC {
         return Err(bad("trailer magic"));
     }
-    if r.u32()? != TRAILER_VERSION {
-        return Err(bad("trailer version"));
+    let version = r.u32()?;
+    match version {
+        TRAILER_VERSION_V1 => {
+            let n = r.u32()? as usize;
+            if r.remaining() != n * 4 {
+                return Err(bad("trailer length"));
+            }
+            let spans = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
+            Ok(Trailer {
+                spans,
+                steering_variant: String::new(),
+            })
+        }
+        TRAILER_VERSION => {
+            let n = r.u32()? as usize;
+            let spans = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>>>()?;
+            let vlen = r.u32()? as usize;
+            if r.remaining() != vlen {
+                return Err(bad("trailer variant length"));
+            }
+            let vbytes = r.bytes(vlen)?;
+            let steering_variant = String::from_utf8(vbytes.to_vec())
+                .map_err(|_| bad("trailer steering variant UTF-8"))?;
+            Ok(Trailer {
+                spans,
+                steering_variant,
+            })
+        }
+        _ => Err(bad("trailer version")),
     }
-    let n = r.u32()? as usize;
-    if r.remaining() != n * 4 {
-        return Err(bad("trailer length"));
-    }
-    (0..n).map(|_| r.u32()).collect()
+}
+
+/// Parses a whole trailer and returns its span list.
+///
+/// # Errors
+/// As [`parse_trailer_v2`].
+pub fn parse_trailer(b: &[u8]) -> Result<Vec<u32>> {
+    parse_trailer_v2(b).map(|t| t.spans)
 }
 
 fn bad(what: &str) -> Error {
@@ -267,5 +332,40 @@ mod tests {
         assert!(parse_trailer(&t).is_err(), "extra byte");
         assert!(parse_trailer(&trailer(&[3])[..15]).is_err(), "short");
         assert!(parse_trailer(&[]).is_err(), "missing");
+    }
+
+    #[test]
+    fn trailer_v2_round_trip_and_v1_compat() {
+        for (spans, variant) in [
+            (vec![], ""),
+            (vec![13, 27], ""),
+            (vec![1, 1, 2048, 152], "steer:a9993e364706:ffn=1.5:attn=0"),
+        ] {
+            let t = trailer_v2(&spans, variant);
+            assert_eq!(t.len(), 16 + 4 * spans.len() + variant.len());
+            let parsed = parse_trailer_v2(&t).unwrap();
+            assert_eq!(parsed.spans, spans);
+            assert_eq!(parsed.steering_variant, variant);
+        }
+
+        // Legacy v1 trailer decodes with empty steering_variant.
+        let v1 = trailer(&[4, 8]);
+        let parsed = parse_trailer_v2(&v1).unwrap();
+        assert_eq!(parsed.spans, vec![4, 8]);
+        assert_eq!(parsed.steering_variant, "");
+
+        // Truncated variant or extra trailing bytes fail.
+        let good = trailer_v2(&[3], "steer:abc:ffn=1:attn=0");
+        assert!(parse_trailer_v2(&good[..good.len() - 1]).is_err());
+        let mut extra = good.clone();
+        extra.push(b'x');
+        assert!(parse_trailer_v2(&extra).is_err());
+
+        // Invalid UTF-8 in variant fails.
+        let mut bad_utf8 = trailer_v2(&[3], "ab");
+        let len = bad_utf8.len();
+        bad_utf8[len - 2] = 0xFF;
+        bad_utf8[len - 1] = 0xFE;
+        assert!(parse_trailer_v2(&bad_utf8).is_err());
     }
 }

@@ -34,6 +34,7 @@ use crate::qwen4::model::Model;
 use crate::qwen4::payload;
 use crate::qwen4::pool::Pool;
 use crate::qwen4::state::{Recurrent, State};
+use crate::qwen4::steering::SteeringConfig;
 use crate::session::{PAYLOAD_HEADER_WORDS, PAYLOAD_MAGIC, PAYLOAD_VERSION};
 
 /// What a backend does for a session. One span at a time, in order.
@@ -94,6 +95,40 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     fn read_body(&self, rows: usize, body: &[u8]) -> Result<Self::Image>;
     /// Installs a validated image; cannot fail on a well-formed image.
     fn install(&mut self, img: Self::Image);
+    /// Canonical steering variant string (empty when unsteered or inactive).
+    fn steering_variant(&self) -> String {
+        String::new()
+    }
+    /// Active FFN steering scale when a direction vector is loaded.
+    fn steering_ffn(&self) -> Option<f32> {
+        None
+    }
+    /// Updates the FFN steering scale live without resetting KV state.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] if the backend does not support steering, or
+    /// [`Error::Format`] if `scale` is invalid or no vector is loaded.
+    fn set_steering_ffn(&mut self, _scale: f32) -> Result<()> {
+        Err(Error::Unsupported(
+            "stepper does not support steering".into(),
+        ))
+    }
+    /// Replaces the steering direction matrix and FFN scale live without
+    /// resetting KV state.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] if the backend does not support steering, or
+    /// [`Error::Format`] if `dirs` or `ffn` is invalid.
+    fn set_steering_direction(
+        &mut self,
+        _dirs: Arc<[f32]>,
+        _digest: String,
+        _ffn: f32,
+    ) -> Result<()> {
+        Err(Error::Unsupported(
+            "stepper does not support steering".into(),
+        ))
+    }
 }
 
 /// The CPU backend: M2's forward pass over a session [`State`].
@@ -104,6 +139,7 @@ pub struct CpuStepper {
     yarn_factor: Option<f64>,
     cap: usize,
     st: State,
+    steering: Option<SteeringConfig>,
 }
 
 impl CpuStepper {
@@ -117,7 +153,15 @@ impl CpuStepper {
             yarn_factor,
             cap,
             st,
+            steering: None,
         }
+    }
+
+    /// Attaches optional directional steering to this CPU stepper.
+    #[must_use]
+    pub fn with_steering(mut self, steering: Option<SteeringConfig>) -> Self {
+        self.steering = steering;
+        self
     }
 
     /// The session state, for diagnostics and the payload.
@@ -152,7 +196,8 @@ impl Stepper for CpuStepper {
 
     fn forward(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
         self.check_room(toks.len())?;
-        let fwd = Forward::new(&self.model, &self.pool, self.yarn_factor);
+        let fwd = Forward::new(&self.model, &self.pool, self.yarn_factor)
+            .with_steering(self.steering.as_ref());
         let n_vocab = self.model.config().n_vocab;
         let mut logits = None;
         for (i, &t) in toks.iter().enumerate() {
@@ -306,6 +351,41 @@ impl Stepper for CpuStepper {
 
     fn install(&mut self, img: State) {
         self.st = img;
+    }
+
+    fn steering_variant(&self) -> String {
+        self.steering
+            .as_ref()
+            .map_or_else(String::new, SteeringConfig::variant)
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.steering.as_ref().map(SteeringConfig::ffn_scale)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        SteeringConfig::validate_scale(scale)?;
+        if let Some(cfg) = &mut self.steering {
+            cfg.set_ffn_scale(scale)?;
+        } else if scale != 0.0 {
+            return Err(Error::Format(
+                "qwen4: cannot set non-zero steering scale without a loaded direction vector"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn set_steering_direction(&mut self, dirs: Arc<[f32]>, digest: String, ffn: f32) -> Result<()> {
+        let cfg = self.model.config();
+        let attn_scale = self
+            .steering
+            .as_ref()
+            .map_or(0.0, SteeringConfig::attn_scale);
+        let next =
+            SteeringConfig::from_dirs(dirs, cfg.n_trunk(), cfg.n_embd, digest, attn_scale, ffn)?;
+        self.steering = Some(next);
+        Ok(())
     }
 }
 
@@ -531,7 +611,10 @@ impl<S: Stepper> Session<S> {
             out.resize(out.len() + n_vocab * 4, 0);
         }
         self.s.write_body(&mut out)?;
-        out.extend_from_slice(&payload::trailer(&self.spans));
+        out.extend_from_slice(&payload::trailer_v2(
+            &self.spans,
+            &self.s.steering_variant(),
+        ));
         Ok(out)
     }
 
@@ -583,7 +666,15 @@ impl<S: Stepper> Session<S> {
         }
         let logits = r.f32s(payload::N_VOCAB as usize)?;
         let body = r.bytes(self.s.body_bytes(rows))?;
-        let spans = payload::parse_trailer(r.bytes(r.remaining())?)?;
+        let trailer = payload::parse_trailer_v2(r.bytes(r.remaining())?)?;
+        let expected_variant = self.s.steering_variant();
+        if trailer.steering_variant != expected_variant {
+            return Err(Error::Format(format!(
+                "qwen4 snapshot: steering variant {:?} does not match active {:?}",
+                trailer.steering_variant, expected_variant
+            )));
+        }
+        let spans = trailer.spans;
         if spans.contains(&0) || spans.iter().map(|&x| x as usize).sum::<usize>() != rows {
             return Err(Error::Format(
                 "qwen4 snapshot: the spans do not cover the rows".into(),
@@ -607,6 +698,40 @@ impl<S: Stepper> Session<S> {
     #[must_use]
     pub fn stepper(&self) -> &S {
         &self.s
+    }
+
+    /// Canonical steering variant string (empty when unsteered or inactive).
+    #[must_use]
+    pub fn steering_variant(&self) -> String {
+        self.s.steering_variant()
+    }
+
+    /// Active FFN steering scale when a direction vector is loaded.
+    #[must_use]
+    pub fn steering_ffn(&self) -> Option<f32> {
+        self.s.steering_ffn()
+    }
+
+    /// Updates the FFN steering scale live without resetting KV state.
+    ///
+    /// # Errors
+    /// As [`Stepper::set_steering_ffn`].
+    pub fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        self.s.set_steering_ffn(scale)
+    }
+
+    /// Replaces the steering direction matrix and FFN scale live without
+    /// resetting KV state.
+    ///
+    /// # Errors
+    /// As [`Stepper::set_steering_direction`].
+    pub fn set_steering_direction(
+        &mut self,
+        dirs: Arc<[f32]>,
+        digest: String,
+        ffn: f32,
+    ) -> Result<()> {
+        self.s.set_steering_direction(dirs, digest, ffn)
     }
 
     /// Keeps the first `n` tokens exactly; returns the new length. Drops
@@ -827,6 +952,8 @@ pub(crate) mod tests {
         /// After the first failure, fail the next `forward` call as well.
         pub fail_twice: bool,
         fail_next: bool,
+        /// Steering variant string reported by this fake stepper.
+        pub variant: String,
     }
 
     impl FakeStepper {
@@ -838,6 +965,7 @@ pub(crate) mod tests {
                 fail_at: None,
                 fail_twice: false,
                 fail_next: false,
+                variant: String::new(),
             }
         }
 
@@ -932,6 +1060,10 @@ pub(crate) mod tests {
 
         fn install(&mut self, img: (usize, u64)) {
             (self.len, self.h) = img;
+        }
+
+        fn steering_variant(&self) -> String {
+            self.variant.clone()
         }
     }
 
@@ -1328,9 +1460,10 @@ pub(crate) mod tests {
         cases.push(("extra byte", b));
         cases.push(("missing trailer", good[..trailer_at].to_vec()));
         let mut b = good.clone();
-        let last = b.len() - 4;
-        let w = u32::from_le_bytes(b[last..].try_into().unwrap());
-        set_word(&mut b, last, w + 1);
+        // Trailer v2 ends with `variant_len = 0` (4 bytes); the last span is right before it.
+        let last_span = b.len() - 8;
+        let w = u32::from_le_bytes(b[last_span..last_span + 4].try_into().unwrap());
+        set_word(&mut b, last_span, w + 1);
         cases.push(("spans sum to rows + 1", b));
         for (name, blob) in cases {
             let mut s = fake_session(64);
@@ -1370,6 +1503,63 @@ pub(crate) mod tests {
             f.prefill(&toks(a, b), &never).unwrap();
         }
         assert_eq!(s.stepper().h, f.stepper().h);
+    }
+
+    #[test]
+    fn restore_refuses_mismatched_steering_variant() {
+        let mut steered_stepper = FakeStepper::new(64);
+        steered_stepper.variant = "steer:abc:ffn=1:attn=0".into();
+        let mut src = Session::new(steered_stepper, cfg4(64)).unwrap();
+        src.prefill(&toks(0, 5), &never).unwrap();
+        src.step(tok(5)).unwrap();
+        let blob = src.snapshot().unwrap();
+
+        // Target with empty variant must refuse and stay untouched.
+        let mut target = fake_session(64);
+        target.prefill(&toks(0, 3), &never).unwrap();
+        let before = (
+            target.tokens().to_vec(),
+            target.spans().to_vec(),
+            target.checkpoint_depths(),
+            target.stepper().h,
+        );
+        let err = target.restore(&blob).unwrap_err();
+        assert!(err.to_string().contains("steering variant"), "{err}");
+        let after = (
+            target.tokens().to_vec(),
+            target.spans().to_vec(),
+            target.checkpoint_depths(),
+            target.stepper().h,
+        );
+        assert_eq!(before, after);
+
+        // Target with matching variant succeeds.
+        let mut matching_stepper = FakeStepper::new(64);
+        matching_stepper.variant = "steer:abc:ffn=1:attn=0".into();
+        let mut matching = Session::new(matching_stepper, cfg4(64)).unwrap();
+        matching.restore(&blob).unwrap();
+        assert_eq!(matching.tokens(), src.tokens());
+        assert_eq!(matching.spans(), src.spans());
+        assert_eq!(matching.stepper().h, src.stepper().h);
+    }
+
+    #[test]
+    fn truncate_and_replay_preserve_active_steering() {
+        let mut stepper = FakeStepper::new(64);
+        stepper.variant = "steer:abc:ffn=1.5:attn=0.5".into();
+        let mut s = Session::new(stepper, cfg4(64)).unwrap();
+        s.prefill(&toks(0, 3), &never).unwrap();
+        s.prefill(&toks(3, 8), &never).unwrap();
+        s.step(tok(8)).unwrap();
+        s.step(tok(9)).unwrap();
+        assert_eq!(s.steering_variant(), "steer:abc:ffn=1.5:attn=0.5");
+
+        s.truncate(5).unwrap();
+        assert_eq!(s.last_replay(), 2);
+        assert_eq!(s.steering_variant(), "steer:abc:ffn=1.5:attn=0.5");
+
+        s.truncate(0).unwrap();
+        assert_eq!(s.steering_variant(), "steer:abc:ffn=1.5:attn=0.5");
     }
     /// The calls `NativeEngine::generate` makes over two turns, as a trace
     /// of the session after each call (FNV-1a over its `Debug` text).
