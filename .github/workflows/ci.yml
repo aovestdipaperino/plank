@@ -197,6 +197,9 @@ jobs:
   # `docparse` needs for Tesseract.
   portable:
     name: Build & test (${{ matrix.os }})
+    # Off for v8: Linux and Windows are not built or tested. Remove this line
+    # to bring the job back.
+    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:

@@ -8,8 +8,8 @@ has every last fix; this page has the ones you will actually notice.
 ## Just landed
 
 **v8.0.0: Qwen4 on plank's own engine, and goodbye DeepSeek.** Qwen4-35B-A3B
-is the new default model. It runs on a Rust engine written for plank, on Metal
-on a Mac and on CPU threads elsewhere, and it speculates with its own built-in
+is the new default model. It runs on a Rust engine written for plank, on Metal,
+and it speculates with its own built-in
 MTP head: on an M5 Max the 63 GB `qwen4fast` decodes at about 115 tokens a
 second with MTP against 83 without, with greedy output identical token for
 token. Its 38 GB n-gram embedding table stays on disk, so it needs far less
@@ -19,6 +19,7 @@ from the build entirely, and with it DeepSeek V4 and V4.1, the DSML tool-call
 dialect and Qwen3.8: plank now runs Qwen4, Gemma 4, Flint and Inkling 2, all
 on Rust. Old DeepSeek transcripts stay on disk, untouched. The engine menu
 still dims what your machine cannot hold, and Gemma remains the small choice.
+v8 is macOS only: Linux and Windows builds are paused.
 
 **v7.1.0: Inkling 2 Metal engine, M5 NAX prefill, live-KV memory pass, and collapsible media attachments.**
 Promotes the 7.0.x beta series to stable: native Metal Inkling-2-Mini engine

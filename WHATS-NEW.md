@@ -316,9 +316,12 @@ longer supported. Every engine plank runs is Rust: Qwen4, Gemma 4, Flint and
 Inkling 2. Old DeepSeek transcripts stay on disk untouched.
 
 **Since 7.0, also:** Esc Esc and `/rewind` to go back to before a prompt,
-`/undo` for the files the agent changed, a git guard for risky commands, Linux
-and Windows builds with a write sandbox on every OS, Flint and Inkling 2 as
-native engines, and conversation prefixes. The full list is in the changelog.
+`/undo` for the files the agent changed, a git guard for risky commands, a write
+sandbox for `write`, `edit` and `bash`, Flint and Inkling 2 as native engines,
+and conversation prefixes. The full list is in the changelog.
+
+**macOS only, for now.** v8 publishes no Linux or Windows builds and no longer
+tests them in CI.
 
 ### 7.0.0
 

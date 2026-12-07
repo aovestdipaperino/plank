@@ -28,7 +28,7 @@ jobs:
   test:
     name: Test flint-plugin
     if: github.ref_type != 'tag' || startsWith(github.ref_name, 'engine-plugin-v')
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -44,18 +44,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Linux and Windows targets are off for v8 (macOS only).
         include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
           - target: aarch64-apple-darwin
             runner: macos-15
           - target: x86_64-apple-darwin
             runner: macos-15
-          - target: x86_64-pc-windows-msvc
-            runner: windows-latest
-            ext: ".exe"
     defaults:
       run:
         shell: bash

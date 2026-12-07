@@ -16,7 +16,7 @@ Plank is a fast-moving agent harness built on the [ds4](https://github.com/aoves
 
 Plank is an interactive coding agent with a Ratatui TUI, a plain terminal REPL, a one-shot headless mode, and a set of built-in tools (shell, file read/edit, web). The project website is [plank-agent.dev](https://plank-agent.dev).
 
-> **macOS first, Linux and Windows too.** DeepSeek V4.1 runs on plank's own pure-Rust ds4 engine (`crates/ds4-engine`): Metal on a Mac, a slow CPU stepper elsewhere. The original ds4 C engine is gone, and with it DeepSeek V4 Flash/Pro, Qwen, GLM, and DeepSeek's MTP, vision and steering (see FINDINGS.md, "The C engine is gone"). Gemma 4, Flint and Inkling run on plank's Rust engines too: Metal on a Mac, the CPU elsewhere (Gemma also on an NVIDIA GPU in a `--features cuda` build). No engine compiles C. Homebrew bottles are macOS only. [docs/PLATFORMS.md](docs/PLATFORMS.md) has the full matrix of what works where.
+> **macOS only in v8.** Qwen4, Gemma 4, Flint and Inkling run on plank's own Rust engines, on Metal; no engine compiles C, and DeepSeek is no longer supported. v8 publishes no Linux or Windows builds and does not test them in CI; the code still targets those platforms, so building from source there may work but is unsupported. [docs/PLATFORMS.md](docs/PLATFORMS.md) has the matrix as it stood in 7.x.
 
 ## Installing
 
@@ -39,11 +39,8 @@ Every [release](https://github.com/aovestdipaperino/plank/releases) also carries
 | Archive | Platform |
 |---|---|
 | `plank-<tag>-aarch64-macos.tar.gz` | macOS, Apple Silicon |
-| `plank-<tag>-x86_64-linux.tar.gz` | Linux, x86_64 (glibc) |
-| `plank-<tag>-aarch64-linux.tar.gz` | Linux, aarch64 (glibc) |
-| `plank-<tag>-x86_64-windows.zip` | Windows, x86_64 (`plank.exe`) |
 
-The Linux and Windows builds are experimental ([#89](https://github.com/aovestdipaperino/plank/issues/89)): they have no ds4 engine, so DeepSeek and Qwen are unavailable, while Gemma 4 and Flint run on the CPU and `--provider` / `--remote` work as on a Mac. See [Building](#building) for what else is missing there.
+Releases before v8 also carried Linux and Windows archives; v8 ships macOS only.
 
 ## Building
 
@@ -56,7 +53,7 @@ cargo build --release
 ```
 
 - **Every engine is Rust:** the default features build Qwen4 (`crates/qwen4-engine`, whose Metal kernels are vendored in `crates/qwen4-engine/metal/`), Gemma 4 (`crates/gemma-engine`, candle), Flint (`crates/flint-engine`), and Inkling (`crates/inkling-engine`). Without a model plank falls back to the echo stub (useful for development/CI).
-- **Linux and Windows (experimental, [#89](https://github.com/aovestdipaperino/plank/issues/89)):** plank builds and its unit tests pass with the default features: every engine runs on the CPU, and `--provider` / `--remote` work as on a Mac. `docparse` needs `cmake` on `PATH` (on Windows, the copy bundled with the Visual Studio Build Tools works). On Windows the shell tool needs a POSIX shell: plank uses `PLANK_SHELL` when set, else an `sh.exe` or `bash.exe` on `PATH`, else Git for Windows' `sh.exe`. Set `"tools": {"shell": "powershell"}` in `settings.json` to run the shell tool and `!` escapes in PowerShell instead (`pwsh` when on `PATH`, else Windows PowerShell; the model is told in its system prompt). [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the rest.
+- **Linux and Windows (unsupported in v8, [#89](https://github.com/aovestdipaperino/plank/issues/89)):** neither is built nor tested in CI for v8. Through 7.x plank built and passed its unit tests there with the default features: every engine runs on the CPU, and `--provider` / `--remote` work as on a Mac. `docparse` needs `cmake` on `PATH` (on Windows, the copy bundled with the Visual Studio Build Tools works). On Windows the shell tool needs a POSIX shell: plank uses `PLANK_SHELL` when set, else an `sh.exe` or `bash.exe` on `PATH`, else Git for Windows' `sh.exe`. Set `"tools": {"shell": "powershell"}` in `settings.json` to run the shell tool and `!` escapes in PowerShell instead (`pwsh` when on `PATH`, else Windows PowerShell; the model is told in its system prompt). [docs/PLATFORMS.md](docs/PLATFORMS.md) lists the rest.
 - **Four model families, one build.** Qwen4 (`qwen4fast` Q4_K experts, `qwen4` Q8_0 experts, `.qwn.kv` transcripts, `<tool_call>` dialect, and directional steering) runs on the native Rust engine. Gemma 4 (`gemma4-e4b`, `gemma4-12b`, `.gemma.kv` transcripts and its own `<|tool_call>` dialect) runs on the Rust engine; see [docs/GEMMA.md](docs/GEMMA.md). So does Flint (`flint`, Recursive's 40B NVFP4 mixture-of-experts, `.flint.kv` transcripts and its `<tool_call>` dialect); see [docs/FLINT.md](docs/FLINT.md). Inkling-2-Mini (`inkling2`, `inkling2-fast`, `.inkling.kv` transcripts) runs on Metal on macOS; see [docs/INKLING.md](docs/INKLING.md).
 
 You will also need a GGUF model file for real inference; use `--model <name|path>` to pick one, either a catalog engine name (`qwen4fast`, `qwen4`, `gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`) or a path of your own.

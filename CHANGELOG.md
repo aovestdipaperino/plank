@@ -395,6 +395,9 @@ section covers everything since 7.0.0, including the 7.1 line.
   `.ds4.kv` / `.ds41.kv` session families. A DeepSeek GGUF given with `-m` no
   longer loads. Existing transcripts stay on disk untouched.
 - **Qwen3.8-Flash-Next and the older Qwen manifests.** Qwen4 replaces them.
+- **Linux and Windows release builds.** v8 is released for macOS only: the
+  release carries no Linux or Windows archives, and CI no longer builds or
+  tests either platform. The platform code below stays in the tree, unsupported.
 
 - **The settings that only the ds4 C engine read.** With the C engine gone
   they parsed and did nothing. They are now refused as unknown options: `--mtp-model`,
