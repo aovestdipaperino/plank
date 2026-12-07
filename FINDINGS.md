@@ -5047,6 +5047,60 @@ along with `ds4.manifest`, `qwen.manifest`, `src/enginemigrate.rs`, and
 restored `cargo clippy --workspace --all-targets -- -D warnings` with zero
 exclusions and zero warnings.
 
+## Qwen4 MTP speculation (milestone 7)
+
+Qwen4-35B-A3B (`qwen4exp`) ships an in-file layer-40 MTP predictor (`blk.40.*`
+attention + MoE + HC + 6 `blk.40.nextn.*` tensors) when
+`qwen4exp.nextn_predict_layers == 1` (`Config::n_nextn == 1`). Binding layer 40
+raises the Metal resident set from 1,020 to 1,052 tensors (20.03 GiB on Q4K,
+35.40 GiB on Q8_0), while `metal::qwen4::bytes_per_token()` stays scoped to
+trunk + output tensors so the plain `T = 1` decode ceiling is unchanged. Layer
+40 is always unsteered: M8 directional steering applies only to trunk layers
+`0..40`, and MTP drafts are verified by the steered target trunk.
+
+### Depth-1 verification and 65,536-row pruned draft head
+
+M7 uses depth-1 speculation (`k = 1`, `T = 2` verify) with a 65,536-row
+prefix-pruned draft LM head (`DEFAULT_MTP_DRAFT_ROWS = 65_536`, overridable via
+`PLANK_QWEN4_MTP_DRAFT_ROWS`; `0` or `>= 248_320` uses the full head, and
+`PLANK_QWEN4_MTP=0` disables speculation). Depth-2 (`k = 2`, `T = 3` verify) is
+intentionally not enabled because the C tuning ledger established a -10.30%
+regression on M5 Max (second-draft acceptance does not cover the extra routed
+experts). Verify rows always run the full 248,320-row `output.weight` head
+with dual-row GPU argmax (`Out::VerifyTwo`, 8-byte readback) and retain both
+logit rows in `all_logits` for on-demand single-slot readback
+(`spec_verify_slot_logits`) on non-greedy turns.
+
+### O(1) swap-restore and snapshot policy
+
+During `Graph::forward_verify_two`, `kernel_qwen4_gdn_front`,
+`kernel_qwen4_gdn_scan_r4`, and `kernel_qwen4_ple_conv` write row-0's recurrent
+state directly into `snap_*` GPU buffers (`snap_tok = 0`, ~63.1 MiB). On draft
+rejection (`spec_commit(1)`), `Graph::swap_restore_snap` rolls back via O(1)
+`std::mem::swap` of the live and snapshot buffers with zero GPU copy and 0-bit
+draft leakage (`2.003e-5` max logit diff vs `T = 1` from `mul_mv_ext` vs
+`ops::matmul` reduction order). `Qwen4Model::init_backend` accounts for the
+layer-40 `LayerCache` (+2,624 B/tok) and the ~63.1 MiB swap-restore buffers in
+its Metal working-set budget. Snapshots (`payload.rs`) keep writing
+`mtp_rows = 0` and reset layer-40 MTP state on `restore()`, preserving full
+compatibility with M3/M4/M8 payloads.
+
+### Measured M7 gate on Apple M5 Max (Q4K)
+
+Interleaved 6-prompt benchmark (`code`, `prose`, `math`, `json`, `rust_edit`,
+`qa`; 128 generated tokens per prompt, median of 5 runs through
+`Session<MetalStepper>`, idle GPU):
+
+- **65,536-row pruned draft head (default):** plain `82.85 tok/s` vs MTP
+  `114.80 tok/s` (**`1.386x` speedup**, gate `>= 1.25x`), `86.1%` draft
+  acceptance (`1.861 tok/cycle`), **6/6 exact greedy token identity** across
+  all 5 runs (per-prompt range: `1.281x` on `qa` to `1.503x` on `rust_edit`).
+- **248,320-row full draft head A/B:** plain `73.18 tok/s` vs MTP `96.22 tok/s`
+  (**`1.315x` speedup**), `86.3%` draft acceptance (`1.863 tok/cycle`), **6/6
+  exact greedy token identity**. Pruning the draft head to 65,536 rows yields a
+  `+5.4%` relative speedup win (`1.386x` vs `1.315x`) for `-0.2%` acceptance.
+
+
 
 
 

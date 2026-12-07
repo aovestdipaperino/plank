@@ -36,7 +36,7 @@ mod bench {
     use qwen4_engine::metal::{Context, ContextOptions, TensorApi};
     use qwen4_engine::qwen4::model::Model;
     use qwen4_engine::qwen4::session::{Session, SessionConfig, argmax};
-    use qwen4_engine::tokenizer::Vocab;
+    use qwen4_engine::tokenizer::{ChatFormat, Think, Vocab};
     use serde_json::Value;
 
     /// The spec's decode byte count at 32K on the Q4K file (spec 4.2).
@@ -47,6 +47,7 @@ mod bench {
         Probe,
         Decode,
         Prefill,
+        Mtp,
     }
 
     struct Args {
@@ -59,13 +60,15 @@ mod bench {
         runs: usize,
         sleep_secs: u64,
         no_diag: bool,
+        draft_rows: Option<usize>,
     }
 
     fn usage() -> ! {
         eprintln!(
             "usage: qwen4_metal_bench --probe\n       \
              qwen4_metal_bench [--model PATH] --decode --ctx N [--chunk C] [--tokens 128] [--runs 5] [--sleep S] [--no-diag]\n       \
-             qwen4_metal_bench [--model PATH] --prefill N [--chunk C] [--runs 5] [--sleep S] [--no-diag]"
+             qwen4_metal_bench [--model PATH] --prefill N [--chunk C] [--runs 5] [--sleep S] [--no-diag]\n       \
+             qwen4_metal_bench [--model PATH] --mtp [--tokens 128] [--runs 5] [--draft-rows N]"
         );
         std::process::exit(2)
     }
@@ -84,11 +87,20 @@ mod bench {
         let mut runs = 5usize;
         let mut sleep_secs = 0u64;
         let mut no_diag = false;
+        let mut draft_rows = None;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
                 "--probe" => mode = Some(Mode::Probe),
                 "--decode" => mode = Some(Mode::Decode),
+                "--mtp" => mode = Some(Mode::Mtp),
+                "--draft-rows" => {
+                    draft_rows = Some(
+                        it.next()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or_else(|| usage()),
+                    );
+                }
                 "--prefill" => {
                     prefill = it
                         .next()
@@ -141,6 +153,7 @@ mod bench {
             runs: runs.max(1),
             sleep_secs,
             no_diag,
+            draft_rows,
         }
     }
 
@@ -816,12 +829,274 @@ mod bench {
         vals[vals.len() / 2]
     }
 
+    const MTP_PROMPTS: [(&str, &str); 6] = [
+        (
+            "code",
+            "Write a Rust implementation of binary search on a sorted slice with doc comments and unit tests.",
+        ),
+        (
+            "prose",
+            "Explain how copy-on-write filesystems like APFS and ZFS handle snapshots and why cloning large files is nearly instantaneous.",
+        ),
+        (
+            "math",
+            "Prove by induction that the sum of the first n odd positive integers equals n squared, and then derive the closed form for the sum of squares.",
+        ),
+        (
+            "json",
+            "Emit a JSON object describing a CI pipeline with four stages (fmt, clippy, unit_tests, release_build), each having commands, timeout_secs, and depends_on fields.",
+        ),
+        (
+            "rust_edit",
+            "Refactor a Rust function that reads a UTF-8 config file and parses key=value pairs into a HashMap so it returns a typed error enum without unwrap or expect.",
+        ),
+        (
+            "qa",
+            "Compare TCP congestion control algorithms Reno, CUBIC, and BBR in terms of loss detection, bandwidth probing, and latency under bufferbloat.",
+        ),
+    ];
+
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "benchmark throughput and ratio statistics in f64"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "self-contained interleaved 6-prompt MTP benchmark harness"
+    )]
+    fn mtp_run(args: &Args) {
+        require_idle_gpu();
+        let ctx = Context::with_options(ContextOptions {
+            tensor_api: TensorApi::Auto,
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("Metal context: {e}");
+            std::process::exit(1)
+        });
+        let g_hdr = Gguf::open(&args.model).unwrap_or_else(|e| {
+            eprintln!("{}: {e}", args.model.display());
+            std::process::exit(1)
+        });
+        let vocab = Vocab::from_gguf(&g_hdr)
+            .unwrap_or_else(|e| {
+                eprintln!("vocab: {e}");
+                std::process::exit(1)
+            })
+            .with_chat_format(ChatFormat::C);
+        let model = Arc::new(Model::open(&args.model).unwrap_or_else(|e| {
+            eprintln!("{}: {e}", args.model.display());
+            std::process::exit(1)
+        }));
+        if !model.has_mtp() {
+            eprintln!("model {} has no MTP block (blk.40)", args.model.display());
+            std::process::exit(1);
+        }
+        let weights = Arc::new(Weights::load(&ctx, &model, 0).unwrap_or_else(|e| {
+            eprintln!("weights: {e}");
+            std::process::exit(1)
+        }));
+
+        let prompts: Vec<(&str, Vec<u32>)> = MTP_PROMPTS
+            .iter()
+            .map(|&(name, user)| {
+                let ids = vocab
+                    .encode_chat_prompt("You are a concise technical assistant.", user, Think::None)
+                    .expect("encode_chat_prompt");
+                let u32s: Vec<u32> = ids
+                    .into_iter()
+                    .map(|t| u32::try_from(t).expect("non-negative token id"))
+                    .collect();
+                (name, u32s)
+            })
+            .collect();
+
+        let max_prompt = prompts.iter().map(|(_, p)| p.len()).max().unwrap_or(0);
+        let ctx_cap = (max_prompt + args.tokens + 32).max(512);
+        let scfg = SessionConfig {
+            ctx: ctx_cap,
+            checkpoint_every: 512,
+            checkpoints: 4,
+        };
+        let mut graph = Graph::new(
+            Arc::clone(&ctx),
+            Arc::clone(&weights),
+            Arc::clone(&model),
+            ctx_cap,
+            256,
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Graph::new: {e}");
+            std::process::exit(1)
+        });
+        graph.set_mtp_draft_rows(args.draft_rows);
+        let eff_draft_rows = graph.effective_mtp_draft_rows();
+        let mut sess = Session::new(MetalStepper::new(graph), scfg).unwrap_or_else(|e| {
+            eprintln!("Session::new: {e}");
+            std::process::exit(1)
+        });
+
+        let n_prompts = prompts.len();
+        let mut plain_tps_per_prompt = vec![Vec::with_capacity(args.runs); n_prompts];
+        let mut mtp_tps_per_prompt = vec![Vec::with_capacity(args.runs); n_prompts];
+        let mut plain_total_tps = Vec::with_capacity(args.runs);
+        let mut mtp_total_tps = Vec::with_capacity(args.runs);
+        let mut exact_matches = 0usize;
+        let mut total_steps = 0usize;
+        let mut total_accepted = 0usize;
+        let mut total_committed = 0usize;
+
+        for run in 0..args.runs {
+            let mut run_plain_secs = 0.0f64;
+            let mut run_mtp_secs = 0.0f64;
+            let mut run_plain_toks = 0usize;
+            let mut run_mtp_toks = 0usize;
+
+            for (pi, (name, prompt)) in prompts.iter().enumerate() {
+                // 1. Plain greedy decode
+                sess.truncate(0).expect("reset for plain");
+                let p_logits = sess
+                    .prefill(prompt, &|| false)
+                    .expect("plain prefill")
+                    .expect("logits");
+                let first_tok = argmax(&p_logits);
+                let mut plain_gen = Vec::with_capacity(args.tokens);
+                let mut cur = first_tok;
+                let t0 = Instant::now();
+                for _ in 0..args.tokens {
+                    plain_gen.push(cur);
+                    if plain_gen.len() == args.tokens {
+                        break;
+                    }
+                    cur = sess.step_greedy(cur).expect("step_greedy");
+                }
+                let dt_plain = t0.elapsed().as_secs_f64();
+                let gen_steps = args.tokens.saturating_sub(1);
+                plain_tps_per_prompt[pi].push(gen_steps as f64 / dt_plain);
+                run_plain_secs += dt_plain;
+                run_plain_toks += gen_steps;
+
+                // 2. Interleaved MTP greedy decode
+                sess.truncate(0).expect("reset for mtp");
+                let s_logits = sess
+                    .prefill(prompt, &|| false)
+                    .expect("mtp prefill")
+                    .expect("logits");
+                assert_eq!(argmax(&s_logits), first_tok, "prefill argmax mismatch");
+                let mut mtp_gen = Vec::with_capacity(args.tokens);
+                let mut cur = first_tok;
+                let mut steps = 0usize;
+                let mut accepted = 0usize;
+                let mut committed = 0usize;
+                let t1 = Instant::now();
+                while mtp_gen.len() < args.tokens {
+                    mtp_gen.push(cur);
+                    if mtp_gen.len() == args.tokens {
+                        break;
+                    }
+                    if let Some((drafts, targets)) =
+                        sess.spec_verify_greedy(cur, 1).expect("spec_verify_greedy")
+                    {
+                        steps += 1;
+                        let draft = drafts[0];
+                        if targets[0] == draft && mtp_gen.len() < args.tokens {
+                            sess.spec_commit(2).expect("spec_commit(2)");
+                            accepted += 1;
+                            committed += 2;
+                            mtp_gen.push(draft);
+                            cur = targets[1];
+                        } else {
+                            sess.spec_commit(1).expect("spec_commit(1)");
+                            committed += 1;
+                            cur = targets[0];
+                        }
+                    } else {
+                        cur = sess.step_greedy(cur).expect("fallback step_greedy");
+                    }
+                }
+                let dt_mtp = t1.elapsed().as_secs_f64();
+                mtp_tps_per_prompt[pi].push(gen_steps as f64 / dt_mtp);
+                run_mtp_secs += dt_mtp;
+                run_mtp_toks += gen_steps;
+
+                if mtp_gen != plain_gen {
+                    let first_diff = mtp_gen
+                        .iter()
+                        .zip(&plain_gen)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(0);
+                    eprintln!(
+                        "FAIL: MTP greedy mismatch on prompt '{name}' run {run} at token {first_diff}: \
+                         mtp={} plain={}",
+                        mtp_gen[first_diff], plain_gen[first_diff]
+                    );
+                    std::process::exit(1);
+                }
+                if run == 0 {
+                    exact_matches += 1;
+                }
+                total_steps += steps;
+                total_accepted += accepted;
+                total_committed += committed;
+            }
+            plain_total_tps.push(run_plain_toks as f64 / run_plain_secs);
+            mtp_total_tps.push(run_mtp_toks as f64 / run_mtp_secs);
+        }
+
+        println!(
+            "mtp bench ({}, draft_rows={eff_draft_rows}, tokens={}, runs={}, exact={exact_matches}/{n_prompts}):",
+            file_tag(&args.model),
+            args.tokens,
+            args.runs
+        );
+        for (pi, (name, _)) in prompts.iter().enumerate() {
+            let p_med = median(&mut plain_tps_per_prompt[pi]);
+            let m_med = median(&mut mtp_tps_per_prompt[pi]);
+            println!(
+                "  {name:<10} plain {p_med:6.2} tok/s | mtp {m_med:6.2} tok/s | speedup {:.3}x",
+                m_med / p_med
+            );
+        }
+        let overall_plain = median(&mut plain_total_tps);
+        let overall_mtp = median(&mut mtp_total_tps);
+        let speedup = overall_mtp / overall_plain;
+        let accept_rate = if total_steps > 0 {
+            100.0 * total_accepted as f64 / total_steps as f64
+        } else {
+            0.0
+        };
+        let mean_committed = if total_steps > 0 {
+            total_committed as f64 / total_steps as f64
+        } else {
+            0.0
+        };
+        println!(
+            "OVERALL median: plain {overall_plain:.2} tok/s | mtp {overall_mtp:.2} tok/s | \
+             speedup {speedup:.3}x | accept {accept_rate:.1}% | tok/cycle {mean_committed:.3} | \
+             exact {exact_matches}/{n_prompts}"
+        );
+
+        append_ledger(&format!(
+            "{{\"date\":{},\"commit\":\"{}\",\"file\":\"{}\",\"case\":\"mtp\",\
+             \"draft_rows\":{eff_draft_rows},\"tokens\":{},\"runs\":{},\
+             \"plain_tps\":{overall_plain:.2},\"mtp_tps\":{overall_mtp:.2},\
+             \"speedup\":{speedup:.4},\"accept_pct\":{accept_rate:.2},\
+             \"tok_per_cycle\":{mean_committed:.4},\"exact\":{exact_matches},\
+             \"prompts\":{n_prompts}}}\n",
+            now(),
+            git_commit(),
+            file_name(&args.model),
+            args.tokens,
+            args.runs,
+        ));
+    }
+
     pub fn main() {
         let a = parse();
         match a.mode {
             Mode::Probe => probe_run(&a),
             Mode::Decode => decode_run(&a),
             Mode::Prefill => prefill_run(&a),
+            Mode::Mtp => mtp_run(&a),
         }
     }
 }
