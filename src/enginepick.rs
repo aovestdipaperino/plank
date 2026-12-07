@@ -288,6 +288,7 @@ mod tests {
                 gemma: true,
                 flint: true,
                 inkling: false,
+                qwen4: true,
             },
             metal_max_buffer: Some(48 << 30),
             backend: None,

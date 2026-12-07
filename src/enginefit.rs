@@ -36,6 +36,13 @@ pub const NATIVE_MIN_CTX: usize = 8_192;
 /// last byte by a model.
 pub const DISK_MARGIN_BYTES: u64 = GIB;
 
+/// Bytes of Qwen4's BF16 n-gram PLE table (`160_003_584 * 128 * 2`), read on
+/// demand by `pread` and never kept resident in RAM.
+pub const QWEN4_NGRAM_BYTES: u64 = 160_003_584 * 128 * 2;
+
+/// Fixed recurrent state bytes for Qwen4 (~63.1 MiB, rounded to 64 MiB).
+pub const QWEN4_RECURRENT_BYTES: u64 = 64 * 1024 * 1024;
+
 /// The engines this binary was built with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::struct_excessive_bools)] // one flag per engine this build can run
@@ -50,6 +57,8 @@ pub struct BuildCaps {
     /// The native Inkling engine (`feature = "inkling"`, macOS only: it has
     /// Metal kernels alone).
     pub inkling: bool,
+    /// The native Qwen4 engine (`feature = "qwen4"`).
+    pub qwen4: bool,
 }
 
 impl BuildCaps {
@@ -61,6 +70,7 @@ impl BuildCaps {
             gemma: cfg!(feature = "gemma"),
             flint: cfg!(feature = "flint"),
             inkling: cfg!(all(feature = "inkling", target_os = "macos")),
+            qwen4: cfg!(feature = "qwen4"),
         }
     }
 }
@@ -290,6 +300,13 @@ fn raw_str(entry: &EngineEntry, key: &str) -> Option<String> {
         .and_then(|v| v[key].as_str().map(str::to_owned))
 }
 
+/// A top-level unsigned integer field of the engine's verbatim JSON.
+fn raw_u64(entry: &EngineEntry, key: &str) -> Option<u64> {
+    serde_json::from_str::<serde_json::Value>(&entry.raw)
+        .ok()
+        .and_then(|v| v[key].as_u64())
+}
+
 /// One decimal gigabyte: file sizes and disk figures count in powers of 1000.
 const GB: u64 = 1_000_000_000;
 
@@ -384,6 +401,7 @@ fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
         Some("gemma") => (caps.gemma, "gemma"),
         Some("flint") => (caps.flint, "flint"),
         Some("inkling") => (caps.inkling, "inkling"),
+        Some("qwen4") => (caps.qwen4, "qwen4"),
         Some(other) => {
             return Some(format!(
                 "needs a newer plank (unknown engine family \"{other}\")"
@@ -443,6 +461,54 @@ fn inkling_flag_refusal(m: &Machine) -> Option<String> {
     })
 }
 
+/// Why the machine's RAM cannot hold `entry`, or `None` when it fits (or RAM is
+/// unknown).
+fn ram_refusal(
+    entry: &EngineEntry,
+    family: Option<&str>,
+    native: bool,
+    m: &Machine,
+) -> Option<String> {
+    let ram = m.ram?;
+    let need = if family == Some("inkling") {
+        entry
+            .files
+            .get("main")
+            .and_then(|f| inkling_ram_shortfall(entry, f.bytes, ram, m.ctx))
+    } else if family == Some("qwen4") {
+        entry.files.get("main").map(|f| {
+            let resident = raw_u64(entry, "residentBytes")
+                .unwrap_or_else(|| f.bytes.saturating_sub(QWEN4_NGRAM_BYTES));
+            resident
+                .saturating_add(native_kv_reserve(entry))
+                .saturating_add(QWEN4_RECURRENT_BYTES)
+                .saturating_mul(100)
+                .div_ceil(crate::download::SSD_STREAMING_RAM_PERCENT)
+        })
+    } else if native {
+        entry.files.get("main").map(|f| {
+            f.bytes.saturating_add(native_kv_reserve(entry))
+                / crate::download::SSD_STREAMING_RAM_PERCENT
+                * 100
+        })
+    } else {
+        // `DeepSeek` V4.1 on the Rust engine streams its experts through
+        // a cache sized by RAM: no floor.
+        None
+    };
+    let need = need.filter(|&n| ram < n)?;
+    // An Inkling row checked at an explicit `-c` says so.
+    let window = m
+        .ctx
+        .filter(|&c| c > 0 && family == Some("inkling"))
+        .map_or_else(String::new, |c| format!(" for -c {c}"));
+    Some(format!(
+        "needs {} GB RAM{window} (this machine: {} GB)",
+        need_gb(need),
+        have_gb(ram)
+    ))
+}
+
 fn fit_of(
     entry: &EngineEntry,
     sel: &crate::engines::Selection,
@@ -495,37 +561,8 @@ fn fit_of(
     {
         return Fit::Disabled { reason };
     }
-    if let Some(ram) = m.ram {
-        let need = if family.as_deref() == Some("inkling") {
-            entry
-                .files
-                .get("main")
-                .and_then(|f| inkling_ram_shortfall(entry, f.bytes, ram, m.ctx))
-        } else if native {
-            entry.files.get("main").map(|f| {
-                f.bytes.saturating_add(native_kv_reserve(entry))
-                    / crate::download::SSD_STREAMING_RAM_PERCENT
-                    * 100
-            })
-        } else {
-            // `DeepSeek` V4.1 on the Rust engine streams its experts through
-            // a cache sized by RAM: no floor.
-            None
-        };
-        if let Some(need) = need.filter(|&n| ram < n) {
-            // An Inkling row checked at an explicit `-c` says so.
-            let window = m
-                .ctx
-                .filter(|&c| c > 0 && family.as_deref() == Some("inkling"))
-                .map_or_else(String::new, |c| format!(" for -c {c}"));
-            return Fit::Disabled {
-                reason: format!(
-                    "needs {} GB RAM{window} (this machine: {} GB)",
-                    need_gb(need),
-                    have_gb(ram)
-                ),
-            };
-        }
+    if let Some(reason) = ram_refusal(entry, family.as_deref(), native, m) {
+        return Fit::Disabled { reason };
     }
     if let Some(reason) = metal_refusal(entry, family.as_deref(), m) {
         return Fit::Disabled { reason };
@@ -596,6 +633,7 @@ mod tests {
                 gemma: true,
                 flint: true,
                 inkling: true,
+                qwen4: true,
             },
             metal_max_buffer: None,
             backend: None,
@@ -748,6 +786,7 @@ mod tests {
             gemma: true,
             flint: true,
             inkling: false,
+            qwen4: true,
         };
         let reason = unsupported_family(Some("inkling"), caps).expect("refused");
         assert_eq!(reason, no_inkling_reason());
@@ -1086,6 +1125,7 @@ mod tests {
             gemma: true,
             flint: true,
             inkling: true,
+            qwen4: true,
         };
         assert_eq!(
             family_row("nova", all).fit,
@@ -1102,6 +1142,7 @@ mod tests {
             gemma: false,
             flint: true,
             inkling: true,
+            qwen4: true,
         };
         assert_eq!(
             family_row("gemma", no_gemma).fit,
@@ -1114,6 +1155,7 @@ mod tests {
             gemma: false,
             flint: false,
             inkling: false,
+            qwen4: false,
         };
         assert_eq!(
             family_row("flint", only_ds4).fit,
@@ -1378,6 +1420,7 @@ mod tests {
             gemma: true,
             flint: true,
             inkling: true,
+            qwen4: true,
         };
         let rows = evaluate(Path::new("/r"), &catalog(), &m, &none, None, &no_staged);
         assert_eq!(
@@ -1528,5 +1571,102 @@ mod tests {
     fn free_bytes_walks_up_to_an_existing_directory() {
         let missing = std::env::temp_dir().join("plank-enginefit-no-such-dir/a/b");
         assert!(free_bytes(&missing).is_some_and(|b| b > 0));
+    }
+
+    const QWEN4: &str = r#"{"version": 3, "engines": {
+      "qwen4fast": {"version": 1, "family": "qwen4", "kvBytesPerToken": 26240,
+        "main": {"name": "Qwen4-35B-A3B-qwen4exp-Q4K.gguf", "url": "https://h/q4",
+          "bytes": 63017779200,
+          "sha256": "08c681c782ed49766a8963d2d910ce25e9302cc6461e15d44aeb0852f232c81b"}},
+      "qwen4": {"version": 1, "family": "qwen4", "kvBytesPerToken": 26240,
+        "main": {"name": "Qwen4-35B-A3B-qwen4exp-Q8_0.gguf", "url": "https://h/q8",
+          "bytes": 79526559744,
+          "sha256": "75e3cd8f3fca448378ab464ba89344fc7be3a983318f9c26b16fc39fdf6a7a7e"}}}}"#;
+
+    fn qwen4_row(name: &str, m: &Machine) -> EngineRow {
+        let mut w = Vec::new();
+        let cat = parse(QWEN4, Layer::Published, &mut w).expect("parses");
+        let rows = evaluate(Path::new("/r"), &cat, m, &none, None, &no_staged);
+        row(&rows, name).clone()
+    }
+
+    #[test]
+    fn qwen4_uses_resident_weights_minus_ngram_table() {
+        let mut m32 = machine(Some(32), Some(500));
+        m32.metal_max_buffer = Some(16 << 30);
+        assert!(qwen4_row("qwen4fast", &m32).selectable());
+        let Fit::Disabled { reason } = qwen4_row("qwen4", &m32).fit else {
+            panic!("qwen4 Q8 selectable at 32 GiB");
+        };
+        assert!(
+            reason.starts_with("needs ") && reason.contains("RAM"),
+            "{reason}"
+        );
+
+        let mut m24 = machine(Some(24), Some(500));
+        m24.metal_max_buffer = Some(16 << 30);
+        let Fit::Disabled { reason } = qwen4_row("qwen4fast", &m24).fit else {
+            panic!("qwen4fast selectable at 24 GiB");
+        };
+        assert!(
+            reason.starts_with("needs ") && reason.contains("RAM"),
+            "{reason}"
+        );
+
+        let mut m48 = machine(Some(48), Some(500));
+        m48.metal_max_buffer = Some(16 << 30);
+        assert!(qwen4_row("qwen4", &m48).selectable());
+    }
+
+    #[test]
+    fn qwen4_is_unsupported_without_the_build_cap() {
+        let mut m = machine(Some(64), Some(500));
+        m.caps.qwen4 = false;
+        assert_eq!(
+            qwen4_row("qwen4fast", &m).fit,
+            Fit::Disabled {
+                reason: "built without qwen4".into()
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_qwen_without_qwen4_hint_stays_not_rust() {
+        assert_eq!(
+            family_row_json(r#""family": "qwen","#).fit,
+            Fit::Disabled {
+                reason: NOT_RUST.into()
+            }
+        );
+    }
+
+    #[cfg(feature = "qwen4")]
+    #[test]
+    fn the_menu_dims_qwen4_where_the_engine_refuses() {
+        for (name, file_bytes) in [
+            ("qwen4fast", 63_017_779_200_u64),
+            ("qwen4", 79_526_559_744_u64),
+        ] {
+            let resident = file_bytes - QWEN4_NGRAM_BYTES;
+            let min_kv = 26_240_u64 * NATIVE_MIN_CTX as u64;
+            let need = resident
+                .saturating_add(min_kv)
+                .saturating_add(QWEN4_RECURRENT_BYTES)
+                .saturating_mul(100)
+                .div_ceil(crate::download::SSD_STREAMING_RAM_PERCENT);
+            let probes = (16..=64).map(|g| g * GIB).chain([need - 1, need, need + 1]);
+            for ram in probes {
+                let mut m = machine(None, Some(500));
+                m.ram = Some(ram);
+                let refused =
+                    crate::qwen4engine::ram_refusal(usize::try_from(ram).unwrap(), resident)
+                        .is_some();
+                assert_eq!(
+                    !qwen4_row(name, &m).selectable(),
+                    refused,
+                    "{name} at {ram} bytes"
+                );
+            }
+        }
     }
 }
