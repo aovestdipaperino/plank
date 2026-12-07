@@ -99,6 +99,12 @@ impl TensorRef {
     fn rows(&self) -> usize {
         to_usize(self.dims[1..].iter().product())
     }
+
+    /// The tensor's size in bytes.
+    #[must_use]
+    pub fn byte_len(&self) -> u64 {
+        self.bytes
+    }
 }
 
 fn to_usize(v: u64) -> usize {
@@ -634,6 +640,61 @@ impl Model {
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         self.resident.load(Ordering::Relaxed)
+    }
+
+    /// Every tensor the Metal graph keeps resident, in file order: all trunk
+    /// layer tensors (all 256 experts of each), `output` and `output_hc_*`.
+    /// Not `token_embd` (staged per token on the host, as
+    /// `qwen4_graph_stage_inputs` does), not the n-gram table, not the MTP
+    /// block 40 (never bound).
+    #[must_use]
+    pub fn metal_resident(&self) -> Vec<&TensorRef> {
+        let mut v: Vec<&TensorRef> = vec![&self.output];
+        push_hc(&mut v, &self.output_hc);
+        for l in &self.layers {
+            push_hc(&mut v, &l.hc_attn);
+            push_hc(&mut v, &l.hc_ffn);
+            match &l.mixer {
+                Mixer::Gdn(w) => v.extend([
+                    &w.qkv, &w.gate, &w.alpha, &w.beta, &w.conv, &w.a, &w.dt_bias, &w.norm, &w.out,
+                ]),
+                Mixer::Attn(w) => v.extend([
+                    &w.q,
+                    &w.k,
+                    &w.v,
+                    &w.q_norm,
+                    &w.k_norm,
+                    &w.output,
+                    &w.idx_q,
+                    &w.idx_k,
+                    &w.idx_q_norm,
+                    &w.idx_k_norm,
+                ]),
+            }
+            if let Some(p) = &l.ple {
+                v.extend([
+                    &p.key,
+                    &p.value,
+                    &p.norm_key,
+                    &p.norm_query,
+                    &p.norm_conv,
+                    &p.conv,
+                ]);
+            }
+            let f = &l.ffn;
+            v.extend([
+                &f.router,
+                &f.shexp_gate_inp,
+                &f.gate_shexp,
+                &f.up_shexp,
+                &f.down_shexp,
+                &f.gate_exps.tensor,
+                &f.up_exps.tensor,
+                &f.down_exps.tensor,
+            ]);
+        }
+        v.sort_by_key(|t| t.offset);
+        v
     }
 
     /// Loads every trunk tensor and expert slice, and the output head and

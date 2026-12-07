@@ -17,6 +17,7 @@ pub mod layer;
 pub mod moe;
 pub mod ops;
 pub mod profile;
+pub mod qwen4;
 pub mod stepper;
 
 use crate::{Error, Result};
@@ -66,6 +67,8 @@ pub struct Context {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     pipes: Mutex<HashMap<PipeKey, Pipe>>,
+    /// `ds4_gpu_device_is_m5_apple_silicon`, read once from the device name.
+    m5: bool,
 }
 
 impl Context {
@@ -96,12 +99,22 @@ impl Context {
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), Some(&options))
             .map_err(|e| metal_err("library compile", e))?;
+        let name = device.name().to_string();
+        let m5 = is_m5_name(&name);
         Ok(Arc::new(Self {
             device,
             queue,
             library,
             pipes: Mutex::new(HashMap::new()),
+            m5,
         }))
+    }
+
+    /// Whether the device is an Apple M5 (`ds4_gpu_device_is_m5_apple_silicon`,
+    /// `ds4_metal.m` ~2795): several of the C's kernel geometries depend on it.
+    #[must_use]
+    pub fn is_m5(&self) -> bool {
+        self.m5
     }
 
     /// `name`'s pipeline specialised with `consts` (index, value), like the
@@ -228,6 +241,20 @@ impl Context {
         self.device.maxBufferLength()
     }
 
+    /// `recommendedMaxWorkingSetSize`: the bytes the device can keep
+    /// resident without paging, as `ds4_gpu_recommended_working_set_size`.
+    #[must_use]
+    pub fn recommended_working_set(&self) -> u64 {
+        self.device.recommendedMaxWorkingSetSize()
+    }
+
+    /// `MTLDevice.name` ("Apple M5 Max" here), the string the C's device
+    /// tests (`ds4_gpu_device_is_m5_apple_silicon`) read.
+    #[must_use]
+    pub fn device_name(&self) -> String {
+        self.device.name().to_string()
+    }
+
     /// A new command batch: one command buffer whose compute work shares one
     /// serial encoder, like the C's `ds4_gpu_begin_commands`.
     ///
@@ -242,8 +269,16 @@ impl Context {
             ctx: self,
             cb,
             enc: None,
+            committed: Vec::new(),
         })
     }
+}
+
+/// `name` starts with "Apple M5" followed by its end or a space, as
+/// `ds4_gpu_device_is_m5_apple_silicon` tests it.
+fn is_m5_name(name: &str) -> bool {
+    name.strip_prefix("Apple M5")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
 }
 
 /// A shared-storage Metal buffer.
@@ -420,6 +455,17 @@ impl Buffer {
             .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 
+    /// Reads `n` raw bytes from byte `off`.
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    #[must_use]
+    pub fn read_bytes(&self, off: usize, n: usize) -> Vec<u8> {
+        let mut raw = vec![0u8; n];
+        self.get(off, &mut raw);
+        raw
+    }
+
     /// Reads `n` i32 values from i32 index `first`.
     ///
     /// # Panics
@@ -518,13 +564,19 @@ impl<'a> View<'a> {
     }
 }
 
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
 /// One command buffer being recorded. Compute work shares one serial
 /// encoder; a copy closes it and runs a blit, as `ds4_gpu_tensor_copy` does.
+/// [`Batch::flush`] commits the buffer so far and records on into a new one
+/// on the same queue; [`Batch::finish`] waits for all of them.
 #[derive(Debug)]
 pub struct Batch<'c> {
     ctx: &'c Context,
-    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    cb: CommandBuffer,
     enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    /// Buffers committed by `flush`, oldest first, not yet waited for.
+    committed: Vec<CommandBuffer>,
 }
 
 /// The buffers, inline bytes and threadgroup memory of one dispatch.
@@ -718,36 +770,103 @@ impl Batch<'_> {
         Ok(())
     }
 
-    /// Commits and waits.
+    /// Ends the encoder, commits the command buffer without waiting, and
+    /// starts a new one on the same queue, as `ds4_gpu_flush_commands`
+    /// (`ds4_metal.m` ~9573): the GPU starts on the prefix while the host
+    /// encodes the rest. A queue runs its command buffers in commit order,
+    /// so work encoded after the flush sees everything before it.
+    /// [`Batch::finish`] waits for every buffer.
     ///
     /// # Errors
-    /// When the command buffer did not complete.
+    /// When the queue cannot make the next command buffer (the committed
+    /// prefix is then waited for before returning).
+    pub fn flush(&mut self) -> Result<()> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let next = self.ctx.queue.commandBuffer();
+        self.cb.commit();
+        let Some(next) = next else {
+            self.cb.waitUntilCompleted();
+            for cb in &self.committed {
+                cb.waitUntilCompleted();
+            }
+            return Err(metal_err("command buffer", "none"));
+        };
+        self.committed.push(std::mem::replace(&mut self.cb, next));
+        Ok(())
+    }
+
+    /// Commits and waits for this buffer and every buffer [`Batch::flush`]
+    /// committed before it.
+    ///
+    /// # Errors
+    /// When a command buffer did not complete.
     pub fn finish(mut self) -> Result<()> {
         if let Some(enc) = self.enc.take() {
             enc.endEncoding();
         }
         let t = profile::start();
         self.cb.commit();
-        self.cb.waitUntilCompleted();
+        self.committed.push(self.cb.clone());
+        for cb in &self.committed {
+            cb.waitUntilCompleted();
+        }
         if t.is_some() {
             profile::end(profile::Phase::Wait, t);
-            let gpu = self.cb.GPUEndTime() - self.cb.GPUStartTime();
+            for cb in &self.committed {
+                let gpu = cb.GPUEndTime() - cb.GPUStartTime();
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a command buffer's GPU seconds as nanoseconds"
+                )]
+                profile::add(profile::Phase::Gpu, (gpu.max(0.0) * 1e9) as u64);
+            }
+        }
+        for cb in &self.committed {
+            if cb.status() != MTLCommandBufferStatus::Completed {
+                return Err(metal_err(
+                    "command buffer",
+                    cb.error()
+                        .map_or_else(|| "failed".to_owned(), |e| e.to_string()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Batch::finish`], returning the GPU's own execution time of every
+    /// command buffer of the batch, in nanoseconds (`GPUEndTime -
+    /// GPUStartTime`, summed): the `gpu` stage of `PLANK_QWEN4_TIMING`.
+    ///
+    /// # Errors
+    /// As [`Batch::finish`].
+    pub fn finish_gpu_ns(mut self) -> Result<u64> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        self.cb.commit();
+        self.committed.push(self.cb.clone());
+        let mut ns = 0u64;
+        for cb in &self.committed {
+            cb.waitUntilCompleted();
+            if cb.status() != MTLCommandBufferStatus::Completed {
+                return Err(metal_err(
+                    "command buffer",
+                    cb.error()
+                        .map_or_else(|| "failed".to_owned(), |e| e.to_string()),
+                ));
+            }
+            let gpu = cb.GPUEndTime() - cb.GPUStartTime();
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
                 reason = "a command buffer's GPU seconds as nanoseconds"
             )]
-            profile::add(profile::Phase::Gpu, (gpu.max(0.0) * 1e9) as u64);
+            let add = (gpu.max(0.0) * 1e9) as u64;
+            ns += add;
         }
-        if self.cb.status() == MTLCommandBufferStatus::Completed {
-            Ok(())
-        } else {
-            Err(metal_err(
-                "command buffer",
-                self.cb
-                    .error()
-                    .map_or_else(|| "failed".to_owned(), |e| e.to_string()),
-            ))
-        }
+        Ok(ns)
     }
 }
