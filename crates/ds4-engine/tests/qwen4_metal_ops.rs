@@ -25,9 +25,36 @@ use ds4_engine::Error;
 use ds4_engine::gguf::Gguf;
 use ds4_engine::metal::Context;
 use ds4_engine::metal::qwen4::weights::{Res, ResMixer, Weights};
-use ds4_engine::metal::qwen4::{bytes_per_token, dense, probe};
+use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, hc, ple, probe};
+use ds4_engine::qwen4::hc as cpu_hc;
 use ds4_engine::qwen4::model::{Mixer, Model, TensorRef, WType};
-use qwen4_common::{q4k_path, q8_path, seeded, shared_model};
+use ds4_engine::qwen4::ops as cpu_ops;
+use ds4_engine::qwen4::ple as cpu_ple;
+use ds4_engine::qwen4::pool::Pool;
+use qwen4_common::{fixture, q4k_path, q8_path, seeded, shared_model};
+use serde_json::Value;
+
+fn pool() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new(0))
+}
+
+fn layers_fixture() -> &'static Value {
+    static LAYERS: OnceLock<Value> = OnceLock::new();
+    LAYERS.get_or_init(|| fixture("layers.json"))
+}
+
+fn f32_of(v: &Value) -> f32 {
+    f32::from_bits(u32::try_from(v.as_u64().expect("f32 bits")).expect("u32"))
+}
+
+fn u64_of(v: &Value) -> u64 {
+    v.as_u64().expect("integer")
+}
+
+fn usize_of(v: &Value) -> usize {
+    usize::try_from(u64_of(v)).expect("usize")
+}
 
 fn ctx() -> Option<Arc<Context>> {
     static CTX: OnceLock<Option<Arc<Context>>> = OnceLock::new();
@@ -402,4 +429,264 @@ fn load_refuses_over_the_working_set() {
         elapsed.as_secs_f64() < 1.0,
         "refusal took {elapsed:?} (should not read anything)"
     );
+}
+
+/// Reduces GPU `hc_norm` injection partials `[hc * 8][hc]` into the `hc`
+/// injection weights (`qwen4_hc_inject_weight`, `metal/qwen4.metal` line 204).
+fn reduce_inj_partials(part: &[f32], n_hc: usize) -> Vec<f32> {
+    let chunks = 8usize;
+    let hcf = f32::from(u16::try_from(n_hc).expect("hc"));
+    (0..n_hc)
+        .map(|s| {
+            let mut a = 0.0f32;
+            for src in 0..n_hc * chunks {
+                a += part[src * n_hc + s];
+            }
+            2.0 * cpu_ops::sigmoid_stable(a / hcf)
+        })
+        .collect()
+}
+
+/// `hc::mix` matches the CPU `hc::mix` and `ops::grouped_rms` over all M2 `hc`
+/// fixture cases (layers 0 attn/ffn, 3 attn, 39 ffn, output; R scales 1 and 30)
+/// at T = 1 and T = 2.
+#[test]
+fn hc_mix_matches_the_cpu() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let cfg = m.config();
+    let scratch = Scratch::new(&c, 2, 256).expect("scratch");
+    let cases = layers_fixture()["hc"].as_array().expect("hc cases");
+    let (mut w_xn, mut w_lo, mut w_inj, mut w_mix) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for case in cases {
+        let (cw, gw) = match &case["layer"] {
+            Value::String(s) if s == "output" => (m.output_hc(), &w.output_hc),
+            l => {
+                let il = usize_of(l);
+                match case["which"].as_str().expect("which") {
+                    "attn" => (&m.layer(il).hc_attn, &w.layers[il].hc_attn),
+                    "ffn" => (&m.layer(il).hc_ffn, &w.layers[il].hc_ffn),
+                    other => panic!("unexpected which {other}"),
+                }
+            }
+        };
+        let seed = u64_of(&case["r_seed"]);
+        let scale = f32_of(&case["r_scale"]);
+        let name = format!("hc layer {} {} scale {scale}", case["layer"], case["which"]);
+        let norm_w = m.f32s(&cw.norm).expect("norm");
+        let down_w = m.rows(&cw.down).expect("down");
+
+        for t in [1usize, 2] {
+            let mut r = seeded(seed, cfg.hc_dim(), scale);
+            if t == 2 {
+                r.extend_from_slice(&seeded(seed + 1, cfg.hc_dim(), scale));
+            }
+            scratch.r.write_f32(0, &r);
+            let mut batch = c.batch().expect("batch");
+            hc::mix(&mut batch, &scratch, gw, scratch.r.all(), t).expect("hc::mix");
+            batch.finish().expect("finish");
+
+            let got_xn = scratch.xn.read_f32(0, t * cfg.hc_dim());
+            let got_lo = scratch.lo.read_f32(0, t * cfg.hc_lowrank);
+            let got_mixed = scratch.mixed.read_f32(0, t * cfg.n_embd);
+            let got_inj_raw = scratch.inj.read_f32(0, t * cfg.n_hc * 8 * cfg.n_hc);
+
+            for row in 0..t {
+                let r_row = &r[row * cfg.hc_dim()..(row + 1) * cfg.hc_dim()];
+                let mut ref_xn = vec![0.0f32; cfg.hc_dim()];
+                cpu_ops::grouped_rms(&mut ref_xn, r_row, Some(&norm_w), cfg.n_hc, cfg.rms_eps);
+                let mut ref_lo = vec![0.0f32; cfg.hc_lowrank];
+                pool().matvec(&down_w, &ref_xn, &mut ref_lo);
+                let mut ref_mixed = vec![0.0f32; cfg.n_embd];
+                let mut ref_inj = vec![0.0f32; cfg.n_hc];
+                cpu_hc::mix(
+                    m,
+                    pool(),
+                    cw,
+                    r_row,
+                    &mut ref_mixed,
+                    cw.inject.as_ref().map(|_| ref_inj.as_mut_slice()),
+                )
+                .expect("cpu hc::mix");
+
+                let tag = format!("{name} T={t} row={row}");
+                w_xn = w_xn.max(check_close(
+                    &format!("{tag} xn"),
+                    &got_xn[row * cfg.hc_dim()..(row + 1) * cfg.hc_dim()],
+                    &ref_xn,
+                    1e-5,
+                ));
+                w_lo = w_lo.max(check_close(
+                    &format!("{tag} lo"),
+                    &got_lo[row * cfg.hc_lowrank..(row + 1) * cfg.hc_lowrank],
+                    &ref_lo,
+                    2e-4,
+                ));
+                w_mix = w_mix.max(check_close(
+                    &format!("{tag} mixed"),
+                    &got_mixed[row * cfg.n_embd..(row + 1) * cfg.n_embd],
+                    &ref_mixed,
+                    2e-5,
+                ));
+                if cw.inject.is_some() {
+                    let stride = cfg.n_hc * 8 * cfg.n_hc;
+                    let got_inj = reduce_inj_partials(
+                        &got_inj_raw[row * stride..(row + 1) * stride],
+                        cfg.n_hc,
+                    );
+                    w_inj = w_inj.max(check_close(&format!("{tag} inj"), &got_inj, &ref_inj, 2e-5));
+                }
+            }
+        }
+    }
+    println!(
+        "hc_mix worst ratios: xn={w_xn:.4} (1e-5), lo={w_lo:.4} (2e-4), \
+         inj={w_inj:.4} (2e-5), mixed={w_mix:.4} (2e-5)"
+    );
+}
+
+/// `hc::combine` matches CPU `hc::combine` within `2e-5` at T = 1 and T = 2.
+#[test]
+fn hc_combine_matches_the_cpu() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let cfg = m.config();
+    let scratch = Scratch::new(&c, 2, 256).expect("scratch");
+    let cw = &m.layer(0).hc_attn;
+    let gw = &w.layers[0].hc_attn;
+    let mut worst = 0.0f32;
+    for t in [1usize, 2] {
+        let mut r = seeded(101, t * cfg.hc_dim(), 5.0);
+        let blk = seeded(202, t * cfg.n_embd, 2.0);
+        scratch.r.write_f32(0, &r);
+        scratch.blk.write_f32(0, &blk);
+        let mut batch = c.batch().expect("batch");
+        hc::mix(&mut batch, &scratch, gw, scratch.r.all(), t).expect("mix");
+        hc::combine(
+            &mut batch,
+            scratch.r.all(),
+            scratch.blk.all(),
+            scratch.inj.all(),
+            t,
+        )
+        .expect("combine");
+        batch.finish().expect("finish");
+        let got_r = scratch.r.read_f32(0, t * cfg.hc_dim());
+
+        for row in 0..t {
+            let r_row = &mut r[row * cfg.hc_dim()..(row + 1) * cfg.hc_dim()];
+            let blk_row = &blk[row * cfg.n_embd..(row + 1) * cfg.n_embd];
+            let mut mixed = vec![0.0f32; cfg.n_embd];
+            let mut inj = vec![0.0f32; cfg.n_hc];
+            cpu_hc::mix(m, pool(), cw, r_row, &mut mixed, Some(&mut inj)).expect("cpu mix");
+            cpu_hc::combine(r_row, blk_row, &inj);
+            worst = worst.max(check_close(
+                &format!("hc_combine T={t} row={row}"),
+                &got_r[row * cfg.hc_dim()..(row + 1) * cfg.hc_dim()],
+                r_row,
+                2e-5,
+            ));
+        }
+    }
+    println!("hc_combine worst ratio: {worst:.4} of 2e-5");
+}
+
+/// `ple::apply` matches CPU `ple::apply` over the three M2 `ple` runs (R after
+/// each step and history after each run, within `2e-5`), at T = 1 and with a
+/// T = 2 paired step.
+#[test]
+fn ple_matches_the_cpu() {
+    let Some((c, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let cfg = m.config();
+    let cw = m.layer(cfg.ple_layer).ple.as_ref().expect("CPU PLE");
+    let gw = w.layers[cfg.ple_layer].ple.as_ref().expect("GPU PLE");
+    let hash = cpu_ple::PleHash::from_config(cfg);
+    let hist_len = (cfg.ple_conv - 1) * cfg.ple_ngram * cfg.hc_dim();
+    let scratch = Scratch::new(&c, 2, 256).expect("scratch");
+    let ple_hist = c.buffer(hist_len * 4).expect("ple_hist");
+    let runs = layers_fixture()["ple"].as_array().expect("ple runs");
+    let (mut worst_r, mut worst_h) = (0.0f32, 0.0f32);
+
+    for (ri, run) in runs.iter().enumerate() {
+        let mut cpu_st = cpu_ple::PleState::new(cfg);
+        let mut gpu_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
+        ple_hist.zero();
+
+        for (si, step) in run["steps"].as_array().expect("steps").iter().enumerate() {
+            let tok = u32::try_from(u64_of(&step["token"])).expect("token");
+            let mut rows = vec![0u32; cfg.ple_heads()];
+            cpu_ple::step_rows(&hash, tok, &mut gpu_prev, &mut rows);
+            let mut emb = vec![0.0f32; cfg.n_embd];
+            m.ngram_rows(&rows, &mut emb).expect("ngram_rows");
+
+            let mut r_cpu = seeded(
+                u64_of(&step["r_seed"]),
+                cfg.hc_dim(),
+                f32_of(&step["r_scale"]),
+            );
+            scratch.r.write_f32(0, &r_cpu);
+            scratch.ple_emb.write_f32(0, &emb);
+            let mut batch = c.batch().expect("batch");
+            ple::apply(&mut batch, &scratch, gw, ple_hist.all(), 1).expect("gpu ple");
+            batch.finish().expect("finish");
+
+            cpu_ple::apply(m, pool(), cw, &mut cpu_st, tok, &mut r_cpu).expect("cpu ple");
+            let got_r = scratch.r.read_f32(0, cfg.hc_dim());
+            worst_r = worst_r.max(check_close(
+                &format!("ple run {ri} step {si} R"),
+                &got_r,
+                &r_cpu,
+                2e-5,
+            ));
+        }
+        let got_hist = ple_hist.read_f32(0, hist_len);
+        worst_h = worst_h.max(check_close(
+            &format!("ple run {ri} hist"),
+            &got_hist,
+            &cpu_st.hist,
+            2e-5,
+        ));
+    }
+
+    // Also check T = 2 on the first two steps of run 0.
+    let steps = runs[0]["steps"].as_array().expect("steps");
+    let mut cpu_st = cpu_ple::PleState::new(cfg);
+    let mut gpu_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
+    ple_hist.zero();
+    let mut r_both = Vec::with_capacity(2 * cfg.hc_dim());
+    let mut emb_both = Vec::with_capacity(2 * cfg.n_embd);
+    let mut r_ref = Vec::with_capacity(2 * cfg.hc_dim());
+    for step in &steps[..2] {
+        let tok = u32::try_from(u64_of(&step["token"])).expect("token");
+        let mut rows = vec![0u32; cfg.ple_heads()];
+        cpu_ple::step_rows(&hash, tok, &mut gpu_prev, &mut rows);
+        let mut emb = vec![0.0f32; cfg.n_embd];
+        m.ngram_rows(&rows, &mut emb).expect("ngram_rows");
+        emb_both.extend_from_slice(&emb);
+        let mut r_cpu = seeded(
+            u64_of(&step["r_seed"]),
+            cfg.hc_dim(),
+            f32_of(&step["r_scale"]),
+        );
+        r_both.extend_from_slice(&r_cpu);
+        cpu_ple::apply(m, pool(), cw, &mut cpu_st, tok, &mut r_cpu).expect("cpu ple");
+        r_ref.extend_from_slice(&r_cpu);
+    }
+    scratch.r.write_f32(0, &r_both);
+    scratch.ple_emb.write_f32(0, &emb_both);
+    let mut batch = c.batch().expect("batch");
+    ple::apply(&mut batch, &scratch, gw, ple_hist.all(), 2).expect("gpu ple T=2");
+    batch.finish().expect("finish");
+    let got_r = scratch.r.read_f32(0, 2 * cfg.hc_dim());
+    let got_hist = ple_hist.read_f32(0, hist_len);
+    worst_r = worst_r.max(check_close("ple T=2 R", &got_r, &r_ref, 2e-5));
+    worst_h = worst_h.max(check_close("ple T=2 hist", &got_hist, &cpu_st.hist, 2e-5));
+    println!("ple worst ratios: R={worst_r:.4} (2e-5), hist={worst_h:.4} (2e-5)");
 }

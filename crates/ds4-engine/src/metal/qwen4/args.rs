@@ -53,3 +53,81 @@ pub struct MultiGemvArgs {
 // ds4_metal_args_qwen4_gemv: 16 uint32_t fields = 64 bytes.
 const _: () = assert!(size_of::<MultiGemvArgs>() == 64);
 pod!(MultiGemvArgs);
+
+/// `ds4_metal_args_qwen4_hc_norm` (`metal/qwen4.metal` line 32;
+/// `ds4_gpu_qwen4_hc_norm_tensor`, `ds4_metal.m` ~48617).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcNormArgs {
+    pub n_tokens: u32,
+    pub n_embd: u32,
+    pub n_hc: u32,
+    pub n_inject: u32,
+    pub eps: f32,
+    pub pad0: u32,
+    pub pad1: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_hc_norm: 8 x 4-byte fields = 32 bytes.
+const _: () = assert!(size_of::<HcNormArgs>() == 32);
+pod!(HcNormArgs);
+
+/// `ds4_metal_args_qwen4_hc_gate_mix` (`metal/qwen4.metal` line 210;
+/// `ds4_gpu_qwen4_hc_gate_mix_tensor`, `ds4_metal.m` ~48662).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcGateMixArgs {
+    pub n_tokens: u32,
+    pub n_embd: u32,
+    pub n_hc: u32,
+    pub n_rank: u32,
+}
+// ds4_metal_args_qwen4_hc_gate_mix: 4 uint32_t fields = 16 bytes.
+const _: () = assert!(size_of::<HcGateMixArgs>() == 16);
+pod!(HcGateMixArgs);
+
+/// `ds4_metal_args_qwen4_hc_combine` (`metal/qwen4.metal` line 429;
+/// `ds4_gpu_qwen4_hc_combine_tensor`, `ds4_metal.m` ~48697).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HcCombineArgs {
+    pub n_tokens: u32,
+    pub n_embd: u32,
+    pub n_hc: u32,
+    pub pad0: u32,
+}
+// ds4_metal_args_qwen4_hc_combine: 4 uint32_t fields = 16 bytes.
+const _: () = assert!(size_of::<HcCombineArgs>() == 16);
+pod!(HcCombineArgs);
+
+/// `ds4_metal_args_qwen4_ple_gate` (`metal/qwen4.metal` line 961;
+/// `ds4_gpu_qwen4_ple_gate_tensor`, `ds4_metal.m` ~49031).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PleGateArgs {
+    pub n_tokens: u32,
+    pub n_embd: u32,
+    pub n_hc: u32,
+    pub eps: f32,
+}
+// ds4_metal_args_qwen4_ple_gate: 4 x 4-byte fields = 16 bytes.
+const _: () = assert!(size_of::<PleGateArgs>() == 16);
+pod!(PleGateArgs);
+
+/// `ds4_metal_args_qwen4_ple_conv` (`metal/qwen4.metal` line 1045;
+/// `ds4_gpu_qwen4_ple_conv_tensor`, `ds4_metal.m` ~49055).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PleConvArgs {
+    pub n_tokens: u32,
+    pub n_channels: u32,
+    pub conv_kernel: u32,
+    pub dilation: u32,
+    pub weight_f16: u32,
+    pub snap_tok: u32,
+    pub snap2_tok: u32,
+    pub pad2: u32,
+}
+// ds4_metal_args_qwen4_ple_conv: 8 uint32_t fields = 32 bytes.
+const _: () = assert!(size_of::<PleConvArgs>() == 32);
+pod!(PleConvArgs);
