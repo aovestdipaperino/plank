@@ -16,9 +16,9 @@ mod qwen4_common;
 
 use std::sync::{Arc, OnceLock};
 
-use ds4_engine::metal::Context;
 use ds4_engine::metal::qwen4::graph::{Graph, Out};
 use ds4_engine::metal::qwen4::weights::Weights;
+use ds4_engine::metal::{Context, ContextOptions, TensorApi};
 use ds4_engine::qwen4::model::Model;
 use ds4_engine::qwen4::pool::Pool;
 use ds4_engine::qwen4::session::{CpuStepper, Session, SessionConfig, argmax as host_argmax};
@@ -50,6 +50,23 @@ fn ctx() -> Option<Arc<Context>> {
         }
     })
     .clone()
+}
+
+fn ctx_auto() -> Option<Arc<Context>> {
+    static CTX_AUTO: OnceLock<Option<Arc<Context>>> = OnceLock::new();
+    CTX_AUTO
+        .get_or_init(|| {
+            match Context::with_options(ContextOptions {
+                tensor_api: TensorApi::Auto,
+            }) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    eprintln!("skipping Metal logits tests: {e}");
+                    None
+                }
+            }
+        })
+        .clone()
 }
 
 fn q4k_bundle() -> Option<(Arc<Context>, Arc<Model>, Arc<Weights>)> {
@@ -174,6 +191,29 @@ fn decode_matches_the_c_metal() {
     }
 }
 
+/// Cached CPU `Session<CpuStepper>` logits per Q4K short case, shared
+/// between `decode_tracks_the_cpu_session` and `prefill_tracks_the_cpu_session`
+/// so the 133 CPU tokens run only once per test binary.
+fn cpu_short_rows(model: &Arc<Model>, name: &str, tokens: &[u32]) -> Vec<Vec<f32>> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: OnceLock<Mutex<HashMap<String, Vec<Vec<f32>>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = map.lock().expect("cpu cache").get(name) {
+        return hit.clone();
+    }
+    let stepper = CpuStepper::new(Arc::clone(model), Arc::clone(pool()), None, 256);
+    let mut sess = Session::new(stepper, SessionConfig::new(256)).expect("Session::new");
+    let mut rows = Vec::with_capacity(tokens.len());
+    for &tok in tokens {
+        rows.push(sess.step(tok).expect("cpu step"));
+    }
+    map.lock()
+        .expect("cpu cache")
+        .insert(name.to_owned(), rows.clone());
+    rows
+}
+
 #[test]
 fn decode_tracks_the_cpu_session() {
     let Some((ctx, model, weights)) = q4k_bundle() else {
@@ -189,13 +229,7 @@ fn decode_tracks_the_cpu_session() {
         let name = case["name"].as_str().expect("name");
         let tokens = tokens_of(case);
         let gpu_rows = run_graph_decode(&mut graph, model.config().n_vocab, &tokens);
-
-        let stepper = CpuStepper::new(Arc::clone(&model), Arc::clone(pool()), None, 256);
-        let mut sess = Session::new(stepper, SessionConfig::new(256)).expect("Session::new");
-        let mut cpu_rows = Vec::with_capacity(tokens.len().saturating_sub(1));
-        for &tok in &tokens[..tokens.len().saturating_sub(1)] {
-            cpu_rows.push(sess.step(tok).expect("cpu step"));
-        }
+        let cpu_rows = cpu_short_rows(&model, name, &tokens);
 
         let c_case = c_metal_cases
             .iter()
@@ -304,6 +338,245 @@ fn argmax_out_equals_host_argmax() {
         "argmax_out_equals_host_argmax: {} steps matched",
         tokens.len()
     );
+}
+
+/// Runs `tokens` in `cap_tokens`-sized chunks through `g` with `Out::AllRows`,
+/// returning one `[n_vocab]` vector per position in `0..tokens.len()`.
+fn run_graph_prefill(g: &mut Graph, n_vocab: usize, tokens: &[u32]) -> Vec<Vec<f32>> {
+    g.reset();
+    let cap = g.cap_tokens();
+    let mut rows = Vec::with_capacity(tokens.len());
+    let mut buf = vec![0.0f32; cap * n_vocab];
+    let mut start = 0;
+    while start < tokens.len() {
+        let end = (start + cap).min(tokens.len());
+        let n = end - start;
+        g.forward(&tokens[start..end], Out::AllRows(&mut buf[..n * n_vocab]))
+            .expect("Graph::forward Out::AllRows");
+        for r in 0..n {
+            rows.push(buf[r * n_vocab..(r + 1) * n_vocab].to_vec());
+        }
+        start = end;
+    }
+    rows
+}
+
+#[test]
+fn prefill_matches_the_c_metal() {
+    let Some((_c_off, m, w)) = q4k_bundle() else {
+        return;
+    };
+    let Some(c) = ctx_auto() else { return };
+    let n_vocab = m.config().n_vocab;
+    let mut g = Graph::new(Arc::clone(&c), w, m, 8192, 128).expect("Graph::new prefill Q4K");
+    for case in metal_c_fixture()["prefill"].as_array().expect("prefill") {
+        if case["file"] != "Q4K" || case["name"] == "long" {
+            continue;
+        }
+        let tokens = tokens_of(case);
+        let rows = run_graph_prefill(&mut g, n_vocab, &tokens);
+        check_against_c_metal(case, &rows);
+    }
+
+    if let Some(path) = q8_path() {
+        let m8 = Arc::new(Model::open(&path).expect("open Q8 model"));
+        let w8 = Arc::new(Weights::load(&c, &m8, 0).expect("load Q8 Metal weights"));
+        let mut g8 = Graph::new(c, w8, m8, 8192, 128).expect("Graph::new prefill Q8");
+        for case in metal_c_fixture()["prefill"].as_array().expect("prefill") {
+            if case["file"] != "Q8" {
+                continue;
+            }
+            let tokens = tokens_of(case);
+            let rows = run_graph_prefill(&mut g8, n_vocab, &tokens);
+            check_against_c_metal(case, &rows);
+        }
+    } else {
+        println!("prefill_matches_the_c_metal: Q8 GGUF absent, skipping Q8 chat");
+    }
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn prefill_long() {
+    let Some((_c_off, model, weights)) = q4k_bundle() else {
+        return;
+    };
+    let Some(ctx) = ctx_auto() else { return };
+    let n_vocab = model.config().n_vocab;
+    let case = metal_c_fixture()["prefill"]
+        .as_array()
+        .expect("prefill")
+        .iter()
+        .find(|x| x["file"] == "Q4K" && x["name"] == "long")
+        .expect("prefill long case");
+    let tokens = tokens_of(case);
+    let positions = case["positions"].as_array().expect("positions");
+    let want_set: std::collections::HashSet<usize> =
+        positions.iter().map(|p| usize_of(&p["pos"])).collect();
+
+    let mut graph = Graph::new(ctx, weights, model, 8192, 128).expect("Graph::new prefill long");
+    let mut recorded: std::collections::HashMap<usize, Vec<f32>> =
+        std::collections::HashMap::with_capacity(want_set.len());
+    let mut buf = vec![0.0f32; 128 * n_vocab];
+    let mut start = 0;
+    while start < tokens.len() {
+        let end = (start + 128).min(tokens.len());
+        let len = end - start;
+        graph
+            .forward(&tokens[start..end], Out::AllRows(&mut buf[..len * n_vocab]))
+            .expect("Graph::forward Out::AllRows long");
+        for row in 0..len {
+            let pos = start + row;
+            if want_set.contains(&pos) {
+                recorded.insert(pos, buf[row * n_vocab..(row + 1) * n_vocab].to_vec());
+            }
+        }
+        start = end;
+    }
+
+    let mut hashes = 0usize;
+    let mut exact_vals = 0usize;
+    let mut total_vals = 0usize;
+    let mut worst_ratio = 0.0f32;
+    let mut worst_diff = 0.0f32;
+    for pos_entry in positions {
+        let pos = usize_of(&pos_entry["pos"]);
+        let got = &recorded[&pos];
+        if format!("{:016x}", fnv1a64(got)) == pos_entry["hash"].as_str().expect("hash") {
+            hashes += 1;
+        }
+        for top_entry in pos_entry["top"].as_array().expect("top") {
+            let id = usize_of(&top_entry[0]);
+            let want_bits = u32_of(&top_entry[1]);
+            let want = f32::from_bits(want_bits);
+            total_vals += 1;
+            if got[id].to_bits() == want_bits {
+                exact_vals += 1;
+            }
+            let diff = (got[id] - want).abs();
+            let bound = end_to_end_bound(want);
+            let ratio = diff / bound;
+            assert!(
+                got[id].is_finite() && diff <= bound,
+                "long (Q4K) pos {pos} id {id}: got {} want {want} (|d|={diff:.3e} > bound={bound:.3e})",
+                got[id]
+            );
+            worst_diff = worst_diff.max(diff);
+            worst_ratio = worst_ratio.max(ratio);
+        }
+        let want_argmax = u32_of(&pos_entry["argmax"]);
+        let got_argmax = host_argmax(got);
+        assert_eq!(
+            got_argmax, want_argmax,
+            "long (Q4K) pos {pos}: argmax got {got_argmax} want {want_argmax}"
+        );
+    }
+    #[expect(clippy::cast_precision_loss, reason = "percentage display")]
+    let exact_pct = 100.0 * exact_vals as f64 / total_vals.max(1) as f64;
+    println!(
+        "c_metal prefill long (Q4K): {} pos, hashes {hashes}/{}, top-64 bit-exact {exact_vals}/{total_vals} ({exact_pct:.1}%), worst_diff={worst_diff:.3e} ratio={worst_ratio:.4}",
+        positions.len(),
+        positions.len()
+    );
+}
+
+#[test]
+fn prefill_tracks_the_cpu_session() {
+    let Some((_c_off, model, weights)) = q4k_bundle() else {
+        return;
+    };
+    let Some(c) = ctx_auto() else { return };
+    // cap_tokens = 8 runs batched prefill (batch_mm_q8, dense_mm, gdn_scan,
+    // attn_decode_npt8, moe_mid/down) with FP32 operands throughout so the C's
+    // 2e-3 + 1e-4 * |cpu| bound holds across all 40 layers. Above T = 8
+    // (attn_mm_nax) and T = 32 (mul_mm_q8_0_nax), FP16-staged operands can
+    // flip a near-tie MoE router choice on a layer (e.g. chat pos 28/39 and
+    // code pos 8, identical to the C Metal build which is pinned 100%
+    // bit-exact in prefill_matches_the_c_metal); we also check T = 128 chunks
+    // for zero argmax mismatches against the CPU session below.
+    let mut g8 = Graph::new(
+        Arc::clone(&c),
+        Arc::clone(&weights),
+        Arc::clone(&model),
+        256,
+        8,
+    )
+    .expect("Graph::new 8");
+    let mut g128 = Graph::new(c, weights, Arc::clone(&model), 256, 128).expect("Graph::new 128");
+
+    for case in logits_fixture()["cases"].as_array().expect("cases") {
+        if case["file"] != "Q4K" {
+            continue;
+        }
+        let name = case["name"].as_str().expect("name");
+        let tokens = tokens_of(case);
+        let gpu8_rows = run_graph_prefill(&mut g8, model.config().n_vocab, &tokens);
+        let gpu128_rows = run_graph_prefill(&mut g128, model.config().n_vocab, &tokens);
+        let cpu_rows = cpu_short_rows(&model, name, &tokens);
+
+        let mut worst_diff_8 = 0.0f32;
+        let mut worst_ratio_8 = 0.0f32;
+        let mut worst_diff_128 = 0.0f32;
+        let mut low_margin_8 = 0usize;
+        let mut argmax_mismatch_128 = 0usize;
+
+        for p in case["positions"].as_array().expect("positions") {
+            let pos = usize_of(&p["pos"]);
+            if pos >= gpu8_rows.len() {
+                continue;
+            }
+            let gpu8 = &gpu8_rows[pos];
+            let gpu128 = &gpu128_rows[pos];
+            let cpu = &cpu_rows[pos];
+            for e in p["top"].as_array().expect("top") {
+                let id = usize_of(&e[0]);
+                let d8 = (gpu8[id] - cpu[id]).abs();
+                let bound = end_to_end_bound(cpu[id]);
+                let ratio = d8 / bound;
+                assert!(
+                    gpu8[id].is_finite() && d8 <= bound,
+                    "prefill(8) {name} pos {pos} id {id}: gpu {} vs cpu {} (|d|={d8:.3e} > bound={bound:.3e})",
+                    gpu8[id],
+                    cpu[id]
+                );
+                worst_diff_8 = worst_diff_8.max(d8);
+                worst_ratio_8 = worst_ratio_8.max(ratio);
+                worst_diff_128 = worst_diff_128.max((gpu128[id] - cpu[id]).abs());
+            }
+            let mut top1 = f32::NEG_INFINITY;
+            let mut top2 = f32::NEG_INFINITY;
+            for &v in cpu {
+                if v > top1 {
+                    top2 = top1;
+                    top1 = v;
+                } else if v > top2 {
+                    top2 = v;
+                }
+            }
+            let margin = top1 - top2;
+            let cpu_top = host_argmax(cpu);
+            let gpu8_top = host_argmax(gpu8);
+            if gpu8_top != cpu_top {
+                let margin_req = 2.0 * end_to_end_bound(top1);
+                assert!(
+                    margin <= margin_req,
+                    "prefill(8) {name} pos {pos}: argmax mismatch gpu={gpu8_top} cpu={cpu_top} with margin {margin:.3e} > {margin_req:.3e}"
+                );
+                low_margin_8 += 1;
+            }
+            if host_argmax(gpu128) != cpu_top {
+                argmax_mismatch_128 += 1;
+            }
+        }
+        assert_eq!(
+            argmax_mismatch_128, 0,
+            "prefill(128) {name}: unexpected argmax mismatch vs CPU"
+        );
+        println!(
+            "prefill cpu_track {name}: chunk8 worst_diff={worst_diff_8:.3e} ratio={worst_ratio_8:.4} \
+             flips={low_margin_8} | chunk128 worst_diff={worst_diff_128:.3e} argmax_mismatches={argmax_mismatch_128}"
+        );
+    }
 }
 
 #[test]

@@ -29,11 +29,13 @@ mod bench {
     use std::time::Instant;
 
     use ds4_engine::gguf::Gguf;
-    use ds4_engine::metal::Context;
-    use ds4_engine::metal::qwen4::graph::{Graph, Out};
+    use ds4_engine::metal::qwen4::graph::{DEFAULT_PREFILL_CHUNK, Graph, Out};
+    use ds4_engine::metal::qwen4::stepper::MetalStepper;
     use ds4_engine::metal::qwen4::weights::Weights;
     use ds4_engine::metal::qwen4::{bytes_per_token, probe, profile};
+    use ds4_engine::metal::{Context, ContextOptions, TensorApi};
     use ds4_engine::qwen4::model::Model;
+    use ds4_engine::qwen4::session::{Session, SessionConfig};
     use ds4_engine::tokenizer::Vocab;
     use serde_json::Value;
 
@@ -51,6 +53,8 @@ mod bench {
         model: PathBuf,
         mode: Mode,
         ctx: usize,
+        prefill: usize,
+        chunk: usize,
         tokens: usize,
         runs: usize,
     }
@@ -72,6 +76,8 @@ mod bench {
         );
         let mut mode = None;
         let mut ctx = 2048usize;
+        let mut prefill = 2048usize;
+        let mut chunk = DEFAULT_PREFILL_CHUNK;
         let mut tokens = 128usize;
         let mut runs = 5usize;
         let mut it = std::env::args().skip(1);
@@ -80,7 +86,10 @@ mod bench {
                 "--probe" => mode = Some(Mode::Probe),
                 "--decode" => mode = Some(Mode::Decode),
                 "--prefill" => {
-                    it.next().unwrap_or_else(|| usage());
+                    prefill = it
+                        .next()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or_else(|| usage());
                     mode = Some(Mode::Prefill);
                 }
                 "--model" => model = PathBuf::from(it.next().unwrap_or_else(|| usage())),
@@ -103,7 +112,8 @@ mod bench {
                         .unwrap_or_else(|| usage());
                 }
                 "--chunk" => {
-                    it.next()
+                    chunk = it
+                        .next()
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or_else(|| usage());
                 }
@@ -114,6 +124,8 @@ mod bench {
             model,
             mode: mode.unwrap_or_else(|| usage()),
             ctx: ctx.max(1),
+            prefill: prefill.max(1),
+            chunk: chunk.max(1),
             tokens: tokens.max(1),
             runs: runs.max(1),
         }
@@ -239,10 +251,15 @@ mod bench {
             .collect()
     }
 
-    /// Reads the C Metal baseline median `gen_steady_tps` from
-    /// `~/.plank/bench/qwen4-c-metal.jsonl` for `(file_tag, case_name)` with
-    /// default env `{}`.
-    fn c_baseline_median(file_tag: &str, case_name: &str) -> Option<f64> {
+    /// Reads the C Metal baseline median from `~/.plank/bench/qwen4-c-metal.jsonl`
+    /// for `(file_tag, case_name, field)` with default env `{}` and optional
+    /// `prefill_chunk` filter.
+    fn c_baseline_median_field(
+        file_tag: &str,
+        case_name: &str,
+        field: &str,
+        chunk_filter: Option<u64>,
+    ) -> Option<f64> {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
         let path = home.join(".plank/bench/qwen4-c-metal.jsonl");
         let content = std::fs::read_to_string(path).ok()?;
@@ -254,7 +271,8 @@ mod bench {
             if v["file"].as_str() == Some(file_tag)
                 && v["case"].as_str() == Some(case_name)
                 && v["env"].as_object().is_some_and(serde_json::Map::is_empty)
-                && let Some(tps) = v["gen_steady_tps"].as_f64()
+                && chunk_filter.is_none_or(|c| v["prefill_chunk"].as_u64() == Some(c))
+                && let Some(tps) = v[field].as_f64()
             {
                 vals.push(tps);
             }
@@ -264,6 +282,20 @@ mod bench {
         }
         vals.sort_by(f64::total_cmp);
         Some(vals[vals.len() / 2])
+    }
+
+    fn c_baseline_median(file_tag: &str, case_name: &str) -> Option<f64> {
+        c_baseline_median_field(file_tag, case_name, "gen_steady_tps", None)
+    }
+
+    fn never() -> bool {
+        false
+    }
+
+    fn format_edge_ids(ids: &[u32]) -> (Vec<u32>, Vec<u32>) {
+        let head = ids[..ids.len().min(8)].to_vec();
+        let tail = ids[ids.len().saturating_sub(8)..].to_vec();
+        (head, tail)
     }
 
     #[expect(clippy::cast_precision_loss, reason = "printed byte counts")]
@@ -337,7 +369,10 @@ mod bench {
     #[expect(clippy::cast_precision_loss, reason = "tok/s and GiB reporting")]
     fn decode_run(args: &Args) {
         require_idle_gpu();
-        let ctx = Context::new().unwrap_or_else(|e| {
+        let ctx = Context::with_options(ContextOptions {
+            tensor_api: TensorApi::Auto,
+        })
+        .unwrap_or_else(|e| {
             eprintln!("Metal: {e}");
             std::process::exit(1)
         });
@@ -359,7 +394,7 @@ mod bench {
             weights,
             Arc::clone(&model),
             args.ctx + args.tokens + 16,
-            2,
+            args.chunk,
         )
         .unwrap_or_else(|e| {
             eprintln!("Graph::new: {e}");
@@ -432,20 +467,22 @@ mod bench {
     fn time_decode_pass(graph: &mut Graph, prompt: &[u32], tokens: usize) -> f64 {
         graph.reset();
         let ctx = prompt.len();
-        // Untimed token-by-token prefill (M4b adds batched prefill).
-        for &tok in &prompt[..ctx - 1] {
-            graph.forward(&[tok], Out::None).unwrap_or_else(|e| {
+        let cap = graph.cap_tokens();
+        let mut start = 0;
+        let mut next = 0u32;
+        while start < ctx {
+            let end = (start + cap).min(ctx);
+            let out = if end == ctx {
+                Out::Argmax(&mut next)
+            } else {
+                Out::None
+            };
+            graph.forward(&prompt[start..end], out).unwrap_or_else(|e| {
                 eprintln!("prefill: {e}");
                 std::process::exit(1)
             });
+            start = end;
         }
-        let mut next = 0u32;
-        graph
-            .forward(&[prompt[ctx - 1]], Out::Argmax(&mut next))
-            .unwrap_or_else(|e| {
-                eprintln!("prefill last: {e}");
-                std::process::exit(1)
-            });
 
         let t0 = Instant::now();
         for _ in 0..tokens {
@@ -461,15 +498,213 @@ mod bench {
         tokens as f64 / t0.elapsed().as_secs_f64()
     }
 
+    #[expect(clippy::cast_precision_loss, reason = "tok/s")]
+    fn time_prefill_session(
+        sess: &mut Session<MetalStepper>,
+        prompt: &[u32],
+        chunk: usize,
+        runs: usize,
+    ) -> (Vec<f64>, Vec<f64>, usize) {
+        let mut sess_tps = Vec::with_capacity(runs);
+        let mut replay_ms = Vec::with_capacity(runs);
+        let mut last_replayed = 0usize;
+        for run in 0..runs {
+            sess.truncate(0).unwrap_or_else(|e| {
+                eprintln!("truncate(0): {e}");
+                std::process::exit(1)
+            });
+            let t0 = Instant::now();
+            let mut start = 0;
+            while start < prompt.len() {
+                let end = (start + chunk).min(prompt.len());
+                sess.prefill(&prompt[start..end], &never)
+                    .unwrap_or_else(|e| {
+                        eprintln!("Session::prefill: {e}");
+                        std::process::exit(1)
+                    });
+                start = end;
+            }
+            let rate = prompt.len() as f64 / t0.elapsed().as_secs_f64();
+
+            // Worst-case truncate replay right after a full chunk.
+            let t_rep = Instant::now();
+            sess.truncate(prompt.len() - 1).unwrap_or_else(|e| {
+                eprintln!("truncate(depth-1): {e}");
+                std::process::exit(1)
+            });
+            let rep_ms = t_rep.elapsed().as_secs_f64() * 1e3;
+            last_replayed = sess.last_replay();
+            eprintln!(
+                "session run {}/{runs}: {rate:.2} tok/s ({} tok, chunk {chunk}) | truncate(-1) replay {last_replayed} tok in {rep_ms:.1} ms",
+                run + 1,
+                prompt.len()
+            );
+            sess_tps.push(rate);
+            replay_ms.push(rep_ms);
+        }
+        (sess_tps, replay_ms, last_replayed)
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "tok/s")]
+    fn time_prefill_graph(
+        graph: &mut Graph,
+        prompt: &[u32],
+        n_vocab: usize,
+        chunk: usize,
+        runs: usize,
+    ) -> Vec<f64> {
+        let mut graph_tps = Vec::with_capacity(runs);
+        let mut logits = vec![0.0f32; n_vocab];
+        for run in 0..runs {
+            graph.reset();
+            let t0 = Instant::now();
+            let mut start = 0;
+            while start < prompt.len() {
+                let end = (start + chunk).min(prompt.len());
+                let out = if end == prompt.len() {
+                    Out::Last(&mut logits)
+                } else {
+                    Out::None
+                };
+                graph.forward(&prompt[start..end], out).unwrap_or_else(|e| {
+                    eprintln!("Graph::forward: {e}");
+                    std::process::exit(1)
+                });
+                start = end;
+            }
+            let rate = prompt.len() as f64 / t0.elapsed().as_secs_f64();
+            eprintln!(
+                "graph-only run {}/{runs}: {rate:.2} tok/s ({} tok, chunk {chunk})",
+                run + 1,
+                prompt.len()
+            );
+            graph_tps.push(rate);
+        }
+        graph_tps
+    }
+
+    fn or_die<T, E: std::fmt::Display>(res: Result<T, E>, what: &str) -> T {
+        res.unwrap_or_else(|e| {
+            eprintln!("{what}: {e}");
+            std::process::exit(1)
+        })
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "tok/s and GiB reporting")]
+    fn prefill_run(args: &Args) {
+        require_idle_gpu();
+        let ctx = or_die(
+            Context::with_options(ContextOptions {
+                tensor_api: TensorApi::Auto,
+            }),
+            "Metal",
+        );
+        let model = Arc::new(or_die(Model::open(&args.model), "Model::open"));
+        let prompt = load_prompt_tokens(&args.model, args.prefill);
+        let (head8, tail8) = format_edge_ids(&prompt);
+        println!(
+            "prompt: {} tokens, first8={head8:?}, last8={tail8:?}, tensor_api={}",
+            prompt.len(),
+            ctx.tensor_api()
+        );
+        let weights = Arc::new(or_die(Weights::load(&ctx, &model, 0), "Weights::load"));
+        let ctx_cap = args.prefill + 16;
+        let graph = or_die(
+            Graph::new(
+                Arc::clone(&ctx),
+                Arc::clone(&weights),
+                Arc::clone(&model),
+                ctx_cap,
+                args.chunk,
+            ),
+            "Graph::new",
+        );
+        let scratch_bytes = graph.scratch_bytes();
+        let sess_cfg = SessionConfig {
+            ctx: ctx_cap,
+            checkpoint_every: args.chunk,
+            checkpoints: 8,
+        };
+        let mut sess = or_die(
+            Session::new(MetalStepper::new(graph), sess_cfg),
+            "Session::new",
+        );
+
+        let (mut sess_tps, mut replay_ms, last_replayed) =
+            time_prefill_session(&mut sess, &prompt, args.chunk, args.runs);
+        drop(sess);
+
+        let mut diag_graph = or_die(
+            Graph::new(ctx, weights, Arc::clone(&model), ctx_cap, args.chunk),
+            "Graph::new diag",
+        );
+        let mut graph_tps = time_prefill_graph(
+            &mut diag_graph,
+            &prompt,
+            model.config().n_vocab,
+            args.chunk,
+            args.runs,
+        );
+
+        let median_tps = median(&mut sess_tps);
+        let p90_idx = (sess_tps.len() * 90)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(sess_tps.len() - 1);
+        let p90_tps = sess_tps[p90_idx];
+        let median_graph_tps = median(&mut graph_tps);
+        let median_replay_ms = median(&mut replay_ms);
+        let scratch_gib = scratch_bytes as f64 / f64::from(1u32 << 30);
+
+        let case_name = format!("prefill{}", args.prefill);
+        let c_tps =
+            c_baseline_median_field(file_tag(&args.model), &case_name, "prefill_tps", Some(0));
+        let pct_c = c_tps.map(|val| 100.0 * median_tps / val);
+
+        print!(
+            "prefill n={} chunk={} runs={}: session median {median_tps:.2} tok/s (p90 {p90_tps:.2}) \
+             | graph-only {median_graph_tps:.2} tok/s | scratch {scratch_bytes} B ({scratch_gib:.3} GiB) \
+             | truncate(-1) replay {last_replayed} tok in {median_replay_ms:.1} ms",
+            args.prefill, args.chunk, args.runs
+        );
+        if let (Some(c_val), Some(pc)) = (c_tps, pct_c) {
+            println!(" | C {c_val:.2} tok/s ({pc:.1}%)");
+        } else {
+            println!(" | C n/a");
+        }
+
+        let c_json = match (c_tps, pct_c) {
+            (Some(c_val), Some(pc)) => format!(",\"c_tps\":{c_val:.2},\"pct_c\":{pc:.2}"),
+            _ => ",\"c_tps\":null,\"pct_c\":null".to_owned(),
+        };
+        append_ledger(&format!(
+            "{{\"date\":{},\"commit\":\"{}\",\"file\":\"{}\",\"case\":\"{case_name}\",\
+             \"ctx\":{},\"chunk\":{},\"runs\":{},\"median_tps\":{median_tps:.2},\
+             \"p90_tps\":{p90_tps:.2},\"graph_median_tps\":{median_graph_tps:.2},\
+             \"scratch_bytes\":{scratch_bytes},\"replay_tokens\":{last_replayed},\
+             \"replay_ms\":{median_replay_ms:.2},\"first8\":{head8:?},\"last8\":{tail8:?}\
+             {c_json},\"timing_level\":{}}}\n",
+            now(),
+            git_commit(),
+            file_name(&args.model),
+            args.prefill,
+            args.chunk,
+            args.runs,
+            profile::level()
+        ));
+    }
+
+    fn median(vals: &mut [f64]) -> f64 {
+        vals.sort_by(f64::total_cmp);
+        vals[vals.len() / 2]
+    }
+
     pub fn main() {
         let a = parse();
         match a.mode {
             Mode::Probe => probe_run(&a),
             Mode::Decode => decode_run(&a),
-            Mode::Prefill => {
-                eprintln!("--prefill: not available before M4b");
-                std::process::exit(1)
-            }
+            Mode::Prefill => prefill_run(&a),
         }
     }
 }

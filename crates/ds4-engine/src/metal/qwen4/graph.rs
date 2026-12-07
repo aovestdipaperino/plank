@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! One-batch Qwen4 Metal decode graph (`ds4_qwen4_gpu_graph`,
+//! One-batch Qwen4 Metal graph (`ds4_qwen4_gpu_graph`,
 //! `qwen4_graph_stage_inputs`, `qwen4_graph_forward_tokens`, `ds4.c`
-//! ~59861-60082) for T in `1..=2`.
+//! ~59861-60082) for any `T` in `1..=cap_tokens`.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,6 +22,13 @@ use crate::qwen4::ple::{self as cpu_ple, PleHash};
 use crate::qwen4::rope::{Rope, text_pos3};
 use crate::{Error, Result};
 
+/// Default prefill chunk size (`cap_tokens`) for a Qwen4 Metal [`Graph`].
+pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
+
+/// Maximum rows accepted by [`Out::AllRows`] (`DS4_QWEN4_FT_LIST`, `ds4.c`
+/// ~69027).
+const MAX_ALL_ROWS: usize = 128;
+
 /// What a [`Graph::forward`] call reads back from the GPU.
 #[derive(Debug)]
 pub enum Out<'a> {
@@ -32,6 +39,9 @@ pub enum Out<'a> {
     /// Run the output head and `kernel_qwen4_argmax` on the last token and
     /// read back only the 4-byte winning token id.
     Argmax(&'a mut u32),
+    /// Run the output head on every token in the batch (`T <= 128`) and copy
+    /// all `T * N_VOCAB` logits.
+    AllRows(&'a mut [f32]),
 }
 
 /// One session's GPU state and the graph that advances it
@@ -42,6 +52,7 @@ pub struct Graph {
     w: Arc<Weights>,
     m: Arc<Model>,
     s: Scratch,
+    all_logits: Option<Buffer>,
     rope: RopeArgs,
     ple_hash: PleHash,
     lin_state: Vec<Option<Buffer>>,
@@ -107,6 +118,7 @@ impl Graph {
             w,
             m,
             s,
+            all_logits: None,
             rope,
             ple_hash,
             lin_state,
@@ -132,6 +144,18 @@ impl Graph {
     #[must_use]
     pub const fn ctx_cap(&self) -> usize {
         self.ctx_cap
+    }
+
+    /// Maximum tokens accepted by a single [`Graph::forward`] call.
+    #[must_use]
+    pub const fn cap_tokens(&self) -> usize {
+        self.s.cap_tokens
+    }
+
+    /// Total bytes held by the graph's [`Scratch`] buffers.
+    #[must_use]
+    pub const fn scratch_bytes(&self) -> u64 {
+        self.s.bytes()
     }
 
     /// Resets the recurrent state and position to 0 (`qwen4_graph_reset`,
@@ -202,44 +226,20 @@ impl Graph {
         Ok(())
     }
 
-    /// `qwen4_graph_forward_tokens` (`ds4.c` ~59910) for `toks.len()` in
-    /// `1..=2`: stages inputs on the host, encodes all 40 trunk layers (with a
-    /// [`Batch::flush`] after layer 2 so the GPU starts while the host encodes
-    /// the rest) plus the output head when requested, executes, and reads back
-    /// the requested output.
+    /// `qwen4_graph_forward_tokens` (`ds4.c` ~59910) for any `toks.len()` in
+    /// `1..=cap_tokens`: stages inputs on the host, encodes all 40 trunk
+    /// layers (with a [`Batch::flush`] after layer 2 so the GPU starts while
+    /// the host encodes the rest) plus the output head when requested (last
+    /// row only unless [`Out::AllRows`]), executes, and reads back the
+    /// requested output.
     ///
     /// # Errors
-    /// `toks.len()` outside `1..=2` or above `cap_tokens`, a token outside the
-    /// vocabulary, `pos + toks.len() > ctx_cap`, an undersized `Out::Last`
-    /// slice, or a Metal or file-read failure.
+    /// `toks.len() == 0` or above `cap_tokens`, `Out::AllRows` with `T > 128`,
+    /// a token outside the vocabulary, `pos + toks.len() > ctx_cap`, an
+    /// undersized output slice, or a Metal or file-read failure.
     pub fn forward(&mut self, toks: &[u32], out: Out<'_>) -> Result<()> {
         let t = toks.len();
-        if t == 0 || t > 2 || t > self.s.cap_tokens {
-            return Err(Error::Unsupported(format!(
-                "qwen4 Graph::forward only supports T in 1..=2 within cap_tokens (got {t})"
-            )));
-        }
-        if self.pos + t > self.ctx_cap {
-            return Err(Error::Format(format!(
-                "qwen4 Graph::forward: {} + {t} exceeds ctx_cap {}",
-                self.pos, self.ctx_cap
-            )));
-        }
-        for &tok in toks {
-            if tok as usize >= N_VOCAB {
-                return Err(Error::Format(format!(
-                    "qwen4 token {tok} is outside the vocabulary ({N_VOCAB})"
-                )));
-            }
-        }
-        if let Out::Last(ref dst) = out
-            && dst.len() < N_VOCAB
-        {
-            return Err(Error::Format(format!(
-                "qwen4 Graph::forward: logits slice too short ({} < {N_VOCAB})",
-                dst.len()
-            )));
-        }
+        self.validate_forward(toks, &out)?;
 
         let pos0 = self.pos;
         let timing = profile::level();
@@ -256,20 +256,7 @@ impl Graph {
 
         let mut batch = self.ctx.batch()?;
         self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer)?;
-        if matches!(out, Out::Last(_) | Out::Argmax(_)) {
-            let last_r = self.s.r.f32s((t - 1) * HC_DIM, HC_DIM);
-            hc::mix(&mut batch, &self.s, &self.w.output_hc, last_r, 1)?;
-            dense::gemv(
-                &mut batch,
-                self.s.logits.all(),
-                &self.w.output,
-                self.s.mixed.all(),
-                1,
-            )?;
-            if matches!(out, Out::Argmax(_)) {
-                moe::argmax(&mut batch, &self.s, self.s.logits.all(), N_VOCAB)?;
-            }
-        }
+        self.encode_head(&mut batch, t, &out)?;
 
         let t2 = (timing > 0).then(Instant::now);
         let gpu_ns = if timing > 0 {
@@ -280,19 +267,7 @@ impl Graph {
         };
         let t3 = (timing > 0).then(Instant::now);
 
-        match out {
-            Out::None => {}
-            Out::Last(dst) => {
-                let row = self.s.logits.read_f32(0, N_VOCAB);
-                dst[..N_VOCAB].copy_from_slice(&row);
-            }
-            Out::Argmax(dst) => {
-                let raw = self.s.argmax_idx.read_i32(0, 1)[0];
-                *dst = u32::try_from(raw)
-                    .map_err(|_| Error::Format(format!("qwen4 argmax returned {raw}")))?;
-            }
-        }
-
+        self.read_out(t, out)?;
         self.pos += t;
 
         if timing > 0
@@ -311,6 +286,126 @@ impl Graph {
         }
 
         Ok(())
+    }
+
+    fn validate_forward(&mut self, toks: &[u32], out: &Out<'_>) -> Result<()> {
+        let t = toks.len();
+        if t == 0 || t > self.s.cap_tokens {
+            return Err(Error::Unsupported(format!(
+                "qwen4 Graph::forward requires T in 1..={} (got {t})",
+                self.s.cap_tokens
+            )));
+        }
+        if self.pos + t > self.ctx_cap {
+            return Err(Error::Format(format!(
+                "qwen4 Graph::forward: {} + {t} exceeds ctx_cap {}",
+                self.pos, self.ctx_cap
+            )));
+        }
+        for &tok in toks {
+            if tok as usize >= N_VOCAB {
+                return Err(Error::Format(format!(
+                    "qwen4 token {tok} is outside the vocabulary ({N_VOCAB})"
+                )));
+            }
+        }
+        match out {
+            Out::Last(dst) if dst.len() < N_VOCAB => {
+                return Err(Error::Format(format!(
+                    "qwen4 Graph::forward: logits slice too short ({} < {N_VOCAB})",
+                    dst.len()
+                )));
+            }
+            Out::AllRows(dst) => {
+                if t > MAX_ALL_ROWS {
+                    return Err(Error::Unsupported(format!(
+                        "qwen4 Graph::forward Out::AllRows requires T <= {MAX_ALL_ROWS} (got {t})"
+                    )));
+                }
+                if dst.len() < t * N_VOCAB {
+                    return Err(Error::Format(format!(
+                        "qwen4 Graph::forward: all-rows logits slice too short ({} < {})",
+                        dst.len(),
+                        t * N_VOCAB
+                    )));
+                }
+                if t > 1 {
+                    let need = t * N_VOCAB * 4;
+                    if self.all_logits.as_ref().is_none_or(|b| b.len() < need) {
+                        self.all_logits = Some(self.ctx.buffer_lazy(need)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn encode_head<'a>(&'a self, batch: &mut Batch<'a>, t: usize, out: &Out<'_>) -> Result<()> {
+        match out {
+            Out::None => Ok(()),
+            Out::Last(_) | Out::Argmax(_) => {
+                let last_r = self.s.r.f32s((t - 1) * HC_DIM, HC_DIM);
+                hc::mix(batch, &self.s, &self.w.output_hc, last_r, 1)?;
+                dense::gemv(
+                    batch,
+                    self.s.logits.all(),
+                    &self.w.output,
+                    self.s.mixed.all(),
+                    1,
+                )?;
+                if matches!(out, Out::Argmax(_)) {
+                    moe::argmax(batch, &self.s, self.s.logits.all(), N_VOCAB)?;
+                }
+                Ok(())
+            }
+            Out::AllRows(_) => {
+                hc::mix(batch, &self.s, &self.w.output_hc, self.s.r.all(), t)?;
+                let logits_buf = if t > 1 {
+                    self.all_logits
+                        .as_ref()
+                        .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?
+                } else {
+                    &self.s.logits
+                };
+                dense::gemv(
+                    batch,
+                    logits_buf.all(),
+                    &self.w.output,
+                    self.s.mixed.all(),
+                    t,
+                )
+            }
+        }
+    }
+
+    fn read_out(&self, t: usize, out: Out<'_>) -> Result<()> {
+        match out {
+            Out::None => Ok(()),
+            Out::Last(dst) => {
+                let row = self.s.logits.read_f32(0, N_VOCAB);
+                dst[..N_VOCAB].copy_from_slice(&row);
+                Ok(())
+            }
+            Out::Argmax(dst) => {
+                let raw = self.s.argmax_idx.read_i32(0, 1)[0];
+                *dst = u32::try_from(raw)
+                    .map_err(|_| Error::Format(format!("qwen4 argmax returned {raw}")))?;
+                Ok(())
+            }
+            Out::AllRows(dst) => {
+                let buf = if t > 1 {
+                    self.all_logits
+                        .as_ref()
+                        .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?
+                } else {
+                    &self.s.logits
+                };
+                let rows = buf.read_f32(0, t * N_VOCAB);
+                dst[..t * N_VOCAB].copy_from_slice(&rows);
+                Ok(())
+            }
+        }
     }
 
     fn encode_trunk<'a>(

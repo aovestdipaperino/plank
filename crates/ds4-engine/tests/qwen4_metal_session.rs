@@ -333,3 +333,84 @@ fn metal_checkpoint_bytes() {
     assert_eq!(gpu.ckpt_bytes(), cpu.ckpt_bytes());
     println!("metal_checkpoint_bytes: {} bytes", gpu.ckpt_bytes());
 }
+
+#[test]
+fn metal_truncate_then_continue_equals_fresh_chunked() {
+    let Some((c, m, w)) = q4k_bundle() else {
+        return;
+    };
+    let chat = case_ids("chat");
+    let mut ids = chat[..40].to_vec();
+    ids.extend_from_slice(&case_ids("code")[40..44]);
+    let spans: Vec<Span> = [13, 11, 1, 1, 1, 1, 12]
+        .iter()
+        .enumerate()
+        .map(|(i, &l)| (l, (2..6).contains(&i)))
+        .collect();
+
+    let chunked_session = || {
+        let g = Graph::new(Arc::clone(&c), Arc::clone(&w), Arc::clone(&m), CFG.ctx, 16)
+            .expect("Graph::new chunked");
+        Session::new(MetalStepper::new(g), CFG).expect("Session::new")
+    };
+
+    for n in [0usize, 5, 13, 20, 24, 26, 39] {
+        let mut s = chunked_session();
+        feed(&mut s, &ids, &spans);
+        assert_eq!(s.tokens().len(), 40);
+        let depths = s.checkpoint_depths();
+        assert_eq!(s.truncate(n).expect("truncate"), n);
+        let replay = s.last_replay();
+        let got = s
+            .prefill(&ids[40..44], &never)
+            .expect("continue")
+            .expect("logits");
+
+        let mut fresh = chunked_session();
+        feed(&mut fresh, &ids, &clip(&spans, n));
+        let want = fresh
+            .prefill(&ids[40..44], &never)
+            .expect("fresh")
+            .expect("logits");
+
+        assert!(
+            bits_equal(&got, &want),
+            "metal chunked truncate n={n}: logits differ from fresh run"
+        );
+        assert_eq!(s.tokens(), fresh.tokens(), "n={n}");
+        println!("metal chunked truncate n={n}: ckpts={depths:?} replayed={replay} bit-identical");
+    }
+
+    // Different span split ([24, 1, 1, 1, 1, 12] vs [13, 11, 1, 1, 1, 1, 12]):
+    // runs through different chunk boundaries (16+8 vs 13+11), so it stays
+    // within the end-to-end bound without being required to be bit-identical.
+    let mut s_orig = chunked_session();
+    feed(&mut s_orig, &ids, &spans);
+    let orig_out = s_orig
+        .prefill(&ids[40..44], &never)
+        .expect("orig")
+        .expect("logits");
+
+    let alt_spans: Vec<Span> = [
+        (24, false),
+        (1, true),
+        (1, true),
+        (1, true),
+        (1, true),
+        (12, false),
+    ]
+    .into_iter()
+    .collect();
+    let mut s_alt = chunked_session();
+    feed(&mut s_alt, &ids, &alt_spans);
+    let alt_out = s_alt
+        .prefill(&ids[40..44], &never)
+        .expect("alt")
+        .expect("logits");
+
+    let ratio = check_logits_close("chunked split [24,..] vs [13,11,..]", &alt_out, &orig_out);
+    println!(
+        "metal chunked different split: ratio={ratio:.4} bit_identical={}",
+        bits_equal(&alt_out, &orig_out)
+    );
+}

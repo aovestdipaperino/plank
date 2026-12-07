@@ -17,8 +17,8 @@ use crate::{Error, Result};
 /// and advancing `ple_hist` (`(PLE_CONV - 1) * PLE_NGRAM` rows of `HC_DIM`).
 ///
 /// # Errors
-/// `t` outside `1..=2` or above `s.cap_tokens`, unsupported conv tap type,
-/// undersized `ple_hist`, or a Metal failure.
+/// `t == 0` or `t > s.cap_tokens`, unsupported conv tap type, undersized
+/// `ple_hist`, or a Metal failure.
 pub fn apply(
     b: &mut Batch<'_>,
     s: &Scratch,
@@ -26,9 +26,10 @@ pub fn apply(
     ple_hist: View<'_>,
     t: usize,
 ) -> Result<()> {
-    if t == 0 || t > 2 || t > s.cap_tokens {
+    if t == 0 || t > s.cap_tokens {
         return Err(Error::Unsupported(format!(
-            "qwen4::ple::apply only supports T in 1..=2 within cap_tokens (got {t})"
+            "qwen4::ple::apply requires T in 1..={} (got {t})",
+            s.cap_tokens
         )));
     }
     let hist_rows = (PLE_CONV - 1) * PLE_NGRAM;

@@ -4710,3 +4710,23 @@ Similarly, `attn_mm` / `attn_mm_nax` (`T > 8`, Apple Metal) rounds queries to
 whereas `5e-4` at line ~1344 is for scalar `attn_decode` at `T <= 8`); on
 `L3`/`L39` chunks `[0, 128)` and `[1920, 2176)` worst `out` ratios are `0.12`
 to `0.36` of `4e-3`.
+
+End-to-end prefill against `metal_c.json` (`cap_tokens = 128`, `ctx_cap = 8192`,
+`TensorApi::Auto`) is **100.0% bit-identical** to the C Metal build across all
+385 recorded positions: Q4K `chat` (53/53), `eos` (16/16), `code` (48/48),
+`edges` (16/16), Q8 `chat` (53/53), and the 2,200-token `long` case crossing
+`sparse_pos = 2051` (199/199 full-vocab FNV-1a hashes, 12,736/12,736 top-64
+values, `worst_diff = 0`). Against `Session<CpuStepper>` (which runs FP32
+matvecs), batched prefill at `cap_tokens = 8` (all FP32 operands) holds
+`2e-3 + 1e-4 * |cpu|` across all four Q4K short cases (worst ratio `0.2625`, 0
+argmax flips), while at `cap_tokens = 128` the FP16-operand `attn_mm_nax`
+(`T > 8`) and `mul_mm_q8_0_nax` (`T > 32`) kernels can flip a near-tie `MoE`
+router choice on a layer (`chat` pos 28/39 up to `4.55`, `code` pos 8 up to
+`0.38`, identical to the C Metal build), with 0 argmax mismatches across all
+133 short positions. On M5 Max, `--prefill 8192` at `chunk = 2048` (`0.990 GiB`
+scratch, `2305.28 tok/s` session median, `104.0%` of C's `2217.59 tok/s`,
+`truncate(-1)` replay `922.9 ms` cold / `1055.0 ms` 5-run warm median) beats
+`chunk = 8192` (`2145.00 tok/s`, `3.948 GiB`, `4544.9 ms` replay) and
+`chunk = 512` (`1907.53 tok/s`, `86.0%` of C, `287.3 ms` replay), so
+`DEFAULT_PREFILL_CHUNK = 2048` (recording the deviation from the spec's
+512-token replay bound).

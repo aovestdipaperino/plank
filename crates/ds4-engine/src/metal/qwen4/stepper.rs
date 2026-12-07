@@ -93,8 +93,8 @@ impl Stepper for MetalStepper {
         self.g.ctx_cap()
     }
 
-    /// Runs `toks` at `len()`. In M4a every span runs as T = 1 forwards (M4b
-    /// replaces multi-token spans with batched prefill chunks).
+    /// Runs `toks` at `len()` in chunks of at most `Graph::cap_tokens()`, in
+    /// order, so replaying the same span always uses the same chunk boundaries.
     fn forward(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
         if self.g.pos() + toks.len() > self.g.ctx_cap() {
             return Err(Error::Format(format!(
@@ -103,15 +103,23 @@ impl Stepper for MetalStepper {
                 self.g.ctx_cap()
             )));
         }
+        if toks.is_empty() {
+            return Ok(None);
+        }
+        let chunk_cap = self.g.cap_tokens();
         let mut logits = None;
-        for (i, &tok) in toks.iter().enumerate() {
-            if want_logits && i + 1 == toks.len() {
+        let mut start = 0;
+        while start < toks.len() {
+            let end = (start + chunk_cap).min(toks.len());
+            let chunk = &toks[start..end];
+            if want_logits && end == toks.len() {
                 let mut row = vec![0.0f32; N_VOCAB];
-                self.g.forward(&[tok], Out::Last(&mut row))?;
+                self.g.forward(chunk, Out::Last(&mut row))?;
                 logits = Some(row);
             } else {
-                self.g.forward(&[tok], Out::None)?;
+                self.g.forward(chunk, Out::None)?;
             }
+            start = end;
         }
         Ok(logits)
     }
