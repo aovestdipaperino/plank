@@ -228,3 +228,63 @@ pub fn combine(
         Grid::Groups([N_EMBD.div_ceil(256), t, 1], [256, 1, 1]),
     )
 }
+
+/// Fused single-token `hc::combine` + `hc::mix` (`ds4_gpu_qwen4_hc_combine_norm_tensor`,
+/// `ds4_metal.m` ~48574; `ds4.c` ~60000-60013): combines `r + old_inj * blk`
+/// into `next_r` while computing the next norm `s.xn` and inject partials
+/// `new_inj`, then runs `w.down` gemv and `hc_gate_mix` into `s.mixed`.
+///
+/// # Errors
+/// Non-F16 `w.inject`, missing `w.inject`, undersized views, or a Metal failure.
+#[expect(clippy::too_many_arguments, reason = "mirrors C host function")]
+pub fn combine_norm_mix(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResHc,
+    next_r: View<'_>,
+    r: View<'_>,
+    blk: View<'_>,
+    old_inj: View<'_>,
+    new_inj: View<'_>,
+) -> Result<()> {
+    let Some(inj_w) = &w.inject else {
+        return Err(Error::Format(
+            "qwen4 hc::combine_norm_mix requires w.inject".into(),
+        ));
+    };
+    if inj_w.ty != WType::F16 {
+        return Err(Error::Unsupported(format!(
+            "qwen4 hc::combine_norm_mix requires F16 inject (got {:?})",
+            inj_w.ty
+        )));
+    }
+    let args = HcNormArgs {
+        n_tokens: 1,
+        n_embd: u32::try_from(N_EMBD)
+            .map_err(|_| Error::Format("hc_combine_norm n_embd".into()))?,
+        n_hc: u32::try_from(N_HC).map_err(|_| Error::Format("hc_combine_norm n_hc".into()))?,
+        n_inject: u32::try_from(N_HC)
+            .map_err(|_| Error::Format("hc_combine_norm n_inject".into()))?,
+        eps: RMS_EPS,
+        pad0: 0,
+        pad1: 0,
+        pad2: 0,
+    };
+    batch.dispatch(
+        "kernel_qwen4_hc_combine_norm_f16",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, r)
+            .buf(2, w.norm.buf.all())
+            .buf(3, inj_w.buf.all())
+            .buf(4, scratch.xn.all())
+            .buf(5, new_inj)
+            .buf(6, next_r)
+            .buf(7, blk)
+            .buf(8, old_inj),
+        Grid::Groups([N_HC * HC_CHUNKS, 1, 1], [128, 1, 1]),
+    )?;
+    dense::gemv(batch, scratch.lo.all(), &w.down, scratch.xn.all(), 1)?;
+    hc_gate_mix(batch, scratch, w, 1)
+}

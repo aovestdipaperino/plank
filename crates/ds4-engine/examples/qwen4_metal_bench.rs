@@ -35,7 +35,7 @@ mod bench {
     use ds4_engine::metal::qwen4::{bytes_per_token, probe, profile};
     use ds4_engine::metal::{Context, ContextOptions, TensorApi};
     use ds4_engine::qwen4::model::Model;
-    use ds4_engine::qwen4::session::{Session, SessionConfig};
+    use ds4_engine::qwen4::session::{Session, SessionConfig, argmax};
     use ds4_engine::tokenizer::Vocab;
     use serde_json::Value;
 
@@ -57,13 +57,15 @@ mod bench {
         chunk: usize,
         tokens: usize,
         runs: usize,
+        sleep_secs: u64,
+        no_diag: bool,
     }
 
     fn usage() -> ! {
         eprintln!(
             "usage: qwen4_metal_bench --probe\n       \
-             qwen4_metal_bench [--model PATH] --decode --ctx N [--tokens 128] [--runs 5]\n       \
-             qwen4_metal_bench [--model PATH] --prefill N [--chunk C] [--runs 5]"
+             qwen4_metal_bench [--model PATH] --decode --ctx N [--chunk C] [--tokens 128] [--runs 5] [--sleep S] [--no-diag]\n       \
+             qwen4_metal_bench [--model PATH] --prefill N [--chunk C] [--runs 5] [--sleep S] [--no-diag]"
         );
         std::process::exit(2)
     }
@@ -80,6 +82,8 @@ mod bench {
         let mut chunk = DEFAULT_PREFILL_CHUNK;
         let mut tokens = 128usize;
         let mut runs = 5usize;
+        let mut sleep_secs = 0u64;
+        let mut no_diag = false;
         let mut it = std::env::args().skip(1);
         while let Some(a) = it.next() {
             match a.as_str() {
@@ -117,6 +121,13 @@ mod bench {
                         .and_then(|v| v.parse::<usize>().ok())
                         .unwrap_or_else(|| usage());
                 }
+                "--sleep" => {
+                    sleep_secs = it
+                        .next()
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or_else(|| usage());
+                }
+                "--no-diag" => no_diag = true,
                 _ => usage(),
             }
         }
@@ -128,6 +139,8 @@ mod bench {
             chunk: chunk.max(1),
             tokens: tokens.max(1),
             runs: runs.max(1),
+            sleep_secs,
+            no_diag,
         }
     }
 
@@ -366,65 +379,127 @@ mod bench {
         ));
     }
 
-    #[expect(clippy::cast_precision_loss, reason = "tok/s and GiB reporting")]
+    fn p90(sorted: &[f64]) -> f64 {
+        let idx = (sorted.len() * 90)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    fn format_c_and_graph_json(
+        c_tps: Option<f64>,
+        pct_c: Option<f64>,
+        graph_field: &str,
+        graph_tps: Option<f64>,
+    ) -> (String, String) {
+        let c_json = match (c_tps, pct_c) {
+            (Some(c_val), Some(pc)) => format!(",\"c_tps\":{c_val:.2},\"pct_c\":{pc:.2}"),
+            _ => ",\"c_tps\":null,\"pct_c\":null".to_owned(),
+        };
+        let g_json = match graph_tps {
+            Some(g) => format!(",\"{graph_field}\":{g:.2}"),
+            None => format!(",\"{graph_field}\":null"),
+        };
+        (c_json, g_json)
+    }
+
     fn decode_run(args: &Args) {
         require_idle_gpu();
-        let ctx = Context::with_options(ContextOptions {
-            tensor_api: TensorApi::Auto,
-        })
-        .unwrap_or_else(|e| {
-            eprintln!("Metal: {e}");
-            std::process::exit(1)
-        });
-        let bw = probe::bandwidth(&ctx, PROBE_BYTES, 2, 10).unwrap_or_else(|e| {
-            eprintln!("probe: {e}");
-            std::process::exit(1)
-        });
-        let model = Arc::new(Model::open(&args.model).unwrap_or_else(|e| {
-            eprintln!("{}: {e}", args.model.display());
-            std::process::exit(1)
-        }));
+        let ctx = or_die(
+            Context::with_options(ContextOptions {
+                tensor_api: TensorApi::Auto,
+            }),
+            "Metal",
+        );
+        let bw = or_die(probe::bandwidth(&ctx, PROBE_BYTES, 2, 10), "probe");
+        let model = Arc::new(or_die(Model::open(&args.model), "Model::open"));
         let prompt = load_prompt_tokens(&args.model, args.ctx);
-        let weights = Arc::new(Weights::load(&ctx, &model, 0).unwrap_or_else(|e| {
-            eprintln!("Weights::load: {e}");
-            std::process::exit(1)
-        }));
-        let mut graph = Graph::new(
-            ctx,
-            weights,
-            Arc::clone(&model),
-            args.ctx + args.tokens + 16,
-            args.chunk,
-        )
-        .unwrap_or_else(|e| {
-            eprintln!("Graph::new: {e}");
-            std::process::exit(1)
-        });
+        let (head8, tail8) = format_edge_ids(&prompt);
+        println!(
+            "prompt: {} tokens, first8={head8:?}, last8={tail8:?}, tensor_api={}",
+            prompt.len(),
+            ctx.tensor_api()
+        );
+        let weights = Arc::new(or_die(Weights::load(&ctx, &model, 0), "Weights::load"));
+        let ctx_cap = args.ctx + args.tokens + 16;
+        let graph = or_die(
+            Graph::new(
+                Arc::clone(&ctx),
+                Arc::clone(&weights),
+                Arc::clone(&model),
+                ctx_cap,
+                args.chunk,
+            ),
+            "Graph::new",
+        );
+        let sess_cfg = SessionConfig {
+            ctx: ctx_cap,
+            checkpoint_every: args.chunk,
+            checkpoints: 8,
+        };
+        let mut sess = or_die(
+            Session::new(MetalStepper::new(graph), sess_cfg),
+            "Session::new",
+        );
 
         let mut tps = Vec::with_capacity(args.runs);
         for run in 0..args.runs {
-            let rate = time_decode_pass(&mut graph, &prompt, args.tokens);
+            if run > 0 && args.sleep_secs > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(args.sleep_secs));
+                require_idle_gpu();
+            }
+            let (steady_rate, first_ms) =
+                time_decode_session(&mut sess, &prompt, args.chunk, args.tokens);
             eprintln!(
-                "run {}/{}: {rate:.2} tok/s ({} tokens at ctx {})",
+                "session run {}/{}: steady {steady_rate:.2} tok/s (first {first_ms:.2} ms, {} tokens at ctx {})",
                 run + 1,
                 args.runs,
                 args.tokens,
                 args.ctx
             );
-            tps.push(rate);
+            tps.push(steady_rate);
         }
+        drop(sess);
 
-        tps.sort_by(f64::total_cmp);
-        let median_tps = tps[tps.len() / 2];
-        let p90_idx = (tps.len() * 90)
-            .div_ceil(100)
-            .saturating_sub(1)
-            .min(tps.len() - 1);
-        let p90_tps = tps[p90_idx];
-        let bpt = bytes_per_token(&model, args.ctx);
-        let ceiling_tps = bw.gbs * 1e9 / bpt as f64;
+        let graph_diag_tps = (!args.no_diag).then(|| {
+            let mut diag_graph = or_die(
+                Graph::new(ctx, weights, Arc::clone(&model), ctx_cap, args.chunk),
+                "Graph::new diag",
+            );
+            let (g_rate, g_first) = time_decode_graph(&mut diag_graph, &prompt, args.tokens);
+            eprintln!(
+                "graph-only diag: steady {g_rate:.2} tok/s (first {g_first:.2} ms, {} tokens at ctx {})",
+                args.tokens, args.ctx
+            );
+            g_rate
+        });
+
+        report_decode(
+            args,
+            &model,
+            bw.gbs,
+            &mut tps,
+            graph_diag_tps,
+            &head8,
+            &tail8,
+        );
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "tok/s reporting")]
+    fn report_decode(
+        args: &Args,
+        model: &Model,
+        bw_gbs: f64,
+        tps: &mut [f64],
+        graph_diag_tps: Option<f64>,
+        head8: &[u32],
+        tail8: &[u32],
+    ) {
+        let median_tps = median(tps);
+        let p90_tps = p90(tps);
+        let ceiling_tps = bw_gbs * 1e9 / bytes_per_token(model, args.ctx) as f64;
         let pct_ceiling = 100.0 * median_tps / ceiling_tps;
-
         let case_name = match args.ctx {
             2048 => "decode2k".to_owned(),
             32768 => "decode32k".to_owned(),
@@ -434,37 +509,73 @@ mod bench {
         let pct_c = c_tps.map(|val| 100.0 * median_tps / val);
 
         print!(
-            "decode ctx={} tokens={} runs={}: median {:.2} tok/s, p90 {:.2} tok/s | \
-             bw {:.1} GB/s, ceiling {:.1} tok/s ({pct_ceiling:.1}%)",
-            args.ctx, args.tokens, args.runs, median_tps, p90_tps, bw.gbs, ceiling_tps
+            "decode ctx={} chunk={} tokens={} runs={}: session median {median_tps:.2} tok/s (p90 {p90_tps:.2})",
+            args.ctx, args.chunk, args.tokens, args.runs
         );
+        if let Some(g_rate) = graph_diag_tps {
+            print!(" | graph-only {g_rate:.2} tok/s");
+        }
+        print!(" | bw {bw_gbs:.1} GB/s, ceiling {ceiling_tps:.1} tok/s ({pct_ceiling:.1}%)");
         if let (Some(c_val), Some(pc)) = (c_tps, pct_c) {
             println!(" | C {c_val:.2} tok/s ({pc:.1}%)");
         } else {
             println!(" | C n/a");
         }
 
-        let c_json = match (c_tps, pct_c) {
-            (Some(c_val), Some(pc)) => format!(",\"c_tps\":{c_val:.2},\"pct_c\":{pc:.2}"),
-            _ => ",\"c_tps\":null,\"pct_c\":null".to_owned(),
-        };
+        let (c_json, g_json) = format_c_and_graph_json(c_tps, pct_c, "graph_tps", graph_diag_tps);
         append_ledger(&format!(
             "{{\"date\":{},\"commit\":\"{}\",\"file\":\"{}\",\"case\":\"{case_name}\",\
-             \"ctx\":{},\"chunk\":1,\"runs\":{},\"median_tps\":{median_tps:.2},\
-             \"p90_tps\":{p90_tps:.2},\"bw_gbs\":{:.2},\"ceiling_tps\":{ceiling_tps:.2},\
-             \"pct_ceiling\":{pct_ceiling:.2}{c_json},\"timing_level\":{}}}\n",
+             \"ctx\":{},\"chunk\":{},\"runs\":{},\"median_tps\":{median_tps:.2},\
+             \"p90_tps\":{p90_tps:.2}{g_json},\"bw_gbs\":{bw_gbs:.2},\"ceiling_tps\":{ceiling_tps:.2},\
+             \"pct_ceiling\":{pct_ceiling:.2}{c_json},\"first8\":{head8:?},\"last8\":{tail8:?},\
+             \"timing_level\":{}}}\n",
             now(),
             git_commit(),
             file_name(&args.model),
             args.ctx,
+            args.chunk,
             args.runs,
-            bw.gbs,
             profile::level()
         ));
     }
 
     #[expect(clippy::cast_precision_loss, reason = "tok/s")]
-    fn time_decode_pass(graph: &mut Graph, prompt: &[u32], tokens: usize) -> f64 {
+    fn time_decode_session(
+        sess: &mut Session<MetalStepper>,
+        prompt: &[u32],
+        chunk: usize,
+        tokens: usize,
+    ) -> (f64, f64) {
+        or_die(sess.truncate(0), "truncate(0)");
+        let mut start = 0;
+        let mut last_logits = None;
+        while start < prompt.len() {
+            let end = (start + chunk).min(prompt.len());
+            last_logits = or_die(
+                sess.prefill(&prompt[start..end], &never),
+                "Session::prefill",
+            );
+            start = end;
+        }
+        let mut next = argmax(last_logits.as_deref().expect("prefill returned logits"));
+
+        let t0 = Instant::now();
+        next = or_die(sess.step_greedy(next), "Session::step_greedy");
+        let first_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if tokens <= 1 {
+            return (1e3 / first_ms.max(1e-9), first_ms);
+        }
+        let steady_n = tokens - 1;
+        let t_steady = Instant::now();
+        for _ in 0..steady_n {
+            next = or_die(sess.step_greedy(next), "Session::step_greedy");
+        }
+        let steady_tps = steady_n as f64 / t_steady.elapsed().as_secs_f64();
+        (steady_tps, first_ms)
+    }
+
+    #[expect(clippy::cast_precision_loss, reason = "tok/s")]
+    fn time_decode_graph(graph: &mut Graph, prompt: &[u32], tokens: usize) -> (f64, f64) {
         graph.reset();
         let ctx = prompt.len();
         let cap = graph.cap_tokens();
@@ -477,25 +588,27 @@ mod bench {
             } else {
                 Out::None
             };
-            graph.forward(&prompt[start..end], out).unwrap_or_else(|e| {
-                eprintln!("prefill: {e}");
-                std::process::exit(1)
-            });
+            or_die(graph.forward(&prompt[start..end], out), "Graph::forward");
             start = end;
         }
 
         let t0 = Instant::now();
-        for _ in 0..tokens {
-            let mut out = 0u32;
-            graph
-                .forward(&[next], Out::Argmax(&mut out))
-                .unwrap_or_else(|e| {
-                    eprintln!("decode: {e}");
-                    std::process::exit(1)
-                });
-            next = out;
+        let mut out = 0u32;
+        or_die(graph.forward(&[next], Out::Argmax(&mut out)), "decode");
+        next = out;
+        let first_ms = t0.elapsed().as_secs_f64() * 1e3;
+        if tokens <= 1 {
+            return (1e3 / first_ms.max(1e-9), first_ms);
         }
-        tokens as f64 / t0.elapsed().as_secs_f64()
+        let steady_n = tokens - 1;
+        let t_steady = Instant::now();
+        for _ in 0..steady_n {
+            let mut o = 0u32;
+            or_die(graph.forward(&[next], Out::Argmax(&mut o)), "decode");
+            next = o;
+        }
+        let steady_tps = steady_n as f64 / t_steady.elapsed().as_secs_f64();
+        (steady_tps, first_ms)
     }
 
     #[expect(clippy::cast_precision_loss, reason = "tok/s")]
@@ -504,11 +617,16 @@ mod bench {
         prompt: &[u32],
         chunk: usize,
         runs: usize,
+        sleep_secs: u64,
     ) -> (Vec<f64>, Vec<f64>, usize) {
         let mut sess_tps = Vec::with_capacity(runs);
         let mut replay_ms = Vec::with_capacity(runs);
         let mut last_replayed = 0usize;
         for run in 0..runs {
+            if run > 0 && sleep_secs > 0 {
+                std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
+                require_idle_gpu();
+            }
             sess.truncate(0).unwrap_or_else(|e| {
                 eprintln!("truncate(0): {e}");
                 std::process::exit(1)
@@ -631,28 +749,26 @@ mod bench {
         );
 
         let (mut sess_tps, mut replay_ms, last_replayed) =
-            time_prefill_session(&mut sess, &prompt, args.chunk, args.runs);
+            time_prefill_session(&mut sess, &prompt, args.chunk, args.runs, args.sleep_secs);
         drop(sess);
 
-        let mut diag_graph = or_die(
-            Graph::new(ctx, weights, Arc::clone(&model), ctx_cap, args.chunk),
-            "Graph::new diag",
-        );
-        let mut graph_tps = time_prefill_graph(
-            &mut diag_graph,
-            &prompt,
-            model.config().n_vocab,
-            args.chunk,
-            args.runs,
-        );
+        let median_graph_tps = (!args.no_diag).then(|| {
+            let mut diag_graph = or_die(
+                Graph::new(ctx, weights, Arc::clone(&model), ctx_cap, args.chunk),
+                "Graph::new diag",
+            );
+            let mut graph_tps = time_prefill_graph(
+                &mut diag_graph,
+                &prompt,
+                model.config().n_vocab,
+                args.chunk,
+                1,
+            );
+            median(&mut graph_tps)
+        });
 
         let median_tps = median(&mut sess_tps);
-        let p90_idx = (sess_tps.len() * 90)
-            .div_ceil(100)
-            .saturating_sub(1)
-            .min(sess_tps.len() - 1);
-        let p90_tps = sess_tps[p90_idx];
-        let median_graph_tps = median(&mut graph_tps);
+        let p90_tps = p90(&sess_tps);
         let median_replay_ms = median(&mut replay_ms);
         let scratch_gib = scratch_bytes as f64 / f64::from(1u32 << 30);
 
@@ -662,10 +778,15 @@ mod bench {
         let pct_c = c_tps.map(|val| 100.0 * median_tps / val);
 
         print!(
-            "prefill n={} chunk={} runs={}: session median {median_tps:.2} tok/s (p90 {p90_tps:.2}) \
-             | graph-only {median_graph_tps:.2} tok/s | scratch {scratch_bytes} B ({scratch_gib:.3} GiB) \
-             | truncate(-1) replay {last_replayed} tok in {median_replay_ms:.1} ms",
+            "prefill n={} chunk={} runs={}: session median {median_tps:.2} tok/s (p90 {p90_tps:.2})",
             args.prefill, args.chunk, args.runs
+        );
+        if let Some(g) = median_graph_tps {
+            print!(" | graph-only {g:.2} tok/s");
+        }
+        print!(
+            " | scratch {scratch_bytes} B ({scratch_gib:.3} GiB) \
+             | truncate(-1) replay {last_replayed} tok in {median_replay_ms:.1} ms",
         );
         if let (Some(c_val), Some(pc)) = (c_tps, pct_c) {
             println!(" | C {c_val:.2} tok/s ({pc:.1}%)");
@@ -673,14 +794,12 @@ mod bench {
             println!(" | C n/a");
         }
 
-        let c_json = match (c_tps, pct_c) {
-            (Some(c_val), Some(pc)) => format!(",\"c_tps\":{c_val:.2},\"pct_c\":{pc:.2}"),
-            _ => ",\"c_tps\":null,\"pct_c\":null".to_owned(),
-        };
+        let (c_json, g_json) =
+            format_c_and_graph_json(c_tps, pct_c, "graph_median_tps", median_graph_tps);
         append_ledger(&format!(
             "{{\"date\":{},\"commit\":\"{}\",\"file\":\"{}\",\"case\":\"{case_name}\",\
              \"ctx\":{},\"chunk\":{},\"runs\":{},\"median_tps\":{median_tps:.2},\
-             \"p90_tps\":{p90_tps:.2},\"graph_median_tps\":{median_graph_tps:.2},\
+             \"p90_tps\":{p90_tps:.2}{g_json},\
              \"scratch_bytes\":{scratch_bytes},\"replay_tokens\":{last_replayed},\
              \"replay_ms\":{median_replay_ms:.2},\"first8\":{head8:?},\"last8\":{tail8:?}\
              {c_json},\"timing_level\":{}}}\n",

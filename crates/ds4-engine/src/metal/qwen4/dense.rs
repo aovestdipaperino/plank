@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use super::args::{DenseMmArgs, MulMmArgs, MulMvExtArgs, MultiGemvArgs};
+use super::args::{DenseMmArgs, MulMmArgs, MulMvArgs, MulMvExtArgs, MultiGemvArgs};
 use super::weights::Res;
 use crate::metal::{Args, Batch, Fc, Grid, View, ops};
 use crate::qwen4::model::WType;
@@ -71,6 +71,85 @@ const fn mv_ext_name(ty: WType, r1ptg: i16) -> Option<&'static str> {
         (WType::F32, 5) => Some("kernel_mul_mv_ext_f32_f32_r1_5"),
         _ => None,
     }
+}
+
+/// `ds4_gpu_qwen4_q8_pair_tensor` (`ds4_metal.m` ~20356): projects two `Q8_0`
+/// matrices off the same single-token input `x` in one `kernel_qwen4_q8_concat`
+/// dispatch, retaining each matrix's standalone reduction tree.
+///
+/// # Errors
+/// Non-`Q8_0` weights, mismatched `cols`, `cols % 32 != 0`, `rows > 65_536`,
+/// undersized views, or a Metal failure.
+pub fn q8_pair(
+    b: &mut Batch<'_>,
+    out0: View<'_>,
+    out1: View<'_>,
+    w0: &Res,
+    w1: &Res,
+    x: View<'_>,
+) -> Result<()> {
+    if w0.ty != WType::Q8_0
+        || w1.ty != WType::Q8_0
+        || w0.cols != w1.cols
+        || !w0.cols.is_multiple_of(32)
+        || w0.rows > 65_536
+        || w1.rows > 65_536
+        || !x.holds_f32(w0.cols)
+        || !out0.holds_f32(w0.rows)
+        || !out1.holds_f32(w1.rows)
+    {
+        return Err(Error::Format("qwen4 q8_pair: bad arguments".into()));
+    }
+    let row_bytes = (w0.cols / 32 * 34) as u64;
+    let make_args = |out_dim: usize| -> Result<MulMvArgs> {
+        let ne00 = i32::try_from(w0.cols).map_err(|_| Error::Format("q8_pair cols".into()))?;
+        let ne01 = i32::try_from(out_dim).map_err(|_| Error::Format("q8_pair rows".into()))?;
+        let w_plane = row_bytes * out_dim as u64;
+        let x_bytes = (w0.cols * 4) as u64;
+        Ok(MulMvArgs {
+            ne00,
+            ne01,
+            ne02: 1,
+            pad0: 0,
+            nb00: 34,
+            nb01: row_bytes,
+            nb02: w_plane,
+            nb03: w_plane,
+            ne10: ne00,
+            ne11: 1,
+            ne12: 1,
+            pad1: 0,
+            nb10: 4,
+            nb11: x_bytes,
+            nb12: x_bytes,
+            nb13: x_bytes,
+            ne0: ne01,
+            ne1: 1,
+            nr0: 2,
+            r2: 1,
+            r3: 1,
+        })
+    };
+    let args0 = make_args(w0.rows)?;
+    let args1 = make_args(w1.rows)?;
+    let nsg = 4i16;
+    let nr0 = 2usize;
+    let smem = 32 * nr0 * 4;
+    let groups = (w0.rows + w1.rows).div_ceil(nr0);
+    b.dispatch(
+        "kernel_qwen4_q8_concat",
+        nsg,
+        &Args::new()
+            .val(0, &args0)
+            .val(1, &args1)
+            .buf(2, w0.buf.all())
+            .buf(3, w1.buf.all())
+            .buf(4, x)
+            .buf(5, out0)
+            .buf(6, out1)
+            .tg_mem(2 * smem),
+        Grid::Groups([groups, 1, 1], [32, 4, 1]),
+    )
 }
 
 /// `ds4_gpu_make_mv_ext_args` (`ds4_metal.m` ~5525).

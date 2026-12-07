@@ -25,12 +25,15 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSDictionary, NSObject, NSString};
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLGPUFamily,
-    MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus,
+    MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder,
+    MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLDispatchType,
+    MTLFunctionConstantValues, MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLResourceOptions,
+    MTLSize,
 };
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
@@ -54,7 +57,52 @@ pub enum Fc {
 }
 
 /// A pipeline cache key: the function name and its constants.
-type PipeKey = (String, Vec<(usize, Fc)>);
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PipeKey {
+    name: String,
+    consts: Vec<(usize, Fc)>,
+}
+
+/// Borrowed lookup key for [`PipeKey`] so pipeline cache hits never allocate.
+trait PipeLookup {
+    fn key_parts(&self) -> (&str, &[(usize, Fc)]);
+}
+
+impl PipeLookup for PipeKey {
+    fn key_parts(&self) -> (&str, &[(usize, Fc)]) {
+        (&self.name, &self.consts)
+    }
+}
+
+struct PipeKeyRef<'a>(&'a str, &'a [(usize, Fc)]);
+
+impl PipeLookup for PipeKeyRef<'_> {
+    fn key_parts(&self) -> (&str, &[(usize, Fc)]) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn PipeLookup + 'a> for PipeKey {
+    fn borrow(&self) -> &(dyn PipeLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PipeLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn PipeLookup + '_ {}
+
+impl Hash for dyn PipeLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let (name, consts) = self.key_parts();
+        name.hash(state);
+        consts.hash(state);
+    }
+}
 
 fn metal_err(what: &str, e: impl std::fmt::Display) -> Error {
     Error::Unsupported(format!("Metal {what}: {e}"))
@@ -252,8 +300,8 @@ impl Context {
             .pipes
             .lock()
             .map_err(|e| metal_err("pipeline cache", e))?;
-        let key = (name.to_owned(), consts.to_vec());
-        if let Some(p) = pipes.get(&key) {
+        let lookup = PipeKeyRef(name, consts);
+        if let Some(p) = pipes.get(&lookup as &dyn PipeLookup) {
             return Ok(p.clone());
         }
         let fname = NSString::from_str(name);
@@ -291,17 +339,14 @@ impl Context {
             .device
             .newComputePipelineStateWithFunction_error(&function)
             .map_err(|e| metal_err(name, e))?;
-        pipes.insert(key, pipe.clone());
+        pipes.insert(
+            PipeKey {
+                name: name.to_owned(),
+                consts: consts.to_vec(),
+            },
+            pipe.clone(),
+        );
         Ok(pipe)
-    }
-
-    /// The constants of a `FC_mul_mv_nsg` specialisation (none for 0).
-    fn nsg_consts(nsg: i16) -> Vec<(usize, Fc)> {
-        if nsg > 0 {
-            vec![(FC_MUL_MV, Fc::Short(nsg))]
-        } else {
-            Vec::new()
-        }
     }
 
     /// `maxTotalThreadsPerThreadgroup` of `name` specialised with `consts`.
@@ -424,6 +469,21 @@ impl Context {
     /// # Errors
     /// When the queue cannot make a command buffer.
     pub fn batch(&self) -> Result<Batch<'_>> {
+        self.batch_with_mode(false)
+    }
+
+    /// A batch whose compute encoder is `MTLDispatchType::Concurrent`:
+    /// dispatches may overlap until [`Batch::barrier`]
+    /// (`memoryBarrierWithScope(Buffers)`), as `flint-engine`'s `decode.rs`
+    /// `Enc` does.
+    ///
+    /// # Errors
+    /// When the queue cannot make a command buffer.
+    pub fn batch_concurrent(&self) -> Result<Batch<'_>> {
+        self.batch_with_mode(true)
+    }
+
+    fn batch_with_mode(&self, concurrent: bool) -> Result<Batch<'_>> {
         let cb = self
             .queue
             .commandBuffer()
@@ -432,6 +492,8 @@ impl Context {
             ctx: self,
             cb,
             enc: None,
+            concurrent,
+            defer_barrier: false,
             committed: Vec::new(),
             retained: Vec::new(),
         })
@@ -544,8 +606,19 @@ impl Buffer {
     /// # Panics
     /// If the range is outside the buffer.
     pub fn write_f32(&self, first: usize, data: &[f32]) {
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.put(first * 4, &bytes);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` is plain data of 4 little-endian bytes on this target.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+            };
+            self.put(first * 4, bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.put(first * 4, &bytes);
+        }
     }
 
     /// Writes raw bytes at byte `off`.
@@ -575,8 +648,19 @@ impl Buffer {
     /// # Panics
     /// If the range is outside the buffer.
     pub fn write_i32(&self, first: usize, data: &[i32]) {
-        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        self.put(first * 4, &bytes);
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `i32` is plain data of 4 little-endian bytes on this target.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(data))
+            };
+            self.put(first * 4, bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            self.put(first * 4, &bytes);
+        }
     }
 
     /// Reads `n` f32 values from f32 index `first`.
@@ -739,45 +823,96 @@ pub struct Batch<'c> {
     ctx: &'c Context,
     cb: CommandBuffer,
     enc: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    /// Whether compute encoders use `MTLDispatchType::Concurrent`.
+    concurrent: bool,
+    /// When true on a concurrent batch, dispatches omit the trailing barrier
+    /// so independent kernels can overlap until [`Batch::barrier`].
+    defer_barrier: bool,
     /// Buffers committed by `flush`, oldest first, not yet waited for.
     committed: Vec<CommandBuffer>,
     /// Transient shared buffers kept alive until `finish` completes.
     retained: Vec<Arc<Buffer>>,
 }
 
+/// Maximum buffer bindings per dispatch (stack-allocated in [`Args`]).
+const MAX_ARG_BUFS: usize = 16;
+/// Maximum inline value bindings per dispatch (stack-allocated in [`Args`]).
+const MAX_ARG_VALS: usize = 2;
+/// Inline byte storage for value bindings in [`Args`] (largest pair: 2 x 112 B = 224 B).
+const MAX_ARG_BYTES: usize = 256;
+
 /// The buffers, inline bytes and threadgroup memory of one dispatch.
-#[derive(Debug, Default)]
+/// Stored inline on the stack so hot decode loops do zero heap allocations
+/// per dispatch.
+#[derive(Debug)]
 pub struct Args<'a> {
-    bufs: Vec<(usize, View<'a>)>,
-    bytes: Vec<(usize, Vec<u8>)>,
+    bufs: [Option<(usize, View<'a>)>; MAX_ARG_BUFS],
+    n_bufs: usize,
+    val_meta: [(usize, usize, usize); MAX_ARG_VALS],
+    n_vals: usize,
+    val_bytes: [u8; MAX_ARG_BYTES],
+    val_used: usize,
     tg_mem: Option<usize>,
+}
+
+impl Default for Args<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<'a> Args<'a> {
     /// Empty arguments.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn new() -> Self {
+        Self {
+            bufs: [None; MAX_ARG_BUFS],
+            n_bufs: 0,
+            val_meta: [(0, 0, 0); MAX_ARG_VALS],
+            n_vals: 0,
+            val_bytes: [0u8; MAX_ARG_BYTES],
+            val_used: 0,
+            tg_mem: None,
+        }
     }
 
     /// Binds `v` at buffer `index`.
+    ///
+    /// # Panics
+    /// If more than 16 buffers are bound to one dispatch.
     #[must_use]
     pub fn buf(mut self, index: usize, v: View<'a>) -> Self {
-        self.bufs.push((index, v));
+        assert!(self.n_bufs < MAX_ARG_BUFS, "too many Metal buffer args");
+        self.bufs[self.n_bufs] = Some((index, v));
+        self.n_bufs += 1;
         self
     }
 
     /// Inline `value` (a `#[repr(C)]` plain-data struct mirroring the
     /// kernel's) at buffer `index`, like `setBytes`.
+    ///
+    /// # Panics
+    /// If more than 2 inline values or more than 256 inline bytes are bound to
+    /// one dispatch.
     #[must_use]
     pub fn val<T: Pod>(mut self, index: usize, value: &T) -> Self {
-        self.bytes.push((index, value.as_bytes().to_vec()));
+        let src = value.as_bytes();
+        assert!(self.n_vals < MAX_ARG_VALS, "too many Metal value args");
+        assert!(
+            self.val_used + src.len() <= MAX_ARG_BYTES,
+            "Metal inline arg bytes overflow"
+        );
+        let start = self.val_used;
+        self.val_bytes[start..start + src.len()].copy_from_slice(src);
+        self.val_meta[self.n_vals] = (index, start, src.len());
+        self.n_vals += 1;
+        self.val_used += src.len();
         self
     }
 
     /// Threadgroup memory of `len` bytes at index 0.
     #[must_use]
-    pub fn tg_mem(mut self, len: usize) -> Self {
+    pub const fn tg_mem(mut self, len: usize) -> Self {
         self.tg_mem = Some(len);
         self
     }
@@ -828,16 +963,42 @@ fn size(v: [usize; 3]) -> MTLSize {
 }
 
 impl Batch<'_> {
-    fn encoder(&mut self) -> Result<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>> {
-        if let Some(enc) = &self.enc {
-            return Ok(enc.clone());
-        }
-        let enc = self
-            .cb
-            .computeCommandEncoder()
+    fn encoder(&mut self) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>> {
+        if self.enc.is_none() {
+            let enc = if self.concurrent {
+                self.cb
+                    .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+            } else {
+                self.cb.computeCommandEncoder()
+            }
             .ok_or_else(|| metal_err("encoder", "none"))?;
-        self.enc = Some(enc.clone());
-        Ok(enc)
+            self.enc = Some(enc);
+        }
+        Ok(self.enc.as_deref().expect("encoder just initialized"))
+    }
+
+    /// Emits `memoryBarrierWithScope(MTLBarrierScope::Buffers)` on a
+    /// concurrent batch's active compute encoder; no-op on a serial batch.
+    pub fn barrier(&mut self) {
+        if self.concurrent
+            && let Some(enc) = &self.enc
+        {
+            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
+    }
+
+    /// Runs `f` with trailing barriers suppressed on a concurrent batch so
+    /// independent single-dispatch kernels inside `f` may overlap, then emits
+    /// a single [`Batch::barrier`]. On a serial batch, runs `f` unchanged.
+    pub(crate) fn overlap<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        let prev = self.defer_barrier;
+        self.defer_barrier = true;
+        let res = f(self);
+        self.defer_barrier = prev;
+        if !prev {
+            self.barrier();
+        }
+        res
     }
 
     /// Encodes kernel `name` (specialised with `FC_mul_mv_nsg = nsg` when
@@ -846,7 +1007,11 @@ impl Batch<'_> {
     /// # Errors
     /// A missing kernel or a failed pipeline build.
     pub fn dispatch(&mut self, name: &str, nsg: i16, args: &Args<'_>, grid: Grid) -> Result<()> {
-        self.dispatch_fc(name, &Context::nsg_consts(nsg), args, grid)
+        if nsg > 0 {
+            self.dispatch_fc(name, &[(FC_MUL_MV, Fc::Short(nsg))], args, grid)
+        } else {
+            self.dispatch_fc(name, &[], args, grid)
+        }
     }
 
     /// The context the batch records for.
@@ -881,20 +1046,19 @@ impl Batch<'_> {
         if threads > pipe.maxTotalThreadsPerThreadgroup() {
             return Err(metal_err(name, format!("{threads} threads per group")));
         }
+        let concurrent = self.concurrent;
+        let defer_barrier = self.defer_barrier;
         let enc = self.encoder()?;
         enc.setComputePipelineState(&pipe);
-        for (index, bytes) in &args.bytes {
-            // SAFETY: Metal copies `bytes.len()` bytes from the live vector
+        for &(index, start, len) in &args.val_meta[..args.n_vals] {
+            let slice = &args.val_bytes[start..start + len];
+            // SAFETY: Metal copies `len` bytes from the live inline buffer
             // before returning.
             unsafe {
-                enc.setBytes_length_atIndex(
-                    NonNull::from(bytes.as_slice()).cast(),
-                    bytes.len(),
-                    *index,
-                );
+                enc.setBytes_length_atIndex(NonNull::from(slice).cast(), len, index);
             }
         }
-        for (index, v) in &args.bufs {
+        for (index, v) in args.bufs[..args.n_bufs].iter().flatten() {
             // SAFETY: the view lies inside its buffer, which the caller keeps
             // alive until the batch has finished (views borrow it).
             unsafe { enc.setBuffer_offset_atIndex(Some(&v.buf.raw), v.off, *index) };
@@ -906,6 +1070,9 @@ impl Batch<'_> {
         match grid {
             Grid::Groups(g, t) => enc.dispatchThreadgroups_threadsPerThreadgroup(size(g), size(t)),
             Grid::Threads(g, t) => enc.dispatchThreads_threadsPerThreadgroup(size(g), size(t)),
+        }
+        if concurrent && !defer_barrier {
+            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
         }
         Ok(())
     }

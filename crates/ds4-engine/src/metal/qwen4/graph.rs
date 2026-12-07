@@ -5,7 +5,7 @@
 //! `qwen4_graph_stage_inputs`, `qwen4_graph_forward_tokens`, `ds4.c`
 //! ~59861-60082) for any `T` in `1..=cap_tokens`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use super::attn::{self, RopeArgs};
@@ -17,13 +17,49 @@ use super::{
     PLE_NGRAM, Scratch, dense, gdn, hc, moe, ple,
 };
 use crate::metal::{Batch, Buffer, Context};
-use crate::qwen4::model::Model;
+use crate::qwen4::model::{Model, WType};
 use crate::qwen4::ple::{self as cpu_ple, PleHash};
 use crate::qwen4::rope::{Rope, text_pos3};
 use crate::{Error, Result};
 
 /// Default prefill chunk size (`cap_tokens`) for a Qwen4 Metal [`Graph`].
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
+
+/// Whether the C's single-token decode fusions (`q8_pair` for GDN `qkv`/`z`,
+/// and `hc_combine_norm` with `R`/`hc_u` and `inj`/`inj_alt` ping-pong) are
+/// enabled. Controlled by `PLANK_QWEN4_DECODE_FUSIONS` (default off on M5).
+#[must_use]
+pub fn decode_fusions_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let Ok(val) = std::env::var("PLANK_QWEN4_DECODE_FUSIONS") else {
+            return false;
+        };
+        let s = val.trim();
+        if s.is_empty() {
+            return true;
+        }
+        !(s.eq_ignore_ascii_case("0")
+            || s.eq_ignore_ascii_case("false")
+            || s.eq_ignore_ascii_case("no")
+            || s.eq_ignore_ascii_case("off"))
+    })
+}
+
+/// Optional flush-layer override (`PLANK_QWEN4_FLUSH_LAYER`, default 2 as the C).
+fn default_flush_layer(n_layers: usize) -> usize {
+    static FLUSH: OnceLock<Option<usize>> = OnceLock::new();
+    let cfg = *FLUSH.get_or_init(|| {
+        std::env::var("PLANK_QWEN4_FLUSH_LAYER")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    });
+    match cfg {
+        Some(v) => v.min(n_layers),
+        None if n_layers > 2 => 2,
+        None => 0,
+    }
+}
 
 /// Maximum rows accepted by [`Out::AllRows`] (`DS4_QWEN4_FT_LIST`, `ds4.c`
 /// ~69027).
@@ -183,6 +219,31 @@ impl Graph {
     fn stage_inputs(&mut self, toks: &[u32]) -> Result<()> {
         let t = toks.len();
         let cfg = self.m.config();
+        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
+        if t == 1 {
+            let tok = toks[0];
+            let mut emb = [0.0f32; N_EMBD];
+            self.m.embedding(tok, &mut emb)?;
+            for s in 0..cfg.n_hc {
+                self.s.r.write_f32(s * N_EMBD, &emb);
+            }
+            let p = text_pos3(
+                u32::try_from(self.pos).map_err(|_| Error::Format("pos fits u32".into()))?,
+            );
+            let pos3_row = [
+                p[0].cast_signed(),
+                p[1].cast_signed(),
+                p[2].cast_signed(),
+                0,
+            ];
+            self.pos3.write_i32(self.pos * 4, &pos3_row);
+            let mut ids = [0u32; 32];
+            debug_assert!(heads <= ids.len());
+            cpu_ple::step_rows(&self.ple_hash, tok, &mut self.ple_prev, &mut ids[..heads]);
+            self.m.ngram_rows(&ids[..heads], &mut emb)?;
+            self.s.ple_emb.write_f32(0, &emb);
+            return Ok(());
+        }
         let mut r_host = vec![0.0f32; t * HC_DIM];
         let mut pos3_host = vec![0i32; t * 4];
         for (i, &tok) in toks.iter().enumerate() {
@@ -202,7 +263,6 @@ impl Graph {
         self.s.r.write_f32(0, &r_host);
         self.pos3.write_i32(self.pos * 4, &pos3_host);
 
-        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
         let mut ple_host = vec![0.0f32; t * N_EMBD];
         let mut ids = vec![0u32; 256 * heads];
         for (i, &tok) in toks.iter().enumerate() {
@@ -244,8 +304,8 @@ impl Graph {
         let pos0 = self.pos;
         let timing = profile::level();
         let prof_on = (timing == 2 && t > 1) || (timing == 3 && t == 1);
-        let flush_layer = if timing < 2 && self.w.layers.len() > 2 {
-            2usize
+        let flush_layer = if timing < 2 {
+            default_flush_layer(self.w.layers.len())
         } else {
             0
         };
@@ -255,8 +315,8 @@ impl Graph {
         let t1 = (timing > 0).then(Instant::now);
 
         let mut batch = self.ctx.batch()?;
-        self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer)?;
-        self.encode_head(&mut batch, t, &out)?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer)?;
+        self.encode_head(&mut batch, t, r_alt, &out)?;
 
         let t2 = (timing > 0).then(Instant::now);
         let gpu_ns = if timing > 0 {
@@ -341,11 +401,18 @@ impl Graph {
         Ok(())
     }
 
-    fn encode_head<'a>(&'a self, batch: &mut Batch<'a>, t: usize, out: &Out<'_>) -> Result<()> {
+    fn encode_head<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        t: usize,
+        r_alt: bool,
+        out: &Out<'_>,
+    ) -> Result<()> {
+        let r_buf = if r_alt { &self.s.hc_u } else { &self.s.r };
         match out {
             Out::None => Ok(()),
             Out::Last(_) | Out::Argmax(_) => {
-                let last_r = self.s.r.f32s((t - 1) * HC_DIM, HC_DIM);
+                let last_r = r_buf.f32s((t - 1) * HC_DIM, HC_DIM);
                 hc::mix(batch, &self.s, &self.w.output_hc, last_r, 1)?;
                 dense::gemv(
                     batch,
@@ -360,7 +427,7 @@ impl Graph {
                 Ok(())
             }
             Out::AllRows(_) => {
-                hc::mix(batch, &self.s, &self.w.output_hc, self.s.r.all(), t)?;
+                hc::mix(batch, &self.s, &self.w.output_hc, r_buf.all(), t)?;
                 let logits_buf = if t > 1 {
                     self.all_logits
                         .as_ref()
@@ -415,17 +482,22 @@ impl Graph {
         t: usize,
         prof_on: bool,
         flush_layer: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut prof_last = prof_on.then(Instant::now);
+        let fuse_decode = t == 1 && decode_fusions_enabled();
+        let mut r_alt = false;
         for (il, layer) in self.w.layers.iter().enumerate() {
+            let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };
             if let Some(ple_w) = &layer.ple {
-                ple::apply(batch, &self.s, ple_w, self.ple_hist.all(), t)?;
+                ple::apply_r(batch, &self.s, ple_w, cur_r.all(), self.ple_hist.all(), t)?;
             }
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::Ple)?;
             }
 
-            hc::mix(batch, &self.s, &layer.hc_attn, self.s.r.all(), t)?;
+            hc::mix(batch, &self.s, &layer.hc_attn, cur_r.all(), t)?;
+            // `hc::mix` always writes its inject partials into `self.s.inj`.
+            let mut inj_alt = false;
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::HcAttn)?;
             }
@@ -454,22 +526,69 @@ impl Graph {
             };
             // M8 steering hook (attention/GDN): in the C (ds4.c ~59995),
             // `qwen4_graph_apply_steering_attn` projects `s.blk` (`t` rows of
-            // `N_EMBD`) here, right before `hc::combine`.
+            // `N_EMBD`) here, right before `hc::combine` / `hc::combine_norm_mix`
+            // (so decode fusions do not disturb this hook point).
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, mixer_stage)?;
             }
 
-            hc::combine(batch, self.s.r.all(), self.s.blk.all(), self.s.inj.all(), t)?;
-            hc::mix(batch, &self.s, &layer.hc_ffn, self.s.r.all(), t)?;
+            let can_fuse_hc = fuse_decode
+                && layer
+                    .hc_ffn
+                    .inject
+                    .as_ref()
+                    .is_some_and(|w| w.ty == WType::F16);
+            if can_fuse_hc {
+                let (next_r, cur_r) = if r_alt {
+                    (&self.s.r, &self.s.hc_u)
+                } else {
+                    (&self.s.hc_u, &self.s.r)
+                };
+                let (new_inj, old_inj) = if inj_alt {
+                    (&self.s.inj, &self.s.inj_alt)
+                } else {
+                    (&self.s.inj_alt, &self.s.inj)
+                };
+                hc::combine_norm_mix(
+                    batch,
+                    &self.s,
+                    &layer.hc_ffn,
+                    next_r.all(),
+                    cur_r.all(),
+                    self.s.blk.all(),
+                    old_inj.all(),
+                    new_inj.all(),
+                )?;
+                r_alt = !r_alt;
+                inj_alt = !inj_alt;
+            } else {
+                let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };
+                let cur_inj = if inj_alt {
+                    &self.s.inj_alt
+                } else {
+                    &self.s.inj
+                };
+                hc::combine(batch, cur_r.all(), self.s.blk.all(), cur_inj.all(), t)?;
+                hc::mix(batch, &self.s, &layer.hc_ffn, cur_r.all(), t)?;
+                inj_alt = false;
+            }
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::HcFfn)?;
             }
 
-            moe::step(batch, &self.s, &layer.ffn, t)?;
+            let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };
+            let cur_inj = if inj_alt {
+                &self.s.inj_alt
+            } else {
+                &self.s.inj
+            };
+            moe::step_with_r(batch, &self.s, &layer.ffn, cur_r.all(), cur_inj.all(), t)?;
             // M8 steering hook (FFN/MoE): in the C (ds4.c ~60024),
-            // `qwen4_graph_apply_steering_ffn` projects `s.r` (`t * N_HC` rows
-            // of `N_EMBD`) here, immediately after `moe::step` (whose
-            // `moe_reduce` folds the FFN `hc::combine` into `s.r`).
+            // `qwen4_graph_apply_steering_ffn` projects the active residual
+            // stream `cur_r` (`t * N_HC` rows of `N_EMBD`, i.e. `s.r` or
+            // `s.hc_u` when `hc_combine_norm` ping-pongs) here, immediately
+            // after `moe::step_with_r` (whose `moe_reduce` folds the FFN
+            // `hc::combine` into `cur_r`).
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, Stage::Moe)?;
             }
@@ -478,7 +597,7 @@ impl Graph {
                 batch.flush()?;
             }
         }
-        Ok(())
+        Ok(r_alt)
     }
 
     fn prof_boundary<'a>(

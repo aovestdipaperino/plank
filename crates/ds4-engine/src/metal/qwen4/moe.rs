@@ -42,6 +42,19 @@ struct NaxMidHandoff {
 /// `t == 0` or `t > s.cap_tokens`, mismatched or unsupported expert weight
 /// types, or a Metal failure.
 pub fn step(batch: &mut Batch<'_>, scratch: &Scratch, w: &ResFfn, t: usize) -> Result<()> {
+    step_with_r(batch, scratch, w, scratch.r.all(), scratch.inj.all(), t)
+}
+
+/// [`step`] targeting explicit residual and inject buffers `r` and `inj` (used
+/// when `hc_combine_norm` ping-pongs `s.r`/`s.hc_u` and `s.inj`/`s.inj_alt`).
+pub(crate) fn step_with_r(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResFfn,
+    r: View<'_>,
+    inj: View<'_>,
+    t: usize,
+) -> Result<()> {
     if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
             "qwen4::moe::step requires T in 1..={} (got {t})",
@@ -104,7 +117,7 @@ pub fn step(batch: &mut Batch<'_>, scratch: &Scratch, w: &ResFfn, t: usize) -> R
             scratch.sh_mid.all(),
             t,
         )?;
-        return moe_reduce(batch, scratch, t, true);
+        return moe_reduce(batch, scratch, r, inj, t, true);
     }
 
     // ds4.c ~59807-59856: T in 9..=64 runs the shared expert as dense GEMMs
@@ -145,7 +158,7 @@ pub fn step(batch: &mut Batch<'_>, scratch: &Scratch, w: &ResFfn, t: usize) -> R
     }
     moe_mid(batch, scratch, w, t, !shared_dense)?;
     moe_down(batch, scratch, w, t, !shared_dense)?;
-    moe_reduce(batch, scratch, t, shared_dense)
+    moe_reduce(batch, scratch, r, inj, t, shared_dense)
 }
 
 /// `ds4_gpu_qwen4_router_topk_tensor` (`ds4_metal.m` ~49091).
@@ -1004,6 +1017,8 @@ const fn nax_down_kernels(nax: u32, fx: bool, comp: bool) -> (&'static str, &'st
 fn moe_reduce(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
+    r: View<'_>,
+    inj: View<'_>,
     t: usize,
     shared_dense: bool,
 ) -> Result<()> {
@@ -1033,8 +1048,8 @@ fn moe_reduce(
             .buf(2, scratch.weights.all())
             .buf(3, scratch.sh_gate_logit.all())
             .buf(4, scratch.blk.all())
-            .buf(5, scratch.r.all())
-            .buf(6, scratch.inj.all())
+            .buf(5, r)
+            .buf(6, inj)
             .buf(7, shared_view),
         Grid::Groups([N_EMBD.div_ceil(256), t, 1], [256, 1, 1]),
     )

@@ -479,3 +479,34 @@ pub struct ArgmaxArgs {
 // qwen4_argmax_args: 2 uint32_t fields = 8 bytes.
 const _: () = assert!(size_of::<ArgmaxArgs>() == 8);
 pod!(ArgmaxArgs);
+
+/// `ds4_metal_args_mul_mv` (`metal/dense.metal`; `ds4_gpu_qwen4_q8_pair_tensor`,
+/// `ds4_metal.m` ~20304).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MulMvArgs {
+    pub ne00: i32,
+    pub ne01: i32,
+    pub ne02: i32,
+    pub pad0: i32,
+    pub nb00: u64,
+    pub nb01: u64,
+    pub nb02: u64,
+    pub nb03: u64,
+    pub ne10: i32,
+    pub ne11: i32,
+    pub ne12: i32,
+    pub pad1: i32,
+    pub nb10: u64,
+    pub nb11: u64,
+    pub nb12: u64,
+    pub nb13: u64,
+    pub ne0: i32,
+    pub ne1: i32,
+    pub nr0: i32,
+    pub r2: i16,
+    pub r3: i16,
+}
+// ds4_metal_args_mul_mv: 112 bytes.
+const _: () = assert!(size_of::<MulMvArgs>() == 112);
+pod!(MulMvArgs);

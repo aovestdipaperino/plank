@@ -26,10 +26,23 @@ pub fn apply(
     ple_hist: View<'_>,
     t: usize,
 ) -> Result<()> {
-    if t == 0 || t > s.cap_tokens {
+    apply_r(b, s, w, s.r.all(), ple_hist, t)
+}
+
+/// [`apply`] targeting an explicit residual stream buffer `residual` (used when
+/// `hc_combine_norm` ping-pongs `s.r` and `s.hc_u`).
+pub(crate) fn apply_r(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    weights: &ResPle,
+    residual: View<'_>,
+    ple_hist: View<'_>,
+    t: usize,
+) -> Result<()> {
+    if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
             "qwen4::ple::apply requires T in 1..={} (got {t})",
-            s.cap_tokens
+            scratch.cap_tokens
         )));
     }
     let hist_rows = (PLE_CONV - 1) * PLE_NGRAM;
@@ -38,7 +51,7 @@ pub fn apply(
             "qwen4 ple::apply: undersized ple_hist".into(),
         ));
     }
-    let weight_f16 = match w.conv.ty {
+    let weight_f16 = match weights.conv.ty {
         WType::F16 => 1u32,
         WType::F32 => 0u32,
         other => {
@@ -48,8 +61,39 @@ pub fn apply(
         }
     };
 
-    dense::gemv(b, s.ple_key.all(), &w.key, s.ple_emb.all(), t)?;
-    dense::gemv(b, s.ple_val.all(), &w.value, s.ple_emb.all(), t)?;
+    if t <= 2 {
+        batch.overlap(|b| {
+            dense::gemv(
+                b,
+                scratch.ple_key.all(),
+                &weights.key,
+                scratch.ple_emb.all(),
+                t,
+            )?;
+            dense::gemv(
+                b,
+                scratch.ple_val.all(),
+                &weights.value,
+                scratch.ple_emb.all(),
+                t,
+            )
+        })?;
+    } else {
+        dense::gemv(
+            batch,
+            scratch.ple_key.all(),
+            &weights.key,
+            scratch.ple_emb.all(),
+            t,
+        )?;
+        dense::gemv(
+            batch,
+            scratch.ple_val.all(),
+            &weights.value,
+            scratch.ple_emb.all(),
+            t,
+        )?;
+    }
 
     let t32 = u32::try_from(t).map_err(|_| Error::Format("ple n_tokens".into()))?;
     let gate_args = PleGateArgs {
@@ -58,22 +102,34 @@ pub fn apply(
         n_hc: u32::try_from(N_HC).map_err(|_| Error::Format("ple n_hc".into()))?,
         eps: RMS_EPS,
     };
-    b.dispatch(
+    batch.dispatch(
         "kernel_qwen4_ple_gate",
         0,
         &Args::new()
             .val(0, &gate_args)
-            .buf(1, s.r.all())
-            .buf(2, s.ple_key.all())
-            .buf(3, s.ple_val.all())
-            .buf(4, w.norm_key.buf.all())
-            .buf(5, w.norm_query.buf.all())
-            .buf(6, w.norm_conv.buf.all())
-            .buf(7, s.ple_gated.all())
-            .buf(8, s.ple_normed.all()),
+            .buf(1, residual)
+            .buf(2, scratch.ple_key.all())
+            .buf(3, scratch.ple_val.all())
+            .buf(4, weights.norm_key.buf.all())
+            .buf(5, weights.norm_query.buf.all())
+            .buf(6, weights.norm_conv.buf.all())
+            .buf(7, scratch.ple_gated.all())
+            .buf(8, scratch.ple_normed.all()),
         Grid::Groups([t, 1, 1], [256, 1, 1]),
     )?;
 
+    ple_conv(batch, scratch, weights, residual, ple_hist, t32, weight_f16)
+}
+
+fn ple_conv(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    weights: &ResPle,
+    residual: View<'_>,
+    ple_hist: View<'_>,
+    t32: u32,
+    weight_f16: u32,
+) -> Result<()> {
     let conv_args = PleConvArgs {
         n_tokens: t32,
         n_channels: u32::try_from(HC_DIM).map_err(|_| Error::Format("ple n_channels".into()))?,
@@ -85,16 +141,16 @@ pub fn apply(
         snap2_tok: u32::MAX,
         pad2: 0,
     };
-    b.dispatch(
+    batch.dispatch(
         "kernel_qwen4_ple_conv",
         0,
         &Args::new()
             .val(0, &conv_args)
-            .buf(1, s.r.all())
-            .buf(2, s.ple_gated.all())
-            .buf(3, s.ple_normed.all())
+            .buf(1, residual)
+            .buf(2, scratch.ple_gated.all())
+            .buf(3, scratch.ple_normed.all())
             .buf(4, ple_hist)
-            .buf(5, w.conv.buf.all())
+            .buf(5, weights.conv.buf.all())
             .buf(6, ple_hist)
             .buf(7, ple_hist),
         Grid::Groups([HC_DIM.div_ceil(256), 1, 1], [256, 1, 1]),

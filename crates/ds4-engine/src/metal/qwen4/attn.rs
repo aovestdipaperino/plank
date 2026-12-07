@@ -92,20 +92,23 @@ pub fn step(
         ));
     }
 
-    dense::gemv(batch, scratch.qg.all(), &w.q, scratch.mixed.all(), t)?;
     if t <= 2 {
-        dense::multi_gemv(
-            batch,
-            scratch.mixed.all(),
-            t,
-            &[
-                (scratch.kp.all(), &w.k),
-                (scratch.vp.all(), &w.v),
-                (scratch.iq.all(), &w.idx_q),
-                (scratch.ik.all(), &w.idx_k),
-            ],
-        )?;
+        batch.overlap(|b| {
+            dense::gemv(b, scratch.qg.all(), &w.q, scratch.mixed.all(), t)?;
+            dense::multi_gemv(
+                b,
+                scratch.mixed.all(),
+                t,
+                &[
+                    (scratch.kp.all(), &w.k),
+                    (scratch.vp.all(), &w.v),
+                    (scratch.iq.all(), &w.idx_q),
+                    (scratch.ik.all(), &w.idx_k),
+                ],
+            )
+        })?;
     } else {
+        dense::gemv(batch, scratch.qg.all(), &w.q, scratch.mixed.all(), t)?;
         dense::gemv(batch, scratch.kp.all(), &w.k, scratch.mixed.all(), t)?;
         dense::gemv(batch, scratch.vp.all(), &w.v, scratch.mixed.all(), t)?;
         dense::gemv(batch, scratch.iq.all(), &w.idx_q, scratch.mixed.all(), t)?;

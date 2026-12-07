@@ -11,11 +11,13 @@
 //! - [`step_unfused`]: forces the unfused front for any `t` (parity cross-check).
 
 use super::args::{ConvStreamArgs, GdnFrontArgs, GdnOutArgs, GdnPrepArgs, GdnScanArgs};
+use super::graph::decode_fusions_enabled;
 use super::weights::ResGdn;
 use super::{
     LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_K_HEADS, LIN_V_HEADS, N_EMBD, RMS_EPS, Scratch, dense,
 };
 use crate::metal::{Args, Batch, Grid, View};
+use crate::qwen4::model::WType;
 use crate::{Error, Result};
 
 /// Transposes each head's `[D][D]` matrix in a `[Hv][D][D]` GDN state slice,
@@ -79,8 +81,21 @@ pub fn step(
             "qwen4 gdn_front requires matching alpha/beta types".into(),
         ));
     }
-    dense::gemv(batch, scratch.qkv.all(), &w.qkv, scratch.mixed.all(), t)?;
-    dense::gemv(batch, scratch.z.all(), &w.gate, scratch.mixed.all(), t)?;
+    if t == 1 && decode_fusions_enabled() && w.qkv.ty == WType::Q8_0 && w.gate.ty == WType::Q8_0 {
+        dense::q8_pair(
+            batch,
+            scratch.qkv.all(),
+            scratch.z.all(),
+            &w.qkv,
+            &w.gate,
+            scratch.mixed.all(),
+        )?;
+    } else {
+        batch.overlap(|b| {
+            dense::gemv(b, scratch.qkv.all(), &w.qkv, scratch.mixed.all(), t)?;
+            dense::gemv(b, scratch.z.all(), &w.gate, scratch.mixed.all(), t)
+        })?;
+    }
 
     let row_bytes = u32::try_from(w.alpha.ty.row_bytes(N_EMBD))
         .map_err(|_| Error::Format("gdn_front row_bytes".into()))?;
