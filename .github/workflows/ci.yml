@@ -190,8 +190,8 @@ jobs:
           cargo test --no-default-features \
             --features use_obscura,builtin_editor,docparse,images --verbose
 
-  # Linux and Windows (#89). The default features: Gemma, Flint and the
-  # pure-Rust ds4 engine run on their CPU paths here. The WASM guests are not built, so the
+  # Linux and Windows (#89). The default features: Qwen4, Gemma and Flint
+  # run on their CPU paths here. The WASM guests are not built, so the
   # guest-backed tests skip (PLANK_REQUIRE_GUESTS is unset); the macOS job
   # above is the one that holds them. Both runner images ship cmake, which
   # `docparse` needs for Tesseract.

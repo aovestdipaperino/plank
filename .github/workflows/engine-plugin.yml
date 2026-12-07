@@ -9,15 +9,6 @@ name: engine plugin
 #
 # Tag: engine-plugin-vX.Y.Z. A manual run builds and uploads artifacts only.
 #
-# The same file builds the ds4 engine plugin (`ds4-plugin`) for
-# aarch64-apple-darwin only, against the published pre-built ds4 core
-# (`PLANK_DS4_PREBUILT=github`, docs/PLATFORMS.md), under its own tag
-# `ds4-plugin-vX.Y.Z`. A tag runs only its own plugin's jobs; a manual run
-# builds both. The pre-built core for the ds4 commit `refs/ds4` pins must
-# already be published (`ds4core-<first 12 hex>`, .github/workflows/ds4core.yml,
-# which runs when `refs/ds4` moves on main): the build refuses a core from
-# another commit, so a ds4 tag cut before that release exists fails at build.
-#
 # Targets: the macOS binaries are built on the arm64 runner; x86_64-apple-darwin
 # is a cross build there (no Intel runner is assumed), so it is built but its
 # binary is not run in CI. Linux arm64 uses the native ubuntu-24.04-arm runner.
@@ -25,7 +16,7 @@ name: engine plugin
 on:
   workflow_dispatch:
   push:
-    tags: ["engine-plugin-v*", "ds4-plugin-v*"]
+    tags: ["engine-plugin-v*"]
 
 permissions:
   contents: read
@@ -38,10 +29,6 @@ jobs:
     name: Test flint-plugin
     if: github.ref_type != 'tag' || startsWith(github.ref_name, 'engine-plugin-v')
     runs-on: ubuntu-latest
-    # Set per job, not for the file: the ds4 job needs the engine, and the
-    # build script only asks whether the variable is set.
-    env:
-      PLANK_NO_DS4: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,8 +41,6 @@ jobs:
     name: Build ${{ matrix.target }}
     needs: test
     runs-on: ${{ matrix.runner }}
-    env:
-      PLANK_NO_DS4: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -150,99 +135,3 @@ jobs:
           # releases/latest), and no --clobber: a pinned asset is never replaced.
           gh release upload "$GITHUB_REF_NAME" dist/*
 
-  ds4:
-    name: Build ds4-plugin (aarch64-apple-darwin)
-    if: github.ref_type != 'tag' || startsWith(github.ref_name, 'ds4-plugin-v')
-    # The Metal backend needs the macOS 15 SDK (MTLResidencySet).
-    runs-on: macos-15
-    env:
-      TARGET: aarch64-apple-darwin
-      # Link the published core instead of compiling the C engine. It is read
-      # from the release of the ds4 commit the git index pins for refs/ds4, so
-      # the engine is not compiled here (the checkout is recursive only because
-      # the workspace needs refs/edit), and the build refuses a core whose
-      # target, backend or commit differs.
-      PLANK_DS4_PREBUILT: github
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ env.TARGET }}
-
-      # The tests that need no model: argument and lock handling, the stub
-      # contract and the dependency guard. The hosted conformance test needs a
-      # checkpoint and the model lock and is run by hand.
-      - name: Test
-        run: cargo test --release -p ds4-plugin
-
-      - name: Build
-        run: cargo build --release -p ds4-plugin --target "$TARGET"
-
-      - name: Stage the binary
-        id: stage
-        run: |
-          mkdir -p out
-          NAME="ds4-plugin-$TARGET"
-          cp "target/$TARGET/release/ds4-plugin" "out/$NAME"
-          # The installer hashes the downloaded file itself, so the asset is
-          # the bare executable, with its checksum beside it.
-          (cd out && shasum -a 256 "$NAME" > "$NAME.sha256")
-          echo "name=$NAME" >> "$GITHUB_OUTPUT"
-
-      - name: Print the catalog entries
-        run: |
-          # A tag push has a stable download URL; a manual run has none yet.
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${{ steps.stage.outputs.name }}"
-          else
-            URL="<release url>/${{ steps.stage.outputs.name }}"
-          fi
-          {
-            # One entry per family: the catalog's syntax_id is a single string.
-            for FAMILY in ds4-deepseek ds4-qwen; do
-              ENTRY=$(sh .github/scripts/plugin-catalog-entry.sh "out/${{ steps.stage.outputs.name }}" "$URL" "$FAMILY")
-              echo "### plugins.$FAMILY"
-              echo
-              echo '```json'
-              echo "$ENTRY"
-              echo '```'
-            done
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload the binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.stage.outputs.name }}
-          path: |
-            out/${{ steps.stage.outputs.name }}
-            out/${{ steps.stage.outputs.name }}.sha256
-          if-no-files-found: error
-
-  release-ds4:
-    name: Attach ds4-plugin to the release
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'ds4-plugin-v')
-    needs: ds4
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Create the release if needed and upload
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
-            || gh release create "$GITHUB_REF_NAME" --prerelease --latest=false \
-                 --title "$GITHUB_REF_NAME" \
-                 --notes "ds4-plugin binary for the engine plugin catalog."
-          # A prerelease that is never "latest" (plank's update check reads
-          # releases/latest), and no --clobber: a pinned asset is never replaced.
-          gh release upload "$GITHUB_REF_NAME" dist/*

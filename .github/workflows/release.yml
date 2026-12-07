@@ -287,7 +287,7 @@ jobs:
             EXTRA='  conflicts_with "plank-agent", because: "both install a plank binary"'
           else
             CLASS_NAME=PlankAgent
-            DESC="Interactive coding agent with a terminal REPL (Rust port of ds4)"
+            DESC="Interactive coding agent with a terminal REPL (Qwen, Gemma, Flint and Inkling on pure-Rust engines)"
             EXTRA=''
           fi
 
