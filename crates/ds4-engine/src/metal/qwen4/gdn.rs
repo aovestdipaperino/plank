@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 //! Qwen4 Gated `DeltaNet` (linear attention) on Metal:
-//! - [`step`]: ports `qwen4_graph_linear` (`ds4.c` ~59539) at T <= 2 with the
-//!   fused front (`ds4_gpu_qwen4_gdn_front_tensor` ~50214), `gdn_scan_r4`
-//!   (`ds4_metal.m` ~48782, `nsg = 1`), `gdn_out` (~49006) and `ssm_out` gemv.
-//! - [`step_unfused`]: the unfused front (`alpha`/`beta` gemvs, `conv_stream`
-//!   ~48718, `gdn_prep` ~48762), kept as a parity cross-check and for M4b's
-//!   T 3..8 rows.
+//! - [`step`]: ports `qwen4_graph_linear` (`ds4.c` ~59539) for any `t` up to
+//!   `cap_tokens`: fused front (`ds4_gpu_qwen4_gdn_front_tensor` ~50214) at
+//!   `t <= 2` and unfused front (`alpha`/`beta` gemvs, `conv_stream` ~48718,
+//!   `gdn_prep` ~48762) at `t > 2`; `gdn_scan_r4` (`ds4_metal.m` ~48782,
+//!   `nsg = 1`) at `t <= 2` or `t > 8` and `gdn_scan` at `t in 3..=8`;
+//!   `gdn_out` (~49006) and `ssm_out` gemv into `scratch.blk`.
+//! - [`step_unfused`]: forces the unfused front for any `t` (parity cross-check).
 
 use super::args::{ConvStreamArgs, GdnFrontArgs, GdnOutArgs, GdnPrepArgs, GdnScanArgs};
 use super::weights::ResGdn;
@@ -37,9 +38,10 @@ pub fn transpose_state(src: &[f32], n_v: usize, dim: usize) -> Vec<f32> {
 }
 
 fn check_args(scratch: &Scratch, state: View<'_>, hist: View<'_>, t: usize) -> Result<u32> {
-    if t == 0 || t > 2 || t > scratch.cap_tokens {
+    if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
-            "qwen4::gdn only supports T in 1..=2 within cap_tokens (got {t})"
+            "qwen4::gdn requires T in 1..={} (got {t})",
+            scratch.cap_tokens
         )));
     }
     if !state.holds_f32(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM) {
@@ -51,13 +53,15 @@ fn check_args(scratch: &Scratch, state: View<'_>, hist: View<'_>, t: usize) -> R
     u32::try_from(t).map_err(|_| Error::Format("gdn n_tokens".into()))
 }
 
-/// `qwen4_graph_linear` (`ds4.c` ~59539) at T <= 2 with decode fusions off
-/// (fused front `kernel_qwen4_gdn_front`, `kernel_qwen4_gdn_scan_r4` nsg 1,
-/// `kernel_qwen4_gdn_out`, `ssm_out` gemv into `scratch.blk`).
+/// `qwen4_graph_linear` (`ds4.c` ~59539) for any `t` in `1..=scratch.cap_tokens`:
+/// fused front at `t <= 2`, unfused front (`alpha`/`beta` gemvs,
+/// `conv_stream`, `gdn_prep`) at `t > 2`; `gdn_scan_r4` at `t <= 2` or `t > 8`
+/// and `gdn_scan` at `t in 3..=8`; `gdn_out` and `ssm_out` gemv into
+/// `scratch.blk`.
 ///
 /// # Errors
-/// `t` outside `1..=2` or above `scratch.cap_tokens`, mismatched `alpha`/`beta`
-/// types, undersized views, or a Metal failure.
+/// `t == 0`, `t > scratch.cap_tokens`, mismatched `alpha`/`beta` types at
+/// `t <= 2`, undersized views, or a Metal failure.
 pub fn step(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
@@ -66,6 +70,9 @@ pub fn step(
     hist: View<'_>,
     t: usize,
 ) -> Result<()> {
+    if t > 2 {
+        return step_unfused(batch, scratch, w, state, hist, t);
+    }
     let t32 = check_args(scratch, state, hist, t)?;
     if w.alpha.ty != w.beta.ty {
         return Err(Error::Format(
@@ -197,20 +204,30 @@ fn scan_out_proj(
         pad1: 0,
         pad2: 0,
     };
-    batch.dispatch(
-        "kernel_qwen4_gdn_scan_r4",
-        0,
-        &Args::new()
-            .val(0, &scan_args)
-            .buf(1, scratch.qkv.all())
-            .buf(2, scratch.ga.all())
-            .buf(3, scratch.gb.all())
-            .buf(4, state)
-            .buf(5, scratch.lin_o.all())
-            .buf(6, state)
-            .buf(7, state),
-        Grid::Groups([LIN_HEAD_DIM.div_ceil(4), LIN_V_HEADS, 1], [32, 1, 1]),
-    )?;
+    let scan_kargs = Args::new()
+        .val(0, &scan_args)
+        .buf(1, scratch.qkv.all())
+        .buf(2, scratch.ga.all())
+        .buf(3, scratch.gb.all())
+        .buf(4, state)
+        .buf(5, scratch.lin_o.all())
+        .buf(6, state)
+        .buf(7, state);
+    if t <= 2 || t > 8 {
+        batch.dispatch(
+            "kernel_qwen4_gdn_scan_r4",
+            0,
+            &scan_kargs,
+            Grid::Groups([LIN_HEAD_DIM.div_ceil(4), LIN_V_HEADS, 1], [32, 1, 1]),
+        )?;
+    } else {
+        batch.dispatch(
+            "kernel_qwen4_gdn_scan",
+            0,
+            &scan_kargs,
+            Grid::Groups([LIN_HEAD_DIM, LIN_V_HEADS, 1], [32, 1, 1]),
+        )?;
+    }
 
     let out_args = GdnOutArgs {
         n_tokens: t32,

@@ -95,6 +95,55 @@ fn to_u32(t: usize) -> u32 {
     u32::try_from(t).expect("position fits u32")
 }
 
+/// Scores `n_blocks` pooled block keys (`keys` holds at least `n_blocks *
+/// q_norm.len()` values) for one raw indexer query `qi_raw` at `pos3_pos`,
+/// exactly as [`select_from_keys`] computes them.
+#[doc(hidden)]
+#[must_use]
+pub fn block_scores(
+    qi_raw: &[f32],
+    q_norm: &[f32],
+    keys: &[f32],
+    pos3_pos: [u32; 3],
+    n_blocks: usize,
+    rope: &Rope,
+    eps: f32,
+) -> Vec<f32> {
+    let di = q_norm.len();
+    let heads = qi_raw.len() / di;
+    assert!(
+        keys.len() >= n_blocks * di,
+        "a pooled key per complete block"
+    );
+    let mut qi = vec![0.0f32; heads * di];
+    for h in 0..heads {
+        let span = h * di..(h + 1) * di;
+        rms(
+            &mut qi[span.clone()],
+            &qi_raw[span.clone()],
+            Some(q_norm),
+            eps,
+        );
+        rope.apply(&mut qi[span], pos3_pos);
+    }
+    let mut score = vec![0.0f32; n_blocks];
+    for (b, sc) in score.iter_mut().enumerate() {
+        let key = &keys[b * di..(b + 1) * di];
+        let mut sum = 0.0f64;
+        for h in 0..heads {
+            let mut dot = 0.0f64;
+            for (&q, &k) in qi[h * di..(h + 1) * di].iter().zip(key) {
+                dot += f64::from(q) * f64::from(k);
+            }
+            if dot > 0.0 {
+                sum += dot;
+            }
+        }
+        *sc = f64_to_f32(sum);
+    }
+    score
+}
+
 /// The scoring and top-k half of [`select_blocks`], over already pooled
 /// keys (`keys` holds at least `(pos + 1) / 4` keys of `q_norm.len()`
 /// values, see [`block_key`]).
@@ -123,41 +172,10 @@ pub fn select_from_keys(
     if let Some(sel) = dense(pos, top_k) {
         return sel;
     }
-    let di = q_norm.len();
-    let heads = qi_raw.len() / di;
     let k_blocks = top_k / RATIO;
     let n_vis = pos + 1;
     let n_blocks = n_vis / RATIO;
-    assert!(
-        keys.len() >= n_blocks * di,
-        "a pooled key per complete block"
-    );
-    let mut qi = vec![0.0f32; heads * di];
-    for h in 0..heads {
-        let span = h * di..(h + 1) * di;
-        rms(
-            &mut qi[span.clone()],
-            &qi_raw[span.clone()],
-            Some(q_norm),
-            eps,
-        );
-        rope.apply(&mut qi[span], pos3[pos]);
-    }
-    let mut score = vec![0.0f32; n_blocks];
-    for (b, sc) in score.iter_mut().enumerate() {
-        let key = &keys[b * di..(b + 1) * di];
-        let mut sum = 0.0f64;
-        for h in 0..heads {
-            let mut dot = 0.0f64;
-            for (&q, &k) in qi[h * di..(h + 1) * di].iter().zip(key) {
-                dot += f64::from(q) * f64::from(k);
-            }
-            if dot > 0.0 {
-                sum += dot;
-            }
-        }
-        *sc = f64_to_f32(sum);
-    }
+    let score = block_scores(qi_raw, q_norm, keys, pos3[pos], n_blocks, rope, eps);
     let mut taken = vec![false; n_blocks];
     for _ in 0..k_blocks {
         let mut best: Option<usize> = None;

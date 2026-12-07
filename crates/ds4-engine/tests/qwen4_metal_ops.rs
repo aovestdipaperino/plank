@@ -1843,3 +1843,422 @@ fn hc_mix_matches_the_cpu_batched() {
 fn hc_mix_matches_the_cpu_batched_2048() {
     check_hc_mix_batched(&[2048]);
 }
+
+fn run_gdn_chunk_schedule(
+    c: &Context,
+    gw: &ds4_engine::metal::qwen4::weights::ResGdn,
+    cfg: &ds4_engine::qwen4::Config,
+    init_gpu_s: &[f32],
+    init_hist: &[f32],
+    x: &[f32],
+    sched: &[usize],
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let t: usize = sched.iter().sum();
+    let scratch = Scratch::new(c, t.max(32), 64).expect("scratch");
+    let state_buf = c.buffer(init_gpu_s.len() * 4).expect("state_buf");
+    let hist_buf = c.buffer(init_hist.len() * 4).expect("hist_buf");
+    state_buf.write_f32(0, init_gpu_s);
+    hist_buf.write_f32(0, init_hist);
+    let mut got_out = Vec::with_capacity(t * cfg.n_embd);
+    let mut off = 0usize;
+    for &ct in sched {
+        scratch
+            .mixed
+            .write_f32(0, &x[off * cfg.n_embd..(off + ct) * cfg.n_embd]);
+        let mut batch = c.batch().expect("batch");
+        gdn::step(
+            &mut batch,
+            &scratch,
+            gw,
+            state_buf.all(),
+            hist_buf.all(),
+            ct,
+        )
+        .expect("gdn::step");
+        batch.finish().expect("finish");
+        got_out.extend_from_slice(&scratch.blk.read_f32(0, ct * cfg.n_embd));
+        off += ct;
+    }
+    let got_s = gdn::transpose_state(
+        &state_buf.read_f32(0, init_gpu_s.len()),
+        cfg.lin_v_heads,
+        cfg.lin_head_dim,
+    );
+    let got_hist = hist_buf.read_f32(0, init_hist.len());
+    (got_out, got_s, got_hist)
+}
+
+fn check_gdn_chunks(ts: &[usize], check_split: bool) {
+    let Some((c_off, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let mut contexts: Vec<(&str, Arc<Context>)> = vec![("nax=off", c_off)];
+    if let Some(c_on) = ctx_nax() {
+        contexts.push(("nax=on", c_on));
+    }
+    let cfg = m.config();
+    let max_t = ts.iter().copied().max().unwrap_or(1);
+
+    for il in [0usize, 38] {
+        let Mixer::Gdn(cw) = &m.layer(il).mixer else {
+            panic!("layer {il} is not GDN");
+        };
+        let ResMixer::Gdn(gw) = &w.layers[il].mixer else {
+            panic!("layer {il} is not GDN");
+        };
+        for seeded_state in [false, true] {
+            let st_label = if seeded_state { "seeded" } else { "zero" };
+            let mut init_st = cpu_gdn::GdnState::new(cfg);
+            if seeded_state {
+                let mut r = Rng::new(4100 + il as u64);
+                init_st.s = r.fill(init_st.s.len(), 0.05);
+                init_st.hist = r.fill(init_st.hist.len(), 0.5);
+            }
+            let init_gpu_s = gdn::transpose_state(&init_st.s, cfg.lin_v_heads, cfg.lin_head_dim);
+
+            let (mut worst_out, mut worst_st, mut worst_hist) =
+                ([0.0f32; 2], [0.0f32; 2], [0.0f32; 2]);
+            for &t in ts {
+                let x = seeded(5000 + (il as u64) * 1000 + t as u64, t * cfg.n_embd, 1.0);
+                let mut cpu_st = init_st.clone();
+                let mut cpu_out = vec![0.0f32; t * cfg.n_embd];
+                for tok in 0..t {
+                    let xt = &x[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
+                    let dst = &mut cpu_out[tok * cfg.n_embd..(tok + 1) * cfg.n_embd];
+                    cpu_gdn::step(m, pool(), cw, cfg, &mut cpu_st, xt, dst).expect("cpu gdn");
+                }
+                let schedules: Vec<Vec<usize>> = if check_split {
+                    vec![vec![t], vec![t / 2, t - t / 2]]
+                } else {
+                    vec![vec![t]]
+                };
+                for (ci, (mode, c)) in contexts.iter().enumerate() {
+                    for sched in &schedules {
+                        let (got_out, got_s, got_hist) = run_gdn_chunk_schedule(
+                            c,
+                            gw,
+                            cfg,
+                            &init_gpu_s,
+                            &init_st.hist,
+                            &x,
+                            sched,
+                        );
+                        let tag = format!("gdn L{il} {st_label} T={t} {sched:?} {mode}");
+                        // At T > 32, Q8_0 projections (qkv/z/out) use mul_mm_q8_0 (FP16 operands).
+                        let uses_f16_mm = sched.iter().any(|&ct| ct > 32);
+                        let (out_tol, st_tol, hist_tol) = if uses_f16_mm {
+                            (3e-3, 3e-3, 3e-3)
+                        } else {
+                            (5e-5, 5e-5, 1e-6)
+                        };
+                        worst_out[ci] = worst_out[ci].max(check_close(
+                            &format!("{tag} out"),
+                            &got_out,
+                            &cpu_out,
+                            out_tol,
+                        ));
+                        worst_st[ci] = worst_st[ci].max(check_close(
+                            &format!("{tag} state"),
+                            &got_s,
+                            &cpu_st.s,
+                            st_tol,
+                        ));
+                        worst_hist[ci] = worst_hist[ci].max(check_close(
+                            &format!("{tag} hist"),
+                            &got_hist,
+                            &cpu_st.hist,
+                            hist_tol,
+                        ));
+                    }
+                }
+            }
+            for (ci, (mode, _)) in contexts.iter().enumerate() {
+                println!(
+                    "gdn chunk L{il} {st_label} (max_t={max_t}) [{mode}]: worst ratios out={:.4} state={:.4} hist={:.4}",
+                    worst_out[ci], worst_st[ci], worst_hist[ci]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gdn_chunk_matches_the_cpu() {
+    check_gdn_chunks(&[3, 8, 9, 64], true);
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn gdn_chunk_2048() {
+    check_gdn_chunks(&[2048], false);
+}
+
+struct AttnChunkRef {
+    init_kv: KvF16,
+    ref_kv: KvF16,
+    x: Vec<f32>,
+    cpu_out: Vec<f32>,
+    n_dense: usize,
+    cpu_scores: Vec<Vec<f32>>,
+    cpu_sels: Vec<(BTreeSet<u32>, f32, f32)>,
+}
+
+fn build_attn_chunk_ref(
+    m: &Model,
+    cw: &AttnWeights,
+    il: usize,
+    pos0: usize,
+    t: usize,
+) -> AttnChunkRef {
+    let cfg = m.config();
+    let cap = pos0 + t;
+    let host_pos3: Vec<[u32; 3]> = (0..cap)
+        .map(|p| text_pos3(u32::try_from(p).expect("u32")))
+        .collect();
+    let rope = Rope::from_config(cfg, None);
+    let init_kv = seeded_kv_f16(m, cw, pos0, 8200, 0.5, &host_pos3);
+    let x = seeded(8500 + (il as u64) * 100 + pos0 as u64, t * cfg.n_embd, 1.0);
+    let mut ref_kv = init_kv.clone();
+    let mut cpu_out = vec![0.0f32; t * cfg.n_embd];
+    for row in 0..t {
+        let xt = &x[row * cfg.n_embd..(row + 1) * cfg.n_embd];
+        let dst = &mut cpu_out[row * cfg.n_embd..(row + 1) * cfg.n_embd];
+        cpu_attn::step_f16(m, pool(), cw, cfg, &rope, &mut ref_kv, &host_pos3, xt, dst)
+            .expect("cpu attn::step_f16");
+    }
+    let k_blocks = cfg.idx_top_k / 4;
+    let sparse_pos = (k_blocks + 1) * 4 - 1;
+    let n_dense = if cap - 1 < sparse_pos {
+        t
+    } else {
+        sparse_pos.saturating_sub(pos0)
+    };
+    let n_sparse = t - n_dense;
+    let idx_q_rows = m.rows(&cw.idx_q).expect("idx_q");
+    let q_norm = m.f32s(&cw.idx_q_norm).expect("idx_q_norm");
+    let ref_block_keys = widen_f16(&ref_kv.block_k);
+    let mut cpu_scores = Vec::with_capacity(n_sparse);
+    let mut cpu_sels = Vec::with_capacity(n_sparse);
+    for sp in 0..n_sparse {
+        let row = n_dense + sp;
+        let pos = pos0 + row;
+        let xt = &x[row * cfg.n_embd..(row + 1) * cfg.n_embd];
+        let qi_raw: Vec<f32> = (0..idx_q_rows.rows)
+            .map(|r| idx_q_rows.dot(r, xt))
+            .collect();
+        let n_vis_blocks = (pos + 1) / 4;
+        let scores = cpu_attn::block_scores(
+            &qi_raw,
+            &q_norm,
+            &ref_block_keys,
+            host_pos3[pos],
+            n_vis_blocks,
+            &rope,
+            cfg.rms_eps,
+        );
+        let mut sorted = scores.clone();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let sel: BTreeSet<u32> = cpu_attn::select_from_keys(
+            &qi_raw,
+            &q_norm,
+            &ref_block_keys,
+            &host_pos3,
+            pos,
+            &rope,
+            cfg.rms_eps,
+            cfg.idx_top_k,
+        )
+        .into_iter()
+        .collect();
+        cpu_scores.push(scores);
+        cpu_sels.push((sel, sorted[k_blocks - 1], sorted[k_blocks]));
+    }
+    AttnChunkRef {
+        init_kv,
+        ref_kv,
+        x,
+        cpu_out,
+        n_dense,
+        cpu_scores,
+        cpu_sels,
+    }
+}
+
+fn check_chunk_sparse(
+    tag: &str,
+    scratch: &Scratch,
+    r: &AttnChunkRef,
+    pos0: usize,
+    t: usize,
+    n_blocks_after: usize,
+) -> (f32, usize, Vec<bool>) {
+    let n_sparse = t - r.n_dense;
+    let mut ratio_score = 0.0f32;
+    let mut max_sym_diff = 0usize;
+    let mut flipped_rows = vec![false; t];
+    if n_sparse == 0 {
+        return (ratio_score, max_sym_diff, flipped_rows);
+    }
+    let gpu_scores = scratch.score.read_f32(0, n_sparse * n_blocks_after);
+    let gpu_n_sel = scratch.n_sel.read_i32(0, n_sparse);
+    let gpu_sel_all = scratch
+        .sel_tokens
+        .read_i32(0, n_sparse * scratch.sel_stride);
+    for sp in 0..n_sparse {
+        let n_vis_blocks = (pos0 + r.n_dense + sp + 1) / 4;
+        let gs = &gpu_scores[sp * n_blocks_after..sp * n_blocks_after + n_vis_blocks];
+        ratio_score = ratio_score.max(check_close(
+            &format!("{tag} score sp={sp}"),
+            gs,
+            &r.cpu_scores[sp],
+            4e-3,
+        ));
+        let ns = usize::try_from(gpu_n_sel[sp]).expect("n_sel");
+        let gsel: BTreeSet<u32> = gpu_sel_all
+            [sp * scratch.sel_stride..sp * scratch.sel_stride + ns]
+            .iter()
+            .map(|&v| u32::try_from(v).expect("tok"))
+            .collect();
+        let (ref csel, s512, s513) = r.cpu_sels[sp];
+        let sym_diff = gsel.symmetric_difference(csel).count();
+        max_sym_diff = max_sym_diff.max(sym_diff);
+        if sym_diff > 0 {
+            flipped_rows[r.n_dense + sp] = true;
+        }
+        let gap = s512 - s513;
+        if gap > 4e-3 * s512.abs() {
+            assert_eq!(
+                gsel, *csel,
+                "{tag} sp={sp}: selection differs (sym_diff={sym_diff}, gap={gap:.3e}, s512={s512:.3e})"
+            );
+        }
+    }
+    (ratio_score, max_sym_diff, flipped_rows)
+}
+
+#[expect(clippy::too_many_arguments, reason = "test helper")]
+fn verify_attn_chunk_ctx(
+    c: &Context,
+    mode: &str,
+    cfg: &ds4_engine::qwen4::Config,
+    gw: &ds4_engine::metal::qwen4::weights::ResAttn,
+    rope_args: &RopeArgs,
+    r: &AttnChunkRef,
+    il: usize,
+    pos0: usize,
+    t: usize,
+) {
+    let cap = pos0 + t;
+    let kv_row = cfg.n_head_kv * cfg.head_dim;
+    let di = cfg.idx_head_dim;
+    let first_block = pos0 / 4;
+    let n_blocks_after = cap / 4;
+
+    let dev_pos3 = upload_text_pos3(c, cap);
+    let cache = LayerCache::new(c, cap).expect("LayerCache");
+    cache.upload(&r.init_kv);
+    let scratch = Scratch::new(c, t.max(32), cap).expect("Scratch");
+    scratch.mixed.write_f32(0, &r.x);
+    let mut batch = c.batch().expect("batch");
+    attn::step(
+        &mut batch,
+        &scratch,
+        gw,
+        &cache,
+        dev_pos3.all(),
+        rope_args,
+        pos0,
+        t,
+    )
+    .expect("attn::step");
+    batch.finish().expect("finish");
+
+    let tag = format!("attn chunk L{il} [{pos0}, {cap}) {mode}");
+    let got_kv = cache.download(cap);
+    let ratio_k = check_close(
+        &format!("{tag} K"),
+        &widen_f16(&got_kv.k[pos0 * kv_row..cap * kv_row]),
+        &widen_f16(&r.ref_kv.k[pos0 * kv_row..cap * kv_row]),
+        1e-3,
+    );
+    let ratio_v = check_close(
+        &format!("{tag} V"),
+        &widen_f16(&got_kv.v[pos0 * kv_row..cap * kv_row]),
+        &widen_f16(&r.ref_kv.v[pos0 * kv_row..cap * kv_row]),
+        1e-3,
+    );
+    let block_key_err = if n_blocks_after > first_block {
+        check_close(
+            &format!("{tag} block_k"),
+            &widen_f16(&got_kv.block_k[first_block * di..n_blocks_after * di]),
+            &widen_f16(&r.ref_kv.block_k[first_block * di..n_blocks_after * di]),
+            1e-3,
+        )
+    } else {
+        0.0
+    };
+
+    let (ratio_score, max_sym_diff, flipped_rows) =
+        check_chunk_sparse(&tag, &scratch, r, pos0, t, n_blocks_after);
+    let got_out = scratch.blk.read_f32(0, t * cfg.n_embd);
+    let out_tol = if t > 8 { 4e-3 } else { 5e-4 };
+    let mut ratio_out = 0.0f32;
+    let mut n_flipped = 0usize;
+    for (row, &flipped) in flipped_rows.iter().enumerate() {
+        if flipped {
+            n_flipped += 1;
+            continue;
+        }
+        let span = row * cfg.n_embd..(row + 1) * cfg.n_embd;
+        ratio_out = ratio_out.max(check_close(
+            &format!("{tag} out row={row}"),
+            &got_out[span.clone()],
+            &r.cpu_out[span],
+            out_tol,
+        ));
+    }
+    println!(
+        "{tag}: out={ratio_out:.4} ({out_tol:.1e}) K={ratio_k:.4} V={ratio_v:.4} bk={block_key_err:.4} (1e-3) score={ratio_score:.4} (4e-3) max_sym_diff={max_sym_diff} flipped={n_flipped}/{t}"
+    );
+}
+
+fn check_attn_chunk(il: usize, pos0: usize, t: usize) {
+    let Some((c_off, m, w)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let mut contexts: Vec<(&str, Arc<Context>)> = vec![("nax=off", c_off)];
+    if let Some(c_on) = ctx_nax() {
+        contexts.push(("nax=on", c_on));
+    }
+    let cfg = m.config();
+    let Mixer::Attn(cw) = &m.layer(il).mixer else {
+        panic!("layer {il} is not attention");
+    };
+    let ResMixer::Attn(gw) = &w.layers[il].mixer else {
+        panic!("layer {il} is not attention");
+    };
+    let rope = Rope::from_config(cfg, None);
+    let rope_args = RopeArgs::from_rope(&rope);
+    let r = build_attn_chunk_ref(m, cw, il, pos0, t);
+    for (mode, c) in &contexts {
+        verify_attn_chunk_ctx(c, mode, cfg, gw, &rope_args, &r, il, pos0, t);
+    }
+}
+
+#[test]
+fn attention_chunk_matches_the_cpu() {
+    for il in [3usize, 39] {
+        check_attn_chunk(il, 0, 128);
+        check_attn_chunk(il, 1920, 256);
+    }
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn attention_chunk_4096() {
+    for il in [3usize, 39] {
+        check_attn_chunk(il, 4096, 2048);
+    }
+}

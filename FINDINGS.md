@@ -4705,3 +4705,8 @@ rounding (~`2e-4` to `1.8e-3` relative on `K = 2048..8192`), matching the C's
 where its F16 `down`/`up` projections switch to `mul_mm_f16`. Also confirmed
 against `ds4_metal.m` (~21106, ~22011): both F16 (`T in 2..=8` when not taken
 by `dense_mm`) and F32 (`T in 2..=8`) dispatch `mul_mv_ext`, not `mul_mv_*_4`.
+Similarly, `attn_mm` / `attn_mm_nax` (`T > 8`, Apple Metal) rounds queries to
+`half` and is checked in the C at `4e-3` (`tests/test_qwen4_kernels.c` ~931,
+whereas `5e-4` at line ~1344 is for scalar `attn_decode` at `T <= 8`); on
+`L3`/`L39` chunks `[0, 128)` and `[1920, 2176)` worst `out` ratios are `0.12`
+to `0.36` of `4e-3`.

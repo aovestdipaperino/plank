@@ -3,7 +3,8 @@
 
 //! Qwen4 gated GQA attention with the QSA block indexer on Metal: ports
 //! `qwen4_graph_attention` (`ds4.c` ~59700), `qwen4_graph_attention_tail`
-//! (~59642), and `qwen4_graph_attention_core` (~59591) for T = 1 and T = 2.
+//! (~59642), and `qwen4_graph_attention_core` (~59591) for any `t` up to
+//! `cap_tokens`.
 
 use super::args::{
     AttnDecodeArgs, AttnPrepArgs, IdxBlockKeyArgs, IdxExpandArgs, IdxScoreArgs, IdxSelectArgs,
@@ -49,20 +50,24 @@ impl RopeArgs {
     }
 }
 
-/// `qwen4_graph_attention` (`ds4.c` ~59700) at T <= 2:
-/// 1. `q` gemv into `s.qg`, and fused `multi_gemv` of `k`, `v`, `idx_q`, `idx_k`.
+/// `qwen4_graph_attention` (`ds4.c` ~59700) for any `t` in `1..=scratch.cap_tokens`:
+/// 1. `q` gemv into `s.qg`, and at `t <= 2` fused `multi_gemv` of `k`, `v`,
+///    `idx_q`, `idx_k` (four separate `dense::gemv` calls at `t > 2`).
 /// 2. `attn_prep` (`ds4_metal.m` ~49141): writes normed/roped `q`, `gate`,
 ///    `iqn`, and appends f16 K/V and f32 raw indexer key to `c` at `pos0..`.
 /// 3. `idx_block_key` (~49189) for every block of 4 completed in this call.
 /// 4. Dense rows (below `sparse_pos = (k_blocks + 1) * 4 - 1`) through
-///    `attn_decode` (~49308) with `attn_part` splits; sparse rows through
-///    `idx_score` (~49212, `_vec` on M5), `idx_select` (~49249, `_pre` when
-///    `n_blocks > 8 * top_k` on M5), `idx_expand` (~49280), `attn_decode`.
+///    `attn_decode` (~49308, `attn_mm`/`attn_mm_nax` when `t > 2` and
+///    `n_dense > 8`, `attn_decode_npt8` with splits only when `t <= 2`);
+///    sparse rows through `idx_score` (`idx_score_mm`/`_nax` when
+///    `n_sparse > 2`, `_vec` on M5 otherwise), `idx_select` (`_pre` only when
+///    `n_sparse <= 2` and `n_blocks > 8 * top_k` on M5), `idx_expand`, and
+///    `attn_decode` (`attn_mm`/`_nax` when `n_sparse > 8`).
 /// 5. `attn_output` gemv into `s.blk`.
 ///
 /// # Errors
-/// `t` outside `1..=2` or above `s.cap_tokens`, `pos0 + t > c.ctx_cap()`,
-/// undersized `pos3`, or a Metal failure.
+/// `t == 0`, `t > s.cap_tokens`, `pos0 + t > c.ctx_cap()`, undersized `pos3`,
+/// or a Metal failure.
 #[expect(clippy::too_many_arguments, reason = "the planned interface")]
 pub fn step(
     batch: &mut Batch<'_>,
@@ -74,9 +79,10 @@ pub fn step(
     pos0: usize,
     t: usize,
 ) -> Result<()> {
-    if t == 0 || t > 2 || t > scratch.cap_tokens {
+    if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
-            "qwen4::attn::step only supports T in 1..=2 within cap_tokens (got {t})"
+            "qwen4::attn::step requires T in 1..={} (got {t})",
+            scratch.cap_tokens
         )));
     }
     let cap = cache.ctx_cap();
@@ -87,17 +93,24 @@ pub fn step(
     }
 
     dense::gemv(batch, scratch.qg.all(), &w.q, scratch.mixed.all(), t)?;
-    dense::multi_gemv(
-        batch,
-        scratch.mixed.all(),
-        t,
-        &[
-            (scratch.kp.all(), &w.k),
-            (scratch.vp.all(), &w.v),
-            (scratch.iq.all(), &w.idx_q),
-            (scratch.ik.all(), &w.idx_k),
-        ],
-    )?;
+    if t <= 2 {
+        dense::multi_gemv(
+            batch,
+            scratch.mixed.all(),
+            t,
+            &[
+                (scratch.kp.all(), &w.k),
+                (scratch.vp.all(), &w.v),
+                (scratch.iq.all(), &w.idx_q),
+                (scratch.ik.all(), &w.idx_k),
+            ],
+        )?;
+    } else {
+        dense::gemv(batch, scratch.kp.all(), &w.k, scratch.mixed.all(), t)?;
+        dense::gemv(batch, scratch.vp.all(), &w.v, scratch.mixed.all(), t)?;
+        dense::gemv(batch, scratch.iq.all(), &w.idx_q, scratch.mixed.all(), t)?;
+        dense::gemv(batch, scratch.ik.all(), &w.idx_k, scratch.mixed.all(), t)?;
+    }
 
     attn_prep(batch, scratch, w, cache, pos3, rope, pos0, t)?;
 
@@ -214,7 +227,7 @@ fn idx_block_key(
     )
 }
 
-/// `qwen4_graph_attention_core` (`ds4.c` ~59591) for T <= 2.
+/// `qwen4_graph_attention_core` (`ds4.c` ~59591) for any `t`.
 fn attention_core(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
@@ -231,6 +244,7 @@ fn attention_core(
     } else {
         sparse_pos.saturating_sub(pos0)
     };
+    let use_splits = t <= 2;
     if n_dense > 0 {
         attn_decode(
             batch,
@@ -241,6 +255,7 @@ fn attention_core(
             scratch.sel_tokens.all(),
             scratch.n_sel.all(),
             scratch.attn_part.all(),
+            use_splits,
             n_dense,
             pos0,
             false,
@@ -270,6 +285,7 @@ fn attention_core(
         scratch.sel_tokens.all(),
         scratch.n_sel.all(),
         scratch.attn_part.all(),
+        use_splits,
         n_sparse,
         sp0,
         true,
@@ -278,7 +294,9 @@ fn attention_core(
     )
 }
 
-/// `ds4_gpu_qwen4_idx_score_tensor` (`ds4_metal.m` ~49212) for T <= 2.
+/// `ds4_gpu_qwen4_idx_score_tensor` (`ds4_metal.m` ~49212): `idx_score_mm`
+/// (or `_nax` on M5 with Metal 4 tensor API) at `n_tokens > 2`, `_vec` on M5
+/// at `n_tokens <= 2`, scalar otherwise.
 fn idx_score(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
@@ -302,8 +320,29 @@ fn idx_score(
         pad0: 0,
         pad1: 0,
     };
+    let ctx = batch.context();
+    if n_tokens > 2 {
+        let kernel = if ctx.tensor_api() && ctx.is_m5() {
+            "kernel_qwen4_idx_score_mm_nax"
+        } else {
+            "kernel_qwen4_idx_score_mm"
+        };
+        return batch.dispatch(
+            kernel,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, iqn)
+                .buf(2, cache.block_k.all())
+                .buf(3, scratch.score.all()),
+            Grid::Groups(
+                [n_blocks.div_ceil(64), n_tokens.div_ceil(16), 1],
+                [128, 1, 1],
+            ),
+        );
+    }
     let grid = Grid::Groups([n_blocks.div_ceil(128), n_tokens, 1], [128, 1, 1]);
-    if batch.context().is_m5() {
+    if ctx.is_m5() {
         batch.dispatch(
             "kernel_qwen4_idx_score_vec",
             0,
@@ -329,7 +368,9 @@ fn idx_score(
     }
 }
 
-/// `ds4_gpu_qwen4_idx_select_tensor` (`ds4_metal.m` ~49249) for T <= 2.
+/// `ds4_gpu_qwen4_idx_select_tensor` (`ds4_metal.m` ~49249): `_pre` only when
+/// `n_tokens <= 2`, `n_blocks > 8 * top_k`, and M5 (where `idx_score_vec`
+/// populates `tile_max`).
 fn idx_select(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
@@ -346,7 +387,7 @@ fn idx_select(
         pad0: 0,
     };
     let grid = Grid::Groups([n_tokens, 1, 1], [1024, 1, 1]);
-    let pre = batch.context().is_m5() && n_blocks > 8 * top_k;
+    let pre = n_tokens <= 2 && batch.context().is_m5() && n_blocks > 8 * top_k;
     if pre {
         batch.dispatch(
             "kernel_qwen4_idx_select_pre",
@@ -403,8 +444,10 @@ fn idx_expand(
     )
 }
 
-/// `ds4_gpu_qwen4_attn_decode_tensor` (`ds4_metal.m` ~49308) for T <= 2,
-/// `head_dim == 256` (`npt8` + wide merge on M5, simdgroup merge elsewhere).
+/// `ds4_gpu_qwen4_attn_decode_tensor` (`ds4_metal.m` ~49308) for any
+/// `n_tokens`, `head_dim == 256`: `attn_mm` (or `attn_mm_nax` on M5 with
+/// Metal 4 tensor API) when `n_splits == 1 && n_tokens > 8`, else
+/// `attn_decode_npt8` (+ wide merge on M5 when `n_splits > 1`).
 #[expect(clippy::too_many_arguments, reason = "mirrors C host function")]
 fn attn_decode(
     batch: &mut Batch<'_>,
@@ -415,6 +458,7 @@ fn attn_decode(
     sel_tokens: View<'_>,
     n_sel: View<'_>,
     part: View<'_>,
+    use_splits: bool,
     n_tokens: usize,
     pos0: usize,
     use_sel: bool,
@@ -422,7 +466,11 @@ fn attn_decode(
     scale: f32,
 ) -> Result<()> {
     let n_keys = if use_sel { sel_stride } else { pos0 + n_tokens };
-    let n_splits = n_keys.div_ceil(SPLIT_KEYS).clamp(1, ATTN_MAX_SPLITS);
+    let n_splits = if use_splits {
+        n_keys.div_ceil(SPLIT_KEYS).clamp(1, ATTN_MAX_SPLITS)
+    } else {
+        1
+    };
     let keys_per_split = n_keys.div_ceil(n_splits);
     let args = AttnDecodeArgs {
         n_tokens: u32::try_from(n_tokens)
@@ -445,6 +493,28 @@ fn attn_decode(
         pad1: 0,
     };
     let (sel_v, n_sel_v) = if use_sel { (sel_tokens, n_sel) } else { (q, q) };
+    if n_splits == 1 && n_tokens > 8 {
+        let ctx = batch.context();
+        let kernel = if ctx.tensor_api() && ctx.is_m5() {
+            "kernel_qwen4_attn_mm_nax"
+        } else {
+            "kernel_qwen4_attn_mm"
+        };
+        return batch.dispatch(
+            kernel,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, q)
+                .buf(2, gate)
+                .buf(3, cache.k.all())
+                .buf(4, cache.v.all())
+                .buf(5, sel_v)
+                .buf(6, n_sel_v)
+                .buf(7, out),
+            Grid::Groups([N_HEAD_KV, n_tokens, 1], [128, 1, 1]),
+        );
+    }
     let part_v = if n_splits > 1 { part } else { out };
     batch.dispatch(
         "kernel_qwen4_attn_decode_npt8",
