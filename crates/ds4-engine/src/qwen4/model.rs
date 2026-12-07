@@ -540,6 +540,7 @@ impl Model {
     ///
     /// # Errors
     /// `Error::Io` when the read fails.
+    #[cfg(feature = "metal")]
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
         self.file.read_exact_at(buf, offset)?;
         Ok(())
