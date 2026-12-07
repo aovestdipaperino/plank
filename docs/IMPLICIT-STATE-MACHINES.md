@@ -33,24 +33,15 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 
 ### Agent & Turn Loop
 
-1. **Full-Screen Modal & Overlay Stack (`Agent::tui_loop`)** — [ui.rs](../src/ui.rs#L14246-L14265)
-   - **State:** `arcade` + `arcade_last`, `wasm_frame: Option<OpenFrame>` + `wasm_frame_last`, `config_form: Option<ConfigForm>`, `kv_pane: Option<KvPane>`, `resume_pane: Option<ResumePane>`.
-   - **Problem:** Multiple full-screen modals can be open simultaneously; `arcade_hover_reporting(true/false)` is synced manually across 10+ sites; every background gate (`14520`, `14697`, `14732`) repeats a 5-way `&&` chain.
-   - **Suggested enum:** `enum ModalOverlay { None, Arcade { last_tick: Instant }, WasmFrame { frame: OpenFrame, last_tick: Instant, screensaver: bool }, Config(ConfigForm), KvCache(KvPane), Resume(ResumePane) }`.
+1. ~~**Full-Screen Modal & Overlay Stack (`Agent::tui_loop`)**~~ — *done (Phase 4: `ModalOverlay` enum in [ui.rs](../src/ui.rs))*.
 
 2. ~~**Memory-Pressure Hysteresis & "Phantom Yield" (`Hysteresis` + `YieldPolicy`)**~~ — *done (Phase 2: `PressurePhase` + `commit_yield` in [mempressure.rs](../src/mempressure.rs), removing `yield_is_phantom` / `note_yield_declined` from [ui.rs](../src/ui.rs))*.
 
-3. **Worker Mode & Stop/Quit Signaling (`TurnShared` + `QUIT_REQUESTED`)** — [worker.rs](../src/worker.rs#L397-L466), [ui.rs](../src/ui.rs#L21343-L21348)
-   - **State:** `memory_pass: AtomicBool`, `background_pass: AtomicBool`, `idle_status: Mutex<String>`, `interrupt: AtomicBool`, `preempt: AtomicBool`, `shared.quit_requested: AtomicBool`, global `QUIT_REQUESTED: AtomicBool`, plus coupled `repro: Mutex<Option<ReproBase>>` & `live_pass: Mutex<String>`.
-   - **Problem:** `memory_pass` and `background_pass` are toggled in lockstep; two disjoint `quit_requested` flags share the same name; mutually exclusive stop reasons are 4 separate booleans.
-   - **Suggested enum:** `enum WorkerMode { MainTurn, QuietPass { idle_status: String } }`, `enum StopReason { None, Interrupt, PreemptBtw, Quit }`, and `Option<ActiveRepro { base, live_pass }>`.
+3. ~~**Worker Mode & Stop/Quit Signaling (`TurnShared` + `QUIT_REQUESTED`)**~~ — *done (Phase 4: `WorkerMode`, `ActiveRepro`, and `quiet_quit` in [worker.rs](../src/worker.rs) / [ui.rs](../src/ui.rs))*.
 
 4. ~~**`/btw` Side-Panel Lifecycle (`busy_ui_loop`)**~~ — *done (Phase 1: `BtwPanel` enum in [ui.rs](../src/ui.rs))*.
 
-5. **String-Title-Dispatched `ReportPanel` & Modal Exit Confirmation** — [ui.rs](../src/ui.rs#L21352-L21357), [ui.rs](../src/ui.rs#L22094-L22120)
-   - **State:** `report: Option<ReportPanel>`, `bang_panel: Option<String>`, dispatched by matching `panel.title()` against 6 string constants (`EXIT_CONFIRM_TITLE`, `TOKS_REPORT_TITLE`, etc.).
-   - **Problem:** Multiplexes static panels, live-refreshing panels, carry-over `!!` output, and a modal `[y/N]` exit confirmation dialog via string equality.
-   - **Suggested enum:** `enum ActiveReport { None, Static(ReportPanel), LiveToks(ReportPanel), LiveContext(ReportPanel), LiveTasks(ReportPanel), LiveJobs(ReportPanel), BangOutput(ReportPanel), ExitConfirm }`.
+5. ~~**String-Title-Dispatched `ReportPanel` & Modal Exit Confirmation**~~ — *done (Phase 4: `ActiveReport` enum in [ui.rs](../src/ui.rs))*.
 
 ### TUI, Panes, Status & Buddy
 
@@ -96,11 +87,11 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | :---: | :--- | :--- | :--- | :--- |
 | 20 | [ui.rs](../src/ui.rs#L13469-L13496) | `TurnOutput`: `interrupted`, `preempted`, `ended_in_think`, `cut_by_window`, `calls`, `error` | Priority-cascaded pass outcome; illegal overlaps require ordering guards | `enum PassOutcome { Preempted, CutToolCall, Interrupted, Failed, ToolCalls, FinalReply }` |
 | 21 | [memextract.rs](../src/memextract.rs#L118-L155) | `ExtractState`: `running`, `processing`, `eligible`, `wrote_this_turn` | `Idle \| SpanOpen \| Generating`; `reset_to()` forgets `processing`/`wrote_this_turn` | `enum ExtractPhase { Idle { eligible, wrote_this_turn }, SpanOpen, Generating }` |
-| 22 | [ui.rs](../src/ui.rs#L3060-L3122) | `GpuYield`: `reopen`, `pending`, `log`, `cycles_this_turn` + `UnloadedEngine` placeholder | `Disabled \| Loaded \| PendingReopen` split across `GpuYield` and engine slots | `enum GpuYield { Disabled, Armed { .., state: Loaded \| PendingReopen { snapshot } } }` |
-| 23 | [ui.rs](../src/ui.rs#L2675-L2919) | `Agent`: `sidechain_depth` + `fork_kv` + `fork_points`; `alt_engine_depth` + `parked_engines` | Parallel stacks + duplicated depth counters guarded only by `debug_assert_eq!` | `fork_stack: Vec<ForkFrame>` and derive alt depth from `parked_engines.len()` |
-| 24 | [ui.rs](../src/ui.rs#L16440-L16750) | `tui_turn_inner`: `run_main`, `carry_btw`; `Agent::goal` + `Session::goal` | `Main \| DrainBtw` (`false` + empty illegal); dual goal state can drift | `enum TurnIteration { Main, DrainBtw(Vec<String>) }`; unified `GoalSession` |
-| 25 | [ui.rs](../src/ui.rs#L14343-L14347), [ui.rs](../src/ui.rs#L21563-L21603) | `interrupt_at: Option<Instant>` + `shared.interrupt`; `input_drag: bool` + `selection: DragSelect` | Escalation clock synced at 4 sites; mutually exclusive mouse drag targets | `enum InterruptEscalation { Idle, Pending { since } }`; `enum ActiveDrag { None, Input, Output(DragSelect) }` |
-| 26 | [ui.rs](../src/ui.rs#L2833-L2839) | `Agent`: `remote: Option<Arc<RemoteState>>`, `remote_server: Option<RemoteServer>` | Always both `Some` or both `None` | `remote: Option<ActiveRemote { state, server }>` |
+| 22 | ~~[ui.rs](../src/ui.rs)~~ | ~~`GpuYield`~~ | *done (Phase 4: `GpuYield { Disabled, Armed(ArmedGpuYield) }` + `GpuYieldState`)* | — |
+| 23 | ~~[ui.rs](../src/ui.rs)~~ | ~~`Agent`: `fork_kv` + `fork_points`~~ | *done (Phase 4: `fork_stack: Vec<ForkFrame>`)* | — |
+| 24 | ~~[ui.rs](../src/ui.rs)~~ | ~~`tui_turn_inner`: `run_main`, `carry_btw`~~ | *done (Phase 4: `TurnIteration`)* | — |
+| 25 | ~~[ui.rs](../src/ui.rs)~~ | ~~`interrupt_at`; `input_drag` + `selection`~~ | *done (Phase 4: `InterruptEscalation` + `ActiveDrag`)* | — |
+| 26 | ~~[ui.rs](../src/ui.rs)~~ | ~~`Agent`: `remote` + `remote_server`~~ | *done (Phase 4: unified `remote: Option<RemoteServer>`)* | — |
 | 27 | ~~[tui.rs](../src/tui.rs#L400-L484)~~ | ~~`AgentRun` & `LiveTokens`~~ | *done (Phase 3: `RunStatus` & `LiveTokens`)* | — |
 | 28 | ~~[tui.rs](../src/tui.rs#L1098-L1147)~~ | ~~`OutputLog` markdown stream~~ | *done (Phase 3: `MdStream`)* | — |
 | 29 | [arcade.rs](../src/arcade.rs#L915-L939) | `Arcade`: `open: Option<Game>`, `open_slot`, `screensaver`, `translucent` | `Closed \| Game { game, slot, translucent } \| Screensaver(Rain)` | `enum ActiveScreen { Closed, Game { .. }, Screensaver(Rain) }` |

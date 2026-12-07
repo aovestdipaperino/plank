@@ -216,6 +216,144 @@ fn remote_capture(remote: Option<&Mutex<UiRemote>>, frame: &mut ratatui::Frame) 
 /// the terminal shows the frame from *before* the prompt's lines were pushed
 /// into `log` — the screen looks frozen, and the user's next keystroke is
 /// silently consumed as the answer.
+/// Which surface currently owns a mouse drag gesture in a TUI event loop.
+/// Keeps prompt-line dragging and output-pane text selection mutually
+/// exclusive so a gesture can never span both surfaces.
+#[derive(Default)]
+enum ActiveDrag {
+    #[default]
+    None,
+    /// Dragging inside the prompt line editor.
+    Input,
+    /// Selecting (or highlighting after release) text inside the output pane.
+    Output(tui::DragSelect),
+}
+
+impl ActiveDrag {
+    fn current(&self) -> Option<tui::ContentSelection> {
+        match self {
+            Self::Output(sel) => sel.current(),
+            Self::None | Self::Input => None,
+        }
+    }
+
+    fn is_input(&self) -> bool {
+        matches!(self, Self::Input)
+    }
+
+    fn cancel(&mut self) {
+        *self = Self::None;
+    }
+
+    fn start_input(&mut self) {
+        *self = Self::Input;
+    }
+
+    fn press(&mut self, top: usize, col: u16, row: u16) {
+        let mut sel = tui::DragSelect::default();
+        sel.press(top, col, row);
+        *self = Self::Output(sel);
+    }
+
+    fn drag(&mut self, top: usize, col: u16, row: u16) {
+        if let Self::Output(sel) = self {
+            sel.drag(top, col, row);
+        }
+    }
+
+    fn release(&mut self) -> tui::Release {
+        match self {
+            Self::Output(sel) => sel.release(),
+            Self::None | Self::Input => tui::Release::None,
+        }
+    }
+}
+
+/// What the next iteration of [`Agent::tui_turn_inner`] runs.
+enum TurnIteration {
+    /// Run a main turn (carrying any queued `/btw` questions into the worker).
+    Main(Vec<String>),
+    /// Drain `/btw` questions that arrived after the worker's final boundary.
+    DrainBtw(Vec<String>),
+}
+
+/// Mutually exclusive full-screen modal overlay in the idle TUI loop.
+/// `Arcade` stays separate because it can also open mid-turn and persist
+/// across turns; [`ModalOverlay::is_open_with`] combines both when gating
+/// background work (screensaver, job wakes, memory pass, suggestions).
+#[derive(Default)]
+enum ModalOverlay {
+    #[default]
+    None,
+    WasmFrame {
+        frame: Box<crate::wasmreg::OpenFrame>,
+        last_tick: Instant,
+    },
+    Config(Box<crate::configform::ConfigForm>),
+    KvCache(Box<crate::kvpane::KvPane>),
+    Resume(Box<crate::resumepane::ResumePane>),
+}
+
+impl ModalOverlay {
+    fn is_open(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn is_open_with(&self, arcade: &crate::arcade::Arcade) -> bool {
+        self.is_open() || arcade.is_open()
+    }
+
+    fn wasm_frame(&self) -> Option<&crate::wasmreg::OpenFrame> {
+        match self {
+            Self::WasmFrame { frame, .. } => Some(frame),
+            _ => None,
+        }
+    }
+
+    fn is_wasm_screensaver(&self) -> bool {
+        self.wasm_frame().is_some_and(|f| f.screensaver)
+    }
+
+    fn open_wasm_frame(&mut self, frame: crate::wasmreg::OpenFrame) {
+        *self = Self::WasmFrame {
+            frame: Box::new(frame),
+            last_tick: Instant::now(),
+        };
+    }
+
+    fn open_config(&mut self, form: crate::configform::ConfigForm) {
+        *self = Self::Config(Box::new(form));
+    }
+
+    fn open_kv_cache(&mut self, pane: crate::kvpane::KvPane) {
+        *self = Self::KvCache(Box::new(pane));
+    }
+
+    fn open_resume(&mut self, pane: crate::resumepane::ResumePane) {
+        *self = Self::Resume(Box::new(pane));
+    }
+
+    fn clear(&mut self) {
+        *self = Self::None;
+    }
+
+    fn draw_with_arcade(&self, f: &mut ratatui::Frame, arcade: &crate::arcade::Arcade) {
+        match self {
+            Self::Config(form) => tui::draw_config(f, form),
+            Self::KvCache(pane) => tui::draw_kvcache(f, pane),
+            Self::Resume(pane) => tui::draw_resume(f, pane),
+            Self::None | Self::WasmFrame { .. } => {}
+        }
+        // Drawn after config/kv/resume: the arcade covers the whole frame.
+        if arcade.is_open() {
+            tui::draw_arcade(f, arcade);
+        }
+        if let Self::WasmFrame { frame, .. } = self {
+            tui::draw_wasm_frame(f, frame);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repaint_idle(
     terminal: &mut ratatui::DefaultTerminal,
@@ -223,16 +361,13 @@ fn repaint_idle(
     view: &mut tui::OutputView,
     sub_pane: &mut tui::SubPane,
     btw_panel: &mut BtwPanel,
-    report: &mut Option<tui::ReportPanel>,
+    report: &mut ActiveReport,
     input: &TuiInput,
     idle_status: &str,
     selection: Option<tui::ContentSelection>,
     task_view: &tui::TaskView,
-    config_form: Option<&crate::configform::ConfigForm>,
-    kv_pane: Option<&crate::kvpane::KvPane>,
-    resume_pane: Option<&crate::resumepane::ResumePane>,
+    modal: &ModalOverlay,
     arcade: &crate::arcade::Arcade,
-    wasm_frame: Option<&crate::wasmreg::OpenFrame>,
     rem: Option<&Mutex<UiRemote>>,
 ) -> Result<ratatui::buffer::Buffer, String> {
     // First thing on the frame: a row that has outlived its linger window is
@@ -298,25 +433,10 @@ fn repaint_idle(
             if let Some(p) = &input.popup {
                 tui::draw_popup(f, input.buf.text(), p, roster_rows);
             }
-            if let Some(panel) = report.as_mut() {
+            if let Some(panel) = report.panel_mut() {
                 tui::draw_report(f, Some(input.buf.text()), panel, roster_rows);
             }
-            if let Some(form) = config_form {
-                tui::draw_config(f, form);
-            }
-            if let Some(pane) = kv_pane {
-                tui::draw_kvcache(f, pane);
-            }
-            if let Some(pane) = resume_pane {
-                tui::draw_resume(f, pane);
-            }
-            // Drawn last: the arcade covers the whole frame.
-            if arcade.is_open() {
-                tui::draw_arcade(f, arcade);
-            }
-            if let Some(open) = wasm_frame {
-                tui::draw_wasm_frame(f, open);
-            }
+            modal.draw_with_arcade(f, arcade);
             remote_capture(rem, f);
         })
         .map_err(|e| e.to_string())?;
@@ -347,16 +467,13 @@ fn confirm_quit_idle(
     view: &mut tui::OutputView,
     sub_pane: &mut tui::SubPane,
     btw_panel: &mut BtwPanel,
-    report: &mut Option<tui::ReportPanel>,
+    report: &mut ActiveReport,
     input: &TuiInput,
     idle_status: &str,
     selection: Option<tui::ContentSelection>,
     task_view: &tui::TaskView,
-    config_form: Option<&crate::configform::ConfigForm>,
-    kv_pane: Option<&crate::kvpane::KvPane>,
-    resume_pane: Option<&crate::resumepane::ResumePane>,
+    modal: &ModalOverlay,
     arcade: &crate::arcade::Arcade,
-    wasm_frame: Option<&crate::wasmreg::OpenFrame>,
     rem: Option<&Mutex<UiRemote>>,
 ) -> Result<bool, String> {
     let Some(warning) = crate::downloader::quit_warning() else {
@@ -374,11 +491,8 @@ fn confirm_quit_idle(
         idle_status,
         selection,
         task_view,
-        config_form,
-        kv_pane,
-        resume_pane,
+        modal,
         arcade,
-        wasm_frame,
         rem,
     )?;
     await_yes_default()
@@ -2820,18 +2934,11 @@ struct Agent<'a> {
     /// session starts with no pointer rather than one aimed at a file the
     /// previous run happened to edit.
     last_edited: Option<std::path::PathBuf>,
-    /// Live remote-control bridge (issue #25): the shared [`BroadcastBus`] that
-    /// this agent's turn output mirrors into, plus the shared [`TurnShared`] that
-    /// remote `prompt`/`btw`/`interrupt` frames drive. `None` until `/rc` (or
-    /// `/remote-control`) starts a server, in which case the turn loops behave
-    /// exactly as before.
-    remote: Option<Arc<RemoteState>>,
-    /// The remote-control listener backing [`Agent::remote`], owned here so
-    /// `/remote-control` can start and stop it mid-session. `Drop` on the
-    /// `RemoteServer` joins the accept thread, so dropping the agent tears the
-    /// listener down. `None` whenever `remote` is `None`; the two are installed
-    /// and cleared together.
-    remote_server: Option<crate::remote::RemoteServer>,
+    /// Live remote-control server and its shared [`RemoteState`] (issue #25):
+    /// `None` until `/rc` (or `/remote-control`) starts a server, in which case
+    /// the turn loops behave exactly as before. `Drop` on `RemoteServer` joins
+    /// the accept thread, so dropping the agent tears the listener down.
+    remote: Option<crate::remote::RemoteServer>,
     /// TUI remote-control state (`--ui-remote`). `None` (the default) means
     /// no listener thread, no injected keys and no draw-time recording.
     ui_remote: Option<Arc<Mutex<UiRemote>>>,
@@ -2864,12 +2971,13 @@ struct Agent<'a> {
     /// where the restore no-ops. The innermost entry doubles as the
     /// sidechain's rescue checkpoint (`rescue_prefix_before_rebuild`, tier 1),
     /// peeked without popping.
-    fork_kv: Vec<Option<crate::kvcache::KVCache>>,
-    /// Transcript index of each open sub-agent fork, innermost last, parallel
-    /// to `fork_kv`. The console backfill needs the boundary: the parent window
-    /// gets the slice before the outermost fork, the live sub-agent's window
-    /// the slice after the innermost one.
-    fork_points: Vec<usize>,
+    /// Open sub-agent forks, innermost last: each frame pairs the parent KV
+    /// snapshot (when the engine supports non-exact KV snapshots) with the
+    /// transcript index where the fork began, so both always push, pop, and
+    /// clear together. The innermost `Some(kv)` doubles as the sidechain's
+    /// rescue checkpoint (`rescue_prefix_before_rebuild`, tier 1), peeked
+    /// without popping.
+    fork_stack: Vec<ForkFrame>,
     /// Transcript length up to which the parent console window has already
     /// received the assistant stream, live or by backfill. Only messages past
     /// this mark are replayed to a window that connects late, so a
@@ -3077,7 +3185,11 @@ impl<'a, R: CycleRerun<'a>> crate::gpuyield::CycleHost for AgentCycle<'_, 'a, R>
         // and the instance lock (`ds4_engine_close`). Its teardown log would
         // land on the front end's screen, so it goes to this cycle's log,
         // started afresh here.
-        let log = self.agent.gpu_yield.log.clone();
+        let log = self
+            .agent
+            .gpu_yield
+            .log_path()
+            .map(std::path::Path::to_path_buf);
         if let Some(path) = &log {
             let _ = std::fs::remove_file(path);
         }
@@ -3110,7 +3222,7 @@ impl<'a, R: CycleRerun<'a>> crate::gpuyield::CycleHost for AgentCycle<'_, 'a, R>
         let reason = gpu_unloaded_reason(error);
         self.rerun.notice(self.agent, &reason);
         let _ = self.agent.gpu_placeholder(&self.slot, reason);
-        self.agent.gpu_yield.pending = Some(PendingReopen { snapshot });
+        self.agent.gpu_yield.park(snapshot);
     }
 }
 
@@ -3156,23 +3268,37 @@ impl Drop for PendingReopen {
     }
 }
 
-/// The agent's half of the GPU-yield cycle (`gpuyield`).
-#[derive(Default)]
-struct GpuYield {
-    /// Reopens the local model with its startup parameters. `None` when no
-    /// local model was loaded, which disarms the cycle entirely.
-    reopen: Option<crate::gpuyield::ReopenFn>,
-    /// A reopen that failed, retried at the next turn start into whichever
-    /// slot then holds the placeholder.
-    pending: Option<PendingReopen>,
+/// Lifecycle state of an armed [`GpuYield`].
+enum GpuYieldState {
+    Loaded,
+    PendingReopen(PendingReopen),
+}
+
+/// The armed half of [`GpuYield`]: holds the reopen factory, stderr log path,
+/// per-turn cycle counter, and whether the model is resident or parked.
+struct ArmedGpuYield {
+    /// Reopens the local model with its startup parameters.
+    reopen: crate::gpuyield::ReopenFn,
+    /// Resident vs parked awaiting reopen.
+    state: GpuYieldState,
     /// Where snapshots are written; the system temp directory when `None`.
     snapshot_dir: Option<std::path::PathBuf>,
-    /// Where the C engine's stderr goes during a teardown and reload
+    /// Where engine stderr goes during a teardown and reload
     /// (`~/.plank/gpu-yield.log`); discarded when `None`.
     log: Option<std::path::PathBuf>,
     /// Cycles run since the current top-level turn started, capped at
     /// [`GPU_YIELD_CYCLES_PER_TURN`].
     cycles_this_turn: u8,
+}
+
+/// The agent's half of the GPU-yield cycle (`gpuyield`).
+#[derive(Default)]
+enum GpuYield {
+    /// No local model was loaded (or no reopen factory was supplied).
+    #[default]
+    Disabled,
+    /// Armed with a reopen factory for the local model.
+    Armed(ArmedGpuYield),
 }
 
 /// Most GPU-yield cycles one turn may run. Each costs a full model reload, so
@@ -3182,18 +3308,100 @@ const GPU_YIELD_CYCLES_PER_TURN: u8 = 2;
 
 impl GpuYield {
     fn new(reopen: Option<crate::gpuyield::ReopenFn>) -> Self {
-        let log = reopen
-            .is_some()
-            .then(|| crate::home::plank_home().join("gpu-yield.log"));
-        Self {
-            reopen,
-            log,
-            ..Self::default()
+        match reopen {
+            Some(reopen) => Self::Armed(ArmedGpuYield {
+                reopen,
+                state: GpuYieldState::Loaded,
+                snapshot_dir: None,
+                log: Some(crate::home::plank_home().join("gpu-yield.log")),
+                cycles_this_turn: 0,
+            }),
+            None => Self::Disabled,
         }
     }
 
+    fn is_armed_and_loaded(&self) -> bool {
+        matches!(
+            self,
+            Self::Armed(ArmedGpuYield {
+                state: GpuYieldState::Loaded,
+                ..
+            })
+        )
+    }
+
+    fn is_pending(&self) -> bool {
+        matches!(
+            self,
+            Self::Armed(ArmedGpuYield {
+                state: GpuYieldState::PendingReopen(_),
+                ..
+            })
+        )
+    }
+
     fn snapshot_dir(&self) -> std::path::PathBuf {
-        self.snapshot_dir.clone().unwrap_or_else(std::env::temp_dir)
+        match self {
+            Self::Armed(a) => a.snapshot_dir.clone().unwrap_or_else(std::env::temp_dir),
+            Self::Disabled => std::env::temp_dir(),
+        }
+    }
+
+    fn log_path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Armed(a) => a.log.as_deref(),
+            Self::Disabled => None,
+        }
+    }
+
+    fn cycles_this_turn(&self) -> u8 {
+        match self {
+            Self::Armed(a) => a.cycles_this_turn,
+            Self::Disabled => 0,
+        }
+    }
+
+    fn note_cycle(&mut self) {
+        if let Self::Armed(a) = self {
+            a.cycles_this_turn += 1;
+        }
+    }
+
+    fn reset_turn_cycles(&mut self) {
+        if let Self::Armed(a) = self {
+            a.cycles_this_turn = 0;
+        }
+    }
+
+    fn park(&mut self, snapshot: Option<crate::gpuyield::Snapshot>) {
+        if let Self::Armed(a) = self {
+            a.state = GpuYieldState::PendingReopen(PendingReopen { snapshot });
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        if let Self::Armed(a) = self {
+            a.state = GpuYieldState::Loaded;
+        }
+    }
+
+    fn take_pending_snapshot(&mut self) -> Option<crate::gpuyield::Snapshot> {
+        let Self::Armed(a) = self else {
+            return None;
+        };
+        match std::mem::replace(&mut a.state, GpuYieldState::Loaded) {
+            GpuYieldState::PendingReopen(mut p) => p.snapshot.take(),
+            GpuYieldState::Loaded => None,
+        }
+    }
+
+    fn reopen_and_log(
+        &mut self,
+    ) -> Result<(&mut crate::gpuyield::ReopenFn, Option<&std::path::Path>), String> {
+        match self {
+            Self::Armed(a) => Ok((&mut a.reopen, a.log.as_deref())),
+            Self::Disabled => Err("no way to reopen the model".to_owned()),
+        }
     }
 }
 
@@ -4474,7 +4682,7 @@ impl Agent<'_> {
             Some(_) if crate::tools::bash::backgrounds_itself(command) => {
                 Err(SUSPEND_IGNORED_BACKGROUND.to_owned())
             }
-            Some(_) if self.gpu_yield.cycles_this_turn >= GPU_YIELD_CYCLES_PER_TURN => {
+            Some(_) if self.gpu_yield.cycles_this_turn() >= GPU_YIELD_CYCLES_PER_TURN => {
                 Err(format!(
                     "suspend_model ignored: limit of {GPU_YIELD_CYCLES_PER_TURN} per turn reached"
                 ))
@@ -4492,7 +4700,7 @@ impl Agent<'_> {
                 return out;
             }
         };
-        self.gpu_yield.cycles_this_turn += 1;
+        self.gpu_yield.note_cycle();
         let mut host = AgentCycle {
             agent: self,
             slot,
@@ -4525,7 +4733,7 @@ impl Agent<'_> {
         let Some(slot) = self.gpu_slot() else {
             return first;
         };
-        if self.gpu_yield.cycles_this_turn >= GPU_YIELD_CYCLES_PER_TURN {
+        if self.gpu_yield.cycles_this_turn() >= GPU_YIELD_CYCLES_PER_TURN {
             return with_note_line(
                 first,
                 &format!(
@@ -4533,7 +4741,7 @@ impl Agent<'_> {
                 ),
             );
         }
-        self.gpu_yield.cycles_this_turn += 1;
+        self.gpu_yield.note_cycle();
         let command = call.arg_value("command").unwrap_or("").to_owned();
         let mut host = AgentCycle {
             agent: self,
@@ -4605,8 +4813,7 @@ impl Agent<'_> {
     /// some reachable engine can release. Only one ds4 model can be open per
     /// process, so there is at most one.
     fn gpu_slot(&self) -> Option<EngineSlot> {
-        self.gpu_yield.reopen.as_ref()?;
-        if self.gpu_yield.pending.is_some() {
+        if !self.gpu_yield.is_armed_and_loaded() {
             return None;
         }
         if self.engine.can_release_gpu() {
@@ -4656,7 +4863,8 @@ impl Agent<'_> {
             .flat_map(|p| p.transcript.iter().cloned())
             .chain(self.session.transcript.iter().cloned())
             .collect();
-        if let Some(&at) = self.fork_points.first() {
+        if let Some(frame) = self.fork_stack.first() {
+            let at = frame.point;
             full.truncate(at);
         }
         full
@@ -4705,16 +4913,8 @@ impl Agent<'_> {
     /// Opens the model again through the factory, configures it exactly as
     /// `new_agent` configured the original, and puts it in `slot`.
     fn gpu_reopen_into(&mut self, slot: &EngineSlot) -> Result<(), String> {
-        let reopen = self
-            .gpu_yield
-            .reopen
-            .as_mut()
-            .ok_or_else(|| "no way to reopen the model".to_owned())?;
-        let mut engine = with_engine_stderr(
-            self.gpu_yield.log.as_deref(),
-            crate::stderrline::Phase::Reload,
-            reopen,
-        )?;
+        let (reopen, log) = self.gpu_yield.reopen_and_log()?;
+        let mut engine = with_engine_stderr(log, crate::stderrline::Phase::Reload, reopen)?;
         engine.set_trusted_system_prefix(self.trusted_system_len);
         engine.set_think_mode(self.think);
         // The factory reopens on the launch direction. Before the snapshot is
@@ -4786,7 +4986,7 @@ impl Agent<'_> {
     /// per-turn cycle count starts over, and an owed reload is retried.
     fn begin_turn_gpu_yield(&mut self) {
         if self.alt_engine_depth == 0 && !self.in_sidechain() {
-            self.gpu_yield.cycles_this_turn = 0;
+            self.gpu_yield.reset_turn_cycles();
         }
         self.retry_gpu_reopen();
     }
@@ -4800,19 +5000,15 @@ impl Agent<'_> {
     /// a placeholder that is gone (replaced by an engine switch) drops the
     /// owed reload instead of loading the model into some other slot.
     fn retry_gpu_reopen(&mut self) {
-        if self.gpu_yield.pending.is_none() || self.alt_engine_depth != 0 || self.in_sidechain() {
+        if !self.gpu_yield.is_pending() || self.alt_engine_depth != 0 || self.in_sidechain() {
             return;
         }
         let Some(slot) = self.gpu_placeholder_slot() else {
             crate::engine::kv_debug(|| "gpu yield: placeholder gone; reload dropped".to_owned());
-            self.gpu_yield.pending = None;
+            self.gpu_yield.clear_pending();
             return;
         };
-        let snapshot = self
-            .gpu_yield
-            .pending
-            .take()
-            .and_then(|mut p| p.snapshot.take());
+        let snapshot = self.gpu_yield.take_pending_snapshot();
         match self.gpu_reopen_into(&slot) {
             Ok(()) => {
                 match snapshot {
@@ -4829,7 +5025,7 @@ impl Agent<'_> {
                 let reason = gpu_unloaded_reason(&e);
                 self.gpu_notice(&reason);
                 let _ = self.gpu_placeholder(&slot, reason);
-                self.gpu_yield.pending = Some(PendingReopen { snapshot });
+                self.gpu_yield.park(snapshot);
             }
         }
     }
@@ -5486,66 +5682,216 @@ struct PassDisplay {
 
 /// The footer plumbing for a quiet pass's live status: the channel and the
 /// figures a [`Status`] carries that the pass cannot read for itself.
-/// Title of the `/jobs` report panel; how the loops recognise it for the
-/// click toggle and the per-tick refresh.
+/// The report panel currently shown above the prompt, tagged by role so live
+/// refreshes, click toggles, `/exit` confirmation, `/stats` scope cycling, and
+/// `!!` hand-off across a turn boundary dispatch on the enum instead of
+/// comparing border title strings.
+#[derive(Default)]
+enum ActiveReport {
+    #[default]
+    None,
+    Static(tui::ReportPanel),
+    LiveToks(tui::ReportPanel),
+    LiveContext(tui::ReportPanel),
+    LiveTasks(tui::ReportPanel),
+    LiveJobs(tui::ReportPanel),
+    Stats {
+        scope: crate::stats::Scope,
+        panel: tui::ReportPanel,
+    },
+    BangOutput(tui::ReportPanel),
+    ExitConfirm(tui::ReportPanel),
+}
+
+impl ActiveReport {
+    fn is_open(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::None;
+    }
+
+    #[cfg(test)]
+    fn panel(&self) -> Option<&tui::ReportPanel> {
+        match self {
+            Self::None => None,
+            Self::Static(p)
+            | Self::LiveToks(p)
+            | Self::LiveContext(p)
+            | Self::LiveTasks(p)
+            | Self::LiveJobs(p)
+            | Self::Stats { panel: p, .. }
+            | Self::BangOutput(p)
+            | Self::ExitConfirm(p) => Some(p),
+        }
+    }
+
+    fn panel_mut(&mut self) -> Option<&mut tui::ReportPanel> {
+        match self {
+            Self::None => None,
+            Self::Static(p)
+            | Self::LiveToks(p)
+            | Self::LiveContext(p)
+            | Self::LiveTasks(p)
+            | Self::LiveJobs(p)
+            | Self::Stats { panel: p, .. }
+            | Self::BangOutput(p)
+            | Self::ExitConfirm(p) => Some(p),
+        }
+    }
+
+    fn is_exit_confirm(&self) -> bool {
+        matches!(self, Self::ExitConfirm(_))
+    }
+
+    fn is_jobs(&self) -> bool {
+        matches!(self, Self::LiveJobs(_))
+    }
+
+    fn stats_scope(&self) -> Option<crate::stats::Scope> {
+        match self {
+            Self::Stats { scope, .. } => Some(*scope),
+            _ => None,
+        }
+    }
+
+    fn take_bang(&mut self) -> Option<tui::ReportPanel> {
+        if matches!(self, Self::BangOutput(_)) {
+            match std::mem::take(self) {
+                Self::BangOutput(p) => Some(p),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn open_static(&mut self, title: &str, text: &str) {
+        *self = Self::Static(tui::ReportPanel::new(title, text));
+    }
+
+    fn open_toks(&mut self, text: &str) {
+        *self = Self::LiveToks(tui::ReportPanel::new(TOKS_REPORT_TITLE, text));
+    }
+
+    fn open_context(&mut self, text: &str) {
+        *self = Self::LiveContext(tui::ReportPanel::new(CONTEXT_REPORT_TITLE, text));
+    }
+
+    fn open_tasks(&mut self, text: &str) {
+        *self = Self::LiveTasks(tui::ReportPanel::new(TASKS_REPORT_TITLE, text));
+    }
+
+    fn open_jobs(&mut self, text: &str) {
+        *self = Self::LiveJobs(tui::ReportPanel::new(JOBS_REPORT_TITLE, text));
+    }
+
+    fn open_stats(&mut self, scope: crate::stats::Scope, text: &str) {
+        *self = Self::Stats {
+            scope,
+            panel: tui::ReportPanel::new(scope.title(), text),
+        };
+    }
+
+    fn open_bang(&mut self, panel: tui::ReportPanel) {
+        *self = Self::BangOutput(panel);
+    }
+
+    fn open_exit_confirm(&mut self) {
+        *self = Self::ExitConfirm(tui::ReportPanel::new(EXIT_CONFIRM_TITLE, EXIT_CONFIRM_TEXT));
+    }
+
+    fn toggle_toks(&mut self) {
+        if matches!(self, Self::LiveToks(_)) {
+            self.clear();
+        } else {
+            self.open_toks(&toks_report(true));
+        }
+    }
+
+    fn toggle_context(&mut self, render: impl FnOnce() -> String) {
+        if matches!(self, Self::LiveContext(_)) {
+            self.clear();
+        } else {
+            self.open_context(&render());
+        }
+    }
+
+    fn toggle_tasks(&mut self, report_text: &str) {
+        if matches!(self, Self::LiveTasks(_)) {
+            self.clear();
+        } else {
+            self.open_tasks(report_text);
+        }
+    }
+
+    fn toggle_jobs(&mut self, render: impl FnOnce() -> String) {
+        if matches!(self, Self::LiveJobs(_)) {
+            self.clear();
+        } else {
+            self.open_jobs(&render());
+        }
+    }
+
+    fn refresh_toks(&mut self) {
+        if let Self::LiveToks(panel) = self {
+            panel.set_text(&toks_report(true));
+        }
+    }
+
+    fn refresh_context(&mut self, render: impl FnOnce() -> String) {
+        if let Self::LiveContext(panel) = self {
+            panel.set_text(&render());
+        }
+    }
+
+    fn refresh_tasks(&mut self, report_text: &str) {
+        if let Self::LiveTasks(panel) = self {
+            panel.set_text(report_text);
+        }
+    }
+
+    /// Replaces an open `/jobs` panel's text with `text`, or closes the panel
+    /// when the table it was showing has just emptied. A panel left open past
+    /// the last job would only say "no background jobs" while taking rows from
+    /// the log, so the last job's exit dismisses it. A panel *opened* onto an
+    /// empty table stays put: `/jobs` with nothing running still deserves its
+    /// answer.
+    fn refresh_jobs(&mut self, text: &str) {
+        let Self::LiveJobs(panel) = self else {
+            return;
+        };
+        let now_empty = text == crate::tools::bash::NO_JOBS_TEXT;
+        let was_empty = panel.text() == crate::tools::bash::NO_JOBS_TEXT;
+        if now_empty && !was_empty {
+            self.clear();
+        } else {
+            panel.set_text(text);
+        }
+    }
+}
+
+/// One open sub-agent fork frame on [`Agent::fork_stack`].
+struct ForkFrame {
+    /// Parent KV snapshot captured before the sidechain diverged (`None` on
+    /// engines without KV support or with exact KV truncation).
+    kv: Option<crate::kvcache::KVCache>,
+    /// Transcript index where the fork began.
+    point: usize,
+}
+
+/// Border title of the `/jobs` report panel.
 const JOBS_REPORT_TITLE: &str = "jobs";
 
-/// Replaces an open `/jobs` panel's text with `text`, or closes the panel when
-/// the table it was showing has just emptied. A panel left open past the last
-/// job would only say "no background jobs" while taking rows from the log, so
-/// the last job's exit dismisses it. A panel *opened* onto an empty table stays
-/// put: `/jobs` with nothing running still deserves its answer.
-fn refresh_jobs_panel(report: &mut Option<tui::ReportPanel>, text: &str) {
-    let Some(panel) = report.as_mut() else {
-        return;
-    };
-    let now_empty = text == crate::tools::bash::NO_JOBS_TEXT;
-    let was_empty = panel.text() == crate::tools::bash::NO_JOBS_TEXT;
-    if now_empty && !was_empty {
-        *report = None;
-    } else {
-        panel.set_text(text);
-    }
-}
-
-/// Title of the `/context` report panel; how the loops recognise it for the
-/// ctx-gauge click toggle.
+/// Border title of the `/context` report panel.
 const CONTEXT_REPORT_TITLE: &str = "context";
 
-/// Title of the `/tasks` panel, which the footer's task counter also opens.
+/// Border title of the `/tasks` panel, which the footer's task counter also opens.
 const TASKS_REPORT_TITLE: &str = "tasks";
 
-/// Opens the `/tasks` panel over `report_text`, or closes it when it is the one
-/// showing: the footer's task counter toggles it on click, at idle and mid-turn.
-fn toggle_tasks_report(report: &mut Option<tui::ReportPanel>, report_text: &str) {
-    if report
-        .as_ref()
-        .is_some_and(|r| r.title() == TASKS_REPORT_TITLE)
-    {
-        *report = None;
-    } else {
-        *report = Some(tui::ReportPanel::new(TASKS_REPORT_TITLE, report_text));
-    }
-}
-
-/// Title of the `/mcp` report panel; the mid-turn loop names it to reopen the
-/// turn-start snapshot.
+/// Border title of the `/mcp` report panel.
 const MCP_REPORT_TITLE: &str = "mcp";
-
-/// Opens the `/toks` panel, or closes it when it is the one showing: the
-/// footer's chart glyph toggles it on click. Free-standing like
-/// [`toks_report`], and for the same reason — the samples are process-wide, so
-/// this needs no agent.
-fn toggle_toks_report(report: &mut Option<tui::ReportPanel>) {
-    if report
-        .as_ref()
-        .is_some_and(|r| r.title() == TOKS_REPORT_TITLE)
-    {
-        *report = None;
-    } else {
-        *report = Some(tui::ReportPanel::new(TOKS_REPORT_TITLE, &toks_report(true)));
-    }
-}
 
 /// Feeds one prefill progress event to both of its readers, so the two front
 /// ends cannot drift on which events they count.
@@ -9993,7 +10339,7 @@ the original is frozen and listed in /tree"
             return None;
         }
         if self.in_sidechain()
-            && let Some(kv) = self.fork_kv.iter().rev().flatten().next()
+            && let Some(kv) = self.fork_stack.iter().rev().find_map(|f| f.kv.as_ref())
         {
             match self.engine.set_kv(kv) {
                 Ok(()) => {
@@ -10249,9 +10595,7 @@ the original is frozen and listed in /tree"
         self.reminder = SystemPromptReminder::new();
         self.payload_dirty = false;
         self.loop_guard = crate::guard::LoopGuard::new();
-        self.fork_kv.clear();
-        // fork_points stays parallel to fork_kv (see the field doc); clear both together.
-        self.fork_points.clear();
+        self.fork_stack.clear();
         self.session_start = std::time::Instant::now();
         note
     }
@@ -12129,13 +12473,15 @@ the original is frozen and listed in /tree"
         // keeps the parent prefix on its own, so a snapshot would only copy
         // the whole cache twice (once out, once back in).
         let snapshot_kv = snapshot_kv && !self.engine.kv_truncates_exactly();
-        self.fork_kv.push(if snapshot_kv {
-            self.engine.get_kv()
-        } else {
-            None
+        self.fork_stack.push(ForkFrame {
+            kv: if snapshot_kv {
+                self.engine.get_kv()
+            } else {
+                None
+            },
+            point: fork_at,
         });
         self.sidechain_depth += 1;
-        self.fork_points.push(fork_at);
         self.session.push(Message::user(message));
         fork_at
     }
@@ -12182,7 +12528,6 @@ the original is frozen and listed in /tree"
         self.truncate_ladder_to(fork_at);
         self.extract_state.truncate_to(fork_at);
         self.sidechain_depth = self.sidechain_depth.saturating_sub(1);
-        self.fork_points.pop();
         // The sidechain's tail is gone from the transcript, so the parent
         // window's mark must not point past the truncation.
         self.console_seen = self.console_seen.min(fork_at);
@@ -12255,9 +12600,9 @@ the original is frozen and listed in /tree"
         // sidechain's duration, leaving `fork_points` holding parent-relative
         // indices into a transcript that is not there. A fork point past the
         // end is the tell.
-        let stashed = self.fork_points.first().is_some_and(|&fp| fp > len);
+        let stashed = self.fork_stack.first().is_some_and(|f| f.point > len);
         if r.parent_new && !stashed {
-            let limit = self.fork_points.first().copied().unwrap_or(len).min(len);
+            let limit = self.fork_stack.first().map_or(len, |f| f.point).min(len);
             if self.console_seen < limit {
                 let texts =
                     assistant_texts(&self.session.transcript[self.console_seen.min(limit)..limit]);
@@ -12286,7 +12631,7 @@ the original is frozen and listed in /tree"
         }
         // Only the innermost live sidechain streams right now; its window is
         // the current thread's routing target.
-        if let Some(&fork_at) = self.fork_points.last() {
+        if let Some(fork_at) = self.fork_stack.last().map(|f| f.point) {
             let live = crate::debugmirror::current_id();
             if r.subagents_new.contains(&live) {
                 // Stashed mode: the current transcript *is* the sidechain.
@@ -12952,7 +13297,7 @@ the original is frozen and listed in /tree"
     /// reaches this through `end_subagent_fork`, after the transcript has
     /// been truncated back to the fork point.
     fn restore_fork_kv(&mut self) {
-        match self.fork_kv.pop() {
+        match self.fork_stack.pop().map(|f| f.kv) {
             Some(Some(kv)) => {
                 let _ = self.engine.set_kv(&kv);
             }
@@ -14240,7 +14585,7 @@ impl Agent<'_> {
         // A read-only report (`/usage`) parked at the bottom of the screen.
         // Owned here for the same reason as the btw panel: it outlives the
         // command that opened it and closes only when the user presses Esc.
-        let mut report: Option<tui::ReportPanel> = None;
+        let mut report = ActiveReport::None;
         // An open easter egg (`/pelota`, …) or the screensaver, same modal
         // contract as the
         // `/config` form: while it is Some it owns the screen and every key.
@@ -14251,11 +14596,9 @@ impl Agent<'_> {
         // arrive.
         let mut arcade = crate::arcade::Arcade::new();
         let mut arcade_last = Instant::now();
-        // An open WASM frame, and its own frame clock. Kept beside the arcade
-        // rather than inside it: a component is not a face the arcade knows
-        // about, and folding it in would mean `Arcade` holding a registry.
-        let mut wasm_frame: Option<crate::wasmreg::OpenFrame> = None;
-        let mut wasm_frame_last = Instant::now();
+        // Mutually exclusive full-screen modal overlay (`/config`, `/kvcache`,
+        // `/resume`, or an open WASM frame with its frame clock).
+        let mut modal = ModalOverlay::None;
         // When the user was last heard from, for `ui.screensaver`. Only real
         // input counts: a poll that times out is exactly the idleness the
         // screensaver is waiting for. A running turn never reaches this loop,
@@ -14329,24 +14672,10 @@ impl Agent<'_> {
             last_activity = Instant::now();
         }
 
-        // Endpoints of a mouse drag selection over the output area, in content
-        // space: `(column, absolute-wrapped-row)`. Anchoring the row to content
-        // (not the screen) lets the selection survive scrolling. Copied to the
-        // clipboard on button release.
-        let mut selection = tui::DragSelect::default();
-        // True between press and release of a drag that started inside the
-        // prompt: that drag selects input text (tracked on the `LineBuffer`)
-        // rather than transcript text, so the two never fight over one gesture.
-        let mut input_drag = false;
-        // The interactive `/config` modal, when open; it intercepts all keys
-        // and renders over the frame until Esc (save) or q/Ctrl-C (cancel).
-        let mut config_form: Option<crate::configform::ConfigForm> = None;
-        // The `/kvcache` lineage pane, when open; like `/config` it intercepts
-        // all keys and renders over the frame until Esc/q/Ctrl-C closes it.
-        let mut kv_pane: Option<crate::kvpane::KvPane> = None;
-        // The `/resume` session picker, when open; it owns every key until it
-        // resumes a session or is cancelled.
-        let mut resume_pane: Option<crate::resumepane::ResumePane> = None;
+        // Active mouse drag / output-pane selection. Output rows are anchored
+        // in content space so the highlight survives scrolling; input drags
+        // are tracked on `LineBuffer`, and the enum keeps the two exclusive.
+        let mut selection = ActiveDrag::default();
         // When the last Escape was pressed at the idle prompt, for ESC ESC.
         let mut last_esc: Option<Instant> = None;
         // Images pasted (clipboard or file path) awaiting the next submit;
@@ -14371,7 +14700,7 @@ impl Agent<'_> {
             }
             // A `!!` panel opened mid-turn outlives the turn, as at idle.
             if let Some(panel) = CARRIED_BANG_PANEL.lock().ok().and_then(|mut s| s.take()) {
-                report = Some(panel);
+                report.open_bang(panel);
             }
             if IMAGES_ENABLED && clip_checked.elapsed() >= Duration::from_secs(3) {
                 clip_has_image = crate::imagepaste::clipboard_has_image();
@@ -14402,10 +14731,10 @@ impl Agent<'_> {
             // the first frame to close, rather than replacing it on the next
             // tick without a `frame_close`. Nothing else waits on these slots,
             // so holding them starves nothing.
-            let pending = if wasm_frame.is_none() {
-                self.tool_ctx.wasm.take_next_frame()
-            } else {
+            let pending = if modal.is_open() {
                 None
+            } else {
+                self.tool_ctx.wasm.take_next_frame()
             };
             if let Some((id, face)) = pending {
                 let (w, h) = terminal.size().map_or((80, 24), |s| (s.width, s.height));
@@ -14417,8 +14746,7 @@ impl Agent<'_> {
                     arcade_seed(),
                 ) {
                     Ok(open) => {
-                        wasm_frame = Some(open);
-                        wasm_frame_last = Instant::now();
+                        modal.open_wasm_frame(open);
                         // The component owns the pointer while it is up, for
                         // the same reason the arcade does.
                         arcade_hover_reporting(true);
@@ -14426,16 +14754,14 @@ impl Agent<'_> {
                     Err(e) => log.push_dim(e),
                 }
             }
-            if let Some(open) = wasm_frame.as_mut() {
+            if let ModalOverlay::WasmFrame { frame, last_tick } = &mut modal {
                 let size = terminal.size().map_or((80, 24), |s| (s.width, s.height));
                 // A step that fails closes the frame and says why: a
                 // full-screen component that can no longer say what to draw
                 // would otherwise sit there looking like a hang.
-                if let Err(e) =
-                    frame_step(&mut self.tool_ctx.wasm, open, &mut wasm_frame_last, size)
-                {
+                if let Err(e) = frame_step(&mut self.tool_ctx.wasm, frame, last_tick, size) {
                     log.push_dim(e);
-                    wasm_frame = None;
+                    modal.clear();
                     arcade_hover_reporting(false);
                 }
             }
@@ -14490,11 +14816,8 @@ impl Agent<'_> {
                 &idle_status,
                 selection.current(),
                 &task_view,
-                config_form.as_ref(),
-                kv_pane.as_ref(),
-                resume_pane.as_ref(),
+                &modal,
                 &arcade,
-                wasm_frame.as_ref(),
                 rem,
             )?;
             // Snapshot the just-drawn buffer (ratatui has already swapped, so
@@ -14510,11 +14833,7 @@ impl Agent<'_> {
             // Idle long enough? Put the stars up. Skipped while anything
             // modal is on screen — a screensaver over a dialog would hide a
             // question the user still has to answer.
-            if !arcade.is_open()
-                && wasm_frame.is_none()
-                && config_form.is_none()
-                && kv_pane.is_none()
-                && resume_pane.is_none()
+            if !modal.is_open_with(&arcade)
                 && let Some(after) = crate::settings::active().ui.screensaver.duration()
                 && last_activity.elapsed() >= after
             {
@@ -14552,8 +14871,7 @@ impl Agent<'_> {
                     match self.tool_ctx.wasm.open_frame(&id, &face, w, h, seed) {
                         Ok(mut open) => {
                             open.screensaver = true;
-                            wasm_frame = Some(open);
-                            wasm_frame_last = Instant::now();
+                            modal.open_wasm_frame(open);
                             arcade_hover_reporting(true);
                             continue;
                         }
@@ -14574,11 +14892,12 @@ impl Agent<'_> {
             // dropped from the simulation and the motion runs slow as well as
             // rough.
             // A playing `/buddy` clip wants it too.
-            let poll = if arcade.is_open() || wasm_frame.is_some() || crate::buddy::animating() {
-                Duration::from_millis(crate::anim::TICK_MS)
-            } else {
-                Duration::from_millis(200)
-            };
+            let poll =
+                if arcade.is_open() || modal.wasm_frame().is_some() || crate::buddy::animating() {
+                    Duration::from_millis(crate::anim::TICK_MS)
+                } else {
+                    Duration::from_millis(200)
+                };
             let Some(ev) = next_event(rem, poll)? else {
                 // Remote-driven input (issue #25): a remote controller's
                 // `prompt`/`command` frames start a local turn just as if typed
@@ -14587,21 +14906,21 @@ impl Agent<'_> {
                 // pass below: the lines stay queued in `shared` and run once
                 // it closes. A screensaver is taken down instead, since a
                 // remote line is activity.
-                let remote_queued = self.remote.as_ref().is_some_and(|r| r.shared.has_queued());
+                let remote_queued = self.remote_state().is_some_and(|r| r.shared.has_queued());
                 let gate =
-                    remote_lines_gate(wasm_frame.as_ref().map(|f| f.screensaver), remote_queued);
+                    remote_lines_gate(modal.wasm_frame().map(|f| f.screensaver), remote_queued);
                 if remote_wait_notice_due(gate, remote_queued, &mut remote_wait_noticed)
-                    && let Some(r) = &self.remote
+                    && let Some(r) = self.remote_state()
                 {
                     r.bus.broadcast(UiEvent::Dim(REMOTE_WAIT_NOTICE.to_owned()));
                 }
                 if gate == RemoteLines::DismissScreensaver {
-                    if let Some(open) = &wasm_frame
+                    if let Some(open) = modal.wasm_frame()
                         && let Some(line) = self.tool_ctx.wasm.close_frame(open)
                     {
                         log.push_dim(line);
                     }
-                    wasm_frame = None;
+                    modal.clear();
                     arcade_hover_reporting(false);
                     // Remote lines are activity: without this the idle clock
                     // is already past its threshold, and after lines that
@@ -14610,7 +14929,7 @@ impl Agent<'_> {
                     last_activity = Instant::now();
                 }
                 if gate != RemoteLines::Wait
-                    && let Some(r) = self.remote.clone()
+                    && let Some(r) = self.remote_state().cloned()
                 {
                     // Everything a remote line runs — a prompt's turn, and the
                     // turns a slash command starts from inside `tui_slash`
@@ -14634,9 +14953,7 @@ impl Agent<'_> {
                                     &mut view,
                                     &mut input,
                                     &mut btw_panel,
-                                    &mut config_form,
-                                    &mut kv_pane,
-                                    &mut resume_pane,
+                                    &mut modal,
                                     &mut arcade,
                                     &mut sub_pane,
                                     &mut report,
@@ -14688,11 +15005,7 @@ impl Agent<'_> {
                 // never under a modal pane, where a turn would fight the
                 // dialog for the screen.
                 if input.buf.text().is_empty()
-                    && config_form.is_none()
-                    && kv_pane.is_none()
-                    && resume_pane.is_none()
-                    && !arcade.is_open()
-                    && wasm_frame.is_none()
+                    && !modal.is_open_with(&arcade)
                     && self.has_finished_jobs()
                 {
                     let n = self.drain_job_notifications();
@@ -14722,13 +15035,7 @@ impl Agent<'_> {
                 // input buffer and no modal pane is exactly when ghost text
                 // is showable, so one condition gates both and
                 // `idle_work` decides which of them this quiet moment buys.
-                if input.buf.text().is_empty()
-                    && config_form.is_none()
-                    && kv_pane.is_none()
-                    && resume_pane.is_none()
-                    && !arcade.is_open()
-                    && wasm_frame.is_none()
-                {
+                if input.buf.text().is_empty() && !modal.is_open_with(&arcade) {
                     let idle_quit = match self.idle_work() {
                         crate::suggest::IdleWork::Nothing => false,
                         crate::suggest::IdleWork::Suggestion => {
@@ -14786,11 +15093,8 @@ impl Agent<'_> {
                             &idle_status,
                             selection.current(),
                             &task_view,
-                            config_form.as_ref(),
-                            kv_pane.as_ref(),
-                            resume_pane.as_ref(),
+                            &modal,
                             &arcade,
-                            wasm_frame.as_ref(),
                             rem,
                         )? {
                             continue;
@@ -14822,13 +15126,13 @@ impl Agent<'_> {
             // dismisses it, and the waking event is consumed rather than acted
             // on. A component opened by `/frame` is *not* dismissed here — the
             // user asked for that one and owns when it closes.
-            if wasm_frame.as_ref().is_some_and(|f| f.screensaver) && from_user {
-                if let Some(open) = &wasm_frame
+            if modal.is_wasm_screensaver() && from_user {
+                if let Some(open) = modal.wasm_frame()
                     && let Some(line) = self.tool_ctx.wasm.close_frame(open)
                 {
                     log.push_dim(line);
                 }
-                wasm_frame = None;
+                modal.clear();
                 arcade_hover_reporting(false);
                 continue;
             }
@@ -14836,8 +15140,8 @@ impl Agent<'_> {
             // arcade below it: the host already turns on mouse reporting when a
             // frame opens, so without this branch every event it asked for was
             // delivered and dropped.
-            if wasm_frame.is_some() && !matches!(ev, Event::Key(_)) {
-                if let (Event::Mouse(m), Some(open)) = (&ev, wasm_frame.as_ref()) {
+            if modal.wasm_frame().is_some() && !matches!(ev, Event::Key(_)) {
+                if let (Event::Mouse(m), Some(open)) = (&ev, modal.wasm_frame()) {
                     let (w, h) = terminal
                         .size()
                         .map_or((80, 23), |s| (s.width, s.height.saturating_sub(1)));
@@ -14847,12 +15151,12 @@ impl Agent<'_> {
                             if let Some(line) = self.tool_ctx.wasm.close_frame(open).or(line) {
                                 log.push_dim(line);
                             }
-                            wasm_frame = None;
+                            modal.clear();
                             arcade_hover_reporting(false);
                         }
                         Err(e) => {
                             log.push_dim(e);
-                            wasm_frame = None;
+                            modal.clear();
                             arcade_hover_reporting(false);
                         }
                     }
@@ -14877,13 +15181,13 @@ impl Agent<'_> {
                     // wheel has to scroll the panel and not the log hidden
                     // behind it: scrolling something invisible is exactly what
                     // made the panel look unscrollable.
-                    MouseEventKind::ScrollUp if report.is_some() => {
-                        if let Some(panel) = report.as_mut() {
+                    MouseEventKind::ScrollUp if report.is_open() => {
+                        if let Some(panel) = report.panel_mut() {
                             panel.scroll(-3);
                         }
                     }
-                    MouseEventKind::ScrollDown if report.is_some() => {
-                        if let Some(panel) = report.as_mut() {
+                    MouseEventKind::ScrollDown if report.is_open() => {
+                        if let Some(panel) = report.panel_mut() {
                             panel.scroll(3);
                         }
                     }
@@ -14901,16 +15205,18 @@ impl Agent<'_> {
                     // does; ahead of every other surface because the panel is
                     // drawn over them.
                     MouseEventKind::Down(MouseButton::Left)
-                        if report.is_some() && tui::report_close_click(m.column, m.row) =>
+                        if report.is_open() && tui::report_close_click(m.column, m.row) =>
                     {
-                        input_drag = false;
-                        report = None;
+                        selection.cancel();
+                        report.clear();
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
                         // Every press decides afresh which surface the gesture
                         // belongs to, so a release lost off-window cannot leave
                         // the next drag stuck on the prompt.
-                        input_drag = false;
+                        if selection.is_input() {
+                            selection.cancel();
+                        }
                         // A click on a roster row selects it and opens its
                         // output (or brings the transcript back on `main`).
                         // `Some(None)` is the `main` row, `Some(Some(i))` a
@@ -14933,7 +15239,7 @@ impl Agent<'_> {
                             // The footer's chart glyph toggles the `/toks`
                             // panel: the bar has no room for the chart, so the
                             // glyph is the handle on it.
-                            toggle_toks_report(&mut report);
+                            report.toggle_toks();
                             selection.cancel();
                         } else if tui::camera_click(m.column, m.row) {
                             // The dir prefix's camera takes a `/repro` of the
@@ -14967,7 +15273,7 @@ impl Agent<'_> {
                             // The footer's task counter toggles the `/tasks`
                             // panel: the counter is the tally, the panel the
                             // list behind it.
-                            toggle_tasks_report(&mut report, task_view.report());
+                            report.toggle_tasks(task_view.report());
                             selection.cancel();
                         } else if let Some(run) = roster_hit {
                             sub_pane.click_run(run);
@@ -14989,13 +15295,12 @@ impl Agent<'_> {
                             // A press inside the prompt places the caret and
                             // arms an input-text drag, leaving the output
                             // pane's own selection alone.
-                            input_drag = true;
-                            selection.cancel();
+                            selection.start_input();
                         } else {
                             selection.press(v.top(), m.column, m.row);
                         }
                     }
-                    MouseEventKind::Drag(MouseButton::Left) if input_drag => {
+                    MouseEventKind::Drag(MouseButton::Left) if selection.is_input() => {
                         if let Some(r) = tui::last_input_rect() {
                             input.mouse_to_cursor(r, m.column, m.row, true);
                         }
@@ -15004,10 +15309,10 @@ impl Agent<'_> {
                         let top = sub_pane.active_view(&mut view).top();
                         selection.drag(top, m.column, m.row);
                     }
-                    MouseEventKind::Up(MouseButton::Left) if input_drag => {
+                    MouseEventKind::Up(MouseButton::Left) if selection.is_input() => {
                         // Releasing an input drag copies what it selected, the
                         // same bargain the output pane makes.
-                        input_drag = false;
+                        selection.cancel();
                         input.copy_selection(false);
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
@@ -15082,19 +15387,19 @@ impl Agent<'_> {
             }
             // An open component owns every key, on the same terms as the
             // arcade below it.
-            if let Some(open) = &wasm_frame {
+            if let Some(open) = modal.wasm_frame() {
                 match frame_key_event(&mut self.tool_ctx.wasm, open, key) {
                     Ok(crate::wasmreg::FrameOutcome::Stay) => {}
                     Ok(crate::wasmreg::FrameOutcome::Close(line)) => {
                         if let Some(line) = self.tool_ctx.wasm.close_frame(open).or(line) {
                             log.push_dim(line);
                         }
-                        wasm_frame = None;
+                        modal.clear();
                         arcade_hover_reporting(false);
                     }
                     Err(e) => {
                         log.push_dim(e);
-                        wasm_frame = None;
+                        modal.clear();
                         arcade_hover_reporting(false);
                     }
                 }
@@ -15110,115 +15415,119 @@ impl Agent<'_> {
                 }
                 continue;
             }
-            // The `/config` modal, when open, owns every key until it closes.
-            if let Some(form) = config_form.as_mut() {
-                match form.handle_key(key) {
-                    crate::configform::Outcome::Stay => {}
-                    crate::configform::Outcome::Cancel => {
-                        config_form = None;
-                        log.push_dim("config: cancelled (no changes saved)");
-                    }
-                    crate::configform::Outcome::Save(settings) => {
-                        config_form = None;
-                        match crate::settings::project_path() {
-                            Some(path) => match settings.save_to(&path) {
-                                Ok(()) => {
-                                    // Same reasoning as `/config
-                                    // ui.showThinking`: an explicit save of the
-                                    // form is the user stating the value, so
-                                    // any brain-click override steps aside.
-                                    crate::settings::set_show_thinking_override(None);
-                                    crate::settings::set_loop_guards_override(None);
-                                    crate::settings::reinstall(*settings);
-                                    log.push_plain(format!("config saved to {}", path.display()));
-                                }
-                                Err(e) => log.push_plain(format!("config save failed: {e}")),
-                            },
-                            None => log.push_plain("config: no working directory"),
+            // Mutually exclusive idle modal panes (`/config`, `/kvcache`,
+            // `/resume`) own every key until they close.
+            match &mut modal {
+                ModalOverlay::Config(form) => {
+                    match form.handle_key(key) {
+                        crate::configform::Outcome::Stay => {}
+                        crate::configform::Outcome::Cancel => {
+                            modal.clear();
+                            log.push_dim("config: cancelled (no changes saved)");
+                        }
+                        crate::configform::Outcome::Save(settings) => {
+                            modal.clear();
+                            match crate::settings::project_path() {
+                                Some(path) => match settings.save_to(&path) {
+                                    Ok(()) => {
+                                        // Same reasoning as `/config
+                                        // ui.showThinking`: an explicit save of the
+                                        // form is the user stating the value, so
+                                        // any brain-click override steps aside.
+                                        crate::settings::set_show_thinking_override(None);
+                                        crate::settings::set_loop_guards_override(None);
+                                        crate::settings::reinstall(*settings);
+                                        log.push_plain(format!(
+                                            "config saved to {}",
+                                            path.display()
+                                        ));
+                                    }
+                                    Err(e) => log.push_plain(format!("config save failed: {e}")),
+                                },
+                                None => log.push_plain("config: no working directory"),
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
-            // The `/kvcache` pane, when open, owns every key until it closes.
-            if let Some(pane) = kv_pane.as_mut() {
-                match pane.handle_key(key) {
-                    crate::kvpane::Outcome::Stay => {}
-                    crate::kvpane::Outcome::Close => kv_pane = None,
-                    // Pin and unpin only rewrite a sidecar's `pinned` flag, and
-                    // the pane already flipped its own copy for the display.
-                    // Rebuilding here would throw away the user's folds and
-                    // cursor; the expired markers and the footer's reclaimable
-                    // figure used to go stale as a result, so the pane now
-                    // re-derives both from its effective pin state on every
-                    // draw instead.
-                    crate::kvpane::Outcome::Pin(idx, fp) => {
-                        log.push_dim(self.kvcache_apply_idx("pin", idx, &fp));
+                ModalOverlay::KvCache(pane) => {
+                    match pane.handle_key(key) {
+                        crate::kvpane::Outcome::Stay => {}
+                        crate::kvpane::Outcome::Close => modal.clear(),
+                        // Pin and unpin only rewrite a sidecar's `pinned` flag, and
+                        // the pane already flipped its own copy for the display.
+                        // Rebuilding here would throw away the user's folds and
+                        // cursor; the expired markers and the footer's reclaimable
+                        // figure used to go stale as a result, so the pane now
+                        // re-derives both from its effective pin state on every
+                        // draw instead.
+                        crate::kvpane::Outcome::Pin(idx, fp) => {
+                            log.push_dim(self.kvcache_apply_idx("pin", idx, &fp));
+                        }
+                        crate::kvpane::Outcome::Unpin(idx, fp) => {
+                            log.push_dim(self.kvcache_apply_idx("unpin", idx, &fp));
+                        }
+                        // These two change what is on disk, so the pane has to be
+                        // rebuilt or it would keep offering rows that are gone.
+                        crate::kvpane::Outcome::Delete(idx, fp) => {
+                            log.push_dim(self.kvcache_apply_idx("rm", idx, &fp));
+                            modal.open_kv_cache(self.kvcache_pane());
+                        }
+                        crate::kvpane::Outcome::Sweep => {
+                            log.push_dim(self.kvcache_sweep());
+                            modal.open_kv_cache(self.kvcache_pane());
+                        }
                     }
-                    crate::kvpane::Outcome::Unpin(idx, fp) => {
-                        log.push_dim(self.kvcache_apply_idx("unpin", idx, &fp));
-                    }
-                    // These two change what is on disk, so the pane has to be
-                    // rebuilt or it would keep offering rows that are gone.
-                    crate::kvpane::Outcome::Delete(idx, fp) => {
-                        log.push_dim(self.kvcache_apply_idx("rm", idx, &fp));
-                        kv_pane = Some(self.kvcache_pane());
-                    }
-                    crate::kvpane::Outcome::Sweep => {
-                        log.push_dim(self.kvcache_sweep());
-                        kv_pane = Some(self.kvcache_pane());
-                    }
+                    continue;
                 }
-                continue;
-            }
-            // The `/resume` picker, likewise: every key is the pane's until it
-            // hands back a session or closes.
-            if let Some(pane) = resume_pane.as_mut() {
-                match pane.handle_key(key) {
-                    crate::resumepane::Outcome::Stay => {}
-                    crate::resumepane::Outcome::Close => resume_pane = None,
-                    crate::resumepane::Outcome::Resume(id) => {
-                        resume_pane = None;
-                        match self
-                            .store
-                            .load_for_profile(&id, crate::profile::active_name())
-                        {
-                            Ok(s) => self.adopt_session(s, &mut log, &mut sub_pane),
-                            Err(e) => log.push_plain(format!("resume failed: {e}")),
+                ModalOverlay::Resume(pane) => {
+                    match pane.handle_key(key) {
+                        crate::resumepane::Outcome::Stay => {}
+                        crate::resumepane::Outcome::Close => modal.clear(),
+                        crate::resumepane::Outcome::Resume(id) => {
+                            modal.clear();
+                            match self
+                                .store
+                                .load_for_profile(&id, crate::profile::active_name())
+                            {
+                                Ok(s) => self.adopt_session(s, &mut log, &mut sub_pane),
+                                Err(e) => log.push_plain(format!("resume failed: {e}")),
+                            }
+                        }
+                        // Rename and delete both change the listing under the pane,
+                        // so it is rebuilt rather than left showing a stale row.
+                        crate::resumepane::Outcome::Rename(id, new) => {
+                            if let Err(e) = self.store.rename(&id, &new) {
+                                log.push_plain(format!("rename failed: {e}"));
+                            }
+                            modal.open_resume(self.resume_pane());
+                        }
+                        crate::resumepane::Outcome::Delete(id) => {
+                            if let Err(e) = self.store.delete(&id) {
+                                log.push_plain(format!("delete failed: {e}"));
+                            }
+                            modal.open_resume(self.resume_pane());
+                        }
+                        // The pane already asked twice. The live session is not
+                        // spared: it is a saved session like any other, and it
+                        // saves itself again on exit if it is worth keeping.
+                        crate::resumepane::Outcome::WipeAll => {
+                            match self.store.delete_all() {
+                                Ok(n) => log.push_plain(format!("deleted {n} saved sessions")),
+                                Err(e) => log.push_plain(format!("wipe failed: {e}")),
+                            }
+                            modal.open_resume(self.resume_pane());
+                        }
+                        crate::resumepane::Outcome::LoadPreview(id) => {
+                            let text = self.resume_preview(&id);
+                            if let ModalOverlay::Resume(p) = &mut modal {
+                                p.set_preview(&id, text);
+                            }
                         }
                     }
-                    // Rename and delete both change the listing under the pane,
-                    // so it is rebuilt rather than left showing a stale row.
-                    crate::resumepane::Outcome::Rename(id, new) => {
-                        if let Err(e) = self.store.rename(&id, &new) {
-                            log.push_plain(format!("rename failed: {e}"));
-                        }
-                        resume_pane = Some(self.resume_pane());
-                    }
-                    crate::resumepane::Outcome::Delete(id) => {
-                        if let Err(e) = self.store.delete(&id) {
-                            log.push_plain(format!("delete failed: {e}"));
-                        }
-                        resume_pane = Some(self.resume_pane());
-                    }
-                    // The pane already asked twice. The live session is not
-                    // spared: it is a saved session like any other, and it
-                    // saves itself again on exit if it is worth keeping.
-                    crate::resumepane::Outcome::WipeAll => {
-                        match self.store.delete_all() {
-                            Ok(n) => log.push_plain(format!("deleted {n} saved sessions")),
-                            Err(e) => log.push_plain(format!("wipe failed: {e}")),
-                        }
-                        resume_pane = Some(self.resume_pane());
-                    }
-                    crate::resumepane::Outcome::LoadPreview(id) => {
-                        let text = self.resume_preview(&id);
-                        if let Some(p) = resume_pane.as_mut() {
-                            p.set_preview(&id, text);
-                        }
-                    }
+                    continue;
                 }
-                continue;
+                ModalOverlay::None | ModalOverlay::WasmFrame { .. } => {}
             }
             // Any keystroke dismisses the mouse selection highlight (the text
             // was already copied on mouse release).
@@ -15343,11 +15652,8 @@ impl Agent<'_> {
                             &idle_status,
                             selection.current(),
                             &task_view,
-                            config_form.as_ref(),
-                            kv_pane.as_ref(),
-                            resume_pane.as_ref(),
+                            &modal,
                             &arcade,
-                            wasm_frame.as_ref(),
                             rem,
                         )? {
                             continue;
@@ -15420,11 +15726,8 @@ impl Agent<'_> {
                         &idle_status,
                         selection.current(),
                         &task_view,
-                        config_form.as_ref(),
-                        kv_pane.as_ref(),
-                        resume_pane.as_ref(),
+                        &modal,
                         &arcade,
-                        wasm_frame.as_ref(),
                         rem,
                     )?;
                     match await_cancel_choice()? {
@@ -15451,13 +15754,13 @@ impl Agent<'_> {
                 // While a report is up it owns the arrows, the way it already
                 // owns Esc and PageUp/PageDown: the panel is what the reader is
                 // looking at, and Esc gets the prompt (and its history) back.
-                KeyCode::Up if report.is_some() => {
-                    if let Some(panel) = report.as_mut() {
+                KeyCode::Up if report.is_open() => {
+                    if let Some(panel) = report.panel_mut() {
                         panel.scroll(-1);
                     }
                 }
-                KeyCode::Down if report.is_some() => {
-                    if let Some(panel) = report.as_mut() {
+                KeyCode::Down if report.is_open() => {
+                    if let Some(panel) = report.panel_mut() {
                         panel.scroll(1);
                     }
                 }
@@ -15469,7 +15772,7 @@ impl Agent<'_> {
                 // roster is the thing the user is looking at when both are up.
                 // A `/usage` report panel is the newest thing on screen and
                 // the most modal-feeling, so Esc dismisses it first.
-                KeyCode::Esc if report.is_some() => report = None,
+                KeyCode::Esc if report.is_open() => report.clear(),
                 KeyCode::Esc if sub_pane.collapse() => {}
                 KeyCode::Esc if btw_panel.is_open() => btw_panel = BtwPanel::Closed,
                 // ESC ESC on an empty prompt: pick a past prompt to rewind to.
@@ -15491,13 +15794,13 @@ impl Agent<'_> {
                 // While a report is up, the page keys scroll it: it is short
                 // enough to fit in half the screen only some of the time.
                 // Up/Down stay with the prompt history.
-                KeyCode::PageUp if report.is_some() => {
-                    if let Some(panel) = report.as_mut() {
+                KeyCode::PageUp if report.is_open() => {
+                    if let Some(panel) = report.panel_mut() {
                         panel.scroll(-5);
                     }
                 }
-                KeyCode::PageDown if report.is_some() => {
-                    if let Some(panel) = report.as_mut() {
+                KeyCode::PageDown if report.is_open() => {
+                    if let Some(panel) = report.panel_mut() {
                         panel.scroll(5);
                     }
                 }
@@ -15546,7 +15849,7 @@ impl Agent<'_> {
                     // A submitted prompt also retires a `/usage` report: it is
                     // a snapshot of a session state the turn is about to
                     // change, and it does not survive into the answer.
-                    report = None;
+                    report.clear();
                     if line.is_empty() && attachments.is_empty() {
                         continue;
                     }
@@ -15584,7 +15887,7 @@ impl Agent<'_> {
                         // which stays open after the command finishes. `!!`
                         // output is the operator's alone, so nothing about it
                         // reaches the session — that is the whole point of `!!`.
-                        report = Some(panel);
+                        report.open_bang(panel);
                         view.follow_bottom();
                     } else if line.starts_with('/') {
                         if !self.tui_slash(
@@ -15594,9 +15897,7 @@ impl Agent<'_> {
                             &mut view,
                             &mut input,
                             &mut btw_panel,
-                            &mut config_form,
-                            &mut kv_pane,
-                            &mut resume_pane,
+                            &mut modal,
                             &mut arcade,
                             &mut sub_pane,
                             &mut report,
@@ -16255,7 +16556,7 @@ impl Agent<'_> {
             return;
         }
         let st = self.idle_status();
-        if let Some(r) = &self.remote {
+        if let Some(r) = self.remote_state() {
             r.bus.broadcast(UiEvent::Status(st));
         }
     }
@@ -16347,19 +16648,15 @@ impl Agent<'_> {
         // The remote bridge's persistent `TurnShared` when there is one, so
         // a remote prompt typed during the pass lands in the same queue a
         // local one does, exactly as in `tui_turn_inner`.
-        let remote = self.remote.clone();
+        let remote = self.remote_state().cloned();
         let bus = remote.as_ref().map(|r| Arc::clone(&r.bus));
         let ui_remote = self.ui_remote.clone();
         let local_shared = TurnShared::default();
         let shared: &TurnShared = remote
             .as_deref()
             .map_or(&local_shared, |r| r.shared.as_ref());
-        shared.memory_pass.store(true, Ordering::Relaxed);
-        shared.background_pass.store(true, Ordering::Relaxed);
         let cols = terminal.size().map_or(80, |s| usize::from(s.width));
-        if let Ok(mut idle) = shared.idle_status.lock() {
-            *idle = self.idle_status_text(cols);
-        }
+        shared.enter_quiet_pass(self.idle_status_text(cols));
         let live = LiveCommands::capture(self);
         // Served, never `None`: a lend made during the pass is then answered
         // or released by construction rather than by no tool asking.
@@ -16380,8 +16677,7 @@ impl Agent<'_> {
             &live,
             |tx| body(self, &tx),
         );
-        shared.memory_pass.store(false, Ordering::Relaxed);
-        shared.background_pass.store(false, Ordering::Relaxed);
+        shared.leave_quiet_pass();
         // The busy loop placed or dismissed the ghost: either way the offer
         // is spent, or the idle loop would light it again from the agent.
         if offered && h.input.ghost.is_none() {
@@ -16391,7 +16687,7 @@ impl Agent<'_> {
         // interrupt to stop the pass, and clearing it must not lose the
         // reason. Taken rather than peeked, so a persistent remote
         // `TurnShared` does not carry the quit into the next pass.
-        let quit = shared.quit_requested.swap(false, Ordering::Relaxed);
+        let quit = shared.quiet_quit.swap(false, Ordering::Relaxed);
         // The interrupt a typed prompt raised has done its job. Both flags
         // are cleared here, not left for the next turn to trip over: the
         // worker clears the process flag only where it reports a cut-off
@@ -16463,22 +16759,32 @@ impl Agent<'_> {
         // inner loop may run extra rounds for leftover queued lines or a
         // btw-only drain.
         let turn_started = Instant::now();
-        let remote = self.remote.clone();
+        let remote = self.remote_state().cloned();
         let bus = remote.as_ref().map(|r| Arc::clone(&r.bus));
         // Same remote-control state the idle loop uses: a turn started by an
         // injected Enter must keep servicing the deferred snapshot/uitree.
         let ui_remote = self.ui_remote.clone();
         let rem = ui_remote.as_deref();
-        let mut run_main = true;
-        let mut carry_btw: Vec<String> = Vec::new();
+        let mut next_iter = TurnIteration::Main(Vec::new());
         loop {
             let local_shared = TurnShared::default();
             let shared: &TurnShared = remote
                 .as_deref()
                 .map_or(&local_shared, |r| r.shared.as_ref());
-            for q in carry_btw.drain(..) {
-                let _ = shared.push_btw(q);
-            }
+            let run_main = match next_iter {
+                TurnIteration::Main(qs) => {
+                    for q in qs {
+                        let _ = shared.push_btw(q);
+                    }
+                    true
+                }
+                TurnIteration::DrainBtw(qs) => {
+                    for q in qs {
+                        let _ = shared.push_btw(q);
+                    }
+                    false
+                }
+            };
             // So a `/context` opened during the first pass has real numbers
             // rather than an empty breakdown.
             shared.set_context(self.context_breakdown());
@@ -16584,7 +16890,7 @@ impl Agent<'_> {
             // Lines typed while busy that no tool round drained become the
             // next turn's user message(s), as if resubmitted by hand.
             let leftover = shared.take_queued();
-            carry_btw = shared.take_btw();
+            let carry_btw = shared.take_btw();
             if leftover.is_empty() && carry_btw.is_empty() {
                 // A live goal is another kind of "leftover": adjudicate, and on
                 // CONTINUE re-enter the loop as if a queued line had arrived.
@@ -16690,7 +16996,7 @@ impl Agent<'_> {
                             (g.next_iteration(), g.max_iters())
                         };
                         log.push_dim(crate::goal::banner(iter, max));
-                        run_main = true;
+                        next_iter = TurnIteration::Main(Vec::new());
                         continue;
                     }
                 }
@@ -16736,7 +17042,11 @@ impl Agent<'_> {
                 // idle loop (`tui_memory_pass`) once the prompt is back.
                 return Ok(());
             }
-            run_main = !leftover.is_empty();
+            next_iter = if leftover.is_empty() {
+                TurnIteration::DrainBtw(carry_btw)
+            } else {
+                TurnIteration::Main(carry_btw)
+            };
             self.absorb_leftover(log, leftover);
         }
     }
@@ -16748,8 +17058,13 @@ impl Agent<'_> {
     ///
     /// Call it wherever `self.session` is replaced wholesale — `/clear`,
     /// `/new`, `/switch`, `/resume` — right after the swap.
+    /// Returns the live remote-control bridge state, if `/rc` is on.
+    fn remote_state(&self) -> Option<&Arc<RemoteState>> {
+        self.remote.as_ref().map(|s| &s.state)
+    }
+
     fn broadcast_session_reset(&self, note: Option<&str>) {
-        let Some(r) = &self.remote else { return };
+        let Some(r) = self.remote_state() else { return };
         r.bus.broadcast(UiEvent::SessionReset);
         // `/switch` and `/resume` replay the loaded transcript into the *local*
         // log directly, not through the bus, so a remote client would be left
@@ -16761,7 +17076,7 @@ impl Agent<'_> {
 
     /// Whether a remote-control bridge is currently live.
     fn remote_is_on(&self) -> bool {
-        self.remote_server.is_some()
+        self.remote.is_some()
     }
 
     /// The one-click browser link for a bound server: the token rides in the
@@ -16792,7 +17107,7 @@ impl Agent<'_> {
         token: Option<String>,
         allow_control: bool,
     ) -> Result<(std::net::SocketAddr, String), String> {
-        if let Some(server) = &self.remote_server {
+        if let Some(server) = &self.remote {
             return Ok((server.local_addr, server.state.token.clone()));
         }
         // Loopback is not merely the default here, it is load-bearing:
@@ -16827,8 +17142,7 @@ impl Agent<'_> {
         )
         .map_err(|e| e.to_string())?;
         let bound = server.local_addr;
-        self.remote = Some(Arc::clone(&server.state));
-        self.remote_server = Some(server);
+        self.remote = Some(server);
         Ok((bound, token))
     }
 
@@ -16840,7 +17154,7 @@ impl Agent<'_> {
     /// Returns the lines to show. Granting is the local user giving up the
     /// controller slot, so it is deliberately explicit and never implicit.
     fn grant_lines(&mut self, arg: &str) -> Vec<String> {
-        let Some(remote) = &self.remote else {
+        let Some(remote) = self.remote_state() else {
             return vec!["/grant: remote control is not on (see /rc)".to_owned()];
         };
         let Ok(mut policy) = remote.control.lock() else {
@@ -16883,10 +17197,9 @@ impl Agent<'_> {
     /// get a `bye` first. Returns whether a server was running. The token dies
     /// with the server, so an old link is refused by the next one.
     fn remote_off(&mut self) -> bool {
-        let Some(mut server) = self.remote_server.take() else {
+        let Some(mut server) = self.remote.take() else {
             return false;
         };
-        self.remote = None;
         server.state.say_bye("remote control turned off");
         server.shutdown();
         true
@@ -17886,7 +18199,7 @@ impl Agent<'_> {
             && !self.in_sidechain()
             && !self.quiet_tools
             && self.memory_pass_allowed()
-            && self.gpu_yield.pending.is_none()
+            && !self.gpu_yield.is_pending()
     }
 
     /// What the idle moment should spend itself on: a pending suggestion
@@ -17896,7 +18209,7 @@ impl Agent<'_> {
     /// that fails every generation, and a memory job would spend its attempts
     /// against it.
     fn idle_work(&self) -> crate::suggest::IdleWork {
-        if self.gpu_yield.pending.is_some() {
+        if self.gpu_yield.is_pending() {
             return crate::suggest::IdleWork::Nothing;
         }
         crate::suggest::idle_work(self.suggestion_pending, self.memory_jobs_pending())
@@ -17929,7 +18242,7 @@ impl Agent<'_> {
         if self.in_sidechain() {
             return false; // never nest a pass inside another sidechain
         }
-        if self.gpu_yield.pending.is_some() {
+        if self.gpu_yield.is_pending() {
             // The model is out after a failed GPU-yield reload: the job waits
             // for the turn-start retry rather than failing against the
             // placeholder.
@@ -18475,45 +18788,22 @@ impl Agent<'_> {
 
     /// Opens the `/jobs` panel, or closes it when it is the one showing:
     /// the footer's jobs segment toggles it on click.
-    fn toggle_jobs_report(&mut self, report: &mut Option<tui::ReportPanel>) {
-        if report
-            .as_ref()
-            .is_some_and(|r| r.title() == JOBS_REPORT_TITLE)
-        {
-            *report = None;
-        } else {
-            *report = Some(tui::ReportPanel::new(
-                JOBS_REPORT_TITLE,
-                &self.jobs_command(),
-            ));
-        }
+    fn toggle_jobs_report(&mut self, report: &mut ActiveReport) {
+        report.toggle_jobs(|| self.jobs_command());
     }
 
     /// Opens the `/context` panel, or closes it when it is the one showing:
     /// the footer's ctx gauge toggles it on click.
-    fn toggle_context_report(&mut self, report: &mut Option<tui::ReportPanel>) {
-        if report
-            .as_ref()
-            .is_some_and(|r| r.title() == CONTEXT_REPORT_TITLE)
-        {
-            *report = None;
-        } else {
-            *report = Some(tui::ReportPanel::new(
-                CONTEXT_REPORT_TITLE,
-                &self.render_context_report(true),
-            ));
-        }
+    fn toggle_context_report(&mut self, report: &mut ActiveReport) {
+        report.toggle_context(|| self.render_context_report(true));
     }
 
     /// Keeps an open `/jobs` panel current: elapsed times count and finished
     /// jobs change state without the user reopening it.
-    fn refresh_jobs_report(&mut self, report: &mut Option<tui::ReportPanel>) {
-        if report
-            .as_ref()
-            .is_some_and(|r| r.title() == JOBS_REPORT_TITLE)
-        {
+    fn refresh_jobs_report(&mut self, report: &mut ActiveReport) {
+        if report.is_jobs() {
             let text = self.jobs_command();
-            refresh_jobs_panel(report, &text);
+            report.refresh_jobs(&text);
         }
     }
 
@@ -18848,7 +19138,7 @@ impl Agent<'_> {
         // Attached remote front-ends raise their own notification from this:
         // the local desktop one only reaches whoever is at this machine, which
         // is exactly the person a remote session is not.
-        if let Some(r) = &self.remote {
+        if let Some(r) = self.remote_state() {
             r.bus.broadcast(UiEvent::Notify {
                 title: title.clone(),
                 body: body.clone(),
@@ -18997,7 +19287,7 @@ impl Agent<'_> {
         arcade: &mut crate::arcade::Arcade,
         sub: &mut tui::SubPane,
     ) -> Result<(), String> {
-        let remote = self.remote.clone();
+        let remote = self.remote_state().cloned();
         let bus = remote.as_ref().map(|r| Arc::clone(&r.bus));
         let ui_remote = self.ui_remote.clone();
         let shared = TurnShared::default();
@@ -19033,12 +19323,7 @@ impl Agent<'_> {
     /// path; only a bare `/config` opens the modal form. Split out of
     /// [`tui_slash`](Self::tui_slash) because it needs no terminal, so a test
     /// can drive it with an [`OutputLog`] alone.
-    fn tui_config_command(
-        &mut self,
-        arg: &str,
-        log: &mut OutputLog,
-        config_form: &mut Option<crate::configform::ConfigForm>,
-    ) {
+    fn tui_config_command(&mut self, arg: &str, log: &mut OutputLog, modal: &mut ModalOverlay) {
         if arg == "--resolved" {
             log.push_ansi(&crate::provenance::render_resolved(
                 crate::settings::active(),
@@ -19063,7 +19348,7 @@ impl Agent<'_> {
                 .into_iter()
                 .map(|(id, option)| crate::configform::PluginField { id, option })
                 .collect();
-            *config_form = Some(crate::configform::ConfigForm::with_contributions(
+            modal.open_config(crate::configform::ConfigForm::with_contributions(
                 crate::settings::active().clone(),
                 faces,
                 plugin_fields,
@@ -19082,12 +19367,10 @@ impl Agent<'_> {
         view: &mut tui::OutputView,
         input: &mut TuiInput,
         btw: &mut BtwPanel,
-        config_form: &mut Option<crate::configform::ConfigForm>,
-        kv_pane: &mut Option<crate::kvpane::KvPane>,
-        resume_pane: &mut Option<crate::resumepane::ResumePane>,
+        modal: &mut ModalOverlay,
         arcade: &mut crate::arcade::Arcade,
         sub: &mut tui::SubPane,
-        report: &mut Option<tui::ReportPanel>,
+        report: &mut ActiveReport,
     ) -> bool {
         self.apply_pending_live_settings();
         let mut parts = line.splitn(2, char::is_whitespace);
@@ -19158,7 +19441,7 @@ impl Agent<'_> {
                     }
                 }
             }
-            "/config" => self.tui_config_command(arg, log, config_form),
+            "/config" => self.tui_config_command(arg, log, modal),
             "/rate" => log.push_dim(self.rate_command(arg)),
             "/new" | "/clear" => {
                 self.tui_clear_session(log, terminal, view, sub, true);
@@ -19189,7 +19472,7 @@ impl Agent<'_> {
                 Err(e) => log.push_plain(e),
             },
             "/tree" => {
-                *report = Some(tui::ReportPanel::new("tree", &self.tree_view(true)));
+                report.open_static("tree", &self.tree_view(true));
             }
             "/fork" => match self.fork_branch(arg, true) {
                 Ok(msg) => log.push_ansi(&msg),
@@ -19220,47 +19503,38 @@ impl Agent<'_> {
             // scrollback they interleave with the model's output and scroll
             // away for good.
             "/mcp" => {
-                *report = Some(tui::ReportPanel::new(
+                report.open_static(
                     MCP_REPORT_TITLE,
                     &render_mcp_report(&self.tool_ctx.mcp, true),
-                ));
+                );
             }
             // A report, not conversation: the same dismissable panel `/usage`
             // uses, so the breakdown stays in one place instead of scrolling
             // away inside the model's output.
             "/context" => {
-                *report = Some(tui::ReportPanel::new(
-                    CONTEXT_REPORT_TITLE,
-                    &self.render_context_report(true),
-                ));
+                report.open_context(&self.render_context_report(true));
             }
             // A report, not conversation: it goes in a dismissable panel at
             // the bottom instead of into the scrollback, where it would
             // interleave with the model's output and scroll away for good.
             "/usage" => {
-                *report = Some(tui::ReportPanel::new(
-                    "usage",
-                    &self.render_usage_report(true),
-                ));
+                report.open_static("usage", &self.render_usage_report(true));
             }
             // A snapshot like `/usage`: the chart belongs in the dismissable
             // panel, not in the scrollback between the model's output.
             "/toks" => {
-                *report = Some(tui::ReportPanel::new(TOKS_REPORT_TITLE, &toks_report(true)));
+                report.open_toks(&toks_report(true));
             }
             // Re-issuing `/stats` with the panel up cycles the range; an
             // explicit argument jumps straight to it.
             "/stats" => {
-                let showing = report
-                    .as_ref()
-                    .and_then(|r| crate::stats::Scope::from_title(r.title()));
-                let scope = match (arg.trim().is_empty(), showing) {
+                let scope = match (arg.trim().is_empty(), report.stats_scope()) {
                     (true, Some(s)) => Some(s.next()),
                     _ => crate::stats::Scope::parse(arg),
                 };
                 match scope {
                     Some(scope) => match self.stats_report(scope, true, true) {
-                        Ok(text) => *report = Some(tui::ReportPanel::new(scope.title(), &text)),
+                        Ok(text) => report.open_stats(scope, &text),
                         Err(e) => log.push_plain(format!("stats failed: {e}")),
                     },
                     None => log.push_plain("usage: /stats [7|30|all]".to_string()),
@@ -19323,10 +19597,10 @@ impl Agent<'_> {
             }
             "/list" => match self.store.list() {
                 Ok(entries) => {
-                    *report = Some(tui::ReportPanel::new(
+                    report.open_static(
                         "sessions",
                         &crate::session::render_session_list(&entries, now_secs(), false),
-                    ));
+                    );
                 }
                 // A failure is a one-line acknowledgement, not a report.
                 Err(e) => log.push_plain(format!("list failed: {e}")),
@@ -19349,7 +19623,7 @@ impl Agent<'_> {
             // A bare `/resume` opens the picker; with an argument it resumes
             // that session outright, exactly as the plain REPL does.
             "/resume" => match self.resume_pick(arg) {
-                Ok(None) => *resume_pane = Some(self.resume_pane()),
+                Ok(None) => modal.open_resume(self.resume_pane()),
                 Ok(Some(s)) => self.adopt_session(s, log, sub),
                 Err(e) => log.push_plain(format!("resume failed: {e}")),
             },
@@ -19419,10 +19693,7 @@ impl Agent<'_> {
             // A report, not conversation: the same dismissable panel as
             // `/usage`, refreshed every tick while open (`refresh_jobs_report`).
             "/jobs" => {
-                *report = Some(tui::ReportPanel::new(
-                    JOBS_REPORT_TITLE,
-                    &self.jobs_command(),
-                ));
+                report.open_jobs(&self.jobs_command());
             }
             "/think" => {
                 // Moving to (or off) `max` changes the effort preamble, which
@@ -19483,7 +19754,7 @@ impl Agent<'_> {
             }
             "/kvcache" => {
                 if arg.is_empty() {
-                    *kv_pane = Some(self.kvcache_pane());
+                    modal.open_kv_cache(self.kvcache_pane());
                 } else {
                     // Subcommands work in the TUI too, for scripted use.
                     for line in self.kvcache_text_command(arg).lines() {
@@ -19495,7 +19766,7 @@ impl Agent<'_> {
                 log.push_dim(Self::model_text_command(arg));
             }
             "/skills" => {
-                *report = Some(tui::ReportPanel::new("skills", &self.skills_command(arg)));
+                report.open_static("skills", &self.skills_command(arg));
             }
             // A bare `/frame` lists the openable frames, which is a report; with
             // an argument it opens one, which is an action and stays a line in
@@ -19503,7 +19774,7 @@ impl Agent<'_> {
             "/frame" => {
                 let out = self.frame_command(arg);
                 if arg.trim().is_empty() {
-                    *report = Some(tui::ReportPanel::new("frames", &out));
+                    report.open_static("frames", &out);
                 } else {
                     for line in out.lines() {
                         log.push_plain(line.to_owned());
@@ -19515,7 +19786,7 @@ impl Agent<'_> {
             "/plugins" => {
                 let out = self.plugins_command(arg);
                 if arg.trim().is_empty() {
-                    *report = Some(tui::ReportPanel::new("plugins", &out));
+                    report.open_static("plugins", &out);
                 } else {
                     for line in out.lines() {
                         log.push_plain(line.to_owned());
@@ -19552,25 +19823,16 @@ impl Agent<'_> {
                 )),
             },
             "/templates" => {
-                *report = Some(tui::ReportPanel::new(
-                    "templates",
-                    &crate::templates::render_list(&self.templates),
-                ));
+                report.open_static("templates", &crate::templates::render_list(&self.templates));
             }
             "/tasks" => {
-                *report = Some(tui::ReportPanel::new(
-                    TASKS_REPORT_TITLE,
-                    &self.session.tasks.render_list(self.session.goal.as_ref()),
-                ));
+                report.open_tasks(&self.session.tasks.render_list(self.session.goal.as_ref()));
             }
             "/agent" => {
-                *report = Some(tui::ReportPanel::new(
-                    "agents",
-                    &crate::agents::render_list(&self.agents),
-                ));
+                report.open_static("agents", &crate::agents::render_list(&self.agents));
             }
             "/hooks" => {
-                *report = Some(tui::ReportPanel::new("hooks", &self.hooks_command(arg)));
+                report.open_static("hooks", &self.hooks_command(arg));
             }
             "/remote-control" | "/rc" => {
                 for line in self.remote_toggle_lines(cmd, arg) {
@@ -21368,8 +21630,8 @@ fn note_empty_assistant(site: &str, text: &str, transcript_len: usize) {
 /// line the busy loop was showing (phase, verb, progress), how long the
 /// interrupt had gone unacknowledged, and the last KV event recorded, which
 /// names the prefill or generation the worker was in.
-fn force_quit_site(status: &str, interrupt_at: Option<Instant>) -> String {
-    let waited = interrupt_at.map_or(0.0, |t| t.elapsed().as_secs_f64());
+fn force_quit_site(status: &str, escalation: InterruptEscalation) -> String {
+    let waited = escalation.waited_secs();
     let last_kv = crate::engine::kv_events()
         .0
         .pop()
@@ -21466,21 +21728,43 @@ fn raise_worker_interrupt(shared: &TurnShared) {
     crate::interrupt::request();
 }
 
-/// Advances `busy_ui_loop`'s force-quit escalation clock.
+/// Force-quit escalation clock in [`busy_ui_loop`].
 ///
-/// Arms it (`now`) the first time an interrupt is seen outstanding, keeps the
-/// original instant while it stays outstanding, and disarms it the moment the
-/// worker has consumed the interrupt — so only an interrupt the worker never
-/// acknowledges can age past `FORCE_QUIT_GRACE`.
-fn escalation_clock(
-    armed_at: Option<Instant>,
-    interrupt_outstanding: bool,
-    now: Instant,
-) -> Option<Instant> {
-    if interrupt_outstanding {
-        armed_at.or(Some(now))
-    } else {
-        None
+/// Arms (`Pending { since: now }`) the first time an interrupt is seen
+/// outstanding, keeps the original instant while it stays outstanding, and
+/// disarms back to `Idle` the moment the worker has consumed the interrupt —
+/// so only an interrupt the worker never acknowledges can age past
+/// `FORCE_QUIT_GRACE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum InterruptEscalation {
+    #[default]
+    Idle,
+    Pending {
+        since: Instant,
+    },
+}
+
+impl InterruptEscalation {
+    fn sync(self, interrupt_outstanding: bool, now: Instant) -> Self {
+        if interrupt_outstanding {
+            match self {
+                Self::Idle => Self::Pending { since: now },
+                Self::Pending { .. } => self,
+            }
+        } else {
+            Self::Idle
+        }
+    }
+
+    fn is_stuck(self) -> bool {
+        matches!(self, Self::Pending { since } if since.elapsed() >= FORCE_QUIT_GRACE)
+    }
+
+    fn waited_secs(self) -> f64 {
+        match self {
+            Self::Idle => 0.0,
+            Self::Pending { since } => since.elapsed().as_secs_f64(),
+        }
     }
 }
 
@@ -21510,21 +21794,13 @@ fn busy_ui_loop(
     live_cmds: &LiveCommands,
     done: impl Fn() -> bool,
 ) -> Result<(), String> {
-    // A quiet pass opens on the idle footer (`TurnShared::idle_status`); a
-    // turn starts blank until its first status.
-    let mut status_line = if shared.memory_pass.load(Ordering::Relaxed) {
-        shared
-            .idle_status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    // A quiet pass opens on the idle footer; a turn starts blank until its
+    // first status.
+    let mut status_line = shared.quiet_idle_status().unwrap_or_default();
     // A `/usage` report shown mid-turn goes in this dismissable panel — the
     // same treatment as at idle — instead of being dumped into the scrollback
     // where it interleaves with the model's streaming output.
-    let mut report: Option<tui::ReportPanel> = None;
+    let mut report = ActiveReport::None;
     // Latest task-list snapshot (issue #35), updated on every `UiEvent::Tasks`
     // and passed to `draw` for the status-bar counter and the contextual strip.
     let mut task_view = tui::TaskView::default();
@@ -21537,15 +21813,9 @@ fn busy_ui_loop(
     // Guards against `run_ask_panel` returning while still pending, which
     // would otherwise re-notify for the same question on the next iteration.
     let mut ask_notified = false;
-    // True between press and release of a drag that started inside the prompt;
-    // the twin of `tui_loop`'s flag, for the mid-turn prompt.
-    let mut input_drag = false;
-    // The in-progress output-pane selection, in content space, so text can be
-    // selected and copied while the model is still generating: waiting for the
-    // turn to end to copy a line that scrolled past is exactly when you want
-    // it. Rows are absolute wrapped-row indices, so the selection stays on its
-    // text as new output arrives underneath it.
-    let mut selection = tui::DragSelect::default();
+    // Active mouse drag / output-pane selection, mutually exclusive between
+    // the mid-turn prompt and the output pane.
+    let mut selection = ActiveDrag::default();
     // Context tokens resident as of the last status snapshot, which counts up
     // with every generated token. What makes an open `/context` panel fill
     // live rather than sitting on the last boundary's figure.
@@ -21557,29 +21827,21 @@ fn busy_ui_loop(
     // progress line keeps moving between them; see `progress_after`.
     let mut last_status: Option<(Status, Instant)> = None;
     // When the main-task interrupt was raised, so an interrupt the worker never
-    // acknowledges can escalate to a force quit. Invariant: `Some` only while
-    // `shared.interrupt` is still raised. The worker clears that flag when it
-    // honours the interrupt and carries on (a cancelled `/btw` answer resuming
-    // the main task, an aborted compaction), and `escalation_clock` at the top
-    // of every iteration disarms this with it — otherwise a long-consumed
-    // interrupt would turn the *next* Ctrl-C into a force quit.
-    let mut interrupt_at: Option<Instant> = None;
+    // acknowledges can escalate to a force quit. Synced against
+    // `shared.interrupt` at the top of every iteration so a consumed interrupt
+    // cannot turn the *next* Ctrl-C into a force quit.
+    let mut interrupt_escalation = InterruptEscalation::Idle;
     // Wall-clock pacing for an easter egg opened mid-turn, same as the idle
     // loop: render events arrive irregularly, so the frame delta has to be
     // measured rather than inferred from the poll timeout.
     let mut arcade_last = Instant::now();
     let mut title_last = Instant::now();
-    // A `!!` running beside the turn, and the title of the panel its result
-    // opened, so a panel still up when the turn ends can be carried to the
-    // idle loop rather than vanish with this function's `report`.
+    // A `!!` running beside the turn; if its result opens a `BangOutput` panel
+    // that is still up when the turn ends, it is carried to the idle loop.
     let mut bang: Option<MidTurnBang> = None;
-    let mut bang_panel: Option<String> = None;
     loop {
-        interrupt_at = escalation_clock(
-            interrupt_at,
-            shared.interrupt.load(Ordering::Relaxed),
-            Instant::now(),
-        );
+        interrupt_escalation =
+            interrupt_escalation.sync(shared.interrupt.load(Ordering::Relaxed), Instant::now());
         if arcade.is_open() {
             let dt = arcade_last.elapsed();
             arcade_last = Instant::now();
@@ -21677,26 +21939,15 @@ fn busy_ui_loop(
                     live_ctx_used = st.ctx_used;
                     // Every status tick redraws the chart while the panel is
                     // up, so the newest second lands as soon as it is sampled.
-                    if let Some(panel) = report.as_mut().filter(|r| r.title() == TOKS_REPORT_TITLE)
-                    {
-                        panel.set_text(&toks_report(true));
-                    }
+                    report.refresh_toks();
                     // Same for the context panel: the breakdown is whatever the
                     // worker last published, the fill is this snapshot's.
-                    if let Some(panel) = report
-                        .as_mut()
-                        .filter(|r| r.title() == CONTEXT_REPORT_TITLE)
-                    {
-                        panel.set_text(&live_context_report(shared, live_ctx_used));
-                    }
+                    report.refresh_context(|| live_context_report(shared, live_ctx_used));
                 }
                 UiEvent::Tasks(tv) => {
                     task_view = tv;
                     // An open `/tasks` panel follows the list as tools rewrite it.
-                    if let Some(panel) = report.as_mut().filter(|r| r.title() == TASKS_REPORT_TITLE)
-                    {
-                        panel.set_text(task_view.report());
-                    }
+                    report.refresh_tasks(task_view.report());
                 }
                 UiEvent::BtwBegin => btw.begin(),
                 UiEvent::BtwEnd => btw.end(),
@@ -21766,8 +22017,7 @@ fn busy_ui_loop(
             }
             if let Some(text) = bang_panel_report(&cmd, &result) {
                 let title = bang_panel_title(&cmd);
-                report = Some(tui::ReportPanel::new(title.as_str(), &text));
-                bang_panel = Some(title);
+                report.open_bang(tui::ReportPanel::new(title.as_str(), &text));
             } else {
                 bang_log_outcome(&cmd, &result, log);
             }
@@ -21823,7 +22073,7 @@ fn busy_ui_loop(
         // An interrupt the worker has not acknowledged within the grace period
         // means it is wedged somewhere that cannot poll the flag. Say so, and
         // name the way out — otherwise the UI looks identical to a hang.
-        let stuck = interrupt_at.is_some_and(|t: Instant| t.elapsed() >= FORCE_QUIT_GRACE);
+        let stuck = interrupt_escalation.is_stuck();
         let status_line: std::borrow::Cow<'_, str> = if stuck {
             std::borrow::Cow::Owned(format!(
                 "{status_line}  [interrupt pending — Ctrl-C again to force quit]"
@@ -21838,11 +22088,8 @@ fn busy_ui_loop(
         sub.expire_rows(now);
         // An open `/jobs` panel follows the worker's latest snapshot, with
         // elapsed times counted at draw time.
-        if report
-            .as_ref()
-            .is_some_and(|r| r.title() == JOBS_REPORT_TITLE)
-        {
-            refresh_jobs_panel(&mut report, &shared.jobs_report());
+        if report.is_jobs() {
+            report.refresh_jobs(&shared.jobs_report());
         }
         // Commit any markdown tail the render throttle deferred, on the draw
         // clock. A generation that stops emitting visible text to open a tool
@@ -21881,7 +22128,8 @@ fn busy_ui_loop(
         // for, plank *is* waiting on you, and a keystroke does not merely
         // queue: it interrupts the pass and becomes the next turn. Painting
         // it red says "wait for me" about work the user never started.
-        crate::cursor::set(if shared.memory_pass.load(Ordering::Relaxed) {
+        let quiet = shared.is_quiet_pass();
+        crate::cursor::set(if quiet {
             crate::cursor::State::Idle
         } else {
             crate::cursor::State::Busy
@@ -21889,7 +22137,6 @@ fn busy_ui_loop(
         // A quiet pass (the memory pass, a prompt suggestion) looks like the
         // idle prompt, buddy included: the frame is offered to it just as the
         // idle repaint offers its own.
-        let quiet = shared.memory_pass.load(Ordering::Relaxed);
         if quiet {
             crate::buddy::offer();
         }
@@ -21934,7 +22181,7 @@ fn busy_ui_loop(
                 }
                 // The `/usage` report panel, anchored above the input like the
                 // slash menu; the turn keeps streaming into the log behind it.
-                if let Some(panel) = report.as_mut() {
+                if let Some(panel) = report.panel_mut() {
                     tui::draw_report(f, Some(input.buf.text()), panel, roster_rows);
                 }
                 // Drawn last, over the live turn. Translucent by default here,
@@ -21999,8 +22246,7 @@ fn busy_ui_loop(
             // The turn is over: drop the pinned progress line so it does not
             // linger into the idle view.
             log.set_progress(None);
-            if let (Some(panel), Some(title)) = (report.take(), bang_panel)
-                && panel.title() == title
+            if let Some(panel) = report.take_bang()
                 && let Ok(mut slot) = CARRIED_BANG_PANEL.lock()
             {
                 *slot = Some(panel);
@@ -22059,11 +22305,8 @@ fn busy_ui_loop(
                 // the worker and quits once it stops, anything else keeps the
                 // turn running. Ahead of every other binding so the answer
                 // cannot leak into the prompt or interrupt the turn by itself.
-                if report
-                    .as_ref()
-                    .is_some_and(|r| r.title() == EXIT_CONFIRM_TITLE)
-                {
-                    report = None;
+                if report.is_exit_confirm() {
+                    report.clear();
                     if matches!(key.code, KeyCode::Char('y' | 'Y')) {
                         QUIT_REQUESTED.store(true, Ordering::Relaxed);
                         log.push_dim("[quitting as soon as the turn stops]");
@@ -22076,11 +22319,8 @@ fn busy_ui_loop(
                         }
                         // Armed like Esc, so a wedged worker can still be
                         // escaped with the Ctrl-C escalation.
-                        interrupt_at = escalation_clock(
-                            interrupt_at,
-                            shared.interrupt.load(Ordering::Relaxed),
-                            Instant::now(),
-                        );
+                        interrupt_escalation = interrupt_escalation
+                            .sync(shared.interrupt.load(Ordering::Relaxed), Instant::now());
                     } else {
                         log.push_dim("[still running]");
                     }
@@ -22135,14 +22375,14 @@ fn busy_ui_loop(
                     // A `/usage` report panel is the most modal thing on
                     // screen, so Esc dismisses it before it can collapse the
                     // roster or interrupt the turn.
-                    KeyCode::Esc if report.is_some() => report = None,
-                    KeyCode::PageUp if report.is_some() => {
-                        if let Some(panel) = report.as_mut() {
+                    KeyCode::Esc if report.is_open() => report.clear(),
+                    KeyCode::PageUp if report.is_open() => {
+                        if let Some(panel) = report.panel_mut() {
                             panel.scroll(-5);
                         }
                     }
-                    KeyCode::PageDown if report.is_some() => {
-                        if let Some(panel) = report.as_mut() {
+                    KeyCode::PageDown if report.is_open() => {
+                        if let Some(panel) = report.panel_mut() {
                             panel.scroll(5);
                         }
                     }
@@ -22164,11 +22404,8 @@ fn busy_ui_loop(
                         close_or_interrupt(shared, btw);
                         // Arms the escalation the same way Ctrl-C does, so an
                         // interrupt raised with Esc can still be escaped from.
-                        interrupt_at = escalation_clock(
-                            interrupt_at,
-                            shared.interrupt.load(Ordering::Relaxed),
-                            Instant::now(),
-                        );
+                        interrupt_escalation = interrupt_escalation
+                            .sync(shared.interrupt.load(Ordering::Relaxed), Instant::now());
                     }
                     KeyCode::Char('c') if ctrl => {
                         // Ctrl-C clears a partly-typed line first; on an empty
@@ -22183,17 +22420,12 @@ fn busy_ui_loop(
                             // thread holding `&mut Agent`, so the scope cannot
                             // be left while it runs and there is no safe way to
                             // abandon it.
-                            if interrupt_at
-                                .is_some_and(|t: Instant| t.elapsed() >= FORCE_QUIT_GRACE)
-                            {
-                                force_quit(&force_quit_site(&status_line, interrupt_at));
+                            if interrupt_escalation.is_stuck() {
+                                force_quit(&force_quit_site(&status_line, interrupt_escalation));
                             }
                             close_or_interrupt(shared, btw);
-                            interrupt_at = escalation_clock(
-                                interrupt_at,
-                                shared.interrupt.load(Ordering::Relaxed),
-                                Instant::now(),
-                            );
+                            interrupt_escalation = interrupt_escalation
+                                .sync(shared.interrupt.load(Ordering::Relaxed), Instant::now());
                         } else {
                             input.buf.clear();
                         }
@@ -22220,10 +22452,10 @@ fn busy_ui_loop(
                         input.buf.clear();
                         input.hist_idx = None;
                         // Submitting anything retires an open `/usage` report.
-                        report = None;
+                        report.clear();
                         if line.is_empty() {
                         } else if (line.starts_with('/') || line.starts_with('!'))
-                            && shared.memory_pass.load(Ordering::Relaxed)
+                            && shared.is_quiet_pass()
                         {
                             // A quiet pass is the idle prompt as far as the
                             // user can tell, so every command runs: the line
@@ -22233,9 +22465,9 @@ fn busy_ui_loop(
                             input.buf.insert(line.as_str());
                             replay_enter();
                             raise_worker_interrupt(shared);
-                        } else if let Some(msg) = btw_question(&line).and_then(|_| {
-                            crate::worker::btw_gate(shared.background_pass.load(Ordering::Relaxed))
-                        }) {
+                        } else if let Some(msg) = btw_question(&line)
+                            .and_then(|_| crate::worker::btw_gate(shared.is_quiet_pass()))
+                        {
                             // No main task to ask beside during a quiet
                             // background pass: a plain prompt is the way to
                             // have the model now.
@@ -22286,7 +22518,7 @@ fn busy_ui_loop(
                             // snapshot the worker cannot re-render mid-turn.
                             input.history.add(&line);
                             log.push_user_echo(&line);
-                            report = Some(tui::ReportPanel::new(MCP_REPORT_TITLE, &live_cmds.mcp));
+                            report.open_static(MCP_REPORT_TITLE, &live_cmds.mcp);
                             view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/context") {
@@ -22295,10 +22527,7 @@ fn busy_ui_loop(
                             // status ticks supply the fill.
                             input.history.add(&line);
                             log.push_user_echo(&line);
-                            report = Some(tui::ReportPanel::new(
-                                CONTEXT_REPORT_TITLE,
-                                &live_context_report(shared, live_ctx_used),
-                            ));
+                            report.open_context(&live_context_report(shared, live_ctx_used));
                             view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/usage") {
@@ -22308,18 +22537,17 @@ fn busy_ui_loop(
                             // with the model's streaming output.
                             input.history.add(&line);
                             log.push_user_echo(&line);
-                            report = Some(tui::ReportPanel::new("usage", &live_cmds.usage));
+                            report.open_static("usage", &live_cmds.usage);
                             view.follow_bottom();
                             sub.follow_all();
                         } else if matches!(line.split_whitespace().next(), Some("/exit" | "/quit"))
                         {
                             // Quitting mid-turn throws the turn away, so it
                             // asks first; the next key answers (see the
-                            // `EXIT_CONFIRM_TITLE` check above).
+                            // `is_exit_confirm` check above).
                             input.history.add(&line);
                             log.push_user_echo(&line);
-                            report =
-                                Some(tui::ReportPanel::new(EXIT_CONFIRM_TITLE, EXIT_CONFIRM_TEXT));
+                            report.open_exit_confirm();
                             view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/toks") {
@@ -22329,8 +22557,7 @@ fn busy_ui_loop(
                             // every status tick.
                             input.history.add(&line);
                             log.push_user_echo(&line);
-                            report =
-                                Some(tui::ReportPanel::new(TOKS_REPORT_TITLE, &toks_report(true)));
+                            report.open_toks(&toks_report(true));
                             view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/jobs") {
@@ -22338,10 +22565,7 @@ fn busy_ui_loop(
                             // snapshot it publishes at every tool boundary.
                             input.history.add(&line);
                             log.push_user_echo(&line);
-                            report = Some(tui::ReportPanel::new(
-                                JOBS_REPORT_TITLE,
-                                &shared.jobs_report(),
-                            ));
+                            report.open_jobs(&shared.jobs_report());
                             view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(out) = line
@@ -22484,7 +22708,7 @@ fn busy_ui_loop(
                             // is also the signal to stop it: the pass goes
                             // back on the queue and this line runs next
                             // (`tui_quiet_pass`).
-                            if shared.memory_pass.load(Ordering::Relaxed) {
+                            if shared.is_quiet_pass() {
                                 raise_worker_interrupt(shared);
                             }
                             view.follow_bottom();
@@ -22499,11 +22723,9 @@ fn busy_ui_loop(
                     // -buffer guard matches the idle loop's Ctrl-D, where a
                     // non-empty line is a delete, not a quit.
                     KeyCode::Char('d')
-                        if ctrl
-                            && input.buf.text().is_empty()
-                            && shared.memory_pass.load(Ordering::Relaxed) =>
+                        if ctrl && input.buf.text().is_empty() && shared.is_quiet_pass() =>
                     {
-                        shared.quit_requested.store(true, Ordering::Relaxed);
+                        shared.quiet_quit.store(true, Ordering::Relaxed);
                         raise_worker_interrupt(shared);
                     }
                     KeyCode::Char('u') if ctrl => input.buf.kill_to_start(),
@@ -22556,13 +22778,13 @@ fn busy_ui_loop(
                     }
                     // The report owns the arrows while it is up; see the
                     // twin handler in the other input loop.
-                    KeyCode::Up if report.is_some() => {
-                        if let Some(panel) = report.as_mut() {
+                    KeyCode::Up if report.is_open() => {
+                        if let Some(panel) = report.panel_mut() {
                             panel.scroll(-1);
                         }
                     }
-                    KeyCode::Down if report.is_some() => {
-                        if let Some(panel) = report.as_mut() {
+                    KeyCode::Down if report.is_open() => {
+                        if let Some(panel) = report.panel_mut() {
                             panel.scroll(1);
                         }
                     }
@@ -22585,13 +22807,13 @@ fn busy_ui_loop(
             Event::Mouse(m) => match m.kind {
                 // A report panel is drawn over the output pane, so the wheel
                 // scrolls the panel and not the log hidden behind it.
-                MouseEventKind::ScrollUp if report.is_some() => {
-                    if let Some(panel) = report.as_mut() {
+                MouseEventKind::ScrollUp if report.is_open() => {
+                    if let Some(panel) = report.panel_mut() {
                         panel.scroll(-3);
                     }
                 }
-                MouseEventKind::ScrollDown if report.is_some() => {
-                    if let Some(panel) = report.as_mut() {
+                MouseEventKind::ScrollDown if report.is_open() => {
+                    if let Some(panel) = report.panel_mut() {
                         panel.scroll(3);
                     }
                 }
@@ -22618,30 +22840,20 @@ fn busy_ui_loop(
                 // to, so a release lost off-window cannot strand the next drag.
                 // The report panel's `[■]` close box dismisses it, as at idle.
                 MouseEventKind::Down(MouseButton::Left)
-                    if report.is_some() && tui::report_close_click(m.column, m.row) =>
+                    if report.is_open() && tui::report_close_click(m.column, m.row) =>
                 {
-                    report = None;
+                    report.clear();
                     selection.cancel();
                 }
                 // The footer's jobs segment toggles the `/jobs` panel, as at idle.
                 MouseEventKind::Down(MouseButton::Left) if tui::jobs_click(m.column, m.row) => {
-                    if report
-                        .as_ref()
-                        .is_some_and(|r| r.title() == JOBS_REPORT_TITLE)
-                    {
-                        report = None;
-                    } else {
-                        report = Some(tui::ReportPanel::new(
-                            JOBS_REPORT_TITLE,
-                            &shared.jobs_report(),
-                        ));
-                    }
+                    report.toggle_jobs(|| shared.jobs_report());
                     selection.cancel();
                 }
                 // The footer's chart glyph toggles the `/toks` panel, as at
                 // idle. The samples are process-wide, so this needs no agent.
                 MouseEventKind::Down(MouseButton::Left) if tui::toks_click(m.column, m.row) => {
-                    toggle_toks_report(&mut report);
+                    report.toggle_toks();
                     selection.cancel();
                 }
                 // The repro shutter, as at idle: the dump is what a `/repro`
@@ -22665,23 +22877,13 @@ fn busy_ui_loop(
                 // idle, over the same turn-start snapshot the typed command
                 // gets.
                 MouseEventKind::Down(MouseButton::Left) if tui::ctx_click(m.column, m.row) => {
-                    if report
-                        .as_ref()
-                        .is_some_and(|r| r.title() == CONTEXT_REPORT_TITLE)
-                    {
-                        report = None;
-                    } else {
-                        report = Some(tui::ReportPanel::new(
-                            CONTEXT_REPORT_TITLE,
-                            &live_context_report(shared, live_ctx_used),
-                        ));
-                    }
+                    report.toggle_context(|| live_context_report(shared, live_ctx_used));
                     selection.cancel();
                 }
                 // The footer's task counter toggles the `/tasks` panel, as at
                 // idle, over the list the worker last published.
                 MouseEventKind::Down(MouseButton::Left) if tui::tasks_click(m.column, m.row) => {
-                    toggle_tasks_report(&mut report, task_view.report());
+                    report.toggle_tasks(task_view.report());
                     selection.cancel();
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
@@ -22691,19 +22893,17 @@ fn busy_ui_loop(
                     if let Some(run) = tui::roster_click(m.column, m.row) {
                         sub.click_run(run);
                         selection.cancel();
+                    } else if tui::last_input_rect()
+                        .is_some_and(|r| input.mouse_to_cursor(r, m.column, m.row, false))
+                    {
+                        selection.start_input();
                     } else {
-                        input_drag = tui::last_input_rect()
-                            .is_some_and(|r| input.mouse_to_cursor(r, m.column, m.row, false));
                         // A press outside the prompt starts an output-pane
                         // selection instead, exactly as at idle.
-                        if input_drag {
-                            selection.cancel();
-                        } else {
-                            selection.press(sub.active_view(view).top(), m.column, m.row);
-                        }
+                        selection.press(sub.active_view(view).top(), m.column, m.row);
                     }
                 }
-                MouseEventKind::Drag(MouseButton::Left) if input_drag => {
+                MouseEventKind::Drag(MouseButton::Left) if selection.is_input() => {
                     if let Some(r) = tui::last_input_rect() {
                         input.mouse_to_cursor(r, m.column, m.row, true);
                     }
@@ -22711,8 +22911,8 @@ fn busy_ui_loop(
                 MouseEventKind::Drag(MouseButton::Left) => {
                     selection.drag(sub.active_view(view).top(), m.column, m.row);
                 }
-                MouseEventKind::Up(MouseButton::Left) if input_drag => {
-                    input_drag = false;
+                MouseEventKind::Up(MouseButton::Left) if selection.is_input() => {
+                    selection.cancel();
                     input.copy_selection(false);
                 }
                 MouseEventKind::Up(MouseButton::Left) => {
@@ -23133,7 +23333,6 @@ fn new_agent(
         checkpoints: crate::checkpoint::CheckpointStore::new(),
         last_edited: None,
         remote: None,
-        remote_server: None,
         ui_remote: None,
         usage: SessionUsage::default(),
         stats: SessionStats::default(),
@@ -23142,8 +23341,7 @@ fn new_agent(
         reply_only_next: false,
         session_start: std::time::Instant::now(),
         sub_sink: SubSinkTarget::default(),
-        fork_kv: Vec::new(),
-        fork_points: Vec::new(),
+        fork_stack: Vec::new(),
         console_seen: 0,
         unnamed_subagents: 0,
         sidechain_dumps: std::collections::VecDeque::new(),
@@ -23741,7 +23939,7 @@ fn run_live_command(
     snap: &LiveCommands,
     cmd: &str,
     arg: &str,
-    report: &mut Option<tui::ReportPanel>,
+    report: &mut ActiveReport,
     log: &mut OutputLog,
     task_view: &tui::TaskView,
     terminal: &mut ratatui::DefaultTerminal,
@@ -23757,38 +23955,32 @@ fn live_report(
     snap: &LiveCommands,
     cmd: &str,
     arg: &str,
-    report: &mut Option<tui::ReportPanel>,
+    report: &mut ActiveReport,
     log: &mut OutputLog,
     task_view: &tui::TaskView,
 ) -> bool {
     match cmd {
         "/tasks" => {
-            *report = Some(tui::ReportPanel::new(
-                TASKS_REPORT_TITLE,
-                task_view.report(),
-            ));
+            report.open_tasks(task_view.report());
         }
         "/list" => match snap.store.as_ref().map(SessionStore::list) {
             Some(Ok(entries)) => {
-                *report = Some(tui::ReportPanel::new(
+                report.open_static(
                     "sessions",
                     &crate::session::render_session_list(&entries, now_secs(), false),
-                ));
+                );
             }
             Some(Err(e)) => log.push_plain(format!("list failed: {e}")),
             None => log.push_plain("list failed: no session store"),
         },
         "/stats" => {
-            let showing = report
-                .as_ref()
-                .and_then(|r| crate::stats::Scope::from_title(r.title()));
-            let scope = match (arg.is_empty(), showing) {
+            let scope = match (arg.is_empty(), report.stats_scope()) {
                 (true, Some(s)) => Some(s.next()),
                 _ => crate::stats::Scope::parse(arg),
             };
             match (scope, snap.store.as_ref()) {
                 (Some(scope), Some(store)) => match stats_report_for(store, scope, true, true) {
-                    Ok(text) => *report = Some(tui::ReportPanel::new(scope.title(), &text)),
+                    Ok(text) => report.open_stats(scope, &text),
                     Err(e) => log.push_plain(format!("stats failed: {e}")),
                 },
                 (Some(_), None) => log.push_plain("stats failed: no session store"),
@@ -23805,27 +23997,18 @@ fn live_report(
             }
         }
         "/hooks" => {
-            *report = Some(tui::ReportPanel::new(
-                "hooks",
-                &hooks_command_over(&snap.hooks, arg),
-            ));
+            report.open_static("hooks", &hooks_command_over(&snap.hooks, arg));
         }
         "/skills" => {
-            *report = Some(tui::ReportPanel::new(
-                "skills",
-                &skills_command_over(&snap.skills, arg),
-            ));
+            report.open_static("skills", &skills_command_over(&snap.skills, arg));
         }
-        "/templates" => *report = Some(tui::ReportPanel::new("templates", &snap.templates)),
-        "/plugins" => *report = Some(tui::ReportPanel::new("plugins", &snap.plugins)),
-        "/tree" => *report = Some(tui::ReportPanel::new("tree", &snap.tree)),
+        "/templates" => report.open_static("templates", &snap.templates),
+        "/plugins" => report.open_static("plugins", &snap.plugins),
+        "/tree" => report.open_static("tree", &snap.tree),
         "/kvcache" => match snap.store.as_ref() {
             Some(store) => {
                 let pane = kvcache_pane_for(store, snap.kv_live.clone());
-                *report = Some(tui::ReportPanel::new(
-                    "kvcache",
-                    &crate::kvpane::render_text(&pane),
-                ));
+                report.open_static("kvcache", &crate::kvpane::render_text(&pane));
             }
             None => log.push_plain("kvcache failed: no session store"),
         },
@@ -23843,10 +24026,7 @@ fn live_report(
         // `/memory` is the same text, read-only.
         "/memory" => {
             let text = crate::memory::combine(&crate::memory::sources_for(&snap.cwd));
-            *report = Some(tui::ReportPanel::new(
-                "memory (read-only until the model finishes)",
-                &text,
-            ));
+            report.open_static("memory (read-only until the model finishes)", &text);
         }
         _ => return false,
     }
@@ -25183,18 +25363,21 @@ mod tests {
         use crate::tools::bash::NO_JOBS_TEXT;
 
         // Showing a job, then the table empties: the panel goes away.
-        let mut report = Some(tui::ReportPanel::new(JOBS_REPORT_TITLE, "1 pid 10 running"));
-        refresh_jobs_panel(&mut report, NO_JOBS_TEXT);
-        assert!(report.is_none(), "last job done should close the panel");
+        let mut report = ActiveReport::None;
+        report.open_jobs("1 pid 10 running");
+        report.refresh_jobs(NO_JOBS_TEXT);
+        assert!(!report.is_open(), "last job done should close the panel");
         // Opened onto an empty table: it stays and keeps answering.
-        let mut report = Some(tui::ReportPanel::new(JOBS_REPORT_TITLE, NO_JOBS_TEXT));
-        refresh_jobs_panel(&mut report, NO_JOBS_TEXT);
-        assert!(report.is_some(), "an empty panel the user opened must stay");
+        let mut report = ActiveReport::None;
+        report.open_jobs(NO_JOBS_TEXT);
+        report.refresh_jobs(NO_JOBS_TEXT);
+        assert!(report.is_open(), "an empty panel the user opened must stay");
         // A table that is still populated is refreshed in place.
-        let mut report = Some(tui::ReportPanel::new(JOBS_REPORT_TITLE, "1 pid 10 running"));
-        refresh_jobs_panel(&mut report, "1 pid 10 done, exit 0");
+        let mut report = ActiveReport::None;
+        report.open_jobs("1 pid 10 running");
+        report.refresh_jobs("1 pid 10 done, exit 0");
         assert_eq!(
-            report.as_ref().map(tui::ReportPanel::text),
+            report.panel().map(tui::ReportPanel::text),
             Some("1 pid 10 done, exit 0")
         );
     }
@@ -27216,7 +27399,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -27225,8 +27407,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -28823,18 +29004,19 @@ mod tests {
         agent.worker_turn(&tx, &shared).unwrap();
         drop(tx);
 
-        let base = shared
+        let active = shared
             .repro
             .lock()
             .unwrap()
             .clone()
             .expect("base published");
-        assert!(base.report.contains("what is 3+4?"), "{}", base.report);
-        assert_eq!(base.dir, agent.repro_dir);
-        assert_eq!(
-            shared.live_pass.lock().unwrap().as_str(),
-            "The answer is 7.\n"
+        assert!(
+            active.base.report.contains("what is 3+4?"),
+            "{}",
+            active.base.report
         );
+        assert_eq!(active.base.dir, agent.repro_dir);
+        assert_eq!(active.live_pass.as_str(), "The answer is 7.\n");
     }
 
     /// The dump reports the temperature the *next pass* would use, not the one
@@ -30959,7 +31141,7 @@ mod tests {
         agent
             .remote_on("127.0.0.1:0", Some("tok".to_owned()), true)
             .expect("binds an ephemeral loopback port");
-        let state = std::sync::Arc::clone(agent.remote.as_ref().expect("bridge installed"));
+        let state = std::sync::Arc::clone(agent.remote_state().expect("bridge installed"));
 
         assert!(agent.remote_off());
         assert_eq!(
@@ -30992,7 +31174,7 @@ mod tests {
         agent
             .remote_on("127.0.0.1:0", Some("tok".to_owned()), true)
             .expect("binds");
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         let sub = state.bus.subscribe();
 
         agent.broadcast_idle_status();
@@ -31017,7 +31199,7 @@ mod tests {
         agent
             .remote_on("127.0.0.1:0", Some("tok".to_owned()), true)
             .expect("binds");
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         let sub = state.bus.subscribe();
         state.bus.broadcast(UiEvent::Visible("old output".into()));
 
@@ -31129,7 +31311,7 @@ mod tests {
             "ask mode says requests wait for a grant: {lines:?}"
         );
 
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         let outcome = state.control.lock().expect("policy").request(4);
         assert_eq!(
             outcome,
@@ -31145,7 +31327,7 @@ mod tests {
         let cfg = test_cfg();
         let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
         agent.remote_toggle_lines("/rc", "ask");
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         state.control.lock().expect("policy").request(4);
 
         let lines = agent.grant_lines("");
@@ -31168,7 +31350,7 @@ mod tests {
         let cfg = test_cfg();
         let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
         agent.remote_toggle_lines("/rc", "ask");
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         state.control.lock().expect("policy").request(4);
         let sub = state.bus.subscribe();
 
@@ -31189,7 +31371,7 @@ mod tests {
         let cfg = test_cfg();
         let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
         agent.remote_toggle_lines("/rc", "ask");
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         {
             let mut policy = state.control.lock().expect("policy");
             policy.request(4);
@@ -31231,7 +31413,7 @@ mod tests {
             "{nothing_waiting:?}"
         );
 
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         state.control.lock().expect("policy").request(4);
         let wrong_id = agent.grant_lines("5");
         assert!(
@@ -31285,7 +31467,7 @@ mod tests {
             .expect("binds");
         assert_eq!(token, "tok");
 
-        let state = agent.remote.clone().expect("bridge installed");
+        let state = agent.remote_state().cloned().expect("bridge installed");
         let sub = state.bus.subscribe();
 
         let stream = std::net::TcpStream::connect(addr).unwrap();
@@ -32897,7 +33079,10 @@ mod tests {
         agent.session.push(Message::user("one"));
         agent.session.push(Message::assistant("parent answer"));
         let fork_at = agent.begin_subagent_fork(None, "delegated", false);
-        assert_eq!(agent.fork_points, vec![fork_at]);
+        assert_eq!(
+            agent.fork_stack.iter().map(|f| f.point).collect::<Vec<_>>(),
+            vec![fork_at]
+        );
         agent.session.push(Message::assistant("child answer"));
         let mirror = crate::debugmirror::open_subagent("");
         let _active = mirror.activate();
@@ -32941,7 +33126,10 @@ mod tests {
         agent.session.push(Message::user("one"));
         agent.session.push(Message::assistant("parent answer"));
         let fork_at = agent.begin_subagent_fork(None, "delegated", false);
-        assert_eq!(agent.fork_points, vec![fork_at]);
+        assert_eq!(
+            agent.fork_stack.iter().map(|f| f.point).collect::<Vec<_>>(),
+            vec![fork_at]
+        );
         let mirror = crate::debugmirror::open_subagent("");
         let _active = mirror.activate();
         // The stash: the parent transcript is gone, only the framed task
@@ -33898,23 +34086,31 @@ mod tests {
     #[test]
     fn escalation_clock_disarms_when_the_worker_consumes_the_interrupt() {
         let t0 = Instant::now();
-        assert_eq!(escalation_clock(None, false, t0), None, "idle stays idle");
-        let armed = escalation_clock(None, true, t0);
-        assert_eq!(armed, Some(t0), "arms at the first outstanding sighting");
+        assert_eq!(
+            InterruptEscalation::Idle.sync(false, t0),
+            InterruptEscalation::Idle,
+            "idle stays idle"
+        );
+        let armed = InterruptEscalation::Idle.sync(true, t0);
+        assert_eq!(
+            armed,
+            InterruptEscalation::Pending { since: t0 },
+            "arms at the first outstanding sighting"
+        );
         let later = t0 + Duration::from_secs(5);
         assert_eq!(
-            escalation_clock(armed, true, later),
-            Some(t0),
+            armed.sync(true, later),
+            InterruptEscalation::Pending { since: t0 },
             "keeps the original instant while still outstanding"
         );
         assert_eq!(
-            escalation_clock(armed, false, later),
-            None,
+            armed.sync(false, later),
+            InterruptEscalation::Idle,
             "a consumed interrupt must not leave a stale clock behind"
         );
         assert_eq!(
-            escalation_clock(None, true, later),
-            Some(later),
+            InterruptEscalation::Idle.sync(true, later),
+            InterruptEscalation::Pending { since: later },
             "the next interrupt starts its own grace period"
         );
     }
@@ -34371,7 +34567,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -34380,8 +34575,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -34511,7 +34705,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -34520,8 +34713,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -34643,7 +34835,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -34652,8 +34843,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -35587,7 +35777,7 @@ mod tests {
         agent.session.push(Message::user("one"));
         agent.session.push(Message::assistant("reply"));
         let fork_at = agent.begin_subagent_fork(None, "task", true);
-        assert_eq!(agent.fork_kv.len(), 1);
+        assert_eq!(agent.fork_stack.len(), 1);
 
         let restored = agent.rescue_prefix_before_rebuild("prompt");
         assert_eq!(restored, Some(0), "the fork snapshot is restored");
@@ -35596,7 +35786,7 @@ mod tests {
             ["capture", "probe", "restore:1"],
             "the snapshot the fork captured reached the engine"
         );
-        assert_eq!(agent.fork_kv.len(), 1, "peeked, not popped");
+        assert_eq!(agent.fork_stack.len(), 1, "peeked, not popped");
         assert!(!agent.finish_subagent_fork(fork_at, "task"));
         assert_eq!(
             events.lock().unwrap().last().map(String::as_str),
@@ -35622,7 +35812,7 @@ mod tests {
             events.lock().unwrap().last().map(String::as_str),
             Some("restore:2")
         );
-        assert_eq!(agent.fork_kv.len(), 2);
+        assert_eq!(agent.fork_stack.len(), 2);
         assert!(!agent.finish_subagent_fork(inner, "inner"));
         assert!(!agent.finish_subagent_fork(outer, "outer"));
         std::fs::remove_dir_all(&dir).ok();
@@ -35645,7 +35835,7 @@ mod tests {
             Some("restore:1"),
             "the outer capture is restored, not skipped"
         );
-        assert_eq!(agent.fork_kv.len(), 2);
+        assert_eq!(agent.fork_stack.len(), 2);
         assert!(!agent.finish_subagent_fork(inner, "inner"));
         assert!(!agent.finish_subagent_fork(outer, "outer"));
         std::fs::remove_dir_all(&dir).ok();
@@ -35850,12 +36040,15 @@ mod tests {
 
         // The TUI arm: a bare `/config` opens the form, an argument does not.
         let mut log = OutputLog::new();
-        let mut form = None;
+        let mut form = ModalOverlay::None;
         agent.tui_config_command("", &mut log, &mut form);
-        assert!(form.is_some(), "a bare /config opens the modal");
-        let mut form = None;
+        assert!(
+            matches!(form, ModalOverlay::Config(_)),
+            "a bare /config opens the modal"
+        );
+        let mut form = ModalOverlay::None;
         agent.tui_config_command("ui.showThinking nonsense", &mut log, &mut form);
-        assert!(form.is_none(), "an argument never opens the form");
+        assert!(!form.is_open(), "an argument never opens the form");
         let text = log.to_text().to_string();
         assert!(!text.is_empty(), "the setter's verdict is logged: {text}");
         std::fs::remove_dir_all(&dir).ok();
@@ -36234,7 +36427,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -36243,8 +36435,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -36596,7 +36787,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -36605,8 +36795,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -36718,7 +36907,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -36727,8 +36915,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -36829,7 +37016,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -36838,8 +37024,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -36961,7 +37146,6 @@ mod tests {
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -36970,8 +37154,7 @@ mod tests {
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -39685,7 +39868,6 @@ or the user's next message aborts before its first token"
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -39694,8 +39876,7 @@ or the user's next message aborts before its first token"
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -41264,7 +41445,6 @@ or the user's next message aborts before its first token"
             checkpoints: crate::checkpoint::CheckpointStore::new(),
             last_edited: None,
             remote: None,
-            remote_server: None,
             ui_remote: None,
             usage: SessionUsage::default(),
             stats: SessionStats::default(),
@@ -41273,8 +41453,7 @@ or the user's next message aborts before its first token"
             reply_only_next: false,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
-            fork_kv: Vec::new(),
-            fork_points: Vec::new(),
+            fork_stack: Vec::new(),
             console_seen: 0,
             unnamed_subagents: 0,
             sidechain_dumps: std::collections::VecDeque::new(),
@@ -42046,13 +42225,13 @@ or the user's next message aborts before its first token"
         dir: &std::path::Path,
         reopen: crate::gpuyield::ReopenFn,
     ) {
-        agent.gpu_yield = GpuYield {
-            reopen: Some(reopen),
-            pending: None,
+        agent.gpu_yield = GpuYield::Armed(ArmedGpuYield {
+            reopen,
+            state: GpuYieldState::Loaded,
             snapshot_dir: Some(dir.to_path_buf()),
             log: Some(dir.join("gpu-yield.log")),
             cycles_this_turn: 0,
-        };
+        });
     }
 
     fn logged(log: &std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
@@ -42104,7 +42283,7 @@ or the user's next message aborts before its first token"
             agent.engine.can_release_gpu(),
             "the reopened engine is live"
         );
-        assert!(agent.gpu_yield.pending.is_none());
+        assert!(!agent.gpu_yield.is_pending());
         // The snapshot file is gone once restored.
         assert!(
             !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
@@ -42520,7 +42699,7 @@ or the user's next message aborts before its first token"
         let saved = std::fs::read_to_string(agent.store.path_for_id(&agent.session.id))
             .expect("saved before the unload");
         assert!(saved.contains("keep this conversation"), "{saved}");
-        assert!(agent.gpu_yield.pending.is_some());
+        assert!(agent.gpu_yield.is_pending());
         assert!(
             !agent.gpu_yield_armed(),
             "no second cycle while a reopen is owed"
@@ -42540,7 +42719,7 @@ or the user's next message aborts before its first token"
 
         agent.retry_gpu_reopen();
         assert!(agent.engine.can_release_gpu());
-        assert!(agent.gpu_yield.pending.is_none());
+        assert!(!agent.gpu_yield.is_pending());
         assert!(
             logged(&log).contains(&"restore:later:[4, 2]".to_owned()),
             "the parked snapshot is restored: {:?}",
@@ -42640,7 +42819,7 @@ or the user's next message aborts before its first token"
         let out = agent.run_sidechain_on(EngineKey::Local, local, |a| {
             let out = a.run_tool_calls(std::slice::from_ref(&call));
             a.retry_gpu_reopen();
-            assert!(a.gpu_yield.pending.is_some(), "no retry inside a sidechain");
+            assert!(a.gpu_yield.is_pending(), "no retry inside a sidechain");
             out
         });
         assert!(out.contains("second-run-ok"), "{out}");
@@ -42649,7 +42828,7 @@ or the user's next message aborts before its first token"
 
         agent.retry_gpu_reopen();
 
-        assert!(agent.gpu_yield.pending.is_none());
+        assert!(!agent.gpu_yield.is_pending());
         assert!(agent.alt_engines[&EngineKey::Local].can_release_gpu());
         assert!(
             !agent.engine.can_release_gpu() && !agent.engine.is_gpu_placeholder(),
@@ -42686,7 +42865,7 @@ or the user's next message aborts before its first token"
 
         assert!(agent.engine.can_release_gpu());
         assert!(agent.alt_engines.values().all(|e| !e.can_release_gpu()));
-        assert!(agent.gpu_yield.pending.is_none());
+        assert!(!agent.gpu_yield.is_pending());
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -42734,12 +42913,12 @@ or the user's next message aborts before its first token"
         let (factory, attempts) = flaky_gpu_factory(&log, &counter, "main2");
         arm_gpu_yield(&mut agent, &dir, factory);
         agent.run_tool_calls(&[gpu_bash_call(&gpu_command(&counter, false))]);
-        assert!(agent.gpu_yield.pending.is_some());
+        assert!(agent.gpu_yield.is_pending());
         agent.engine = Box::new(crate::engine::EchoEngine::new(100_000));
 
         agent.retry_gpu_reopen();
 
-        assert!(agent.gpu_yield.pending.is_none());
+        assert!(!agent.gpu_yield.is_pending());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(
             !std::fs::read_dir(&dir).unwrap().flatten().any(|e| e
@@ -42814,7 +42993,8 @@ or the user's next message aborts before its first token"
             resume: None,
         });
         agent.suggestion_pending = true;
-        agent.gpu_yield.pending = Some(PendingReopen { snapshot: None });
+        arm_gpu_yield(&mut agent, &dir, Box::new(|| Err("unused".into())));
+        agent.gpu_yield.park(None);
 
         assert_eq!(agent.idle_work(), crate::suggest::IdleWork::Nothing);
         assert!(!agent.process_memory_job());
@@ -42822,7 +43002,7 @@ or the user's next message aborts before its first token"
         assert_eq!(agent.memory_jobs[0].attempts, 0, "no attempt spent");
         assert!(!agent.generate_suggestion());
 
-        agent.gpu_yield.pending = None;
+        agent.gpu_yield.clear_pending();
         agent.suggestion_pending = true;
         assert_eq!(agent.idle_work(), crate::suggest::IdleWork::Suggestion);
         std::fs::remove_dir_all(&dir).ok();
@@ -43066,7 +43246,8 @@ or the user's next message aborts before its first token"
         assert!(out.contains("exit_status=0"), "{out}");
         assert!(!out.contains("suspend_model"), "{out}");
         assert_eq!(
-            agent.gpu_yield.cycles_this_turn, 1,
+            agent.gpu_yield.cycles_this_turn(),
+            1,
             "counts against the cap"
         );
         assert!(
@@ -43114,7 +43295,8 @@ or the user's next message aborts before its first token"
             logged(&log)
         );
         assert_eq!(
-            agent.gpu_yield.cycles_this_turn, 0,
+            agent.gpu_yield.cycles_this_turn(),
+            0,
             "a skipped cycle does not count against the cap"
         );
         drop(agent);
@@ -43153,7 +43335,7 @@ or the user's next message aborts before its first token"
             logged(&log)
         );
         assert!(out.contains("blocked by PreToolUse hook"), "{out}");
-        assert_eq!(agent.gpu_yield.cycles_this_turn, 0);
+        assert_eq!(agent.gpu_yield.cycles_this_turn(), 0);
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -43177,7 +43359,7 @@ or the user's next message aborts before its first token"
             .filter(|e| e.starts_with("release:"))
             .count();
         assert_eq!(releases, 1, "{:?}", logged(&log));
-        assert_eq!(agent.gpu_yield.cycles_this_turn, 1);
+        assert_eq!(agent.gpu_yield.cycles_this_turn(), 1);
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -43190,7 +43372,9 @@ or the user's next message aborts before its first token"
         let log = std::sync::Arc::default();
         let cfg = test_cfg();
         let mut agent = gpu_bang_agent(&dir, &log, &counter, &cfg);
-        agent.gpu_yield.cycles_this_turn = GPU_YIELD_CYCLES_PER_TURN;
+        for _ in 0..GPU_YIELD_CYCLES_PER_TURN {
+            agent.gpu_yield.note_cycle();
+        }
 
         let out = agent.run_tool_calls(&[suspend_call(&counted(&counter))]);
 
@@ -43218,7 +43402,7 @@ or the user's next message aborts before its first token"
 
         assert!(logged(&log).is_empty(), "{:?}", logged(&log));
         assert!(out.contains(SUSPEND_IGNORED_BACKGROUND), "{out}");
-        assert_eq!(agent.gpu_yield.cycles_this_turn, 0);
+        assert_eq!(agent.gpu_yield.cycles_this_turn(), 0);
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -43266,7 +43450,9 @@ or the user's next message aborts before its first token"
         let cfg = test_cfg();
         let mut agent = gpu_bang_agent(&dir, &log, &counter, &cfg);
         // A bang is not in a turn: the per-turn cap does not hold it back.
-        agent.gpu_yield.cycles_this_turn = GPU_YIELD_CYCLES_PER_TURN;
+        for _ in 0..GPU_YIELD_CYCLES_PER_TURN {
+            agent.gpu_yield.note_cycle();
+        }
         let cmd = gpu_command(&counter, false);
         let mut io = TestBangIo::default();
 
@@ -43274,7 +43460,10 @@ or the user's next message aborts before its first token"
 
         assert_eq!(logged(&log), GPU_CYCLE_ORDER);
         assert_eq!(runs(&counter), 2);
-        assert_eq!(agent.gpu_yield.cycles_this_turn, GPU_YIELD_CYCLES_PER_TURN);
+        assert_eq!(
+            agent.gpu_yield.cycles_this_turn(),
+            GPU_YIELD_CYCLES_PER_TURN
+        );
         let out = result.as_ref().expect("ran");
         assert_eq!(out.exit_code, 0);
         let entry = bang_transcript_entry(&cmd, &result);
@@ -43564,7 +43753,7 @@ mod force_quit_site_tests {
     #[test]
     fn the_site_names_the_status_line_the_wait_and_the_last_kv_event() {
         crate::engine::kv_debug(|| "warm: prompt=42 cached=0 prefill=42".to_owned());
-        let site = force_quit_site("generating  12 tok/s", None);
+        let site = force_quit_site("generating  12 tok/s", super::InterruptEscalation::Idle);
         assert!(site.contains("unacknowledged interrupt for 0.0s"), "{site}");
         assert!(site.contains("generating  12 tok/s"), "{site}");
         assert!(site.contains("last KV event:"), "{site}");

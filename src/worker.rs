@@ -392,44 +392,44 @@ impl RenderSink for BusSink<'_> {
     }
 }
 
+/// Whether the worker is driving a user turn or a quiet background pass
+/// (memory extraction or prompt suggestion), carrying the idle footer shown
+/// while a quiet pass runs.
+#[derive(Debug, Default, Clone)]
+pub enum WorkerMode {
+    #[default]
+    MainTurn,
+    QuietPass {
+        idle_status: String,
+    },
+}
+
+/// Active `/repro` capture for a running main pass: pairs the pass-start base
+/// with its live streamed output under one lock so neither can exist without
+/// the other.
+#[derive(Debug, Clone)]
+pub struct ActiveRepro {
+    pub base: crate::repro::ReproBase,
+    pub live_pass: String,
+}
+
 /// State shared by the UI and worker threads for one turn.
 #[derive(Debug, Default)]
 pub struct TurnShared {
     /// Set by the UI (Esc / Ctrl-C / SIGINT) to stop the worker at the next
     /// sampling or prefill checkpoint.
     pub interrupt: AtomicBool,
-    /// Set by the front end while the worker is running a *quiet background
-    /// pass* rather than a turn — the memory pass, or a prompt suggestion.
-    /// (The name predates the second one; the flag has never meant that a
-    /// memory job exists, and nothing that reads it assumes one does. The
-    /// footer's notes mark comes from `extract_state`, not from here.) The
-    /// busy loop then treats a submitted prompt as an interrupt as well as a
-    /// queued line: the user wants the model, and the pass goes back where it
-    /// came from for the next idle moment.
-    pub memory_pass: AtomicBool,
-    /// Set by the front end for the whole duration of a quiet background
-    /// pass (the memory pass, a suggestion). Where `memory_pass` tells the
-    /// busy loop that a submitted prompt may interrupt the pass, this tells
-    /// it that a pass is running at all, so a mid-pass `/btw` is rejected
-    /// (`btw_gate`).
-    pub background_pass: AtomicBool,
-    /// The idle footer, set by the front end before a quiet background pass:
-    /// the busy loop shows it until the pass reports a status of its own,
-    /// which the prompt suggestion never does, so the pass looks like the
-    /// idle prompt it interrupts nothing of.
-    pub idle_status: Mutex<String>,
+    /// Whether the worker is running a user turn or a quiet background pass.
+    pub mode: Mutex<WorkerMode>,
     /// Set by the busy loop's Ctrl-D arm while a quiet background pass is
     /// running: the user wants out, and work they never asked for must not
     /// hold the door shut. `tui_quiet_pass` reads it once the worker has
     /// stopped and hands the quit to the idle loop, which takes its normal
-    /// exit path.
-    /// Never set during a real turn — see the arm's `memory_pass` guard.
+    /// exit path. Never set during a real turn.
     ///
-    /// Distinct from the file-scope `QUIT_REQUESTED` static in `ui.rs` and
-    /// its same-named reader `quit_requested()`, which belong to the
-    /// mid-turn `/exit` confirmation pane. The two quit channels are
-    /// disjoint; only the name is shared.
-    pub quit_requested: AtomicBool,
+    /// Distinct from the file-scope `QUIT_REQUESTED` static in `ui.rs` (the
+    /// mid-turn `/exit` confirmation pane).
+    pub quiet_quit: AtomicBool,
     /// Set by the UI when a `/btw` is submitted mid-turn: the current main
     /// generation pass stops immediately so the side question is answered
     /// with priority, then the interrupted pass is re-run (nothing is
@@ -450,15 +450,9 @@ pub struct TurnShared {
     /// wherever the transcript changes, so the UI thread can draw the panel
     /// mid-turn against the live fill while the worker owns the agent.
     pub context: Mutex<crate::ctxreport::Breakdown>,
-    /// The `/repro` dump's agent-side half, published by the worker at the
-    /// start of every main pass, so the UI thread can write a dump mid-turn
-    /// while the worker owns the agent. `None` before the first pass.
-    pub repro: Mutex<Option<crate::repro::ReproBase>>,
-    /// The text the running main pass has generated so far, appended token by
-    /// token by the worker and reset at each pass start; a mid-turn `/repro`
-    /// writes it below the transcript, which is what makes the dump the
-    /// model's state *now* rather than at the last boundary.
-    pub live_pass: Mutex<String>,
+    /// Active `/repro` capture for the running main pass, `None` before the
+    /// first pass or after `end_repro`.
+    pub repro: Mutex<Option<ActiveRepro>>,
     /// The path of the last mid-turn `/repro`, handed to the agent when the
     /// turn ends so a bare `/open` aims at it, exactly as an idle `/repro`
     /// sets `last_edited` directly.
@@ -509,6 +503,37 @@ mod btw_gate_tests {
 }
 
 impl TurnShared {
+    /// Marks the worker as running a quiet background pass with `idle_status`.
+    pub fn enter_quiet_pass(&self, idle_status: String) {
+        if let Ok(mut g) = self.mode.lock() {
+            *g = WorkerMode::QuietPass { idle_status };
+        }
+    }
+
+    /// Returns the worker to normal `MainTurn` mode.
+    pub fn leave_quiet_pass(&self) {
+        if let Ok(mut g) = self.mode.lock() {
+            *g = WorkerMode::MainTurn;
+        }
+    }
+
+    /// True while the worker is running a quiet background pass.
+    #[must_use]
+    pub fn is_quiet_pass(&self) -> bool {
+        self.mode
+            .lock()
+            .is_ok_and(|g| matches!(*g, WorkerMode::QuietPass { .. }))
+    }
+
+    /// The idle footer string if a quiet background pass is running.
+    #[must_use]
+    pub fn quiet_idle_status(&self) -> Option<String> {
+        self.mode.lock().ok().and_then(|g| match &*g {
+            WorkerMode::MainTurn => None,
+            WorkerMode::QuietPass { idle_status } => Some(idle_status.clone()),
+        })
+    }
+
     /// Replaces the shared job snapshot.
     pub fn set_jobs(&self, rows: Vec<crate::tools::bash::JobRow>) {
         if let Ok(mut g) = self.jobs.lock() {
@@ -524,21 +549,23 @@ impl TurnShared {
     }
 
     /// Publishes the `/repro` base for the pass about to run and empties the
-    /// live-pass buffer, so a dump taken during it pairs this base with only
-    /// this pass's output.
+    /// live-pass buffer atomically, so a dump taken during it pairs this base
+    /// with only this pass's output.
     pub fn begin_repro_pass(&self, base: crate::repro::ReproBase) {
         if let Ok(mut g) = self.repro.lock() {
-            *g = Some(base);
-        }
-        if let Ok(mut g) = self.live_pass.lock() {
-            g.clear();
+            *g = Some(ActiveRepro {
+                base,
+                live_pass: String::new(),
+            });
         }
     }
 
     /// Appends a generated chunk to the live-pass buffer.
     pub fn push_live_pass(&self, text: &str) {
-        if let Ok(mut g) = self.live_pass.lock() {
-            g.push_str(text);
+        if let Ok(mut g) = self.repro.lock()
+            && let Some(active) = g.as_mut()
+        {
+            active.live_pass.push_str(text);
         }
     }
 
@@ -547,9 +574,6 @@ impl TurnShared {
     pub fn end_repro(&self) {
         if let Ok(mut g) = self.repro.lock() {
             *g = None;
-        }
-        if let Ok(mut g) = self.live_pass.lock() {
-            g.clear();
         }
     }
 
@@ -567,7 +591,7 @@ impl TurnShared {
         prefix: &str,
         secs: u64,
     ) -> Result<(std::path::PathBuf, usize), String> {
-        let base = self
+        let active = self
             .repro
             .lock()
             .ok()
@@ -575,10 +599,6 @@ impl TurnShared {
             .ok_or_else(|| {
                 "the turn has not started generating yet; try again in a moment".to_owned()
             })?;
-        let partial = self
-            .live_pass
-            .lock()
-            .map_or_else(|_| String::new(), |g| g.clone());
         let note = match note.trim() {
             "" => crate::repro::MID_TURN_NOTE,
             n => n,
@@ -586,12 +606,13 @@ impl TurnShared {
         // The base was rendered with an empty note; stamp the real one onto
         // the header's line (the first `note:` in the file) so the dump reads
         // as what it is from the top, not only from the in-progress section.
-        let report = base
-            .report
-            .replacen("- note: (none)\n", &format!("- note: {note}\n"), 1);
-        let mut report = report;
-        crate::repro::append_live_pass(&mut report, note, &partial);
-        let out = base.save(prefix, secs, &report)?;
+        let mut report =
+            active
+                .base
+                .report
+                .replacen("- note: (none)\n", &format!("- note: {note}\n"), 1);
+        crate::repro::append_live_pass(&mut report, note, &active.live_pass);
+        let out = active.base.save(prefix, secs, &report)?;
         if let Ok(mut g) = self.repro_written.lock() {
             *g = Some(out.0.clone());
         }
