@@ -495,13 +495,23 @@ impl NativeFamily for Qwen4Family {
     }
 
     fn translator_for(&self, opts: &GenerationOptions) -> Self::Translator {
-        let pending_think_open = if opts.think_mode.thinks() && !opts.continue_reply {
+        let pending_think_open = if opts.continue_reply {
+            None
+        } else if opts.think_mode.thinks() {
             Some(match self.chat_format {
                 ChatFormat::C => "<think>\n",
                 ChatFormat::Template => "<think>",
             })
         } else {
-            None
+            // In Template mode, `split_reasoning` splits past assistant turns at
+            // the first `</think>` even without a leading `<think>`. Emitting an
+            // empty `<think></think>` prefix on non-thinking replies ensures a
+            // reply that mentions literal `</think>` in prose is never split into
+            // bogus reasoning when re-rendered from text (M1 hazard 1).
+            match self.chat_format {
+                ChatFormat::C => None,
+                ChatFormat::Template => Some("<think></think>"),
+            }
         };
         Qwen4Translator { pending_think_open }
     }
@@ -1057,6 +1067,71 @@ mod tests {
                 4.0,
                 f32::NEG_INFINITY
             ]
+        );
+    }
+
+    #[test]
+    fn template_nothink_reply_mentioning_close_think_does_not_missplit() {
+        let fam = test_family(ChatFormat::Template, ThinkMode::Off, None);
+        let opts = GenerationOptions {
+            think_mode: ThinkMode::Off,
+            ..GenerationOptions::default()
+        };
+        let mut tr = fam.translator_for(&opts);
+        let mut utf8 = Utf8Stream::default();
+
+        // Model generates prose mentioning a literal `</think>` token.
+        let mut ids = fam.vocab.tokenize_text("The ");
+        ids.push(fam.vocab.think_end);
+        ids.extend(fam.vocab.tokenize_text(" tag closes."));
+
+        let mut streamed = String::new();
+        for id in to_u32(&ids) {
+            streamed.push_str(&fam.translate(&mut tr, id, &mut utf8));
+        }
+        streamed.push_str(&utf8.flush());
+        assert_eq!(streamed, "<think></think>The </think> tag closes.");
+
+        // Re-rendering that saved assistant reply in Template mode must keep
+        // reasoning empty (`<think></think>`) and preserve `"The "` in the reply.
+        let rerendered = fam.render(Kind::Assistant, &streamed, Some(Kind::User), false, 0);
+        let ts = u32::try_from(fam.vocab.think_start).unwrap();
+        let te = u32::try_from(fam.vocab.think_end).unwrap();
+        let open_idx = rerendered.iter().position(|&id| id == ts).unwrap();
+        assert_eq!(
+            rerendered.get(open_idx + 1),
+            Some(&te),
+            "reasoning must be empty, got {:?}",
+            decode_ids(&fam.vocab, &rerendered)
+        );
+        let decoded = decode_ids(&fam.vocab, &rerendered);
+        assert!(
+            decoded.contains("<think></think>The </think> tag closes."),
+            "{decoded:?}"
+        );
+    }
+
+    #[test]
+    fn c_format_preserves_assistant_whitespace_on_rerender_while_template_trims() {
+        let reply = "<think>\nplan \n</think>\n answer \n";
+        let fam_c = test_family(ChatFormat::C, ThinkMode::Medium, None);
+        let c_decoded = decode_ids(
+            &fam_c.vocab,
+            &fam_c.render(Kind::Assistant, reply, Some(Kind::User), true, 0),
+        );
+        assert!(
+            c_decoded.contains("<think>\nplan \n</think>\n answer \n"),
+            "{c_decoded:?}"
+        );
+
+        let fam_t = test_family(ChatFormat::Template, ThinkMode::Medium, None);
+        let t_decoded = decode_ids(
+            &fam_t.vocab,
+            &fam_t.render(Kind::Assistant, reply, Some(Kind::User), true, 0),
+        );
+        assert!(
+            t_decoded.contains("<think>plan</think>answer"),
+            "{t_decoded:?}"
         );
     }
 }
