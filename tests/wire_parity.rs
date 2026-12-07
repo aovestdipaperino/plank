@@ -198,17 +198,3 @@ fn the_engines_catalog_names_only_installable_roles() {
         }
     }
 }
-
-/// The frozen legacy manifests must still parse with plank's own parser.
-///
-/// `ds4.manifest` and `qwen.manifest` stay in the repo only so older plank
-/// releases keep upgrading against them; new plank no longer installs from
-/// them, so this checks parsing only, not installable kinds.
-#[test]
-fn the_frozen_manifests_still_parse() {
-    for name in ["ds4.manifest", "qwen.manifest"] {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
-        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
-        plank::manifest::parse(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
-    }
-}

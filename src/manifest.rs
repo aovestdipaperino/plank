@@ -25,12 +25,8 @@ use std::path::{Path, PathBuf};
 pub struct EngineId(&'static str);
 
 impl EngineId {
-    /// `DeepSeek` V4 Flash Vision-Experimental, the shipped default.
-    pub const DS4VISION: Self = Self("ds4vision");
-    /// `DeepSeek` V4.1 Flash.
-    pub const DS41: Self = Self("ds41");
-    /// Qwen3.8-Flash-Next.
-    pub const QWEN: Self = Self("qwen");
+    /// Qwen4-35B-A3B (`Q4_K` experts), the default engine.
+    pub const QWEN4FAST: Self = Self("qwen4fast");
 
     /// A validated, interned id, or `None` for an invalid name.
     ///
@@ -61,13 +57,13 @@ impl EngineId {
         self.0
     }
 
-    /// Parses the detached helper's argv. A helper spawned by a plank that
-    /// predates engines passes `ds4` or nothing, which is today's `ds4vision`.
+    /// Parses the detached helper's argv into a validated engine id.
     #[must_use]
     pub fn from_legacy_arg(s: &str) -> Option<Self> {
-        match s {
-            "" | "ds4" => Some(Self::DS4VISION),
-            other => Self::new(other),
+        if s.is_empty() {
+            Some(Self::QWEN4FAST)
+        } else {
+            Self::new(s)
         }
     }
 }
@@ -488,39 +484,39 @@ mod tests {
     fn in_variants_nest_under_the_given_root() {
         let root = Path::new("/tmp/some-root");
         assert_eq!(
-            installed_path_in(root, EngineId::DS4VISION),
-            root.join("engines/ds4vision.installed.json")
+            installed_path_in(root, EngineId::QWEN4FAST),
+            root.join("engines/qwen4fast.installed.json")
         );
         assert_eq!(
-            staging_dir_in(root, EngineId::DS4VISION),
-            root.join("staging/ds4vision")
+            staging_dir_in(root, EngineId::QWEN4FAST),
+            root.join("staging/qwen4fast")
         );
         assert_eq!(downloads_dir_in(root), root.join("downloads"));
         assert_eq!(
-            local_path_for_in(root, EngineId::DS4VISION, "main"),
-            Some(root.join("ds4vision.gguf"))
+            local_path_for_in(root, EngineId::QWEN4FAST, "main"),
+            Some(root.join("qwen4fast.gguf"))
         );
         assert_eq!(
-            local_path_for_in(root, EngineId::DS4VISION, "vision"),
-            Some(root.join("ds4vision.vision.gguf"))
+            local_path_for_in(root, EngineId::QWEN4FAST, "vision"),
+            Some(root.join("qwen4fast.vision.gguf"))
         );
         assert_eq!(
-            local_path_for_in(root, EngineId::DS4VISION, "mtp"),
-            Some(root.join("ds4vision.mtp.gguf"))
+            local_path_for_in(root, EngineId::QWEN4FAST, "mtp"),
+            Some(root.join("qwen4fast.mtp.gguf"))
         );
-        assert_eq!(local_path_for_in(root, EngineId::DS4VISION, "bogus"), None);
+        assert_eq!(local_path_for_in(root, EngineId::QWEN4FAST, "bogus"), None);
     }
 
     #[test]
     fn paths_nest_under_the_plank_directory() {
         let root = plank_dir();
         assert_eq!(
-            installed_path(EngineId::DS4VISION),
-            root.join("engines/ds4vision.installed.json")
+            installed_path(EngineId::QWEN4FAST),
+            root.join("engines/qwen4fast.installed.json")
         );
         assert_eq!(
-            staging_dir(EngineId::DS4VISION),
-            root.join("staging/ds4vision")
+            staging_dir(EngineId::QWEN4FAST),
+            root.join("staging/qwen4fast")
         );
         assert_eq!(downloads_dir(), root.join("downloads"));
     }
@@ -598,19 +594,19 @@ mod tests {
         let root = Path::new("/tmp/plank-set-test");
         for (a, b) in [
             (
-                installed_path_in(root, EngineId::DS4VISION),
-                installed_path_in(root, EngineId::QWEN),
+                installed_path_in(root, EngineId::QWEN4FAST),
+                installed_path_in(root, EngineId::new("qwen4").unwrap()),
             ),
             (
-                staging_dir_in(root, EngineId::DS4VISION),
-                staging_dir_in(root, EngineId::QWEN),
+                staging_dir_in(root, EngineId::QWEN4FAST),
+                staging_dir_in(root, EngineId::new("qwen4").unwrap()),
             ),
         ] {
             assert_ne!(a, b);
         }
         assert_ne!(
-            local_path_for_in(root, EngineId::DS4VISION, "main"),
-            local_path_for_in(root, EngineId::QWEN, "main"),
+            local_path_for_in(root, EngineId::QWEN4FAST, "main"),
+            local_path_for_in(root, EngineId::new("qwen4").unwrap(), "main"),
         );
     }
 
@@ -623,7 +619,11 @@ mod tests {
     #[test]
     fn the_sets_never_share_a_path() {
         let root = Path::new("/tmp/plank-set-disjoint");
-        let ids = [EngineId::DS4VISION, EngineId::DS41, EngineId::QWEN];
+        let ids = [
+            EngineId::QWEN4FAST,
+            EngineId::new("gemma4-e4b").unwrap(),
+            EngineId::new("qwen4").unwrap(),
+        ];
         for (i, a) in ids.iter().enumerate() {
             for b in &ids[i + 1..] {
                 let (a, b) = (*a, *b);
@@ -677,12 +677,15 @@ mod tests {
     /// that predates engines passes nothing.
     #[test]
     fn the_set_round_trips_through_argv() {
-        for id in [EngineId::DS4VISION, EngineId::DS41, EngineId::QWEN] {
+        for id in [
+            EngineId::QWEN4FAST,
+            EngineId::new("gemma4-e4b").unwrap(),
+            EngineId::new("qwen4").unwrap(),
+        ] {
             assert_eq!(EngineId::from_legacy_arg(id.as_str()), Some(id), "{id}");
         }
-        assert_eq!(EngineId::from_legacy_arg("ds4"), Some(EngineId::DS4VISION));
         // An older helper passes nothing at all; that path must keep working.
-        assert_eq!(EngineId::from_legacy_arg(""), Some(EngineId::DS4VISION));
+        assert_eq!(EngineId::from_legacy_arg(""), Some(EngineId::QWEN4FAST));
     }
 
     /// Adoption considers only the roles a manifest lists, so a Qwen manifest
@@ -840,15 +843,20 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.as_str(), "my-engine");
         assert!(EngineId::new("Bad").is_none());
-        assert_eq!(EngineId::new("ds4vision"), Some(EngineId::DS4VISION));
+        assert_eq!(EngineId::new("qwen4fast"), Some(EngineId::QWEN4FAST));
     }
 
     #[test]
     fn legacy_helper_args_map_onto_engines() {
-        assert_eq!(EngineId::from_legacy_arg(""), Some(EngineId::DS4VISION));
-        assert_eq!(EngineId::from_legacy_arg("ds4"), Some(EngineId::DS4VISION));
-        assert_eq!(EngineId::from_legacy_arg("ds41"), Some(EngineId::DS41));
-        assert_eq!(EngineId::from_legacy_arg("qwen"), Some(EngineId::QWEN));
+        assert_eq!(EngineId::from_legacy_arg(""), Some(EngineId::QWEN4FAST));
+        assert_eq!(
+            EngineId::from_legacy_arg("gemma4-e4b"),
+            Some(EngineId::new("gemma4-e4b").unwrap())
+        );
+        assert_eq!(
+            EngineId::from_legacy_arg("qwen4"),
+            Some(EngineId::new("qwen4").unwrap())
+        );
         assert_eq!(EngineId::from_legacy_arg("NOPE"), None);
     }
 
@@ -883,7 +891,11 @@ mod tests {
     #[test]
     fn engines_never_share_a_path() {
         let root = Path::new("/r");
-        let ids = [EngineId::DS4VISION, EngineId::DS41, EngineId::QWEN];
+        let ids = [
+            EngineId::QWEN4FAST,
+            EngineId::new("gemma4-e4b").unwrap(),
+            EngineId::new("qwen4").unwrap(),
+        ];
         let mut seen = std::collections::HashSet::new();
         for id in ids {
             for p in [installed_path_in(root, id), staging_dir_in(root, id)]
@@ -904,10 +916,13 @@ mod tests {
         let root = std::env::temp_dir().join(format!("plank-ids-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("engines")).unwrap();
-        std::fs::write(root.join("engines/qwen.installed.json"), "{}").unwrap();
+        std::fs::write(root.join("engines/qwen4.installed.json"), "{}").unwrap();
         std::fs::write(root.join("engines/Bad.installed.json"), "{}").unwrap();
         std::fs::write(root.join("engines/notes.txt"), "").unwrap();
-        assert_eq!(installed_ids_in(&root), vec![EngineId::QWEN]);
+        assert_eq!(
+            installed_ids_in(&root),
+            vec![EngineId::new("qwen4").unwrap()]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

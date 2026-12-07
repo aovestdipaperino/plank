@@ -5023,5 +5023,16 @@ rather than defaulting to `ModelFamily::Qwen`. Defaulting to `Qwen` would
 misclassify DeepSeek, Llama, or GLM files as Qwen4; `ModelFamily::Unknown` lets
 routing refuse them cleanly as unsupported.
 
+### Reusable M5 Max Metal tuning findings (from deleted `qwen38-tune/`)
+
+Before `qwen38-tune/` was removed in M6, its M5 Max experiments established:
+raw memory copy bandwidth is 535.4 GB/s; `kernel_qwen4_gdn_scan_r4` accounts
+for ~26% of prefill; Metal 4 NAX TensorOps wins on attention and indexer
+prefill (-18.6% at T=2048, -24.6% at T=6144) and lossless FP32 dense GEMM
+(-13.6% to -19.1%); MTP draft LM head prefix pruning to 65,536 rows won +3.63%
+lossless; MTP depth `k=2` regressed -10.30%; blocked conv (`PREFILL_REUSE`) and
+`<8192` `HC_NORM_REUSE` regressed.
+
+
 
 

@@ -52,8 +52,8 @@ pub struct ModelMeta<'a> {
     /// `version` of the engine's installed record, i.e. which artifact set is
     /// on disk. `None` when no manifest is installed.
     pub artifact_version: Option<u32>,
-    /// The companion GGUF in effect: the `DSpark` draft checkpoint for
-    /// `DeepSeek`, the PLE n-gram sidecar for Qwen. Empty when none is configured.
+    /// The companion GGUF in effect (e.g. an MTP draft checkpoint). Empty when
+    /// none is configured.
     pub companion: &'a str,
     /// File name of the main artifact the installed manifest declares — the
     /// weights' real name, which a symlinked `path` hides. Empty when no
@@ -715,7 +715,7 @@ mod tests {
                 family: "ds4",
                 syntax: "dsml",
                 artifact_version: Some(7),
-                companion: "/home/u/.plank/ds4flash.dspark.gguf",
+                companion: "/home/u/.plank/inkling2-fast.mtp.gguf",
                 weights_file: "DeepSeek-V4-Flash-Vision-Exp-IQ2XXS.gguf",
                 hf_url: "https://huggingface.co/antirez/deepseek-v4-gguf",
                 delta_clone_of: "",
@@ -797,7 +797,7 @@ mod tests {
         );
         assert!(!section.contains("/resolve/"), "no download URL: {section}");
         assert!(
-            section.contains("- companion: /home/u/.plank/ds4flash.dspark.gguf"),
+            section.contains("- companion: /home/u/.plank/inkling2-fast.mtp.gguf"),
             "{section}"
         );
         // It moved out of `## Generation`, so it must not be in both places.

@@ -176,9 +176,10 @@ fn model_name(entry: &SessionEntry) -> String {
         .unwrap_or("");
     let stem = name.strip_suffix(".kv").unwrap_or(name);
     match stem.rsplit('.').next().filter(|_| stem.contains('.')) {
-        Some("ds4") => "DeepSeek V4 Flash",
-        Some("ds41") => "DeepSeek V4.1 Flash",
-        Some("qwen") => "Qwen3.8 Flash Next",
+        Some("qwn" | "qwen") => "Qwen4 35B A3B",
+        Some("gemma") => "Gemma 4",
+        Some("flint") => "Flint",
+        Some("inkling") => "Inkling 2",
         _ => "unknown",
     }
     .to_string()
@@ -740,11 +741,11 @@ mod tests {
             meta("b", (today - 3).cast_unsigned() * DAY, 400, 7200),
             meta("c", (today - 1).cast_unsigned() * DAY, 400, 60),
         ];
-        let entries = [entry("a", "ds4"), entry("b", "ds41"), entry("c", "ds41")];
+        let entries = [entry("a", "gemma"), entry("b", "qwn"), entry("c", "qwn")];
         let f = Stats::build(&metas, &entries, now, 0).figures(Scope::AllTime);
         assert_eq!(f.most_active_day, Some(today - 3));
         assert_eq!(f.longest_session_secs, 7200);
-        assert_eq!(f.favorite_model.as_deref(), Some("DeepSeek V4.1 Flash"));
+        assert_eq!(f.favorite_model.as_deref(), Some("Qwen4 35B A3B"));
     }
 
     #[test]
@@ -799,7 +800,7 @@ mod tests {
         let now = today * DAY;
         // Only an entry, no meta for it at all: it must contribute nothing,
         // and the report must still render without panicking.
-        let st = Stats::build(&[], &[entry("orphan_entry", "ds4")], now, 0);
+        let st = Stats::build(&[], &[entry("orphan_entry", "qwn")], now, 0);
         let f = st.figures(Scope::AllTime);
         assert_eq!(f.sessions, 0);
         assert_eq!(f.favorite_model, None);
@@ -856,11 +857,11 @@ mod tests {
         let today = 20_713;
         let now = today * DAY;
         let metas = [meta("a", (today - 1) * DAY, 4_000, 3_600)];
-        let st = Stats::build(&metas, &[entry("a", "ds4")], now, 0);
+        let st = Stats::build(&metas, &[entry("a", "qwn")], now, 0);
         let out = render(&st, Scope::AllTime, false, true);
         assert!(!out.contains('\x1b'));
         for needle in [
-            "Favorite model: DeepSeek V4 Flash",
+            "Favorite model: Qwen4 35B A3B",
             "Total tokens: 1.0k",
             "Sessions: 1",
             "Days started: 1/2",
@@ -973,9 +974,9 @@ mod tests {
         let today = 20_713;
         let now = today * DAY;
         let metas = [meta("a", (today - 1) * DAY, 4_000, 3_600)];
-        let st = Stats::build(&metas, &[entry("a", "ds41")], now, 0);
+        let st = Stats::build(&metas, &[entry("a", "qwn")], now, 0);
         let out = render(&st, Scope::AllTime, false, true);
-        assert!(out.contains("Favorite model: DeepSeek V4.1 Flash"));
+        assert!(out.contains("Favorite model: Qwen4 35B A3B"));
         assert!(out.contains("  Total tokens:"), "columns collided:\n{out}");
     }
 

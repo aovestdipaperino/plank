@@ -94,7 +94,7 @@ on fork and `end_subagent_fork`, no stored payload and no new rungs while
 `in_sidechain()`, and live rungs held by the GC keep set.
 
 **Staged artifact swap.** `downloader::swap_staged` has to move the staged
-`ds4.manifest` after everything else, because a landed manifest is what tells
+manifest after everything else, because a landed manifest is what tells
 the next launch the rest of the set landed too.
 
 **Two front ends.** Slash commands are implemented twice in `ui.rs`, once for
@@ -159,8 +159,7 @@ sections are off-limits to a plugin's `settings.json` - `engine.*`,
 - **Correctness:** edge cases, error paths, `unwrap`/`expect` on input that can
   legitimately be absent, off-by-one in slicing and truncation.
 - **Tests:** do they verify real behavior, or restate the implementation?
-  Native-engine code must be `#[cfg(ds4_engine)]`-gated so the EchoEngine path
-  still builds and tests.
+  Pure logic tests must run without a model on disk via `EchoEngine`.
 - **Docs:** a new invariant belongs in `FINDINGS.md`; anything about the model
   looping goes in `docs/LOOP-FINDINGS.md` instead.
 

@@ -243,7 +243,7 @@ fn managed_path(id: crate::manifest::EngineId, role: &str) -> PathBuf {
 /// Default model location used when `-m` is not supplied.
 #[must_use]
 pub fn default_model_path() -> PathBuf {
-    managed_path(crate::manifest::EngineId::DS4VISION, "main")
+    managed_path(crate::manifest::EngineId::QWEN4FAST, "main")
 }
 
 /// Download URL and size of `role` for the selected engine, from the catalog
@@ -2698,7 +2698,7 @@ mod tests {
 
     #[test]
     fn default_path_is_under_plank() {
-        assert!(default_model_path().ends_with(".plank/ds4vision.gguf"));
+        assert!(default_model_path().ends_with(".plank/qwen4fast.gguf"));
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -2756,7 +2756,7 @@ mod tests {
         use std::cell::Cell;
         let root = crate::downloader::tests::tempdir();
         std::fs::write(
-            installed_at(&root, crate::manifest::EngineId::DS4VISION),
+            installed_at(&root, crate::manifest::EngineId::QWEN4FAST),
             manifest_text(4, 100),
         )
         .expect("write");
@@ -2764,7 +2764,7 @@ mod tests {
         let text = catalog_text(4, 100);
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| {
                 fetched.set(true);
                 Some(text.clone())
@@ -2774,7 +2774,11 @@ mod tests {
         );
         assert!(fetched.get(), "the catalog is fetched for the V4 engine");
         assert!(
-            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::DS41).exists(),
+            !crate::manifest::installed_path_in(
+                &root,
+                crate::manifest::EngineId::new("gemma4-e4b").unwrap()
+            )
+            .exists(),
             "nothing is recorded for the V4.1 set"
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -2792,7 +2796,7 @@ mod tests {
         let text = catalog_text(7, 100);
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| {
                 fetched.set(true);
                 Some(text.clone())
@@ -2809,23 +2813,23 @@ mod tests {
         let root = std::env::temp_dir().join(format!("plank-cat-offer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        // qwen installed at v1 on disk.
-        std::fs::write(root.join("qwen.gguf"), vec![0u8; 3]).unwrap();
+        // qwen4 installed at v1 on disk.
+        std::fs::write(root.join("qwen4.gguf"), vec![0u8; 3]).unwrap();
         let files = format!(
             r#"{{"main":{{"name":"q","url":"https://h/q","bytes":3,"sha256":"{}"}}}}"#,
             "c".repeat(64)
         );
         std::fs::create_dir_all(root.join("engines")).unwrap();
         std::fs::write(
-            crate::manifest::installed_path_in(&root, EngineId::QWEN),
+            crate::manifest::installed_path_in(&root, EngineId::new("qwen4").unwrap()),
             format!(r#"{{"version":1,"files":{files}}}"#),
         )
         .unwrap();
-        let fetched = catalog_with("qwen", 2, &files, 10_000);
+        let fetched = catalog_with("qwen4", 2, &files, 10_000);
         let offered = std::cell::RefCell::new(None);
         check_manifest_at_startup_in(
             &root,
-            EngineId::QWEN,
+            EngineId::new("qwen4").unwrap(),
             &|| Some(fetched.clone()),
             &|_, _| Ok(()),
             &|m, from| {
@@ -2850,7 +2854,7 @@ mod tests {
         let fetched = catalog_with("other", 1, &files, 10_000);
         check_manifest_at_startup_in(
             &root,
-            EngineId::QWEN,
+            EngineId::new("qwen4").unwrap(),
             &|| Some(fetched.clone()),
             &|_, _| panic!("no spawn"),
             &|_, _| panic!("no prompt"),
@@ -2924,7 +2928,7 @@ mod tests {
         let main = root.join("present.gguf");
         std::fs::write(&main, b"x").expect("write");
         let sel = crate::engines::Selection {
-            id: Some(EngineId::QWEN),
+            id: Some(EngineId::new("qwen4").unwrap()),
             main,
             mtp: None,
             vision: None,
@@ -3134,7 +3138,7 @@ mod tests {
     /// The published catalog carrying [`manifest_text`]'s files as the
     /// `ds4vision` engine at `version`.
     fn catalog_text(version: u32, bytes: u64) -> String {
-        catalog_with("ds4vision", version, &main_files(bytes), 10_000)
+        catalog_with("qwen4fast", version, &main_files(bytes), 10_000)
     }
 
     /// A `spawn` stub recording whether it was called, for asserting a path
@@ -3166,7 +3170,7 @@ mod tests {
         // confirm stub that panics if called doubles as proof of that.
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(text.clone()),
             &spawn,
             &|_, _| panic!("must not even ask on a bare first run"),
@@ -3176,7 +3180,7 @@ mod tests {
             "must not spawn a background download on a bare first run"
         );
         assert!(
-            crate::downloader::read_job_in(&root, crate::manifest::EngineId::DS4VISION).is_none(),
+            crate::downloader::read_job_in(&root, crate::manifest::EngineId::QWEN4FAST).is_none(),
             "finding 4: a bare first run must not plant a job either — \
              `/model download` right after would trigger a redundant full \
              background re-fetch of the file `ensure_model` is about to get \
@@ -3311,7 +3315,7 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         let installed = manifest_text(3, 100);
         std::fs::write(
-            installed_at(&root, crate::manifest::EngineId::DS4VISION),
+            installed_at(&root, crate::manifest::EngineId::QWEN4FAST),
             &installed,
         )
         .expect("installed");
@@ -3322,7 +3326,7 @@ mod tests {
         let (called, spawn) = spy_spawn();
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(remote_text.clone()),
             &spawn,
             &|_, _| panic!("a declined version must not even reach the confirm prompt"),
@@ -3394,7 +3398,7 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         let installed = manifest_text(3, 100);
         std::fs::write(
-            installed_at(&root, crate::manifest::EngineId::DS4VISION),
+            installed_at(&root, crate::manifest::EngineId::QWEN4FAST),
             &installed,
         )
         .expect("installed");
@@ -3403,7 +3407,7 @@ mod tests {
         // `confirm` returns `Some(false)`: the user is asked and says no.
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(remote_text.clone()),
             &spawn,
             &|_, _| Some(false),
@@ -3432,7 +3436,7 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         let installed = manifest_text(3, 100);
         std::fs::write(
-            installed_at(&root, crate::manifest::EngineId::DS4VISION),
+            installed_at(&root, crate::manifest::EngineId::QWEN4FAST),
             &installed,
         )
         .expect("installed");
@@ -3440,7 +3444,7 @@ mod tests {
         let (called, spawn) = spy_spawn();
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(remote_text.clone()),
             &spawn,
             &|_, _| None,
@@ -3471,7 +3475,7 @@ mod tests {
         error: Option<&str>,
     ) -> crate::downloader::State {
         crate::downloader::State {
-            set: crate::manifest::EngineId::DS4VISION.as_str().to_string(),
+            set: crate::manifest::EngineId::QWEN4FAST.as_str().to_string(),
             pid: std::process::id(),
             version,
             current: String::new(),
@@ -3494,7 +3498,7 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         let installed = manifest_text(3, 100);
         std::fs::write(
-            installed_at(&root, crate::manifest::EngineId::DS4VISION),
+            installed_at(&root, crate::manifest::EngineId::QWEN4FAST),
             &installed,
         )
         .expect("installed");
@@ -3509,7 +3513,7 @@ mod tests {
         let (called, spawn) = spy_spawn();
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(remote_text.clone()),
             &spawn,
             &|_, _| Some(true),
@@ -3525,7 +3529,7 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         let installed = manifest_text(3, 100);
         std::fs::write(
-            installed_at(&root, crate::manifest::EngineId::DS4VISION),
+            installed_at(&root, crate::manifest::EngineId::QWEN4FAST),
             &installed,
         )
         .expect("installed");
@@ -3540,7 +3544,7 @@ mod tests {
         let (called, spawn) = spy_spawn();
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(remote_text.clone()),
             &spawn,
             &|_, _| panic!("a Delete-cancelled version must not even reach the confirm prompt"),
@@ -3559,7 +3563,7 @@ mod tests {
         let root = crate::downloader::tests::tempdir();
         std::fs::create_dir_all(&root).expect("root");
         std::fs::write(
-            crate::manifest::local_path_for_in(&root, crate::manifest::EngineId::DS4VISION, "main")
+            crate::manifest::local_path_for_in(&root, crate::manifest::EngineId::QWEN4FAST, "main")
                 .expect("main path"),
             vec![0u8; 100],
         )
@@ -3569,7 +3573,7 @@ mod tests {
         let (called, spawn) = spy_spawn();
         check_manifest_at_startup_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &|| Some(text.clone()),
             &spawn,
             &|_, _| panic!("an adopt must not reach the confirm prompt"),
@@ -3577,7 +3581,7 @@ mod tests {
         assert!(!called.load(Ordering::Relaxed), "an adopt must not spawn");
         let recorded = crate::manifest::read_at(&crate::manifest::installed_path_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("installed manifest recorded");
         assert_eq!(recorded.version, 3);

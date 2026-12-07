@@ -1037,37 +1037,11 @@ fn post_cfg_early_exit(
 /// user's model files. Every other launch migrates before the real
 /// `parse_config`, because the `engines.local.json` default a ds41-only
 /// install gets must exist before the catalog choice is resolved.
-fn should_migrate(provisional: &plank::config::AgentConfig) -> bool {
-    !answers_and_exits(provisional)
-}
-
 /// Whether the run is a read-only answer that exits before any session:
 /// `--help`, `--version`, or one of the `--dump-*` diagnostics
 /// ([`post_cfg_early_exit`]).
 fn answers_and_exits(cfg: &plank::config::AgentConfig) -> bool {
     cfg.show_help || cfg.show_version || cfg.dump_config || cfg.dump_profiles || cfg.dump_engines
-}
-
-/// Renames any old `ModelSet` layout into the engine layout, when
-/// [`should_migrate`] allows it, printing one line per skipped move.
-fn migrate_engine_layout(provisional: &plank::config::AgentConfig) {
-    if !should_migrate(provisional) {
-        return;
-    }
-    migrate_engine_layout_unconditionally();
-}
-
-/// Renames any old `ModelSet` layout into the engine layout, unconditionally.
-///
-/// `plank serve` has no `--help`/`--version`/`--dump-config` early exits of
-/// its own — it always goes on to `make_engine` — so it must always migrate
-/// first, unlike `main`'s gated [`migrate_engine_layout`]. Skipping this
-/// would let `plank serve --help` on an old home reach `make_engine` without
-/// ever having migrated, and offer an 87 GB download.
-fn migrate_engine_layout_unconditionally() {
-    for w in plank::enginemigrate::migrate() {
-        eprintln!("{w}");
-    }
 }
 
 /// Removes this plank's Low labels when dropped at the end of `main`.
@@ -1152,7 +1126,7 @@ fn main() -> ExitCode {
         println!("{}", plank::logo::version_line());
         return ExitCode::SUCCESS;
     }
-    migrate_engine_layout(&provisional);
+    // Legacy engine layout migration was removed in M6.
     // `--chdir` has to happen before the plugin scan (and therefore before
     // project settings, which are also cwd-scoped) rather than after, or the
     // plugin set built here would reflect the launch directory instead of the
@@ -2007,7 +1981,7 @@ fn run_serve(args: &[String]) -> ExitCode {
             .unwrap_or_else(|_| {
                 plank::config::AgentConfig::from_settings(&plank::settings::Settings::default())
             });
-    migrate_engine_layout_unconditionally();
+    // Legacy engine layout migration was removed in M6.
     let launch_cwd = std::env::current_dir().unwrap_or_default();
     let mut plugins = plank::plugins::load_default(&launch_cwd);
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -2134,57 +2108,6 @@ mod tests {
         assert!(!resolution_is_fatal(&cfg));
     }
 
-    #[test]
-    fn help_version_and_dump_config_never_migrate() {
-        let base = plank::config::AgentConfig::from_settings(&plank::settings::Settings::default());
-        assert!(should_migrate(&base));
-        for flag in [
-            "--help",
-            "--version",
-            "--dump-config",
-            "--dump-profiles",
-            "--dump-engines",
-        ] {
-            let cfg = plank::config::parse_options_with(
-                &plank::settings::Settings::default(),
-                &[flag.to_string()],
-            )
-            .expect("parses");
-            assert!(!should_migrate(&cfg), "{flag} must not migrate");
-        }
-    }
-
-    #[test]
-    fn serve_migrates_regardless_of_should_migrate() {
-        // `run_serve` has no early exit for `--help`/`--version`/`--dump-config`
-        // — it always reaches `make_engine` — so its migration call must not be
-        // gated by `should_migrate` the way `main`'s is.
-        // `migrate_engine_layout_unconditionally` (what `run_serve` calls) takes
-        // no `AgentConfig` at all, so there is nothing for a flag to gate — the
-        // type signature itself is the guarantee. This test pins that: `main`'s
-        // own launch still skips migration for these flags, via the separate,
-        // gated `migrate_engine_layout`/`should_migrate` path.
-        for flag in [
-            "--help",
-            "--version",
-            "--dump-config",
-            "--dump-profiles",
-            "--dump-engines",
-        ] {
-            let cfg = plank::config::parse_options_with(
-                &plank::settings::Settings::default(),
-                &[flag.to_string()],
-            )
-            .expect("parses");
-            assert!(
-                !should_migrate(&cfg),
-                "{flag} still must not migrate main's own launch"
-            );
-        }
-        // Not calling `migrate_engine_layout_unconditionally` here: it reads and
-        // writes the real `~/.plank`, which tests must never touch.
-    }
-
     fn scratch_root(tag: &str) -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!("plank-main-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&p);
@@ -2217,7 +2140,7 @@ mod tests {
         let sel = cfg.selection.as_ref().expect("selection");
         assert_eq!(sel.main, clone);
         assert_eq!(cfg.model_path.as_ref(), Some(&sel.main));
-        assert_eq!(sel.id, Some(plank::manifest::EngineId::DS4VISION));
+        assert_eq!(sel.id, Some(plank::manifest::EngineId::QWEN4FAST));
         assert_eq!(sel.mtp, Some(root.join("ds4vision.mtp.gguf")));
         assert_eq!(sel.vision, Some(root.join("ds4vision.vision.gguf")));
         assert!(!sel.managed_main);
@@ -2246,7 +2169,7 @@ mod tests {
         assert_eq!(cfg.model_spec.as_deref(), Some("qwen"));
         assert_eq!(
             cfg.selection.as_ref().and_then(|s| s.id),
-            Some(plank::manifest::EngineId::QWEN)
+            Some(plank::manifest::EngineId::new("qwen4").unwrap())
         );
         let _ = std::fs::remove_dir_all(&root);
     }

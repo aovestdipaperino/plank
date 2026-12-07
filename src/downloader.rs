@@ -2108,7 +2108,7 @@ fn part_bytes_on_disk(root: &Path, set: crate::manifest::EngineId) -> u64 {
 pub fn cancel_prompt_in(root: &Path) -> Option<String> {
     let state = live_state_in(root)?;
     let set = crate::manifest::EngineId::from_legacy_arg(&state.set)
-        .unwrap_or(crate::manifest::EngineId::DS4VISION);
+        .unwrap_or(crate::manifest::EngineId::QWEN4FAST);
     in_flight(state.phase).then(|| {
         format!(
             "Cancel the model download? {:.1} GB on disk in partial files.\n\
@@ -2234,7 +2234,7 @@ pub(crate) mod tests {
 
     pub(crate) fn a_state() -> State {
         State {
-            set: crate::manifest::EngineId::DS4VISION.as_str().to_string(),
+            set: crate::manifest::EngineId::QWEN4FAST.as_str().to_string(),
             pid: 4711,
             version: 3,
             current: "main".to_string(),
@@ -2473,7 +2473,7 @@ pub(crate) mod tests {
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
@@ -2481,18 +2481,18 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged file"),
             b"abc"
         );
         assert!(
-            !part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "the .part is consumed"
         );
         assert!(
-            crate::manifest::staged_manifest_path_in(&root, crate::manifest::EngineId::DS4VISION)
+            crate::manifest::staged_manifest_path_in(&root, crate::manifest::EngineId::QWEN4FAST)
                 .exists(),
             "the manifest is staged alongside the artifacts"
         );
@@ -2506,17 +2506,17 @@ pub(crate) mod tests {
         let m = manifest_for(&[("main", b"abc".as_slice(), EMPTY_SHA)]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
         assert!(matches!(outcome, Outcome::Failed(_)), "got {outcome:?}");
         assert!(
-            !part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "bad bytes are discarded"
         );
         assert!(
-            !staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "nothing is staged"
         );
     }
@@ -2530,7 +2530,7 @@ pub(crate) mod tests {
         m.files.get_mut("main").expect("main").bytes = 10;
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
@@ -2538,7 +2538,7 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(part_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("part survives"),
@@ -2551,11 +2551,11 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         std::fs::write(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"a",
         )
         .expect("seed a partial");
@@ -2563,13 +2563,13 @@ pub(crate) mod tests {
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
         assert_eq!(outcome, Outcome::Cancelled);
         assert!(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "keep means keep"
         );
         // Fix C: a Keep cancel's whole point is "stop now, resume later", so
@@ -2586,11 +2586,11 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         std::fs::write(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"a",
         )
         .expect("seed a partial");
@@ -2598,13 +2598,13 @@ pub(crate) mod tests {
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
         assert_eq!(outcome, Outcome::Cancelled);
         assert!(
-            !part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "delete means delete"
         );
         assert!(
@@ -2620,16 +2620,16 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         std::fs::write(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"abc",
         )
         .expect("pre-staged");
         std::fs::write(
-            staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             ABC_SHA,
         )
         .expect("sidecar");
@@ -2639,7 +2639,7 @@ pub(crate) mod tests {
             panic!("must not refetch a staged artifact")
         };
         assert_eq!(
-            run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &never),
+            run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &never),
             Outcome::Verified
         );
     }
@@ -2654,24 +2654,24 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         // A same-named artifact from an older, shorter manifest version.
         std::fs::write(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"ab",
         )
         .expect("stale, wrong size");
         std::fs::write(
-            staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             ABC_SHA,
         )
         .expect("stale sidecar");
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
@@ -2679,7 +2679,7 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("re-staged"),
@@ -2699,7 +2699,7 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         // Same length as "abc" (3 bytes), different content and a sidecar
@@ -2707,19 +2707,19 @@ pub(crate) mod tests {
         // stale artifact looks like after `one_artifact` staged it honestly
         // for a different version.
         std::fs::write(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"xyz",
         )
         .expect("stale, same size");
         std::fs::write(
-            staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             EMPTY_SHA,
         )
         .expect("stale sidecar");
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", b"abc".to_vec())]),
         );
@@ -2727,7 +2727,7 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("re-staged"),
@@ -2756,16 +2756,16 @@ pub(crate) mod tests {
         // not an error) so the .part is left behind for resume.
         let half = full.len() / 2;
         let first = serving(&[("main", full[..half].to_vec())]);
-        let outcome1 = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &first);
+        let outcome1 = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &first);
         assert!(matches!(outcome1, Outcome::Failed(_)), "got {outcome1:?}");
         assert!(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "partial is kept"
         );
         assert_eq!(
             std::fs::read(part_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("part"),
@@ -2809,7 +2809,7 @@ pub(crate) mod tests {
         };
         let outcome2 = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &resume_only,
         );
@@ -2817,14 +2817,14 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
             full
         );
         assert!(
-            !part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "the .part is consumed"
         );
     }
@@ -2867,7 +2867,7 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         let m = manifest_for(&[("main", b"abcdefghij".as_slice(), EMPTY_SHA)]);
@@ -2884,16 +2884,16 @@ pub(crate) mod tests {
                 }) as Box<dyn Read + Send>)
             };
 
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &fetcher);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &fetcher);
         assert_eq!(outcome, Outcome::Cancelled);
         assert!(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "Keep leaves the .part in place"
         );
         assert_eq!(
             std::fs::read(part_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("partial bytes"),
@@ -2937,12 +2937,12 @@ pub(crate) mod tests {
             inner(url, offset, end)
         };
 
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &fetcher);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &fetcher);
         assert_eq!(outcome, Outcome::Verified);
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
@@ -3021,11 +3021,11 @@ pub(crate) mod tests {
                 die: cut_here < stop,
             }) as Box<dyn Read + Send>)
         };
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &dying);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &dying);
         assert!(matches!(outcome, Outcome::Failed(_)), "got {outcome:?}");
         let part = std::fs::read(part_path_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             "main",
         ))
         .expect("the partial survives a mid-chunk failure");
@@ -3039,7 +3039,7 @@ pub(crate) mod tests {
         // streamed. Verification is the digest equality assertion.
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", full.to_vec())]),
         );
@@ -3047,7 +3047,7 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
@@ -3107,11 +3107,11 @@ pub(crate) mod tests {
         // hasher-safety (see the mutation test in this module's comment).
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         std::fs::write(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             &full[..10],
         )
         .expect("seed part");
@@ -3134,12 +3134,12 @@ pub(crate) mod tests {
             }) as Box<dyn Read + Send>)
         };
 
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &fetcher);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &fetcher);
         assert_eq!(outcome, Outcome::Verified);
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
@@ -3173,16 +3173,16 @@ pub(crate) mod tests {
 
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &always_dies,
         );
         assert!(matches!(outcome, Outcome::Failed(_)), "got {outcome:?}");
         assert!(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists()
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists()
                 || !std::fs::exists(part_path_in(
                     &root,
-                    crate::manifest::EngineId::DS4VISION,
+                    crate::manifest::EngineId::QWEN4FAST,
                     "main"
                 ))
                 .unwrap_or(true),
@@ -3209,7 +3209,7 @@ pub(crate) mod tests {
             }) as Box<dyn Read + Send>)
         };
 
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &fetcher);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &fetcher);
         assert_eq!(
             outcome,
             Outcome::Cancelled,
@@ -3246,7 +3246,7 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         let full: &[u8] = b"the quick brown fox jumps over the lazy dog, twice over";
@@ -3264,11 +3264,11 @@ pub(crate) mod tests {
                 pos: 0,
             }) as Box<dyn Read + Send>)
         };
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &fetcher);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &fetcher);
         assert_eq!(outcome, Outcome::Cancelled);
         let part = std::fs::read(part_path_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             "main",
         ))
         .expect("Keep leaves the partial");
@@ -3404,8 +3404,8 @@ pub(crate) mod tests {
         let root = tempdir();
         assert_eq!(lock_path_in(&root), root.join("downloads").join("lock"));
         assert_eq!(
-            job_path_in(&root, crate::manifest::EngineId::DS4VISION),
-            root.join("downloads").join("job-ds4vision.json")
+            job_path_in(&root, crate::manifest::EngineId::QWEN4FAST),
+            root.join("downloads").join("job-qwen4fast.json")
         );
         assert_eq!(log_path_in(&root), root.join("downloads").join("log"));
     }
@@ -3414,8 +3414,8 @@ pub(crate) mod tests {
     fn a_job_written_is_a_job_read_back() {
         let root = tempdir();
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
-        write_job_in(&root, crate::manifest::EngineId::DS4VISION, &m).expect("write job");
-        let back = read_job_in(&root, crate::manifest::EngineId::DS4VISION).expect("read job");
+        write_job_in(&root, crate::manifest::EngineId::QWEN4FAST, &m).expect("write job");
+        let back = read_job_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("read job");
         assert_eq!(back.version, m.version);
         assert_eq!(back.raw, m.raw, "the job is the manifest bytes, verbatim");
     }
@@ -3423,7 +3423,7 @@ pub(crate) mod tests {
     #[test]
     fn an_absent_job_reads_as_none() {
         let root = tempdir();
-        assert!(read_job_in(&root, crate::manifest::EngineId::DS4VISION).is_none());
+        assert!(read_job_in(&root, crate::manifest::EngineId::QWEN4FAST).is_none());
     }
 
     #[test]
@@ -3439,25 +3439,25 @@ pub(crate) mod tests {
     fn stage(root: &Path, manifest: &crate::manifest::Manifest, bodies: &[(&str, &[u8])]) {
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         for (kind, body) in bodies {
             std::fs::write(
-                staged_path_in(root, crate::manifest::EngineId::DS4VISION, kind),
+                staged_path_in(root, crate::manifest::EngineId::QWEN4FAST, kind),
                 body,
             )
             .expect("stage artifact");
             if let Some(entry) = manifest.files.get(*kind) {
                 std::fs::write(
-                    staged_sha_path_in(root, crate::manifest::EngineId::DS4VISION, kind),
+                    staged_sha_path_in(root, crate::manifest::EngineId::QWEN4FAST, kind),
                     &entry.sha256,
                 )
                 .expect("stage sidecar");
             }
         }
         std::fs::write(
-            crate::manifest::staged_manifest_path_in(root, crate::manifest::EngineId::DS4VISION),
+            crate::manifest::staged_manifest_path_in(root, crate::manifest::EngineId::QWEN4FAST),
             &manifest.raw,
         )
         .expect("stage manifest");
@@ -3473,18 +3473,18 @@ pub(crate) mod tests {
     ) {
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         for (kind, body) in bodies {
             std::fs::write(
-                staged_path_in(root, crate::manifest::EngineId::DS4VISION, kind),
+                staged_path_in(root, crate::manifest::EngineId::QWEN4FAST, kind),
                 body,
             )
             .expect("stage artifact");
         }
         std::fs::write(
-            crate::manifest::staged_manifest_path_in(root, crate::manifest::EngineId::DS4VISION),
+            crate::manifest::staged_manifest_path_in(root, crate::manifest::EngineId::QWEN4FAST),
             &manifest.raw,
         )
         .expect("stage manifest");
@@ -3497,19 +3497,19 @@ pub(crate) mod tests {
         stage(&root, &m, &[("main", b"abc")]);
 
         let swapped =
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("swap succeeds");
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("swap succeeds");
         assert_eq!(swapped, Some(3));
         let installed =
-            crate::manifest::local_path_for_in(&root, crate::manifest::EngineId::DS4VISION, "main")
+            crate::manifest::local_path_for_in(&root, crate::manifest::EngineId::QWEN4FAST, "main")
                 .expect("main path");
         assert_eq!(std::fs::read(installed).expect("installed"), b"abc");
         assert!(
-            !staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "staging is drained"
         );
         let recorded = crate::manifest::read_at(&crate::manifest::installed_path_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("installed manifest");
         assert_eq!(recorded.version, 3);
@@ -3519,11 +3519,11 @@ pub(crate) mod tests {
     fn swap_with_nothing_staged_is_a_no_op() {
         let root = tempdir();
         assert_eq!(
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("no-op"),
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("no-op"),
             None
         );
         assert!(
-            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::DS4VISION)
+            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::QWEN4FAST)
                 .exists()
         );
     }
@@ -3540,16 +3540,16 @@ pub(crate) mod tests {
         stage(&root, &m, &[("main", b"abc")]);
 
         assert_eq!(
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("no-op"),
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("no-op"),
             None
         );
         assert!(
-            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::DS4VISION)
+            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::QWEN4FAST)
                 .exists(),
             "nothing recorded"
         );
         assert!(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "staging is left intact for a retry"
         );
     }
@@ -3560,11 +3560,11 @@ pub(crate) mod tests {
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         stage(&root, &m, &[("main", b"ab")]);
         assert_eq!(
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("no-op"),
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("no-op"),
             None
         );
         assert!(
-            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::DS4VISION)
+            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::QWEN4FAST)
                 .exists()
         );
     }
@@ -3584,20 +3584,20 @@ pub(crate) mod tests {
         // Perform the "already happened" half by hand.
         std::fs::create_dir_all(&root).expect("root");
         std::fs::rename(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
-            crate::manifest::local_path_for_in(&root, crate::manifest::EngineId::DS4VISION, "main")
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
+            crate::manifest::local_path_for_in(&root, crate::manifest::EngineId::QWEN4FAST, "main")
                 .expect("main path"),
         )
         .expect("first rename");
 
         assert_eq!(
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("completes"),
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("completes"),
             Some(3)
         );
         assert!(
             crate::manifest::local_path_for_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "vision"
             )
             .expect("v")
@@ -3606,7 +3606,7 @@ pub(crate) mod tests {
         assert_eq!(
             crate::manifest::read_at(&crate::manifest::installed_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION
+                crate::manifest::EngineId::QWEN4FAST
             ))
             .expect("installed")
             .version,
@@ -3632,29 +3632,29 @@ pub(crate) mod tests {
         // never gets to (re)write `ds4.manifest` — v5's is still the one on
         // disk.
         std::fs::write(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"xyz",
         )
         .expect("overwrite artifact");
         std::fs::write(
-            staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             XYZ_SHA,
         )
         .expect("overwrite sidecar");
 
         assert_eq!(
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("no-op"),
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("no-op"),
             None,
             "a staged artifact whose sidecar does not match the staged manifest's \
              entry must never be installed under that manifest's version"
         );
         assert!(
-            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::DS4VISION)
+            !crate::manifest::installed_path_in(&root, crate::manifest::EngineId::QWEN4FAST)
                 .exists(),
             "nothing recorded"
         );
         assert!(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "the mismatched artifact is left in staging, not installed"
         );
     }
@@ -3669,18 +3669,18 @@ pub(crate) mod tests {
         let old = manifest_for_version(5, &[("main", b"abc".as_slice(), ABC_SHA)]);
         stage(&root, &old, &[("main", b"abc")]);
         assert!(
-            crate::manifest::staged_manifest_path_in(&root, crate::manifest::EngineId::DS4VISION)
+            crate::manifest::staged_manifest_path_in(&root, crate::manifest::EngineId::QWEN4FAST)
                 .exists()
         );
 
         let new = manifest_for_version(6, &[("main", b"xyz".as_slice(), XYZ_SHA)]);
         let fetch = serving(&[("main", b"xyz".to_vec())]);
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &new, &fetch);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &new, &fetch);
         assert!(matches!(outcome, Outcome::Verified), "{outcome:?}");
 
         let recorded = crate::manifest::read_at(&crate::manifest::staged_manifest_path_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("a manifest is staged");
         assert_eq!(
@@ -3698,12 +3698,12 @@ pub(crate) mod tests {
         let root = tempdir();
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         stage_without_sidecar(&root, &m, &[("main", b"abc")]);
-        assert!(!staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists());
+        assert!(!staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists());
 
         assert!(
             !staged_is_current(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main",
                 m.files.get("main").expect("entry")
             ),
@@ -3711,10 +3711,10 @@ pub(crate) mod tests {
         );
 
         let fetch = serving(&[("main", b"abc".to_vec())]);
-        let outcome = run_job(&root, crate::manifest::EngineId::DS4VISION, &m, &fetch);
+        let outcome = run_job(&root, crate::manifest::EngineId::QWEN4FAST, &m, &fetch);
         assert!(matches!(outcome, Outcome::Verified), "{outcome:?}");
         assert!(
-            staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "run_job re-verified the artifact and wrote a fresh sidecar for it"
         );
     }
@@ -3724,14 +3724,14 @@ pub(crate) mod tests {
         let root = tempdir();
         let m = manifest_for(&[("main", b"abc".as_slice(), ABC_SHA)]);
         stage(&root, &m, &[("main", b"abc")]);
-        assert!(staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists());
+        assert!(staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists());
 
         assert_eq!(
-            swap_staged_in(&root, crate::manifest::EngineId::DS4VISION).expect("swap succeeds"),
+            swap_staged_in(&root, crate::manifest::EngineId::QWEN4FAST).expect("swap succeeds"),
             Some(3)
         );
         assert!(
-            !staged_sha_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            !staged_sha_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "the sidecar is consumed along with the artifact it describes"
         );
     }
@@ -3810,7 +3810,7 @@ pub(crate) mod tests {
         let dir = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &dir,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         // Sparse, not real bytes: `part_bytes_on_disk` reads `metadata().len()`,
@@ -3821,7 +3821,7 @@ pub(crate) mod tests {
         // free.
         File::create(part_path_in(
             &dir,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             "main",
         ))
         .expect("create main part")
@@ -3829,7 +3829,7 @@ pub(crate) mod tests {
         .expect("size main part");
         File::create(part_path_in(
             &dir,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             "vision",
         ))
         .expect("create vision part")
@@ -3852,16 +3852,16 @@ pub(crate) mod tests {
         let root = tempdir();
         std::fs::create_dir_all(crate::manifest::staging_dir_in(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
         ))
         .expect("staging");
         std::fs::write(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main"),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main"),
             b"abc",
         )
         .expect("pre-staged, verified");
         std::fs::write(
-            part_path_in(&root, crate::manifest::EngineId::DS4VISION, "vision"),
+            part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "vision"),
             b"partial",
         )
         .expect("in-flight partial");
@@ -3872,17 +3872,17 @@ pub(crate) mod tests {
         ]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("vision", b"abcdefg".to_vec())]),
         );
         assert_eq!(outcome, Outcome::Cancelled);
         assert!(
-            staged_path_in(&root, crate::manifest::EngineId::DS4VISION, "main").exists(),
+            staged_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main").exists(),
             "a verified artifact must survive a delete cancel"
         );
         assert!(
-            !part_path_in(&root, crate::manifest::EngineId::DS4VISION, "vision").exists(),
+            !part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "vision").exists(),
             "the in-flight .part is still deleted"
         );
     }
@@ -3902,14 +3902,23 @@ pub(crate) mod tests {
         request_cancel_in(&dir, Cancel::Keep).expect("stale cancel flag");
         let manifest = manifest_for_version(7, &[("main", b"abc", &"a".repeat(64))]);
         let launched = std::cell::RefCell::new(Vec::new());
-        spawn_detached_in(&dir, crate::manifest::EngineId::DS41, &manifest, &|id| {
-            launched.borrow_mut().push(id);
-            Ok(())
-        })
+        spawn_detached_in(
+            &dir,
+            crate::manifest::EngineId::new("gemma4-e4b").unwrap(),
+            &manifest,
+            &|id| {
+                launched.borrow_mut().push(id);
+                Ok(())
+            },
+        )
         .expect("stub launch succeeds");
-        assert_eq!(*launched.borrow(), vec![crate::manifest::EngineId::DS41]);
         assert_eq!(
-            read_job_in(&dir, crate::manifest::EngineId::DS41).map(|m| m.version),
+            *launched.borrow(),
+            vec![crate::manifest::EngineId::new("gemma4-e4b").unwrap()]
+        );
+        assert_eq!(
+            read_job_in(&dir, crate::manifest::EngineId::new("gemma4-e4b").unwrap())
+                .map(|m| m.version),
             Some(7)
         );
         assert!(read_cancel_in(&dir).is_none(), "the stale flag is cleared");
@@ -3920,11 +3929,14 @@ pub(crate) mod tests {
         let dir = tempdir();
         let _held = try_lock_in(&dir).expect("take the helper lock");
         let manifest = manifest_for_version(7, &[("main", b"abc", &"a".repeat(64))]);
-        spawn_detached_in(&dir, crate::manifest::EngineId::DS41, &manifest, &|_| {
-            panic!("a running helper must not be launched twice")
-        })
+        spawn_detached_in(
+            &dir,
+            crate::manifest::EngineId::new("gemma4-e4b").unwrap(),
+            &manifest,
+            &|_| panic!("a running helper must not be launched twice"),
+        )
         .expect("a running helper is not an error");
-        assert!(read_job_in(&dir, crate::manifest::EngineId::DS41).is_none());
+        assert!(read_job_in(&dir, crate::manifest::EngineId::new("gemma4-e4b").unwrap()).is_none());
     }
 
     #[test]
@@ -4003,7 +4015,7 @@ pub(crate) mod tests {
     fn prewrite_chunks(root: &Path, full: &[u8], chunks: &[u64]) {
         use crate::platform::FileExt as _;
         use std::fmt::Write as _;
-        let part = part_path_in(root, crate::manifest::EngineId::DS4VISION, "main");
+        let part = part_path_in(root, crate::manifest::EngineId::QWEN4FAST, "main");
         std::fs::create_dir_all(part.parent().expect("parent")).expect("staging dir");
         let f = File::create(&part).expect("part");
         let mut listed = String::new();
@@ -4091,7 +4103,7 @@ pub(crate) mod tests {
 
         let outcome = run_job_with(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &fetcher,
             Some(HF_PARALLEL_RANGES),
@@ -4100,7 +4112,7 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
@@ -4117,7 +4129,7 @@ pub(crate) mod tests {
             peak.load(std::sync::atomic::Ordering::SeqCst) > 1,
             "chunks are fetched concurrently"
         );
-        let part = part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main");
+        let part = part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main");
         assert!(!chunks_path(&part).exists(), "the sidecar is consumed");
     }
 
@@ -4138,7 +4150,7 @@ pub(crate) mod tests {
         };
         let outcome = run_job_with(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &fetcher,
             Some(HF_PARALLEL_RANGES),
@@ -4156,7 +4168,7 @@ pub(crate) mod tests {
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
@@ -4175,17 +4187,17 @@ pub(crate) mod tests {
         prewrite_chunks(&root, &full, &[0, 2]);
         let outcome = run_job(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &serving(&[("main", full.clone())]),
         );
         assert_eq!(outcome, Outcome::Verified);
-        let part = part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main");
+        let part = part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main");
         assert!(!chunks_path(&part).exists(), "the sidecar is removed");
         assert_eq!(
             std::fs::read(staged_path_in(
                 &root,
-                crate::manifest::EngineId::DS4VISION,
+                crate::manifest::EngineId::QWEN4FAST,
                 "main"
             ))
             .expect("staged"),
@@ -4237,7 +4249,7 @@ pub(crate) mod tests {
         let full = fifty_bytes();
         let sha = sha_of(&full);
         let m = hf_manifest_for(&[("main", &full, &sha)]);
-        let part = part_path_in(&root, crate::manifest::EngineId::DS4VISION, "main");
+        let part = part_path_in(&root, crate::manifest::EngineId::QWEN4FAST, "main");
         std::fs::create_dir_all(part.parent().expect("parent")).expect("staging dir");
         // One whole chunk and five bytes of the next.
         std::fs::write(&part, &full[..13]).expect("part");
@@ -4251,7 +4263,7 @@ pub(crate) mod tests {
         };
         let outcome = run_job_with(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &fetcher,
             Some(HF_PARALLEL_RANGES),
@@ -4280,7 +4292,7 @@ pub(crate) mod tests {
         };
         let outcome = run_job_with(
             &root,
-            crate::manifest::EngineId::DS4VISION,
+            crate::manifest::EngineId::QWEN4FAST,
             &m,
             &fetcher,
             Some(HF_PARALLEL_RANGES),
