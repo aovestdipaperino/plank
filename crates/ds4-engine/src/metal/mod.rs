@@ -27,8 +27,8 @@ use objc2_foundation::{NSDictionary, NSObject, NSString};
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
-    MTLResourceOptions, MTLSize,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLGPUFamily,
+    MTLLanguageVersion, MTLLibrary, MTLResourceOptions, MTLSize,
 };
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -62,6 +62,92 @@ fn metal_err(what: &str, e: impl std::fmt::Display) -> Error {
 
 type Pipe = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
+/// Metal 4 tensor API (`DS4_METAL_HAS_TENSOR=1`) selection policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TensorApi {
+    /// Disabled; legacy `simdgroup_multiply_accumulate` kernels only.
+    Off,
+    /// Follows the C (`ds4_metal.m` ~2935-2970): enabled on `Metal4` devices
+    /// whose name contains `"M5"`, `"M6"`, `"A19"` or `"A20"` unless
+    /// `DS4_METAL_DISABLE_METAL4` is set to a true value.
+    Auto,
+    /// Required; refuses with [`Error::Unsupported`] if the device does not
+    /// support `MTLGPUFamily::Metal4`.
+    On,
+}
+
+/// Options for [`Context::with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextOptions {
+    /// Whether to compile ds4's Metal library with `DS4_METAL_HAS_TENSOR=1`.
+    pub tensor_api: TensorApi,
+}
+
+/// Automatic Metal 4 tensor API rule (`ds4_gpu_detect_metal4_features`,
+/// `ds4_metal.m` ~2942-2965): on when the device supports
+/// `MTLGPUFamily::Metal4`, `DS4_METAL_DISABLE_METAL4` is not set to a true
+/// value, and the device name contains `"M5"`, `"M6"`, `"A19"` or `"A20"`.
+#[must_use]
+pub fn tensor_api_auto(name: &str, metal4: bool, disabled: bool) -> bool {
+    metal4
+        && !disabled
+        && (name.contains("M5")
+            || name.contains("M6")
+            || name.contains("A19")
+            || name.contains("A20"))
+}
+
+/// `ds4_gpu_env_bool(name) > 0` (`ds4_metal.m` ~2684): unset is false;
+/// `"0"`/`"false"`/`"no"`/`"off"` (case-insensitive, trimmed) is false;
+/// empty or any other value is true.
+fn env_bool_true(name: &str) -> bool {
+    let Ok(val) = std::env::var(name) else {
+        return false;
+    };
+    let s = val.trim();
+    if s.is_empty() {
+        return true;
+    }
+    !(s.eq_ignore_ascii_case("0")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("no")
+        || s.eq_ignore_ascii_case("off"))
+}
+
+/// Compiles ds4's Metal library with its default drift macros and, when
+/// `tensor_api` is true, `DS4_METAL_HAS_TENSOR=1`.
+fn compile_library(
+    device: &ProtocolObject<dyn MTLDevice>,
+    tensor_api: bool,
+    lang_v4: bool,
+) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>> {
+    let options = MTLCompileOptions::new();
+    if lang_v4 {
+        options.setLanguageVersion(MTLLanguageVersion::Version4_0);
+    }
+    // ds4_gpu_init: DS4_METAL_HC_STABLE and DS4_METAL_NORM_RSQRT_DISABLE
+    // default on; fast math stays at the default (on).
+    let one = NSString::from_str("1");
+    let k_hc = NSString::from_str("DS4_METAL_HC_STABLE");
+    let k_norm = NSString::from_str("DS4_METAL_NORM_RSQRT_DISABLE");
+    let k_tensor = NSString::from_str("DS4_METAL_HAS_TENSOR");
+    let macros = if tensor_api {
+        let keys = [&*k_hc, &*k_norm, &*k_tensor];
+        let values: [&NSObject; 3] = [&one, &one, &one];
+        NSDictionary::from_slices(&keys, &values)
+    } else {
+        let keys = [&*k_hc, &*k_norm];
+        let values: [&NSObject; 2] = [&one, &one];
+        NSDictionary::from_slices(&keys, &values)
+    };
+    // SAFETY: the dictionary maps NSString keys to NSString values, the
+    // types Metal documents for preprocessor macros.
+    unsafe { options.setPreprocessorMacros(Some(&macros)) };
+    device
+        .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), Some(&options))
+        .map_err(|e| metal_err("library compile", e))
+}
+
 /// One Metal device with ds4's compiled library and a pipeline cache.
 #[derive(Debug)]
 pub struct Context {
@@ -71,37 +157,63 @@ pub struct Context {
     pipes: Mutex<HashMap<PipeKey, Pipe>>,
     /// `ds4_gpu_device_is_m5_apple_silicon`, read once from the device name.
     m5: bool,
+    /// Whether the library was compiled with `DS4_METAL_HAS_TENSOR=1`.
+    tensor_api: bool,
 }
 
 impl Context {
-    /// The system default device with ds4's library compiled.
+    /// The system default device with ds4's library compiled without the
+    /// Metal 4 tensor API (`ContextOptions { tensor_api: TensorApi::Off }`),
+    /// unchanged for V4.1.
     ///
     /// # Errors
     /// [`Error::Unsupported`] without a Metal device, or when the library
     /// fails to compile.
     pub fn new() -> Result<Arc<Self>> {
+        Self::with_options(ContextOptions {
+            tensor_api: TensorApi::Off,
+        })
+    }
+
+    /// The system default device with ds4's library compiled under `options`.
+    ///
+    /// `TensorApi::Auto` follows the C (`ds4_metal.m` ~2935-2970): enabled when
+    /// the device supports `MTLGPUFamily::Metal4`, its name contains `"M5"`,
+    /// `"M6"`, `"A19"` or `"A20"`, and `DS4_METAL_DISABLE_METAL4` is not set to
+    /// a true value. `TensorApi::On` refuses with [`Error::Unsupported`] when
+    /// `MTLGPUFamily::Metal4` is not supported.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] without a Metal device, when `TensorApi::On` is
+    /// requested without `MTLGPUFamily::Metal4`, or when the library fails to
+    /// compile.
+    pub fn with_options(options: ContextOptions) -> Result<Arc<Self>> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| Error::Unsupported("no Metal device".into()))?;
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| Error::Unsupported("no Metal command queue".into()))?;
-        let options = MTLCompileOptions::new();
-        // ds4_gpu_init: DS4_METAL_HC_STABLE and DS4_METAL_NORM_RSQRT_DISABLE
-        // default on; fast math stays at the default (on); no tensor API.
-        let one = NSString::from_str("1");
-        let keys = [
-            &*NSString::from_str("DS4_METAL_HC_STABLE"),
-            &*NSString::from_str("DS4_METAL_NORM_RSQRT_DISABLE"),
-        ];
-        let values: [&NSObject; 2] = [&one, &one];
-        let macros = NSDictionary::from_slices(&keys, &values);
-        // SAFETY: the dictionary maps NSString keys to NSString values, the
-        // types Metal documents for preprocessor macros.
-        unsafe { options.setPreprocessorMacros(Some(&macros)) };
-        let library = device
-            .newLibraryWithSource_options_error(&NSString::from_str(SOURCE), Some(&options))
-            .map_err(|e| metal_err("library compile", e))?;
         let name = device.name().to_string();
+        let metal4 = device.supportsFamily(MTLGPUFamily::Metal4);
+        let tensor_api = match options.tensor_api {
+            TensorApi::Off => false,
+            TensorApi::Auto => {
+                tensor_api_auto(&name, metal4, env_bool_true("DS4_METAL_DISABLE_METAL4"))
+            }
+            TensorApi::On => {
+                if !metal4 {
+                    return Err(Error::Unsupported(format!(
+                        "Metal 4 tensor API requested, but {name} does not support MTLGPUFamily::Metal4"
+                    )));
+                }
+                true
+            }
+        };
+        let library = match compile_library(&device, tensor_api, false) {
+            Ok(lib) => lib,
+            Err(_) if tensor_api => compile_library(&device, true, true)?,
+            Err(e) => return Err(e),
+        };
         let m5 = is_m5_name(&name);
         Ok(Arc::new(Self {
             device,
@@ -109,7 +221,15 @@ impl Context {
             library,
             pipes: Mutex::new(HashMap::new()),
             m5,
+            tensor_api,
         }))
+    }
+
+    /// Whether the Metal 4 tensor API (`DS4_METAL_HAS_TENSOR=1`) is enabled on
+    /// this context.
+    #[must_use]
+    pub fn tensor_api(&self) -> bool {
+        self.tensor_api
     }
 
     /// Whether the device is an Apple M5 (`ds4_gpu_device_is_m5_apple_silicon`,

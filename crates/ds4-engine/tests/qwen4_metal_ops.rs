@@ -24,11 +24,11 @@ use std::time::Instant;
 
 use ds4_engine::Error;
 use ds4_engine::gguf::Gguf;
-use ds4_engine::metal::Context;
 use ds4_engine::metal::qwen4::attn::{self, RopeArgs};
 use ds4_engine::metal::qwen4::cache::LayerCache;
 use ds4_engine::metal::qwen4::weights::{Res, ResMixer, Weights};
 use ds4_engine::metal::qwen4::{Scratch, bytes_per_token, dense, gdn, hc, moe, ple, probe};
+use ds4_engine::metal::{Context, ContextOptions, TensorApi, tensor_api_auto};
 use ds4_engine::quant::f16;
 use ds4_engine::qwen4::attn as cpu_attn;
 use ds4_engine::qwen4::gdn as cpu_gdn;
@@ -1581,4 +1581,82 @@ fn argmax_follows_the_kernel_rule() {
     let neg_inf = vec![f32::NEG_INFINITY; n_vocab];
     run("all -inf", &neg_inf);
     assert_eq!(cpu_argmax(&neg_inf), 0);
+}
+
+#[test]
+fn auto_matches_the_c_rule() {
+    let cases = [
+        ("Apple M5", true, false, true),
+        ("Apple M5 Max", true, false, true),
+        ("Apple M5 Ultra", true, false, true),
+        ("Apple M6 Pro", true, false, true),
+        ("Apple A19 Pro", true, false, true),
+        ("Apple A20", true, false, true),
+        ("Apple M5 Max", false, false, false),
+        ("Apple M5 Max", true, true, false),
+        ("Apple M4 Max", true, false, false),
+        ("Apple M3 Ultra", true, false, false),
+        ("Apple M1", true, false, false),
+        ("Apple A18 Pro", true, false, false),
+        ("", true, false, false),
+    ];
+    for (name, metal4, disabled, want) in cases {
+        assert_eq!(
+            tensor_api_auto(name, metal4, disabled),
+            want,
+            "tensor_api_auto({name:?}, metal4={metal4}, disabled={disabled})"
+        );
+    }
+}
+
+#[test]
+fn tensor_api_builds_the_nax_pipelines() {
+    let auto = match Context::with_options(ContextOptions {
+        tensor_api: TensorApi::Auto,
+    }) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("skipping tensor_api_builds_the_nax_pipelines: {e}");
+            return;
+        }
+    };
+    if !auto.tensor_api() {
+        eprintln!(
+            "skipping tensor_api_builds_the_nax_pipelines: TensorApi::Auto resolved off on {}",
+            auto.device_name()
+        );
+        return;
+    }
+    let on = Context::with_options(ContextOptions {
+        tensor_api: TensorApi::On,
+    })
+    .expect("Context with TensorApi::On");
+    assert!(on.tensor_api());
+    let off = Context::with_options(ContextOptions {
+        tensor_api: TensorApi::Off,
+    })
+    .expect("Context with TensorApi::Off");
+    assert!(!off.tensor_api());
+
+    let kernels = [
+        "kernel_qwen4_idx_score_mm_nax",
+        "kernel_qwen4_attn_mm_nax",
+        "kernel_qwen4_dense_mm_f32_nax",
+        "kernel_qwen4_moe_mm_mid_nax",
+        "kernel_mul_mm_q8_0_f32_nax_direct_rhs",
+    ];
+    for name in kernels {
+        let mt = on
+            .max_threads(name, &[])
+            .unwrap_or_else(|e| panic!("TensorApi::On failed to build {name}: {e}"));
+        assert!(mt > 0, "{name}: max_threads must be positive");
+        let err = off
+            .max_threads(name, &[])
+            .expect_err(&format!("TensorApi::Off unexpectedly built {name}"));
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("not found") || msg.contains("function"),
+            "TensorApi::Off error for {name} should report missing function, got: {err}"
+        );
+    }
 }
