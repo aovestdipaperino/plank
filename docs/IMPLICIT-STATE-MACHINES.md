@@ -10,18 +10,21 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | :--- | :---: | :---: | :---: | :---: |
 | Agent & Turn Loop (`ui.rs`, `worker.rs`, `memextract.rs`, `mempressure.rs`, `guard.rs`) | 5 | 7 | 3 | 15 |
 | TUI, Panes, Status & Editor (`tui.rs`, `status.rs`, `resumepane.rs`, `buddy.rs`, `arcade.rs`, `editor.rs`, `miniedit/`, `kvpane.rs`, `configform.rs`) | 5 | 7 | 6 | 18 |
-| Engines, KV & Session (`ds4engine.rs`, `inklingengine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `session.rs`, `inkling-fast-engine`) | 4 | 3 | 5 | 12 |
+| Engines, KV & Session (`inklingengine.rs`, `nativeengine.rs`, `gemmaengine.rs`, `session.rs`, `inkling-fast-engine`) | 2 | 2 | 4 | 8 |
 | Tools, WASM & Remote (`remote/control.rs`, `tools/mcp.rs`, `tools/bash.rs`, `tools/ask.rs`, `framebridge.rs`, `wasmreg.rs`, `remote/provider.rs`, `debugmirror.rs`, `tools/frames.rs`, `remote/ds4_client.rs`, `tools/mod.rs`) | 2 | 7 | 4 | 13 |
-| Downloads & Background Services (`stderrline.rs`, `host.rs`, `downloader.rs`, `warmscreen.rs`, `interrupt.rs`, `download.rs`, `trace.rs`) | 3 | 2 | 2 | 7 |
-| **Total** | **19** | **26** | **20** | **65** |
+| Downloads & Background Services (`stderrline.rs`, `downloader.rs`, `warmscreen.rs`, `interrupt.rs`, `download.rs`, `trace.rs`) | 2 | 2 | 2 | 6 |
+| **Total (active)** | **16** | **25** | **19** | **60** |
+
+> [!NOTE]
+> Five original entries (#13, #14, #18, #36, #56 — including original latent bugs #1 and #5) belonged to `src/ds4engine.rs` and `src/host.rs`, which were deleted in `5e78aebd` and `27faa49d`. They are marked obsolete below.
 
 > [!WARNING]
-> **Six concrete latent bugs / leaks surfaced directly by these implicit state machines:**
-> 1. **`Ds4Session::release_session()`** ([ds4engine.rs](../src/ds4engine.rs#L2989)) frees `self.session` without resetting `steer_held = false`; the next `ensure_session()` → `hold_steering(true)` early-returns and leaves the new C session's FFN scale unheld.
+> **Four live latent bugs / leaks surfaced directly by these implicit state machines** (original #1 and #5 were removed with `ds4engine.rs` and `host.rs`):
+> 1. ~~**`Ds4Session::release_session()`**~~ — *obsolete (`src/ds4engine.rs` removed in `5e78aebd`)*.
 > 2. **`busy_ui_loop` `BtwEnd` drain** ([ui.rs](../src/ui.rs#L21995-L21996)) sets `btw_active = false` without checking `close_panel_on_end`, leaving a cancelled `/btw` panel open after turn end.
 > 3. **`ControlPolicy::grant()` / `release()`** ([control.rs](../src/remote/control.rs#L722-L754)) never clear `self.grace`, so a session re-granted control before its prior disconnect grace expires gets revoked by `expire_grace()`.
 > 4. **`LocalPass` / `ROUTED_TOKEN`** ([status.rs](../src/status.rs#L1509-L1627)) clears `LOCAL_PASS` on drop without resetting `ROUTED_TOKEN`, and `routing_seed()` reads `ROUTED_TOKEN` without checking `LOCAL_PASS` (returning a stale token after the pass ends).
-> 5. **`SessionSlot::ctx_tokens`** ([host.rs](../src/host.rs#L707)) stays populated while reclaimed and is published as resident context, contradicting `SessionAccount.ctx_tokens` (`0 while reclaimed to disk`).
+> 5. ~~**`SessionSlot::ctx_tokens`**~~ — *obsolete (`src/host.rs` removed in `27faa49d`)*.
 > 6. **`BashJobs` staging flags** ([bash.rs](../src/tools/bash.rs#L994-L1037)) are consumed at 3 separate lines in `tool_bash`; early returns leak unconsumed `wait_to_exit` / `replay_sandbox` / `git_guard_vetted` into the next unrelated `bash` call.
 
 ---
@@ -94,15 +97,9 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
     - **Problem:** Calling `feed()`/`step_greedy()` while `pending_spec.is_some()` silently desyncs `eng.pos` from `self.tokens`; `in_prefill && pending_spec.is_some()` and `broken` with live `pending_spec` are representable.
     - **Suggested enum:** `enum SessionPhase { Idle, Prefilling, SpecPending(PendingSpec), Broken }` + `Option<DrafterState { drafter, mode: Probing | Cooldown }>`.
 
-13. **`Ds4HostSession` Generation Lifecycle** — [ds4engine.rs](../src/ds4engine.rs#L3208-L3214), [ds4engine.rs](../src/ds4engine.rs#L3323-L3461)
-    - **State:** `pending: Option<(String, GenerationOptions)>`, `active: Option<GenState>`.
-    - **Problem:** `pending.is_some() && active.is_some()` is representable; `finalize()` panics via `.expect()` outside `Active`.
-    - **Suggested enum:** `enum HostGenState { Idle, Pending { transcript: String, opts: GenerationOptions }, Active(GenState) }`.
+13. ~~**`Ds4HostSession` Generation Lifecycle**~~ — *obsolete (`src/ds4engine.rs` removed in `5e78aebd`)*.
 
-14. **`Ds4Session` Steering Lifecycle** — [ds4engine.rs](../src/ds4engine.rs#L1211-L1222), [ds4engine.rs](../src/ds4engine.rs#L2989)
-    - **State:** `session: *mut ffi::Ds4Session`, `steering: Option<SteeringKey>`, `steering_ffn: f32`, `steer_held: bool`.
-    - **Problem:** `release_session()` nulls `session` without clearing `steer_held`, breaking `hold_steering(true)` after reopen.
-    - **Suggested enum:** `enum SteeringState { Off, Loaded { key: SteeringKey, mode: Deferred { target_ffn } | Held { target_ffn } | Armed { live_ffn } } }`.
+14. ~~**`Ds4Session` Steering Lifecycle**~~ — *obsolete (`src/ds4engine.rs` removed in `5e78aebd`)*.
 
 ### Tools & Remote Control
 
@@ -123,10 +120,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
     - **Problem:** Non-atomic multi-static arming; stale `EXIT_LOG`/`EXIT_PHASE` left behind on disarm; arbitrary `u8` values accepted in `EXIT_PHASE`.
     - **Suggested enum:** Single `Mutex<ExitHook>` where `enum ExitHook { Disarmed, Armed { saved_fd: RawFd, phase: Phase, log: Option<PathBuf> } }`.
 
-18. **`SessionSlot` Resident vs Reclaimed** — [host.rs](../src/host.rs#L496-L524), [host.rs](../src/host.rs#L702-L717)
-    - **State:** `session: Option<Box<dyn HostSession>>`, `snapshot_path: Option<PathBuf>`, `last_active: Instant`, `ctx_tokens: i32`.
-    - **Problem:** Allows both-`Some` and both-`None`, requires `.expect()` after manual checks, and publishes stale `ctx_tokens` while reclaimed.
-    - **Suggested enum:** `enum SessionResidency { Resident { session: Box<dyn HostSession>, last_active: Instant, ctx_tokens: i32 }, Reclaimed { snapshot_path: PathBuf } }`.
+18. ~~**`SessionSlot` Resident vs Reclaimed**~~ — *obsolete (`src/host.rs` removed in `27faa49d`)*.
 
 19. **`downloader::State` Flat Struct + Overloaded `error: Option<String>`** — [downloader.rs](../src/downloader.rs#L64-L81), [downloader.rs](../src/downloader.rs#L1476-L1548)
     - **State:** `phase: Phase`, `error: Option<String>`, plus progress counters (`current`, `index`, `done_bytes`, `total_bytes`, `rate_bps`).
@@ -155,7 +149,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 33 | [editor.rs](../src/editor.rs#L819-L834) | `Editor`: `history_index: Option<usize>`, `stash: String` | `Editing \| Browsing { index, stash }` | `enum HistoryNav { Editing, Browsing { index, stash } }` |
 | 34 | [nativeengine.rs](../src/nativeengine.rs#L336-L359) | `NativeEngine`: `warm_pending: bool`, `prefill_logits: Option<(usize, Vec<f32>)>` | `warm_reset()`/`warm_append()` don't clear `prefill_logits` | `enum EnginePhase { Ready, WarmResetPending, PrefilledLogits { pos, logits } }` |
 | 35 | [inklingengine.rs](../src/inklingengine.rs#L187-L300) | `InklingSession<S>`: `seq: Option<S>`, `mirror: Vec<u32>`, `seq.broken()` | `seq.is_none()` with non-empty `mirror` requires defensive clears | `enum SeqState<S> { Open { seq: S, mirror: Vec<u32> }, NeedsReopen }` |
-| 36 | [ds4engine.rs](../src/ds4engine.rs#L1207-L1210), [ds4engine.rs](../src/ds4engine.rs#L2185) | `Ds4Session::reopened: bool` | Cross-call scratch flag overwritten by `kv_reuse_probe()` | Return `enum PromptMode { FreshTurn, ContinuedReply }` from `build_prompt` |
+| 36 | ~~`ds4engine.rs`~~ | ~~`Ds4Session::reopened`~~ | *obsolete (`5e78aebd`)* | — |
 | 37 | [bash.rs](../src/tools/bash.rs#L51-L67) | `BashJob`: `running: bool`, `timed_out: bool`, `exit_status: i64` (`-1` sentinel) | Reconstructs already-existing `JobState` enum in `rows()` | Store `state: JobState` directly on `BashJob` |
 | 38 | [bash.rs](../src/tools/bash.rs#L71-L91), [bash.rs](../src/tools/bash.rs#L994-L1037) | `BashJobs`: `replay_sandbox`, `wait_to_exit`, `git_guard_vetted` | Consumed at 3 different lines; early returns leak flags into next call | `enum NextBashMode { Normal, SuspendModel { git_guard_vetted }, GpuYieldReplay { sandbox } }` taken once at entry |
 | 39 | [ask.rs](../src/tools/ask.rs#L437-L499) | `AskInner`: `request: Mutex<Option<_>>`, `response: Mutex<Option<_>>`, `pending: AtomicBool` | 4-phase rendezvous split across 3 sync primitives | Single `Mutex<AskSlot>` (`Idle \| Pending(Req) \| Prompting \| Answered(Outcome)`) |
@@ -182,7 +176,7 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 53 | [kvpane.rs](../src/kvpane.rs#L20-L99) | `Flat` (`ORPHAN_KEY`, `meta`, `src`) & `Row` (`expanded`, `has_children`, `idx`, `fingerprint`) | `enum FlatKind { OrphanHeader, Blob { meta, src } }` + `enum FoldState { Leaf, Collapsed, Expanded }` |
 | 54 | [configform.rs](../src/configform.rs#L798-L809) | `Row`: `header`, `label`, `value`, `selected`, `editing` | `enum Row { Header(String), Field { label, value, state: Normal \| Selected \| Editing } }` |
 | 55 | [gemmaengine.rs](../src/gemmaengine.rs#L150-L197) | `ThinkTranslator`: `naming: bool`, `held: String` | `enum ChannelState { Normal, Naming(String) }` |
-| 56 | [ds4engine.rs](../src/ds4engine.rs#L1237-L1251) | `Ds4Session`: `decide_letters_tried`, `decide_letters`, `decide_session` | `enum DecideState { Unprobed, Unsupported, Supported { letters, session } }` |
+| 56 | ~~`ds4engine.rs`~~ | ~~`Ds4Session` decide state~~ | *obsolete (`5e78aebd`)* |
 | 57 | [nativeengine.rs](../src/nativeengine.rs#L780-L998) | `NativeEngine::generate`: `logits: Vec<f32>`, `forced_tok: Option<u32>` | `enum NextInput { Sample(Vec<f32>), Forced(u32) }` |
 | 58 | [engine.rs](../crates/inkling-fast-engine/src/engine.rs#L3112-L3136) | `forward_batch_ex`: `compute_last_logits`, `record_taps`, `is_verify` | `enum BatchMode { Prefill { compute_last_logits, record_taps }, Verify }` |
 | 59 | [session.rs](../src/session.rs#L370-L421) | `Session`: `id: String`, `created_at: u64` (`0` sentinel), `dirty: bool` | `enum Persistence { Unsaved { minted_id }, Saved { id, created_at, dirty } }` |
