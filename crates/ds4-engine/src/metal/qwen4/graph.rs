@@ -120,6 +120,21 @@ impl Graph {
         ctx_cap: usize,
         cap_tokens: usize,
     ) -> Result<Self> {
+        Self::new_with_yarn(ctx, w, m, ctx_cap, cap_tokens, None)
+    }
+
+    /// Like [`Self::new`], with an optional static `YaRN` factor (`> 1.0`).
+    ///
+    /// # Errors
+    /// Zero `ctx_cap` or `cap_tokens`, or a Metal buffer allocation failure.
+    pub fn new_with_yarn(
+        ctx: Arc<Context>,
+        w: Arc<Weights>,
+        m: Arc<Model>,
+        ctx_cap: usize,
+        cap_tokens: usize,
+        yarn_factor: Option<f64>,
+    ) -> Result<Self> {
         if ctx_cap == 0 || cap_tokens == 0 {
             return Err(Error::Format(
                 "qwen4 Graph::new requires nonzero ctx_cap and cap_tokens".into(),
@@ -128,7 +143,7 @@ impl Graph {
         let cfg = m.config();
         let n_trunk = cfg.n_trunk();
         let s = Scratch::new(&ctx, cap_tokens, ctx_cap)?;
-        let rope = RopeArgs::from_rope(&Rope::from_config(cfg, None));
+        let rope = RopeArgs::from_rope(&Rope::from_config(cfg, yarn_factor));
         let ple_hash = PleHash::from_config(cfg);
 
         let mut lin_state = Vec::with_capacity(n_trunk);

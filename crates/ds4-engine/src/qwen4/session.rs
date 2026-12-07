@@ -491,9 +491,31 @@ impl<S: Stepper> Session<S> {
                 "qwen4 snapshot needs logits: the last step was greedy".into(),
             ));
         };
+        self.encode_snapshot(Some(logits))
+    }
+
+    /// Like [`Self::snapshot`], but writes zeroed logits when the last step
+    /// was greedy or a truncation landed directly on a checkpoint. Used by
+    /// plank's `NativeSession::snapshot`, which never reads logits from a
+    /// restored blob.
+    ///
+    /// # Errors
+    /// An empty session or a backend failure.
+    ///
+    /// # Panics
+    /// If the context or the row count does not fit u32.
+    pub fn snapshot_kv(&self) -> Result<Vec<u8>> {
+        if self.tokens.is_empty() {
+            return Err(Error::Format("qwen4 snapshot of an empty session".into()));
+        }
+        self.encode_snapshot(self.logits.as_deref())
+    }
+
+    fn encode_snapshot(&self, logits: Option<&[f32]>) -> Result<Vec<u8>> {
         let rows = self.tokens.len();
+        let n_vocab = payload::N_VOCAB as usize;
         let mut out = Vec::with_capacity(
-            (PAYLOAD_HEADER_WORDS + rows + logits.len()) * 4 + self.s.body_bytes(rows),
+            (PAYLOAD_HEADER_WORDS + rows + n_vocab) * 4 + self.s.body_bytes(rows),
         );
         let ctx = u32::try_from(self.cfg.ctx).expect("context fits u32");
         // prefill_cap: plank has no fixed cap (the C writes s->prefill_cap).
@@ -503,7 +525,11 @@ impl<S: Stepper> Session<S> {
         for &t in &self.tokens {
             payload::put_u32(&mut out, t);
         }
-        payload::put_f32s(&mut out, logits);
+        if let Some(l) = logits {
+            payload::put_f32s(&mut out, l);
+        } else {
+            out.resize(out.len() + n_vocab * 4, 0);
+        }
         self.s.write_body(&mut out)?;
         out.extend_from_slice(&payload::trailer(&self.spans));
         Ok(out)
@@ -1233,6 +1259,31 @@ pub(crate) mod tests {
         assert!(e.contains("greedy"), "{e}");
         s.step(tok(4)).unwrap();
         assert!(s.snapshot().is_ok());
+    }
+
+    #[test]
+    fn snapshot_kv_succeeds_after_greedy_and_checkpoint_truncate() {
+        assert!(fake_session(64).snapshot_kv().is_err(), "empty");
+        let mut s = fake_session(64);
+        s.prefill(&toks(0, 4), &never).unwrap();
+        s.step_greedy(tok(4)).unwrap();
+        assert!(s.snapshot().is_err(), "snapshot() keeps greedy refusal");
+        let blob = s.snapshot_kv().unwrap();
+        let mut r = fake_session(64);
+        r.restore(&blob).unwrap();
+        assert_eq!(r.tokens(), s.tokens());
+        assert_eq!(r.spans(), s.spans());
+        assert_eq!(r.stepper().h, s.stepper().h);
+
+        // Truncate directly onto the checkpoint at depth 4 (leaves logits == None).
+        s.truncate(4).unwrap();
+        assert!(s.snapshot().is_err(), "checkpoint truncate clears logits");
+        let blob2 = s.snapshot_kv().unwrap();
+        let mut r2 = fake_session(64);
+        r2.restore(&blob2).unwrap();
+        assert_eq!(r2.tokens(), s.tokens());
+        assert_eq!(r2.spans(), s.spans());
+        assert_eq!(r2.stepper().h, s.stepper().h);
     }
 
     #[test]
