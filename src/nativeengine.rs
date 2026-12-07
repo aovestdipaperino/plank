@@ -343,6 +343,14 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
     /// Applied to each step's logits before sampling (default: nothing).
     fn filter_logits(&self, _logits: &mut [f32], _greedy: bool) {}
 
+    /// Optional token id banned whenever a pass runs with [`ThinkMode::Off`]
+    /// (both session-wide `--nothink` and closed-think recovery), for a family
+    /// whose model still opens a reasoning block at effort 0 unless that
+    /// control token is masked out.
+    fn banned_when_nothink(&self) -> Option<u32> {
+        None
+    }
+
     /// Tokens per prefill forward when the session holds `keys` positions.
     fn prefill_chunk(&self, _keys: usize) -> usize {
         PREFILL_CHUNK
@@ -915,6 +923,9 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             opts.ctx_reserve,
         );
         let mut spec = crate::engine::SpecStats::default();
+        let ban = matches!(opts.think_mode, ThinkMode::Off)
+            .then(|| self.family.banned_when_nothink())
+            .flatten();
         let mut forced_tok: Option<u32> = None;
         while generated < max_tokens {
             if steady_mark.is_none()
@@ -930,6 +941,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             let t = if let Some(ft) = forced_tok.take() {
                 ft
             } else {
+                if let Some(id) = ban
+                    && let Some(slot) = logits.get_mut(id as usize)
+                {
+                    *slot = f32::NEG_INFINITY;
+                }
                 self.family.filter_logits(&mut logits, is_greedy);
                 sampler.sample(&logits, opts.temperature, opts.top_p, opts.min_p, is_greedy)
             };
@@ -964,6 +980,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             break;
                         }
                         let target_t = target_toks[j];
+                        if Some(target_t) == ban {
+                            next_slot = j;
+                            break;
+                        }
                         if target_t == d_tok {
                             if self.family.is_stop(target_t) {
                                 hit_stop = true;
@@ -982,10 +1002,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             break;
                         }
                     }
-                    // On non-greedy turns, read back only the single mismatch/bonus
-                    // slot's logits before committing so branch points stay sampled
-                    // while accepted drafts remain zero-copy on GPU (matching ds4 --mtp).
-                    let sampled_next = if !hit_stop && !is_greedy {
+                    // On non-greedy turns, or when the chosen token is banned
+                    // under `--nothink`, read back the mismatch/bonus slot's
+                    // logits before committing so sampling masks the banned id.
+                    let bonus_banned = Some(target_toks[next_slot]) == ban;
+                    let sampled_next = if !hit_stop && (!is_greedy || bonus_banned) {
                         self.session.spec_verify_slot_logits(next_slot)
                     } else {
                         None
@@ -1021,6 +1042,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                             break;
                         }
                         let is_g = greedy() || opts.temperature == 0.0;
+                        if let Some(id) = ban
+                            && let Some(slot) = verify_logits[j].get_mut(id as usize)
+                        {
+                            *slot = f32::NEG_INFINITY;
+                        }
                         self.family.filter_logits(&mut verify_logits[j], is_g);
                         let target_t = sampler.sample(
                             &verify_logits[j],
@@ -1060,7 +1086,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                     continue;
                 }
             }
-            if is_greedy && let Some(next_t) = self.session.step_greedy(t)? {
+            if is_greedy
+                && ban.is_none()
+                && let Some(next_t) = self.session.step_greedy(t)?
+            {
                 forced_tok = Some(next_t);
                 continue;
             }
@@ -1974,6 +2003,114 @@ mod tests {
             e.session.prefill_held_states,
             vec![true, false],
             "warm_sync must prefill while held, user turn after releasing hold"
+        );
+    }
+
+    /// `banned_when_nothink` masks the configured token id to `-inf` on
+    /// `ThinkMode::Off` passes (so a model that tries to emit it falls back to
+    /// the next-highest logit) and leaves it untouched when thinking is on.
+    #[test]
+    fn banned_when_nothink_masks_token_only_when_off() {
+        #[derive(Debug)]
+        struct BanFake {
+            ban: u32,
+        }
+        impl NativeFamily for BanFake {
+            type Model = ();
+            type Session = Fake;
+            type Translator = ();
+            const LABEL: &'static str = "ban-fake";
+            const SUPPORTS_CUDA: bool = false;
+            fn open(_: &Path, _: &Device, _: usize) -> Result<(Arc<()>, Self), EngineError> {
+                Ok((
+                    Arc::new(()),
+                    Self {
+                        ban: u32::from(b'T'),
+                    },
+                ))
+            }
+            fn probe(_: &Path) -> Result<(usize, usize), EngineError> {
+                Ok((8, 64))
+            }
+            fn context_length((): &()) -> usize {
+                256
+            }
+            fn kv_bytes_per_token((): &()) -> usize {
+                64
+            }
+            fn session(_: &Arc<()>, _: usize) -> Result<Fake, EngineError> {
+                Ok(Fake::default())
+            }
+            fn model_name(&self) -> String {
+                String::new()
+            }
+            fn bos(&self) -> Option<u32> {
+                None
+            }
+            fn render(&self, _: Kind, text: &str, _: Option<Kind>, _: bool, _: usize) -> Vec<u32> {
+                text.bytes().map(u32::from).collect()
+            }
+            fn generation_prefix(&self, _: Option<Kind>, _: bool) -> Vec<u32> {
+                Vec::new()
+            }
+            fn is_stop(&self, id: u32) -> bool {
+                id == 0
+            }
+            fn count_tokens(&self, text: &str) -> usize {
+                text.len()
+            }
+            fn translate(&self, (): &mut (), id: u32, _: &mut Utf8Stream) -> String {
+                char::from_u32(id).map(String::from).unwrap_or_default()
+            }
+            fn banned_when_nothink(&self) -> Option<u32> {
+                Some(self.ban)
+            }
+        }
+        let mut e = NativeEngine::<BanFake>::open_on_cpu(Path::new("unused"), 256).unwrap();
+        e.session.script = vec![u32::from(b'T'), 0].into();
+        let mut out_on = String::new();
+        e.generate(
+            Prompt::Flat(T1),
+            &GenerationOptions {
+                n_predict: 4,
+                temperature: 0.0,
+                think_mode: ThinkMode::Medium,
+                ..GenerationOptions::default()
+            },
+            &|| false,
+            &|| true,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    out_on.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(out_on, "T");
+
+        e.set_think_mode(ThinkMode::Off);
+        e.session.script = vec![u32::from(b'T'), 0].into();
+        let mut out_off = String::new();
+        e.generate(
+            Prompt::Flat(T1),
+            &GenerationOptions {
+                n_predict: 4,
+                temperature: 0.0,
+                think_mode: ThinkMode::Off,
+                ..GenerationOptions::default()
+            },
+            &|| false,
+            &|| true,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    out_off.push_str(&t);
+                }
+            },
+        )
+        .unwrap();
+        assert!(
+            !out_off.contains('T'),
+            "banned token must not be sampled under ThinkMode::Off, got {out_off:?}"
         );
     }
 }
