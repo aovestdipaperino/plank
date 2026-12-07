@@ -1892,16 +1892,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ds4-engine"
-version = "0.1.0"
-dependencies = [
- "objc2",
- "objc2-foundation",
- "objc2-metal",
- "serde_json",
-]
-
-[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4937,7 +4927,6 @@ version = "7.1.0"
 dependencies = [
  "blake2",
  "crt-off",
- "ds4-engine",
  "edit",
  "extism",
  "flint-engine",
@@ -4955,6 +4944,7 @@ dependencies = [
  "nucleo-matcher",
  "obscura",
  "plank-lib",
+ "qwen4-engine",
  "ratatui",
  "ratatui-markdown",
  "ring",
@@ -5316,6 +5306,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "qwen4-engine"
+version = "0.1.0"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+ "serde_json",
 ]
 
 [[package]]

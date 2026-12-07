@@ -96,12 +96,12 @@ inkling = ["dep:inkling-engine", "dep:inkling-fast-engine", "inkling-engine/cand
 # as not supported by the Rust engine. It needs no C. It decodes on Metal on
 # macOS (`ds4-engine/metal`, which compiles to nothing elsewhere), else on the
 # CPU (`PLANK_DS4_RUST_CPU=1` forces the CPU anywhere).
-ds4-rust = ["dep:ds4-engine", "ds4-engine/metal"]
-# Qwen4-35B-A3B in native Rust (`crates/ds4-engine`'s `qwen4` module): the
+ds4-rust = ["dep:qwen4-engine", "qwen4-engine/metal"]
+# Qwen4-35B-A3B in native Rust (`crates/qwen4-engine`): the
 # `Qwen4Engine` behind `NativeEngine`. On by default: runs on Metal on macOS
-# (`ds4-engine/metal`, which compiles to nothing elsewhere) and on the CPU
+# (`qwen4-engine/metal`, which compiles to nothing elsewhere) and on the CPU
 # elsewhere (`PLANK_QWEN4_CPU=1` forces the CPU anywhere).
-qwen4 = ["dep:ds4-engine", "ds4-engine/metal", "dep:gemma-engine", "gemma-engine/candle"]
+qwen4 = ["dep:qwen4-engine", "qwen4-engine/metal", "dep:gemma-engine", "gemma-engine/candle"]
 # Gemma on an NVIDIA GPU through candle's CUDA backend (#89 step 5): needs the
 # CUDA toolkit (`nvcc`) to build. With it, a Gemma engine opens on the first
 # CUDA device unless `--cpu` says otherwise. Flint stays on the CPU off macOS:
@@ -129,7 +129,7 @@ libc = "0.2"
 gemma-engine = { path = "crates/gemma-engine", optional = true }
 flint-engine = { path = "crates/flint-engine", optional = true }
 inkling-engine = { path = "crates/inkling-engine", optional = true }
-ds4-engine = { path = "crates/ds4-engine", optional = true }
+qwen4-engine = { path = "crates/qwen4-engine", optional = true }
 # unstable-rendered-line-info exposes Paragraph::line_count for exact
 # wrapped-line counts, so scrollback can clamp to the true bottom (word-wrap
 # produces more rows than a char-packing estimate).
@@ -296,9 +296,8 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Threading",
 ] }
 
-# The pure-Rust ds4 engine runs a full 40-layer forward pass in its logits
-# parity test (when the model is present); unoptimized that takes tens of
-# minutes, optimized about 30 seconds. plank depends on it only with the
-# `ds4-rust` feature.
-[profile.dev.package.ds4-engine]
+# The Qwen4 engine runs a full 40-layer forward pass in its logits parity
+# tests (when the model is present); unoptimized that takes tens of minutes,
+# optimized about 30 seconds.
+[profile.dev.package.qwen4-engine]
 opt-level = 3

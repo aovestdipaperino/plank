@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Qwen4-35B-A3B (`general.architecture = "qwen4exp"`) behind [`NativeEngine`],
-//! over `crates/ds4-engine`'s `qwen4` module.
+//! over `crates/qwen4-engine`'s `qwen4` module.
 //!
 //! Runs on Metal on macOS (`MetalStepper`, with Metal 4 NAX tensor ops enabled
 //! automatically on M5+ via `TensorApi::Auto`) and on the CPU elsewhere
@@ -15,16 +15,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ds4_engine::gguf::Gguf;
+use qwen4_engine::gguf::Gguf;
 #[cfg(target_os = "macos")]
-use ds4_engine::metal::qwen4::{
+use qwen4_engine::metal::qwen4::{
     graph::{DEFAULT_PREFILL_CHUNK, Graph},
     stepper::MetalStepper,
     weights::Weights,
 };
 #[cfg(target_os = "macos")]
-use ds4_engine::metal::{Context, ContextOptions, TensorApi};
-use ds4_engine::qwen4::{
+use qwen4_engine::metal::{Context, ContextOptions, TensorApi};
+use qwen4_engine::qwen4::{
     Config,
     model::Model,
     pool::Pool,
@@ -32,7 +32,7 @@ use ds4_engine::qwen4::{
     state::KvF16,
     steering::SteeringConfig,
 };
-use ds4_engine::tokenizer::{ChatFormat, Think, Vocab};
+use qwen4_engine::tokenizer::{ChatFormat, Think, Vocab};
 use gemma_engine::Device;
 use gemma_engine::template::{Kind, split_tool_results};
 
@@ -56,7 +56,7 @@ pub const RECURRENT_BYTES: u64 = 64 * 1024 * 1024;
 /// Default prefill chunk size on the CPU backend.
 const CPU_PREFILL_CHUNK: usize = 2048;
 
-pub(crate) fn qwen_err(e: &ds4_engine::Error) -> EngineError {
+pub(crate) fn qwen_err(e: &qwen4_engine::Error) -> EngineError {
     EngineError::new(format!("qwen4: {e}"))
 }
 
@@ -76,7 +76,7 @@ pub fn chat_format_from_env() -> ChatFormat {
     }
 }
 
-/// Maps plank's [`ThinkMode`] to `ds4_engine`'s [`Think`].
+/// Maps plank's [`ThinkMode`] to `qwen4_engine`'s [`Think`].
 #[must_use]
 pub const fn think_of(mode: ThinkMode) -> Think {
     match mode {
@@ -1073,7 +1073,7 @@ mod tests {
         }
         toks.push("\u{120}".into()); // space in GPT-2 byte map
         toks.push("\u{10a}".into()); // newline in GPT-2 byte map
-        Vocab::from_parts(toks, &[], ds4_engine::tokenizer::Family::Qwen4)
+        Vocab::from_parts(toks, &[], qwen4_engine::tokenizer::Family::Qwen4)
             .unwrap()
             .with_chat_format(fmt)
     }
