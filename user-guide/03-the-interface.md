@@ -163,11 +163,7 @@ Paste an image (or a path to one) into the prompt and plank attaches it. On macO
 
 **The bytes are cached exactly as you pasted them.** plank does not resample or re-encode, which it used to do to satisfy an image-upload limit it never actually had. Nothing uploads your pixels anywhere, so shrinking them only threw away the pixel density and DPI metadata that anything reading the image later would want. The vision encoder does its own resizing at encode time, from the original file.
 
-**The model can see it.** plank ships a vision encoder alongside the main model, the engine's `vision` companion (`~/.plank/ds4vision.vision.gguf` for the default engine), and offers it to the model without any setup on your part: it is downloaded on first launch if it is missing, and the `view_image` tool is always available. Paste a screenshot of a stack trace and ask what broke, and the model looks at the picture rather than at a filename. The same applies to a diagram, a screenshot of a failing UI, or a photo of a whiteboard.
-
-What your message carries is still the path. The model turns that path into pixels by calling `view_image` on it, which is why you see a `view_image` line in the transcript before the answer. The image is encoded locally, on the same Metal device as the model, so nothing about it leaves the Mac.
-
-There is a size budget. An image is resized to fit 384 visual tokens, so a very wide or very tall screenshot loses detail before it loses shape. If you want the model to read small text, crop to the part that matters rather than sending the whole desktop.
+**Whether the model can see it depends on the model.** None of the local engines in 8.0 (Qwen4, Gemma, Flint, Inkling) has a vision encoder, so for them a pasted screenshot arrives as a filename and nothing more; transcribe the part that matters, or use OCR as below. A hosted provider whose model accepts images can look at the picture through the `view_image` tool.
 
 For a page of dense text, an OCR pass is still the better tool: [ocr-mcp](09-extending.md#reading-images-with-ocr-mcp) transcribes an image to text instead of describing it, which is what you want for a full-page stack trace or a scanned document.
 
@@ -199,7 +195,7 @@ Long turns end with a native macOS notification: your prompt as the headline, th
 Leaving prints the session's token totals and, per model, the fastest sustained rates it reached:
 
 ```
-peak DeepSeek V4 Flash  prefill 167.1 tok/s  ·  generation 16.8 tok/s
+peak qwen4fast  prefill 2356.4 tok/s  ·  generation 92.5 tok/s
 ```
 
 Both figures are scoped to this session and never persisted — a peak from last week was a different engine build on a differently loaded machine. They are the quickest way to see what a flag like `--mtp` actually did on your hardware.

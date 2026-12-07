@@ -377,17 +377,9 @@ is in force:</p>
 default), <code>--think</code>, <code>--think-max</code>, and
 <code>--nothink</code> set the effort; <code>ui.showThinking</code>
 controls whether you see it, and clicking the footer's brain toggles
-that for the session without writing the setting. On DeepSeek V4.1
-Flash, which has a native reasoning-effort dial of 0 to 100, those names
-are labels for the numbers the model is actually told (low is 25, medium
-is 75, max is 100), <code>/think &lt;n&gt;</code> sets a number
-directly, and the footer shows the number in force. <code>off</code>
-stays <code>off</code>, because thinking-disabled is a distinct state
-rather than effort zero. Low is the default because on the same coding
-task it finished a third faster than medium with the same result, and
-its reasoning reads as a plan rather than a list of second thoughts.
-Hiding thinking does not stop it — the model still produces it, and it
-still occupies context.</p>
+that for the session without writing the setting. Hiding thinking does
+not stop it — the model still produces it, and it still occupies
+context.</p>
 <h2 id="token-usage-on-hosted-providers">Token usage on hosted
 providers</h2>
 <pre><code>/usage</code></pre>

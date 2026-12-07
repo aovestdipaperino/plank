@@ -388,18 +388,6 @@ hardware</h2>
 <ul>
 <li><strong><code>/power &lt;1..100&gt;</code></strong> caps GPU draw
 mid-session, for when you want the laptop to stay cool or quiet.</li>
-<li><strong><code>--ssd-streaming</code></strong> streams experts from
-SSD rather than loading them resident, which is how you run a model that
-does not fit in RAM. plank turns it on by itself when the model file
-exceeds 80% of installed RAM less the engine's context buffers, so the
-flag is mostly for forcing the decision;
-<code>--ssd-streaming-cache-experts</code> and
-<code>--ssd-streaming-preload-experts</code> trade memory for
-latency.</li>
-<li><strong><code>--mtp PATH</code></strong> adds a
-multi-token-prediction draft model, with <code>--mtp-draft</code> and
-<code>--mtp-margin</code> tuning how aggressively drafts are
-accepted.</li>
 <li><strong><code>plank serve</code> + <code>--remote</code></strong>
 puts the work on the machine with the GPU and the typing on the machine
 you are sitting at. See <a href="10-remote-and-providers.html">Remote and

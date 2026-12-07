@@ -1,10 +1,10 @@
 # plank user guide
 
-plank is an interactive coding agent for the terminal: a full-screen TUI, a plain line REPL, and a headless one-shot mode, driving a local model (Gemma 4, Inkling 2, Qwen, DeepSeek V4 Flash or Flint) or a hosted OpenAI-compatible or Anthropic provider.
+plank is an interactive coding agent for the terminal: a full-screen TUI, a plain line REPL, and a headless one-shot mode, driving a local model (Qwen4, Gemma 4, Flint or Inkling 2) or a hosted OpenAI-compatible or Anthropic provider.
 
 This guide is for people *using* plank. For how it is built, see [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md); for the exhaustive feature list, [`docs/FEATURES.md`](../docs/FEATURES.md).
 
-> **macOS is the primary platform.** Every local engine runs there, on Metal. Linux and Windows builds are experimental: Gemma 4 and Flint run there, DeepSeek and Qwen do not, and a build with no real engine falls back to the echo stub, which is useful for development but not for real work.
+> **macOS is the primary platform.** Every local engine runs there, on Metal. Linux and Windows builds are experimental: Qwen4, Gemma 4 and Flint run there on the CPU, Inkling does not, and a build with no real engine falls back to the echo stub, which is useful for development but not for real work.
 
 ## Contents
 

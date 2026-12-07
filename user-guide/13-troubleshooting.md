@@ -113,7 +113,7 @@ A successfully converted document is cached under `~/.plank/doc-cache/` by conte
 
 ## A pasted image did nothing
 
-Pasting attaches the image and gives the model its **path**, not its contents. The local ds4 engine is text-only — there is no vision model wired in yet — so a screenshot reaches the model as a filename. Transcribe the part that matters into your prompt.
+Pasting attaches the image and gives the model its **path**, not its contents. The local engines are text-only, so a screenshot reaches the model as a filename. Transcribe the part that matters into your prompt.
 
 ## "failed to open model"
 

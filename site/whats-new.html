@@ -139,41 +139,56 @@ href="https://github.com/aovestdipaperino/plank/blob/main/CHANGELOG.md">full
 changelog</a> has every last fix; this page has the ones you will
 actually notice.</p>
 <h2 id="just-landed">Just landed</h2>
-<p><strong>v7.1.0: Inkling 2 Metal engine, M5 NAX prefill, live-KV memory
-pass, and collapsible media attachments.</strong> Promotes the 7.0.x beta
-series to stable: native Metal Inkling-2-Mini engine with DSpark speculative
-decoding (including single-slot logit readback for sampled turns and
-incremental checkpoint rollback), M5+ Neural Accelerator (NAX) prefill for
-Inkling 2 and Qwen3.8-Flash-Next, live-KV memory extraction without
-re-prefilling the transcript excerpt, collapsible <code>ctrl+o</code> media
-attachment banners in the TUI, and VS16 emoji width fixes for spinner
-verbs.</p>
-<p><strong>v7.0.11 beta: Inkling 2 Metal engine and M5 Neural Accelerator
-prefill.</strong> <code>plank --model inkling2</code> and
-<code>inkling2-fast</code> run Inkling-2-Mini on a native Metal engine with
-DSpark speculative decoding for both greedy and sampled turns, and
-runtime-detected Metal 4 TensorOps (NAX) <code>64×64×32</code> prefill GEMMs
-with 512-token batches on M5+ Apple Silicon (+43.5% prefill; pre-M5 chips keep
-the tuned SIMD-group path). Qwen3.8-Flash-Next also detects M5+ at runtime to
-accelerate prefill attention, block-sparse indexer scoring, and the FP32 router
-on NAX (−24.6% attention stage, −19.1% router stage) and prunes its MTP
-draft-only LM head to 64K rows (3.8× smaller draft reads, bit-exact greedy
-equivalence).</p>
+<p><strong>v8.0.0: Qwen4 on plank's own engine, and goodbye
+DeepSeek.</strong> Qwen4-35B-A3B is the new default model. It runs on a
+Rust engine written for plank, on Metal on a Mac and on CPU threads
+elsewhere, and it speculates with its own built-in MTP head: on an M5
+Max the 63 GB <code>qwen4fast</code> decodes at about 115 tokens a
+second with MTP against 83 without, with greedy output identical token
+for token. Its 38 GB n-gram embedding table stays on disk, so it needs
+far less memory than its file size suggests. Directional steering is
+back on top of it (<code>--dir-steering</code>, <code>/steer</code>,
+profile <code>steering</code> blocks). The C engine is gone from the
+build entirely, and with it DeepSeek V4 and V4.1, the DSML tool-call
+dialect and Qwen3.8: plank now runs Qwen4, Gemma 4, Flint and Inkling 2,
+all on Rust. Old DeepSeek transcripts stay on disk, untouched. The
+engine menu still dims what your machine cannot hold, and Gemma remains
+the small choice.</p>
+<p><strong>v7.1.0: Inkling 2 Metal engine, M5 NAX prefill, live-KV
+memory pass, and collapsible media attachments.</strong> Promotes the
+7.0.x beta series to stable: native Metal Inkling-2-Mini engine with
+DSpark speculative decoding (including single-slot logit readback for
+sampled turns and incremental checkpoint rollback), M5+ Neural
+Accelerator (NAX) prefill for Inkling 2 and Qwen3.8-Flash-Next, live-KV
+memory extraction without re-prefilling the transcript excerpt,
+collapsible <code>ctrl+o</code> media attachment banners in the TUI, and
+VS16 emoji width fixes for spinner verbs.</p>
+<p><strong>v7.0.11 beta: Inkling 2 Metal engine and M5 Neural
+Accelerator prefill.</strong> <code>plank --model inkling2</code> and
+<code>inkling2-fast</code> run Inkling-2-Mini on a native Metal engine
+with DSpark speculative decoding for both greedy and sampled turns, and
+runtime-detected Metal 4 TensorOps (NAX) <code>64×64×32</code> prefill
+GEMMs with 512-token batches on M5+ Apple Silicon (+43.5% prefill;
+pre-M5 chips keep the tuned SIMD-group path). Qwen3.8-Flash-Next also
+detects M5+ at runtime to accelerate prefill attention, block-sparse
+indexer scoring, and the FP32 router on NAX (−24.6% attention stage,
+−19.1% router stage) and prunes its MTP draft-only LM head to 64K rows
+(3.8× smaller draft reads, bit-exact greedy equivalence).</p>
 <p><strong>v7.0.10 beta: go back to before a prompt.</strong> Press Esc
 twice on an empty prompt and plank lists your recent prompts, then asks
-what to put back: the conversation, the files the agent changed, or both.
-The prompt returns to the editor so you can change it and send it again.
-<code>/rewind</code> does the same by number, <code>/undo</code> puts the
-files back to before the last turn (<code>/undo redo</code> takes it
-back), and <code>/rollback &lt;name&gt; --files</code> returns to a
-checkpoint's files. Plank saves a copy of each file a tool is about to
-change, and of the files and redirect targets a shell command names, so
-<code>rm -rf</code>, <code>sed -i</code> and <code>echo x &gt; f</code>
-can be undone; a command that writes files it never names cannot.
-Separately, a <code>git reset --hard</code>, forced clean or push,
-<code>branch -D</code>, rebase or similar now asks first
-(<code>tools.gitGuard</code>), and the launch screen shows every KV cache
-tier at once.</p>
+what to put back: the conversation, the files the agent changed, or
+both. The prompt returns to the editor so you can change it and send it
+again. <code>/rewind</code> does the same by number, <code>/undo</code>
+puts the files back to before the last turn (<code>/undo redo</code>
+takes it back), and <code>/rollback &lt;name&gt; --files</code> returns
+to a checkpoint's files. Plank saves a copy of each file a tool is about
+to change, and of the files and redirect targets a shell command names,
+so <code>rm -rf</code>, <code>sed -i</code> and
+<code>echo x &gt; f</code> can be undone; a command that writes files it
+never names cannot. Separately, a <code>git reset --hard</code>, forced
+clean or push, <code>branch -D</code>, rebase or similar now asks first
+(<code>tools.gitGuard</code>), and the launch screen shows every KV
+cache tier at once.</p>
 <p><strong>v7.0.9 beta: Flint, on plank's own engine.</strong>
 <code>plank --model flint</code> downloads Recursive's Flint, a 40B
 mixture-of-experts model in NVFP4 (about 23 GB), and runs it on the same

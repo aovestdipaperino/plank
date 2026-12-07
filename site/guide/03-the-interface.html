@@ -161,17 +161,16 @@ it to hide or show thinking for the session, without writing the
 setting), a context-usage gauge, <code>⧗ N jobs</code> while background
 shell jobs are running (click it for the <code>/jobs</code> panel), a 🐞
 while a debug console is actually connected to the session (not merely
-<code>--debug</code> on the command line), a 💾 while the loaded model
-is streaming its experts from SSD (blinking while a pass is in flight),
-<code>⏸ paused: memory</code> while plank has released the engine under
-memory pressure and is waiting to take it back, one <code>✍️</code> per
-span while the memory extraction pass takes notes, the task counter, and
-the remote marker. When a tool is running its name sits in the
-notification slot and blinks; otherwise a rotating tip appears there.
-There is no <code>idle</code> word: the prompt caret's colour already
-says the model is waiting. The figures that change many times a second —
-prefill and generation tokens and rates, the MTP per-step numbers — are
-not in the status bar at all; they float at the right end of the rule
+<code>--debug</code> on the command line), <code>⏸ paused: memory</code>
+while plank has released the engine under memory pressure and is waiting
+to take it back, one <code>✍️</code> per span while the memory
+extraction pass takes notes, the task counter, and the remote marker.
+When a tool is running its name sits in the notification slot and
+blinks; otherwise a rotating tip appears there. There is no
+<code>idle</code> word: the prompt caret's colour already says the model
+is waiting. The figures that change many times a second — prefill and
+generation tokens and rates, the MTP per-step numbers — are not in the
+status bar at all; they float at the right end of the rule
 <em>below</em> the prompt, the way the session name floats on the rule
 above it, and the rule goes back to a plain line when the turn ends. The
 memory extraction pass keeps its figures to itself unless plank was
@@ -272,11 +271,6 @@ the last pass. It is the number to quote when something felt slow.</p>
 <tr>
 <td><code>Ctrl-G</code></td>
 <td>open the current prompt in an editor</td>
-</tr>
-<tr>
-<td><code>Esc Esc</code></td>
-<td>on an empty prompt: pick an earlier prompt to rewind to (the
-conversation, the files the agent changed, or both)</td>
 </tr>
 </tbody>
 </table>
@@ -502,24 +496,12 @@ anywhere, so shrinking them only threw away the pixel density and DPI
 metadata that anything reading the image later would want. The vision
 encoder does its own resizing at encode time, from the original
 file.</p>
-<p><strong>The model can see it.</strong> plank ships a vision encoder
-alongside the main model, the engine's <code>vision</code> companion
-(<code>~/.plank/ds4vision.vision.gguf</code> for the default engine),
-and offers it to the model without any setup on your part: it is
-downloaded on first launch if it is missing, and the
-<code>view_image</code> tool is always available. Paste a screenshot of
-a stack trace and ask what broke, and the model looks at the picture
-rather than at a filename. The same applies to a diagram, a screenshot
-of a failing UI, or a photo of a whiteboard.</p>
-<p>What your message carries is still the path. The model turns that
-path into pixels by calling <code>view_image</code> on it, which is why
-you see a <code>view_image</code> line in the transcript before the
-answer. The image is encoded locally, on the same Metal device as the
-model, so nothing about it leaves the Mac.</p>
-<p>There is a size budget. An image is resized to fit 384 visual tokens,
-so a very wide or very tall screenshot loses detail before it loses
-shape. If you want the model to read small text, crop to the part that
-matters rather than sending the whole desktop.</p>
+<p><strong>Whether the model can see it depends on the model.</strong>
+None of the local engines in 8.0 (Qwen4, Gemma, Flint, Inkling) has a
+vision encoder, so for them a pasted screenshot arrives as a filename
+and nothing more; transcribe the part that matters, or use OCR as below.
+A hosted provider whose model accepts images can look at the picture
+through the <code>view_image</code> tool.</p>
 <p>For a page of dense text, an OCR pass is still the better tool: <a
 href="09-extending.html#reading-images-with-ocr-mcp">ocr-mcp</a>
 transcribes an image to text instead of describing it, which is what you
@@ -569,7 +551,7 @@ is saved as usual.</li>
 </ul>
 <p>Leaving prints the session's token totals and, per model, the fastest
 sustained rates it reached:</p>
-<pre><code>peak DeepSeek V4 Flash  prefill 167.1 tok/s  ·  generation 16.8 tok/s</code></pre>
+<pre><code>peak qwen4fast  prefill 2356.4 tok/s  ·  generation 92.5 tok/s</code></pre>
 <p>Both figures are scoped to this session and never persisted — a peak
 from last week was a different engine build on a differently loaded
 machine. They are the quickest way to see what a flag like

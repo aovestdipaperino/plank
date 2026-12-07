@@ -133,7 +133,7 @@ plank: settings in effect (/path/to/.plank/settings.json): threads=3, backend=cp
 
 ## Thinking
 
-The model reasons before it answers. `--think-low` (the default), `--think`, `--think-max`, and `--nothink` set the effort; `ui.showThinking` controls whether you see it, and clicking the footer's brain toggles that for the session without writing the setting. On DeepSeek V4.1 Flash, which has a native reasoning-effort dial of 0 to 100, those names are labels for the numbers the model is actually told (low is 25, medium is 75, max is 100), `/think <n>` sets a number directly, and the footer shows the number in force. `off` stays `off`, because thinking-disabled is a distinct state rather than effort zero. Low is the default because on the same coding task it finished a third faster than medium with the same result, and its reasoning reads as a plan rather than a list of second thoughts. Hiding thinking does not stop it — the model still produces it, and it still occupies context.
+The model reasons before it answers. `--think-low` (the default), `--think`, `--think-max`, and `--nothink` set the effort; `ui.showThinking` controls whether you see it, and clicking the footer's brain toggles that for the session without writing the setting. Hiding thinking does not stop it — the model still produces it, and it still occupies context.
 
 ## Token usage on hosted providers
 

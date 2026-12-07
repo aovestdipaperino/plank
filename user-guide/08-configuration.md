@@ -18,7 +18,7 @@ Hierarchical like the MCP config: `~/.plank/settings.json` applies everywhere, `
 
 ```json
 {
-  "engine": { "model": "~/models/ds4.gguf", "threads": 8,
+  "engine": { "model": "qwen4fast", "threads": 8,
               "backend": "metal", "power": 80, "ctx": 262144 },
   "ui":     { "respectGitignore": true, "popupRows": 15, "indexRefreshSecs": 5,
               "historySize": 512, "showToolCalls": false, "showToolResults": false,
@@ -85,7 +85,7 @@ None of `showToolCalls`, `showToolResults`, or `showThinking` change what the mo
 
 | Key | Default | What |
 |---|---|---|
-| `tools.editUpto` | by model | whether the edit tool takes `[upto]` anchored old text and the prompt teaches it. Unset, it is off for DeepSeek and Qwen (as in ds4, whose V4 Flash checkpoint struggles with anchored edits) and on for Gemma. Changes the system prompt, so it takes effect in a new session. |
+| `tools.editUpto` | by model | whether the edit tool takes `[upto]` anchored old text and the prompt teaches it. Unset, it is off for Qwen4 and on for Gemma. Changes the system prompt, so it takes effect in a new session. |
 | `tools.bashNotify` | `false` | wake the model when a bash job it left running finishes, instead of having it poll with `bash_status`. Adds one sentence to the system prompt, so it takes effect in a new session. See [Background jobs](05-tools.md#background-jobs). |
 | `tools.loopGuards` | `true` | arm the loop guards (`/loopguard` flips it for the session) |
 | `tools.noProgressGuard` | `false` | also stop a turn that generates 32 KB of output without changing a file. Requires `tools.loopGuards`; see [The no-progress budget](04-slash-commands.md#the-no-progress-budget). |
@@ -98,7 +98,7 @@ None of `showToolCalls`, `showToolResults`, or `showThinking` change what the mo
 |---|---|---|
 | `context.microcompact` | `true` | let micro-compaction clear old tool-result bodies in place to reclaim context. `/mc off` is the session equivalent. |
 | `context.shortReminder` | `true` | make the system-prompt reminder plank re-injects every 50K tokens the short form: tool-call syntax, tool names, and a pointer to the original prompt. `false` re-injects the whole tools prompt as the C reference does. |
-| `context.resumeAcrossCompaction` | `false` | when a reply runs into the context window, compact and continue it in the same message instead of ending the turn cut short. The summary reads the start of the reply and the model carries on from its last words; the reasoning budget spans the whole reply. Experimental: checked on DeepSeek V4 Flash and Gemma 4 E4B, off by default for now. |
+| `context.resumeAcrossCompaction` | `false` | when a reply runs into the context window, compact and continue it in the same message instead of ending the turn cut short. The summary reads the start of the reply and the model carries on from its last words; the reasoning budget spans the whole reply. Experimental: checked on Gemma 4 E4B, off by default for now. |
 
 ### `memory`
 
@@ -262,4 +262,4 @@ A marker starts a turn only at the beginning of a line; the file must start
 with `USER:`, alternate, and end with `ASSISTANT:`, or plank refuses to start
 and says which line is wrong. The turns are read once at launch, are never
 saved with a session or compacted, and apply to whatever session the run
-starts or resumes. The format is ds4's `--prefix-file`.
+starts or resumes. The format is the ds4 reference agent's `--prefix-file`.

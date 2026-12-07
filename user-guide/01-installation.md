@@ -46,7 +46,7 @@ cd plank
 cargo build --release
 ```
 
-No engine compiles any C. Every engine plank runs is Rust: Gemma 4, Flint and DeepSeek V4.1 on any platform (Metal on a Mac, the CPU elsewhere), and Inkling on Metal. With no model selected, plank runs on an echo stub, which is fine for working on the UI and tools.
+No engine compiles any C. Every engine plank runs is Rust: Qwen4, Gemma 4 and Flint on any platform (Metal on a Mac, the CPU elsewhere), and Inkling on Metal. With no model selected, plank runs on an echo stub, which is fine for working on the UI and tools.
 
 ## Getting the model
 
@@ -54,31 +54,31 @@ plank knows its models as named *engines*: a main model plus the companions it r
 
 | Engine | What |
 |---|---|
-| `qwen4fast` | Qwen4-35B-A3B (`Q4_K` experts, ~20 GiB resident), on plank's own Rust engine with directional steering. The default (configured via `~/.plank/engines.local.json` until download URLs are published). |
+| `qwen4fast` | Qwen4-35B-A3B (`Q4_K` experts, ~20 GiB resident), on plank's own Rust engine with MTP speculation and directional steering. The default. |
 | `qwen4` | Qwen4-35B-A3B (`Q8_0` experts), on the same engine. |
-| `gemma4-e4b` | Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine (the published `engines.json` fallback). |
+| `gemma4-e4b` | Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine. The small, portable choice. |
 | `gemma4-12b` | Gemma 4 12B instruct (QAT Q4_0), on the same engine. |
 | `flint` | Flint, Recursive's 40B mixture-of-experts (NVFP4), on plank's own Rust engine. |
 | `inkling2` | Inkling-2-Mini (Q8_0) with its DSpark drafter, on Metal. |
 | `inkling2-fast` | Inkling-2-Mini (IQ4_NL experts) with its DSpark drafter, on Metal. |
 
-Pick one with `--model <name>`, for example `plank --model gemma4-12b`. Real inference with no choice at all runs the default engine (`qwen4fast`, or the catalog `default` in `engines.json`). On first run, with nothing at its path, plank opens an engine menu on a terminal: every engine is listed, the ones this machine cannot run are dimmed with the reason beside them (not enough RAM, not enough free disk, not in this build), and the one you pick downloads in the background while a wait screen shows its progress. When it finishes, plank installs it and records it as your `engine.model`. Esc leaves the download running; a later launch tells you once it has finished, and picking it then installs it. With `--model` on the command line plank offers just that engine, and with no terminal it exits with instructions. `--pick-engine` opens the menu even when the selected engine is installed, and `/engines` restarts into it from a running session.
+Pick one with `--model <name>`, for example `plank --model gemma4-12b`. Real inference with no choice at all runs the default engine (`qwen4fast`, the catalog `default` in `engines.json`). On first run, with nothing at its path, plank opens an engine menu on a terminal: every engine is listed, the ones this machine cannot run are dimmed with the reason beside them (not enough RAM, not enough free disk, not in this build), and the one you pick downloads in the background while a wait screen shows its progress. When it finishes, plank installs it and records it as your `engine.model`. Esc leaves the download running; a later launch tells you once it has finished, and picking it then installs it. With `--model` on the command line plank offers just that engine, and with no terminal it exits with instructions. `--pick-engine` opens the menu even when the selected engine is installed, and `/engines` restarts into it from a running session.
 
 Downloads come from Hugging Face. With `HF_API_KEY` set, plank authenticates to Hugging Face (and only to Hugging Face) and fetches four ranges of a file in parallel, resuming a partial range rather than starting over and checking the whole file again at the end.
 
 ### Gemma 4
 
-Gemma is the small, portable choice. It runs on Metal on a Mac and on the CPU elsewhere, on a Rust engine that needs no macOS, so a plain `cargo build` does real inference with it. Tool calls, thinking, sessions, sub-agents, memory and KV reuse all work as they do on DeepSeek; vision, speculative decoding and the System-1 memory gate do not exist for it yet.
+Gemma is the small, portable choice. It runs on Metal on a Mac and on the CPU elsewhere, on a Rust engine that needs no macOS, so a plain `cargo build` does real inference with it. Tool calls, thinking, sessions, sub-agents, memory and KV reuse all work as they do on Qwen4; vision, speculative decoding and the System-1 memory gate do not exist for it yet.
 
 With no `-c`, Gemma opens the model's whole trained window when its KV fits in half of memory; otherwise it takes the largest window whose KV fits a third of memory, never below 8,192 tokens. On a 128 GB Mac that is the full 131,072 tokens for E4B and about 66,000 for 12B; a 16 GB machine gives 12B the 8,192 floor. plank prints the size it chose and what it costs at startup.
 
-Its sessions are a family of their own (`.gemma.kv`), so switching between Gemma and DeepSeek keeps both histories. Any Gemma 4 GGUF also works by path, `plank -m ~/models/gemma-4-E4B-it-Q4_K_M.gguf`, recognised from the file's own architecture field.
+Its sessions are a family of their own (`.gemma.kv`), so switching between Gemma and Qwen4 keeps both histories. Any Gemma 4 GGUF also works by path, `plank -m ~/models/gemma-4-E4B-it-Q4_K_M.gguf`, recognised from the file's own architecture field.
 
 ### Flint
 
 Flint is Recursive's 40B mixture-of-experts model, quantised to NVFP4. It runs on the same Rust engine as Gemma, with NVFP4 kernels of its own; on a Mac it decodes on Metal at speeds close to Ollama's on the same machine. `plank --model flint` fetches the 23 GB file. With no `-c` it opens its whole 262,144-token window when the KV (about 100 KB a token) fits in half of memory, as Gemma does. Its sessions are their own family (`.flint.kv`), and it has no vision or speculative decoding. A Flint GGUF also works by path, recognised from its architecture field. The details are in `docs/FLINT.md`.
 
-DeepSeek V4.1 Flash is a family of its own, with its own tool-call dialect and its own `.ds41.kv` transcripts. It runs on plank's pure-Rust ds4 engine (Metal on a Mac, the CPU elsewhere) with no speculative decoding, vision or steering. The catalog does not list it, so point `--model` at a V4.1 GGUF path, or describe it in `~/.plank/engines.local.json` with `"family": "ds41"`; the family and dialect follow from the file's own architecture field. DeepSeek V4 Flash and Pro, Qwen and GLM ran only on the C engine, which is gone, and plank refuses them as not supported by the Rust engine.
+DeepSeek is not supported since 8.0: the V4 Flash, V4 Pro and V4.1 models, their DSML tool-call dialect and the ds4 engine are gone, and so are Qwen3.x and GLM. Old `.ds4.kv` and `.ds41.kv` transcripts stay on disk untouched.
 
 Things worth knowing before you start a large transfer:
 
@@ -112,9 +112,9 @@ To keep a model of your own together with its companions, describe it as a local
   "default": "mine",
   "engines": {
     "mine": {
-      "main":   { "path": "~/models/my-ds4.gguf", "url": "https://huggingface.co/owner/repo/blob/main/my-ds4.gguf" },
-      "mtp":    { "path": "~/models/my-ds4.dspark.gguf" },
-      "vision": { "path": "~/models/my-ds4.vision.gguf" }
+      "main":   { "path": "~/models/my-model.gguf", "url": "https://huggingface.co/owner/repo/blob/main/my-model.gguf" },
+      "mtp":    { "path": "~/models/my-model.dspark.gguf" },
+      "vision": { "path": "~/models/my-model.vision.gguf" }
     }
   }
 }
@@ -138,7 +138,7 @@ Without a model file, or in a build with no engine that can load it, plank runs 
 | `~/.plank/engines/` | one `<engine>.installed.json` per installed engine, recording which version is on disk |
 | `~/.plank/engines.local.json` | your own engines and default, layered over the catalog |
 | `~/.plank/staging/<engine>/` | background downloads in progress, installed at the next launch |
-| `~/.plank/kvcache/` | saved sessions (`<name>.<family>.kv`, such as `.ds4.kv`, `.gemma.kv` or `.flint.kv`) plus the KV snapshots (`*.kv_raw`) and their metadata (`*.json`). Browse it with `/kvcache`. |
+| `~/.plank/kvcache/` | saved sessions (`<name>.<family>.kv`, such as `.qwn.kv`, `.gemma.kv` or `.flint.kv`) plus the KV snapshots (`*.kv_raw`) and their metadata (`*.json`). Browse it with `/kvcache`. |
 | `~/.plank/settings.json` | global preferences |
 | `~/.plank/.mcp.json` | global MCP server config |
 | `~/.plank/hooks.json` | global hooks |

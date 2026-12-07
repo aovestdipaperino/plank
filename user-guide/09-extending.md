@@ -116,7 +116,7 @@ provider: local
 Be terse. Report findings, not process.
 ```
 
-`provider: local` means the local ds4 engine specifically. Under a hosted main agent, plank loads it alongside the provider at startup — that is a real memory cost, and it says so before it loads, so only an explicit definition triggers it. A definition can equally point at a hosted provider (`provider: anthropic`, a model, and the environment variable holding the key); `/agent` lists each one's engine and tells you when its key variable is unset.
+`provider: local` means the local engine. Under a hosted main agent, plank loads it alongside the provider at startup — that is a real memory cost, and it says so before it loads, so only an explicit definition triggers it. A definition can equally point at a hosted provider (`provider: anthropic`, a model, and the environment variable holding the key); `/agent` lists each one's engine and tells you when its key variable is unset.
 
 Two consequences worth knowing:
 
@@ -246,7 +246,7 @@ curl -L "$BASE/GLM-OCR-Q8_0.gguf"        -o glm-ocr.gguf
 curl -L "$BASE/mmproj-GLM-OCR-Q8_0.gguf" -o glm-ocr-mmproj.gguf
 ```
 
-The server spawns `llama-server` on the first call, keeps it warm, and kills it after five idle minutes so the memory goes back to ds4. That last part is not incidental on a machine where ds4 already occupies 81 GB: set `OCR_MCP_IDLE_SECS` lower if you want the window shorter.
+The server spawns `llama-server` on the first call, keeps it warm, and kills it after five idle minutes so the memory goes back to the local model. That last part is not incidental on a machine where the model already occupies tens of gigabytes: set `OCR_MCP_IDLE_SECS` lower if you want the window shorter.
 
 It is an OCR model, not a general vision model. It reads text well and it will answer confidently and wrongly if you ask it whether a user interface looks right. `/mcp` will show it connected once plank restarts.
 

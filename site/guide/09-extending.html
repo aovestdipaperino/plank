@@ -279,13 +279,13 @@ description: grep-and-summarise work that does not need the expensive model
 provider: local
 ---
 Be terse. Report findings, not process.</code></pre>
-<p><code>provider: local</code> means the local ds4 engine specifically.
-Under a hosted main agent, plank loads it alongside the provider at
-startup — that is a real memory cost, and it says so before it loads, so
-only an explicit definition triggers it. A definition can equally point
-at a hosted provider (<code>provider: anthropic</code>, a model, and the
-environment variable holding the key); <code>/agent</code> lists each
-one's engine and tells you when its key variable is unset.</p>
+<p><code>provider: local</code> means the local engine. Under a hosted
+main agent, plank loads it alongside the provider at startup — that is a
+real memory cost, and it says so before it loads, so only an explicit
+definition triggers it. A definition can equally point at a hosted
+provider (<code>provider: anthropic</code>, a model, and the environment
+variable holding the key); <code>/agent</code> lists each one's engine
+and tells you when its key variable is unset.</p>
 <p>Two consequences worth knowing:</p>
 <ul>
 <li><strong>A cross-engine sidechain is clean-room.</strong> The parent
@@ -503,9 +503,9 @@ curl -L &quot;$BASE/GLM-OCR-Q8_0.gguf&quot;        -o glm-ocr.gguf
 curl -L &quot;$BASE/mmproj-GLM-OCR-Q8_0.gguf&quot; -o glm-ocr-mmproj.gguf</code></pre>
 <p>The server spawns <code>llama-server</code> on the first call, keeps
 it warm, and kills it after five idle minutes so the memory goes back to
-ds4. That last part is not incidental on a machine where ds4 already
-occupies 81 GB: set <code>OCR_MCP_IDLE_SECS</code> lower if you want the
-window shorter.</p>
+the local model. That last part is not incidental on a machine where the
+model already occupies tens of gigabytes: set
+<code>OCR_MCP_IDLE_SECS</code> lower if you want the window shorter.</p>
 <p>It is an OCR model, not a general vision model. It reads text well
 and it will answer confidently and wrongly if you ask it whether a user
 interface looks right. <code>/mcp</code> will show it connected once

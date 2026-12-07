@@ -11,7 +11,8 @@ it.
 ## In the betas
 
 Install with `brew install aovestdipaperino/tap/plank-agent-beta`. Everything
-the betas below carried is in stable 7.0.0.
+the betas below carried is in stable 7.0.0, and the 8.0.x betas start from
+stable 8.0.0.
 
 ### 7.0.9
 
@@ -294,6 +295,30 @@ own line while the agent works. If you never want the AGENTS.md offer in a
 folder, "Don't ask for this folder" now records that.
 
 ## Stable releases
+
+### 8.0.0
+
+**Qwen4 is the default, on plank's own engine.** Qwen4-35B-A3B runs on a Rust
+engine written for plank, on Metal on a Mac and on CPU threads elsewhere.
+`qwen4fast` (63 GB, Q4_K experts) and `qwen4` (80 GB, Q8_0 experts) download
+from the engine menu. Qwen4 drafts ahead with the MTP head built into its own
+file: on an M5 Max that takes `qwen4fast` from about 83 to about 115 tokens a
+second, and greedy output stays identical token for token. Its 38 GB n-gram
+table is read from disk rather than held in memory, so it needs far less RAM
+than its size suggests.
+
+**Steering is back.** `--dir-steering`, `/steer` and profile `steering` blocks
+work again, now on Qwen4, on both the CPU and Metal.
+
+**DeepSeek is gone, and so is all C.** DeepSeek V4 and V4.1, their DSML
+tool-call dialect, the ds4 engine and its plugin process, and Qwen3.8 are no
+longer supported. Every engine plank runs is Rust: Qwen4, Gemma 4, Flint and
+Inkling 2. Old DeepSeek transcripts stay on disk untouched.
+
+**Since 7.0, also:** Esc Esc and `/rewind` to go back to before a prompt,
+`/undo` for the files the agent changed, a git guard for risky commands, Linux
+and Windows builds with a write sandbox on every OS, Flint and Inkling 2 as
+native engines, and conversation prefixes. The full list is in the changelog.
 
 ### 7.0.0
 

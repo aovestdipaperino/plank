@@ -218,8 +218,8 @@ line shows what was found:
 <code>@</code> completion, sessions and <code>/resume</code>,
 <code>/btw</code>, compaction. The one difference is the system prompt:
 a provider gets plank's own prompt with native tool definitions, never
-the byte-parity DeepSeek prompt, which is meant only for the local model
-it was trained on.</p>
+the local model's prompt, which follows the tool-call format that model
+was trained on.</p>
 <p><strong>Two hosted models on one key</strong> — a subagent definition
 can point at a different model on the <em>same</em> endpoint with the
 <em>same</em> credential. Only the model line differs from the
@@ -284,48 +284,14 @@ unauthenticated anyway. So the client flag waives TLS, the server flag
 waives authentication, and each is checked only by the side it belongs
 to. The server also caps a request body at 16 MiB and drops a connection
 that sits silent for 30 s mid-request.</p>
-<h2 id="shared-engine">Shared engine</h2>
-<pre class="sh"><code>plank serve --shared-engine</code></pre>
-<p>loads the weights once and serves many concurrent sessions from a
-single cooperative GPU thread. The scheduler round-robins at token
-granularity, so sessions are <strong>time-sliced, not parallel</strong>
-— there is one Metal queue. A freshly attached session restores the warm
-system-prompt prefix instead of cold-prefilling it.</p>
-<table>
-<thead>
-<tr>
-<th>Flag</th>
-<th>What</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>--max-sessions N</code></td>
-<td>admission cap (default 8)</td>
-</tr>
-<tr>
-<td><code>--kv-budget-bytes B</code></td>
-<td>aggregate KV-bytes budget; reject an attach past it rather than
-OOM</td>
-</tr>
-<tr>
-<td><code>--session-ctx-size N</code></td>
-<td>per-session context window (0 = model max; a client's own request
-overrides)</td>
-</tr>
-<tr>
-<td><code>--idle-reclaim-secs S</code></td>
-<td>snapshot an idle session's KV to disk and restore it on the next
-request</td>
-</tr>
-</tbody>
-</table>
-<p><code>/info</code> reports live-session and KV accounting.</p>
-<p>A host session belongs to a client, not to a turn. The client sends a
-stable <code>X-Plank-Client-Id</code> header, so many turns from one
-laptop reuse one warm session instead of attaching a new one each time;
-a session idle for 30 minutes is swept. An older client that does not
-send the header still works and is keyed per turn as before.</p>
+<p><code>plank serve</code> hosts one engine for one client at a time:
+generations are serialized behind it, and a client's cancel ids are
+namespaced by the stable <code>X-Plank-Client-Id</code> header it sends.
+The old <code>--shared-engine</code> mode, with
+<code>--max-sessions</code>, <code>--kv-budget-bytes</code>,
+<code>--session-ctx-size</code> and <code>--idle-reclaim-secs</code>,
+ran only on the removed C engine; those flags are now refused as unknown
+options.</p>
 <h2 id="remote-control">Remote control</h2>
 <pre class="sh"><code>plank --control            # loopback WebSocket on 127.0.0.1:31415</code></pre>
 <p>Another process, a browser, or a terminal client can attach to a

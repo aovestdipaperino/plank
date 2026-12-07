@@ -94,7 +94,7 @@ On the way out plank prints what the run cost:
 ```
 Session stats  ↓ 128,209 ↑ 8,269  ·  12:20
   glm5.2          ↓ 120,000 ↑ 7,900
-  ds4 (local)     ↓   8,209 ↑   369
+  qwen4fast       ↓   8,209 ↑   369
 ```
 
 Tokens in and out, and the wall clock. The per-engine breakdown appears only when more than one engine served the session — which is the case worth reading, since it separates what a hosted provider billed you for from what ran on your own machine.
