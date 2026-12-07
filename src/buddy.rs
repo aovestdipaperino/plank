@@ -155,42 +155,59 @@ const BACKGROUND_THRESHOLD: u8 = 228;
 /// on a cell is seen.
 pub(crate) const MARKER: &str = "\u{2800}";
 
-/// Whether the buddy is on in this run; [`STATE_FILE`] carries it to the next.
-static SHOWN: AtomicBool = AtomicBool::new(false);
+/// Background buddy install lifecycle (replaces string-prefix matching on a
+/// raw note string).
+enum InstallState {
+    Idle,
+    Installing { name: String },
+    Failed(String),
+}
+
+/// Active terminal graphics mode while the buddy is on.
+enum ActiveDisplay {
+    Placeholders,
+    Direct(DirectState),
+}
+
+/// Process-wide buddy display lifecycle: either off, or on with its display
+/// mode, optional clip player, and reload flag under one lock.
+enum BuddyState {
+    Off,
+    On {
+        display: ActiveDisplay,
+        player: Option<Player>,
+        reload_pending: bool,
+    },
+}
 
 /// Whether clips play with their sound; [`SOUND_FILE`] carries it to the next
 /// run.
 static SOUND: AtomicBool = AtomicBool::new(false);
 
-/// Whether the running buddy is in [`Mode::Direct`] (meaningful while on).
-static DIRECT: AtomicBool = AtomicBool::new(false);
+/// Background install state.
+static INSTALL_STATE: Mutex<InstallState> = Mutex::new(InstallState::Idle);
 
-/// Set by a finished install; the next [`render`], on the UI thread, clears
-/// the old buddy off the screen and starts the new one.
-static RELOAD: AtomicBool = AtomicBool::new(false);
-
-/// What an install in progress, or the last one that failed, has to say.
-static INSTALL_NOTE: Mutex<Option<String>> = Mutex::new(None);
-
-/// The clip player, present while the installed buddy has clips to play.
-static PLAYER: Mutex<Option<Player>> = Mutex::new(None);
+/// Live buddy display & player state.
+static BUDDY: Mutex<BuddyState> = Mutex::new(BuddyState::Off);
 
 /// Whether the buddy is on.
 #[must_use]
 pub fn shown() -> bool {
-    SHOWN.load(Ordering::Relaxed)
+    BUDDY
+        .lock()
+        .is_ok_and(|b| matches!(*b, BuddyState::On { .. }))
 }
 
 /// Whether a clip is playing, so the idle loop should redraw at the animation
 /// tick rather than its idle rate.
 #[must_use]
 pub fn animating() -> bool {
-    shown()
-        && PLAYER
-            .lock()
-            .ok()
-            .and_then(|p| p.as_ref().map(Player::has_clips))
-            .unwrap_or(false)
+    BUDDY.lock().is_ok_and(|b| match &*b {
+        BuddyState::On {
+            player: Some(p), ..
+        } => p.has_clips(),
+        _ => false,
+    })
 }
 
 /// How the terminal is told where the picture goes.
@@ -202,14 +219,6 @@ pub enum Mode {
     /// An image placed at the cursor (Warp), kept in step with the frame by
     /// [`after_draw`].
     Direct,
-}
-
-fn mode() -> Mode {
-    if DIRECT.load(Ordering::Relaxed) {
-        Mode::Direct
-    } else {
-        Mode::Placeholders
-    }
 }
 
 /// How this process's terminal can show the buddy, if at all; see
@@ -331,8 +340,7 @@ pub fn command(arg: &str) -> Outcome {
             if !shown() {
                 return Outcome::Say("buddy already off".to_owned());
             }
-            SHOWN.store(false, Ordering::Relaxed);
-            clear_screen();
+            turn_off();
             Outcome::Say(format!("buddy dismissed{}", remember(false)))
         }
         ("on", None) => {
@@ -386,11 +394,14 @@ pub fn command(arg: &str) -> Outcome {
 fn status(installed: Option<&str>) -> String {
     let state = if shown() { "on" } else { "off" };
     let which = installed.map_or_else(|| "none installed".to_owned(), |n| format!("{n} installed"));
-    let note = INSTALL_NOTE
+    let note = INSTALL_STATE
         .lock()
         .ok()
-        .and_then(|n| n.clone())
-        .map(|n| format!("; {n}"))
+        .map(|s| match &*s {
+            InstallState::Idle => String::new(),
+            InstallState::Installing { name } => format!("; installing {name}"),
+            InstallState::Failed(msg) => format!("; {msg}"),
+        })
         .unwrap_or_default();
     let sound = if SOUND.load(Ordering::Relaxed) {
         "on"
@@ -418,23 +429,23 @@ pub fn chosen(name: &str) -> String {
     if !valid_name(name) {
         return format!("/buddy: `{name}` is not a buddy name");
     }
-    if let Ok(mut note) = INSTALL_NOTE.lock() {
-        if note.as_deref().is_some_and(|n| n.starts_with("installing")) {
-            return format!(
-                "/buddy: {}; wait for it to finish",
-                note.clone().unwrap_or_default()
-            );
+    if let Ok(mut state) = INSTALL_STATE.lock() {
+        if let InstallState::Installing { name: cur } = &*state {
+            return format!("/buddy: installing {cur}; wait for it to finish");
         }
-        *note = Some(format!("installing {name}"));
+        *state = InstallState::Installing {
+            name: name.to_owned(),
+        };
     }
     let home = crate::home::plank_home();
     let owned = name.to_owned();
     std::thread::spawn(move || {
         let result = install(&owned, &home);
-        if let Ok(mut note) = INSTALL_NOTE.lock() {
-            *note = result
-                .err()
-                .map(|e| format!("installing {owned} failed: {e}"));
+        if let Ok(mut state) = INSTALL_STATE.lock() {
+            *state = match result {
+                Ok(()) => InstallState::Idle,
+                Err(e) => InstallState::Failed(format!("installing {owned} failed: {e}")),
+            };
         }
     });
     let started = format!("downloading {name} from {REPO}; it appears once ready");
@@ -496,9 +507,29 @@ fn remembered_in(home: &Path) -> bool {
 /// Turns the buddy on in `mode`, returning `reply` with any note about the
 /// clips appended.
 fn turn_on(mode: Mode, reply: &str) -> String {
-    DIRECT.store(mode == Mode::Direct, Ordering::Relaxed);
-    SHOWN.store(true, Ordering::Relaxed);
-    format!("{reply}{}", start_player())
+    let display = match mode {
+        Mode::Placeholders => ActiveDisplay::Placeholders,
+        Mode::Direct => ActiveDisplay::Direct(DirectState::default()),
+    };
+    let (player, note) = open_player();
+    if let Ok(mut b) = BUDDY.lock() {
+        *b = BuddyState::On {
+            display,
+            player,
+            reload_pending: false,
+        };
+    }
+    format!("{reply}{note}")
+}
+
+/// Turns the buddy off and clears its images from the terminal.
+fn turn_off() {
+    voice::hush();
+    if let Ok(mut b) = BUDDY.lock() {
+        *b = BuddyState::Off;
+    }
+    let all: String = CLIP_IDS.into_iter().map(delete_sequence).collect();
+    let _ = write_to_terminal(&all);
 }
 
 /// A folder name the repository may use and an install may write: ASCII
@@ -638,7 +669,11 @@ fn install(name: &str, home: &Path) -> Result<(), String> {
         return Err(e);
     }
     replace_installed(&staging, &home.join(CLIP_DIR))?;
-    RELOAD.store(true, Ordering::Relaxed);
+    if let Ok(mut b) = BUDDY.lock()
+        && let BuddyState::On { reload_pending, .. } = &mut *b
+    {
+        *reload_pending = true;
+    }
     Ok(())
 }
 
@@ -651,19 +686,13 @@ fn replace_installed(staging: &Path, dir: &Path) -> Result<(), String> {
     std::fs::rename(staging, dir).map_err(|e| format!("cannot install: {e}"))
 }
 
-/// Starts playing the installed buddy unless it already plays, returning a
-/// note for the command's reply (empty when there is nothing to say).
-fn start_player() -> String {
+/// Builds a clip [`Player`] for the installed buddy, returning `(None, note)`
+/// when there are no clips or `ffmpeg` is missing.
+fn open_player() -> (Option<Player>, String) {
     let dir = crate::home::plank_home().join(CLIP_DIR);
-    let Ok(mut player) = PLAYER.lock() else {
-        return String::new();
-    };
-    if player.is_some() {
-        return String::new();
-    }
     let videos = list_videos(&dir);
     if videos.is_empty() {
-        return String::new();
+        return (None, String::new());
     }
     if std::process::Command::new("ffmpeg")
         .arg("-version")
@@ -672,31 +701,16 @@ fn start_player() -> String {
         .status()
         .is_err()
     {
-        return "; its clips need ffmpeg, which is not installed".to_owned();
+        return (
+            None,
+            "; its clips need ffmpeg, which is not installed".to_owned(),
+        );
     }
     let p = Player::new(seed());
     let (ready, done) = (Arc::clone(&p.clips), Arc::clone(&p.decoded));
     let cache = dir.join(FRAME_CACHE);
     std::thread::spawn(move || decode_all(&videos, &cache, &ready, &done));
-    *player = Some(p);
-    String::new()
-}
-
-/// Takes the buddy off the screen and forgets what was there, so the next
-/// showing retransmits rather than trusting deleted images.
-fn clear_screen() {
-    voice::hush();
-    if let Ok(mut player) = PLAYER.lock()
-        && let Some(p) = player.as_mut()
-    {
-        p.stop();
-    }
-    if let Ok(mut direct) = DIRECT_STATE.lock() {
-        direct.want = None;
-        direct.placed = None;
-    }
-    let all: String = CLIP_IDS.into_iter().map(delete_sequence).collect();
-    let _ = write_to_terminal(&all);
+    (Some(p), String::new())
 }
 
 /// The `.mp4` files directly in `dir`, by name.
@@ -988,6 +1002,17 @@ fn next_clip(kinds: &[Kind], rng: &mut u64, digit_turn: &mut usize) -> Option<us
     Some(pick)
 }
 
+/// Active clip playback state inside [`Player`].
+enum Playback {
+    Idle,
+    Playing {
+        clip: usize,
+        started: Instant,
+        /// Whether this clip start's soundtrack was already handed out.
+        sounded: bool,
+    },
+}
+
 /// Which clip is playing and since when, and which frame the screen holds.
 struct Player {
     /// Clips decoded so far, filled by the decoder thread.
@@ -1001,10 +1026,7 @@ struct Player {
     decoded: Arc<AtomicBool>,
     rng: u64,
     digit_turn: usize,
-    /// The clip playing and when it started.
-    playing: Option<(usize, Instant)>,
-    /// The clip start whose sound was last handed out ([`Self::new_sound`]).
-    sounded: Option<(usize, Instant)>,
+    playback: Playback,
     /// The `(clip, frame)` last transmitted, and into which [`CLIP_IDS`] slot.
     on_screen: Option<((usize, usize), usize)>,
 }
@@ -1016,8 +1038,7 @@ impl Player {
             decoded: Arc::new(AtomicBool::new(false)),
             rng: seed,
             digit_turn: 0,
-            playing: None,
-            sounded: None,
+            playback: Playback::Idle,
             on_screen: None,
         }
     }
@@ -1027,23 +1048,23 @@ impl Player {
         self.decoded.load(Ordering::Relaxed) && self.clips.lock().is_ok_and(|c| !c.is_empty())
     }
 
-    /// Forgets what is on screen, so the next showing starts a fresh clip and
-    /// retransmits rather than trusting images that were deleted.
+    #[cfg(test)]
     fn stop(&mut self) {
-        self.playing = None;
-        self.sounded = None;
+        self.playback = Playback::Idle;
         self.on_screen = None;
     }
 
     /// The sound of the clip playing, the first time it is asked after the
     /// clip started; `None` after that, and for a clip without sound.
     fn new_sound(&mut self) -> Option<PathBuf> {
-        let playing = self.playing?;
-        if self.sounded == Some(playing) {
+        let Playback::Playing { clip, sounded, .. } = &mut self.playback else {
+            return None;
+        };
+        if *sounded {
             return None;
         }
-        self.sounded = Some(playing);
-        self.clips.lock().ok()?.get(playing.0)?.audio.clone()
+        *sounded = true;
+        self.clips.lock().ok()?.get(*clip)?.audio.clone()
     }
 
     /// Advances playback to `now` and returns the `(clip, frame)` due;
@@ -1065,20 +1086,25 @@ impl Player {
         let frame_ms = 1000 / u128::from(FPS);
         // Two tries: the clip playing may have ended, and the next one starts.
         for _ in 0..2 {
-            let (clip, started) = if let Some(p) = self.playing {
-                p
-            } else {
-                let kinds: Vec<Kind> = lengths.iter().map(|(k, _)| *k).collect();
-                let next = next_clip(&kinds, &mut self.rng, &mut self.digit_turn)?;
-                self.playing = Some((next, now));
-                (next, now)
+            let (clip, started) = match self.playback {
+                Playback::Playing { clip, started, .. } => (clip, started),
+                Playback::Idle => {
+                    let kinds: Vec<Kind> = lengths.iter().map(|(k, _)| *k).collect();
+                    let next = next_clip(&kinds, &mut self.rng, &mut self.digit_turn)?;
+                    self.playback = Playback::Playing {
+                        clip: next,
+                        started: now,
+                        sounded: false,
+                    };
+                    (next, now)
+                }
             };
             let frame = usize::try_from(now.duration_since(started).as_millis() / frame_ms)
                 .unwrap_or(usize::MAX);
             if frame < lengths[clip].1 {
                 return Some((clip, frame));
             }
-            self.playing = None;
+            self.playback = Playback::Idle;
         }
         None
     }
@@ -1115,6 +1141,7 @@ impl Player {
 }
 
 /// [`Mode::Direct`] bookkeeping between a draw and its [`after_draw`].
+#[derive(Default)]
 struct DirectState {
     /// Where and which `(clip, frame)` this frame's [`render`] asked for,
     /// taken by [`after_draw`].
@@ -1123,11 +1150,6 @@ struct DirectState {
     /// slot.
     placed: Option<(Rect, (usize, usize), usize)>,
 }
-
-static DIRECT_STATE: Mutex<DirectState> = Mutex::new(DirectState {
-    want: None,
-    placed: None,
-});
 
 /// The escapes that draw `png` as image `id` with its top-left at `at`,
 /// stretched to the box, leaving the cursor where it was.
@@ -1171,10 +1193,15 @@ fn markers_intact(buf: &Buffer, at: Rect) -> bool {
 /// [`render`] was not part of removes it. A no-op in [`Mode::Placeholders`]
 /// and while the buddy is off.
 pub fn after_draw(buf: &Buffer) {
-    if !shown() || mode() != Mode::Direct {
+    let Ok(mut state) = BUDDY.lock() else {
         return;
-    }
-    let Ok(mut direct) = DIRECT_STATE.lock() else {
+    };
+    let BuddyState::On {
+        display: ActiveDisplay::Direct(direct),
+        player,
+        ..
+    } = &mut *state
+    else {
         return;
     };
     let want = direct
@@ -1188,10 +1215,7 @@ pub fn after_draw(buf: &Buffer) {
     let mut placed = None;
     if let Some((at, due)) = want {
         let slot = direct.placed.map_or(0, |(_, _, s)| 1 - s);
-        let png = PLAYER
-            .lock()
-            .ok()
-            .and_then(|p| p.as_ref().and_then(|p| p.frame_png(due)));
+        let png = player.as_ref().and_then(|p| p.frame_png(due));
         if let Some(png) = png {
             seq.push_str(&place_sequence(CLIP_IDS[slot], at, &png));
             placed = Some((at, due, slot));
@@ -1210,14 +1234,19 @@ pub fn after_draw(buf: &Buffer) {
 /// draw is not followed by [`after_draw`]. A no-op otherwise.
 pub fn hide() {
     voice::hush();
-    if !shown() || mode() != Mode::Direct {
+    let Ok(mut state) = BUDDY.lock() else {
         return;
-    }
-    if let Ok(mut direct) = DIRECT_STATE.lock() {
-        direct.want = None;
-        if let Some((_, _, old)) = direct.placed.take() {
-            let _ = write_to_terminal(&delete_sequence(CLIP_IDS[old]));
-        }
+    };
+    let BuddyState::On {
+        display: ActiveDisplay::Direct(direct),
+        ..
+    } = &mut *state
+    else {
+        return;
+    };
+    direct.want = None;
+    if let Some((_, _, old)) = direct.placed.take() {
+        let _ = write_to_terminal(&delete_sequence(CLIP_IDS[old]));
     }
 }
 
@@ -1230,38 +1259,37 @@ pub fn hide() {
 /// and a picture left on screen beats an exit that hangs.
 pub fn hide_for_exit() {
     voice::hush();
-    if !SHOWN.swap(false, Ordering::Relaxed) {
+    let Ok(mut state) = BUDDY.try_lock() else {
+        return;
+    };
+    if matches!(*state, BuddyState::Off) {
         return;
     }
-    if let Ok(mut player) = PLAYER.try_lock()
-        && let Some(p) = player.as_mut()
-    {
-        p.stop();
-    }
-    if let Ok(mut direct) = DIRECT_STATE.try_lock() {
-        direct.want = None;
-        direct.placed = None;
-    }
+    *state = BuddyState::Off;
     let all: String = CLIP_IDS.into_iter().map(delete_sequence).collect();
     let _ = write_to_terminal(&all);
 }
 
+#[derive(Clone, Copy)]
+enum FrameOffer {
+    Idle,
+    Offered,
+    Claimed(Rect),
+}
+
 thread_local! {
-    /// Set by [`offer`] for the idle repaint, the one frame the buddy may
-    /// stand in, and cleared by [`render`]. Per thread, since frames are drawn
-    /// on the UI thread and tests must not see one another's frames.
-    static OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The box the output pane, drawn earlier in this frame, wrapped its text
-    /// around ([`claim`]); [`render`] draws only there.
-    static CLAIMED: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
+    /// Per-frame handshake between [`offer`], [`room_wanted`], [`claim`], and
+    /// [`render`]. Per thread, since frames are drawn on the UI thread and
+    /// tests must not see one another's frames.
+    static FRAME_OFFER: std::cell::Cell<FrameOffer> =
+        const { std::cell::Cell::new(FrameOffer::Idle) };
 }
 
 /// Marks the frame about to be drawn as the idle repaint, which ends with
 /// [`render`]. Until then [`room_wanted`] asks the output pane to keep the
 /// buddy's box clear.
 pub fn offer() {
-    OFFERED.set(true);
-    CLAIMED.set(None);
+    FRAME_OFFER.set(FrameOffer::Offered);
 }
 
 /// The box the output pane should wrap its text around in this frame: the
@@ -1269,7 +1297,7 @@ pub fn offer() {
 /// [`offer`]ed. The pane [`claim`]s it once it has.
 #[must_use]
 pub fn room_wanted(output: Rect) -> Option<Rect> {
-    if !OFFERED.get() || !shown() {
+    if !matches!(FRAME_OFFER.get(), FrameOffer::Offered) || !shown() {
         return None;
     }
     placement(output)
@@ -1280,7 +1308,7 @@ pub fn room_wanted(output: Rect) -> Option<Rect> {
 /// made) does not claim it, and the buddy sits that frame out rather than
 /// cover text.
 pub fn claim(at: Rect) {
-    CLAIMED.set(Some(at));
+    FRAME_OFFER.set(FrameOffer::Claimed(at));
 }
 
 /// Where the buddy goes in `output`: right-aligned with [`RIGHT_GAP`] columns
@@ -1319,66 +1347,69 @@ fn cell_symbol(row: u16, col: u16) -> String {
 /// the frame is transmitted from inside the draw, before ratatui writes the
 /// frame, on the same thread, so the two never interleave.
 pub fn render(buf: &mut Buffer, output: Rect) {
-    if RELOAD.swap(false, Ordering::Relaxed) {
-        // A new buddy was installed: the old one's images go, and so does its
-        // player, whose clip indices mean nothing now.
-        clear_screen();
-        if let Ok(mut player) = PLAYER.lock() {
-            *player = None;
-        }
-        if shown() {
-            start_player();
-        }
-    }
-    OFFERED.set(false);
-    let Some(at) = CLAIMED
-        .take()
-        .filter(|at| shown() && placement(output) == Some(*at))
+    let claimed = match FRAME_OFFER.replace(FrameOffer::Idle) {
+        FrameOffer::Claimed(at) => Some(at),
+        FrameOffer::Idle | FrameOffer::Offered => None,
+    };
+    let Ok(mut state) = BUDDY.lock() else {
+        return;
+    };
+    let BuddyState::On {
+        display,
+        player,
+        reload_pending,
+    } = &mut *state
     else {
         return;
     };
-    let now = Instant::now();
-    if mode() == Mode::Direct {
-        let Some(due) = PLAYER
-            .lock()
-            .ok()
-            .and_then(|mut p| p.as_mut().and_then(|p| p.due(now)))
-        else {
-            return;
-        };
-        if let Ok(mut direct) = DIRECT_STATE.lock() {
-            direct.want = Some((at, due));
+    if std::mem::take(reload_pending) {
+        // A new buddy was installed: the old one's images go, and so does its
+        // player, whose clip indices mean nothing now.
+        voice::hush();
+        if let ActiveDisplay::Direct(direct) = display {
+            direct.want = None;
+            direct.placed = None;
         }
-        sound_with_clip();
-        for y in at.top()..at.bottom() {
-            for x in at.left()..at.right() {
-                if let Some(cell) = buf.cell_mut((x, y)) {
-                    cell.reset();
-                    cell.set_symbol(MARKER);
+        let all: String = CLIP_IDS.into_iter().map(delete_sequence).collect();
+        let _ = write_to_terminal(&all);
+        let (fresh, _) = open_player();
+        *player = fresh;
+    }
+    let Some(at) = claimed.filter(|at| placement(output) == Some(*at)) else {
+        return;
+    };
+    let now = Instant::now();
+    let sound = match display {
+        ActiveDisplay::Direct(direct) => {
+            let Some(p) = player.as_mut() else {
+                return;
+            };
+            let Some(due) = p.due(now) else {
+                return;
+            };
+            direct.want = Some((at, due));
+            for y in at.top()..at.bottom() {
+                for x in at.left()..at.right() {
+                    if let Some(cell) = buf.cell_mut((x, y)) {
+                        cell.reset();
+                        cell.set_symbol(MARKER);
+                    }
                 }
             }
+            p.new_sound()
         }
-        return;
-    }
-    if let Some(id) = PLAYER
-        .lock()
-        .ok()
-        .and_then(|mut p| p.as_mut().and_then(|p| p.placeholder_id(now)))
-    {
-        paint(buf, at, id);
-        sound_with_clip();
-    }
-}
-
-/// Called from [`render`] once the frame due is on its way to the screen:
-/// keeps the clip's sound going ([`voice::drawn`]) and starts it with the
-/// clip's first frame when sound is on.
-fn sound_with_clip() {
+        ActiveDisplay::Placeholders => {
+            let Some(p) = player.as_mut() else {
+                return;
+            };
+            let Some(id) = p.placeholder_id(now) else {
+                return;
+            };
+            paint(buf, at, id);
+            p.new_sound()
+        }
+    };
     voice::drawn();
-    let sound = PLAYER
-        .lock()
-        .ok()
-        .and_then(|mut p| p.as_mut().and_then(Player::new_sound));
     if let Some(path) = sound
         && SOUND.load(Ordering::Relaxed)
     {
@@ -1792,7 +1823,7 @@ mod tests {
         for ms in (0..4_000_000u64).step_by(usize::try_from(1000 / FPS).unwrap()) {
             let now = t0 + Duration::from_millis(ms);
             p.due(now);
-            if let Some((clip, started)) = p.playing
+            if let Playback::Playing { clip, started, .. } = p.playback
                 && started == now
             {
                 total += 1;

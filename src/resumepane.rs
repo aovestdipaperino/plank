@@ -55,6 +55,15 @@ pub enum Outcome {
     LoadPreview(String),
 }
 
+/// Mutually exclusive interaction mode of [`ResumePane`].
+#[derive(Debug, PartialEq, Eq)]
+enum Mode {
+    Browse { preview_open: bool },
+    Rename(String),
+    ConfirmDelete,
+    ConfirmWipeAll,
+}
+
 /// Interactive state over the saved-session listing.
 #[derive(Debug)]
 pub struct ResumePane {
@@ -68,14 +77,8 @@ pub struct ResumePane {
     cursor: usize,
     /// Rendered preview text by session id, so a re-toggle is free.
     previews: HashMap<String, String>,
-    /// The selected row is showing its preview.
-    preview_open: bool,
-    /// A delete press is awaiting confirmation.
-    pending_delete: bool,
-    /// A wipe-everything press is awaiting confirmation.
-    pending_wipe: bool,
-    /// When `Some`, the search box is a rename buffer for the selected session.
-    rename: Option<String>,
+    /// Current interaction mode (browsing, renaming, or awaiting destructive confirmation).
+    mode: Mode,
     /// Project label shown above the list; empty hides the line.
     scope: String,
     /// Wall clock the ages render against.
@@ -94,10 +97,9 @@ impl ResumePane {
             visible,
             cursor: 0,
             previews: HashMap::new(),
-            preview_open: false,
-            pending_delete: false,
-            pending_wipe: false,
-            rename: None,
+            mode: Mode::Browse {
+                preview_open: false,
+            },
             scope: String::new(),
             now,
         }
@@ -126,29 +128,35 @@ impl ResumePane {
     /// The rename text being edited, or `None` when the box is the search box.
     #[must_use]
     pub fn rename_buffer(&self) -> Option<&str> {
-        self.rename.as_deref()
+        match &self.mode {
+            Mode::Rename(buf) => Some(buf.as_str()),
+            _ => None,
+        }
     }
 
     /// A delete press is armed and awaiting its confirmation.
     #[must_use]
     pub fn pending_delete(&self) -> bool {
-        self.pending_delete
+        matches!(self.mode, Mode::ConfirmDelete)
     }
 
     /// A wipe-everything press is armed and awaiting its confirmation.
     #[must_use]
     pub fn pending_wipe(&self) -> bool {
-        self.pending_wipe
+        matches!(self.mode, Mode::ConfirmWipeAll)
+    }
+
+    fn browse_closed(&mut self) {
+        self.mode = Mode::Browse {
+            preview_open: false,
+        };
     }
 
     /// Cancels whatever destructive press was waiting on a second key.
-    ///
-    /// Every other key runs this, which is the whole safety property: an armed
-    /// delete or wipe survives exactly one keystroke, and that keystroke has to
-    /// be the same chord again.
     fn disarm(&mut self) {
-        self.pending_delete = false;
-        self.pending_wipe = false;
+        if matches!(self.mode, Mode::ConfirmDelete | Mode::ConfirmWipeAll) {
+            self.browse_closed();
+        }
     }
 
     /// No session matches the query.
@@ -181,8 +189,9 @@ impl ResumePane {
             .map(|(i, _)| i)
             .collect();
         self.cursor = self.cursor.min(self.visible.len().saturating_sub(1));
-        self.preview_open = false;
-        self.disarm();
+        self.mode = Mode::Browse {
+            preview_open: false,
+        };
     }
 
     /// Supplies the preview text the pane asked for with
@@ -206,23 +215,21 @@ impl ResumePane {
     /// Footer hint line.
     #[must_use]
     pub fn footer(&self) -> String {
-        if self.rename.is_some() {
-            return "Enter to rename · Esc to go back".to_owned();
-        }
-        if self.pending_delete {
-            return "Ctrl+X again to delete · any other key cancels".to_owned();
-        }
-        // The wipe names its own scale. "Ctrl+W again" alone would read like
-        // the single delete above, and this one takes every session with it.
-        if self.pending_wipe {
-            return format!(
+        match &self.mode {
+            Mode::Rename(_) => "Enter to rename · Esc to go back".to_owned(),
+            Mode::ConfirmDelete => "Ctrl+X again to delete · any other key cancels".to_owned(),
+            // The wipe names its own scale. "Ctrl+W again" alone would read like
+            // the single delete above, and this one takes every session with it.
+            Mode::ConfirmWipeAll => format!(
                 "Ctrl+W again to delete ALL {} saved sessions · any other key cancels",
                 self.entries.len()
-            );
+            ),
+            Mode::Browse { .. } => {
+                "Space to preview · Ctrl+R to rename · Ctrl+X to delete · Ctrl+W to wipe all · \
+                 Type to search · Esc to cancel"
+                    .to_owned()
+            }
         }
-        "Space to preview · Ctrl+R to rename · Ctrl+X to delete · Ctrl+W to wipe all · \
-         Type to search · Esc to cancel"
-            .to_owned()
     }
 
     /// Render-ready rows for the visible sessions.
@@ -260,7 +267,7 @@ impl ResumePane {
                     crate::kvpane::human_bytes(entry.file_size)
                 );
                 let mut extra = Vec::new();
-                if selected && self.preview_open {
+                if selected && matches!(self.mode, Mode::Browse { preview_open: true }) {
                     match self.previews.get(&entry.id) {
                         Some(text) => extra.extend(text.lines().map(str::to_owned)),
                         None => extra.push("loading preview…".to_owned()),
@@ -279,54 +286,71 @@ impl ResumePane {
             .collect()
     }
 
+    fn handle_enter(&mut self) -> Outcome {
+        self.disarm();
+        let Some(id) = self.selected().map(|e| e.id.clone()) else {
+            return Outcome::Stay;
+        };
+        match &self.mode {
+            // An empty name is refused here rather than round-tripping
+            // through the store just to be rejected; the box stays open.
+            Mode::Rename(new) if new.trim().is_empty() => Outcome::Stay,
+            Mode::Rename(new) => {
+                let new = new.clone();
+                self.browse_closed();
+                Outcome::Rename(id, new)
+            }
+            _ => Outcome::Resume(id),
+        }
+    }
+
     /// Handles one key press.
     ///
     /// Control keys first: `Ctrl+R`/`Ctrl+X` must not be mistaken for the
     /// characters `r` and `x` going into the search box.
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let in_rename = matches!(self.mode, Mode::Rename(_));
         match key.code {
             KeyCode::Char('r') if ctrl => {
                 // Nothing selected means nothing to rename.
-                if let Some(e) = self.selected() {
-                    self.rename = Some(e.id.clone());
-                    self.preview_open = false;
-                    self.disarm();
+                if let Some(id) = self.selected().map(|e| e.id.clone()) {
+                    self.mode = Mode::Rename(id);
                 }
                 Outcome::Stay
             }
             // Delete is unreachable behind a rename box: the two would fight
             // over Enter, and confirming a delete you cannot see is worse.
-            KeyCode::Char('x') if ctrl && self.rename.is_none() => {
-                // Disarm first: a `Ctrl+W` waiting for its confirmation must
-                // not still be armed after the user pressed a different chord,
-                // or the *next* `Ctrl+W` would wipe on one press.
-                let armed = self.pending_delete;
-                self.disarm();
-                if !armed {
-                    self.pending_delete = self.selected().is_some();
-                    return Outcome::Stay;
-                }
-                match self.selected() {
-                    Some(e) => Outcome::Delete(e.id.clone()),
-                    None => Outcome::Stay,
+            KeyCode::Char('x') if ctrl && !in_rename => {
+                if matches!(self.mode, Mode::ConfirmDelete) {
+                    self.browse_closed();
+                    self.selected()
+                        .map_or(Outcome::Stay, |e| Outcome::Delete(e.id.clone()))
+                } else {
+                    if self.selected().is_some() {
+                        self.mode = Mode::ConfirmDelete;
+                    } else {
+                        self.browse_closed();
+                    }
+                    Outcome::Stay
                 }
             }
             // Wipe everything. Same two-press arming as `Ctrl+X` and the same
             // rule about the rename box, but the confirmation names the count:
             // this one is not undoable, and the pane is the last thing between
             // the chord and an empty cache directory.
-            KeyCode::Char('w') if ctrl && self.rename.is_none() => {
-                let armed = self.pending_wipe;
-                self.disarm();
-                if !armed {
-                    // Nothing saved means nothing to wipe: arming here would
-                    // ask a question whose only honest answer is "there is
-                    // nothing to confirm".
-                    self.pending_wipe = !self.entries.is_empty();
-                    return Outcome::Stay;
+            KeyCode::Char('w') if ctrl && !in_rename => {
+                if matches!(self.mode, Mode::ConfirmWipeAll) {
+                    self.browse_closed();
+                    Outcome::WipeAll
+                } else {
+                    if self.entries.is_empty() {
+                        self.browse_closed();
+                    } else {
+                        self.mode = Mode::ConfirmWipeAll;
+                    }
+                    Outcome::Stay
                 }
-                Outcome::WipeAll
             }
             // Every other control chord is swallowed rather than falling through
             // to the text arms below. Without this, `Ctrl+X` behind a rename box
@@ -334,43 +358,30 @@ impl ResumePane {
             KeyCode::Char(_) if ctrl => Outcome::Stay,
             KeyCode::Up => {
                 self.cursor = self.cursor.saturating_sub(1);
-                self.preview_open = false;
-                self.disarm();
+                if !in_rename {
+                    self.browse_closed();
+                }
                 Outcome::Stay
             }
             KeyCode::Down => {
                 if self.cursor + 1 < self.visible.len() {
                     self.cursor += 1;
                 }
-                self.preview_open = false;
-                self.disarm();
+                if !in_rename {
+                    self.browse_closed();
+                }
                 Outcome::Stay
             }
-            KeyCode::Enter => {
-                self.disarm();
-                let Some(id) = self.selected().map(|e| e.id.clone()) else {
-                    return Outcome::Stay;
-                };
-                match self.rename.clone() {
-                    // An empty name is refused here rather than round-tripping
-                    // through the store just to be rejected; the box stays open.
-                    Some(new) if new.trim().is_empty() => Outcome::Stay,
-                    Some(new) => {
-                        self.rename = None;
-                        Outcome::Rename(id, new)
-                    }
-                    None => Outcome::Resume(id),
-                }
-            }
+            KeyCode::Enter => self.handle_enter(),
             // Esc backs out one level: rename box first, then the picker.
-            KeyCode::Esc if self.rename.is_some() => {
-                self.rename = None;
+            KeyCode::Esc if in_rename => {
+                self.browse_closed();
                 Outcome::Stay
             }
             KeyCode::Esc => Outcome::Close,
             KeyCode::Backspace => {
                 self.disarm();
-                if let Some(buf) = self.rename.as_mut() {
+                if let Mode::Rename(buf) = &mut self.mode {
                     buf.pop();
                 } else {
                     self.query.pop();
@@ -378,11 +389,11 @@ impl ResumePane {
                 }
                 Outcome::Stay
             }
-            KeyCode::Char(' ') if self.query.is_empty() && self.rename.is_none() => {
-                self.disarm();
-                self.preview_open = !self.preview_open;
+            KeyCode::Char(' ') if self.query.is_empty() && !in_rename => {
+                let open = !matches!(self.mode, Mode::Browse { preview_open: true });
+                self.mode = Mode::Browse { preview_open: open };
                 match self.selected().map(|e| e.id.clone()) {
-                    Some(id) if self.preview_open && !self.previews.contains_key(&id) => {
+                    Some(id) if open && !self.previews.contains_key(&id) => {
                         Outcome::LoadPreview(id)
                     }
                     _ => Outcome::Stay,
@@ -390,7 +401,7 @@ impl ResumePane {
             }
             KeyCode::Char(c) => {
                 self.disarm();
-                if let Some(buf) = self.rename.as_mut() {
+                if let Mode::Rename(buf) = &mut self.mode {
                     buf.push(c);
                 } else {
                     self.query.push(c);

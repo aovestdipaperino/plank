@@ -54,27 +54,15 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 
 ### TUI, Panes, Status & Buddy
 
-6. **`SubPane` Focus, Cursor & Expansion** — [tui.rs](../src/tui.rs#L507-L527), [tui.rs](../src/tui.rs#L682-L791)
-   - **State:** `cursor: usize` (`0` = `main`, `n` = `runs[n-1]`), `selecting: bool`, `active: bool`, `current: usize`.
-   - **Problem:** `active == true && cursor == 0` is illegal and defensively handled; 7 methods mutate `selecting`/`cursor`/`active` in lockstep.
-   - **Suggested enum:** `enum RosterFocus { Idle, Selecting(RosterTarget), Expanded { run: usize, selecting: bool } }` + `current: Option<usize>`.
+6. ~~**`SubPane` Focus, Cursor & Expansion**~~ — *done (Phase 3: `RosterFocus` + `RosterTarget` + `current: Option<usize>` in [tui.rs](../src/tui.rs))*.
 
-7. **`Status` Flat Tag + Phase-Specific Payloads** — [status.rs](../src/status.rs#L222-L304)
-   - **State:** `state: WorkerState` alongside flat `prefill_done`/`prefill_total`/`prefill_tps`, `generated`/`gen_tps`/`thinking`/`greedy_sampling`/`looping`, `error: String`, plus `memory_pass: bool` + `memory_queue: usize`.
-   - **Problem:** Allows `Idle` with `looping == true` or non-empty `error`, `memory_pass == false` with `memory_queue > 0`, etc.
-   - **Suggested enum:** `enum WorkerPhase { Idle, Prefill { .. }, Generating { .. }, Compacting { .. }, Saving, Error(String), Stopped }` + `memory_pass: Option<NonZeroUsize>`.
+7. ~~**`Status` Flat Tag + Phase-Specific Payloads**~~ — *done (Phase 3: `WorkerPhase` + `memory_pass: Option<NonZeroUsize>` in [status.rs](../src/status.rs))*.
 
 8. ~~**Local-Pass Process Globals (`LOCAL_PASS` / `LOCAL_PASS_SINCE` / `ROUTED_TOKEN`)**~~ — *done (Phase 1: `Mutex<LocalPassState>` in [status.rs](../src/status.rs))*.
 
-9. **`ResumePane` Interaction Modes** — [resumepane.rs](../src/resumepane.rs#L60-L83), [resumepane.rs](../src/resumepane.rs#L286-L380)
-   - **State:** `preview_open: bool`, `pending_delete: bool`, `pending_wipe: bool`, `rename: Option<String>`.
-   - **Problem:** Encodes 4–5 mutually exclusive modes; relies on implicit precedence in `footer()` and manual `disarm()` + `preview_open = false` in every key arm.
-   - **Suggested enum:** `enum Mode { Browse { preview_open: bool }, Rename(String), ConfirmDelete, ConfirmWipeAll }`.
+9. ~~**`ResumePane` Interaction Modes**~~ — *done (Phase 3: `Mode` enum in [resumepane.rs](../src/resumepane.rs))*.
 
-10. **`buddy.rs` Display Lifecycle & String-Prefix Install Machine** — [buddy.rs](../src/buddy.rs#L159-L176), [buddy.rs](../src/buddy.rs#L422)
-    - **State:** `SHOWN`, `DIRECT`, `RELOAD`, `PLAYER`, `DIRECT_STATE`, plus `INSTALL_NOTE: Mutex<Option<String>>` branched on `starts_with("installing")`.
-    - **Problem:** Install state is stringly typed; display mode is split across 5 separate globals.
-    - **Suggested enum:** `enum InstallState { Idle, Installing { name: String }, Failed(String) }` and `enum BuddyState { Off, On { display: ActiveDisplay, player: Option<Player>, reload_pending: bool } }`.
+10. ~~**`buddy.rs` Display Lifecycle & String-Prefix Install Machine**~~ — *done (Phase 3: `InstallState` + `BuddyState` / `ActiveDisplay` in [buddy.rs](../src/buddy.rs))*.
 
 ### Engines & KV Cache
 
@@ -113,11 +101,11 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 24 | [ui.rs](../src/ui.rs#L16440-L16750) | `tui_turn_inner`: `run_main`, `carry_btw`; `Agent::goal` + `Session::goal` | `Main \| DrainBtw` (`false` + empty illegal); dual goal state can drift | `enum TurnIteration { Main, DrainBtw(Vec<String>) }`; unified `GoalSession` |
 | 25 | [ui.rs](../src/ui.rs#L14343-L14347), [ui.rs](../src/ui.rs#L21563-L21603) | `interrupt_at: Option<Instant>` + `shared.interrupt`; `input_drag: bool` + `selection: DragSelect` | Escalation clock synced at 4 sites; mutually exclusive mouse drag targets | `enum InterruptEscalation { Idle, Pending { since } }`; `enum ActiveDrag { None, Input, Output(DragSelect) }` |
 | 26 | [ui.rs](../src/ui.rs#L2833-L2839) | `Agent`: `remote: Option<Arc<RemoteState>>`, `remote_server: Option<RemoteServer>` | Always both `Some` or both `None` | `remote: Option<ActiveRemote { state, server }>` |
-| 27 | [tui.rs](../src/tui.rs#L400-L484) | `AgentRun` (`running`, `ended_ms`, `live`) & `LiveTokens` (`prefilling`, `prefill_*`, `generated`) | `Running \| Finished`; `Prefill \| Generating` | `enum RunStatus { Running { .. }, Finished { .. } }`; `enum LiveTokens { Prefill { .. }, Generating { .. } }` |
-| 28 | [tui.rs](../src/tui.rs#L1098-L1147) | `OutputLog`: `md_buf`, `md_start`, `last_md_render`, `md_dirty` | `Idle \| Streaming` reset across 4 fields in `md_close()` | `enum MdStream { Idle, Streaming { start, buf, last_render, dirty } }` |
+| 27 | ~~[tui.rs](../src/tui.rs#L400-L484)~~ | ~~`AgentRun` & `LiveTokens`~~ | *done (Phase 3: `RunStatus` & `LiveTokens`)* | — |
+| 28 | ~~[tui.rs](../src/tui.rs#L1098-L1147)~~ | ~~`OutputLog` markdown stream~~ | *done (Phase 3: `MdStream`)* | — |
 | 29 | [arcade.rs](../src/arcade.rs#L915-L939) | `Arcade`: `open: Option<Game>`, `open_slot`, `screensaver`, `translucent` | `Closed \| Game { game, slot, translucent } \| Screensaver(Rain)` | `enum ActiveScreen { Closed, Game { .. }, Screensaver(Rain) }` |
-| 30 | [buddy.rs](../src/buddy.rs#L992-L1115) | `Player`: `decoded`, `playing`, `sounded`, `on_screen` | `sounded` duplicates `(clip, started)` identity of `playing` | `enum Playback { Idle, Playing { clip, started, sounded: bool, on_screen } }` |
-| 31 | [status.rs](../src/status.rs#L1430-L1492) | `TOOL_ACTIVITY: Mutex<Option<(String, Option<Instant>)>>` | Nested `Option`s encode `Idle \| Running \| Lingering` | `enum ToolActivityState { Idle, Running { label }, Lingering { label, ended_at } }` |
+| 30 | ~~[buddy.rs](../src/buddy.rs#L992-L1115)~~ | ~~`Player` playback~~ | *done (Phase 3: `Playback`)* | — |
+| 31 | ~~[status.rs](../src/status.rs#L1430-L1492)~~ | ~~`TOOL_ACTIVITY`~~ | *done (Phase 3: `ToolActivityState`)* | — |
 | 32 | [editor.rs](../src/editor.rs#L683-L730) | `CompletionState`: `candidates`, `index`, `original`, `active: bool` | `Inactive \| Active`; `active && candidates.is_empty()` representable | `Option<ActiveCompletion { candidates, original, index }>` |
 | 33 | [editor.rs](../src/editor.rs#L819-L834) | `Editor`: `history_index: Option<usize>`, `stash: String` | `Editing \| Browsing { index, stash }` | `enum HistoryNav { Editing, Browsing { index, stash } }` |
 | 34 | [nativeengine.rs](../src/nativeengine.rs#L336-L359) | `NativeEngine`: `warm_pending: bool`, `prefill_logits: Option<(usize, Vec<f32>)>` | `warm_reset()`/`warm_append()` don't clear `prefill_logits` | `enum EnginePhase { Ready, WarmResetPending, PrefilledLogits { pos, logits } }` |
@@ -142,9 +130,9 @@ Plain configuration structs and genuinely orthogonal flags are excluded.
 | 46 | [ui.rs](../src/ui.rs#L13504-L13518) | `TuiInput`: `hist_idx`/`hist_bang`/`stash` & mutually exclusive `popup`/`slash` | `HistoryWalk` + `enum InputMenu { None, Mention(Popup), Slash(SlashMenu) }` |
 | 47 | [ui.rs](../src/ui.rs#L2705-L2708) | `Agent`: `suggestion_pending: bool` + `suggestion: Option<Suggestion>` + `TuiInput::ghost` | `enum SuggestionState { None, Pending, Ready(Suggestion) }` |
 | 48 | [guard.rs](../src/guard.rs#L110-L226) | `FailedPassStreak` (`last`, `count`) & `LoopGuard` (`blocked_stanzas`, `relapse_stanzas`, `clean_stanzas`) | `Option<Streak { .., count: NonZeroU32 }>` + `enum StanzaHealth { Clean, Relapsing { .. } }` |
-| 49 | [tui.rs](../src/tui.rs#L2292-L2312) | `OutputView`: `top`, `follow`, `jump_hint_rect` | `enum OutputView { Following { last_top }, Scrolled { top, jump_hint_rect } }` |
-| 50 | [buddy.rs](../src/buddy.rs#L1249-L1285) | Thread-locals `OFFERED: Cell<bool>` + `CLAIMED: Cell<Option<Rect>>` | `enum FrameOffer { Idle, Offered, Claimed(Rect) }` |
-| 51 | [status.rs](../src/status.rs#L622-L690) | `DSPARK: AtomicBool` + `TEMPERATURE: AtomicU32` | `enum SamplingDisplay { Speculative { saved_temp }, Sampled { temp } }` |
+| 49 | ~~[tui.rs](../src/tui.rs#L2292-L2312)~~ | ~~`OutputView`~~ | *done (Phase 3: `OutputView` enum)* |
+| 50 | ~~[buddy.rs](../src/buddy.rs#L1249-L1285)~~ | ~~`OFFERED` + `CLAIMED`~~ | *done (Phase 3: `FrameOffer`)* |
+| 51 | ~~[status.rs](../src/status.rs#L622-L690)~~ | ~~`DSPARK` + `TEMPERATURE`~~ | *done (Phase 3: `SamplingDisplay`)* |
 | 52 | [state.rs](../src/miniedit/state.rs#L68-L113) | `miniedit::State`: `mode: Mode` + `title: Option<String>` | `enum Mode { Prompt, File { title: String } }` |
 | 53 | [kvpane.rs](../src/kvpane.rs#L20-L99) | `Flat` (`ORPHAN_KEY`, `meta`, `src`) & `Row` (`expanded`, `has_children`, `idx`, `fingerprint`) | `enum FlatKind { OrphanHeader, Blob { meta, src } }` + `enum FoldState { Leaf, Collapsed, Expanded }` |
 | 54 | [configform.rs](../src/configform.rs#L798-L809) | `Row`: `header`, `label`, `value`, `selected`, `editing` | `enum Row { Header(String), Field { label, value, state: Normal \| Selected \| Editing } }` |

@@ -75,7 +75,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tungstenite::Message;
 
-use crate::status::{Status, WorkerState};
+use crate::status::{Status, WorkerPhase};
 use crate::worker::{BroadcastBus, SeqEvent, TurnShared, UiEvent};
 
 /// Wire protocol version carried in every frame's `v` field. Adding frame
@@ -135,31 +135,42 @@ pub struct StatusWire {
     pub think: String,
 }
 
-fn state_name(s: WorkerState) -> &'static str {
-    match s {
-        WorkerState::Idle => "idle",
-        WorkerState::Prefill => "prefill",
-        WorkerState::Generating => "generating",
-        WorkerState::Compacting => "compacting",
-        WorkerState::Saving => "saving",
-        WorkerState::Error => "error",
-        WorkerState::Stopped => "stopped",
-    }
-}
-
 impl From<&Status> for StatusWire {
     fn from(s: &Status) -> Self {
+        let (prefill_done, prefill_total, generated, gen_tps, prefill_tps, elapsed_secs, error) =
+            match &s.phase {
+                WorkerPhase::Prefill {
+                    done,
+                    total,
+                    tps,
+                    elapsed_secs,
+                    ..
+                } => (*done, *total, 0, 0.0, *tps, *elapsed_secs, String::new()),
+                WorkerPhase::Generating {
+                    generated,
+                    tps,
+                    elapsed_secs,
+                    ..
+                } => (0, 0, *generated, *tps, 0.0, *elapsed_secs, String::new()),
+                WorkerPhase::Compacting { generated, tps } => {
+                    (0, 0, *generated, *tps, 0.0, 0.0, String::new())
+                }
+                WorkerPhase::Error(err) => (0, 0, 0, 0.0, 0.0, 0.0, err.clone()),
+                WorkerPhase::Idle | WorkerPhase::Saving | WorkerPhase::Stopped => {
+                    (0, 0, 0, 0.0, 0.0, 0.0, String::new())
+                }
+            };
         Self {
-            state: state_name(s.state).to_owned(),
-            prefill_done: s.prefill_done,
-            prefill_total: s.prefill_total,
-            generated: s.generated,
-            gen_tps: s.gen_tps,
-            prefill_tps: s.prefill_tps,
-            elapsed_secs: s.elapsed_secs,
+            state: s.phase.wire_name().to_owned(),
+            prefill_done,
+            prefill_total,
+            generated,
+            gen_tps,
+            prefill_tps,
+            elapsed_secs,
             ctx_used: s.ctx_used,
             ctx_size: s.ctx_size,
-            error: s.error.clone(),
+            error,
             // The footer's "where am I?" segments. They are process-wide rather
             // than per-snapshot, but they ride along here so a remote front-end
             // can show the same header the local footer does without a second
@@ -1595,8 +1606,15 @@ mod tests {
             UiEvent::MainCheckpoint,
             UiEvent::MainRollback,
             UiEvent::Status(Status {
-                state: WorkerState::Generating,
-                generated: 7,
+                phase: WorkerPhase::Generating {
+                    generated: 7,
+                    tps: 0.0,
+                    label: 0,
+                    elapsed_secs: 0.0,
+                    thinking: false,
+                    greedy_sampling: false,
+                    looping: false,
+                },
                 ctx_used: 10,
                 ctx_size: 100,
                 ..Status::default()

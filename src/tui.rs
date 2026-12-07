@@ -392,6 +392,30 @@ fn annotate_code_blocks(
     regions
 }
 
+/// A sub-agent's in-flight pass, as the worker's status snapshots report it.
+/// Mirrors the fields [`crate::status::progress_segment`] draws for the main
+/// turn, so a roster row and the progress line say the same thing about the same
+/// pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTokens {
+    Prefill { done: i32, total: i32 },
+    Generating { generated: i32 },
+}
+
+/// Lifecycle of one sub-agent run: either still running (with optional live
+/// pass counters) or finished with a frozen completion timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Running { live: Option<LiveTokens> },
+    Finished { ended_ms: u64 },
+}
+
+impl Default for RunStatus {
+    fn default() -> Self {
+        Self::Finished { ended_ms: 0 }
+    }
+}
+
 /// One sub-agent run: its own [`OutputLog`] and scroll state (so switching
 /// between runs never disturbs another's position), plus the live telemetry the
 /// roster row reports — what it is doing, how long it has been at it, and what
@@ -407,54 +431,43 @@ pub struct AgentRun {
     /// What the agent was asked to do, already reduced to a single line. This is
     /// what the roster row reports beside the name.
     pub task: String,
-    /// Whether this run is still in flight.
-    pub running: bool,
     /// Monotonic milliseconds ([`crate::anim::clock_ms`]) when the run started.
     pub started_ms: u64,
-    /// Monotonic milliseconds when it finished; `None` while it runs. Frozen at
-    /// the end so a finished row keeps reporting how long it actually took
-    /// instead of counting on forever.
-    pub ended_ms: Option<u64>,
+    /// Whether this run is still in flight (with optional live pass counters)
+    /// or finished (with its frozen end timestamp).
+    pub status: RunStatus,
     /// Tokens ingested and generated over this run's **completed** passes.
     pub prefill: u64,
     pub generated: u64,
-    /// The in-flight pass's counters, tracked from the worker's status snapshots
-    /// so a row is not silently blank for the minutes a single long pass takes.
-    /// Cleared when the run ends, leaving the completed totals to speak.
-    pub live: Option<LiveTokens>,
-}
-
-/// A sub-agent's in-flight pass, as the worker's status snapshots report it.
-/// Mirrors the fields [`crate::status::progress_segment`] draws for the main
-/// turn, so a roster row and the progress line say the same thing about the same
-/// pass.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LiveTokens {
-    /// Whether the pass is still prefilling (as opposed to generating).
-    pub prefilling: bool,
-    pub prefill_done: i32,
-    pub prefill_total: i32,
-    pub generated: i32,
 }
 
 impl AgentRun {
+    /// Whether this run is still in flight.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        matches!(self.status, RunStatus::Running { .. })
+    }
+
     /// Whether this run's roster row has outlived [`ROSTER_LINGER_MS`] at `now`
     /// (monotonic ms). A run still in flight never expires, however long it
-    /// takes; a finished one whose `ended_ms` never landed is treated as fresh
-    /// rather than silently dropped.
+    /// takes.
     #[must_use]
     pub fn row_expired(&self, now: u64) -> bool {
-        !self.running
-            && self
-                .ended_ms
-                .is_some_and(|end| now.saturating_sub(end) >= ROSTER_LINGER_MS)
+        matches!(
+            self.status,
+            RunStatus::Finished { ended_ms } if now.saturating_sub(ended_ms) >= ROSTER_LINGER_MS
+        )
     }
 
     /// Wall-clock milliseconds the run has been going, or took: live against
-    /// `now` while running, frozen at [`Self::ended_ms`] once finished.
+    /// `now` while running, frozen at `ended_ms` once finished.
     #[must_use]
     pub fn elapsed_ms(&self, now: u64) -> u64 {
-        self.ended_ms.unwrap_or(now).saturating_sub(self.started_ms)
+        let end = match self.status {
+            RunStatus::Running { .. } => now,
+            RunStatus::Finished { ended_ms } => ended_ms,
+        };
+        end.saturating_sub(self.started_ms)
     }
 
     /// The run's token column: `↑ done/total tokens` while a pass prefills,
@@ -466,20 +479,97 @@ impl AgentRun {
     /// the run has produced is the interesting figure.
     #[must_use]
     pub fn tokens_text(&self) -> String {
-        if let Some(live) = self.live.filter(|_| self.running) {
-            if live.prefilling && live.prefill_total > 0 {
-                return format!(
+        if let RunStatus::Running { live: Some(live) } = self.status {
+            return match live {
+                LiveTokens::Prefill { done, total } if total > 0 => format!(
                     "↑ {}/{} tokens",
-                    crate::status::format_ctx_size(live.prefill_done.min(live.prefill_total)),
-                    crate::status::format_ctx_size(live.prefill_total)
-                );
-            }
-            let total = self
-                .generated
-                .saturating_add(u64::try_from(live.generated).unwrap_or(0));
-            return fmt_tokens(total);
+                    crate::status::format_ctx_size(done.min(total)),
+                    crate::status::format_ctx_size(total)
+                ),
+                LiveTokens::Prefill { .. } => fmt_tokens(self.generated),
+                LiveTokens::Generating { generated } => {
+                    let total = self
+                        .generated
+                        .saturating_add(u64::try_from(generated).unwrap_or(0));
+                    fmt_tokens(total)
+                }
+            };
         }
         fmt_tokens(self.generated)
+    }
+}
+
+/// Which row the roster cursor addresses: `main` or a sub-agent run index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RosterTarget {
+    #[default]
+    Main,
+    Run(usize),
+}
+
+impl RosterTarget {
+    fn cursor_index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Run(i) => i + 1,
+        }
+    }
+
+    fn shift_after_remove(self, removed: usize) -> Self {
+        match self {
+            Self::Main => Self::Main,
+            Self::Run(i) if i == removed => Self::Main,
+            Self::Run(i) if i > removed => Self::Run(i - 1),
+            Self::Run(i) => Self::Run(i),
+        }
+    }
+}
+
+/// Coupled focus, cursor, and expansion state of [`SubPane`]: an expanded pane
+/// always names a concrete run index, making `active && cursor == 0`
+/// unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RosterFocus {
+    /// Cursor hidden and main transcript shown; remembers the last target so
+    /// the first `←` reveals the cursor where it rested.
+    Idle(RosterTarget),
+    /// Cursor visible on `target`, main transcript shown.
+    Selecting(RosterTarget),
+    /// `run`'s output is expanded over the main transcript; cursor is visible
+    /// iff `selecting` is true.
+    Expanded { run: usize, selecting: bool },
+}
+
+impl Default for RosterFocus {
+    fn default() -> Self {
+        Self::Idle(RosterTarget::Main)
+    }
+}
+
+impl RosterFocus {
+    fn target(self) -> RosterTarget {
+        match self {
+            Self::Idle(t) | Self::Selecting(t) => t,
+            Self::Expanded { run, .. } => RosterTarget::Run(run),
+        }
+    }
+
+    fn is_selecting(self) -> bool {
+        matches!(
+            self,
+            Self::Selecting(_)
+                | Self::Expanded {
+                    selecting: true,
+                    ..
+                }
+        )
+    }
+
+    fn expanded_run(self) -> Option<usize> {
+        match self {
+            Self::Expanded { run, .. } => Some(run),
+            Self::Idle(_) | Self::Selecting(_) => None,
+        }
     }
 }
 
@@ -511,59 +601,101 @@ pub struct SubPane {
     /// Sub-agent output events carry no agent id, and the worker serialises
     /// them (one `SubStart` … `SubEnd` bracket at a time, even within a
     /// lockstep fan-out round), so "the current run" is enough to route them.
-    current: usize,
-    /// Roster cursor: `0` is the `main` row, `n` is `runs[n - 1]`.
-    pub cursor: usize,
-    /// Whether the cursor is being moved — set by `←`, walked with `↑`/`↓`,
-    /// cleared by `Esc`. Only
-    /// then is the cursor drawn, so the roster is a quiet status readout until
-    /// the user reaches for it.
-    pub selecting: bool,
-    /// Whether the selected run's output is on screen instead of the transcript.
-    pub active: bool,
+    current: Option<usize>,
+    /// Coupled focus, cursor, and expansion state.
+    pub focus: RosterFocus,
     /// Set while a `/subagent` turn is in flight: the turn's own render events
     /// are applied to the current run's log instead of the main transcript.
     pub adopt_turn: bool,
 }
 
 impl SubPane {
+    /// Whether a sub-agent run's output is expanded over the main transcript.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.focus.expanded_run().is_some()
+    }
+
+    /// Whether the roster cursor is currently visible/focused.
+    #[must_use]
+    pub fn is_selecting(&self) -> bool {
+        self.focus.is_selecting()
+    }
+
+    /// Expanded run index, if any.
+    #[must_use]
+    pub fn expanded_run(&self) -> Option<usize> {
+        self.focus.expanded_run()
+    }
+
+    /// Cursor index (`0` = `main`, `n` = `runs[n - 1]`).
+    #[must_use]
+    pub fn cursor_index(&self) -> usize {
+        self.focus.target().cursor_index()
+    }
+
     /// Starts a run at `now` (monotonic ms), appending a roster row and making
     /// it the current one. A repeat `begin` for a label that is still running
     /// resumes that row rather than opening a second one for the same agent:
     /// a lockstep fan-out re-brackets each slot once per round.
     pub fn begin(&mut self, label: String, task: &str, now: u64) {
-        if let Some(i) = self.runs.iter().position(|r| r.running && r.label == label) {
-            self.current = i;
+        if let Some(i) = self
+            .runs
+            .iter()
+            .position(|r| r.is_running() && r.label == label)
+        {
+            self.current = Some(i);
             return;
         }
         // Make room by dropping the oldest finished run. A running one is still
         // being written to, so it is never evicted.
         if self.runs.len() >= ROSTER_MAX
-            && let Some(i) = self.runs.iter().position(|r| !r.running)
+            && let Some(i) = self.runs.iter().position(|r| !r.is_running())
         {
             self.runs.remove(i);
-            // The cursor and the current index address rows by position, so
-            // both shift with the removal.
-            self.current = self.current.saturating_sub(usize::from(i <= self.current));
-            self.cursor = self.cursor.saturating_sub(usize::from(i < self.cursor));
+            // The focus and current index address rows by position, so both
+            // shift with the removal.
+            self.current = self.current.and_then(|c| {
+                if self.runs.is_empty() {
+                    None
+                } else {
+                    Some(c.saturating_sub(usize::from(i <= c)))
+                }
+            });
+            self.focus = match self.focus {
+                RosterFocus::Idle(t) => RosterFocus::Idle(t.shift_after_remove(i)),
+                RosterFocus::Selecting(t) => RosterFocus::Selecting(t.shift_after_remove(i)),
+                RosterFocus::Expanded { run, selecting } => {
+                    match RosterTarget::Run(run).shift_after_remove(i) {
+                        RosterTarget::Main => {
+                            if selecting {
+                                RosterFocus::Selecting(RosterTarget::Main)
+                            } else {
+                                RosterFocus::Idle(RosterTarget::Main)
+                            }
+                        }
+                        RosterTarget::Run(new_run) => RosterFocus::Expanded {
+                            run: new_run,
+                            selecting,
+                        },
+                    }
+                }
+            };
         }
         self.runs.push(AgentRun {
             label,
             task: one_line(task),
-            running: true,
             started_ms: now,
+            status: RunStatus::Running { live: None },
             ..AgentRun::default()
         });
-        self.current = self.runs.len() - 1;
+        self.current = Some(self.runs.len() - 1);
     }
 
     /// Ends the current run at `now`, leaving its buffer readable.
     pub fn end(&mut self, now: u64) {
-        if let Some(run) = self.runs.get_mut(self.current) {
-            run.running = false;
-            run.ended_ms = Some(now);
-            // Nothing is in flight any more; the completed totals speak for it.
-            run.live = None;
+        if let Some(run) = self.current.and_then(|i| self.runs.get_mut(i)) {
+            run.status = RunStatus::Finished { ended_ms: now };
         }
     }
 
@@ -575,15 +707,20 @@ impl SubPane {
     /// climbing cost reads as a bug.
     pub fn add_tokens(&mut self, label: Option<&str>, prefill: u64, generated: u64) {
         let target = match label {
-            Some(label) => self.runs.iter_mut().find(|r| r.running && r.label == label),
-            None => self.runs.get_mut(self.current),
+            Some(label) => self
+                .runs
+                .iter_mut()
+                .find(|r| r.is_running() && r.label == label),
+            None => self.current.and_then(|i| self.runs.get_mut(i)),
         };
         if let Some(run) = target {
             run.prefill = run.prefill.saturating_add(prefill);
             run.generated = run.generated.saturating_add(generated);
             // The pass whose counters `live` was tracking is the one just folded
             // in, so dropping it here is what keeps the two from double-counting.
-            run.live = None;
+            if let RunStatus::Running { live } = &mut run.status {
+                *live = None;
+            }
         }
     }
 
@@ -594,26 +731,20 @@ impl SubPane {
     /// at once, so there would be no honest row to attribute it to. A fan-out's
     /// rows are fed by their own per-pass [`Self::add_tokens`] instead.
     pub fn note_status(&mut self, st: &crate::status::Status) {
-        let live = match st.state {
-            crate::status::WorkerState::Prefill => LiveTokens {
-                prefilling: true,
-                prefill_done: st.prefill_done,
-                prefill_total: st.prefill_total,
-                generated: 0,
-            },
-            crate::status::WorkerState::Generating => LiveTokens {
-                prefilling: false,
-                prefill_done: st.prefill_done,
-                prefill_total: st.prefill_total,
-                generated: st.generated,
-            },
+        let live = match st.phase {
+            crate::status::WorkerPhase::Prefill { done, total, .. } => {
+                LiveTokens::Prefill { done, total }
+            }
+            crate::status::WorkerPhase::Generating { generated, .. } => {
+                LiveTokens::Generating { generated }
+            }
             // Any other state is between passes: leave the last figures up
             // rather than blanking the column for a frame.
             _ => return,
         };
-        let mut running = self.runs.iter_mut().filter(|r| r.running);
+        let mut running = self.runs.iter_mut().filter(|r| r.is_running());
         if let (Some(run), None) = (running.next(), running.next()) {
-            run.live = Some(live);
+            run.status = RunStatus::Running { live: Some(live) };
         }
     }
 
@@ -621,13 +752,18 @@ impl SubPane {
     /// before any run has started, in which case the caller falls back to the
     /// main transcript rather than dropping the output.
     pub fn current_log_mut(&mut self) -> Option<&mut OutputLog> {
-        self.runs.get_mut(self.current).map(|r| &mut r.log)
+        self.current
+            .and_then(|i| self.runs.get_mut(i))
+            .map(|r| &mut r.log)
     }
 
     /// The run the cursor sits on, or `None` on the `main` row.
     #[must_use]
     pub fn selected(&self) -> Option<&AgentRun> {
-        self.runs.get(self.cursor.checked_sub(1)?)
+        match self.focus.target() {
+            RosterTarget::Main => None,
+            RosterTarget::Run(i) => self.runs.get(i),
+        }
     }
 
     /// Label of the run the pane would show: the selected one, falling back to
@@ -635,14 +771,14 @@ impl SubPane {
     #[must_use]
     pub fn label(&self) -> Option<&str> {
         self.selected()
-            .or_else(|| self.runs.get(self.current))
+            .or_else(|| self.current.and_then(|i| self.runs.get(i)))
             .map(|r| r.label.as_str())
     }
 
     /// Whether any sub-agent is running right now.
     #[must_use]
     pub fn running(&self) -> bool {
-        self.runs.iter().any(|r| r.running)
+        self.runs.iter().any(AgentRun::is_running)
     }
 
     /// Handles a `SubStart` from the worker. A nested `agent` tool call made by
@@ -669,7 +805,7 @@ impl SubPane {
 
     /// Drops everything the pane holds. Used by the session-resetting commands
     /// (`/clear`, `/new`, `/resume`, `/switch`): a pane left over from the old
-    /// session would keep drawing (and, while `active`, would swallow the newly
+    /// session would keep drawing (and, while expanded, would swallow the newly
     /// cleared main log) as if it belonged to the new one.
     pub fn reset(&mut self) {
         *self = Self::default();
@@ -680,9 +816,9 @@ impl SubPane {
     /// selection or hit test never reads the pane that is not displayed.
     #[must_use]
     pub fn active_log<'a>(&'a self, main: &'a OutputLog) -> &'a OutputLog {
-        match (self.active, self.selected()) {
-            (true, Some(run)) => &run.log,
-            _ => main,
+        match self.focus.expanded_run().and_then(|i| self.runs.get(i)) {
+            Some(run) => &run.log,
+            None => main,
         }
     }
 
@@ -690,7 +826,7 @@ impl SubPane {
     /// [`Self::active_log`]. Every scroll/follow gesture goes through this so
     /// the hidden pane's position is never disturbed.
     pub fn active_view<'a>(&'a mut self, main: &'a mut OutputView) -> &'a mut OutputView {
-        match self.cursor.checked_sub(1).filter(|_| self.active) {
+        match self.focus.expanded_run() {
             Some(i) => match self.runs.get_mut(i) {
                 Some(run) => &mut run.view,
                 None => main,
@@ -703,38 +839,35 @@ impl SubPane {
     /// entering selection mode. Returns `false` (changing nothing) when the
     /// roster has no row to select at `now` — no sub-agent has run, or every
     /// finished one has already left it.
-    ///
-    /// The cursor walks the rows the roster *draws* (see
-    /// [`Self::visible_runs`]), stepping over the runs whose row has expired,
-    /// so `↑`/`↓` never land on an agent the user cannot see. The first call
-    /// only reveals the cursor where it rests, whatever `delta` says — that is
-    /// how `←` enters the roster; `↑`/`↓` then walk it. Moving off a row that
-    /// was expanded collapses back to the transcript: the cursor and what is on
-    /// screen never disagree.
     pub fn move_cursor(&mut self, delta: isize, now: u64) -> bool {
         let visible = self.visible_runs(now);
         if visible.is_empty() {
             return false;
         }
         // Row positions the cursor may take: `main`, then each drawn run.
-        let mut stops: Vec<usize> = vec![0];
-        stops.extend(visible.iter().map(|&i| i + 1));
-        let from = self.cursor;
-        let at = stops.iter().position(|&c| c == from).unwrap_or(0);
+        let mut stops: Vec<RosterTarget> = vec![RosterTarget::Main];
+        stops.extend(visible.iter().map(|&i| RosterTarget::Run(i)));
+        let from = self.focus.target();
+        let at = stops.iter().position(|&t| t == from).unwrap_or(0);
         // First `←` only reveals the cursor where it already rests; it does not
         // also jump a row, or the roster would twitch under the user's hand.
-        let to = if self.selecting {
+        let to = if self.focus.is_selecting() {
             let last = isize::try_from(stops.len() - 1).unwrap_or(isize::MAX);
             let want = isize::try_from(at).unwrap_or(0) + delta;
             usize::try_from(want.clamp(0, last)).unwrap_or(0)
         } else {
             at
         };
-        self.selecting = true;
-        self.cursor = stops[to];
-        if self.cursor != from {
-            self.active = false;
-        }
+        let next_target = stops[to];
+        self.focus = match (self.focus, next_target) {
+            (RosterFocus::Expanded { run, .. }, RosterTarget::Run(t)) if t == run => {
+                RosterFocus::Expanded {
+                    run,
+                    selecting: true,
+                }
+            }
+            (_, t) => RosterFocus::Selecting(t),
+        };
         true
     }
 
@@ -742,20 +875,33 @@ impl SubPane {
     /// on the `main` row (nothing to expand) — the caller leaves the key to
     /// whatever handles it next.
     pub fn expand(&mut self) -> bool {
-        if self.selected().is_none() {
+        let RosterTarget::Run(run) = self.focus.target() else {
+            return false;
+        };
+        if run >= self.runs.len() {
             return false;
         }
-        self.active = true;
+        self.focus = RosterFocus::Expanded {
+            run,
+            selecting: self.focus.is_selecting(),
+        };
         true
     }
 
     /// Leaves the roster: collapses back to the transcript and hides the cursor.
     /// Returns whether anything changed, so `Esc` falls through when it did not.
     pub fn collapse(&mut self) -> bool {
-        let changed = self.active || self.selecting;
-        self.active = false;
-        self.selecting = false;
-        changed
+        match self.focus {
+            RosterFocus::Idle(_) => false,
+            RosterFocus::Selecting(t) => {
+                self.focus = RosterFocus::Idle(t);
+                true
+            }
+            RosterFocus::Expanded { run, .. } => {
+                self.focus = RosterFocus::Idle(RosterTarget::Run(run));
+                true
+            }
+        }
     }
 
     /// Handles a mouse click on a roster row: `run` is the run the clicked row
@@ -763,17 +909,17 @@ impl SubPane {
     /// a sub-agent row, expands its output — a click is select-and-open in one
     /// gesture; on `main` the transcript comes back. Returns `false` (changing
     /// nothing) when `run` names no run.
-    ///
-    /// Takes the run rather than the drawn row index because the two differ
-    /// once a finished row has expired out of the roster; [`roster_click`] does
-    /// the mapping, against the rows the clicked frame actually drew.
     pub fn click_run(&mut self, run: Option<usize>) -> bool {
         if run.is_some_and(|i| i >= self.runs.len()) {
             return false;
         }
-        self.selecting = true;
-        self.cursor = run.map_or(0, |i| i + 1);
-        self.active = run.is_some();
+        self.focus = match run {
+            Some(i) => RosterFocus::Expanded {
+                run: i,
+                selecting: true,
+            },
+            None => RosterFocus::Selecting(RosterTarget::Main),
+        };
         true
     }
 
@@ -786,7 +932,14 @@ impl SubPane {
         if self.visible_runs(now).is_empty() {
             return false;
         }
-        self.selecting = !self.selecting;
+        self.focus = match self.focus {
+            RosterFocus::Idle(t) => RosterFocus::Selecting(t),
+            RosterFocus::Selecting(t) => RosterFocus::Idle(t),
+            RosterFocus::Expanded { run, selecting } => RosterFocus::Expanded {
+                run,
+                selecting: !selecting,
+            },
+        };
         true
     }
 
@@ -795,97 +948,62 @@ impl SubPane {
     /// still frozen mid-buffer the next time they look at it.
     pub fn follow_all(&mut self) {
         for run in &mut self.runs {
-            run.view.follow = true;
+            run.view.follow_bottom();
         }
     }
 
     /// Run indices the roster draws at `now` (monotonic ms), in row order:
     /// drawn row `n + 1` is `visible_runs(now)[n]`, row `0` being `main`.
-    ///
-    /// A finished run's row is dropped once it has outlived
-    /// [`ROSTER_LINGER_MS`]. The roster is a readout of what is happening now,
-    /// not a growing pile of completed agents: a fan-out otherwise left eight
-    /// dead rows pinned under the status bar, and a pane left expanded sat over
-    /// the transcript for the rest of the session.
-    ///
-    /// Gone is gone: entering the roster does *not* bring expired rows back.
-    /// It used to — every row showed while the user was in the roster, so a
-    /// delegated report stayed reachable — but a `←` that resurrected eight
-    /// finished agents was the very pile the linger exists to clear, and a
-    /// finished run's report is not what the roster is for. The one exemption
-    /// left is the row under the cursor while the user is in the roster: a row
-    /// must not vanish from under a reader mid-read. Once the cursor moves off
-    /// it, it is gone like the rest. An expanded pane with focus back on the
-    /// prompt is deliberately not exempt: the user is typing, not reading, and
-    /// that is the case the linger exists for.
     #[must_use]
     pub fn visible_runs(&self, now: u64) -> Vec<usize> {
+        let exempt = self.focus.is_selecting().then(|| self.focus.target());
         (0..self.runs.len())
-            .filter(|&i| !self.runs[i].row_expired(now) || (self.selecting && self.cursor == i + 1))
+            .filter(|&i| !self.runs[i].row_expired(now) || exempt == Some(RosterTarget::Run(i)))
             .collect()
     }
 
     /// Retires the roster state for a frame drawn at `now`: when the row the
     /// cursor sits on is no longer shown, the cursor returns to `main` and any
     /// expanded pane collapses.
-    ///
-    /// Without this the screen and the input routing
-    /// ([`Self::active_log`], [`Self::active_view`]) would keep pointing at a
-    /// run whose row is not on screen — an expanded pane with no row under it,
-    /// covering the transcript it should have handed back. Called from the draw
-    /// paths, so a row goes on its own clock instead of waiting for the next
-    /// keystroke.
-    ///
-    /// Being *in* the roster exempts the row under the cursor from the linger
-    /// — that is what stops a row vanishing from under a reader mid-read — but
-    /// the `main` row is not a run being read. A cursor left resting there (a
-    /// click on `main`, or a `←` never followed by `Esc`) would otherwise hold
-    /// the panel open with nothing on it. So once nothing is left to read — the
-    /// cursor is on `main` and every run has outlived its linger — the roster
-    /// leaves selection mode and retires as it would have with the cursor
-    /// hidden.
     pub fn expire_rows(&mut self, now: u64) {
-        if self.selecting {
-            if self.cursor == 0 && self.runs.iter().all(|r| r.row_expired(now)) {
-                self.selecting = false;
+        match self.focus {
+            RosterFocus::Selecting(RosterTarget::Main) => {
+                if self.runs.iter().all(|r| r.row_expired(now)) {
+                    self.focus = RosterFocus::Idle(RosterTarget::Main);
+                }
             }
-            return;
-        }
-        let gone = self
-            .cursor
-            .checked_sub(1)
-            .and_then(|i| self.runs.get(i))
-            .is_some_and(|run| run.row_expired(now));
-        if gone {
-            self.cursor = 0;
-            self.active = false;
+            RosterFocus::Selecting(RosterTarget::Run(_))
+            | RosterFocus::Expanded {
+                selecting: true, ..
+            }
+            | RosterFocus::Idle(RosterTarget::Main) => {}
+            RosterFocus::Idle(RosterTarget::Run(i))
+            | RosterFocus::Expanded {
+                run: i,
+                selecting: false,
+            } => {
+                if self.runs.get(i).is_some_and(|run| run.row_expired(now)) {
+                    self.focus = RosterFocus::Idle(RosterTarget::Main);
+                }
+            }
         }
     }
 
     /// Snapshots the roster for drawing at `now` (monotonic ms).
-    ///
-    /// Owned strings rather than borrows: the draw site has already borrowed a
-    /// run's `log` and `view` for the output area, so a roster that borrowed the
-    /// pane too could not be passed alongside them.
     #[must_use]
     pub fn roster_view(&self, now: u64) -> RosterView {
-        // The roster is a live readout: on screen while an agent works and for
-        // [`ROSTER_LINGER_MS`] after the last one finishes, so the user sees it
-        // land and what it cost. Once no sub-agent row is left to draw, `main`
-        // would be the only row — and a panel that says nothing but "main" is
-        // worse than no panel, so the whole thing goes.
         let visible = self.visible_runs(now);
         if visible.is_empty() {
             return RosterView::default();
         }
-        // `main` is the live transcript: never "finished", so it keeps the
-        // hollow bullet, and it is the row on screen whenever no sub-agent
-        // pane is expanded, so it takes the highlight in that case.
+        let selecting = self.focus.is_selecting();
+        let target = self.focus.target();
+        let expanded = self.focus.expanded_run();
         let mut rows = vec![RosterRow {
             label: "main".to_owned(),
             running: true,
-            cursor: self.selecting && self.cursor == 0,
-            expanded: !self.active,
+            cursor: selecting && target == RosterTarget::Main,
+            expanded: expanded.is_none(),
             run: None,
             ..RosterRow::default()
         }];
@@ -894,11 +1012,11 @@ impl SubPane {
             RosterRow {
                 label: run.label.clone(),
                 activity: run.task.clone(),
-                running: run.running,
+                running: run.is_running(),
                 elapsed: fmt_elapsed(run.elapsed_ms(now)),
                 tokens: run.tokens_text(),
-                cursor: self.selecting && self.cursor == i + 1,
-                expanded: self.active && self.cursor == i + 1,
+                cursor: selecting && target == RosterTarget::Run(i),
+                expanded: expanded == Some(i),
                 run: Some(i),
             }
         }));
@@ -1094,6 +1212,23 @@ impl AttachmentBlock {
     }
 }
 
+/// Streaming markdown segment state inside [`OutputLog`].
+#[derive(Debug, Default)]
+enum MdStream {
+    #[default]
+    Idle,
+    Streaming {
+        /// Index in `lines` where the rendered form starts.
+        start: usize,
+        /// Raw markdown accumulated so far.
+        buf: String,
+        /// Wall-clock of the last markdown re-render, for throttling.
+        last_render: Option<Instant>,
+        /// Whether tokens have been appended since the last render.
+        dirty: bool,
+    },
+}
+
 #[derive(Debug, Default)]
 pub struct OutputLog {
     lines: Vec<Line<'static>>,
@@ -1111,20 +1246,11 @@ pub struct OutputLog {
     /// Collapsible media-attachment summary blocks embedded in `lines`.
     attachment_blocks: Vec<AttachmentBlock>,
     current: Vec<Span<'static>>,
-    /// Raw markdown of the visible segment currently streaming, plus the
-    /// index in `lines` where its rendered form starts. Re-rendered whole on
-    /// each append so partial emphasis/fences resolve as more text arrives.
-    md_buf: String,
-    md_start: Option<usize>,
+    /// Active streaming markdown segment, if any.
+    md: MdStream,
     /// Every markdown segment rendered into `lines`, the streaming one
     /// included, in order; cut back wherever `lines` is truncated.
     md_segments: Vec<MdSegment>,
-    /// Wall-clock of the last markdown re-render, and whether tokens have been
-    /// appended since. The render is throttled to [`MD_RENDER_MIN_GAP`] while
-    /// streaming (see [`OutputLog::md_render_throttled`]); a boundary
-    /// [`OutputLog::flush_md`] guarantees the deferred tail still renders.
-    last_md_render: Option<Instant>,
-    md_dirty: bool,
     /// Count of actual re-renders performed — test-only observability that the
     /// throttle collapses a token burst into few renders, not one per token.
     #[cfg(test)]
@@ -1201,41 +1327,28 @@ impl OutputLog {
     /// the complete segment before the buffer is dropped.
     fn md_close(&mut self) {
         self.flush_md();
-        self.md_buf.clear();
-        self.md_start = None;
-        self.last_md_render = None;
-        self.md_dirty = false;
+        self.md = MdStream::Idle;
     }
 
     /// Re-renders the streaming segment at most once per [`MD_RENDER_MIN_GAP`].
-    /// Highlighting a code block recompiles a tree-sitter query per render in
-    /// the markdown crate (tens of ms), so rendering on every streamed token is
-    /// quadratic in the block's length and pins the UI. Rendering on a bounded
-    /// cadence keeps highlighting live; deferred tokens ride the `md_dirty` flag
-    /// until the next render or a [`flush_md`](Self::flush_md) boundary.
     fn md_render_throttled(&mut self) {
-        let due = self
-            .last_md_render
-            .is_none_or(|t| t.elapsed() >= MD_RENDER_MIN_GAP);
+        let due = match &self.md {
+            MdStream::Idle => return,
+            MdStream::Streaming { last_render, .. } => {
+                last_render.is_none_or(|t| t.elapsed() >= MD_RENDER_MIN_GAP)
+            }
+        };
         if due {
             self.md_render();
-        } else {
-            self.md_dirty = true;
+        } else if let MdStream::Streaming { dirty, .. } = &mut self.md {
+            *dirty = true;
         }
     }
 
     /// Re-renders a throttle-deferred segment once the gap has elapsed, on the
     /// draw clock rather than on the arrival of the next token.
-    ///
-    /// Without this the tail of a segment is only committed when more visible
-    /// text arrives or the segment closes. A generation that stops emitting
-    /// visible text to open a tool stanza does neither: the last tokens before
-    /// the stanza stay off screen for as long as the tool runs, and the
-    /// sentence completes itself only once the tool result closes the segment.
-    /// Called once per frame by the busy UI loop, so the throttle still bounds
-    /// highlighting cost.
     pub(crate) fn md_tick(&mut self) {
-        if self.md_dirty && self.md_start.is_some() {
+        if matches!(self.md, MdStream::Streaming { dirty: true, .. }) {
             self.md_render_throttled();
         }
     }
@@ -1244,30 +1357,35 @@ impl OutputLog {
     /// segment boundary (tool/think text, end of turn, checkpoint) always
     /// commits the full buffer. No-op when nothing is pending.
     fn flush_md(&mut self) {
-        if self.md_dirty && self.md_start.is_some() {
+        if matches!(self.md, MdStream::Streaming { dirty: true, .. }) {
             self.md_render();
         }
     }
 
     /// Re-renders the whole in-progress markdown segment in place.
     fn md_render(&mut self) {
-        let Some(start) = self.md_start else { return };
+        let (start, md_buf) = match &mut self.md {
+            MdStream::Idle => return,
+            MdStream::Streaming { start, buf, .. } => (*start, std::mem::take(buf)),
+        };
         self.invalidate_rows_from(start);
         self.lines.truncate(start);
-        let md_buf = std::mem::take(&mut self.md_buf);
         let width = markdown_width();
         let regions = render_markdown_at(&mut self.lines, start, &md_buf, width);
         self.md_segments.retain(|s| s.end <= start);
         self.attachment_blocks.retain(|b| b.end <= start);
         self.md_segments
             .push(MdSegment::new(start, self.lines.len(), &md_buf, width));
-        self.md_buf = md_buf;
         // Rebuild the code-block registry for the re-rendered segment; blocks
         // in committed earlier segments keep their (stable) indices.
         self.code_blocks.retain(|r| r.header < start);
         self.code_blocks.extend(regions);
-        self.last_md_render = Some(Instant::now());
-        self.md_dirty = false;
+        self.md = MdStream::Streaming {
+            start,
+            buf: md_buf,
+            last_render: Some(Instant::now()),
+            dirty: false,
+        };
         #[cfg(test)]
         {
             self.renders += 1;
@@ -1542,10 +1660,10 @@ impl OutputLog {
                 seg.end = shift(seg.end);
             }
         }
-        if let Some(md_start) = &mut self.md_start
-            && *md_start >= end
+        if let MdStream::Streaming { start, .. } = &mut self.md
+            && *start >= end
         {
-            *md_start = shift(*md_start);
+            *start = shift(*start);
         }
     }
 
@@ -1811,7 +1929,11 @@ impl RenderSink for OutputLog {
         // answer, so a segment's leading newlines are dropped: the blank line
         // between the last output and this one is `end_line`'s job, not the
         // model's.
-        let text = if self.md_buf.is_empty() {
+        let is_empty_buf = match &self.md {
+            MdStream::Idle => true,
+            MdStream::Streaming { buf, .. } => buf.is_empty(),
+        };
+        let text = if is_empty_buf {
             text.trim_start_matches('\n')
         } else {
             text
@@ -1819,12 +1941,21 @@ impl RenderSink for OutputLog {
         if text.is_empty() {
             return;
         }
-        if self.md_start.is_none() {
-            self.end_line();
-            self.md_start = Some(self.lines.len());
+        match &mut self.md {
+            MdStream::Idle => {
+                self.end_line();
+                self.md = MdStream::Streaming {
+                    start: self.lines.len(),
+                    buf: text.to_owned(),
+                    last_render: None,
+                    dirty: true,
+                };
+            }
+            MdStream::Streaming { buf, dirty, .. } => {
+                buf.push_str(text);
+                *dirty = true;
+            }
         }
-        self.md_buf.push_str(text);
-        self.md_dirty = true;
         self.md_render_throttled();
     }
     fn think_text(&mut self, text: &str) {
@@ -2284,30 +2415,72 @@ pub fn paste_from_clipboard() -> Option<String> {
 
 /// Scroll state of the output log viewport.
 ///
-/// While `follow` is set the view tracks the bottom of the log (the streaming
-/// default). Scrolling back pins the viewport at wrapped-line offset `top`,
-/// which stays put while new output arrives; `draw` clamps `top` in place and
-/// re-enters follow mode once the view reaches the bottom again.
-#[derive(Debug, Clone, Copy)]
-pub struct OutputView {
-    /// First wrapped log line shown, updated by `draw` every frame.
-    pub top: usize,
-    /// True when the view tracks the newest output.
-    pub follow: bool,
-    /// Screen rect of the jump-to-bottom hint drawn on the last frame, or
-    /// `None` when the hint is hidden (the view already follows the bottom).
-    /// Set by `render_output`; read by the mouse handler to make the hint
-    /// clickable.
-    pub jump_hint_rect: Option<Rect>,
+/// While [`OutputView::Following`] is active the view tracks the bottom of the
+/// log (the streaming default). Scrolling back transitions to
+/// [`OutputView::Scrolled`], pinning the viewport at wrapped-line offset `top`
+/// with an optional clickable jump-to-bottom hint rect; `draw` clamps `top` in
+/// place and re-enters `Following` once the view reaches the bottom again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputView {
+    /// Tracking the newest output; `last_top` is the top row drawn on the last frame.
+    Following { last_top: usize },
+    /// Pinned at wrapped-line offset `top`, with the screen rect of the
+    /// jump-to-bottom hint drawn on the last frame (if any).
+    Scrolled {
+        top: usize,
+        jump_hint_rect: Option<Rect>,
+    },
 }
 
 impl Default for OutputView {
     fn default() -> Self {
-        Self {
-            top: 0,
-            follow: true,
-            jump_hint_rect: None,
+        Self::Following { last_top: 0 }
+    }
+}
+
+impl OutputView {
+    /// First wrapped log line shown on the last frame.
+    #[must_use]
+    pub const fn top(self) -> usize {
+        match self {
+            Self::Following { last_top } => last_top,
+            Self::Scrolled { top, .. } => top,
         }
+    }
+
+    /// True when the view tracks the newest output.
+    #[must_use]
+    pub const fn is_following(self) -> bool {
+        matches!(self, Self::Following { .. })
+    }
+
+    /// Screen rect of the jump-to-bottom hint drawn on the last frame, if any.
+    #[must_use]
+    pub const fn jump_hint_rect(self) -> Option<Rect> {
+        match self {
+            Self::Following { .. } => None,
+            Self::Scrolled { jump_hint_rect, .. } => jump_hint_rect,
+        }
+    }
+
+    /// Re-pins the view to the bottom of the log.
+    pub fn follow_bottom(&mut self) {
+        *self = Self::Following {
+            last_top: self.top(),
+        };
+    }
+
+    /// Pins the viewport at wrapped-line offset `top`.
+    pub fn scroll_to(&mut self, top: usize) {
+        *self = Self::Scrolled {
+            top,
+            jump_hint_rect: None,
+        };
+    }
+
+    /// Scrolls by `delta` wrapped lines relative to the current top.
+    pub fn scroll_by(&mut self, delta: isize) {
+        self.scroll_to(self.top().saturating_add_signed(delta));
     }
 }
 
@@ -3015,9 +3188,8 @@ impl ReportPanel {
             log,
             // Reports read top-down, so start at the top instead of following
             // the tail the way a streaming log does.
-            view: OutputView {
+            view: OutputView::Scrolled {
                 top: 0,
-                follow: false,
                 jump_hint_rect: None,
             },
         }
@@ -3051,7 +3223,7 @@ impl ReportPanel {
     /// Makes the panel follow its tail, for streaming panels that should show
     /// new output as it arrives rather than the report's top.
     pub fn follow_tail(&mut self) {
-        self.view.follow = true;
+        self.view.follow_bottom();
     }
 
     /// Appends one fully-styled line to the report (e.g. the closing outcome
@@ -3068,8 +3240,7 @@ impl ReportPanel {
 
     /// Scrolls the report by `delta` rows (negative scrolls up).
     pub fn scroll(&mut self, delta: isize) {
-        self.view.follow = false;
-        self.view.top = self.view.top.saturating_add_signed(delta);
+        self.view.scroll_by(delta);
     }
 }
 
@@ -5810,34 +5981,40 @@ fn render_output(
     // with the length of the conversation.
     let total = log.total_rows(width);
     let max_top = total.saturating_sub(area.height as usize);
-    if view.follow || view.top >= max_top {
-        view.top = max_top;
-        view.follow = true;
-    }
+    let top = match *view {
+        OutputView::Following { .. } => {
+            *view = OutputView::Following { last_top: max_top };
+            max_top
+        }
+        OutputView::Scrolled { top, .. } if top >= max_top => {
+            *view = OutputView::Following { last_top: max_top };
+            max_top
+        }
+        OutputView::Scrolled { top, .. } => top,
+    };
+    let following = view.is_following();
     // Following the tail with nothing selected, the text makes room for the
     // buddy and claims the box; otherwise the buddy sits the frame out.
     // Scrolled back the rows beside it hold arbitrary text, and a selection
     // maps screen rows to content rows assuming one width throughout.
     let room = crate::buddy::room_wanted(last_output_rect())
-        .filter(|_| view.follow && selection.is_none())
+        .filter(|_| following && selection.is_none())
         .filter(|&at| render_around(frame, area, log, at));
     if let Some(at) = room {
         crate::buddy::claim(at);
     } else {
         // Skip whole lines above the viewport so the `u16` scroll stays small.
-        let (text, scroll) = log.window(width, view.top, area.height);
+        let (text, scroll) = log.window(width, top, area.height);
         let para = Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .scroll((scroll, 0));
         frame.render_widget(para, area);
     }
-    view.jump_hint_rect = if view.follow {
-        None
-    } else {
-        draw_jump_hint(frame, area)
-    };
+    if let OutputView::Scrolled { jump_hint_rect, .. } = view {
+        *jump_hint_rect = draw_jump_hint(frame, area);
+    }
     // Project the content-space selection onto the (post-clamp) viewport.
-    if let Some(sel) = selection.and_then(|s| selection_screen(s, view.top, area.height)) {
+    if let Some(sel) = selection.and_then(|s| selection_screen(s, top, area.height)) {
         highlight_selection(frame.buffer_mut(), area, sel);
     }
 }
@@ -6971,7 +7148,7 @@ mod tests {
         let mut pane = SubPane::default();
         // Nothing has run yet: there is nothing to select.
         assert!(!pane.move_cursor(-1, 0));
-        assert!(!pane.active);
+        assert!(!pane.is_active());
 
         pane.begin("research".to_string(), "", 0);
         assert_eq!(pane.label(), Some("research"));
@@ -7000,15 +7177,14 @@ mod tests {
         pane.begin("first".to_string(), "", 0);
         pane.current_log_mut().unwrap().push_plain("a long run");
         // The user scrolled up through the first run's output.
-        pane.runs[0].view.follow = false;
-        pane.runs[0].view.top = 42;
+        pane.runs[0].view.scroll_to(42);
 
         // The new run starts at the top in follow mode, and does not inherit
         // the position the user left the previous one at.
         pane.begin("second".to_string(), "", 1);
-        assert_eq!(pane.runs[1].view.top, 0);
-        assert!(pane.runs[1].view.follow);
-        assert_eq!(pane.runs[0].view.top, 42, "the first run keeps its place");
+        assert_eq!(pane.runs[1].view.top(), 0);
+        assert!(pane.runs[1].view.is_following());
+        assert_eq!(pane.runs[0].view.top(), 42, "the first run keeps its place");
     }
 
     #[test]
@@ -7047,7 +7223,7 @@ mod tests {
             "the earlier run's output survives a later run"
         );
         pane.on_sub_end(400);
-        assert!(!pane.runs[1].running);
+        assert!(!pane.runs[1].is_running());
     }
 
     #[test]
@@ -7104,7 +7280,7 @@ mod tests {
         assert_eq!(pane.runs[1].generated, 10);
 
         // A finished row is not credited: the tally belongs to a later run.
-        pane.runs[0].running = false;
+        pane.runs[0].status = RunStatus::Finished { ended_ms: 0 };
         pane.add_tokens(Some("alpha"), 0, 999);
         assert_eq!(pane.runs[0].generated, 40);
     }
@@ -7234,16 +7410,16 @@ mod tests {
         assert!(pane.move_cursor(-1, 0));
         assert!(pane.move_cursor(1, 0));
         assert!(pane.expand());
-        assert!(pane.active);
+        assert!(pane.is_active());
 
         pane.reset();
         assert!(pane.runs.is_empty());
         assert!(pane.label().is_none());
         assert!(
-            !pane.active,
+            !pane.is_active(),
             "a hidden pane must not swallow the new session"
         );
-        assert!(!pane.selecting);
+        assert!(!pane.is_selecting());
         assert!(!pane.running());
         assert!(!pane.adopt_turn);
         // Nothing to select again, exactly as at launch.
@@ -7259,19 +7435,19 @@ mod tests {
 
         // The first `←` only reveals the cursor where it rests, without moving.
         assert!(pane.move_cursor(-1, 0));
-        assert!(pane.selecting);
-        assert_eq!(pane.cursor, 0, "starts on the `main` row");
+        assert!(pane.is_selecting());
+        assert_eq!(pane.cursor_index(), 0, "starts on the `main` row");
 
         pane.move_cursor(1, 0);
-        assert_eq!(pane.cursor, 1);
+        assert_eq!(pane.cursor_index(), 1);
         pane.move_cursor(1, 0);
-        assert_eq!(pane.cursor, 2);
+        assert_eq!(pane.cursor_index(), 2);
         pane.move_cursor(1, 0);
-        assert_eq!(pane.cursor, 2, "clamped at the last agent");
+        assert_eq!(pane.cursor_index(), 2, "clamped at the last agent");
         pane.move_cursor(-1, 0);
         pane.move_cursor(-1, 0);
         pane.move_cursor(-1, 0);
-        assert_eq!(pane.cursor, 0, "clamped at `main`");
+        assert_eq!(pane.cursor_index(), 0, "clamped at `main`");
     }
 
     #[test]
@@ -7283,15 +7459,15 @@ mod tests {
         pane.move_cursor(-1, 0);
         pane.move_cursor(1, 0);
         assert!(pane.expand());
-        assert!(pane.active);
+        assert!(pane.is_active());
 
         pane.move_cursor(-1, 0);
-        assert!(!pane.active, "collapsed by moving to another row");
+        assert!(!pane.is_active(), "collapsed by moving to another row");
 
         // `main` has nothing to expand, and Esc leaves the roster entirely.
         assert!(!pane.expand());
         assert!(pane.collapse());
-        assert!(!pane.selecting);
+        assert!(!pane.is_selecting());
         assert!(!pane.collapse(), "already out: Esc falls through");
     }
 
@@ -7559,12 +7735,12 @@ mod tests {
         pane.begin("alpha".to_string(), "", 0);
         pane.begin("beta".to_string(), "", 0);
         assert!(pane.click_run(Some(1)));
-        assert!(pane.selecting && pane.active && pane.cursor == 2);
+        assert!(pane.is_selecting() && pane.is_active() && pane.cursor_index() == 2);
         assert_eq!(pane.selected().map(|r| r.label.as_str()), Some("beta"));
         assert!(pane.click_run(None));
-        assert!(pane.selecting && !pane.active && pane.cursor == 0);
+        assert!(pane.is_selecting() && !pane.is_active() && pane.cursor_index() == 0);
         assert!(!pane.click_run(Some(2)), "past the last run");
-        assert_eq!(pane.cursor, 0);
+        assert_eq!(pane.cursor_index(), 0);
     }
 
     #[test]
@@ -7573,14 +7749,14 @@ mod tests {
         assert!(!pane.toggle_focus(0), "nothing to focus before any run");
         pane.begin("alpha".to_string(), "", 0);
         assert!(pane.toggle_focus(0));
-        assert!(pane.selecting);
-        pane.cursor = 1;
+        assert!(pane.is_selecting());
+        pane.focus = RosterFocus::Selecting(RosterTarget::Run(0));
         assert!(pane.expand());
         assert!(pane.toggle_focus(0));
-        assert!(!pane.selecting, "focus is back on the prompt");
-        assert!(pane.active, "the expanded pane stays on screen");
+        assert!(!pane.is_selecting(), "focus is back on the prompt");
+        assert!(pane.is_active(), "the expanded pane stays on screen");
         assert!(pane.toggle_focus(0));
-        assert!(pane.selecting && pane.active);
+        assert!(pane.is_selecting() && pane.is_active());
     }
 
     #[test]
@@ -7602,11 +7778,11 @@ mod tests {
         assert_eq!(pane.roster_view(5_000).rows.len(), 3, "main plus two");
 
         // One finishing is not enough — the other is still working.
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(5_000);
         assert_eq!(pane.roster_view(5_000).rows.len(), 3);
 
-        pane.current = 1;
+        pane.current = Some(1);
         pane.end(6_000);
         assert_eq!(
             pane.roster_view(9_000).rows.len(),
@@ -7636,7 +7812,7 @@ mod tests {
         assert!(pane.roster_view(late).rows.is_empty(), "then it expires");
 
         assert!(!pane.move_cursor(-1, late), "nothing left to select");
-        assert!(!pane.selecting);
+        assert!(!pane.is_selecting());
         assert!(pane.roster_view(late).rows.is_empty());
         assert!(!pane.toggle_focus(late), "and nothing to focus");
 
@@ -7644,7 +7820,7 @@ mod tests {
         assert!(pane.move_cursor(-1, 2_000));
         pane.move_cursor(1, 2_000);
         assert!(pane.expand());
-        pane.selecting = false;
+        pane.toggle_focus(2_000);
         assert_eq!(
             pane.roster_view(2_000).rows.len(),
             2,
@@ -7662,20 +7838,28 @@ mod tests {
         pane.begin("alpha".to_string(), "", 0);
         pane.begin("beta".to_string(), "", 0);
         pane.begin("gamma".to_string(), "", 0);
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(1_000);
         let late = 1_000 + ROSTER_LINGER_MS;
         assert!(pane.move_cursor(-1, late));
-        assert_eq!(pane.cursor, 0);
+        assert_eq!(pane.cursor_index(), 0);
         pane.move_cursor(1, late);
-        assert_eq!(pane.cursor, 2, "beta: alpha's row is not there to stop on");
+        assert_eq!(
+            pane.cursor_index(),
+            2,
+            "beta: alpha's row is not there to stop on"
+        );
         pane.move_cursor(1, late);
-        assert_eq!(pane.cursor, 3, "gamma");
+        assert_eq!(pane.cursor_index(), 3, "gamma");
         pane.move_cursor(1, late);
-        assert_eq!(pane.cursor, 3, "clamped at the last drawn row");
+        assert_eq!(pane.cursor_index(), 3, "clamped at the last drawn row");
         pane.move_cursor(-1, late);
         pane.move_cursor(-1, late);
-        assert_eq!(pane.cursor, 0, "back on `main`, skipping alpha again");
+        assert_eq!(
+            pane.cursor_index(),
+            0,
+            "back on `main`, skipping alpha again"
+        );
         assert_eq!(pane.roster_view(late).rows.len(), 3, "main, beta, gamma");
     }
 
@@ -7687,7 +7871,7 @@ mod tests {
         let mut pane = SubPane::default();
         pane.begin("alpha".to_string(), "", 0);
         pane.begin("beta".to_string(), "", 0);
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(1_000);
 
         assert_eq!(pane.roster_view(2_000).rows.len(), 3, "still fresh");
@@ -7721,21 +7905,24 @@ mod tests {
         let mut pane = SubPane::default();
         pane.begin("alpha".to_string(), "", 0);
         pane.begin("beta".to_string(), "", 0);
-        pane.current = 1;
+        pane.current = Some(1);
         pane.end(1_000);
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(1_000);
         assert!(pane.click_run(None), "the user clicks back to `main`");
-        assert!(pane.selecting);
+        assert!(pane.is_selecting());
 
         let mid = 1_000 + ROSTER_LINGER_MS - 1;
         pane.expire_rows(mid);
-        assert!(pane.selecting, "still inside the linger");
+        assert!(pane.is_selecting(), "still inside the linger");
         assert_eq!(pane.roster_view(mid).rows.len(), 3);
 
         let late = 1_000 + ROSTER_LINGER_MS;
         pane.expire_rows(late);
-        assert!(!pane.selecting, "nothing left to read: the roster retires");
+        assert!(
+            !pane.is_selecting(),
+            "nothing left to read: the roster retires"
+        );
         assert!(
             pane.roster_view(late).rows.is_empty(),
             "only `main` would be left, so the whole panel goes"
@@ -7753,7 +7940,7 @@ mod tests {
 
         let late = 1_000 + ROSTER_LINGER_MS;
         pane.expire_rows(late);
-        assert!(pane.selecting && pane.active && pane.cursor == 1);
+        assert!(pane.is_selecting() && pane.is_active() && pane.cursor_index() == 1);
         assert_eq!(pane.roster_view(late).rows.len(), 2);
     }
 
@@ -7766,13 +7953,13 @@ mod tests {
         pane.begin("alpha".to_string(), "", 0);
         pane.end(1_000);
         assert!(pane.click_run(Some(0)));
-        pane.selecting = false;
+        pane.toggle_focus(2_000);
         assert_eq!(pane.roster_view(2_000).rows.len(), 2, "up while it lasts");
 
         let late = 1_000 + ROSTER_LINGER_MS;
         pane.expire_rows(late);
-        assert!(!pane.active, "the transcript is back on screen");
-        assert_eq!(pane.cursor, 0);
+        assert!(!pane.is_active(), "the transcript is back on screen");
+        assert_eq!(pane.cursor_index(), 0);
         assert!(
             pane.roster_view(late).rows.is_empty(),
             "only `main` would be left, so the whole panel goes"
@@ -7791,26 +7978,29 @@ mod tests {
         let mut pane = SubPane::default();
         pane.begin("alpha".to_string(), "", 0);
         pane.begin("beta".to_string(), "", 0);
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(1_000);
-        pane.current = 1;
+        pane.current = Some(1);
         pane.end(1_000);
         pane.move_cursor(-1, 2_000);
         pane.move_cursor(1, 2_000);
-        assert_eq!(pane.cursor, 1, "on alpha");
+        assert_eq!(pane.cursor_index(), 1, "on alpha");
 
         let late = 1_000 + ROSTER_LINGER_MS;
         pane.expire_rows(late);
-        assert_eq!(pane.cursor, 1, "still on alpha");
+        assert_eq!(pane.cursor_index(), 1, "still on alpha");
         let rows = pane.roster_view(late).rows;
         assert_eq!(rows.len(), 2, "main and alpha: beta left on schedule");
         assert_eq!(rows[1].label, "alpha");
 
         // Stepping off alpha releases it too.
         pane.move_cursor(-1, late);
-        assert_eq!(pane.cursor, 0);
+        assert_eq!(pane.cursor_index(), 0);
         pane.expire_rows(late);
-        assert!(!pane.selecting, "nothing left to read: the roster retires");
+        assert!(
+            !pane.is_selecting(),
+            "nothing left to read: the roster retires"
+        );
         assert!(pane.roster_view(late).rows.is_empty());
     }
 
@@ -7822,20 +8012,20 @@ mod tests {
         let mut pane = SubPane::default();
         pane.begin("alpha".to_string(), "", 0);
         pane.begin("beta".to_string(), "", 0);
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(1_000);
         let late = 1_000 + ROSTER_LINGER_MS;
-        pane.current = 1;
+        pane.current = Some(1);
         pane.end(late);
         assert!(pane.click_run(Some(0)));
-        pane.selecting = false;
+        pane.toggle_focus(2_000);
 
         pane.expire_rows(late);
         assert!(
-            !pane.active,
+            !pane.is_active(),
             "the row being shown is gone, so the transcript comes back"
         );
-        assert_eq!(pane.cursor, 0);
+        assert_eq!(pane.cursor_index(), 0);
         let rows = pane.roster_view(late).rows;
         assert_eq!(rows.len(), 2, "alpha expired, beta is still fresh");
         assert_eq!(rows[1].label, "beta");
@@ -7853,7 +8043,7 @@ mod tests {
         let mut pane = SubPane::default();
         pane.begin("alpha".to_string(), "a", 0);
         pane.begin("beta".to_string(), "b", 0);
-        pane.current = 0;
+        pane.current = Some(0);
         pane.end(1_000);
         let late = 1_000 + ROSTER_LINGER_MS;
         let roster = pane.roster_view(late);
@@ -7898,7 +8088,7 @@ mod tests {
 
     #[test]
     fn a_row_counts_the_pass_in_flight_and_hands_over_when_it_completes() {
-        use crate::status::{Status, WorkerState};
+        use crate::status::{Status, WorkerPhase};
 
         // A local pass reports nothing until it finishes, which for a long one
         // is minutes of a blank column. The row tracks the worker's status
@@ -7908,16 +8098,28 @@ mod tests {
         assert_eq!(pane.runs[0].tokens_text(), "", "nothing counted yet");
 
         pane.note_status(&Status {
-            state: WorkerState::Prefill,
-            prefill_done: 8,
-            prefill_total: 422,
+            phase: WorkerPhase::Prefill {
+                done: 8,
+                total: 422,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                looping: false,
+            },
             ..Status::default()
         });
         assert_eq!(pane.runs[0].tokens_text(), "↑ 8/422 tokens");
 
         pane.note_status(&Status {
-            state: WorkerState::Generating,
-            generated: 266,
+            phase: WorkerPhase::Generating {
+                generated: 266,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ..Status::default()
         });
         assert_eq!(pane.runs[0].tokens_text(), "↓ 266 tokens");
@@ -7925,13 +8127,23 @@ mod tests {
         // The completed pass folds in, and the live figures it was tracking are
         // dropped in the same breath so the two cannot double-count.
         pane.add_tokens(None, 422, 266);
-        assert!(pane.runs[0].live.is_none());
+        assert!(matches!(
+            pane.runs[0].status,
+            RunStatus::Running { live: None }
+        ));
         assert_eq!(pane.runs[0].tokens_text(), "↓ 266 tokens");
 
         // A second pass counts on top of the first.
         pane.note_status(&Status {
-            state: WorkerState::Generating,
-            generated: 100,
+            phase: WorkerPhase::Generating {
+                generated: 100,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ..Status::default()
         });
         assert_eq!(pane.runs[0].tokens_text(), "↓ 366 tokens");
@@ -7943,7 +8155,7 @@ mod tests {
 
     #[test]
     fn a_fanouts_rows_ignore_the_status_line_they_cannot_own() {
-        use crate::status::{Status, WorkerState};
+        use crate::status::{Status, WorkerPhase};
 
         // The snapshot describes one pass; with several agents in flight there
         // is no honest row to attribute it to, so a fan-out's rows are fed only
@@ -7952,11 +8164,23 @@ mod tests {
         pane.begin("alpha".to_string(), "a", 0);
         pane.begin("beta".to_string(), "b", 0);
         pane.note_status(&Status {
-            state: WorkerState::Generating,
-            generated: 999,
+            phase: WorkerPhase::Generating {
+                generated: 999,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ..Status::default()
         });
-        assert!(pane.runs.iter().all(|r| r.live.is_none()), "not attributed");
+        assert!(
+            pane.runs
+                .iter()
+                .all(|r| matches!(r.status, RunStatus::Running { live: None })),
+            "not attributed"
+        );
 
         pane.add_tokens(Some("alpha"), 10, 40);
         assert_eq!(pane.runs[0].tokens_text(), "↓ 40 tokens");
@@ -8037,31 +8261,28 @@ mod tests {
     fn sub_pane_active_log_and_view_follow_which_pane_is_on_screen() {
         let mut main_log = super::OutputLog::new();
         main_log.push_plain("main transcript");
-        let mut main_view = super::OutputView {
-            top: 7,
-            ..Default::default()
-        };
+        let mut main_view = super::OutputView::Following { last_top: 7 };
 
         let mut pane = SubPane::default();
         pane.begin("research".to_string(), "", 0);
         pane.runs[0].log.push_plain("sub output");
         pane.runs[0].log.push_plain("sub output two");
-        pane.runs[0].view.top = 3;
+        pane.runs[0].view.scroll_to(3);
 
         // Not expanded: everything routes to the main pane, unchanged.
         assert_eq!(pane.active_log(&main_log).line_count(), 1);
-        assert_eq!(pane.active_view(&mut main_view).top, 7);
+        assert_eq!(pane.active_view(&mut main_view).top(), 7);
 
         pane.move_cursor(-1, 0);
         pane.move_cursor(1, 0);
         assert!(pane.expand());
         assert_eq!(pane.active_log(&main_log).line_count(), 2);
         let v = pane.active_view(&mut main_view);
-        assert_eq!(v.top, 3);
+        assert_eq!(v.top(), 3);
         // Scrolling the visible pane leaves the hidden one alone.
-        v.top = 9;
-        assert_eq!(pane.runs[0].view.top, 9);
-        assert_eq!(main_view.top, 7);
+        v.scroll_to(9);
+        assert_eq!(pane.runs[0].view.top(), 9);
+        assert_eq!(main_view.top(), 7);
     }
 
     /// Issue #72: `/clear` and `/new` must wipe the TUI scrollback, including
@@ -8298,11 +8519,11 @@ mod tests {
         panel.push_line("there");
         assert!(panel.text().contains("hi\nthere"), "{}", panel.text());
         // Following the tail shows the newest line.
-        assert!(panel.view.follow);
+        assert!(panel.view.is_following());
         // Scrolling up pins the view; appending keeps the pinned position.
         panel.scroll(-3);
         panel.push_line("more");
-        assert!(!panel.view.follow, "a scrolled panel stays put");
+        assert!(!panel.view.is_following(), "a scrolled panel stays put");
     }
 
     /// A `/usage`-style report lands in a bordered panel above the prompt
@@ -9318,9 +9539,8 @@ mod tests {
         }
         // Scrolled up (not following): the hint is drawn and its rect recorded
         // at the bottom-right of the area, so the mouse handler can hit-test it.
-        let mut view = OutputView {
+        let mut view = OutputView::Scrolled {
             top: 0,
-            follow: false,
             jump_hint_rect: None,
         };
         let mut term = Terminal::new(TestBackend::new(40, 6)).unwrap();
@@ -9330,21 +9550,21 @@ mod tests {
         })
         .unwrap();
         let r = view
-            .jump_hint_rect
+            .jump_hint_rect()
             .expect("hint rect set while scrolled up");
         assert_eq!(r.y, 5, "hint on the bottom row");
         assert_eq!(r.x + r.width, 40, "hint flush to the right edge");
         assert_eq!(r.height, 1);
 
         // Following the bottom: no hint, rect cleared.
-        view.follow = true;
+        view.follow_bottom();
         term.draw(|f| {
             let area = f.area();
             render_output(f, area, &log, &mut view, None);
         })
         .unwrap();
         assert!(
-            view.jump_hint_rect.is_none(),
+            view.jump_hint_rect().is_none(),
             "hint hidden while following the newest output"
         );
     }
@@ -9363,16 +9583,24 @@ mod tests {
                 .map(|s| s.content.as_ref())
                 .collect()
         };
-        assert!(log.md_dirty, "the burst must leave a deferred tail");
+        assert!(
+            matches!(log.md, MdStream::Streaming { dirty: true, .. }),
+            "the burst must leave a deferred tail"
+        );
         assert!(
             !joined(&log).contains("parameter."),
             "precondition: the tail is not committed yet"
         );
         // The stream goes quiet (the model opened a tool stanza) and the gap
         // elapses. The draw clock, not the next token, must commit the tail.
-        log.last_md_render = Instant::now().checked_sub(MD_RENDER_MIN_GAP * 2);
+        if let MdStream::Streaming { last_render, .. } = &mut log.md {
+            *last_render = Instant::now().checked_sub(MD_RENDER_MIN_GAP * 2);
+        }
         log.md_tick();
-        assert!(!log.md_dirty, "md_tick clears the dirty flag when due");
+        assert!(
+            matches!(log.md, MdStream::Streaming { dirty: false, .. }),
+            "md_tick clears the dirty flag when due"
+        );
         assert!(
             joined(&log).contains("parameter."),
             "md_tick must commit the deferred tail: {:?}",
@@ -9444,13 +9672,16 @@ mod tests {
             toks.len()
         );
         assert!(
-            log.md_dirty,
+            matches!(log.md, MdStream::Streaming { dirty: true, .. }),
             "deferred tokens should leave the buffer dirty"
         );
 
         // The end-of-segment flush commits the full, highlighted block.
         log.end_line();
-        assert!(!log.md_dirty, "flush clears the dirty flag");
+        assert!(
+            !matches!(log.md, MdStream::Streaming { dirty: true, .. }),
+            "flush clears the dirty flag"
+        );
         let joined: String = log
             .lines
             .iter()

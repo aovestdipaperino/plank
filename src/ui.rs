@@ -32,7 +32,7 @@ use crate::home::plank_home_in;
 use crate::remote::control::RemoteState;
 use crate::render::{RenderOptions, TokenRenderer};
 use crate::session::{Message, Session, SessionEntry, SessionStore};
-use crate::status::{self, Status, WorkerState};
+use crate::status::{self, Status, WorkerPhase};
 use crate::sysprompt::{self, SystemPromptReminder};
 use crate::tools::{ToolContext, dispatch, dispatch_all};
 use crate::trace::Trace;
@@ -241,7 +241,7 @@ fn repaint_idle(
     // collapses does not keep the pane title for one more frame.
     let now = tui::roster_clock_ms();
     sub_pane.expire_rows(now);
-    let sub_active = sub_pane.active;
+    let sub_active = sub_pane.is_active();
     let sub_title: Option<String> = if sub_active {
         sub_pane.label().map(str::to_owned)
     } else {
@@ -249,7 +249,7 @@ fn repaint_idle(
     };
     let roster = sub_pane.roster_view(now);
     let roster_rows = roster.height();
-    let selected_row = sub_pane.cursor.checked_sub(1).filter(|_| sub_active);
+    let selected_row = sub_pane.expanded_run();
     let (draw_log, draw_view): (&OutputLog, &mut tui::OutputView) =
         match selected_row.and_then(|i| sub_pane.runs.get_mut(i)) {
             Some(run) => (&run.log, &mut run.view),
@@ -4188,22 +4188,12 @@ impl Agent<'_> {
                 EngineEvent::Prefill(p) => {
                     note_prefill_event(&model_name, &p);
                     bar.show(&Status {
-                        // A finished prefill means the engine is sampling,
-                        // not prefilling. Saying "prefilling" through the
-                        // whole time-to-first-token reads as a hang, and a
-                        // fully cached turn has no further event coming to
-                        // correct it (#64 follow-up).
-                        state: if p.is_complete() {
-                            WorkerState::Generating
-                        } else {
-                            WorkerState::Prefill
-                        },
-                        prefill_done: p.done,
-                        prefill_total: p.total,
-                        prefill_label: verb,
-                        thinking: stream.in_think(),
-                        prefill_tps: p.tps,
-                        elapsed_secs: turn_start.elapsed().as_secs_f64(),
+                        phase: WorkerPhase::from_prefill(
+                            &p,
+                            verb,
+                            turn_start.elapsed().as_secs_f64(),
+                            stream.in_think(),
+                        ),
                         ctx_used: prompt_tokens,
                         ctx_size,
                         power_percent: power,
@@ -5384,16 +5374,14 @@ impl Agent<'_> {
             think: self.think,
             running_jobs: self.tool_ctx.bash.running_count(),
             // `running` is set by the positive `should_run` that opened the
-            // pass and cleared by its `finish`/`cancel`, so it is true for
+            // pass and cleared by its `finish`/`cancel`, so it is `Some` for
             // exactly the generation the memory pass drives and no other.
-            memory_pass: self.extract_state.is_running(),
             // The running job was popped from the queue, so it counts as one
             // on top of whatever still waits.
-            memory_queue: if self.extract_state.is_running() {
-                self.memory_jobs.len() + 1
-            } else {
-                0
-            },
+            memory_pass: self
+                .extract_state
+                .is_running()
+                .then(|| std::num::NonZeroUsize::new(self.memory_jobs.len() + 1).unwrap()),
         })
     }
 
@@ -5619,10 +5607,9 @@ struct PassStatusCtx {
     power_percent: i32,
     think: crate::engine::ThinkMode,
     running_jobs: usize,
-    /// The pass is the memory extraction pass; the footer mark says so.
-    memory_pass: bool,
-    /// Spans queued behind it plus itself, one footer mark each.
-    memory_queue: usize,
+    /// Present while the pass is the memory extraction pass, carrying the
+    /// number of spans waiting (including itself).
+    memory_pass: Option<std::num::NonZeroUsize>,
 }
 
 /// Builds the [`Status`] snapshots a generation pass publishes as it runs, from
@@ -5656,9 +5643,7 @@ struct LiveStatus {
     /// next snapshot that is built after dispatch.
     running_jobs: usize,
     /// Copied onto every snapshot; see `Status::memory_pass`.
-    memory_pass: bool,
-    /// Copied onto every snapshot; see `Status::memory_queue`.
-    memory_queue: usize,
+    memory_pass: Option<std::num::NonZeroUsize>,
 }
 
 impl LiveStatus {
@@ -5687,8 +5672,7 @@ impl LiveStatus {
             think: think.for_display(crate::engine::numeric_thinking_model(&model_name)),
             model_name,
             running_jobs,
-            memory_pass: false,
-            memory_queue: 0,
+            memory_pass: None,
         }
     }
 
@@ -5712,21 +5696,21 @@ impl LiveStatus {
                 self.toks.tick(self.gen_count);
                 Some(Status {
                     spec: self.spec,
-                    state: WorkerState::Generating,
-                    generated: self.gen_count,
-                    prefill_label: self.verb,
-                    thinking,
-                    gen_tps: crate::engine::rate_since(self.gen_mark, self.gen_count),
-                    elapsed_secs: self.started.elapsed().as_secs_f64(),
+                    phase: WorkerPhase::Generating {
+                        generated: self.gen_count,
+                        tps: crate::engine::rate_since(self.gen_mark, self.gen_count),
+                        label: self.verb,
+                        elapsed_secs: self.started.elapsed().as_secs_f64(),
+                        thinking,
+                        greedy_sampling: greedy,
+                        looping,
+                    },
                     ctx_used: self.prompt_tokens + self.gen_count,
                     ctx_size: self.ctx_size,
                     power_percent: self.power_percent,
                     think: self.think,
-                    greedy_sampling: greedy,
-                    looping,
                     running_jobs: self.running_jobs,
                     memory_pass: self.memory_pass,
-                    memory_queue: self.memory_queue,
                     ..Status::default()
                 })
             }
@@ -5734,26 +5718,18 @@ impl LiveStatus {
                 // Every sample feeds the totals; see the plain path.
                 note_prefill_event(&self.model_name, p);
                 Some(Status {
-                    // A completed prefill is the sampling wait, not prefilling
-                    // (#64 follow-up).
-                    state: if p.is_complete() {
-                        WorkerState::Generating
-                    } else {
-                        WorkerState::Prefill
-                    },
-                    prefill_done: p.done,
-                    prefill_total: p.total,
-                    prefill_label: self.verb,
-                    thinking,
-                    prefill_tps: p.tps,
-                    elapsed_secs: self.started.elapsed().as_secs_f64(),
+                    phase: WorkerPhase::from_prefill(
+                        p,
+                        self.verb,
+                        self.started.elapsed().as_secs_f64(),
+                        thinking,
+                    ),
                     ctx_used: self.prompt_tokens,
                     ctx_size: self.ctx_size,
                     power_percent: self.power_percent,
                     think: self.think,
                     running_jobs: self.running_jobs,
                     memory_pass: self.memory_pass,
-                    memory_queue: self.memory_queue,
                     ..Status::default()
                 })
             }
@@ -5826,7 +5802,6 @@ fn generate_pass(
             sc.running_jobs,
         );
         live.memory_pass = sc.memory_pass;
-        live.memory_queue = sc.memory_queue;
         live
     });
     let st;
@@ -6232,15 +6207,13 @@ impl Agent<'_> {
                 // stopped itself at a completed tool stanza reports the latter
                 // (see `PassStop`) and is not stopped in any sense the footer
                 // should show.
-                state: if real_interrupt {
-                    WorkerState::Stopped
+                phase: if real_interrupt {
+                    WorkerPhase::Stopped
                 } else {
-                    WorkerState::Idle
+                    WorkerPhase::Idle
                 },
                 ctx_used: stats.ctx_used,
                 ctx_size: self.engine.ctx_size(),
-                generated: stats.generated,
-                gen_tps: stats.tps,
                 // Carried into idle so the figures are still readable after the
                 // answer lands — during generation they scroll past too fast to
                 // be useful, which is when people actually want them.
@@ -14489,7 +14462,7 @@ impl Agent<'_> {
             // so the status line and the frame agree about the pane on the very
             // frame a finished row expires.
             sub_pane.expire_rows(tui::roster_clock_ms());
-            let sub_active = sub_pane.active;
+            let sub_active = sub_pane.is_active();
             // Owned so the draw closure does not hold a borrow of `sub_pane`
             // alongside the mutable borrow of its view. The roster is snapshotted
             // for the same reason.
@@ -14917,14 +14890,12 @@ impl Agent<'_> {
                     MouseEventKind::ScrollUp => {
                         // Selection endpoints are content-anchored, so scrolling
                         // leaves them alone — the highlight tracks the text.
-                        let v = sub_pane.active_view(&mut view);
-                        v.follow = false;
-                        v.top = v.top.saturating_sub(3);
+                        sub_pane.active_view(&mut view).scroll_by(-3);
                     }
                     MouseEventKind::ScrollDown => {
                         // Clamped by draw, which re-enters follow mode at the bottom.
                         let v = sub_pane.active_view(&mut view);
-                        v.top = v.top.saturating_add(3);
+                        v.scroll_to(v.top().saturating_add(3));
                     }
                     // The report panel's `[■]` close box dismisses it, as Esc
                     // does; ahead of every other surface because the panel is
@@ -14949,10 +14920,10 @@ impl Agent<'_> {
                         // A click on the jump-to-bottom hint resumes follow mode
                         // (same as End) instead of starting a text selection.
                         let v = sub_pane.active_view(&mut view);
-                        if v.jump_hint_rect.is_some_and(|r| {
+                        if v.jump_hint_rect().is_some_and(|r| {
                             r.contains(ratatui::layout::Position::new(m.column, m.row))
                         }) {
-                            v.follow = true;
+                            v.follow_bottom();
                             selection.cancel();
                         } else if tui::jobs_click(m.column, m.row) {
                             // The footer's jobs segment toggles the `/jobs` panel.
@@ -14977,7 +14948,7 @@ impl Agent<'_> {
                                 }
                                 Err(e) => log.push_plain(format!("repro failed: {e}")),
                             }
-                            view.follow = true;
+                            view.follow_bottom();
                             selection.cancel();
                         } else if tui::think_click(m.column, m.row) {
                             // The footer's brain flips thinking visibility for
@@ -15021,7 +14992,7 @@ impl Agent<'_> {
                             input_drag = true;
                             selection.cancel();
                         } else {
-                            selection.press(v.top, m.column, m.row);
+                            selection.press(v.top(), m.column, m.row);
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) if input_drag => {
@@ -15030,7 +15001,7 @@ impl Agent<'_> {
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
-                        let top = sub_pane.active_view(&mut view).top;
+                        let top = sub_pane.active_view(&mut view).top();
                         selection.drag(top, m.column, m.row);
                     }
                     MouseEventKind::Up(MouseButton::Left) if input_drag => {
@@ -15041,7 +15012,7 @@ impl Agent<'_> {
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         let size = terminal.size().unwrap_or_default();
-                        let top = sub_pane.active_view(&mut view).top;
+                        let top = sub_pane.active_view(&mut view).top();
                         match selection.release() {
                             // A drag: extract from the content model (not the
                             // screen buffer) so a selection larger than the
@@ -15274,7 +15245,7 @@ impl Agent<'_> {
             // else dismisses it, and that dismissal is done here, once,
             // rather than in every arm: one place, so no arm can forget it.
             let accepts_suggestion =
-                self.suggestion_accept_key(key, &input, word_mod, sub_pane.selecting);
+                self.suggestion_accept_key(key, &input, word_mod, sub_pane.is_selecting());
             if accepts_suggestion {
                 // Enter accepts *and* sends: place the text here and let the
                 // plain Enter arm below submit it, rather than duplicating
@@ -15304,7 +15275,7 @@ impl Agent<'_> {
                 // in the prompt `←` stays cursor motion. Enter expands the
                 // selected agent's output, Esc leaves.
                 KeyCode::Left
-                    if input.buf.text().is_empty() && !word_mod && !sub_pane.selecting =>
+                    if input.buf.text().is_empty() && !word_mod && !sub_pane.is_selecting() =>
                 {
                     if !sub_pane.move_cursor(0, tui::roster_clock_ms()) {
                         log.push_dim("[no sub-agent has run yet]");
@@ -15312,7 +15283,7 @@ impl Agent<'_> {
                     selection.cancel();
                 }
                 KeyCode::Up | KeyCode::Down
-                    if sub_pane.selecting && input.buf.text().is_empty() && !word_mod =>
+                    if sub_pane.is_selecting() && input.buf.text().is_empty() && !word_mod =>
                 {
                     let delta = if key.code == KeyCode::Up { -1 } else { 1 };
                     if !sub_pane.move_cursor(delta, tui::roster_clock_ms()) {
@@ -15325,7 +15296,7 @@ impl Agent<'_> {
                     // stated where the switch happens.)
                     selection.cancel();
                 }
-                KeyCode::Enter if sub_pane.selecting && input.buf.text().is_empty() => {
+                KeyCode::Enter if sub_pane.is_selecting() && input.buf.text().is_empty() => {
                     // On the `main` row there is nothing to expand: leave the
                     // roster instead, which is what the row means.
                     if !sub_pane.expand() {
@@ -15567,7 +15538,7 @@ impl Agent<'_> {
                     input.popup = None;
                     input.slash = None;
                     input.hist_idx = None;
-                    view.follow = true;
+                    view.follow_bottom();
                     // A submitted prompt is about the main conversation: leave
                     // the roster and re-pin every pane to its newest output.
                     sub_pane.collapse();
@@ -15614,7 +15585,7 @@ impl Agent<'_> {
                         // output is the operator's alone, so nothing about it
                         // reaches the session — that is the whole point of `!!`.
                         report = Some(panel);
-                        view.follow = true;
+                        view.follow_bottom();
                     } else if line.starts_with('/') {
                         if !self.tui_slash(
                             &line,
@@ -16261,7 +16232,7 @@ impl Agent<'_> {
     fn idle_status(&mut self) -> Status {
         let rendered = render_transcript(&self.session, &self.system);
         Status {
-            state: WorkerState::Idle,
+            phase: WorkerPhase::Idle,
             ctx_used: self.engine.count_tokens(&rendered),
             ctx_size: self.engine.ctx_size(),
             power_percent: self.power_percent,
@@ -21186,7 +21157,13 @@ const STATUS_QUIET: Duration = Duration::from_millis(250);
 /// the same text, with the turn clock moved on by the silence.
 fn progress_after(st: &Status, silence: Duration) -> Option<String> {
     let mut st = st.clone();
-    st.elapsed_secs += silence.as_secs_f64();
+    match &mut st.phase {
+        WorkerPhase::Prefill { elapsed_secs, .. }
+        | WorkerPhase::Generating { elapsed_secs, .. } => {
+            *elapsed_secs += silence.as_secs_f64();
+        }
+        _ => {}
+    }
     status::progress_brief(&st)
 }
 
@@ -21694,7 +21671,7 @@ fn busy_ui_loop(
                     // While the sub-agent pane is on screen the status line
                     // must say so, or the user cannot tell which transcript
                     // they are reading.
-                    if let (true, Some(label)) = (sub.active, sub.label()) {
+                    if let (true, Some(label)) = (sub.is_active(), sub.label()) {
                         status_line = format!("[sub-agent: {label}] {status_line}");
                     }
                     live_ctx_used = st.ctx_used;
@@ -21728,7 +21705,7 @@ fn busy_ui_loop(
                 UiEvent::MainCheckpoint => main_checkpoint = log.checkpoint(),
                 UiEvent::MainRollback => {
                     log.truncate_to(main_checkpoint);
-                    view.follow = true;
+                    view.follow_bottom();
                 }
                 // The signpost line is emitted by the worker as an ordinary
                 // `Dim`, so it reaches remote clients too; these arms only
@@ -21794,7 +21771,7 @@ fn busy_ui_loop(
             } else {
                 bang_log_outcome(&cmd, &result, log);
             }
-            view.follow = true;
+            view.follow_bottom();
         }
         // A `!!` still running holds the turn's end: its result has to land
         // somewhere, and this loop is what is watching for it.
@@ -21880,7 +21857,7 @@ fn busy_ui_loop(
         for run in &mut sub.runs {
             run.log.md_tick();
         }
-        let sub_active = sub.active;
+        let sub_active = sub.is_active();
         // Owned for the same reason: the selected run's view is borrowed mutably
         // below, so nothing else may hold a borrow of the pane across the draw.
         let sub_title: Option<String> = if sub_active {
@@ -21890,7 +21867,7 @@ fn busy_ui_loop(
         };
         let roster = sub.roster_view(now);
         let roster_rows = roster.height();
-        let selected_row = sub.cursor.checked_sub(1).filter(|_| sub_active);
+        let selected_row = sub.expanded_run();
         let (draw_log, draw_view): (&OutputLog, &mut tui::OutputView) =
             match selected_row.and_then(|i| sub.runs.get_mut(i)) {
                 Some(run) => (&run.log, &mut run.view),
@@ -22115,7 +22092,7 @@ fn busy_ui_loop(
                 // the pass. Any other key dismisses it; the agent forgets it
                 // once the pass returns. Ahead of the roster arms, as at idle.
                 if input.ghost.is_some() {
-                    if ghost_accept_key(key, input, word_mod, sub.selecting) {
+                    if ghost_accept_key(key, input, word_mod, sub.is_selecting()) {
                         if let Some(text) = input.ghost.take() {
                             input.hist_idx = None;
                             input.buf.set_text(&text);
@@ -22135,14 +22112,14 @@ fn busy_ui_loop(
                     KeyCode::Left | KeyCode::Right
                         if input.buf.text().is_empty()
                             && !word_mod
-                            && (sub.selecting || key.code == KeyCode::Left) =>
+                            && (sub.is_selecting() || key.code == KeyCode::Left) =>
                     {
                         let delta = if key.code == KeyCode::Left { -1 } else { 1 };
                         if !sub.move_cursor(delta, tui::roster_clock_ms()) {
                             log.push_dim("[no sub-agent has run yet]");
                         }
                     }
-                    KeyCode::Enter if sub.selecting && input.buf.text().is_empty() => {
+                    KeyCode::Enter if sub.is_selecting() && input.buf.text().is_empty() => {
                         if !sub.expand() {
                             sub.collapse();
                         }
@@ -22289,7 +22266,7 @@ fn busy_ui_loop(
                                 // when it really does freeze. Stay neutral here.
                                 log.push_dim("[/btw — answering now]");
                             }
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(note) = line
                             .strip_prefix("/repro")
@@ -22302,7 +22279,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             log.push_dim(live_repro_line(shared, note));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/mcp") {
                             // Same panel as at idle, over the turn-start
@@ -22310,7 +22287,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             report = Some(tui::ReportPanel::new(MCP_REPORT_TITLE, &live_cmds.mcp));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/context") {
                             // The same panel as at idle, and live: the worker
@@ -22322,7 +22299,7 @@ fn busy_ui_loop(
                                 CONTEXT_REPORT_TITLE,
                                 &live_context_report(shared, live_ctx_used),
                             ));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/usage") {
                             // A report, not conversation: show it in the
@@ -22332,7 +22309,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             report = Some(tui::ReportPanel::new("usage", &live_cmds.usage));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if matches!(line.split_whitespace().next(), Some("/exit" | "/quit"))
                         {
@@ -22343,7 +22320,7 @@ fn busy_ui_loop(
                             log.push_user_echo(&line);
                             report =
                                 Some(tui::ReportPanel::new(EXIT_CONFIRM_TITLE, EXIT_CONFIRM_TEXT));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/toks") {
                             // The chart is the one report worth watching
@@ -22354,7 +22331,7 @@ fn busy_ui_loop(
                             log.push_user_echo(&line);
                             report =
                                 Some(tui::ReportPanel::new(TOKS_REPORT_TITLE, &toks_report(true)));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.split_whitespace().next() == Some("/jobs") {
                             // The worker owns the job table; the UI renders the
@@ -22365,7 +22342,7 @@ fn busy_ui_loop(
                                 JOBS_REPORT_TITLE,
                                 &shared.jobs_report(),
                             ));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(out) = line
                             .starts_with('/')
@@ -22378,7 +22355,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             log.push_ansi(&out);
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(arg) = line
                             .strip_prefix("/mc")
@@ -22387,7 +22364,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             log.push_plain(microcompact_command(arg));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(arg) = line
                             .strip_prefix("/hints")
@@ -22398,7 +22375,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             log.push_plain(hints_command(arg));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(arg) = line
                             .strip_prefix("/loopguard")
@@ -22414,7 +22391,7 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_user_echo(&line);
                             log.push_plain(loopguard_command(arg));
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if let Some(cmd) = arcade_command(&line) {
                             // The whole point of these is the waiting, so they
@@ -22445,7 +22422,7 @@ fn busy_ui_loop(
                                 log.push_user_echo(&line);
                                 bang = Some(MidTurnBang::spawn(live_cmds.cwd.clone(), cmd));
                             }
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.starts_with('!') {
                             log.push_dim(
@@ -22474,7 +22451,7 @@ fn busy_ui_loop(
                                 terminal,
                                 view,
                             );
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         } else if line.starts_with('/') {
                             // Unknown at idle is unknown here too: "wait for
@@ -22510,7 +22487,7 @@ fn busy_ui_loop(
                             if shared.memory_pass.load(Ordering::Relaxed) {
                                 raise_worker_interrupt(shared);
                             }
-                            view.follow = true;
+                            view.follow_bottom();
                             sub.follow_all();
                         }
                     }
@@ -22572,7 +22549,7 @@ fn busy_ui_loop(
                     // it is the usual end-of-line motion.
                     KeyCode::End => {
                         if input.buf.text().is_empty() {
-                            sub.active_view(view).follow = true;
+                            sub.active_view(view).follow_bottom();
                         } else {
                             input.buf.move_end();
                         }
@@ -22619,22 +22596,20 @@ fn busy_ui_loop(
                     }
                 }
                 MouseEventKind::ScrollUp => {
-                    let v = sub.active_view(view);
-                    v.follow = false;
-                    v.top = v.top.saturating_sub(3);
+                    sub.active_view(view).scroll_by(-3);
                 }
                 MouseEventKind::ScrollDown => {
                     // Clamped by draw, which re-enters follow mode at the bottom.
                     let v = sub.active_view(view);
-                    v.top = v.top.saturating_add(3);
+                    v.scroll_to(v.top().saturating_add(3));
                 }
                 // Clicking the jump-to-bottom hint resumes follow mode.
                 MouseEventKind::Down(MouseButton::Left)
-                    if sub.active_view(view).jump_hint_rect.is_some_and(|r| {
+                    if sub.active_view(view).jump_hint_rect().is_some_and(|r| {
                         r.contains(ratatui::layout::Position::new(m.column, m.row))
                     }) =>
                 {
-                    sub.active_view(view).follow = true;
+                    sub.active_view(view).follow_bottom();
                     selection.cancel();
                 }
                 // The prompt stays live mid-turn (queued lines, `/btw`), so
@@ -22674,7 +22649,7 @@ fn busy_ui_loop(
                 // shutter is worth pressing.
                 MouseEventKind::Down(MouseButton::Left) if tui::camera_click(m.column, m.row) => {
                     log.push_dim(live_repro_line(shared, ""));
-                    view.follow = true;
+                    view.follow_bottom();
                     sub.follow_all();
                     selection.cancel();
                 }
@@ -22724,7 +22699,7 @@ fn busy_ui_loop(
                         if input_drag {
                             selection.cancel();
                         } else {
-                            selection.press(sub.active_view(view).top, m.column, m.row);
+                            selection.press(sub.active_view(view).top(), m.column, m.row);
                         }
                     }
                 }
@@ -22734,7 +22709,7 @@ fn busy_ui_loop(
                     }
                 }
                 MouseEventKind::Drag(MouseButton::Left) => {
-                    selection.drag(sub.active_view(view).top, m.column, m.row);
+                    selection.drag(sub.active_view(view).top(), m.column, m.row);
                 }
                 MouseEventKind::Up(MouseButton::Left) if input_drag => {
                     input_drag = false;
@@ -22746,7 +22721,7 @@ fn busy_ui_loop(
                     // the idle loop makes. A press with no drag selects
                     // nothing and copies nothing.
                     let size = terminal.size().unwrap_or_default();
-                    let top = sub.active_view(view).top;
+                    let top = sub.active_view(view).top();
                     match selection.release() {
                         tui::Release::Drag(sel) => {
                             copy_selection_text(sub.active_log(log), size.width, sel);
@@ -23577,7 +23552,7 @@ impl BangIo for TuiBang<'_> {
 
     fn notice(&mut self, text: &str) {
         self.log.push_dim(text.to_owned());
-        self.view.follow = true;
+        self.view.follow_bottom();
         draw_bang_frame(
             self.terminal,
             self.log,
@@ -27791,8 +27766,15 @@ mod tests {
     #[test]
     fn a_quiet_status_stream_still_advances_the_turn_clock() {
         let st = Status {
-            state: crate::status::WorkerState::Generating,
-            elapsed_secs: 712.0,
+            phase: WorkerPhase::Generating {
+                generated: 0,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 712.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ..Status::default()
         };
         let then = progress_after(&st, Duration::ZERO).expect("a generating line");
@@ -27801,7 +27783,7 @@ mod tests {
         assert!(later.contains("12m 52s"), "{later}");
         // A pass with no progress line (the memory pass) stays without one.
         let memory = Status {
-            memory_pass: true,
+            memory_pass: std::num::NonZeroUsize::new(1),
             ..st
         };
         assert!(progress_after(&memory, Duration::from_secs(60)).is_none());
@@ -31016,9 +30998,9 @@ mod tests {
         agent.broadcast_idle_status();
 
         let seen: Vec<_> = sub.try_iter().map(|s| s.event).collect();
-        let found = seen.iter().any(
-            |e| matches!(e, UiEvent::Status(st) if st.state == crate::status::WorkerState::Idle),
-        );
+        let found = seen
+            .iter()
+            .any(|e| matches!(e, UiEvent::Status(st) if matches!(st.phase, WorkerPhase::Idle)));
         assert!(found, "no idle status reached the bus: {seen:?}");
         agent.remote_off();
     }
@@ -37125,7 +37107,10 @@ mod tests {
         let generating = events[start..end]
             .iter()
             .filter_map(|e| match e {
-                UiEvent::Status(st) if st.state == WorkerState::Generating => Some(st.generated),
+                UiEvent::Status(st) => match st.phase {
+                    WorkerPhase::Generating { generated, .. } => Some(generated),
+                    _ => None,
+                },
                 _ => None,
             })
             .max();
@@ -40651,7 +40636,7 @@ or the user's next message aborts before its first token"
         assert!(
             !events.iter().any(|e| matches!(
                 e,
-                UiEvent::Status(s) if s.state == crate::status::WorkerState::Generating
+                UiEvent::Status(s) if matches!(s.phase, WorkerPhase::Generating { .. })
             )),
             "no throbber or generating footer at an idle prompt: {events:?}"
         );

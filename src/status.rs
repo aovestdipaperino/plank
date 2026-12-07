@@ -217,58 +217,116 @@ pub fn think_color(mode: crate::engine::ThinkMode) -> u8 {
 
 const PROGRESS_BAR_WIDTH: usize = 32;
 
-/// Worker lifecycle state mirrored from `agent_worker_state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum WorkerState {
+/// Phase-specific worker lifecycle state and its coupled counters.
+#[derive(Debug, Clone, Default)]
+pub enum WorkerPhase {
     /// Waiting for user input.
     #[default]
     Idle,
     /// Prefilling prompt tokens.
-    Prefill,
+    Prefill {
+        done: i32,
+        total: i32,
+        tps: f64,
+        /// Stable index selecting the playful spinner verb for this turn.
+        label: u32,
+        /// Seconds elapsed since the current operation started.
+        elapsed_secs: f64,
+        /// True once the repetition guard has seen the reasoning cycling.
+        looping: bool,
+    },
     /// Sampling assistant tokens.
-    Generating,
+    Generating {
+        generated: i32,
+        tps: f64,
+        /// Stable index selecting the playful spinner verb for this turn.
+        label: u32,
+        /// Seconds elapsed since the current operation started.
+        elapsed_secs: f64,
+        /// True while the stream is inside a `<think>` block.
+        thinking: bool,
+        /// True when sampling greedily (shown as a snowflake).
+        greedy_sampling: bool,
+        /// True once the repetition guard has seen the reasoning cycling.
+        looping: bool,
+    },
     /// Summarizing the transcript to reclaim context.
-    Compacting,
+    Compacting { generated: i32, tps: f64 },
     /// Saving the session to disk.
     Saving,
-    /// A worker error occurred; see the error text.
-    Error,
+    /// A worker error occurred; carries the error text.
+    Error(String),
     /// Generation was interrupted.
     Stopped,
 }
 
+impl WorkerPhase {
+    /// Wire-protocol name for remote status frames.
+    #[must_use]
+    pub const fn wire_name(&self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Prefill { .. } => "prefill",
+            Self::Generating { .. } => "generating",
+            Self::Compacting { .. } => "compacting",
+            Self::Saving => "saving",
+            Self::Error(_) => "error",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    /// Builds the phase for a prefill progress event: a completed prefill
+    /// transitions immediately to `Generating` so the time-to-first-token wait
+    /// does not read as a hang.
+    #[must_use]
+    pub fn from_prefill(
+        p: &crate::engine::PrefillProgress,
+        label: u32,
+        elapsed_secs: f64,
+        thinking: bool,
+    ) -> Self {
+        if p.is_complete() {
+            Self::Generating {
+                generated: 0,
+                tps: 0.0,
+                label,
+                elapsed_secs,
+                thinking,
+                greedy_sampling: false,
+                looping: false,
+            }
+        } else {
+            Self::Prefill {
+                done: p.done,
+                total: p.total,
+                tps: p.tps,
+                label,
+                elapsed_secs,
+                looping: false,
+            }
+        }
+    }
+
+    fn label_seed(&self) -> u32 {
+        match *self {
+            Self::Prefill { label, .. } | Self::Generating { label, .. } => label,
+            _ => 0,
+        }
+    }
+
+    fn is_looping(&self) -> bool {
+        matches!(
+            *self,
+            Self::Prefill { looping: true, .. } | Self::Generating { looping: true, .. }
+        )
+    }
+}
+
 /// Snapshot of worker progress shown in the footer, mirroring `agent_status`.
-///
-/// The bools are independent readings the footer draws side by side, not a
-/// state that should have been an enum — each names its own segment, and any
-/// combination of them is a real footer.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Default)]
 pub struct Status {
-    /// Current worker state.
-    pub state: WorkerState,
-    /// Prefill tokens done.
-    pub prefill_done: i32,
-    /// Prefill tokens total.
-    pub prefill_total: i32,
-    /// Stable index selecting the playful spinner verb for this turn.
-    pub prefill_label: u32,
-    /// Seconds elapsed since the current operation started.
-    pub elapsed_secs: f64,
-    /// Prefill throughput, tokens per second.
-    pub prefill_tps: f64,
-    /// Tokens generated so far.
-    pub generated: i32,
-    /// Generation throughput, tokens per second.
-    pub gen_tps: f64,
-    /// True while the stream is inside a `<think>` block, so the spinner verb
-    /// can say so. Set from the renderer alongside `greedy_sampling`.
-    pub thinking: bool,
-    /// True when sampling greedily (shown as a snowflake).
-    pub greedy_sampling: bool,
-    /// True once the repetition guard has seen the reasoning cycling; the
-    /// footer flags it with [`LOOP_MARK`] while the pass is still running.
-    pub looping: bool,
+    /// Current worker phase and its phase-specific progress payload.
+    pub phase: WorkerPhase,
     /// Context tokens in use.
     pub ctx_used: i32,
     /// Context window size.
@@ -277,11 +335,9 @@ pub struct Status {
     pub power_percent: i32,
     /// Reasoning level, shown as the think segment ahead of the ctx gauge.
     pub think: crate::engine::ThinkMode,
-    /// Error text for the `Error` state.
-    pub error: String,
     /// Speculative-decoding counters (`--mtp`). Only the counters are
-    /// conditional now: with [`mtp`](Self::mtp) on the segment is drawn
-    /// whether or not a pass has speculated yet.
+    /// conditional now: with [`mtp`] on the segment is drawn whether or not a
+    /// pass has speculated yet.
     pub spec: crate::engine::SpecStats,
     /// Background bash jobs still running (`BashJobs::running_count`); the
     /// jobs segment is drawn only when this is non-zero.
@@ -290,17 +346,11 @@ pub struct Status {
     /// memory pressure. Drives [`pressure_segment`], the one marker that says
     /// a wait of up to `RESUME_DWELL_SECS` is a pause and not a hang.
     pub pressure_yielded: bool,
-    /// The pass generating is the passive memory extraction pass, read from
-    /// the idle queue after the reply the user asked for is complete. It
-    /// draws no progress line ([`progress_brief`] is `None`); the footer
-    /// shows [`MEMORY_MARK`] in place of the state word and the phase's
-    /// figures ride on the rule ([`perf_segment`]): housekeeping the user
-    /// did not ask for gets a glyph, not a verb.
-    pub memory_pass: bool,
-    /// Spans waiting to be read, the running one included, while
-    /// `memory_pass` is set: the footer draws one [`MEMORY_MARK`] per job,
-    /// so a backlog is visible at a glance.
-    pub memory_queue: usize,
+    /// Present while the passive memory extraction pass is running, carrying
+    /// the number of spans waiting (the running one included, always >= 1).
+    /// Draws no progress line ([`progress_brief`] is `None`); the footer shows
+    /// one [`MEMORY_MARK`] per queued span.
+    pub memory_pass: Option<std::num::NonZeroUsize>,
 }
 
 /// Marks the speculative-decoding segment, mirroring how `THINK_MARK` labels
@@ -378,11 +428,11 @@ pub const CAMERA_MARK: &str = "\u{1f4f7}";
 /// something" would be read as the same news twice.
 const LOOP_MARK: &str = "♻\u{fe0f}";
 
-/// The loop segment: ` | 🔁 looping` while `st.looping`, empty otherwise. Rides
+/// The loop segment: ` | 🔁 looping` while looping, empty otherwise. Rides
 /// after the ctx gauge in the generating footer, whether or not the progress
 /// segment is in the bar, so the marker is visible in both front-ends.
 fn loop_segment(st: &Status) -> String {
-    if st.looping {
+    if st.phase.is_looping() {
         format!(" | {LOOP_MARK} looping")
     } else {
         String::new()
@@ -606,6 +656,24 @@ fn elide_cells_styled(cells: &[Cell], keep: usize, color: bool) -> String {
     format!(" | {}", kept.join(" | "))
 }
 
+/// Mutually exclusive state of the footer's sampling slot: either speculative
+/// decoding is on (saving the configured temperature for when it turns off) or
+/// ordinary sampled decoding is shown with its temperature.
+#[derive(Debug, Clone, Copy)]
+enum SamplingDisplay {
+    Speculative { saved_temp: f32 },
+    Sampled { temp: f32 },
+}
+
+impl SamplingDisplay {
+    const fn temp(self) -> f32 {
+        match self {
+            Self::Speculative { saved_temp } => saved_temp,
+            Self::Sampled { temp } => temp,
+        }
+    }
+}
+
 /// Whether speculative decoding is on, and the temperature to show when it
 /// is not: the two states of one footer slot (see [`spec_segment`]).
 ///
@@ -614,10 +682,8 @@ fn elide_cells_styled(cells: &[Cell], keep: usize, color: bool) -> String {
 /// dozen snapshot sites, and every one of them would have to learn to copy two
 /// more fields forward or the marker would blink out on whichever frame forgot.
 /// `/mtp` and `/temp` publish here; the bar only reads.
-static DSPARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-/// The sampling temperature, as `f32` bits — `AtomicF32` does not exist.
-static TEMPERATURE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x3f19_999a); // 0.6
+static SAMPLING_DISPLAY: std::sync::Mutex<SamplingDisplay> =
+    std::sync::Mutex::new(SamplingDisplay::Speculative { saved_temp: 0.6 });
 
 /// Whether the memory pass's figures ride on the rule (`--show-memory-stats`).
 /// Off by default: the pass is housekeeping, and the rule looks idle while it
@@ -638,24 +704,46 @@ pub fn show_memory_stats() -> bool {
 /// Records whether speculative decoding is on, from startup config or
 /// `/mtp`.
 pub fn set_mtp(on: bool) {
-    DSPARK.store(on, std::sync::atomic::Ordering::Relaxed);
+    let mut guard = SAMPLING_DISPLAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = guard.temp();
+    *guard = if on {
+        SamplingDisplay::Speculative { saved_temp: temp }
+    } else {
+        SamplingDisplay::Sampled { temp }
+    };
 }
 
 /// Whether the footer should claim speculative decoding.
 #[must_use]
 pub fn mtp() -> bool {
-    DSPARK.load(std::sync::atomic::Ordering::Relaxed)
+    matches!(
+        *SAMPLING_DISPLAY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        SamplingDisplay::Speculative { .. }
+    )
 }
 
 /// Records the sampling temperature, from startup config or `/temp`.
 pub fn set_temperature(temp: f32) {
-    TEMPERATURE.store(temp.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    let mut guard = SAMPLING_DISPLAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = match *guard {
+        SamplingDisplay::Speculative { .. } => SamplingDisplay::Speculative { saved_temp: temp },
+        SamplingDisplay::Sampled { .. } => SamplingDisplay::Sampled { temp },
+    };
 }
 
 /// The sampling temperature the footer shows while `/mtp` is off.
 #[must_use]
 pub fn temperature() -> f32 {
-    f32::from_bits(TEMPERATURE.load(std::sync::atomic::Ordering::Relaxed))
+    SAMPLING_DISPLAY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .temp()
 }
 
 /// The steering in force, as its mark (the direction's `emoji` from
@@ -1173,16 +1261,16 @@ pub fn verbs_for(phase: VerbPhase) -> &'static [&'static str] {
 /// activity rather than from `st` — then thinking, then plain generation.
 #[must_use]
 pub fn verb_phase(st: &Status) -> VerbPhase {
-    if st.prefill_label.is_multiple_of(FUN_ODDS) {
+    if st.phase.label_seed().is_multiple_of(FUN_ODDS) {
         return VerbPhase::Fun;
     }
-    if st.state == WorkerState::Prefill {
+    if matches!(st.phase, WorkerPhase::Prefill { .. }) {
         return VerbPhase::Prefill;
     }
     if tools_running() {
         return VerbPhase::Tool;
     }
-    if st.thinking {
+    if matches!(st.phase, WorkerPhase::Generating { thinking: true, .. }) {
         VerbPhase::Thinking
     } else {
         VerbPhase::Generating
@@ -1210,7 +1298,7 @@ fn publish_verb_phase(cell: &std::sync::atomic::AtomicU8, phase: VerbPhase) {
 pub fn prefill_label(st: &Status) -> &'static str {
     let phase = verb_phase(st);
     publish_verb_phase(&VERB_PHASE, phase);
-    pick_verb(phase, st.prefill_label, crate::profile::active_verbs())
+    pick_verb(phase, st.phase.label_seed(), crate::profile::active_verbs())
 }
 
 /// The verb `seed` lands on in `phase`'s pool, as the active profile shapes
@@ -1392,10 +1480,23 @@ pub const TOOL_BLINK_MS: u64 = 800;
 /// Unlike a flash tip a running label has no expiry: it is posted when a DSML
 /// block's tool calls start and stays up for exactly as long as they run, then
 /// for [`TOOL_LINGER_MS`] more. While it is set it owns the status bar's tail
+/// Lifecycle of the footer's running-tools label.
+#[derive(Debug)]
+enum ToolActivityState {
+    Idle,
+    Running {
+        label: String,
+    },
+    Lingering {
+        label: String,
+        ended_at: std::time::Instant,
+    },
+}
+
 /// notification slot — no flash, no rotating tip — because that is the one
 /// thing the user needs to see while waiting on a tool.
-static TOOL_ACTIVITY: std::sync::Mutex<Option<(String, Option<std::time::Instant>)>> =
-    std::sync::Mutex::new(None);
+static TOOL_ACTIVITY: std::sync::Mutex<ToolActivityState> =
+    std::sync::Mutex::new(ToolActivityState::Idle);
 
 /// Posts the running-tools label, replacing any previous one (including one
 /// still serving out its linger window — a fresh tool always wins the slot).
@@ -1403,7 +1504,7 @@ pub fn set_tool_activity(label: String) {
     let mut guard = TOOL_ACTIVITY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = Some((label, None));
+    *guard = ToolActivityState::Running { label };
 }
 
 /// Marks the tools as finished, starting the [`TOOL_LINGER_MS`] window after
@@ -1412,8 +1513,13 @@ pub fn end_tool_activity() {
     let mut guard = TOOL_ACTIVITY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, ended @ None)) = guard.as_mut() {
-        *ended = Some(std::time::Instant::now());
+    if let ToolActivityState::Running { label } =
+        std::mem::replace(&mut *guard, ToolActivityState::Idle)
+    {
+        *guard = ToolActivityState::Lingering {
+            label,
+            ended_at: std::time::Instant::now(),
+        };
     }
 }
 
@@ -1422,7 +1528,7 @@ pub fn clear_tool_activity() {
     let mut guard = TOOL_ACTIVITY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = None;
+    *guard = ToolActivityState::Idle;
 }
 
 /// Whether a tool dispatch is *running right now* — as opposed to
@@ -1435,7 +1541,7 @@ pub fn tools_running() -> bool {
     let guard = TOOL_ACTIVITY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    matches!(guard.as_ref(), Some((_, None)))
+    matches!(*guard, ToolActivityState::Running { .. })
 }
 
 /// The tool label to show: present while tools run and for [`TOOL_LINGER_MS`]
@@ -1445,16 +1551,18 @@ pub fn tool_activity() -> Option<String> {
     let mut guard = TOOL_ACTIVITY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.as_ref() {
-        Some((label, None)) => Some(label.clone()),
-        Some((label, Some(at))) if flash_active(at.elapsed(), TOOL_LINGER_MS) => {
+    match &*guard {
+        ToolActivityState::Running { label } => Some(label.clone()),
+        ToolActivityState::Lingering { label, ended_at }
+            if flash_active(ended_at.elapsed(), TOOL_LINGER_MS) =>
+        {
             Some(label.clone())
         }
-        Some(_) => {
-            *guard = None;
+        ToolActivityState::Lingering { .. } => {
+            *guard = ToolActivityState::Idle;
             None
         }
-        None => None,
+        ToolActivityState::Idle => None,
     }
 }
 
@@ -1953,29 +2061,36 @@ pub(crate) fn prefill_eta(done: i32, total: i32, tps: f64) -> Option<String> {
 pub fn perf_segment(st: &Status) -> Option<String> {
     // The memory pass reports its figures only on request
     // (`--show-memory-stats`); by default the rule looks idle while it runs.
-    if st.memory_pass && !show_memory_stats() {
+    if st.memory_pass.is_some() && !show_memory_stats() {
         return None;
     }
     let mut parts: Vec<String> = Vec::new();
-    match st.state {
-        WorkerState::Prefill => {
-            let total = st.prefill_total.max(1);
-            let done = st.prefill_done.min(total);
+    match st.phase {
+        WorkerPhase::Prefill {
+            done, total, tps, ..
+        } => {
+            let total = total.max(1);
+            let done = done.min(total);
             parts.push(format!(
                 "↑ {}/{} tokens · {:.1} t/s{}",
                 format_ctx_size(done),
                 format_ctx_size(total),
-                st.prefill_tps,
-                prefill_eta(done, total, st.prefill_tps)
+                tps,
+                prefill_eta(done, total, tps)
                     .map(|eta| format!(" · ~{eta} left"))
                     .unwrap_or_default()
             ));
         }
-        WorkerState::Generating => parts.push(format!(
+        WorkerPhase::Generating {
+            generated,
+            tps,
+            greedy_sampling,
+            ..
+        } => parts.push(format!(
             "↓ {} tokens{} · {:.1} t/s",
-            format_ctx_size(st.generated),
-            if st.greedy_sampling { " ❄️" } else { "" },
-            st.gen_tps
+            format_ctx_size(generated),
+            if greedy_sampling { " ❄️" } else { "" },
+            tps
         )),
         _ => {}
     }
@@ -1995,15 +2110,16 @@ pub fn perf_segment(st: &Status) -> Option<String> {
 /// trace is the footer mark.
 #[must_use]
 pub fn progress_brief(st: &Status) -> Option<String> {
-    if st.memory_pass {
+    if st.memory_pass.is_some() {
         return None;
     }
-    match st.state {
-        WorkerState::Prefill | WorkerState::Generating => Some(format!(
+    match st.phase {
+        WorkerPhase::Prefill { elapsed_secs, .. }
+        | WorkerPhase::Generating { elapsed_secs, .. } => Some(format!(
             "{} {}… ({})",
             throbber(),
             prefill_label(st),
-            format_elapsed(st.elapsed_secs)
+            format_elapsed(elapsed_secs)
         )),
         _ => None,
     }
@@ -2018,7 +2134,7 @@ pub fn progress_brief(st: &Status) -> Option<String> {
 pub fn progress_segment(st: &Status, color: bool) -> Option<String> {
     // The memory pass has no progress line at all: the footer's
     // `MEMORY_MARK` is its only trace.
-    if st.memory_pass {
+    if st.memory_pass.is_some() {
         return None;
     }
     let theme = |text: &str| {
@@ -2028,35 +2144,43 @@ pub fn progress_segment(st: &Status, color: bool) -> Option<String> {
             text.to_owned()
         }
     };
-    match st.state {
-        WorkerState::Prefill => {
-            let total = if st.prefill_total > 0 {
-                st.prefill_total
-            } else {
-                1
-            };
-            let done = st.prefill_done.min(total);
+    match st.phase {
+        WorkerPhase::Prefill {
+            done,
+            total,
+            tps,
+            elapsed_secs,
+            ..
+        } => {
+            let total = if total > 0 { total } else { 1 };
+            let done = done.min(total);
             Some(format!(
                 "{} {}… ({} · ↑ {}/{} tokens · {:.1} t/s{})",
                 throbber(),
                 theme(prefill_label(st)),
-                format_elapsed(st.elapsed_secs),
+                format_elapsed(elapsed_secs),
                 format_ctx_size(done),
                 format_ctx_size(total),
-                st.prefill_tps,
-                prefill_eta(done, total, st.prefill_tps)
+                tps,
+                prefill_eta(done, total, tps)
                     .map(|eta| format!(" · ~{eta} left"))
                     .unwrap_or_default()
             ))
         }
-        WorkerState::Generating => Some(format!(
+        WorkerPhase::Generating {
+            generated,
+            tps,
+            elapsed_secs,
+            greedy_sampling,
+            ..
+        } => Some(format!(
             "{} {}… ({} · ↓ {} tokens{} · {:.1} t/s)",
             throbber(),
             theme(prefill_label(st)),
-            format_elapsed(st.elapsed_secs),
-            format_ctx_size(st.generated),
-            if st.greedy_sampling { " ❄️" } else { "" },
-            st.gen_tps
+            format_elapsed(elapsed_secs),
+            format_ctx_size(generated),
+            if greedy_sampling { " ❄️" } else { "" },
+            tps
         )),
         _ => None,
     }
@@ -2194,11 +2318,13 @@ fn build_status_text_with_cells(
     // Contributed cells ride between the state word and the power suffix: the
     // suffix is the line's right anchor and must stay last.
     let power = format!("{}{power}", wasm_segment_text_keeping(cells, color));
-    let body = match st.state {
-        WorkerState::Prefill | WorkerState::Generating if st.memory_pass => {
-            format!("{ctx} | {}{power}", memory_segment(st))
+    let body = match &st.phase {
+        WorkerPhase::Prefill { .. } | WorkerPhase::Generating { .. }
+            if let Some(count) = st.memory_pass =>
+        {
+            format!("{ctx} | {}{power}", memory_segment(count))
         }
-        WorkerState::Prefill | WorkerState::Generating => {
+        WorkerPhase::Prefill { .. } | WorkerPhase::Generating { .. } => {
             let looping = loop_segment(st);
             match progress_segment(st, color).filter(|_| progress_in_bar) {
                 Some(progress) => format!("{ctx}{looping} | {progress}{power}"),
@@ -2206,23 +2332,18 @@ fn build_status_text_with_cells(
                 None => format!("{ctx}{looping}{power}"),
             }
         }
-        WorkerState::Compacting => format!(
-            "{ctx} | COMPACTING summary {} tokens {:.1} t/s{power}",
-            st.generated, st.gen_tps
-        ),
-        WorkerState::Saving => format!("{ctx} | saving session{power}"),
-        WorkerState::Error => format!(
+        WorkerPhase::Compacting { generated, tps } => {
+            format!("{ctx} | COMPACTING summary {generated} tokens {tps:.1} t/s{power}")
+        }
+        WorkerPhase::Saving => format!("{ctx} | saving session{power}"),
+        WorkerPhase::Error(err) => format!(
             "{ctx} | error: {}{power}",
-            if st.error.is_empty() {
-                "unknown error"
-            } else {
-                &st.error
-            }
+            if err.is_empty() { "unknown error" } else { err }
         ),
-        WorkerState::Stopped => format!("{ctx} | interrupted{power}"),
+        WorkerPhase::Stopped => format!("{ctx} | interrupted{power}"),
         // No state word at idle: the prompt caret's colour already says the
         // model is waiting, and a word repeating it costs a footer slot.
-        WorkerState::Idle => format!("{ctx}{power}"),
+        WorkerPhase::Idle => format!("{ctx}{power}"),
     };
     format!("{dir}{body}")
 }
@@ -2250,11 +2371,8 @@ pub fn spec_segment(_st: &Status) -> Option<String> {
 /// The memory pass's footer segment: one [`MEMORY_MARK`] per queued span —
 /// no throbber, no verb, no figures, so it reads as the background chore it
 /// is rather than as the model answering.
-fn memory_segment(st: &Status) -> String {
-    // One mark per queued span, the running one included; never fewer than
-    // one, since a pass is running. The figures ride on the rule
-    // (`perf_segment`), so this slot holds still.
-    MEMORY_MARK.repeat(st.memory_queue.max(1))
+fn memory_segment(count: std::num::NonZeroUsize) -> String {
+    MEMORY_MARK.repeat(count.get())
 }
 
 /// The debugger segment: [`DEBUG_MARK`] while the session's window on the
@@ -2835,7 +2953,7 @@ mod tests {
         );
         // Idle is the state the marker exists for: the yielded window is a
         // wait, and without this it reads as a hang.
-        st.state = WorkerState::Idle;
+        st.phase = WorkerPhase::Idle;
         let text = build_status_text(&st, false, true);
         // With no idle word after it, the marker closes the line.
         // `contains`, not `ends_with`: other tests toggle process-global footer
@@ -3037,10 +3155,14 @@ mod tests {
             "idle, nothing to say"
         );
         let prefill = Status {
-            state: WorkerState::Prefill,
-            prefill_done: 500,
-            prefill_total: 2000,
-            prefill_tps: 100.0,
+            phase: WorkerPhase::Prefill {
+                done: 500,
+                total: 2000,
+                tps: 100.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                looping: false,
+            },
             ..Status::default()
         };
         assert_eq!(
@@ -3048,10 +3170,15 @@ mod tests {
             Some("↑ 500/2k tokens · 100.0 t/s · ~15s left")
         );
         let sampling = Status {
-            state: WorkerState::Generating,
-            generated: 237,
-            gen_tps: 20.7,
-            greedy_sampling: true,
+            phase: WorkerPhase::Generating {
+                generated: 237,
+                tps: 20.7,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: true,
+                looping: false,
+            },
             ..Status::default()
         };
         assert_eq!(
@@ -3071,7 +3198,7 @@ mod tests {
         let (_lock, _settings_guard) = quiet_footer();
         set_mtp(true);
         let st = Status {
-            state: WorkerState::Idle,
+            phase: WorkerPhase::Idle,
             ctx_used: 10,
             ctx_size: 100,
             spec: crate::engine::SpecStats {
@@ -3164,10 +3291,15 @@ mod tests {
     #[test]
     fn progress_in_bar_toggle_moves_the_segment_out_of_the_footer() {
         let st = Status {
-            state: WorkerState::Generating,
-            generated: 42,
-            gen_tps: 9.5,
-            elapsed_secs: 62.0,
+            phase: WorkerPhase::Generating {
+                generated: 42,
+                tps: 9.5,
+                label: 0,
+                elapsed_secs: 62.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ctx_used: 1500,
             ctx_size: 8000,
             ..Status::default()
@@ -3197,8 +3329,15 @@ mod tests {
     #[test]
     fn the_footer_flags_a_detected_loop_in_and_out_of_the_bar() {
         let st = Status {
-            state: WorkerState::Generating,
-            looping: true,
+            phase: WorkerPhase::Generating {
+                generated: 0,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: true,
+            },
             ..Status::default()
         };
         for in_bar in [true, false] {
@@ -3210,22 +3349,23 @@ mod tests {
         }
         let calm = build_status_text(
             &Status {
-                state: WorkerState::Generating,
+                phase: WorkerPhase::Generating {
+                    generated: 0,
+                    tps: 0.0,
+                    label: 0,
+                    elapsed_secs: 0.0,
+                    thinking: false,
+                    greedy_sampling: false,
+                    looping: false,
+                },
                 ..Status::default()
             },
             false,
             true,
         );
         assert!(!calm.contains(LOOP_MARK), "{calm}");
-        // Idle never shows it, whatever the flag says.
-        let idle = build_status_text(
-            &Status {
-                looping: true,
-                ..Status::default()
-            },
-            false,
-            true,
-        );
+        // Idle never shows it (and cannot carry a looping flag).
+        let idle = build_status_text(&Status::default(), false, true);
         assert!(!idle.contains(LOOP_MARK), "{idle}");
     }
 
@@ -3247,10 +3387,15 @@ mod tests {
     #[test]
     fn generating_status_line() {
         let st = Status {
-            state: WorkerState::Generating,
-            generated: 42,
-            gen_tps: 9.5,
-            elapsed_secs: 62.0,
+            phase: WorkerPhase::Generating {
+                generated: 42,
+                tps: 9.5,
+                label: 0,
+                elapsed_secs: 62.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ctx_used: 1500,
             ctx_size: 8000,
             ..Status::default()
@@ -3264,11 +3409,14 @@ mod tests {
     #[test]
     fn prefill_status_line() {
         let st = Status {
-            state: WorkerState::Prefill,
-            prefill_done: 500,
-            prefill_total: 2000,
-            prefill_tps: 120.0,
-            elapsed_secs: 5.0,
+            phase: WorkerPhase::Prefill {
+                done: 500,
+                total: 2000,
+                tps: 120.0,
+                label: 0,
+                elapsed_secs: 5.0,
+                looping: false,
+            },
             ctx_used: 1500,
             ctx_size: 8000,
             ..Status::default()
@@ -3302,15 +3450,36 @@ mod tests {
     #[test]
     fn memory_pass_shows_the_mark_and_no_progress_line() {
         let _lock = quiet_footer();
-        for state in [WorkerState::Prefill, WorkerState::Generating] {
+        for (phase, expect) in [
+            (
+                WorkerPhase::Prefill {
+                    done: 3300,
+                    total: 4000,
+                    tps: 0.0,
+                    label: 0,
+                    elapsed_secs: 0.0,
+                    looping: false,
+                },
+                "↑ 3.3k/4k tokens · 0.0 t/s",
+            ),
+            (
+                WorkerPhase::Generating {
+                    generated: 12,
+                    tps: 0.0,
+                    label: 0,
+                    elapsed_secs: 0.0,
+                    thinking: false,
+                    greedy_sampling: false,
+                    looping: false,
+                },
+                "↓ 12 tokens · 0.0 t/s",
+            ),
+        ] {
             let st = Status {
-                state,
+                phase,
                 ctx_used: 1000,
                 ctx_size: 8000,
-                prefill_total: 4000,
-                prefill_done: 3300,
-                generated: 12,
-                memory_pass: true,
+                memory_pass: std::num::NonZeroUsize::new(1),
                 ..Status::default()
             };
             assert_eq!(
@@ -3327,19 +3496,21 @@ mod tests {
             assert_eq!(perf_segment(&st), None, "no figures without the flag");
             set_show_memory_stats(true);
             let perf = perf_segment(&st).expect("figures on the rule, on request");
-            let expect = match state {
-                WorkerState::Prefill => "↑ 3.3k/4k tokens · 0.0 t/s",
-                _ => "↓ 12 tokens · 0.0 t/s",
-            };
             assert_eq!(perf, expect);
             set_show_memory_stats(false);
         }
         // A backlog: one mark per queued span, the running one included.
         let backlog = Status {
-            state: WorkerState::Generating,
-            generated: 12,
-            memory_pass: true,
-            memory_queue: 3,
+            phase: WorkerPhase::Generating {
+                generated: 12,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
+            memory_pass: std::num::NonZeroUsize::new(3),
             ..Status::default()
         };
         let line = build_status_text(&backlog, false, true);
@@ -3348,8 +3519,15 @@ mod tests {
             "{line}"
         );
         let plain = Status {
-            state: WorkerState::Generating,
-            generated: 12,
+            phase: WorkerPhase::Generating {
+                generated: 12,
+                tps: 0.0,
+                label: 0,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
             ..Status::default()
         };
         assert!(
@@ -3381,53 +3559,57 @@ mod tests {
     fn verb_phase_follows_the_live_state() {
         clear_tool_activity();
         // 1 is coprime-ish with FUN_ODDS: any seed not divisible by it works.
-        let base = Status {
-            prefill_label: 1,
-            ..Status::default()
-        };
         assert_eq!(
             verb_phase(&Status {
-                state: WorkerState::Prefill,
-                ..base.clone()
+                phase: WorkerPhase::Prefill {
+                    done: 0,
+                    total: 0,
+                    tps: 0.0,
+                    label: 1,
+                    elapsed_secs: 0.0,
+                    looping: false,
+                },
+                ..Status::default()
             }),
             VerbPhase::Prefill
         );
-        assert_eq!(
-            verb_phase(&Status {
-                state: WorkerState::Generating,
+        let gen_thinking = Status {
+            phase: WorkerPhase::Generating {
+                generated: 0,
+                tps: 0.0,
+                label: 1,
+                elapsed_secs: 0.0,
                 thinking: true,
-                ..base.clone()
-            }),
-            VerbPhase::Thinking
-        );
-        assert_eq!(
-            verb_phase(&Status {
-                state: WorkerState::Generating,
-                ..base.clone()
-            }),
-            VerbPhase::Generating
-        );
+                greedy_sampling: false,
+                looping: false,
+            },
+            ..Status::default()
+        };
+        let gen_plain = Status {
+            phase: WorkerPhase::Generating {
+                generated: 0,
+                tps: 0.0,
+                label: 1,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
+            ..Status::default()
+        };
+        assert_eq!(verb_phase(&gen_thinking), VerbPhase::Thinking);
+        assert_eq!(verb_phase(&gen_plain), VerbPhase::Generating);
         {
             let _running = ToolActivity::begin("🔧 bash".to_owned());
             assert_eq!(
-                verb_phase(&Status {
-                    state: WorkerState::Generating,
-                    thinking: true,
-                    ..base.clone()
-                }),
+                verb_phase(&gen_thinking),
                 VerbPhase::Tool,
                 "a live tool dispatch outranks the last published sampling state"
             );
         }
         // Dropped: the linger window keeps the *label* up, but not the phase.
         assert!(tool_activity().is_some());
-        assert_eq!(
-            verb_phase(&Status {
-                state: WorkerState::Generating,
-                ..base
-            }),
-            VerbPhase::Generating
-        );
+        assert_eq!(verb_phase(&gen_plain), VerbPhase::Generating);
         clear_tool_activity();
     }
 
@@ -3435,8 +3617,14 @@ mod tests {
     fn fun_verbs_win_regardless_of_phase() {
         clear_tool_activity();
         let st = Status {
-            state: WorkerState::Prefill,
-            prefill_label: 4 * FUN_ODDS,
+            phase: WorkerPhase::Prefill {
+                done: 0,
+                total: 0,
+                tps: 0.0,
+                label: 4 * FUN_ODDS,
+                elapsed_secs: 0.0,
+                looping: false,
+            },
             ..Status::default()
         };
         assert_eq!(verb_phase(&st), VerbPhase::Fun);
@@ -3455,8 +3643,14 @@ mod tests {
                 #[allow(clippy::cast_possible_truncation)]
                 let k = k as u32;
                 let st = Status {
-                    state: WorkerState::Prefill,
-                    prefill_label: k * FUN_ODDS,
+                    phase: WorkerPhase::Prefill {
+                        done: 0,
+                        total: 0,
+                        tps: 0.0,
+                        label: k * FUN_ODDS,
+                        elapsed_secs: 0.0,
+                        looping: false,
+                    },
                     ..Status::default()
                 };
                 assert_eq!(verb_phase(&st), VerbPhase::Fun);
@@ -3496,14 +3690,28 @@ mod tests {
         clear_tool_activity();
         let seed = 7;
         let thinking = Status {
-            state: WorkerState::Generating,
-            thinking: true,
-            prefill_label: seed,
+            phase: WorkerPhase::Generating {
+                generated: 0,
+                tps: 0.0,
+                label: seed,
+                elapsed_secs: 0.0,
+                thinking: true,
+                greedy_sampling: false,
+                looping: false,
+            },
             ..Status::default()
         };
         let generating = Status {
-            thinking: false,
-            ..thinking.clone()
+            phase: WorkerPhase::Generating {
+                generated: 0,
+                tps: 0.0,
+                label: seed,
+                elapsed_secs: 0.0,
+                thinking: false,
+                greedy_sampling: false,
+                looping: false,
+            },
+            ..Status::default()
         };
         assert_eq!(
             prefill_label(&thinking),
@@ -3785,14 +3993,17 @@ mod tests {
             (ThinkMode::Medium, "med"),
             (ThinkMode::Max, "max"),
         ] {
-            for state in [
-                WorkerState::Idle,
-                WorkerState::Saving,
-                WorkerState::Stopped,
-                WorkerState::Compacting,
+            for phase in [
+                WorkerPhase::Idle,
+                WorkerPhase::Saving,
+                WorkerPhase::Stopped,
+                WorkerPhase::Compacting {
+                    generated: 0,
+                    tps: 0.0,
+                },
             ] {
                 let st = Status {
-                    state,
+                    phase: phase.clone(),
                     ctx_used: 30,
                     ctx_size: 1000,
                     think: level,
@@ -3801,7 +4012,7 @@ mod tests {
                 let line = build_status_text(&st, false, true);
                 assert!(
                     line.contains(&format!("{THINK_MARK} {name} | ctx 3%")),
-                    "{level:?}/{state:?}: {line}"
+                    "{level:?}/{phase:?}: {line}"
                 );
             }
         }
