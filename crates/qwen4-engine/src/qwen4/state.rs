@@ -70,6 +70,23 @@ impl KvF16 {
         self.block_k.truncate(n / 4 * IDX_DIM);
     }
 
+    /// Zero-pads (or truncates) the cache so it holds exactly `n` positions,
+    /// matching Metal's zero-initialized `LayerCache` when MTP starts at
+    /// `idx > mtp_kv.len()` after a prompt prefill.
+    pub fn zero_pad_to(&mut self, n: usize, kv_dim: usize) {
+        if n < self.len() {
+            self.truncate(n);
+            return;
+        }
+        if n == self.len() {
+            return;
+        }
+        self.k.resize(n * kv_dim, 0);
+        self.v.resize(n * kv_dim, 0);
+        self.idx_k.resize(n * IDX_DIM, 0.0);
+        self.block_k.resize((n / 4) * IDX_DIM, 0);
+    }
+
     /// K of position `t`, KV head `kvh`, widened: `out.len()` values from
     /// `t * row + kvh * out.len()`.
     ///
@@ -103,6 +120,8 @@ fn widen(src: &[u16], start: usize, out: &mut [f32]) {
 pub struct State {
     pub gdn: Vec<GdnState>,
     pub kv: Vec<KvF16>,
+    pub mtp_kv: Option<KvF16>,
+    pub mtp_pos: usize,
     pub ple: PleState,
     pub pos3: Vec<[u32; 3]>,
     pub mrope_delta: i32,
@@ -128,6 +147,8 @@ impl State {
                 })
                 .collect(),
             kv: vec![KvF16::default(); n],
+            mtp_kv: (cfg.n_nextn > 0).then(KvF16::default),
+            mtp_pos: 0,
             ple: PleState::new(cfg),
             pos3: Vec::new(),
             mrope_delta: 0,
@@ -176,6 +197,10 @@ impl State {
         for kv in &mut self.kv {
             kv.truncate(r.depth);
         }
+        if let Some(mkv) = &mut self.mtp_kv {
+            mkv.truncate(r.depth);
+        }
+        self.mtp_pos = self.mtp_pos.min(r.depth);
         self.pos3.truncate(r.depth);
     }
 }

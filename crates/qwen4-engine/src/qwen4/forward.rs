@@ -239,7 +239,26 @@ impl<'m> Forward<'m> {
         streams: Option<&mut [f32]>,
         hooks: &mut dyn Hooks,
     ) -> Result<()> {
-        self.run(st, token, logits, streams, hooks)
+        self.run(st, token, logits, streams, None, hooks)
+    }
+
+    /// [`Self::token`] that also writes the post-trunk, pre-output-mixer
+    /// residual stream (`hc_dim` values) into `r_pre` for MTP drafting.
+    ///
+    /// # Errors
+    /// As [`Self::token`].
+    ///
+    /// # Panics
+    /// As [`Self::token`].
+    pub fn token_with_stream(
+        &self,
+        st: &mut RefState,
+        token: u32,
+        logits: Option<&mut [f32]>,
+        r_pre: Option<&mut [f32]>,
+        hooks: &mut dyn Hooks,
+    ) -> Result<()> {
+        self.run(st, token, logits, None, r_pre, hooks)
     }
 
     /// [`Self::token`] over a session [`State`]: the identical layer loop,
@@ -258,7 +277,27 @@ impl<'m> Forward<'m> {
         logits: Option<&mut [f32]>,
         hooks: &mut dyn Hooks,
     ) -> Result<()> {
-        self.run(st, token, logits, None, hooks)
+        self.run(st, token, logits, None, None, hooks)
+    }
+
+    /// [`Self::token_session`] that also writes the post-trunk,
+    /// pre-output-mixer residual stream (`hc_dim` values) into `r_pre` for
+    /// MTP drafting.
+    ///
+    /// # Errors
+    /// As [`Self::token`].
+    ///
+    /// # Panics
+    /// As [`Self::token`].
+    pub fn token_session_with_stream(
+        &self,
+        st: &mut State,
+        token: u32,
+        logits: Option<&mut [f32]>,
+        r_pre: Option<&mut [f32]>,
+        hooks: &mut dyn Hooks,
+    ) -> Result<()> {
+        self.run(st, token, logits, None, r_pre, hooks)
     }
 
     /// A diagnostic sibling of [`Self::token_session`]: no logits, and
@@ -276,7 +315,7 @@ impl<'m> Forward<'m> {
         token: u32,
         streams: &mut [f32],
     ) -> Result<()> {
-        self.run(st, token, None, Some(streams), &mut NoHooks)
+        self.run(st, token, None, Some(streams), None, &mut NoHooks)
     }
 
     /// The layer loop shared by the reference and the session.
@@ -286,6 +325,7 @@ impl<'m> Forward<'m> {
         token: u32,
         logits: Option<&mut [f32]>,
         mut streams: Option<&mut [f32]>,
+        r_pre: Option<&mut [f32]>,
         hooks: &mut dyn Hooks,
     ) -> Result<()> {
         let (m, pool) = (self.model, self.pool);
@@ -333,6 +373,9 @@ impl<'m> Forward<'m> {
             if let Some(s) = streams.as_deref_mut() {
                 s[il * hc_dim..(il + 1) * hc_dim].copy_from_slice(&res);
             }
+        }
+        if let Some(r_out) = r_pre {
+            r_out[..hc_dim].copy_from_slice(&res);
         }
         if let Some(logits) = logits {
             hc::mix(m, pool, m.output_hc(), &res, &mut mixed, None)?;
