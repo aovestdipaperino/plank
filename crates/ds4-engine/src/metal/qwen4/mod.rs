@@ -6,21 +6,42 @@
 //! [`Context`](super::Context) and library as the V4.1 code. The 89 Qwen4
 //! kernels are vendored unchanged in `metal/qwen4.metal`.
 //!
-//! Milestone 4a implements the complete single-batch Metal decode stack:
-//! the bench harness and bandwidth probe ([`probe`], [`profile`]); resident
-//! weights with all 256 experts ([`weights`]) and dense matvecs ([`dense`]);
-//! hyper-connection mix/combine ([`hc`]) and PLE ([`ple`]); Gated `DeltaNet`
-//! ([`gdn`]); gated GQA attention with the QSA block indexer ([`attn`],
-//! [`cache`]); `MoE` and GPU argmax ([`moe`]); the one-batch decode graph
-//! ([`graph`]); and [`stepper::MetalStepper`] so M3's session runs on the GPU.
+//! Milestone 4 (4a + 4b) implements the complete Metal decode and batched
+//! prefill stack for Qwen4 on Apple Silicon:
+//! - Bench harness, bandwidth probe and `PLANK_QWEN4_TIMING` stage profiler
+//!   ([`probe`], [`profile`]);
+//! - Resident weights with all 256 experts ([`weights`], `19.54 GiB` Q4K /
+//!   `34.54 GiB` `Q8_0`) and dense projections across all `T` thresholds
+//!   ([`dense`], including Metal 4 `TensorOps` `_nax` / MPP direct-RHS kernels);
+//! - Hyper-connection mix/combine and optional `hc_combine_norm` decode fusion
+//!   ([`hc`]), plus PLE ([`ple`]);
+//! - Gated `DeltaNet` decode and prefill scan ([`gdn`]);
+//! - Gated GQA attention with the QSA block indexer, `idx_score_mm_nax` and
+//!   `attn_mm_nax` ([`attn`], [`cache`]);
+//! - `MoE` (slot, per-row, and tiled token-list `moe_mm_{mid,down}` with NAX
+//!   for `Q4_K`) and GPU argmax ([`moe`]);
+//! - Batched graph with `DEFAULT_PREFILL_CHUNK = 2048`, `PLANK_QWEN4_DECODE_FUSIONS`
+//!   (default off on M5) and `PLANK_QWEN4_FLUSH_LAYER` (default 2 decode / 8
+//!   prefill) ([`graph`]);
+//! - [`stepper::MetalStepper`] so M3's session runs on the GPU with GPU-blit
+//!   checkpoints and cross-backend snapshots.
+//!
+//! Measured M4 gates on Apple M5 Max (final interleaved C-vs-Rust session,
+//! median of 5 runs, `Session<MetalStepper>`, `~552 GB/s` blit probe):
+//! - Q4K `prefill 2048`: `2898.20 tok/s` (`100.2%` of C `2892.10`)
+//! - Q4K `prefill 8192`: `2838.95 tok/s` (`95.6%` of C `2970.76`)
+//! - Q4K `decode 2K`: `91.88 tok/s` (`99.6%` of C `92.29`, `60.0%` of `153.2` ceiling)
+//! - Q4K `decode 32K`: `87.65 tok/s` (`103.8%` of C `84.44`, `60.1%` of `146.0` ceiling)
+//! - Q8 `decode 2K`: `88.61 tok/s` (`99.9%` of C `88.69`, `66.0%` of `134.2` ceiling)
 //!
 //! Steering (milestone 8) is not implemented, but the shape it needs is
-//! kept: the graph's per-layer loop will have one named point after the
-//! token mixer writes `blk` (attention or GDN output, before the hc
-//! combine) and one after the `MoE` reduce writes `R` (the C's
-//! `qwen4_graph_apply_steering_attn`/`_ffn`, ds4.c ~59995 and ~60024),
-//! where a per-layer vector add is inserted; and the steering variant is
-//! meant to enter the session's KV key and snapshot signature beside the
+//! kept: the graph's per-layer loop has one named point after the token mixer
+//! writes `blk` (attention or GDN output, before `hc::combine` or
+//! `hc::combine_norm_mix`) and one after `moe::step_with_r` writes the active
+//! residual stream `cur_r` (`s.r`, or `s.hc_u` when `hc_combine_norm`
+//! ping-pongs; `qwen4_graph_apply_steering_attn`/`_ffn`, `ds4.c` ~59995 and
+//! ~60024), where a per-layer vector add is inserted; and the steering variant
+//! is meant to enter the session's KV key and snapshot signature beside the
 //! model identity.
 
 pub mod args;

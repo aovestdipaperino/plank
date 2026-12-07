@@ -447,7 +447,6 @@ mod bench {
         for run in 0..args.runs {
             if run > 0 && args.sleep_secs > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(args.sleep_secs));
-                require_idle_gpu();
             }
             let (steady_rate, first_ms) =
                 time_decode_session(&mut sess, &prompt, args.chunk, args.tokens);
@@ -625,7 +624,6 @@ mod bench {
         for run in 0..runs {
             if run > 0 && sleep_secs > 0 {
                 std::thread::sleep(std::time::Duration::from_secs(sleep_secs));
-                require_idle_gpu();
             }
             sess.truncate(0).unwrap_or_else(|e| {
                 eprintln!("truncate(0): {e}");

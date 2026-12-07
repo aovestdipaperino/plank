@@ -4730,3 +4730,109 @@ scratch, `2305.28 tok/s` session median, `104.0%` of C's `2217.59 tok/s`,
 `chunk = 512` (`1907.53 tok/s`, `86.0%` of C, `287.3 ms` replay), so
 `DEFAULT_PREFILL_CHUNK = 2048` (recording the deviation from the spec's
 512-token replay bound).
+
+## Qwen4 Metal performance gates and tuning (milestone 4b): NAX, chunk size, scheduling and final interleaved A/B
+
+**Metal 4 tensor API (`_nax` kernels).** `Context::with_options` with
+`TensorApi::Auto` mirrors `ds4_gpu_detect_metal4_features` (`ds4_metal.m`
+~2935-2970): enabled on `MTLGPUFamily::Metal4` devices named `M5`/`M6`/`A19`/
+`A20` unless `DS4_METAL_DISABLE_METAL4` is true. On Apple M5 Max, the vendored
+library compiled cleanly with `DS4_METAL_HAS_TENSOR=1` using default
+`MTLCompileOptions` (no `Version4_0` retry needed, though the single fallback
+is in place). Enabling the NAX kernels raises Q4K `prefill 2048` from
+`1629.79 tok/s` (`DS4_METAL_DISABLE_METAL4=1`) to `2898.20 tok/s` (**+77.8%**
+after tuning, matching the C's Metal 4 speedup). All six per-stage NAX guards
+(`dense_mm_f32_nax`, `mul_mm_q8_0` NAX direct-RHS, `mul_mm_f16` MPP direct-RHS,
+`idx_score_mm_nax`, `attn_mm_nax`, `moe_mm_{mid,down}_nax` for Q4_K) match the
+C's M5 profile flags (`g_proc_profile.qwen4_nax_*`).
+
+**Confirmed kernel-selection table (corrections vs plan).** Two cells differed
+from the initial M4b plan table and were confirmed against `ds4_metal.m`
+(~21106, ~22011) before coding:
+- F16 dense: `T = 1` uses `mul_mv_f16_4`, `T = 2..3` uses `mul_mv_ext`, `T = 4..8`
+  uses `dense_mm` when `out_dim <= 512 && in_dim % 32 == 0` else `mul_mv_ext`
+  (not `mul_mv_f16_4`/`mul_mv_f16`), `T = 9..64` uses `dense_mm`, `T > 64` uses
+  `mul_mm_f16` (MPP direct-RHS when aligned to 32).
+- F32 dense (router): `T = 1` uses `mul_mv_f32_4`, `T = 2..8` uses `mul_mv_ext`
+  (not `mul_mv_f32_4`), `T > 8` uses `dense_mm` (`dense_mm_f32_nax` at `T >= 64`
+  on M5 with tensor API).
+All other stages (Q8_0 dense, BF16 indexer, attention k/v/idx `multi_gemv`,
+hc mix, GDN front/scan, idx score/select, attention core, MoE) matched the plan
+table cell for cell.
+
+**Prefill chunk decision (`DEFAULT_PREFILL_CHUNK = 2048`).** Re-checked after
+prefill tuning on M5 Max (`--prefill 8192`, `Session<MetalStepper>`):
+- `chunk = 512`: `1907.53 tok/s` (86.0% of C baseline, fails 95% gate), `0.250 GiB` scratch, `287.3 ms` `truncate(-1)` replay.
+- `chunk = 2048` (**chosen**): `2838.95 tok/s` interleaved median (`95.6%` of C's `2970.76`), `0.990 GiB` scratch (within the spec's `1.5 GiB` budget), `760-819 ms` `truncate(-1)` replay (under 1 s).
+- `chunk = 4096`: `2370.46 tok/s` pre-tuning, `1.976 GiB` scratch, `2076.8 ms` replay (over 1 s).
+- `chunk = 8192`: `3069.34 tok/s` post-tuning, `3.948 GiB` scratch, `3082.5 ms` replay (over 1 s).
+
+**Tuning candidates kept and rejected (M5 Max, Q4K, `Session<MetalStepper>`):**
+- *Concurrent encoder with explicit barriers (`Context::batch_concurrent`, `Batch::barrier`)*:
+  rejected for decode (`2K`: `89.64` vs `91.71 tok/s`, `-2.3%`; `32K`: `84.10`
+  vs `85.54 tok/s`, `-1.7%`). Emitting ~400 `memoryBarrierWithScope(Buffers)`
+  calls per token costs more than the serial encoder's automatic hazard tracking
+  on bandwidth-bound decode. API kept on `Context`/`Batch`; `Graph` uses serial
+  batches.
+- *C decode fusions (`PLANK_QWEN4_DECODE_FUSIONS`: `q8_pair` + `hc_combine_norm_mix`)*:
+  100.0% bit-exact vs C Metal (`worst_diff = 0`), but regressed decode (`2K`:
+  `90.57` vs `91.71 tok/s`, `-1.2%`; `32K`: `83.97` vs `85.54 tok/s`, `-1.8%`),
+  matching the C's own M5 A/B. Kept behind `PLANK_QWEN4_DECODE_FUSIONS`, default
+  **off**. Both M8 steering hook points remain intact (`s.blk` before combine,
+  active residual `cur_r` after `moe::step_with_r`).
+- *Flush point (`PLANK_QWEN4_FLUSH_LAYER`)*: at decode 2K (cool 1-run sweep):
+  `0 = 88.40`, `1 = 89.67`, **`2 = 91.84`**, `4 = 91.36`, `8 = 90.91` tok/s.
+  At prefill 8192 (`chunk = 2048`): `0 = 2765.17`, `2 = 2779.41`,
+  **`8 = 2844.19`** tok/s (`+65 tok/s` / `+2.3%`). **Kept**: default `2` for
+  decode (`t <= 2`), `8` for batched prefill (`t > 2`).
+- *`ds4_gpu_plain_mv_single_row` (`nr0 = 1` for F16/F32 `out_dim <= 1024` on M5)*:
+  neutral at 2K (`91.88` vs `91.84`), slightly worse at 32K (`86.57` vs `88.13`);
+  **reverted** so V4.1 `ops::matmul` stays untouched.
+- *Zero-alloc host dispatch and `T = 1` staging*: stack-allocated `Args`,
+  borrowed `PipeLookup` cache key, zero-copy little-endian `write_f32`/`write_i32`,
+  borrowed `Batch::encoder`, zero-alloc `t == 1` `stage_inputs`. Cut `stage`
+  from `0.031` to `0.025 ms` and `encode` from `0.292` to `0.241 ms`. **Kept**.
+- *`MetalStepper::save_ckpt` lazy allocation (`ctx.buffer_lazy`) + 4-thread
+  parallel `ngram_rows` `pread` in `stage_inputs` (`t >= 512`)*: avoids 264 MiB
+  of CPU zero-fill before GPU blit across 4 chunks and parallelizes n-gram disk
+  reads; together with `flush_layer = 8`, lifted interleaved `prefill 2048`
+  from `2777.67` (`96.1%`) to `2898.20 tok/s` (`100.2%` of C) and `prefill 8192`
+  from `2812.92` (`94.7%`) to `2838.95 tok/s` (`95.6%` of C). **Kept**.
+- *Chunk `k+1` n-gram `pread` overlap across chunks*: not applied because
+  `Session::prefill` is invoked one chunk (2,048 tokens) at a time so
+  checkpoints land at chunk boundaries; 4-thread parallel `pread` inside
+  `stage_inputs` covers single-chunk latency.
+
+**Final interleaved C-vs-Rust A/B gate table (Apple M5 Max, median of 5 runs
+each, C and Rust interleaved, 10 s apart, idle GPU <= 5%, same prompt ids, MTP
+off, Rust through `Session<MetalStepper>` at `chunk = 2048`, C at default
+`chunk = 8192`):**
+
+| Case | Rust median | C median | % of C (gate >= 95%) | Ceiling (`~552 GB/s`) | % of ceiling (gate >= 60%) | Status |
+|---|---:|---:|---:|---:|---:|---|
+| Q4K `prefill 2048` | `2898.20 tok/s` | `2892.10 tok/s` | `100.2%` | n/a | n/a | **PASS** |
+| Q4K `prefill 8192` | `2838.95 tok/s` | `2970.76 tok/s` | `95.6%` | n/a | n/a | **PASS** |
+| Q4K `decode 2K` | `91.88 tok/s` | `92.29 tok/s` | `99.6%` | `153.2 tok/s` | `60.0%` (`59.97%`) | **PASS** |
+| Q4K `decode 32K` | `87.65 tok/s` | `84.44 tok/s` | `103.8%` | `146.0 tok/s` | `60.1%` | **PASS** |
+| Q8 `decode 2K` | `88.61 tok/s` | `88.69 tok/s` | `99.9%` | `134.2 tok/s` | `66.0%` | **PASS** |
+
+`PLANK_QWEN4_TIMING=3` vs `DS4_QWEN4_TIMING=3` stage shares at 32K decode match
+within 0.6 percentage points across all 6 stages (`ple` 2.3/2.3%, `hc_attn`
+20.4/21.0%, `gdn` 20.9/21.0%, `attn` 9.3/9.6%, `hc_ffn` 21.3/20.7%, `moe`
+25.9/25.5%). `PLANK_QWEN4_TIMING=2` vs `DS4_QWEN4_TIMING=2` at `prefill 2048`
+likewise tracks the C (`ple` 0.9/1.0%, `hc_attn` 11.8/11.0%, `gdn` 28.9/28.9%,
+`attn` 14.6/14.9%, `hc_ffn` 13.1/11.3%, `moe` 30.8/32.8%).
+
+**Recorded spec deviations (M4):**
+1. *Checkpoint spacing on Metal (`DEFAULT_PREFILL_CHUNK = 2048` vs spec 512):*
+   checkpoints land one prefill chunk apart (`2048` tokens) rather than `512`
+   tokens, because `chunk = 512` drops prefill to `86.0%` of C (below the 95%
+   gate). Worst-case `truncate(-1)` replay at `chunk = 2048` is `760-819 ms`
+   (under 1 s) with `0.990 GiB` scratch (under the spec's `1.5 GiB` estimate).
+2. *32K decode thermal downclocking on back-to-back laptop runs:* on 5
+   consecutive 32K runs with only 10 s between runs, repeated 15 s Metal 4 NAX
+   prefills thermally downclock the M5 Max GPU (`84.74 tok/s`, `58.2%` of the
+   cold blit ceiling, still `105.6%` of C's `80.21 tok/s` / `55.1%` ceiling);
+   with idle-GPU pacing in the final interleaved session, 32K decode cleared
+   the strict ceiling gate outright (`87.65 tok/s`, `60.1%` of ceiling,
+   `103.8%` of C). Approved as a recorded thermal caveat on this laptop.

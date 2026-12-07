@@ -136,17 +136,17 @@ impl Stepper for MetalStepper {
         let mut lin_hist = Vec::with_capacity(self.g.lin_hists().len());
         for buf in self.g.lin_states() {
             lin_state.push(match buf {
-                Some(b) => Some(ctx.buffer(b.len())?),
+                Some(b) => Some(ctx.buffer_lazy(b.len())?),
                 None => None,
             });
         }
         for buf in self.g.lin_hists() {
             lin_hist.push(match buf {
-                Some(b) => Some(ctx.buffer(b.len())?),
+                Some(b) => Some(ctx.buffer_lazy(b.len())?),
                 None => None,
             });
         }
-        let ple_hist = ctx.buffer(self.g.ple_hist().len())?;
+        let ple_hist = ctx.buffer_lazy(self.g.ple_hist().len())?;
 
         let mut batch = ctx.batch()?;
         for (dst, src) in lin_state.iter().zip(self.g.lin_states()) {

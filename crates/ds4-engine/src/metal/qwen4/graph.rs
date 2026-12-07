@@ -46,8 +46,9 @@ pub fn decode_fusions_enabled() -> bool {
     })
 }
 
-/// Optional flush-layer override (`PLANK_QWEN4_FLUSH_LAYER`, default 2 as the C).
-fn default_flush_layer(n_layers: usize) -> usize {
+/// Optional flush-layer override (`PLANK_QWEN4_FLUSH_LAYER`). Defaults to 2
+/// for decode (`t <= 2`, matching the C) and 8 for batched prefill (`t > 2`).
+fn default_flush_layer(n_layers: usize, t: usize) -> usize {
     static FLUSH: OnceLock<Option<usize>> = OnceLock::new();
     let cfg = *FLUSH.get_or_init(|| {
         std::env::var("PLANK_QWEN4_FLUSH_LAYER")
@@ -56,6 +57,7 @@ fn default_flush_layer(n_layers: usize) -> usize {
     });
     match cfg {
         Some(v) => v.min(n_layers),
+        None if t > 2 && n_layers > 8 => 8,
         None if n_layers > 2 => 2,
         None => 0,
     }
@@ -262,24 +264,67 @@ impl Graph {
         }
         self.s.r.write_f32(0, &r_host);
         self.pos3.write_i32(self.pos * 4, &pos3_host);
+        self.stage_ple_rows(toks, heads)
+    }
 
+    fn stage_ple_rows(&mut self, toks: &[u32], heads: usize) -> Result<()> {
+        let t = toks.len();
         let mut ple_host = vec![0.0f32; t * N_EMBD];
-        let mut ids = vec![0u32; 256 * heads];
-        for (i, &tok) in toks.iter().enumerate() {
-            let slot = i % 256;
-            cpu_ple::step_rows(
-                &self.ple_hash,
-                tok,
-                &mut self.ple_prev,
-                &mut ids[slot * heads..(slot + 1) * heads],
-            );
-            if slot == 255 || i + 1 == t {
-                let start = (i / 256) * 256;
-                let count = i - start + 1;
-                self.m.ngram_rows(
-                    &ids[..count * heads],
-                    &mut ple_host[start * N_EMBD..(start + count) * N_EMBD],
-                )?;
+        if t >= 512 {
+            let mut all_ids = vec![0u32; t * heads];
+            for (i, &tok) in toks.iter().enumerate() {
+                cpu_ple::step_rows(
+                    &self.ple_hash,
+                    tok,
+                    &mut self.ple_prev,
+                    &mut all_ids[i * heads..(i + 1) * heads],
+                );
+            }
+            let n_threads = 4usize.min(t / 256).max(1);
+            let chunk_toks = t.div_ceil(n_threads);
+            let m = &*self.m;
+            std::thread::scope(|scope| -> Result<()> {
+                let mut handles = Vec::with_capacity(n_threads);
+                for (ti, out_chunk) in ple_host.chunks_mut(chunk_toks * N_EMBD).enumerate() {
+                    let start = ti * chunk_toks;
+                    let count = out_chunk.len() / N_EMBD;
+                    let ids_slice = &all_ids[start * heads..(start + count) * heads];
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        for off in (0..count).step_by(256) {
+                            let n = (count - off).min(256);
+                            m.ngram_rows(
+                                &ids_slice[off * heads..(off + n) * heads],
+                                &mut out_chunk[off * N_EMBD..(off + n) * N_EMBD],
+                            )?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join().map_err(|_| {
+                        Error::Format("qwen4 stage_inputs thread panicked".into())
+                    })??;
+                }
+                Ok(())
+            })?;
+        } else {
+            let mut ids = vec![0u32; 256 * heads];
+            for (i, &tok) in toks.iter().enumerate() {
+                let slot = i % 256;
+                cpu_ple::step_rows(
+                    &self.ple_hash,
+                    tok,
+                    &mut self.ple_prev,
+                    &mut ids[slot * heads..(slot + 1) * heads],
+                );
+                if slot == 255 || i + 1 == t {
+                    let start = (i / 256) * 256;
+                    let count = i - start + 1;
+                    self.m.ngram_rows(
+                        &ids[..count * heads],
+                        &mut ple_host[start * N_EMBD..(start + count) * N_EMBD],
+                    )?;
+                }
             }
         }
         self.s.ple_emb.write_f32(0, &ple_host);
@@ -305,7 +350,7 @@ impl Graph {
         let timing = profile::level();
         let prof_on = (timing == 2 && t > 1) || (timing == 3 && t == 1);
         let flush_layer = if timing < 2 {
-            default_flush_layer(self.w.layers.len())
+            default_flush_layer(self.w.layers.len(), t)
         } else {
             0
         };
@@ -338,10 +383,15 @@ impl Graph {
             profile::add(Stage::Encode, elapsed_ns(t2, t1));
             profile::add(Stage::Gpu, gpu_ns);
             profile::add(Stage::Read, elapsed_ns(t4, t3));
-            self.timing_calls += 1;
-            if self.timing_calls.is_multiple_of(50) {
-                eprintln!("qwen4 forward(T={t}) avg ms: {}", profile::line(50));
+            if prof_on && t > 1 {
+                eprintln!("qwen4 forward(pos={pos0} T={t}) ms: {}", profile::line(1));
                 profile::reset();
+            } else {
+                self.timing_calls += 1;
+                if self.timing_calls.is_multiple_of(50) {
+                    eprintln!("qwen4 forward(T={t}) avg ms: {}", profile::line(50));
+                    profile::reset();
+                }
             }
         }
 
