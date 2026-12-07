@@ -28,13 +28,15 @@ use ds4_engine::qwen4::{
     Config,
     model::Model,
     pool::Pool,
-    session::{CpuStepper, Session, SessionConfig},
+    session::{CpuStepper, Session, SessionConfig, exact_truncation_from_env},
     state::KvF16,
 };
+use ds4_engine::tokenizer::{ChatFormat, Think, Vocab};
 use gemma_engine::Device;
+use gemma_engine::template::{Kind, split_tool_results};
 
-use crate::engine::{EngineError, kv_debug};
-use crate::nativeengine::NativeSession;
+use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
+use crate::nativeengine::{NativeFamily, NativeSession};
 
 /// Display name reported by `Engine::model_name` (`ToolSyntax::for_model_name`
 /// maps names starting with `"Qwen4"` to `ToolSyntax::Qwen` and `.qwn.kv`).
@@ -61,6 +63,55 @@ pub(crate) fn qwen_err(e: &ds4_engine::Error) -> EngineError {
 #[must_use]
 pub fn cpu_forced() -> bool {
     std::env::var("PLANK_QWEN4_CPU").is_ok_and(|v| v.trim() == "1")
+}
+
+/// Chat framing selected by `PLANK_QWEN4_CHAT_FORMAT` (`"template"` ->
+/// [`ChatFormat::Template`], anything else or unset -> [`ChatFormat::C`]).
+#[must_use]
+pub fn chat_format_from_env() -> ChatFormat {
+    match std::env::var("PLANK_QWEN4_CHAT_FORMAT") {
+        Ok(v) if v.trim().eq_ignore_ascii_case("template") => ChatFormat::Template,
+        _ => ChatFormat::C,
+    }
+}
+
+/// Maps plank's [`ThinkMode`] to `ds4_engine`'s [`Think`].
+#[must_use]
+pub const fn think_of(mode: ThinkMode) -> Think {
+    match mode {
+        ThinkMode::Off => Think::None,
+        ThinkMode::Low => Think::Low,
+        ThinkMode::Medium => Think::Medium,
+        ThinkMode::Max => Think::Max,
+        ThinkMode::Level(n) => Think::Level(n),
+    }
+}
+
+fn sampling_top_k(g: &Gguf) -> Option<usize> {
+    g.u32("general.sampling.top_k")
+        .filter(|&k| k > 0)
+        .and_then(|k| usize::try_from(k).ok())
+}
+
+fn to_u32(ids: &[i32]) -> Vec<u32> {
+    ids.iter().map(|&t| u32::try_from(t).unwrap_or(0)).collect()
+}
+
+/// Keeps the `k` largest logits (and any tied with the k-th), setting the rest
+/// to `-inf`. Greedy picks the maximum anyway, so it is left alone, as is a
+/// `k` of 0 or one covering every logit.
+pub(crate) fn filter_logits_k(logits: &mut [f32], k: usize, greedy: bool) {
+    if greedy || k == 0 || k >= logits.len() {
+        return;
+    }
+    let mut sorted = logits.to_vec();
+    let (_, kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
+    let threshold = *kth;
+    for l in logits.iter_mut() {
+        if l.total_cmp(&threshold).is_lt() {
+            *l = f32::NEG_INFINITY;
+        }
+    }
 }
 
 /// Static `YaRN` factor from `DS4_QWEN4_YARN_FACTOR` when finite and `> 1.0`.
@@ -368,6 +419,209 @@ impl NativeSession for Qwen4Session {
     }
 }
 
+/// Qwen4's part of [`crate::nativeengine::NativeEngine`]: its vocabulary,
+/// reasoning level, GGUF `top_k`, prefill chunk size, and chat framing.
+#[derive(Debug)]
+pub struct Qwen4Family {
+    vocab: Vocab,
+    think: ThinkMode,
+    top_k: Option<usize>,
+    prefill_chunk: usize,
+    chat_format: ChatFormat,
+}
+
+/// Per-generation stream state for Qwen4.
+#[derive(Debug, Default)]
+pub struct Qwen4Translator {
+    /// Non-empty on the first streamed token when `generation_prefix` already
+    /// opened `<think>` for the model.
+    pending_think_open: Option<&'static str>,
+}
+
+/// Qwen4 behind [`crate::engine::Engine`]: one model, one live session, and
+/// the token transcript that describes what the session's KV was built from.
+pub type Qwen4Engine = crate::nativeengine::NativeEngine<Qwen4Family>;
+
+impl NativeFamily for Qwen4Family {
+    type Model = Qwen4Model;
+    type Session = Qwen4Session;
+    type Translator = Qwen4Translator;
+    const LABEL: &'static str = "qwen4";
+    const SUPPORTS_CUDA: bool = false;
+
+    fn open(
+        path: &Path,
+        device: &Device,
+        cap: usize,
+    ) -> Result<(Arc<Self::Model>, Self), EngineError> {
+        let g = Gguf::open(path).map_err(|e| qwen_err(&e))?;
+        let chat_format = chat_format_from_env();
+        let vocab = Vocab::from_gguf(&g)
+            .map_err(|e| qwen_err(&e))?
+            .with_chat_format(chat_format);
+        let top_k = sampling_top_k(&g);
+        let model = Qwen4Model::open(path, device, cap)?;
+        let prefill_chunk = model.prefill_chunk();
+        Ok((
+            model,
+            Self {
+                vocab,
+                think: ThinkMode::default(),
+                top_k,
+                prefill_chunk,
+                chat_format,
+            },
+        ))
+    }
+
+    fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
+        probe(path)
+    }
+
+    fn kv_bytes_per_token(_model: &Self::Model) -> usize {
+        KV_BYTES_PER_TOKEN
+    }
+
+    fn context_length(model: &Self::Model) -> usize {
+        model.ctx_cap()
+    }
+
+    fn session(model: &Arc<Self::Model>, ctx: usize) -> Result<Self::Session, EngineError> {
+        Qwen4Model::session(model, ctx)
+    }
+
+    fn truncates_exactly(&self) -> bool {
+        exact_truncation_from_env()
+    }
+
+    fn translator_for(&self, opts: &GenerationOptions) -> Self::Translator {
+        let pending_think_open = if opts.think_mode.thinks() && !opts.continue_reply {
+            Some(match self.chat_format {
+                ChatFormat::C => "<think>\n",
+                ChatFormat::Template => "<think>",
+            })
+        } else {
+            None
+        };
+        Qwen4Translator { pending_think_open }
+    }
+
+    fn think_changed(&mut self, mode: ThinkMode) {
+        self.think = mode;
+    }
+
+    fn model_name(&self) -> String {
+        MODEL_NAME.to_owned()
+    }
+
+    fn bos(&self) -> Option<u32> {
+        None
+    }
+
+    fn render(
+        &self,
+        kind: Kind,
+        text: &str,
+        prev: Option<Kind>,
+        _think: bool,
+        _trusted_len: usize,
+    ) -> Vec<u32> {
+        let mut out = Vec::new();
+        if prev.is_none() {
+            self.vocab.chat_begin(&mut out);
+            self.vocab
+                .append_think_prefix(&mut out, think_of(self.think));
+        }
+        match kind {
+            Kind::System => self.vocab.append_message(&mut out, "system", text),
+            Kind::User => self.vocab.append_message(&mut out, "user", text),
+            Kind::ToolResult => {
+                let results = split_tool_results(text);
+                if results.is_empty() {
+                    self.vocab.append_message(&mut out, "user", text);
+                } else {
+                    for (_name, body) in results {
+                        self.vocab.append_message(&mut out, "tool", &body);
+                    }
+                }
+            }
+            Kind::Assistant => self.vocab.append_message(&mut out, "assistant", text),
+        }
+        to_u32(&out)
+    }
+
+    fn generation_prefix(&self, _last: Option<Kind>, think: bool) -> Vec<u32> {
+        let mode = if think {
+            think_of(self.think)
+        } else {
+            Think::None
+        };
+        let mut out = Vec::new();
+        self.vocab.append_assistant_prefix(&mut out, mode);
+        to_u32(&out)
+    }
+
+    fn closed_think_reply(&self) -> Option<(String, Vec<u32>)> {
+        let mut out = Vec::new();
+        match self.chat_format {
+            ChatFormat::C => {
+                out.extend(self.vocab.tokenize_text("\n\n"));
+                out.push(self.vocab.think_end);
+                out.extend(self.vocab.tokenize_text("\n\n"));
+            }
+            ChatFormat::Template => {
+                out.push(self.vocab.think_end);
+            }
+        }
+        Some(("<think></think>".to_owned(), to_u32(&out)))
+    }
+
+    fn is_stop(&self, id: u32) -> bool {
+        i32::try_from(id).is_ok_and(|t| t == self.vocab.im_end || t == self.vocab.endoftext)
+    }
+
+    fn count_tokens(&self, text: &str) -> usize {
+        self.vocab.tokenize_text(text).len()
+    }
+
+    fn translate(&self, tr: &mut Self::Translator, id: u32, utf8: &mut Utf8Stream) -> String {
+        let mut out = String::new();
+        let id_i32 = i32::try_from(id).unwrap_or(-1);
+        if let Some(prefix) = tr.pending_think_open.take()
+            && id_i32 != self.vocab.think_start
+        {
+            out.push_str(prefix);
+        }
+        let is_control = id_i32 >= 0
+            && (id_i32 == self.vocab.think_start
+                || id_i32 == self.vocab.think_end
+                || id_i32 == self.vocab.tool_call_start
+                || id_i32 == self.vocab.tool_call_end
+                || id_i32 == self.vocab.tool_response_start
+                || id_i32 == self.vocab.tool_response_end);
+        if is_control {
+            out.push_str(&utf8.flush());
+            if let Some(raw) = self.vocab.token_text(id_i32) {
+                out.push_str(&String::from_utf8_lossy(raw));
+            }
+        } else {
+            let bytes = self.vocab.token_bytes(id_i32);
+            out.push_str(&utf8.push(&bytes));
+        }
+        out
+    }
+
+    fn filter_logits(&self, logits: &mut [f32], greedy: bool) {
+        if let Some(k) = self.top_k {
+            filter_logits_k(logits, k, greedy);
+        }
+    }
+
+    fn prefill_chunk(&self, _keys: usize) -> usize {
+        self.prefill_chunk
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,5 +849,214 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synthetic_vocab(fmt: ChatFormat) -> Vocab {
+        let mut toks: Vec<Vec<u8>> = [
+            "<|im_start|>",
+            "<|im_end|>",
+            "<|endoftext|>",
+            "<think>",
+            "</think>",
+            "<tool_call>",
+            "</tool_call>",
+            "<tool_response>",
+            "</tool_response>",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect();
+        for c in (33u8..=126).map(char::from) {
+            toks.push(c.to_string().into_bytes());
+        }
+        toks.push("\u{120}".into()); // space in GPT-2 byte map
+        toks.push("\u{10a}".into()); // newline in GPT-2 byte map
+        Vocab::from_parts(toks, &[], ds4_engine::tokenizer::Family::Qwen4)
+            .unwrap()
+            .with_chat_format(fmt)
+    }
+
+    fn test_family(fmt: ChatFormat, think: ThinkMode, top_k: Option<usize>) -> Qwen4Family {
+        Qwen4Family {
+            vocab: synthetic_vocab(fmt),
+            think,
+            top_k,
+            prefill_chunk: 2048,
+            chat_format: fmt,
+        }
+    }
+
+    fn decode_ids(v: &Vocab, ids: &[u32]) -> String {
+        let mut out = String::new();
+        for &id in ids {
+            let id_i32 = i32::try_from(id).unwrap();
+            let bytes = v.token_bytes(id_i32);
+            out.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        out
+    }
+
+    #[test]
+    fn render_pairs_chat_begin_and_think_prefix_on_first_section() {
+        for fmt in [ChatFormat::C, ChatFormat::Template] {
+            for mode in ThinkMode::ALL {
+                let fam = test_family(fmt, mode, None);
+                let got = fam.render(Kind::System, "sys", None, mode.thinks(), 0);
+                let mut want = Vec::new();
+                fam.vocab.chat_begin(&mut want);
+                fam.vocab.append_think_prefix(&mut want, think_of(mode));
+                fam.vocab.append_message(&mut want, "system", "sys");
+                assert_eq!(got, to_u32(&want), "fmt={fmt:?} mode={mode:?}");
+
+                // Second section must NOT repeat chat_begin or think prefix.
+                let got2 = fam.render(Kind::User, "hi", Some(Kind::System), mode.thinks(), 0);
+                let mut want2 = Vec::new();
+                fam.vocab.append_message(&mut want2, "user", "hi");
+                assert_eq!(
+                    got2,
+                    to_u32(&want2),
+                    "second section fmt={fmt:?} mode={mode:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_result_renders_in_both_formats() {
+        let raw = "<tool_result>Tool result 1 (list):\na.rs\nb.rs\n\
+                   Tool result 2 (read):\nhello\n</tool_result>";
+
+        // ChatFormat::C wraps each tool result in a `<tool_response>` user turn.
+        let fam_c = test_family(ChatFormat::C, ThinkMode::Medium, None);
+        let ids_c = fam_c.render(Kind::ToolResult, raw, Some(Kind::Assistant), true, 0);
+        let text_c = decode_ids(&fam_c.vocab, &ids_c);
+        assert!(
+            text_c.contains(
+                "<|im_start|>user\n<tool_response>\na.rs\nb.rs\n</tool_response><|im_end|>\n"
+            ),
+            "C tool 1: {text_c:?}"
+        );
+        assert!(
+            text_c
+                .contains("<|im_start|>user\n<tool_response>\nhello\n</tool_response><|im_end|>\n"),
+            "C tool 2: {text_c:?}"
+        );
+
+        // ChatFormat::Template emits `<|im_start|>tool\n<body>\n<|im_end|>\n`.
+        let fam_t = test_family(ChatFormat::Template, ThinkMode::Medium, None);
+        let ids_t = fam_t.render(Kind::ToolResult, raw, Some(Kind::Assistant), true, 0);
+        let text_t = decode_ids(&fam_t.vocab, &ids_t);
+        assert!(
+            text_t.contains("<|im_start|>tool\na.rs\nb.rs\n<|im_end|>\n"),
+            "Template tool 1: {text_t:?}"
+        );
+        assert!(
+            text_t.contains("<|im_start|>tool\nhello\n<|im_end|>\n"),
+            "Template tool 2: {text_t:?}"
+        );
+
+        // Non-numbered `<tool_result>` unwraps its body into a single tool turn.
+        let fallback = "<tool_result>Stop hook feedback:\nfix it</tool_result>";
+        let ids_fb = fam_c.render(Kind::ToolResult, fallback, Some(Kind::Assistant), true, 0);
+        let mut want_fb = Vec::new();
+        fam_c
+            .vocab
+            .append_message(&mut want_fb, "tool", "Stop hook feedback:\nfix it");
+        assert_eq!(ids_fb, to_u32(&want_fb));
+    }
+
+    #[test]
+    fn translator_emits_balanced_think_tags_and_tool_calls() {
+        let fam = test_family(ChatFormat::C, ThinkMode::Medium, None);
+        let opts = GenerationOptions {
+            think_mode: ThinkMode::Medium,
+            continue_reply: false,
+            ..GenerationOptions::default()
+        };
+        let mut tr = fam.translator_for(&opts);
+        let mut utf8 = Utf8Stream::default();
+
+        // Build token stream: "plan", </think>, <tool_call>, "\n<function=list>\n<parameter=path>\n.\n</parameter>\n</function>\n", </tool_call>
+        let mut ids: Vec<i32> = fam.vocab.tokenize_text("plan");
+        ids.push(fam.vocab.think_end);
+        ids.push(fam.vocab.tool_call_start);
+        ids.extend(
+            fam.vocab.tokenize_text(
+                "\n<function=list>\n<parameter=path>\n.\n</parameter>\n</function>\n",
+            ),
+        );
+        ids.push(fam.vocab.tool_call_end);
+
+        let mut streamed = String::new();
+        for id in to_u32(&ids) {
+            streamed.push_str(&fam.translate(&mut tr, id, &mut utf8));
+        }
+        streamed.push_str(&utf8.flush());
+
+        assert!(
+            streamed.starts_with("<think>\nplan</think>"),
+            "{streamed:?}"
+        );
+
+        let after_think = streamed.split_once("</think>").unwrap().1;
+        let mut parser = trace_stream::qwen::QwenParser::new();
+        parser.feed(after_think);
+        parser.finish();
+        assert_eq!(parser.error(), None);
+        assert_eq!(parser.calls().len(), 1);
+        assert_eq!(parser.calls()[0].name, "list");
+        assert_eq!(parser.calls()[0].arg_value("path"), Some("."));
+    }
+
+    #[test]
+    fn closed_think_reply_closes_open_prefix() {
+        for fmt in [ChatFormat::C, ChatFormat::Template] {
+            let fam = test_family(fmt, ThinkMode::Medium, None);
+            let (text, close_ids) = fam.closed_think_reply().unwrap();
+            assert_eq!(text, "<think></think>");
+
+            let mut full = fam.generation_prefix(Some(Kind::User), true);
+            full.extend_from_slice(&close_ids);
+            let rendered = decode_ids(&fam.vocab, &full);
+            assert!(rendered.contains("<think>"), "{fmt:?}: {rendered:?}");
+            assert!(rendered.contains("</think>"), "{fmt:?}: {rendered:?}");
+            let open_pos = rendered.find("<think>").unwrap();
+            let close_pos = rendered.find("</think>").unwrap();
+            assert!(open_pos < close_pos, "{fmt:?}: {rendered:?}");
+        }
+    }
+
+    #[test]
+    fn is_stop_recognizes_im_end_and_endoftext() {
+        let fam = test_family(ChatFormat::C, ThinkMode::Medium, None);
+        let im_end = u32::try_from(fam.vocab.im_end).unwrap();
+        let eot = u32::try_from(fam.vocab.endoftext).unwrap();
+        let think_end = u32::try_from(fam.vocab.think_end).unwrap();
+        assert!(fam.is_stop(im_end));
+        assert!(fam.is_stop(eot));
+        assert!(!fam.is_stop(think_end));
+    }
+
+    #[test]
+    fn top_k_filters_only_when_not_greedy() {
+        let fam = test_family(ChatFormat::C, ThinkMode::Medium, Some(2));
+        let orig = [1.0f32, 5.0, 2.0, 4.0, 3.0];
+
+        let mut greedy_logits = orig;
+        fam.filter_logits(&mut greedy_logits, true);
+        assert_eq!(greedy_logits, orig);
+
+        let mut sampled_logits = orig;
+        fam.filter_logits(&mut sampled_logits, false);
+        assert_eq!(
+            sampled_logits,
+            [
+                f32::NEG_INFINITY,
+                5.0,
+                f32::NEG_INFINITY,
+                4.0,
+                f32::NEG_INFINITY
+            ]
+        );
     }
 }
