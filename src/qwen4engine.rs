@@ -12,7 +12,7 @@
 //!
 //! [`NativeEngine`]: crate::nativeengine::NativeEngine
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ds4_engine::gguf::Gguf;
@@ -30,6 +30,7 @@ use ds4_engine::qwen4::{
     pool::Pool,
     session::{CpuStepper, Session, SessionConfig, exact_truncation_from_env},
     state::KvF16,
+    steering::SteeringConfig,
 };
 use ds4_engine::tokenizer::{ChatFormat, Think, Vocab};
 use gemma_engine::Device;
@@ -192,11 +193,27 @@ pub fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
     ))
 }
 
+/// Directional steering parameters passed when opening a Qwen4 model.
+#[derive(Debug, Clone)]
+pub struct SteeringInit {
+    /// Raw `[n_trunk, n_embd]` f32 vector file on disk.
+    pub file: PathBuf,
+    /// Post-mixer attention/GDN steering scale.
+    pub attn_scale: f32,
+    /// Post-FFN/`MoE` residual steering scale.
+    pub ffn_scale: f32,
+    /// When `true` (`--dir-steering-from user`), FFN steering is held at `0.0`
+    /// during Tier 1-3 warm so prompt checkpoints share keys with unsteered runs.
+    pub from_user: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SteeringSpec {
+    config: SteeringConfig,
+    from_user: bool,
+}
+
 /// Shared opened Qwen4 model (CPU or Metal).
-///
-/// M8 steering note: add `steering: Option<Arc<SteeringConfig>>` here and pass
-/// into `CpuStepper` / `Graph` when opening a session, and into the snapshot
-/// signature so steered and unsteered snapshots never mix.
 #[derive(Debug)]
 pub struct Qwen4Model {
     model: Arc<Model>,
@@ -204,6 +221,7 @@ pub struct Qwen4Model {
     ctx_cap: usize,
     yarn_factor: Option<f64>,
     prefill_chunk: usize,
+    steering: Option<SteeringSpec>,
 }
 
 #[derive(Debug)]
@@ -227,11 +245,42 @@ impl Qwen4Model {
     /// When the file is not a valid Qwen4 A3B checkpoint, exceeds RAM budget,
     /// or fails to initialize Metal / load weights.
     pub fn open(path: &Path, device: &Device, cap: usize) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_steering(path, device, cap, None)
+    }
+
+    /// Like [`Self::open`], loading optional directional steering from `steering`.
+    ///
+    /// # Errors
+    /// As [`Self::open`], plus steering vector validation errors.
+    pub fn open_with_steering(
+        path: &Path,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Arc<Self>, EngineError> {
         let model = Arc::new(Model::open(path).map_err(|e| qwen_err(&e))?);
         let resident_bytes: u64 = model.metal_resident().iter().map(|t| t.byte_len()).sum();
         if let Some(msg) = ram_refusal(crate::nativeengine::physical_memory(), resident_bytes) {
             return Err(EngineError::new(msg));
         }
+        let steering_spec = match steering {
+            Some(init) => {
+                let cfg = model.config();
+                let sc = SteeringConfig::from_file(
+                    &init.file,
+                    cfg.n_trunk(),
+                    cfg.n_embd,
+                    init.attn_scale,
+                    init.ffn_scale,
+                )
+                .map_err(|e| qwen_err(&e))?;
+                Some(SteeringSpec {
+                    config: sc,
+                    from_user: init.from_user,
+                })
+            }
+            None => None,
+        };
         let yarn_factor = yarn_factor_from_env();
         let effective = effective_context_length(model.config().native_ctx, yarn_factor);
         let ctx_cap = if cap == 0 {
@@ -249,6 +298,7 @@ impl Qwen4Model {
             ctx_cap,
             yarn_factor,
             prefill_chunk,
+            steering: steering_spec,
         }))
     }
 
@@ -315,17 +365,25 @@ impl Qwen4Model {
     /// When the session or Metal graph buffers cannot be allocated.
     pub fn session(model: &Arc<Self>, ctx: usize) -> Result<Qwen4Session, EngineError> {
         let ctx = ctx.min(model.ctx_cap).max(1);
-        match &model.backend {
+        let cfg = model.model.config();
+        let (n_trunk, n_embd) = (cfg.n_trunk(), cfg.n_embd);
+        let initial_sc = model.steering.as_ref().map(|s| s.config.clone());
+        let steer_from_user = model.steering.as_ref().is_some_and(|s| s.from_user);
+        let steer_loaded = initial_sc.is_some();
+        let target_ffn = initial_sc.as_ref().map_or(0.0, SteeringConfig::ffn_scale);
+
+        let inner = match &model.backend {
             Qwen4Backend::Cpu { pool } => {
                 let stepper = CpuStepper::new(
                     Arc::clone(&model.model),
                     Arc::clone(pool),
                     model.yarn_factor,
                     ctx,
-                );
+                )
+                .with_steering(initial_sc);
                 let session =
                     Session::new(stepper, SessionConfig::new(ctx)).map_err(|e| qwen_err(&e))?;
-                Ok(Qwen4Session::Cpu(Box::new(session)))
+                Qwen4SessionInner::Cpu(Box::new(session))
             }
             #[cfg(target_os = "macos")]
             Qwen4Backend::Metal {
@@ -333,7 +391,7 @@ impl Qwen4Model {
                 weights,
             } => {
                 let cap_tokens = model.prefill_chunk.min(ctx).max(1);
-                let graph = Graph::new_with_yarn(
+                let mut graph = Graph::new_with_yarn(
                     Arc::clone(metal_ctx),
                     Arc::clone(weights),
                     Arc::clone(&model.model),
@@ -342,32 +400,78 @@ impl Qwen4Model {
                     model.yarn_factor,
                 )
                 .map_err(|e| qwen_err(&e))?;
+                if let Some(sc) = &initial_sc {
+                    graph.set_steering(Some(sc)).map_err(|e| qwen_err(&e))?;
+                }
                 let stepper = MetalStepper::new(graph);
                 let mut scfg = SessionConfig::new(ctx);
                 scfg.checkpoint_every = cap_tokens;
                 let session = Session::new(stepper, scfg).map_err(|e| qwen_err(&e))?;
-                Ok(Qwen4Session::Metal(Box::new(session)))
+                Qwen4SessionInner::Metal(Box::new(session))
             }
-        }
+        };
+        Ok(Qwen4Session {
+            inner,
+            n_trunk,
+            n_embd,
+            steer_from_user,
+            steer_held: false,
+            steer_loaded,
+            target_ffn,
+        })
     }
 }
 
-/// Live Qwen4 session behind [`NativeSession`].
 #[derive(Debug)]
-pub enum Qwen4Session {
+enum Qwen4SessionInner {
     Cpu(Box<Session<CpuStepper>>),
     #[cfg(target_os = "macos")]
     Metal(Box<Session<MetalStepper>>),
 }
 
+/// Live Qwen4 session behind [`NativeSession`], carrying directional steering
+/// state (`from_user` warm-hold and live target FFN scale).
+#[derive(Debug)]
+pub struct Qwen4Session {
+    inner: Qwen4SessionInner,
+    n_trunk: usize,
+    n_embd: usize,
+    steer_from_user: bool,
+    steer_held: bool,
+    steer_loaded: bool,
+    target_ffn: f32,
+}
+
 macro_rules! dispatch_session {
     ($self:expr, $s:ident => $body:expr) => {
-        match $self {
-            Self::Cpu($s) => $body,
+        match &$self.inner {
+            Qwen4SessionInner::Cpu($s) => $body,
             #[cfg(target_os = "macos")]
-            Self::Metal($s) => $body,
+            Qwen4SessionInner::Metal($s) => $body,
         }
     };
+}
+
+macro_rules! dispatch_session_mut {
+    ($self:expr, $s:ident => $body:expr) => {
+        match &mut $self.inner {
+            Qwen4SessionInner::Cpu($s) => $body,
+            #[cfg(target_os = "macos")]
+            Qwen4SessionInner::Metal($s) => $body,
+        }
+    };
+}
+
+/// Computes the KV tier fingerprint variant for a Qwen4 session: empty when
+/// `from_user` defers steering past Tier 1-3 warm, else the session's active
+/// steering variant.
+#[must_use]
+pub(crate) fn kv_variant_for(from_user: bool, session_variant: String) -> String {
+    if from_user {
+        String::new()
+    } else {
+        session_variant
+    }
 }
 
 impl NativeSession for Qwen4Session {
@@ -384,7 +488,7 @@ impl NativeSession for Qwen4Session {
     }
 
     fn truncate(&mut self, n: usize) -> usize {
-        let res = dispatch_session!(self, s => s.truncate(n));
+        let res = dispatch_session_mut!(self, s => s.truncate(n));
         match res {
             Ok(len) => len,
             Err(e) => {
@@ -399,15 +503,15 @@ impl NativeSession for Qwen4Session {
         toks: &[u32],
         interrupt: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        dispatch_session!(self, s => s.prefill(toks, interrupt).map_err(|e| qwen_err(&e)))
+        dispatch_session_mut!(self, s => s.prefill(toks, interrupt).map_err(|e| qwen_err(&e)))
     }
 
     fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError> {
-        dispatch_session!(self, s => s.step(tok).map_err(|e| qwen_err(&e)))
+        dispatch_session_mut!(self, s => s.step(tok).map_err(|e| qwen_err(&e)))
     }
 
     fn step_greedy(&mut self, tok: u32) -> Result<Option<u32>, EngineError> {
-        dispatch_session!(self, s => s.step_greedy(tok).map(Some).map_err(|e| qwen_err(&e)))
+        dispatch_session_mut!(self, s => s.step_greedy(tok).map(Some).map_err(|e| qwen_err(&e)))
     }
 
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
@@ -415,7 +519,62 @@ impl NativeSession for Qwen4Session {
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
-        dispatch_session!(self, s => s.restore(bytes).map_err(|e| qwen_err(&e)))
+        dispatch_session_mut!(self, s => s.restore(bytes).map_err(|e| qwen_err(&e)))
+    }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    fn kv_variant(&self) -> String {
+        kv_variant_for(
+            self.steer_from_user,
+            dispatch_session!(self, s => s.steering_variant()),
+        )
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.steer_loaded.then_some(self.target_ffn)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+        SteeringConfig::validate_scale(scale).map_err(|e| qwen_err(&e))?;
+        if !self.steer_loaded {
+            return Err(EngineError::new(
+                "this engine has no directional steering to set",
+            ));
+        }
+        let scale = if scale == 0.0 { 0.0 } else { scale };
+        if !self.steer_held {
+            dispatch_session_mut!(self, s => s.set_steering_ffn(scale).map_err(|e| qwen_err(&e)))?;
+        }
+        self.target_ffn = scale;
+        Ok(())
+    }
+
+    fn set_steering_direction(&mut self, file: &Path, ffn: f32) -> Result<(), EngineError> {
+        let sc = SteeringConfig::from_file(file, self.n_trunk, self.n_embd, 0.0, ffn)
+            .map_err(|e| qwen_err(&e))?;
+        let dirs: Arc<[f32]> = Arc::from(sc.dirs());
+        let digest = sc.digest().to_owned();
+        let ffn = if ffn == 0.0 { 0.0 } else { ffn };
+        let eff = if self.steer_held { 0.0 } else { ffn };
+        dispatch_session_mut!(self, s => s
+            .set_steering_direction(dirs, digest, eff)
+            .map_err(|e| qwen_err(&e)))?;
+        self.steer_loaded = true;
+        self.target_ffn = ffn;
+        Ok(())
+    }
+
+    fn hold_steering(&mut self, hold: bool) {
+        if !self.steer_from_user || !self.steer_loaded || self.steer_held == hold {
+            return;
+        }
+        let eff = if hold { 0.0 } else { self.target_ffn };
+        if dispatch_session_mut!(self, s => s.set_steering_ffn(eff)).is_ok() {
+            self.steer_held = hold;
+        }
     }
 }
 
@@ -442,6 +601,56 @@ pub struct Qwen4Translator {
 /// the token transcript that describes what the session's KV was built from.
 pub type Qwen4Engine = crate::nativeengine::NativeEngine<Qwen4Family>;
 
+impl Qwen4Engine {
+    /// Opens a Qwen4 GGUF with optional directional steering.
+    ///
+    /// # Errors
+    /// As [`NativeEngine::open`](crate::nativeengine::NativeEngine::open), plus
+    /// steering vector validation errors.
+    pub fn open_with_steering(
+        path: &Path,
+        ctx: i32,
+        backend: Option<crate::config::Backend>,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Self, EngineError> {
+        Self::open_with(path, ctx, backend, |p, dev, cap| {
+            Qwen4Family::open_with_steering(p, dev, cap, steering)
+        })
+    }
+}
+
+impl Qwen4Family {
+    /// Opens a Qwen4 model and family state with optional directional steering.
+    ///
+    /// # Errors
+    /// When the GGUF or steering vector fails to load or validate.
+    pub fn open_with_steering(
+        path: &Path,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<(Arc<Qwen4Model>, Self), EngineError> {
+        let g = Gguf::open(path).map_err(|e| qwen_err(&e))?;
+        let chat_format = chat_format_from_env();
+        let vocab = Vocab::from_gguf(&g)
+            .map_err(|e| qwen_err(&e))?
+            .with_chat_format(chat_format);
+        let top_k = sampling_top_k(&g);
+        let model = Qwen4Model::open_with_steering(path, device, cap, steering)?;
+        let prefill_chunk = model.prefill_chunk();
+        Ok((
+            model,
+            Self {
+                vocab,
+                think: ThinkMode::default(),
+                top_k,
+                prefill_chunk,
+                chat_format,
+            },
+        ))
+    }
+}
+
 impl NativeFamily for Qwen4Family {
     type Model = Qwen4Model;
     type Session = Qwen4Session;
@@ -454,24 +663,7 @@ impl NativeFamily for Qwen4Family {
         device: &Device,
         cap: usize,
     ) -> Result<(Arc<Self::Model>, Self), EngineError> {
-        let g = Gguf::open(path).map_err(|e| qwen_err(&e))?;
-        let chat_format = chat_format_from_env();
-        let vocab = Vocab::from_gguf(&g)
-            .map_err(|e| qwen_err(&e))?
-            .with_chat_format(chat_format);
-        let top_k = sampling_top_k(&g);
-        let model = Qwen4Model::open(path, device, cap)?;
-        let prefill_chunk = model.prefill_chunk();
-        Ok((
-            model,
-            Self {
-                vocab,
-                think: ThinkMode::default(),
-                top_k,
-                prefill_chunk,
-                chat_format,
-            },
-        ))
+        Self::open_with_steering(path, device, cap, None)
     }
 
     fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
@@ -1133,5 +1325,28 @@ mod tests {
             t_decoded.contains("<think>plan</think>answer"),
             "{t_decoded:?}"
         );
+    }
+
+    #[test]
+    fn qwen4_session_steering_reports_supported_and_keys_variant() {
+        use crate::engine::{EchoEngine, Engine};
+
+        // `from_user` defers steering past Tier 1-3 warm so checkpoints share keys
+        // with unsteered runs; `from_all` includes the steering variant in the key.
+        assert_eq!(
+            kv_variant_for(true, "steer:abc123def456:ffn=1.5:attn=0".to_owned()),
+            ""
+        );
+        assert_eq!(
+            kv_variant_for(false, "steer:abc123def456:ffn=1.5:attn=0".to_owned()),
+            "steer:abc123def456:ffn=1.5:attn=0"
+        );
+        assert_eq!(kv_variant_for(false, String::new()), "");
+
+        // Non-steering engines default to `supports_steering() == false`.
+        let echo = EchoEngine::new(1024);
+        assert!(!echo.supports_steering());
+        assert_eq!(echo.kv_variant(), "");
+        assert_eq!(echo.steering_ffn(), None);
     }
 }

@@ -140,6 +140,52 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
     fn spec_commit(&mut self, _accepted: usize) -> Result<(), EngineError> {
         Ok(())
     }
+
+    /// Whether this session supports directional steering.
+    fn supports_steering(&self) -> bool {
+        false
+    }
+
+    /// Activation-edit variant string for KV fingerprinting (empty when none).
+    fn kv_variant(&self) -> String {
+        String::new()
+    }
+
+    /// Active FFN steering scale when a vector is loaded.
+    fn steering_ffn(&self) -> Option<f32> {
+        None
+    }
+
+    /// Updates FFN steering scale live without resetting KV.
+    ///
+    /// # Errors
+    /// When this session does not support steering, has no vector loaded, or
+    /// the scale is invalid.
+    fn set_steering_ffn(&mut self, _scale: f32) -> Result<(), EngineError> {
+        Err(EngineError::new(
+            "this engine has no directional steering to set",
+        ))
+    }
+
+    /// Replaces the steering direction vector and FFN scale live without
+    /// resetting KV.
+    ///
+    /// # Errors
+    /// When this session cannot switch direction live or the vector file is invalid.
+    fn set_steering_direction(
+        &mut self,
+        _file: &std::path::Path,
+        _ffn: f32,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::new(
+            "this engine cannot switch steering direction live",
+        ))
+    }
+
+    /// Holds live FFN steering at 0 (`hold = true`) during Tier 1-3 warm or
+    /// arms it (`hold = false`) before user-turn prefill/decode
+    /// (`--dir-steering-from user`).
+    fn hold_steering(&mut self, _hold: bool) {}
 }
 
 impl<M> NativeSession for Session<M>
@@ -587,8 +633,25 @@ impl<F: NativeFamily> NativeEngine<F> {
     /// family's model, or the KV for `ctx` tokens would take more than half
     /// the machine's memory.
     pub fn open(path: &Path, ctx: i32, backend: Option<Backend>) -> Result<Self, EngineError> {
+        Self::open_with(path, ctx, backend, F::open)
+    }
+
+    /// Like [`Self::open`], but uses `open_fn` to open the family model (e.g.
+    /// passing directional-steering options for Qwen4).
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub(crate) fn open_with<O>(
+        path: &Path,
+        ctx: i32,
+        backend: Option<Backend>,
+        open_fn: O,
+    ) -> Result<Self, EngineError>
+    where
+        O: FnOnce(&Path, &Device, usize) -> Result<(Arc<F::Model>, F), EngineError>,
+    {
         let (device, name) = pick_device::<F>(backend)?;
-        Self::open_on(path, ctx, &device, name)
+        Self::open_on_with(path, ctx, &device, name, open_fn)
     }
 
     /// [`NativeEngine::open`] forced onto the CPU, for tests.
@@ -597,15 +660,19 @@ impl<F: NativeFamily> NativeEngine<F> {
     /// As [`NativeEngine::open`].
     #[cfg(test)]
     pub fn open_on_cpu(path: &Path, ctx: i32) -> Result<Self, EngineError> {
-        Self::open_on(path, ctx, &Device::Cpu, "cpu")
+        Self::open_on_with(path, ctx, &Device::Cpu, "cpu", F::open)
     }
 
-    fn open_on(
+    fn open_on_with<O>(
         path: &Path,
         ctx: i32,
         device: &Device,
         device_name: &'static str,
-    ) -> Result<Self, EngineError> {
+        open_fn: O,
+    ) -> Result<Self, EngineError>
+    where
+        O: FnOnce(&Path, &Device, usize) -> Result<(Arc<F::Model>, F), EngineError>,
+    {
         let cap = if let Some(c) = usize::try_from(ctx).ok().filter(|&c| c > 0) {
             c
         } else {
@@ -614,7 +681,7 @@ impl<F: NativeFamily> NativeEngine<F> {
         };
         // Rotary tables are built for the capped context only, which also
         // makes `context_length()` the clamped context.
-        let (model, family) = F::open(path, device, cap)?;
+        let (model, family) = open_fn(path, device, cap)?;
         let ctx = F::context_length(&model);
         let need = F::kv_bytes_per_token(&model).saturating_mul(ctx);
         if need > physical_memory() / 2 {
@@ -760,7 +827,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         greedy: &dyn Fn() -> bool,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<GenerationStats, EngineError> {
-        self.warm_pending = false;
+        if self.warm_pending {
+            self.warm_sync(&mut |_| {})?;
+        }
+        self.session.hold_steering(false);
         let cached_logits = self.prefill_logits.take();
         self.reconcile(prompt.flat());
         let prefix = self.render().generation_prefix(&self.kinds);
@@ -1151,10 +1221,35 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         true
     }
 
+    fn supports_steering(&self) -> bool {
+        self.session.supports_steering()
+    }
+
+    fn kv_variant(&self) -> String {
+        self.session.kv_variant()
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.session.steering_ffn()
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+        self.session.set_steering_ffn(scale)
+    }
+
+    fn set_steering_direction(
+        &mut self,
+        file: &std::path::Path,
+        ffn: f32,
+    ) -> Result<(), EngineError> {
+        self.session.set_steering_direction(file, ffn)
+    }
+
     /// Places the system turn in the transcript. Nothing is prefilled until
     /// [`Engine::warm_sync`], so a checkpoint restored in between is not paid
     /// for twice.
     fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+        self.session.hold_steering(true);
         self.transcript = TokenTranscript::new();
         self.kinds.clear();
         self.reconcile(&format!("[system]\n{system}\n"));
@@ -1712,5 +1807,173 @@ mod tests {
         e.set_think_mode(ThinkMode::Off);
         assert_eq!(e.family.told, [ThinkMode::Off]);
         assert!(e.session.tokens().is_empty() && e.transcript.is_empty());
+    }
+
+    #[derive(Debug, Default)]
+    struct SteerSession {
+        inner: Fake,
+        held: bool,
+        hold_calls: Vec<bool>,
+        prefill_held_states: Vec<bool>,
+        ffn: Option<f32>,
+        variant: String,
+        dir_calls: Vec<(std::path::PathBuf, f32)>,
+    }
+
+    impl NativeSession for SteerSession {
+        fn tokens(&self) -> &[u32] {
+            self.inner.tokens()
+        }
+        fn ctx(&self) -> usize {
+            self.inner.ctx()
+        }
+        fn reusable(&self, n: usize) -> usize {
+            self.inner.reusable(n)
+        }
+        fn truncate(&mut self, n: usize) -> usize {
+            self.inner.truncate(n)
+        }
+        fn prefill(
+            &mut self,
+            toks: &[u32],
+            interrupt: &dyn Fn() -> bool,
+        ) -> Result<Option<Vec<f32>>, EngineError> {
+            self.prefill_held_states.push(self.held);
+            self.inner.prefill(toks, interrupt)
+        }
+        fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError> {
+            self.inner.step(tok)
+        }
+        fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
+            self.inner.snapshot()
+        }
+        fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+            self.inner.restore(bytes)
+        }
+        fn supports_steering(&self) -> bool {
+            true
+        }
+        fn kv_variant(&self) -> String {
+            self.variant.clone()
+        }
+        fn steering_ffn(&self) -> Option<f32> {
+            self.ffn
+        }
+        fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+            self.ffn = Some(scale);
+            self.variant = format!("steer:mock:ffn={scale}:attn=0");
+            Ok(())
+        }
+        fn set_steering_direction(
+            &mut self,
+            file: &std::path::Path,
+            ffn: f32,
+        ) -> Result<(), EngineError> {
+            self.dir_calls.push((file.to_path_buf(), ffn));
+            self.ffn = Some(ffn);
+            self.variant = format!("steer:new:ffn={ffn}:attn=0");
+            Ok(())
+        }
+        fn hold_steering(&mut self, hold: bool) {
+            self.held = hold;
+            self.hold_calls.push(hold);
+        }
+    }
+
+    #[derive(Debug)]
+    struct SteerFamily;
+
+    impl NativeFamily for SteerFamily {
+        type Model = ();
+        type Session = SteerSession;
+        type Translator = ();
+        const LABEL: &'static str = "steer-mock";
+        const SUPPORTS_CUDA: bool = false;
+        fn open(_: &Path, _: &Device, _: usize) -> Result<(Arc<()>, Self), EngineError> {
+            Ok((Arc::new(()), Self))
+        }
+        fn probe(_: &Path) -> Result<(usize, usize), EngineError> {
+            Ok((256, 1))
+        }
+        fn kv_bytes_per_token((): &()) -> usize {
+            1
+        }
+        fn context_length((): &()) -> usize {
+            256
+        }
+        fn session(_: &Arc<()>, _: usize) -> Result<SteerSession, EngineError> {
+            Ok(SteerSession {
+                ffn: Some(1.5),
+                variant: "steer:init:ffn=1.5:attn=0".to_owned(),
+                ..SteerSession::default()
+            })
+        }
+        fn model_name(&self) -> String {
+            "steer-mock".to_owned()
+        }
+        fn bos(&self) -> Option<u32> {
+            None
+        }
+        fn render(&self, _: Kind, text: &str, _: Option<Kind>, _: bool, _: usize) -> Vec<u32> {
+            text.bytes().map(u32::from).collect()
+        }
+        fn generation_prefix(&self, _: Option<Kind>, _: bool) -> Vec<u32> {
+            vec![1]
+        }
+        fn is_stop(&self, id: u32) -> bool {
+            id == 0
+        }
+        fn count_tokens(&self, text: &str) -> usize {
+            text.len()
+        }
+        fn translate(&self, (): &mut (), id: u32, _: &mut Utf8Stream) -> String {
+            char::from_u32(id).map(String::from).unwrap_or_default()
+        }
+    }
+
+    #[test]
+    fn native_engine_delegates_steering_and_honors_from_user_hold() {
+        // Default NativeSession does not support steering.
+        let plain = fake();
+        assert!(!plain.supports_steering());
+        assert_eq!(plain.kv_variant(), "");
+        assert_eq!(plain.steering_ffn(), None);
+
+        let mut e = NativeEngine::<SteerFamily>::open_on_cpu(Path::new("unused"), 256).unwrap();
+        assert!(e.supports_steering());
+        assert_eq!(e.steering_ffn(), Some(1.5));
+        assert_eq!(e.kv_variant(), "steer:init:ffn=1.5:attn=0");
+
+        e.set_steering_ffn(2.0).unwrap();
+        assert_eq!(e.steering_ffn(), Some(2.0));
+        assert_eq!(e.kv_variant(), "steer:mock:ffn=2:attn=0");
+
+        e.set_steering_direction(Path::new("/tmp/v.f32"), 0.5)
+            .unwrap();
+        assert_eq!(e.steering_ffn(), Some(0.5));
+        assert_eq!(e.kv_variant(), "steer:new:ffn=0.5:attn=0");
+        assert_eq!(
+            e.session.dir_calls,
+            vec![(std::path::PathBuf::from("/tmp/v.f32"), 0.5)]
+        );
+
+        // warm_reset holds steering; generate flushes pending warm while held,
+        // then releases hold before user-turn prefill/decode.
+        e.warm_reset("sys").unwrap();
+        assert_eq!(e.session.hold_calls, vec![true]);
+        e.session.inner.script = b"ok".iter().copied().map(u32::from).collect();
+        let opts = GenerationOptions {
+            n_predict: 8,
+            temperature: 0.0,
+            ..GenerationOptions::default()
+        };
+        e.generate(Prompt::Flat(T1), &opts, &|| false, &|| true, &mut |_| {})
+            .unwrap();
+        assert_eq!(e.session.hold_calls, vec![true, false]);
+        assert_eq!(
+            e.session.prefill_held_states,
+            vec![true, false],
+            "warm_sync must prefill while held, user turn after releasing hold"
+        );
     }
 }

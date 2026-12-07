@@ -15641,8 +15641,14 @@ impl Agent<'_> {
         // commit-trailer note) would warm one token the turn does not have and
         // throw the whole restored prefix away on the first prompt.
         let system = self.system.trim_end();
-        let fp1 =
-            crate::kvtier::system_fingerprint(model, system, self.think, self.trusted_system_len);
+        let variant = self.engine.kv_variant();
+        let fp1 = crate::kvtier::system_fingerprint(
+            model,
+            system,
+            self.think,
+            self.trusted_system_len,
+            &variant,
+        );
         let local_names = crate::tools::mcp::local_server_names(None);
         let local_defs = crate::tools::mcp::local_tool_defs(&self.tool_ctx.mcp, &local_names);
         let local_material = crate::kvtier::tool_defs_material(&local_defs);
@@ -15651,7 +15657,13 @@ impl Agent<'_> {
         // alone so a changed tool set re-prefills the tail and nothing above it.
         let base_fp = self.engine.splits_system_tail().then(|| {
             let trusted = &system[..crate::kvtier::trusted_cut(system, self.trusted_system_len)];
-            crate::kvtier::system_fingerprint(model, trusted, self.think, self.trusted_system_len)
+            crate::kvtier::system_fingerprint(
+                model,
+                trusted,
+                self.think,
+                self.trusted_system_len,
+                &variant,
+            )
         });
         crate::kvtier::plan_with_hooks(
             &fp1,
