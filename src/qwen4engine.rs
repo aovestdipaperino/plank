@@ -313,9 +313,21 @@ impl Qwen4Model {
                 tensor_api: TensorApi::Auto,
             })
             .map_err(|e| qwen_err(&e))?;
+            let kv_per_tok = if model.has_mtp() {
+                // 10 trunk attention layers + 1 layer-40 MTP attention cache (2,624 B/tok).
+                KV_BYTES_PER_TOKEN + KvF16::BYTES_PER_POS
+            } else {
+                KV_BYTES_PER_TOKEN
+            };
+            let recurrent = if model.has_mtp() {
+                // Live recurrent state (~63.1 MiB) + O(1) swap-restore snapshot buffers (~63.1 MiB).
+                RECURRENT_BYTES.saturating_mul(2)
+            } else {
+                RECURRENT_BYTES
+            };
             let extra = (ctx_cap as u64)
-                .saturating_mul(KV_BYTES_PER_TOKEN as u64)
-                .saturating_add(RECURRENT_BYTES);
+                .saturating_mul(kv_per_tok as u64)
+                .saturating_add(recurrent);
             let weights = Arc::new(Weights::load(&ctx, model, extra).map_err(|e| qwen_err(&e))?);
             Ok((Qwen4Backend::Metal { ctx, weights }, DEFAULT_PREFILL_CHUNK))
         } else {
@@ -512,6 +524,26 @@ impl NativeSession for Qwen4Session {
 
     fn step_greedy(&mut self, tok: u32) -> Result<Option<u32>, EngineError> {
         dispatch_session_mut!(self, s => s.step_greedy(tok).map(Some).map_err(|e| qwen_err(&e)))
+    }
+
+    fn supports_spec(&self) -> bool {
+        dispatch_session!(self, s => s.supports_spec())
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        dispatch_session_mut!(self, s => s.spec_verify_greedy(token, max_k).map_err(|e| qwen_err(&e)))
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        dispatch_session!(self, s => s.spec_verify_slot_logits(slot))
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<(), EngineError> {
+        dispatch_session_mut!(self, s => s.spec_commit(accepted).map_err(|e| qwen_err(&e)))
     }
 
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
