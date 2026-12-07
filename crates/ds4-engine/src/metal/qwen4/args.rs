@@ -434,6 +434,40 @@ pub struct MoeReduceArgs {
 const _: () = assert!(size_of::<MoeReduceArgs>() == 32);
 pod!(MoeReduceArgs);
 
+/// `ds4_metal_args_qwen4_moe_mm` (`metal/qwen4.metal` line 3359;
+/// `qwen4_moe_mm_args`, `ds4_metal.m` ~48371).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MoeMmArgs {
+    pub n_tokens: u32,
+    pub n_slots: u32,
+    pub n_out: u32,
+    pub in_dim: u32,
+    pub out_rows: u32,
+    pub weight_type: u32,
+    pub row_bytes: u32,
+    pub list_cap: u32,
+    pub expert_bytes: u64,
+    pub n_expert: u32,
+    pub tiles_per_launch: u32,
+    pub tail_base: u32,
+    pub expert_major: u32,
+}
+// ds4_metal_args_qwen4_moe_mm: 8 u32 + 1 u64 + 4 u32 = 56 bytes.
+const _: () = assert!(size_of::<MoeMmArgs>() == 56);
+pod!(MoeMmArgs);
+
+/// `ds4_metal_args_qwen4_rows_f16` (`metal/qwen4.metal` line 3857;
+/// `qwen4_nax_half_operand`, `ds4_metal.m` ~49939).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct RowsF16Args {
+    pub n4: u32,
+}
+// ds4_metal_args_qwen4_rows_f16: 1 uint32_t field = 4 bytes.
+const _: () = assert!(size_of::<RowsF16Args>() == 4);
+pod!(RowsF16Args);
+
 /// `qwen4_argmax_args` (`metal/qwen4.metal` line 4996;
 /// `ds4_gpu_qwen4_argmax_tensor`, `ds4_metal.m` ~50168).
 #[repr(C)]

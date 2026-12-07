@@ -2262,3 +2262,365 @@ fn attention_chunk_4096() {
         check_attn_chunk(il, 4096, 2048);
     }
 }
+
+/// CPU reference for `kernel_qwen4_moe_reduce` in isolation: reduces the GPU's
+/// own `part` (`weights.len()` routed slots) + `sigmoid(sh_gate_logit) * sh_out`
+/// into `blk` and folds `hc::combine` into `r_in`.
+fn cpu_reduce_isolated(
+    part: &[f32],
+    weights: &[f32],
+    sh_gate_logit: f32,
+    sh_out: &[f32],
+    r_in: &[f32],
+    inj_w: &[f32],
+) -> Vec<f32> {
+    let n_slots = weights.len();
+    let n_embd = sh_out.len();
+    let sh_gate = 1.0f32 / (1.0f32 + (-sh_gate_logit).exp());
+    let mut blk = vec![0.0f32; n_embd];
+    for dim in 0..n_embd {
+        let mut acc = 0.0f32;
+        for slot in 0..n_slots {
+            acc += weights[slot] * part[slot * n_embd + dim];
+        }
+        acc += sh_gate * sh_out[dim];
+        blk[dim] = acc;
+    }
+    let mut r_out = r_in.to_vec();
+    cpu_hc::combine(&mut r_out, &blk, inj_w);
+    r_out
+}
+
+/// Checks routing for one row and returns `Some(slot_map)` when the selected
+/// set matches (allowing internal ordering ties within `1e-5`), or `None` on
+/// an allowed 8th/9th-boundary near-tie (`margin < 1e-5`).
+fn match_moe_routing(tag: &str, gpu_sel: &[usize], reference: &MoeRef) -> Option<[usize; 8]> {
+    let n_slots = reference.route.experts.len();
+    let mut slot_map = [0usize; 8];
+    if gpu_sel == reference.route.experts {
+        for (slot, dst) in slot_map.iter_mut().enumerate() {
+            *dst = slot;
+        }
+        return Some(slot_map);
+    }
+    let gpu_experts: BTreeSet<usize> = gpu_sel.iter().copied().collect();
+    let ref_experts: BTreeSet<usize> = reference.route.experts.iter().copied().collect();
+    if gpu_experts == ref_experts {
+        for (gs, &exp) in gpu_sel.iter().enumerate() {
+            let cs = reference
+                .route
+                .experts
+                .iter()
+                .position(|&ce| ce == exp)
+                .expect("expert in cpu set");
+            if cs != gs {
+                let gap =
+                    (reference.logits[exp] - reference.logits[reference.route.experts[gs]]).abs();
+                assert!(
+                    gap < 1e-5,
+                    "{tag}: internal top-8 order mismatch with logit gap {gap:.3e}: \
+                     gpu={gpu_sel:?} cpu={:?}",
+                    reference.route.experts
+                );
+            }
+            slot_map[gs] = cs;
+        }
+        return Some(slot_map);
+    }
+    let mut sorted = reference.logits.clone();
+    sorted.sort_by(|a, b| b.total_cmp(a));
+    let margin = (sorted[n_slots - 1] - sorted[n_slots]).abs();
+    assert!(
+        margin < 1e-5,
+        "{tag}: selected experts differ with 8th/9th margin {margin:.3e}: \
+         gpu={gpu_sel:?} cpu={:?}",
+        reference.route.experts
+    );
+    None
+}
+
+struct MoeChunkRef {
+    x_in: Vec<f32>,
+    r_in: Vec<f32>,
+    injs: Vec<Vec<f32>>,
+    refs: Vec<MoeRef>,
+}
+
+fn verify_moe_chunk_ctx(
+    ctx: &Context,
+    mode: &str,
+    label: &str,
+    model: &Model,
+    weights: &Weights,
+    il: usize,
+    chunk_ref: &MoeChunkRef,
+) {
+    let cfg = model.config();
+    let t = chunk_ref.refs.len();
+    let n_slots = cfg.n_expert_used;
+    let is_mm = t > 64;
+
+    let scratch = Scratch::new(ctx, t, 256).expect("scratch");
+    scratch.r.write_f32(0, &chunk_ref.r_in);
+    let mut batch = ctx.batch().expect("batch hc");
+    hc::mix(
+        &mut batch,
+        &scratch,
+        &weights.layers[il].hc_ffn,
+        scratch.r.all(),
+        t,
+    )
+    .expect("hc::mix");
+    batch.finish().expect("finish hc");
+
+    scratch.mixed.write_f32(0, &chunk_ref.x_in);
+    let mut batch = ctx.batch().expect("batch moe");
+    moe::step(&mut batch, &scratch, &weights.layers[il].ffn, t).expect("moe::step");
+    batch.finish().expect("finish moe");
+
+    if is_mm {
+        let counts = scratch.moe_counts.read_i32(0, cfg.n_expert);
+        let total: usize = counts
+            .iter()
+            .map(|&v| usize::try_from(v).expect("non-negative count"))
+            .sum();
+        assert_eq!(
+            total,
+            n_slots * t,
+            "{label} T={t} {mode}: moe_counts sum {total} != {}",
+            n_slots * t
+        );
+    }
+
+    let tag = format!("{label} T={t} {mode}");
+    check_moe_chunk_outputs(&tag, model, &scratch, chunk_ref);
+}
+
+#[derive(Default)]
+struct MoeAcc {
+    mid_got: Vec<f32>,
+    mid_ref: Vec<f32>,
+    part_got: Vec<f32>,
+    part_ref: Vec<f32>,
+    sh_got: Vec<f32>,
+    sh_ref: Vec<f32>,
+    r_got: Vec<f32>,
+    r_ref: Vec<f32>,
+    iso_got: Vec<f32>,
+    iso_ref: Vec<f32>,
+}
+
+impl MoeAcc {
+    fn verify(&self, tag: &str, t: usize, worst_w: f32, worst_sh: f32, near_ties: usize) {
+        let is_mm = t > 64;
+        let shared_dense = t > 8;
+        let mp_tol = if is_mm { 3e-3 } else { 2e-5 };
+        let worst_mid = check_close(&format!("{tag} mid"), &self.mid_got, &self.mid_ref, mp_tol);
+        let mut worst_part = check_close(
+            &format!("{tag} part"),
+            &self.part_got,
+            &self.part_ref,
+            mp_tol,
+        );
+        if shared_dense {
+            let sh_tol = if t > 32 { 3e-3 } else { 2e-5 };
+            worst_part = worst_part.max(check_close(
+                &format!("{tag} sh_out"),
+                &self.sh_got,
+                &self.sh_ref,
+                sh_tol,
+            ));
+        }
+        let r_tol = if is_mm || t > 32 { 3e-3 } else { 2e-5 };
+        let worst_r = check_close(&format!("{tag} R"), &self.r_got, &self.r_ref, r_tol);
+        let worst_iso = if is_mm || t > 32 {
+            check_close(
+                &format!("{tag} R_isolated"),
+                &self.iso_got,
+                &self.iso_ref,
+                2e-5,
+            )
+        } else {
+            0.0
+        };
+        println!(
+            "moe_chunk {tag}: w={worst_w:.2e} sh={worst_sh:.4} mid={worst_mid:.4} \
+             part={worst_part:.4} ({mp_tol:.1e}) R={worst_r:.4} iso_R={worst_iso:.4} (2e-5) \
+             near_ties={near_ties}/{t}"
+        );
+    }
+}
+
+fn check_moe_chunk_outputs(tag: &str, model: &Model, scratch: &Scratch, chunk_ref: &MoeChunkRef) {
+    let cfg = model.config();
+    let t = chunk_ref.refs.len();
+    let n_slots = cfg.n_expert_used;
+    let hc_dim = cfg.n_hc * cfg.n_embd;
+    let is_mm = t > 64;
+    let shared_dense = t > 8;
+    let n_out = if shared_dense { n_slots } else { n_slots + 1 };
+
+    let gpu_sel_all = scratch.selected.read_i32(0, t * n_slots);
+    let gpu_weights_all = scratch.weights.read_f32(0, t * n_slots);
+    let gpu_sh_gate_all = scratch.sh_gate_logit.read_f32(0, t);
+    let gpu_mid_all = scratch.mid.read_f32(0, t * n_out * cfg.n_ff_exp);
+    let gpu_part_all = scratch.part.read_f32(0, t * n_out * cfg.n_embd);
+    let gpu_sh_out_all = if shared_dense {
+        scratch.sh_out.read_f32(0, t * cfg.n_embd)
+    } else {
+        Vec::new()
+    };
+    let gpu_residual_all = scratch.r.read_f32(0, t * hc_dim);
+
+    let ref_sh_gate_all: Vec<f32> = chunk_ref.refs.iter().map(|r| r.sh_gate_logit).collect();
+    let worst_sh = check_close(
+        &format!("{tag} sh_gate_logit"),
+        &gpu_sh_gate_all,
+        &ref_sh_gate_all,
+        1e-5,
+    );
+
+    let mut worst_w = 0.0f32;
+    let mut near_ties = 0usize;
+    let mut acc = MoeAcc::default();
+    let w_tol = if t > 8 { 3e-5 } else { 1e-6 };
+
+    for row in 0..t {
+        let row_tag = format!("{tag} row={row}");
+        let reference = &chunk_ref.refs[row];
+        let gpu_sel: Vec<usize> = gpu_sel_all[row * n_slots..(row + 1) * n_slots]
+            .iter()
+            .map(|&v| usize::try_from(v).expect("non-negative expert id"))
+            .collect();
+        let gpu_w = &gpu_weights_all[row * n_slots..(row + 1) * n_slots];
+        let row_mid = &gpu_mid_all[row * n_out * cfg.n_ff_exp..(row + 1) * n_out * cfg.n_ff_exp];
+        let row_part = &gpu_part_all[row * n_out * cfg.n_embd..(row + 1) * n_out * cfg.n_embd];
+        let row_res = &gpu_residual_all[row * hc_dim..(row + 1) * hc_dim];
+
+        if let Some(slot_map) = match_moe_routing(&row_tag, &gpu_sel, reference) {
+            for (gs, &got_val) in gpu_w.iter().enumerate() {
+                let diff = (got_val - reference.route.weights[slot_map[gs]]).abs();
+                assert!(
+                    diff <= w_tol,
+                    "{row_tag}: router weight[{gs}] diff {diff:.3e} > {w_tol:.1e}"
+                );
+                worst_w = worst_w.max(diff);
+            }
+            for gs in 0..n_out {
+                let cs = if gs < n_slots { slot_map[gs] } else { gs };
+                acc.mid_got
+                    .extend_from_slice(&row_mid[gs * cfg.n_ff_exp..(gs + 1) * cfg.n_ff_exp]);
+                acc.mid_ref.extend_from_slice(&reference.mid[cs]);
+                acc.part_got
+                    .extend_from_slice(&row_part[gs * cfg.n_embd..(gs + 1) * cfg.n_embd]);
+                acc.part_ref.extend_from_slice(&reference.part[cs]);
+            }
+            if shared_dense {
+                acc.sh_got
+                    .extend_from_slice(&gpu_sh_out_all[row * cfg.n_embd..(row + 1) * cfg.n_embd]);
+                acc.sh_ref.extend_from_slice(&reference.part[n_slots]);
+            }
+            acc.r_got.extend_from_slice(row_res);
+            acc.r_ref.extend_from_slice(&reference.r_out);
+        } else {
+            near_ties += 1;
+        }
+
+        if is_mm || t > 32 {
+            let iso = cpu_reduce_isolated(
+                row_part,
+                gpu_w,
+                gpu_sh_gate_all[row],
+                &gpu_sh_out_all[row * cfg.n_embd..(row + 1) * cfg.n_embd],
+                &chunk_ref.r_in[row * hc_dim..(row + 1) * hc_dim],
+                &chunk_ref.injs[row],
+            );
+            acc.iso_got.extend_from_slice(row_res);
+            acc.iso_ref.extend_from_slice(&iso);
+        }
+    }
+
+    acc.verify(tag, t, worst_w, worst_sh, near_ties);
+}
+
+fn check_moe_chunk_layer(
+    contexts: &[(&str, Arc<Context>)],
+    label: &str,
+    model: &Model,
+    weights: &Weights,
+    il: usize,
+    ts: &[usize],
+) {
+    let cfg = model.config();
+    let hc_dim = cfg.n_hc * cfg.n_embd;
+
+    for &t in ts {
+        let seed = 10100u64 + t as u64;
+        let x_in = seeded(seed, t * cfg.n_embd, 1.0);
+        let r_in = seeded(seed + 500, t * hc_dim, 1.0);
+
+        let mut injs = Vec::with_capacity(t);
+        let mut refs = Vec::with_capacity(t);
+        let mut mixed_tmp = vec![0.0f32; cfg.n_embd];
+        for row in 0..t {
+            let r_row = &r_in[row * hc_dim..(row + 1) * hc_dim];
+            let x_row = &x_in[row * cfg.n_embd..(row + 1) * cfg.n_embd];
+            let mut inj = vec![0.0f32; cfg.n_hc];
+            cpu_hc::mix(
+                model,
+                pool(),
+                &model.layer(il).hc_ffn,
+                r_row,
+                &mut mixed_tmp,
+                Some(&mut inj),
+            )
+            .expect("cpu hc_ffn mix");
+            let row_ref = cpu_moe_reference(model, il, x_row, r_row, &inj);
+            injs.push(inj);
+            refs.push(row_ref);
+        }
+
+        let chunk_ref = MoeChunkRef {
+            x_in,
+            r_in,
+            injs,
+            refs,
+        };
+        for &(mode, ref ctx) in contexts {
+            verify_moe_chunk_ctx(ctx, mode, label, model, weights, il, &chunk_ref);
+        }
+    }
+}
+
+fn run_moe_chunk_suite(ts: &[usize]) {
+    let Some((c_off, m_q4, w_q4)) = q4k_weights() else {
+        eprintln!("skipping: no Metal device or Q4K model");
+        return;
+    };
+    let mut contexts: Vec<(&str, Arc<Context>)> = vec![("nax=off", Arc::clone(&c_off))];
+    if let Some(c_on) = ctx_nax() {
+        contexts.push(("nax=on", c_on));
+    }
+
+    check_moe_chunk_layer(&contexts, "Q4K L0", m_q4, w_q4, 0, ts);
+    check_moe_chunk_layer(&contexts, "Q4K L39", m_q4, w_q4, 39, ts);
+
+    if let Some(p8) = q8_path() {
+        let m_q8 = shared_model(&p8);
+        let w_q8 = Weights::load(&c_off, m_q8, 0).expect("load Q8 Metal weights");
+        check_moe_chunk_layer(&contexts, "Q8 L0", m_q8, &w_q8, 0, ts);
+    } else {
+        println!("moe_chunk: Q8 GGUF absent, skipping Q8 L0");
+    }
+}
+
+#[test]
+fn moe_chunk_matches_the_cpu() {
+    run_moe_chunk_suite(&[8, 9, 64, 65]);
+}
+
+#[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
+fn moe_chunk_2048() {
+    run_moe_chunk_suite(&[2048]);
+}

@@ -157,6 +157,8 @@ pub struct Context {
     pipes: Mutex<HashMap<PipeKey, Pipe>>,
     /// Growable scratch for `dense_mm` / `batch_mm_q8` k-split partials.
     dense_partials: Mutex<Option<Arc<Buffer>>>,
+    /// Growable scratch for `MoE` NAX half-precision operands (`x`, `mid`, `midr`).
+    nax_half_bufs: Mutex<[Option<Arc<Buffer>>; 3]>,
     /// `ds4_gpu_device_is_m5_apple_silicon`, read once from the device name.
     m5: bool,
     /// Whether the library was compiled with `DS4_METAL_HAS_TENSOR=1`.
@@ -223,6 +225,7 @@ impl Context {
             library,
             pipes: Mutex::new(HashMap::new()),
             dense_partials: Mutex::new(None),
+            nax_half_bufs: Mutex::new([None, None, None]),
             m5,
             tensor_api,
         }))
@@ -394,6 +397,24 @@ impl Context {
         let grow = bytes.max(64 << 20);
         let buf = Arc::new(self.buffer_lazy(grow)?);
         *slot = Some(Arc::clone(&buf));
+        Ok(buf)
+    }
+
+    /// Growable shared scratch buffer for `MoE` NAX half-precision operands
+    /// (`qwen4_nax_scratch`, `ds4_metal.m` ~49925): slot 0 = `x` half,
+    /// slot 1 = `mid` half, slot 2 = `mid` half residual.
+    pub(crate) fn nax_half_buf(&self, index: usize, bytes: usize) -> Result<Arc<Buffer>> {
+        let mut slots = self
+            .nax_half_bufs
+            .lock()
+            .map_err(|e| metal_err("nax_half_bufs", e))?;
+        if let Some(buf) = slots[index].as_ref()
+            && buf.len() >= bytes
+        {
+            return Ok(Arc::clone(buf));
+        }
+        let buf = Arc::new(self.buffer_lazy(bytes)?);
+        slots[index] = Some(Arc::clone(&buf));
         Ok(buf)
     }
 
