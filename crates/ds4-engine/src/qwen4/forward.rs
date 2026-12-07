@@ -18,6 +18,7 @@ use crate::qwen4::ple::{self, PleState};
 use crate::qwen4::pool::Pool;
 use crate::qwen4::rope::{Rope, text_pos3};
 use crate::qwen4::state::State;
+use crate::qwen4::steering::{self, SteeringConfig};
 
 /// The reference's state (`qwen4_ref_state`), f32 throughout: the C
 /// oracle. The session uses `state::State`, the same with the f16 cache.
@@ -189,6 +190,7 @@ pub struct Forward<'m> {
     pub model: &'m Model,
     pub pool: &'m Pool,
     pub rope: Rope,
+    pub steering: Option<&'m SteeringConfig>,
 }
 
 impl<'m> Forward<'m> {
@@ -199,7 +201,15 @@ impl<'m> Forward<'m> {
             model,
             pool,
             rope: Rope::from_config(model.config(), yarn_factor),
+            steering: None,
         }
+    }
+
+    /// Attaches optional directional steering for the trunk layers.
+    #[must_use]
+    pub const fn with_steering(mut self, steering: Option<&'m SteeringConfig>) -> Self {
+        self.steering = steering;
+        self
     }
 
     /// `qwen4_ref_forward_token` at `pos = st.len()`: the embedding row
@@ -305,11 +315,21 @@ impl<'m> Forward<'m> {
                 Mixer::Gdn(w) => gdn::step(m, pool, w, cfg, st.gdn_mut(il), &mixed, &mut blk)?,
                 Mixer::Attn(w) => st.attend(il, self, w, cfg, &mixed, &mut blk)?,
             }
+            if let Some(st_cfg) = self.steering
+                && st_cfg.attn_scale() != 0.0
+            {
+                steering::project_rows(&mut blk, st_cfg.layer_dir(il), st_cfg.attn_scale());
+            }
             hc::combine(&mut res, &blk, &inj);
             hc::mix(m, pool, &l.hc_ffn, &res, &mut mixed, Some(&mut inj))?;
             let pin = hooks.experts(il);
             moe::step(m, pool, &l.ffn, cfg, &mixed, &mut blk, pin.as_deref())?;
             hc::combine(&mut res, &blk, &inj);
+            if let Some(st_cfg) = self.steering
+                && st_cfg.ffn_scale() != 0.0
+            {
+                steering::project_rows(&mut res, st_cfg.layer_dir(il), st_cfg.ffn_scale());
+            }
             if let Some(s) = streams.as_deref_mut() {
                 s[il * hc_dim..(il + 1) * hc_dim].copy_from_slice(&res);
             }

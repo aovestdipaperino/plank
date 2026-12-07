@@ -39,6 +39,7 @@ pub mod pool;
 pub mod rope;
 pub mod session;
 pub mod state;
+pub mod steering;
 
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
