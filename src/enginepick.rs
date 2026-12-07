@@ -284,7 +284,6 @@ mod tests {
             ram: Some(512 << 30),
             free_disk: Some(1 << 40),
             caps: BuildCaps {
-                ds41: true,
                 gemma: true,
                 flint: true,
                 inkling: false,

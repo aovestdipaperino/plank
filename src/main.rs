@@ -947,8 +947,6 @@ fn selection_family(
         plank::gguf::ModelFamily::Inkling
     } else if sel.family.as_deref() == Some("qwen4") {
         plank::gguf::ModelFamily::Qwen
-    } else if sel.family.as_deref() == Some("ds41") {
-        plank::gguf::ModelFamily::Ds41
     } else {
         plank::gguf::ModelFamily::Ds4
     }
@@ -1563,12 +1561,6 @@ fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
         return Some(Err(refusal));
     }
-    // The pure-Rust DeepSeek engine: V4.1 opens, every other DeepSeek or GLM
-    // model is refused here.
-    #[cfg(feature = "ds4-rust")]
-    if let Some(rust) = route_ds4_rust(cfg) {
-        return Some(rust);
-    }
     None
 }
 
@@ -1584,7 +1576,7 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 
 /// The echo stub, when no engine claimed the model. A named model is refused
 /// rather than silently answered by the stub; a Gemma, Flint, Inkling or
-/// `DeepSeek` model never gets here (see `route_native`, `route_ds4_rust`).
+/// Qwen4 model never gets here (see `route_native`).
 fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(model) = &cfg.model_spec {
         return Err(format!("-m {model}: no engine in this build can run it"));
@@ -1594,64 +1586,6 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 
 /// A local engine and the factory that reopens it after a GPU yield.
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
-
-/// Why the pure-Rust ds4 engine cannot run a model of `family`, or `None`
-/// for `DeepSeek` V4.1, the one family it runs. V4 Flash/Pro and GLM ran on
-/// the C engine, which plank no longer builds.
-#[cfg(feature = "ds4-rust")]
-fn ds4_rust_refusal(family: plank::gguf::ModelFamily, model: &std::path::Path) -> Option<String> {
-    (family != plank::gguf::ModelFamily::Ds41).then(|| {
-        format!(
-            "{}: not supported by the Rust engine (it runs DeepSeek V4.1 only; \
-             DeepSeek V4 Flash/Pro and GLM ran on the removed C engine)",
-            model.display()
-        )
-    })
-}
-
-/// Opens a `DeepSeek` model on [`plank::ds4rustengine::Ds4RustEngine`]: a
-/// V4.1 GGUF opens, any other family is refused with a clear error. The Rust
-/// engine takes no model lock and needs no RAM floor or side artifacts: it
-/// reads weights through its own bounded cache and has no MTP or vision. It
-/// offers no GPU-yield reopen.
-#[cfg(feature = "ds4-rust")]
-fn route_ds4_rust(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
-    let model = cfg.model_path.clone()?;
-    let sel = cfg.selection.as_ref()?;
-    // Refused before any download: a file on disk by its header, a missing
-    // one by its catalog hint (no hint is a C-only engine).
-    if let Some(refusal) = ds4_rust_refusal(selection_family(sel, &model), &model) {
-        return Some(Err(refusal));
-    }
-    if let Err(e) = plank::download::ensure_model(sel) {
-        return Some(Err(e));
-    }
-    let ctx = if cfg.ctx_size_explicit {
-        cfg.generation.ctx_size
-    } else {
-        plank::gguf::default_ctx_size(&model, cfg.generation.ctx_size)
-    };
-    let ctx = u32::try_from(ctx.max(1)).unwrap_or(1);
-    eprintln!(
-        "plank: loading model {} (pure-Rust ds4 engine)...",
-        model.display()
-    );
-    Some(
-        plank::ds4rustengine::Ds4RustEngine::open_on(&model, ctx, cfg.backend)
-            .map(|(engine, notice)| {
-                if let Some(notice) = notice {
-                    eprintln!("plank: {notice}");
-                }
-                eprintln!(
-                    "plank: model ready: {} (rust, {})",
-                    engine.model_name(),
-                    engine.device().label()
-                );
-                (Box::new(engine) as Box<dyn Engine>, None)
-            })
-            .map_err(|e| e.to_string()),
-    )
-}
 
 /// Opens the model on its native Rust engine when it is a Gemma, Flint,
 /// Inkling or Qwen4 model, `None` when it is none of them. Decided ahead of
@@ -2634,7 +2568,7 @@ mod tests {
         feature = "qwen4"
     ))]
     #[test]
-    fn route_native_claims_qwen_before_ds4_rust() {
+    fn route_native_claims_qwen() {
         let absent = std::env::temp_dir().join(format!(
             "plank-qwen4-route-{}-absent.gguf",
             std::process::id()
@@ -2647,17 +2581,9 @@ mod tests {
             panic!("route_native must claim ModelFamily::Qwen");
         };
         assert!(
-            !err.contains("removed C engine"),
-            "Qwen must not fall through to ds4_rust_refusal: {err}"
+            !err.contains("no engine in this build"),
+            "route_native must claim Qwen4: {err}"
         );
-        #[cfg(feature = "ds4-rust")]
-        {
-            let msg = ds4_rust_refusal(plank::gguf::ModelFamily::Ds4, &absent).unwrap();
-            assert!(
-                !msg.contains("Qwen"),
-                "ds4_rust_refusal still mentions Qwen: {msg}"
-            );
-        }
     }
 
     #[test]

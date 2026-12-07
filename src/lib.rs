@@ -31,11 +31,7 @@ pub mod decide;
 pub mod doc;
 pub mod download;
 pub mod downloader;
-#[cfg(feature = "ds4-rust")]
-pub mod ds4rustengine;
-/// Token-primary transcript core for the ds4 backend (issue #58). FFI-free and
-/// always compiled so its reconciliation/persistence logic is CI-tested; the
-/// gated `ds4engine` drives it.
+/// Token-primary transcript core for the native engines (issue #58).
 pub mod ds4tokens;
 pub mod dump;
 pub use trace_stream::dsml;
@@ -118,7 +114,7 @@ pub mod profile;
 pub mod profileedit;
 pub mod profiles;
 pub mod provenance;
-/// Qwen4-35B-A3B behind [`engine::Engine`], over `crates/ds4-engine`'s `qwen4`
+/// Qwen4-35B-A3B behind [`engine::Engine`], over `crates/qwen4-engine`'s `qwen4`
 /// module (Metal on macOS, CPU elsewhere). On by default.
 #[cfg(feature = "qwen4")]
 pub mod qwen4engine;

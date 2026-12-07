@@ -15,8 +15,8 @@
 //!
 //! The crate used to carry a third backend, the ds4 C engine (`DeepSeek`,
 //! Qwen, GLM) with its raw FFI and build script. plank removed the C engine
-//! (see `FINDINGS.md`, "The C engine is gone"); `DeepSeek` V4.1 now runs on
-//! `crates/ds4-engine`, which this crate does not wrap. Any architecture but
+//! (see `FINDINGS.md`, "The C engine is gone"); Qwen4 now runs on
+//! `crates/qwen4-engine`, which this crate does not wrap. Any architecture but
 //! the two above is [`Family::Other`] and refused at open.
 //!
 //! A backend that is not built makes [`Model::open`] fail for the models it

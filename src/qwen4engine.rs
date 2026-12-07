@@ -15,6 +15,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use gemma_engine::Device;
+use gemma_engine::template::{Kind, split_tool_results};
 use qwen4_engine::gguf::Gguf;
 #[cfg(target_os = "macos")]
 use qwen4_engine::metal::qwen4::{
@@ -33,8 +35,6 @@ use qwen4_engine::qwen4::{
     steering::SteeringConfig,
 };
 use qwen4_engine::tokenizer::{ChatFormat, Think, Vocab};
-use gemma_engine::Device;
-use gemma_engine::template::{Kind, split_tool_results};
 
 use crate::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
 use crate::nativeengine::{NativeFamily, NativeSession};

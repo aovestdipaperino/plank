@@ -45,11 +45,11 @@ pub const QWEN4_RECURRENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The engines this binary was built with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)] // one flag per engine this build can run
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per engine family this build can run"
+)]
 pub struct BuildCaps {
-    /// The pure-Rust ds4 engine (`feature = "ds4-rust"`): `DeepSeek` V4.1,
-    /// catalog family `ds41`.
-    pub ds41: bool,
     /// The native Gemma engine (`feature = "gemma"`).
     pub gemma: bool,
     /// The native Flint engine (`feature = "flint"`).
@@ -66,7 +66,6 @@ impl BuildCaps {
     #[must_use]
     pub fn current() -> Self {
         Self {
-            ds41: cfg!(feature = "ds4-rust"),
             gemma: cfg!(feature = "gemma"),
             flint: cfg!(feature = "flint"),
             inkling: cfg!(all(feature = "inkling", target_os = "macos")),
@@ -385,19 +384,17 @@ pub fn evaluate(
 /// the menu rounds the same way and never offers a file the open refuses.
 const METAL_PAGE_BYTES: u64 = 16 * 1024;
 
-/// What the menu says of an engine only the removed C engine ran.
-pub const NOT_RUST: &str = "not supported by the Rust engine";
+/// What the menu says of an unsupported legacy engine family.
+pub const NOT_RUST: &str = "not supported by this build";
 
 /// Why this build cannot run an engine of catalog `family`, or `None` when it
-/// can. No hint means a `DeepSeek` V4 Flash, Qwen or GLM engine, which only
-/// the removed C engine ran; `ds41` is `DeepSeek` V4.1 on the Rust engine. A
-/// hint this build does not know is refused: a newer catalog can name a
-/// family a released binary has never heard of, and offering it would
+/// can. No hint or a removed legacy family (`ds4`, `ds41`, `qwen`, `glm`) is
+/// refused. A hint this build does not know is refused: a newer catalog can
+/// name a family a released binary has never heard of, and offering it would
 /// download the file only for the open to fail.
 fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
     let (supported, feature) = match family {
-        None | Some("ds4" | "qwen" | "glm") => return Some(NOT_RUST.to_owned()),
-        Some("ds41") => (caps.ds41, "ds4-rust"),
+        None | Some("ds4" | "ds41" | "qwen" | "glm") => return Some(NOT_RUST.to_owned()),
         Some("gemma") => (caps.gemma, "gemma"),
         Some("flint") => (caps.flint, "flint"),
         Some("inkling") => (caps.inkling, "inkling"),
@@ -629,7 +626,6 @@ mod tests {
             ram: ram_gib.map(|g| g * GIB),
             free_disk: free_gib.map(|g| g * GIB),
             caps: BuildCaps {
-                ds41: true,
                 gemma: true,
                 flint: true,
                 inkling: true,
@@ -782,7 +778,6 @@ mod tests {
     #[test]
     fn inkling_without_the_cap_says_why_per_platform() {
         let caps = BuildCaps {
-            ds41: true,
             gemma: true,
             flint: true,
             inkling: false,
@@ -1121,7 +1116,6 @@ mod tests {
     #[test]
     fn an_unknown_family_needs_a_newer_plank() {
         let all = BuildCaps {
-            ds41: true,
             gemma: true,
             flint: true,
             inkling: true,
@@ -1138,7 +1132,6 @@ mod tests {
     #[test]
     fn a_compiled_out_native_family_names_its_feature() {
         let no_gemma = BuildCaps {
-            ds41: true,
             gemma: false,
             flint: true,
             inkling: true,
@@ -1150,15 +1143,14 @@ mod tests {
                 reason: "built without gemma".into()
             }
         );
-        let only_ds4 = BuildCaps {
-            ds41: true,
+        let none_built = BuildCaps {
             gemma: false,
             flint: false,
             inkling: false,
             qwen4: false,
         };
         assert_eq!(
-            family_row("flint", only_ds4).fit,
+            family_row("flint", none_built).fit,
             Fit::Disabled {
                 reason: "built without flint".into()
             }
@@ -1218,11 +1210,17 @@ mod tests {
         assert!(row(&rows, "gemma4-e4b").selectable());
     }
 
-    /// An engine only the removed C engine ran (no family hint: `DeepSeek`
-    /// V4 Flash, Qwen, GLM) is dimmed with the reason, never offered.
+    /// Unsupported legacy families (no family hint, `ds4`, `ds41`, `qwen`,
+    /// `glm`) are dimmed with the reason, never offered.
     #[test]
-    fn c_only_engines_are_not_supported_by_the_rust_engine() {
-        for family in ["", r#""family": "qwen","#, r#""family": "glm","#] {
+    fn legacy_families_are_not_supported_by_this_build() {
+        for family in [
+            "",
+            r#""family": "ds4","#,
+            r#""family": "ds41","#,
+            r#""family": "qwen","#,
+            r#""family": "glm","#,
+        ] {
             let rows = family_row_json(family);
             assert_eq!(
                 rows.fit,
@@ -1416,7 +1414,6 @@ mod tests {
     fn an_engine_this_build_cannot_run_is_disabled_first() {
         let mut m = machine(Some(16), Some(500));
         m.caps = BuildCaps {
-            ds41: true,
             gemma: true,
             flint: true,
             inkling: true,
