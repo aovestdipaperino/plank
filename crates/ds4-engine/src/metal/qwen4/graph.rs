@@ -1,0 +1,407 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! One-batch Qwen4 Metal decode graph (`ds4_qwen4_gpu_graph`,
+//! `qwen4_graph_stage_inputs`, `qwen4_graph_forward_tokens`, `ds4.c`
+//! ~59861-60082) for T in `1..=2`.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use super::attn::{self, RopeArgs};
+use super::cache::LayerCache;
+use super::profile::{self, Stage};
+use super::weights::{ResMixer, Weights};
+use super::{
+    HC_DIM, LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_EMBD, N_VOCAB, PLE_CONV,
+    PLE_NGRAM, Scratch, dense, gdn, hc, moe, ple,
+};
+use crate::metal::{Batch, Buffer, Context};
+use crate::qwen4::model::Model;
+use crate::qwen4::ple::{self as cpu_ple, PleHash};
+use crate::qwen4::rope::{Rope, text_pos3};
+use crate::{Error, Result};
+
+/// What a [`Graph::forward`] call reads back from the GPU.
+#[derive(Debug)]
+pub enum Out<'a> {
+    /// Do not run the output head or read anything back.
+    None,
+    /// Run the output head on the last token and copy its `N_VOCAB` logits.
+    Last(&'a mut [f32]),
+    /// Run the output head and `kernel_qwen4_argmax` on the last token and
+    /// read back only the 4-byte winning token id.
+    Argmax(&'a mut u32),
+}
+
+/// One session's GPU state and the graph that advances it
+/// (`ds4_qwen4_gpu_graph`).
+#[derive(Debug)]
+pub struct Graph {
+    ctx: Arc<Context>,
+    w: Arc<Weights>,
+    m: Arc<Model>,
+    s: Scratch,
+    rope: RopeArgs,
+    ple_hash: PleHash,
+    lin_state: Vec<Option<Buffer>>,
+    lin_hist: Vec<Option<Buffer>>,
+    caches: Vec<Option<LayerCache>>,
+    ple_hist: Buffer,
+    ple_prev: Vec<u32>,
+    pos3: Buffer,
+    pos: usize,
+    ctx_cap: usize,
+    mrope_delta: i32,
+    timing_calls: u64,
+}
+
+impl Graph {
+    /// Allocates per-session GPU state (GDN states and conv histories,
+    /// attention f16 K/V and indexer caches, PLE history, positions, and
+    /// [`Scratch`]) for up to `ctx_cap` positions and `cap_tokens` tokens per
+    /// forward call.
+    ///
+    /// # Errors
+    /// Zero `ctx_cap` or `cap_tokens`, or a Metal buffer allocation failure.
+    pub fn new(
+        ctx: Arc<Context>,
+        w: Arc<Weights>,
+        m: Arc<Model>,
+        ctx_cap: usize,
+        cap_tokens: usize,
+    ) -> Result<Self> {
+        if ctx_cap == 0 || cap_tokens == 0 {
+            return Err(Error::Format(
+                "qwen4 Graph::new requires nonzero ctx_cap and cap_tokens".into(),
+            ));
+        }
+        let cfg = m.config();
+        let n_trunk = cfg.n_trunk();
+        let s = Scratch::new(&ctx, cap_tokens, ctx_cap)?;
+        let rope = RopeArgs::from_rope(&Rope::from_config(cfg, None));
+        let ple_hash = PleHash::from_config(cfg);
+
+        let mut lin_state = Vec::with_capacity(n_trunk);
+        let mut lin_hist = Vec::with_capacity(n_trunk);
+        let mut caches = Vec::with_capacity(n_trunk);
+        for il in 0..n_trunk {
+            if cfg.is_linear(il) {
+                lin_state.push(Some(
+                    ctx.buffer(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM * 4)?,
+                ));
+                lin_hist.push(Some(ctx.buffer((LIN_CONV - 1) * LIN_CONV_DIM * 4)?));
+                caches.push(None);
+            } else {
+                lin_state.push(None);
+                lin_hist.push(None);
+                caches.push(Some(LayerCache::new(&ctx, ctx_cap)?));
+            }
+        }
+        let ple_hist = ctx.buffer((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
+        let ple_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
+        let pos3 = ctx.buffer_lazy(ctx_cap * 16)?;
+
+        Ok(Self {
+            ctx,
+            w,
+            m,
+            s,
+            rope,
+            ple_hash,
+            lin_state,
+            lin_hist,
+            caches,
+            ple_hist,
+            ple_prev,
+            pos3,
+            pos: 0,
+            ctx_cap,
+            mrope_delta: 0,
+            timing_calls: 0,
+        })
+    }
+
+    /// Number of tokens currently in the session state.
+    #[must_use]
+    pub const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// Maximum number of positions this graph holds.
+    #[must_use]
+    pub const fn ctx_cap(&self) -> usize {
+        self.ctx_cap
+    }
+
+    /// Resets the recurrent state and position to 0 (`qwen4_graph_reset`,
+    /// `ds4.c` ~59297). Attention K/V rows past `pos` are never read and are
+    /// overwritten as new tokens arrive.
+    pub fn reset(&mut self) {
+        for buf in self.lin_state.iter_mut().flatten() {
+            let len = buf.len();
+            buf.slice_mut(0, len).fill(0);
+        }
+        for buf in self.lin_hist.iter_mut().flatten() {
+            let len = buf.len();
+            buf.slice_mut(0, len).fill(0);
+        }
+        let ple_len = self.ple_hist.len();
+        self.ple_hist.slice_mut(0, ple_len).fill(0);
+        self.ple_prev.fill(self.m.config().ple_eos);
+        self.pos = 0;
+        self.mrope_delta = 0;
+    }
+
+    /// `qwen4_graph_stage_inputs` (`ds4.c` ~59861): reads `token_embd` rows
+    /// and tiles them to 4 streams in `s.r`, writes `text_pos3` at `pos..`,
+    /// and gathers PLE n-gram rows in groups of 256 into `s.ple_emb`.
+    fn stage_inputs(&mut self, toks: &[u32]) -> Result<()> {
+        let t = toks.len();
+        let cfg = self.m.config();
+        let mut r_host = vec![0.0f32; t * HC_DIM];
+        let mut pos3_host = vec![0i32; t * 4];
+        for (i, &tok) in toks.iter().enumerate() {
+            let base = i * HC_DIM;
+            self.m.embedding(tok, &mut r_host[base..base + N_EMBD])?;
+            for s in 1..cfg.n_hc {
+                r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
+            }
+            let p = text_pos3(
+                u32::try_from(self.pos + i).map_err(|_| Error::Format("pos fits u32".into()))?,
+            );
+            let p0 = p[0].cast_signed();
+            let p1 = p[1].cast_signed();
+            let p2 = p[2].cast_signed();
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&[p0, p1, p2, 0]);
+        }
+        self.s.r.write_f32(0, &r_host);
+        self.pos3.write_i32(self.pos * 4, &pos3_host);
+
+        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
+        let mut ple_host = vec![0.0f32; t * N_EMBD];
+        let mut ids = vec![0u32; 256 * heads];
+        for (i, &tok) in toks.iter().enumerate() {
+            let slot = i % 256;
+            cpu_ple::step_rows(
+                &self.ple_hash,
+                tok,
+                &mut self.ple_prev,
+                &mut ids[slot * heads..(slot + 1) * heads],
+            );
+            if slot == 255 || i + 1 == t {
+                let start = (i / 256) * 256;
+                let count = i - start + 1;
+                self.m.ngram_rows(
+                    &ids[..count * heads],
+                    &mut ple_host[start * N_EMBD..(start + count) * N_EMBD],
+                )?;
+            }
+        }
+        self.s.ple_emb.write_f32(0, &ple_host);
+        Ok(())
+    }
+
+    /// `qwen4_graph_forward_tokens` (`ds4.c` ~59910) for `toks.len()` in
+    /// `1..=2`: stages inputs on the host, encodes all 40 trunk layers (with a
+    /// [`Batch::flush`] after layer 2 so the GPU starts while the host encodes
+    /// the rest) plus the output head when requested, executes, and reads back
+    /// the requested output.
+    ///
+    /// # Errors
+    /// `toks.len()` outside `1..=2` or above `cap_tokens`, a token outside the
+    /// vocabulary, `pos + toks.len() > ctx_cap`, an undersized `Out::Last`
+    /// slice, or a Metal or file-read failure.
+    pub fn forward(&mut self, toks: &[u32], out: Out<'_>) -> Result<()> {
+        let t = toks.len();
+        if t == 0 || t > 2 || t > self.s.cap_tokens {
+            return Err(Error::Unsupported(format!(
+                "qwen4 Graph::forward only supports T in 1..=2 within cap_tokens (got {t})"
+            )));
+        }
+        if self.pos + t > self.ctx_cap {
+            return Err(Error::Format(format!(
+                "qwen4 Graph::forward: {} + {t} exceeds ctx_cap {}",
+                self.pos, self.ctx_cap
+            )));
+        }
+        for &tok in toks {
+            if tok as usize >= N_VOCAB {
+                return Err(Error::Format(format!(
+                    "qwen4 token {tok} is outside the vocabulary ({N_VOCAB})"
+                )));
+            }
+        }
+        if let Out::Last(ref dst) = out
+            && dst.len() < N_VOCAB
+        {
+            return Err(Error::Format(format!(
+                "qwen4 Graph::forward: logits slice too short ({} < {N_VOCAB})",
+                dst.len()
+            )));
+        }
+
+        let pos0 = self.pos;
+        let timing = profile::level();
+        let prof_on = (timing == 2 && t > 1) || (timing == 3 && t == 1);
+        let flush_layer = if timing < 2 && self.w.layers.len() > 2 {
+            2usize
+        } else {
+            0
+        };
+
+        let t0 = (timing > 0).then(Instant::now);
+        self.stage_inputs(toks)?;
+        let t1 = (timing > 0).then(Instant::now);
+
+        let mut batch = self.ctx.batch()?;
+        self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer)?;
+        if matches!(out, Out::Last(_) | Out::Argmax(_)) {
+            let last_r = self.s.r.f32s((t - 1) * HC_DIM, HC_DIM);
+            hc::mix(&mut batch, &self.s, &self.w.output_hc, last_r, 1)?;
+            dense::gemv(
+                &mut batch,
+                self.s.logits.all(),
+                &self.w.output,
+                self.s.mixed.all(),
+                1,
+            )?;
+            if matches!(out, Out::Argmax(_)) {
+                moe::argmax(&mut batch, &self.s, self.s.logits.all(), N_VOCAB)?;
+            }
+        }
+
+        let t2 = (timing > 0).then(Instant::now);
+        let gpu_ns = if timing > 0 {
+            batch.finish_gpu_ns()?
+        } else {
+            batch.finish()?;
+            0
+        };
+        let t3 = (timing > 0).then(Instant::now);
+
+        match out {
+            Out::None => {}
+            Out::Last(dst) => {
+                let row = self.s.logits.read_f32(0, N_VOCAB);
+                dst[..N_VOCAB].copy_from_slice(&row);
+            }
+            Out::Argmax(dst) => {
+                let raw = self.s.argmax_idx.read_i32(0, 1)[0];
+                *dst = u32::try_from(raw)
+                    .map_err(|_| Error::Format(format!("qwen4 argmax returned {raw}")))?;
+            }
+        }
+
+        self.pos += t;
+
+        if timing > 0
+            && let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3)
+        {
+            let t4 = Instant::now();
+            profile::add(Stage::Stage, elapsed_ns(t1, t0));
+            profile::add(Stage::Encode, elapsed_ns(t2, t1));
+            profile::add(Stage::Gpu, gpu_ns);
+            profile::add(Stage::Read, elapsed_ns(t4, t3));
+            self.timing_calls += 1;
+            if self.timing_calls.is_multiple_of(50) {
+                eprintln!("qwen4 forward(T={t}) avg ms: {}", profile::line(50));
+                profile::reset();
+            }
+        }
+
+        Ok(())
+    }
+
+    fn encode_trunk<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        pos0: usize,
+        t: usize,
+        prof_on: bool,
+        flush_layer: usize,
+    ) -> Result<()> {
+        let mut prof_last = prof_on.then(Instant::now);
+        for (il, layer) in self.w.layers.iter().enumerate() {
+            if let Some(ple_w) = &layer.ple {
+                ple::apply(batch, &self.s, ple_w, self.ple_hist.all(), t)?;
+            }
+            if prof_on {
+                self.prof_boundary(batch, &mut prof_last, Stage::Ple)?;
+            }
+
+            hc::mix(batch, &self.s, &layer.hc_attn, self.s.r.all(), t)?;
+            if prof_on {
+                self.prof_boundary(batch, &mut prof_last, Stage::HcAttn)?;
+            }
+
+            let mixer_stage = match &layer.mixer {
+                ResMixer::Gdn(gw) => {
+                    let st = self.lin_state[il].as_ref().expect("GDN state");
+                    let hi = self.lin_hist[il].as_ref().expect("GDN hist");
+                    gdn::step(batch, &self.s, gw, st.all(), hi.all(), t)?;
+                    Stage::Gdn
+                }
+                ResMixer::Attn(aw) => {
+                    let cache = self.caches[il].as_ref().expect("attention cache");
+                    attn::step(
+                        batch,
+                        &self.s,
+                        aw,
+                        cache,
+                        self.pos3.all(),
+                        &self.rope,
+                        pos0,
+                        t,
+                    )?;
+                    Stage::Attn
+                }
+            };
+            // M8 steering hook (attention/GDN): in the C (ds4.c ~59995),
+            // `qwen4_graph_apply_steering_attn` projects `s.blk` (`t` rows of
+            // `N_EMBD`) here, right before `hc::combine`.
+            if prof_on {
+                self.prof_boundary(batch, &mut prof_last, mixer_stage)?;
+            }
+
+            hc::combine(batch, self.s.r.all(), self.s.blk.all(), self.s.inj.all(), t)?;
+            hc::mix(batch, &self.s, &layer.hc_ffn, self.s.r.all(), t)?;
+            if prof_on {
+                self.prof_boundary(batch, &mut prof_last, Stage::HcFfn)?;
+            }
+
+            moe::step(batch, &self.s, &layer.ffn, t)?;
+            // M8 steering hook (FFN/MoE): in the C (ds4.c ~60024),
+            // `qwen4_graph_apply_steering_ffn` projects `s.r` (`t * N_HC` rows
+            // of `N_EMBD`) here, immediately after `moe::step` (whose
+            // `moe_reduce` folds the FFN `hc::combine` into `s.r`).
+            if prof_on {
+                self.prof_boundary(batch, &mut prof_last, Stage::Moe)?;
+            }
+
+            if flush_layer > 0 && il + 1 == flush_layer {
+                batch.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn prof_boundary<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        last: &mut Option<Instant>,
+        stage: Stage,
+    ) -> Result<()> {
+        let finished = std::mem::replace(batch, self.ctx.batch()?);
+        finished.finish()?;
+        let now = Instant::now();
+        if let Some(prev) = last.replace(now) {
+            profile::add(stage, elapsed_ns(now, prev));
+        }
+        Ok(())
+    }
+}
+
+fn elapsed_ns(end: Instant, start: Instant) -> u64 {
+    u64::try_from(end.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
+}
