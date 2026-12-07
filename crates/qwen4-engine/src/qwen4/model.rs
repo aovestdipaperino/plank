@@ -14,7 +14,6 @@
 //! the MTP block (`blk.40.*`) is bound into [`MtpLayerWeights`].
 
 use std::fs::File;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -592,7 +591,7 @@ impl Model {
     /// `n` bytes at absolute offset `offset`, counted as resident.
     fn load(&self, offset: u64, n: u64) -> Result<Arc<[u8]>> {
         let mut buf = vec![0u8; to_usize(n)];
-        self.file.read_exact_at(&mut buf, offset)?;
+        pread_exact(&self.file, &mut buf, offset)?;
         Ok(buf.into())
     }
 
@@ -601,9 +600,9 @@ impl Model {
     ///
     /// # Errors
     /// `Error::Io` when the read fails.
-    #[cfg(feature = "metal")]
+    #[cfg(all(feature = "metal", target_os = "macos"))]
     pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        self.file.read_exact_at(buf, offset)?;
+        pread_exact(&self.file, buf, offset)?;
         Ok(())
     }
 
@@ -698,7 +697,7 @@ impl Model {
         }
         let rb = u(t.ty.row_bytes(t.cols()));
         let mut buf = vec![0u8; to_usize(rb)];
-        self.file.read_exact_at(&mut buf, t.offset + tok * rb)?;
+        pread_exact(&self.file, &mut buf, t.offset + tok * rb)?;
         q8_0::dequant_row(&buf, &mut out[..t.cols()]);
         Ok(())
     }
@@ -722,7 +721,7 @@ impl Model {
                     t.dims[1]
                 )));
             }
-            self.file.read_exact_at(&mut buf, t.offset + row * rb)?;
+            pread_exact(&self.file, &mut buf, t.offset + row * rb)?;
             bf16::dequant_row(&buf, &mut out[i * dim..(i + 1) * dim]);
         }
         Ok(())
@@ -1055,6 +1054,31 @@ fn bind_ngram(g: &Gguf, cfg: &Config) -> Result<TensorRef> {
         )));
     }
     bind(g, &(name.into(), WType::Bf16, t.dims.clone()))
+}
+
+/// Reads exactly `buf.len()` bytes at `offset` without moving a shared cursor:
+/// `pread` on Unix, `seek_read` on Windows (which does move the handle's
+/// position, harmless here because every read on the model file is
+/// positional).
+fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut done = 0;
+        while done < buf.len() {
+            let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+            if n == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            done += n;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
