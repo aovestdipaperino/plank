@@ -6,19 +6,33 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [8.0.0] - 2026-12-07
+
+plank 8.0 is the first release with no C engine and no DeepSeek. Qwen4-35B-A3B
+becomes the default model on a native Rust engine with MTP speculation and
+directional steering; Gemma, Flint and Inkling round out the catalog. This
+section covers everything since 7.0.0, including the 7.1 line.
+
 ### Added
 
-- **DeepSeek V4.1 and Qwen run in their own process on Apple silicon.** The
-  C engine now lives in `ds4-plugin`, a separate binary the first launch
-  downloads (SHA-256 checked, one trust question naming the hash) from the
-  `ds4-plugin-v0.1.0` release, so the engine can be upgraded without a new
-  plank. Conversation state, the GPU yield for shell escapes and tool calls
-  and the single-instance lock behave as before; the KV crosses a yield by
-  file. If the plugin cannot be installed, trusted or opened, plank says so in
-  one line and runs the model in-process. `PLANK_ENGINE_PLUGINS=0` keeps the
-  in-process path, which is still what Linux and Intel Macs use. Tested on
-  DeepSeek V4.1 Flash and Qwen3.8; V4 (`dsml`) and vision still run
-  in-process.
+- **Qwen4-35B-A3B is the default model, on plank's own Rust engine.** The
+  new `qwen4fast` engine (Q4_K experts, 63 GB) and `qwen4` (Q8_0 experts,
+  80 GB) run Qwen4 natively on Metal or on CPU threads
+  (`PLANK_QWEN4_CPU=1` forces the CPU), with no C anywhere in the build.
+  The hashed n-gram embedding table stays memory-mapped on disk, so resident
+  memory is far below the file size, and the KV costs about 26 KB per token.
+  First launch offers `qwen4fast` in the engine menu, which still dims what
+  the machine cannot run; Gemma, Flint and Inkling remain one `/engines`
+  away.
+- **Qwen4 speculates with its own MTP head.** The draft layer ships inside
+  the main GGUF, so no companion file is needed. Measured on an M5 Max
+  (Q4_K): 82.9 tok/s plain against 114.8 tok/s with MTP, a 1.39x speedup at
+  86% draft acceptance, with greedy output token-for-token identical.
+- **Directional steering is back, on Qwen4.** `--dir-steering NAME`, `/steer`,
+  profile `steering` blocks and the footer badge work on any engine whose
+  `supports_steering()` is true, which today is Qwen4 on both the CPU and
+  Metal. The steering variant is part of the KV snapshot's identity, so a
+  checkpoint taken under one direction is never restored under another.
 
 - **ESC ESC and `/rewind`: go back to before an earlier prompt.** Two Escapes
   within 800 ms on an empty prompt open a picker of the recent prompts, then
@@ -108,25 +122,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   kernels and stays on the CPU off macOS. The startup line names the device.
   CI now runs the native engine crates' tests on Linux and Windows.
 
-- **The ds4 C engine builds on Linux** (#89, step 5). With `refs/ds4`
-  present, the build compiles ds4's CPU backend on Linux, or its CUDA backend
-  with `PLANK_DS4_BACKEND=cuda` (`CUDA_ARCH`, `CUDA_HOME`) or its ROCm
-  backend with `PLANK_DS4_BACKEND=rocm` (`ROCM_ARCH`, `ROCM_PATH`; `--cuda`
-  selects it, since the C runs ROCm as its CUDA backend), neither yet tested
-  on a GPU, and plank defaults to the backend that was built. A backend the core
-  was not compiled with is refused before any download or open. On the CPU
-  the vision encoder and SSD streaming are skipped, since the C refuses both
-  there. The 96 GB RAM floor now holds off macOS too. CI builds the CPU core
-  on Linux and checks the FFI layout pins against it.
-
-- **`--gpu-vram` / `--gpu-devices` place the ds4 engine's layers across GPUs**
-  (#89, step 5), as `ds4-agent` does, on a CUDA or ROCm build: `auto` uses the
-  free VRAM, `N[,N...]` gives per-device budgets in GiB, and `0` runs on the
-  CPU. The 96 GB floor now also counts the GPUs' total VRAM (`nvidia-smi`,
-  `rocm-smi`). When RAM is short but the GPUs hold the model, plank places the
-  layers with `--gpu-vram auto` instead of refusing, and the engine menu no
-  longer greys DeepSeek out on such a machine.
-
 - **Flint, a native engine.** `plank --model flint` downloads and runs
   Recursive's Flint (40B mixture-of-experts, NVFP4, ~22.9 GB) on plank's own
   Rust engine, `crates/flint-engine`, with NVFP4 kernels for Metal and the
@@ -191,8 +186,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   after compaction instead of ending cut short (upstream ds4 `e33a5b2`): the
   summary reads the start of the reply, its end is re-opened (with no
   reasoning step when it stopped in the answer, inside `<think>` when it
-  stopped there), and the model carries on mid-sentence. Checked on DeepSeek
-  V4 Flash and Gemma 4 E4B. At most four times a turn; when compaction cannot
+  stopped there), and the model carries on mid-sentence. Checked on Gemma 4
+  E4B. At most four times a turn; when compaction cannot
   make room, what was written is kept as before. The reasoning budget spans
   the whole reply, so a reply cut inside its reasoning cannot buy a fresh
   budget with each compaction.
@@ -219,13 +214,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `src/remote/limits.rs`.
 
 - **`/steer` switches direction without a restart.** The new vector is
-  swapped into the running DeepSeek model and applies to the tokens generated
+  swapped into the running Qwen4 model and applies to the tokens generated
   next; the conversation so far keeps what the old direction produced, so the
-  KV ladder's rungs are dropped, as for a scale change. This needs
-  `ds4_session_set_directional_steering_file`, which the C reference gains on
-  the `aovestdipaperino/ds4` fork (`ae9c589`, branch
-  `live-steering-direction`); an engine that refuses the switch falls back to
-  restarting into the direction with the session resumed. A GPU-yield reload
+  KV ladder's rungs are dropped, as for a scale change. An engine that refuses
+  the switch falls back to restarting into the direction with the session
+  resumed. A GPU-yield reload
   re-applies the switched direction before the KV is restored.
 
 ### Fixed
@@ -289,10 +282,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (a 70-minute repro of exactly this is what found it). The turn now also ends
   once a call has been refused across four stanzas, consecutive or not,
   clearing only when the model strings two clean stanzas together.
-- **DeepSeek assistant messages rebuilt from text end their turn.** A reply
-  tokenized from text (after compaction, from a session reloaded without its
-  tokens, or a prefix turn) lacked the end-of-sentence token every reply
-  carries in ds4, so the next user message read as more of the same reply.
 - **The `/hints` instruction is never mistaken for your prompt** in session
   listings, the window title or the turn-finished notification.
 
@@ -348,7 +337,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Platform docs** (#89, step 9). `docs/PLATFORMS.md` has the support matrix
   (engines, backends, sandbox and desktop features on each OS), the build
   requirements per OS including the CUDA and ROCm builds, the memory floor,
-  the WSL2 route for DeepSeek and Qwen on Windows, and what is not done yet.
+  and what is not done yet.
   The README and the crate's description no longer say macOS only.
 
 - **Notifications on Linux and Windows borrow the host terminal's identity**
@@ -386,14 +375,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `microcompacted: cleared N old tool result(s), reclaimed X KB`, in the
   thinking grey.
 
-- **DeepSeek and Qwen edit with exact old text by default.** The tools prompt
-  no longer teaches `[upto]` anchored edits to the DSML and Qwen models, and
-  the edit tool refuses the marker there, matching the C since `--edit-upto`
-  became opt-in (upstream `b030961`: the V4 Flash checkpoint struggles with
-  anchored edits). Gemma keeps `[upto]`, and `tools.editUpto` turns it on or
-  off for every model. The system prompt changes, so the first launch
-  rebuilds its KV checkpoint once.
-
 - **Steering directions are named.** `--dir-steering NAME` loads a direction
   stored for the model in `~/.plank/models/vectors.json`, the file `pt
   vectorize … -n NAME` writes, keyed by the model's engine name (its file
@@ -406,15 +387,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `recommendedModel` through `"steering": {"direction", "ffn", "attn",
   "from"}` (`ffn` 1.0 and `attn` 0.0 when absent), applied when that engine is
   the one selected unless `--dir-steering` names another.
-- **`crates/local-inference-engine`.** The ds4 C engine build, its FFI and the
-  Metal kernel lookup moved into a workspace crate with a safe `Model`/`Session`
-  API over both the ds4 engine and Gemma, which other tools (`pt`) link.
-
 ### Removed
 
-- **The settings that only the ds4 C engine read.** The C engine is gone
-  (DeepSeek V4.1 runs on the pure-Rust engine), and since then these parsed
-  and did nothing. They are now refused as unknown options: `--mtp-model`,
+- **DeepSeek.** DeepSeek V4 Flash, V4 Pro and V4.1 are no longer supported,
+  together with the DSML tool-call syntax, the ds4 engine (C and Rust), the
+  `ds4-plugin` process that 7.1.1 used for them on Apple silicon, and the
+  `.ds4.kv` / `.ds41.kv` session families. A DeepSeek GGUF given with `-m` no
+  longer loads. Existing transcripts stay on disk untouched.
+- **Qwen3.8-Flash-Next and the older Qwen manifests.** Qwen4 replaces them.
+
+- **The settings that only the ds4 C engine read.** With the C engine gone
+  they parsed and did nothing. They are now refused as unknown options: `--mtp-model`,
   `--mtp-draft`, `--mtp-margin`, `--mtp-confidence`, `--mtp-strict`,
   `--quality`, `--warm-weights`, `--ssd-streaming` and the
   `--ssd-streaming-*` options, `--simulate-used-memory`, `--gpu-vram` and
@@ -427,16 +410,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--kv-budget-bytes`) are refused as unknown options, and `plank serve`
   always serves one engine to one client at a time. `/info` no longer carries
   a shared-status block; a client still accepts one from an older server.
-
-- **Directional steering.** Only the C engine applied steering vectors, so the
-  `--dir-steering`, `--dir-steering-ffn`, `--dir-steering-attn` and
-  `--dir-steering-from` flags (and the older `--dir-steering-file`) are refused
-  as unknown options, and `/steer` and the footer's steering segment are gone.
-  A `steering` block in a profile or in an `engines.local.json` entry is
-  ignored like any other unknown key, and an engine entry that carries one
-  now loads instead of being dropped. KV checkpoints
-  keep their keys. `~/.plank/models/vectors.json` is untouched and `pt` still
-  reads and writes it.
 
 ## [7.0.0] - 2026-10-07
 
