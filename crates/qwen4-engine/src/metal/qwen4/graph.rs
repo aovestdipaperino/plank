@@ -11,6 +11,7 @@ use std::time::Instant;
 use super::args::DirectionalSteeringProjectArgs;
 use super::attn::{self, RopeArgs};
 use super::cache::LayerCache;
+use super::mtp::{self, MAX_MTP_TOKENS, MtpOut, MtpScratch};
 use super::profile::{self, Stage};
 use super::weights::{ResMixer, Weights};
 use super::{
@@ -19,6 +20,7 @@ use super::{
 };
 use crate::metal::{Args, Batch, Buffer, Context, Grid, View};
 use crate::qwen4::model::{Model, WType};
+use crate::qwen4::mtp::resolve_draft_rows;
 use crate::qwen4::ple::{self as cpu_ple, PleHash};
 use crate::qwen4::rope::{Rope, text_pos3};
 use crate::qwen4::steering::{self, SteeringConfig};
@@ -98,6 +100,9 @@ pub struct Graph {
     lin_state: Vec<Option<Buffer>>,
     lin_hist: Vec<Option<Buffer>>,
     caches: Vec<Option<LayerCache>>,
+    mtp_scratch: Option<MtpScratch>,
+    mtp_cache: Option<LayerCache>,
+    mtp_pos: usize,
     ple_hist: Buffer,
     ple_prev: Vec<u32>,
     pos3: Buffer,
@@ -171,6 +176,14 @@ impl Graph {
         let ple_hist = ctx.buffer((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
         let ple_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
         let pos3 = ctx.buffer_lazy(ctx_cap * 16)?;
+        let (mtp_scratch, mtp_cache) = if w.mtp.is_some() {
+            (
+                Some(MtpScratch::new(&ctx)?),
+                Some(LayerCache::new(&ctx, ctx_cap)?),
+            )
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             ctx,
@@ -183,6 +196,9 @@ impl Graph {
             lin_state,
             lin_hist,
             caches,
+            mtp_scratch,
+            mtp_cache,
+            mtp_pos: 0,
             ple_hist,
             ple_prev,
             pos3,
@@ -215,10 +231,41 @@ impl Graph {
         self.s.cap_tokens
     }
 
-    /// Total bytes held by the graph's [`Scratch`] buffers.
+    /// Total bytes held by the graph's [`Scratch`] buffers (plus MTP scratch
+    /// when allocated).
     #[must_use]
-    pub const fn scratch_bytes(&self) -> u64 {
-        self.s.bytes()
+    pub fn scratch_bytes(&self) -> u64 {
+        self.s.bytes() + self.mtp_scratch.as_ref().map_or(0, MtpScratch::bytes)
+    }
+
+    /// Whether the loaded model carries a layer-40 MTP predictor.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.mtp_scratch.is_some()
+    }
+
+    /// Next position in the MTP predictor's KV cache.
+    #[must_use]
+    pub const fn mtp_pos(&self) -> usize {
+        self.mtp_pos
+    }
+
+    /// Leading row count used for argmax-only MTP drafting
+    /// (`PLANK_QWEN4_MTP_DRAFT_ROWS`, default `65_536`).
+    #[must_use]
+    pub fn mtp_draft_rows() -> usize {
+        mtp::draft_rows_from_env()
+    }
+
+    /// Zeroes layer 40's MTP cache rows `pos..mtp_pos` and clamps `mtp_pos`
+    /// to `pos`.
+    pub fn truncate_mtp(&mut self, pos: usize) {
+        if let Some(cache) = &mut self.mtp_cache
+            && pos < self.mtp_pos
+        {
+            cache.zero_rows(pos, self.mtp_pos);
+        }
+        self.mtp_pos = self.mtp_pos.min(pos);
     }
 
     /// Installs or clears directional steering on this graph.
@@ -333,6 +380,10 @@ impl Graph {
         let ple_len = self.ple_hist.len();
         self.ple_hist.slice_mut(0, ple_len).fill(0);
         self.ple_prev.fill(self.m.config().ple_eos);
+        if let Some(cache) = &mut self.mtp_cache {
+            cache.zero_rows(0, self.mtp_pos);
+        }
+        self.mtp_pos = 0;
         self.pos = 0;
         self.mrope_delta = 0;
     }
@@ -520,6 +571,120 @@ impl Graph {
         Ok(())
     }
 
+    /// Runs `next_tokens.len()` (`1..=3`) causal MTP predictor steps at `idx`
+    /// in a single command buffer (`qwen4_graph_mtp_steps`, `ds4.c` ~60250),
+    /// reading consecutive pre-mixer trunk streams from `s.r[row..row + T]`
+    /// directly on the GPU.
+    ///
+    /// # Errors
+    /// If the model has no MTP block, `next_tokens` is empty or exceeds 3,
+    /// `row + T > cap_tokens`, `idx + T > ctx_cap`, a token is outside the
+    /// vocabulary, an output slice is too short, or Metal fails.
+    pub fn mtp_steps(
+        &mut self,
+        row: usize,
+        next_tokens: &[u32],
+        idx: usize,
+        out: MtpOut<'_>,
+    ) -> Result<()> {
+        let t = next_tokens.len();
+        if t == 0 || t > MAX_MTP_TOKENS {
+            return Err(Error::Unsupported(format!(
+                "qwen4 Graph::mtp_steps requires T in 1..={MAX_MTP_TOKENS} (got {t})"
+            )));
+        }
+        if row + t > self.s.cap_tokens {
+            return Err(Error::Format(format!(
+                "qwen4 Graph::mtp_steps: row {row} + {t} exceeds cap_tokens {}",
+                self.s.cap_tokens
+            )));
+        }
+        if idx + t > self.ctx_cap {
+            return Err(Error::Format(format!(
+                "qwen4 Graph::mtp_steps: idx {idx} + {t} exceeds ctx_cap {}",
+                self.ctx_cap
+            )));
+        }
+        for &tok in next_tokens {
+            if tok as usize >= N_VOCAB {
+                return Err(Error::Format(format!(
+                    "qwen4 MTP token {tok} is outside the vocabulary ({N_VOCAB})"
+                )));
+            }
+        }
+        let (head_rows, do_argmax) = match &out {
+            MtpOut::None => (0, false),
+            MtpOut::Argmax(_) => (Self::mtp_draft_rows(), true),
+            MtpOut::ArgmaxRows(_, r) => (resolve_draft_rows(*r, N_VOCAB), true),
+            MtpOut::Last(dst) => {
+                if dst.len() < N_VOCAB {
+                    return Err(Error::Format(format!(
+                        "qwen4 Graph::mtp_steps: logits slice too short ({} < {N_VOCAB})",
+                        dst.len()
+                    )));
+                }
+                (N_VOCAB, false)
+            }
+        };
+
+        let Some(mtp_w) = self.w.mtp.as_ref() else {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::mtp_steps: model has no MTP block".into(),
+            ));
+        };
+        let Some(ms) = self.mtp_scratch.as_ref() else {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::mtp_steps: missing MTP scratch".into(),
+            ));
+        };
+        let Some(mtp_cache) = self.mtp_cache.as_ref() else {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::mtp_steps: missing MTP cache".into(),
+            ));
+        };
+
+        let mut emb = vec![0.0f32; t * N_EMBD];
+        for (i, &tok) in next_tokens.iter().enumerate() {
+            self.m
+                .embedding(tok, &mut emb[i * N_EMBD..(i + 1) * N_EMBD])?;
+        }
+        ms.e.write_f32(0, &emb);
+
+        let mut batch = self.ctx.batch()?;
+        mtp::encode_steps(
+            &mut batch,
+            &self.s,
+            ms,
+            mtp_w,
+            &self.w.output,
+            mtp_cache,
+            self.pos3.all(),
+            &self.rope,
+            &self.s.r,
+            row,
+            t,
+            idx,
+            head_rows,
+            do_argmax,
+        )?;
+        batch.finish()?;
+
+        match out {
+            MtpOut::None => {}
+            MtpOut::Argmax(dst) | MtpOut::ArgmaxRows(dst, _) => {
+                let raw = self.s.argmax_idx.read_i32(0, 1)[0];
+                *dst = u32::try_from(raw)
+                    .map_err(|_| Error::Format(format!("qwen4 MTP argmax returned {raw}")))?;
+            }
+            MtpOut::Last(dst) => {
+                let logits = self.s.logits.read_f32(0, N_VOCAB);
+                dst[..N_VOCAB].copy_from_slice(&logits);
+            }
+        }
+        self.mtp_pos = idx + t;
+        Ok(())
+    }
+
     fn validate_forward(&mut self, toks: &[u32], out: &Out<'_>) -> Result<()> {
         let t = toks.len();
         if t == 0 || t > self.s.cap_tokens {
@@ -656,7 +821,9 @@ impl Graph {
         flush_layer: usize,
     ) -> Result<bool> {
         let mut prof_last = prof_on.then(Instant::now);
-        let fuse_decode = t == 1 && decode_fusions_enabled();
+        // Never ping-pong R into hc_u when MTP is present so self.s.r always
+        // holds the trunk's final pre-mixer streams [0..T] for mtp_steps.
+        let fuse_decode = t == 1 && self.w.mtp.is_none() && decode_fusions_enabled();
         let mut r_alt = false;
         for (il, layer) in self.w.layers.iter().enumerate() {
             let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };

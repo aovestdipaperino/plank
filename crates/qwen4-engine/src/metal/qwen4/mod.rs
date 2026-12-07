@@ -52,6 +52,7 @@ pub mod gdn;
 pub mod graph;
 pub mod hc;
 pub mod moe;
+pub mod mtp;
 pub mod ple;
 pub mod probe;
 pub mod profile;

@@ -82,6 +82,29 @@ impl LayerCache {
             block_k: le_to_u16s(&self.block_k.read_bytes(0, n_blocks * IDX_HEAD_DIM * 2)),
         }
     }
+
+    /// Zeroes rows `start..end` (clamped to `ctx_cap`) and any pooled block
+    /// keys from `start / 4` through `end.div_ceil(4)` (between batches only).
+    pub fn zero_rows(&mut self, start: usize, end: usize) {
+        let s = start.min(self.ctx_cap);
+        let e = end.min(self.ctx_cap);
+        if s >= e {
+            return;
+        }
+        let n = e - s;
+        self.k.slice_mut(s * KV_DIM * 2, n * KV_DIM * 2).fill(0);
+        self.v.slice_mut(s * KV_DIM * 2, n * KV_DIM * 2).fill(0);
+        self.ik
+            .slice_mut(s * IDX_HEAD_DIM * 4, n * IDX_HEAD_DIM * 4)
+            .fill(0);
+        let bs = s / 4;
+        let be = e.div_ceil(4).min(self.ctx_cap / 4 + 1);
+        if bs < be {
+            self.block_k
+                .slice_mut(bs * IDX_HEAD_DIM * 2, (be - bs) * IDX_HEAD_DIM * 2)
+                .fill(0);
+        }
+    }
 }
 
 fn u16s_to_le(vals: &[u16]) -> Vec<u8> {

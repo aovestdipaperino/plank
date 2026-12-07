@@ -524,3 +524,27 @@ pub struct DirectionalSteeringProjectArgs {
 }
 const _: () = assert!(size_of::<DirectionalSteeringProjectArgs>() == 20);
 pod!(DirectionalSteeringProjectArgs);
+
+/// `ds4_metal_args_qwen4_mtp_stage` (`metal/qwen4.metal` line 4833;
+/// `ds4_gpu_qwen4_mtp_stage_tensor`, `ds4_metal.m` ~50181).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MtpStageArgs {
+    pub n_embd: u32,
+    pub n_hc: u32,
+    pub pad0: u32,
+    pub eps: f32,
+}
+const _: () = assert!(size_of::<MtpStageArgs>() == 16);
+pod!(MtpStageArgs);
+
+/// `ds4_metal_args_qwen4_mtp_combine` (`metal/qwen4.metal` line 4883;
+/// `ds4_gpu_qwen4_mtp_combine_tensor`, `ds4_metal.m` ~50200).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct MtpCombineArgs {
+    pub n_embd: u32,
+    pub n_hc: u32,
+}
+const _: () = assert!(size_of::<MtpCombineArgs>() == 8);
+pod!(MtpCombineArgs);
