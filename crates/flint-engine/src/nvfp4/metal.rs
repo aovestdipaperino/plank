@@ -281,6 +281,15 @@ pub(crate) fn max_buffer_len_of(dev: &MetalDevice) -> Option<u64> {
     u64::try_from(raw.maxBufferLength()).ok()
 }
 
+/// Whether `dev` is the virtualized GPU of a macOS VM ("Apple Paravirtual
+/// device"), as on GitHub's macOS runners: its f16 arithmetic does not track
+/// real Apple silicon closely enough for the tightest parity tests.
+#[cfg(test)]
+pub(crate) fn is_paravirtual(dev: &MetalDevice) -> bool {
+    let raw: &ProtocolObject<dyn MTLDevice> = dev.device().as_ref();
+    raw.name().to_string().contains("Paravirtual")
+}
+
 /// `maxBufferLength` of Metal device 0, or `None` when none opens.
 pub(crate) fn max_buffer_len() -> Option<u64> {
     let candle_core::Device::Metal(dev) = candle_core::Device::new_metal(0).ok()? else {
