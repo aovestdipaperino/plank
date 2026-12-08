@@ -7,6 +7,13 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+**v8.0.2: Standard public Qwen4 GGUFs (`ggml-org/Qwen4-35B-A3B-GGUF`).**
+`qwen4-engine` now loads standard multi-shard `llama.cpp` Qwen4 GGUFs directly
+(fused HC/GDN tensors, `IQ4_NL`/`Q8_0` n-gram tables, and standalone MTP
+sidecars) at matching decode/prefill/MTP speed. `qwen4fast` and `qwen4` in
+`engines.json` now download directly from `ggml-org/Qwen4-35B-A3B-GGUF`
+(~35 GB for `qwen4fast` instead of 63 GB, ~51 GB for `qwen4` instead of 80 GB).
+
 **v8.0.0: Qwen4 on plank's own engine, and goodbye DeepSeek.** Qwen4-35B-A3B
 is the new default model. It runs on a Rust engine written for plank, on Metal,
 and it speculates with its own built-in
