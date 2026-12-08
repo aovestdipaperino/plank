@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
 
@@ -61,18 +61,22 @@ pub struct TensorInfo {
     pub dims: Vec<u64>,
     /// The ggml type id, as stored.
     pub ggml_type: u32,
-    /// Byte offset from [`Gguf::data_start`].
+    /// Byte offset from the shard's `data_start`.
     pub offset: u64,
+    /// Shard file index (`0` for single-file GGUFs).
+    pub shard: usize,
 }
 
-/// A parsed GGUF header.
+/// A parsed GGUF header (single file or merged multi-shard split).
 #[derive(Debug)]
 pub struct Gguf {
     pub version: u32,
     metadata: HashMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
-    /// Absolute file offset of the first tensor byte.
+    /// Absolute file offset of the first tensor byte in shard 0.
     pub data_start: u64,
+    /// Per-shard `data_start` offsets (`shard_starts[0] == data_start`).
+    pub shard_starts: Vec<u64>,
     pub alignment: u64,
 }
 
@@ -234,6 +238,60 @@ fn read_array<R: Read>(c: &mut Counting<R>, depth: u32) -> Result<Value> {
 }
 
 impl Gguf {
+    /// Opens `path` and, if it belongs to a multi-file GGUF split
+    /// (`split.count > 1`, standard `llama.cpp` `*-XXXXX-of-YYYYY.gguf`
+    /// naming), opens every sibling shard in order `0..count` and merges their
+    /// tensor tables. Metadata comes from shard 0.
+    ///
+    /// Returns the merged [`Gguf`] and the ordered shard paths (`paths[t.shard]`).
+    ///
+    /// # Errors
+    /// [`Error::Io`] if any shard cannot be read, [`Error::Format`] if the
+    /// split naming or headers are inconsistent.
+    pub fn open_all(path: &Path) -> Result<(Self, Vec<PathBuf>)> {
+        let first = Self::open(path)?;
+        let count = first.split_count().unwrap_or(1);
+        if count <= 1 {
+            return Ok((first, vec![path.to_path_buf()]));
+        }
+        let paths = split_shard_paths(path, count)?;
+        let mut merged = if first.split_no() == Some(0) && paths[0] == path {
+            first
+        } else {
+            Self::open(&paths[0])?
+        };
+        if merged.split_no().unwrap_or(0) != 0 {
+            return Err(Error::Format(format!(
+                "split shard 0 ({}) declares split.no = {:?}",
+                paths[0].display(),
+                merged.split_no()
+            )));
+        }
+        for (idx, shard_path) in paths.iter().enumerate().skip(1) {
+            let shard = Self::open(shard_path)?;
+            if shard.split_count() != Some(count) {
+                return Err(Error::Format(format!(
+                    "split shard {} declares split.count = {:?}, expected {count}",
+                    shard_path.display(),
+                    shard.split_count()
+                )));
+            }
+            if shard.split_no().map(|n| n as usize) != Some(idx) {
+                return Err(Error::Format(format!(
+                    "split shard {} declares split.no = {:?}, expected {idx}",
+                    shard_path.display(),
+                    shard.split_no()
+                )));
+            }
+            merged.shard_starts.push(shard.data_start);
+            for mut t in shard.tensors {
+                t.shard = idx;
+                merged.tensors.push(t);
+            }
+        }
+        Ok((merged, paths))
+    }
+
     /// Reads the header of the GGUF file at `path`.
     ///
     /// # Errors
@@ -295,6 +353,7 @@ impl Gguf {
                 dims,
                 ggml_type,
                 offset,
+                shard: 0,
             });
         }
 
@@ -308,6 +367,7 @@ impl Gguf {
             metadata,
             tensors,
             data_start,
+            shard_starts: vec![data_start],
             alignment,
         })
     }
@@ -377,11 +437,94 @@ impl Gguf {
         self.metadata.get(key)
     }
 
+    /// A `u16` or `u32` value widened to `u32`, `None` if absent or another type.
+    #[must_use]
+    pub fn u16_or_u32(&self, key: &str) -> Option<u32> {
+        match self.metadata.get(key)? {
+            Value::U16(v) => Some(u32::from(*v)),
+            Value::U32(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Total shard count (`split.count`), when the file is part of a split GGUF.
+    #[must_use]
+    pub fn split_count(&self) -> Option<u32> {
+        self.u16_or_u32("split.count")
+    }
+
+    /// Zero-based shard index (`split.no`), when the file is part of a split GGUF.
+    #[must_use]
+    pub fn split_no(&self) -> Option<u32> {
+        self.u16_or_u32("split.no")
+    }
+
+    /// Absolute byte offset of `t` within its shard file `t.shard`.
+    #[must_use]
+    pub fn tensor_abs_offset(&self, t: &TensorInfo) -> u64 {
+        self.shard_starts[t.shard] + t.offset
+    }
+
     /// A tensor-table entry by name.
     #[must_use]
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
     }
+}
+
+/// Derives all `count` sibling shard paths from either:
+/// - `llama.cpp`-style split naming `<prefix>-XXXXX-of-YYYYY.gguf`, or
+/// - plank's managed install naming `<id>.gguf` + `<id>.main-2.gguf`, `<id>.main-3.gguf`, …
+fn split_shard_paths(path: &Path, count: u32) -> Result<Vec<PathBuf>> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| Error::Format("split GGUF path has no UTF-8 filename".into()))?;
+    let stem = name.strip_suffix(".gguf").ok_or_else(|| {
+        Error::Format(format!(
+            "split GGUF filename {name} does not end with .gguf"
+        ))
+    })?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    if let Some((prefix, rest)) = stem.rsplit_once("-of-") {
+        let declared_count: u32 = rest.parse().map_err(|_| {
+            Error::Format(format!(
+                "split GGUF filename {name} has non-numeric shard count {rest}"
+            ))
+        })?;
+        if declared_count != count {
+            return Err(Error::Format(format!(
+                "split GGUF filename {name} declares {declared_count} shards, header says {count}"
+            )));
+        }
+        let width = rest.len().max(5);
+        let (base, idx_str) = prefix.rsplit_once('-').ok_or_else(|| {
+            Error::Format(format!(
+                "split GGUF filename {name} does not match *-XXXXX-of-YYYYY.gguf"
+            ))
+        })?;
+        if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Format(format!(
+                "split GGUF filename {name} has non-numeric shard index {idx_str}"
+            )));
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for i in 1..=count {
+            out.push(parent.join(format!("{base}-{i:0width$}-of-{count:0width$}.gguf")));
+        }
+        return Ok(out);
+    }
+    // Plank managed layout: `<id>.gguf`, `<id>.main-2.gguf`, `<id>.main-3.gguf`, …
+    let base = stem
+        .rsplit_once(".main-")
+        .filter(|(_, idx)| !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(stem, |(b, _)| b);
+    let mut out = Vec::with_capacity(count as usize);
+    out.push(parent.join(format!("{base}.gguf")));
+    for i in 2..=count {
+        out.push(parent.join(format!("{base}.main-{i}.gguf")));
+    }
+    Ok(out)
 }
 #[cfg(test)]
 mod tests {
@@ -513,5 +656,80 @@ mod tests {
     fn nesting_beyond_depth_8_is_refused() {
         let bytes = Builder::new().kv_nested_u16s("nested", 10, &[1]).build();
         assert!(matches!(Gguf::parse(&bytes[..]), Err(Error::Format(_))));
+    }
+
+    #[test]
+    fn open_all_merges_multi_shard_splits() {
+        let dir = std::env::temp_dir().join(format!("qwen4_split_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("m-00001-of-00003.gguf");
+        let p2 = dir.join("m-00002-of-00003.gguf");
+        let p3 = dir.join("m-00003-of-00003.gguf");
+        let b1 = Builder::new()
+            .kv_string("general.architecture", "qwen4exp")
+            .kv_u16("split.no", 0)
+            .kv_u16("split.count", 3)
+            .build();
+        let b2 = Builder::new()
+            .kv_u16("split.no", 1)
+            .kv_u16("split.count", 3)
+            .tensor("a.weight", &[32, 4], 8, 0)
+            .build();
+        let b3 = Builder::new()
+            .kv_u16("split.no", 2)
+            .kv_u16("split.count", 3)
+            .tensor("b.weight", &[32, 2], 12, 64)
+            .build();
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+        std::fs::write(&p3, &b3).unwrap();
+
+        // Opening from shard 1 or shard 2 both merge all 3 shards in order.
+        for start in [&p1, &p2] {
+            let (g, paths) = Gguf::open_all(start).unwrap();
+            assert_eq!(paths, vec![p1.clone(), p2.clone(), p3.clone()]);
+            assert_eq!(g.str("general.architecture"), Some("qwen4exp"));
+            let a = g.tensor("a.weight").unwrap();
+            let b = g.tensor("b.weight").unwrap();
+            assert_eq!(a.shard, 1);
+            assert_eq!(b.shard, 2);
+            assert_eq!(g.tensor_abs_offset(a), g.shard_starts[1]);
+            assert_eq!(g.tensor_abs_offset(b), g.shard_starts[2] + 64);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_all_merges_plank_managed_shard_layout() {
+        let dir =
+            std::env::temp_dir().join(format!("qwen4_managed_split_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("qwen4fast.gguf");
+        let p2 = dir.join("qwen4fast.main-2.gguf");
+        let p3 = dir.join("qwen4fast.main-3.gguf");
+        let b1 = Builder::new()
+            .kv_string("general.architecture", "qwen4exp")
+            .kv_u16("split.no", 0)
+            .kv_u16("split.count", 3)
+            .build();
+        let b2 = Builder::new()
+            .kv_u16("split.no", 1)
+            .kv_u16("split.count", 3)
+            .tensor("a.weight", &[32, 4], 8, 0)
+            .build();
+        let b3 = Builder::new()
+            .kv_u16("split.no", 2)
+            .kv_u16("split.count", 3)
+            .tensor("b.weight", &[32, 2], 12, 64)
+            .build();
+        std::fs::write(&p1, &b1).unwrap();
+        std::fs::write(&p2, &b2).unwrap();
+        std::fs::write(&p3, &b3).unwrap();
+
+        let (g, paths) = Gguf::open_all(&p1).unwrap();
+        assert_eq!(paths, vec![p1, p2, p3]);
+        assert_eq!(g.tensor("a.weight").unwrap().shard, 1);
+        assert_eq!(g.tensor("b.weight").unwrap().shard, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

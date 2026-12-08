@@ -271,6 +271,11 @@ mod tests {
                     b[3] &= 0x3F;
                 }
             }
+            WType::Iq4Nl => {
+                for b in data.as_chunks_mut::<18>().0 {
+                    b[1] &= 0x3F;
+                }
+            }
             WType::F32 => {}
         }
         WeightRows {

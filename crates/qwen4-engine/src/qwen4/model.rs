@@ -20,10 +20,10 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
-use crate::quant::{bf16, f16, f32 as qf32, q4_k, q8_0};
+use crate::quant::{bf16, f16, f32 as qf32, iq4_nl, q4_k, q8_0};
 use crate::qwen4::Config;
 
-/// The weight formats the two Qwen4 files use.
+/// The weight formats Qwen4 checkpoints use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WType {
     F32,
@@ -31,10 +31,11 @@ pub enum WType {
     Bf16,
     Q8_0,
     Q4K,
+    Iq4Nl,
 }
 
 impl WType {
-    /// GGUF type ids 0, 1, 30, 8 and 12; anything else is `None`.
+    /// GGUF type ids 0, 1, 30, 8, 12 and 20; anything else is `None`.
     #[must_use]
     pub fn from_ggml(t: u32) -> Option<Self> {
         match t {
@@ -43,6 +44,7 @@ impl WType {
             30 => Some(Self::Bf16),
             8 => Some(Self::Q8_0),
             12 => Some(Self::Q4K),
+            20 => Some(Self::Iq4Nl),
             _ => None,
         }
     }
@@ -55,10 +57,11 @@ impl WType {
             Self::F16 | Self::Bf16 => 2 * n,
             Self::Q8_0 => q8_0::row_bytes(n),
             Self::Q4K => q4_k::row_bytes(n),
+            Self::Iq4Nl => iq4_nl::row_bytes(n),
         }
     }
 
-    /// GGUF/GGML type id (`0` F32, `1` F16, `8` `Q8_0`, `12` `Q4_K`, `30` BF16).
+    /// GGUF/GGML type id (`0` F32, `1` F16, `8` `Q8_0`, `12` `Q4_K`, `20` `IQ4_NL`, `30` BF16).
     #[must_use]
     pub const fn ggml_type(self) -> u32 {
         match self {
@@ -66,6 +69,7 @@ impl WType {
             Self::F16 => 1,
             Self::Q8_0 => 8,
             Self::Q4K => 12,
+            Self::Iq4Nl => 20,
             Self::Bf16 => 30,
         }
     }
@@ -81,6 +85,7 @@ fn ggml_name(t: u32) -> String {
         10 => "Q2_K".into(),
         12 => "Q4_K".into(),
         16 => "IQ2_XXS".into(),
+        20 => "IQ4_NL".into(),
         30 => "BF16".into(),
         39 => "MXFP4".into(),
         _ => format!("type {t}"),
@@ -93,11 +98,13 @@ pub struct TensorRef {
     pub name: String,
     pub ty: WType,
     pub dims: Vec<u64>,
-    /// Absolute file offset of the first byte.
+    /// Shard file index inside [`Model::files`].
+    shard: usize,
+    /// Absolute file offset of the first byte within shard `shard`.
     offset: u64,
     bytes: u64,
     data: OnceLock<Arc<[u8]>>,
-    /// The values of an F32 tensor, for [`Model::f32s`].
+    /// The values of an F32/F16/BF16 tensor, for [`Model::f32s`].
     values: OnceLock<Arc<[f32]>>,
 }
 
@@ -114,7 +121,13 @@ impl TensorRef {
         to_usize(self.dims[1..].iter().product())
     }
 
-    /// Absolute byte offset of the first byte in the GGUF file.
+    /// Shard file index (`0` for single-file GGUFs).
+    #[must_use]
+    pub fn shard(&self) -> usize {
+        self.shard
+    }
+
+    /// Absolute byte offset of the first byte in the shard file.
     #[must_use]
     pub fn file_offset(&self) -> u64 {
         self.offset
@@ -166,6 +179,7 @@ impl WeightRows {
             WType::Bf16 => bf16::dot_f64(row, x),
             WType::Q8_0 => q8_0::dot_f64(row, x),
             WType::Q4K => q4_k::dot_f64(row, x),
+            WType::Iq4Nl => iq4_nl::dot_f64(row, x),
         }
     }
 
@@ -178,6 +192,7 @@ impl WeightRows {
             WType::Bf16 => bf16::dequant_row(row, out),
             WType::Q8_0 => q8_0::dequant_row(row, out),
             WType::Q4K => q4_k::dequant_row(row, out),
+            WType::Iq4Nl => iq4_nl::dequant_row(row, out),
         }
     }
 }
@@ -294,11 +309,11 @@ pub struct MtpLayerWeights {
     pub hc_head: HcWeights,
 }
 
-/// An open Qwen4 checkpoint.
+/// An open Qwen4 checkpoint (single file, multi-shard split, and optional MTP sidecar).
 #[derive(Debug)]
 pub struct Model {
     path: PathBuf,
-    file: File,
+    files: Vec<File>,
     cfg: Config,
     token_embd: TensorRef,
     output: TensorRef,
@@ -309,8 +324,7 @@ pub struct Model {
     resident: AtomicU64,
 }
 
-/// The fused tensors (`DS4_QWEN4_FUSED_PAIRS`, ds4.c ~2761), which the C
-/// splits at load and this port refuses.
+#[cfg(test)]
 const FUSED: [&str; 4] = [
     "hc_attn_down_inject.weight",
     "hc_ffn_down_inject.weight",
@@ -318,10 +332,12 @@ const FUSED: [&str; 4] = [
     "ssm_beta_alpha.weight",
 ];
 
+#[cfg(test)]
 fn is_fused(name: &str) -> bool {
     FUSED.iter().any(|s| name.ends_with(s))
 }
 
+#[cfg(test)]
 type Expect = (String, WType, Vec<u64>);
 
 fn u(v: usize) -> u64 {
@@ -330,6 +346,7 @@ fn u(v: usize) -> u64 {
 
 /// The bound tensors of trunk layer `il` (name, type, dims), in binding
 /// order; `experts` is the routed experts' type.
+#[cfg(test)]
 fn expected(il: usize, cfg: &Config, experts: WType) -> Vec<Expect> {
     let e = u(cfg.n_embd);
     let hc = u(cfg.hc_dim());
@@ -408,6 +425,7 @@ fn expected(il: usize, cfg: &Config, experts: WType) -> Vec<Expect> {
 }
 
 /// The 6 MTP-specific `nextn.*` tensors on layer `il` (`cfg.n_trunk()`).
+#[cfg(test)]
 fn expected_mtp_extra(il: usize, cfg: &Config) -> Vec<Expect> {
     let e = u(cfg.n_embd);
     let hc = u(cfg.hc_dim());
@@ -439,6 +457,7 @@ fn expected_mtp_extra(il: usize, cfg: &Config) -> Vec<Expect> {
 }
 
 /// The global tensors other than the n-gram table.
+#[cfg(test)]
 fn expected_globals(cfg: &Config) -> Vec<Expect> {
     let e = u(cfg.n_embd);
     let hc = u(cfg.hc_dim());
@@ -453,13 +472,43 @@ fn expected_globals(cfg: &Config) -> Vec<Expect> {
     ]
 }
 
-/// Builds a `TensorRef` for `want`, checking the file's type and dims.
-fn bind(g: &Gguf, want: &Expect) -> Result<TensorRef> {
-    let (name, ty, dims) = want;
+/// Allowed types for hyper-connection projection matrices (`F16` in the
+/// oracle; `BF16` or `Q8_0` in `llama.cpp` / `ggml-org` / Unsloth GGUFs).
+const HC_TYPES: &[WType] = &[WType::F16, WType::Bf16, WType::Q8_0, WType::F32];
+
+/// Allowed types for dense linear projections (`Q8_0` in the oracle; `BF16`
+/// or `F16` on `ssm_beta_alpha` in `ggml-org` GGUFs).
+const DENSE_TYPES: &[WType] = &[WType::Q8_0, WType::Bf16, WType::F16, WType::F32];
+
+/// Allowed types for 1-D convolution weights (`F32` in the oracle; `BF16` in
+/// `ggml-org` and `F16` in Unsloth on `ple_conv1d.weight`).
+const CONV_TYPES: &[WType] = &[WType::F32, WType::Bf16, WType::F16];
+
+/// Builds a `TensorRef` for `name` from `g`, checking type in `allowed` and
+/// exact `dims` (or, when `allow_1d` is true and `dims == [n, 1]`, accepting
+/// `[n]` and normalizing its stored shape to `[n, 1]`).
+fn bind_one(
+    g: &Gguf,
+    shard_base: usize,
+    name: &str,
+    allowed: &[WType],
+    dims: &[u64],
+    allow_1d: bool,
+) -> Result<TensorRef> {
     let t: &TensorInfo = g
         .tensor(name)
         .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-    if WType::from_ggml(t.ggml_type) != Some(*ty) || t.dims != *dims {
+    let ty = WType::from_ggml(t.ggml_type).filter(|ty| allowed.contains(ty));
+    let dims_ok =
+        t.dims == dims || (allow_1d && dims.len() == 2 && dims[1] == 1 && t.dims == [dims[0]]);
+    let Some(ty) = ty else {
+        return Err(Error::Format(format!(
+            "tensor {name} has type {} dims {:?}, expected one of {allowed:?} {dims:?}",
+            ggml_name(t.ggml_type),
+            t.dims
+        )));
+    };
+    if !dims_ok {
         return Err(Error::Format(format!(
             "tensor {name} has type {} dims {:?}, expected {ty:?} {dims:?}",
             ggml_name(t.ggml_type),
@@ -470,73 +519,160 @@ fn bind(g: &Gguf, want: &Expect) -> Result<TensorRef> {
     let rows: u64 = dims[1..].iter().product();
     let bytes = u(ty.row_bytes(cols)) * rows;
     Ok(TensorRef {
-        name: name.clone(),
-        ty: *ty,
-        dims: dims.clone(),
-        offset: g.data_start + t.offset,
+        name: name.to_owned(),
+        ty,
+        dims: dims.to_vec(),
+        shard: shard_base + t.shard,
+        offset: g.tensor_abs_offset(t),
         bytes,
         data: OnceLock::new(),
         values: OnceLock::new(),
     })
 }
 
-/// Pops the next expected tensor, bound, in `expected`'s order.
-struct Binder<'a> {
-    g: &'a Gguf,
-    list: std::vec::IntoIter<Expect>,
-}
-
-impl Binder<'_> {
-    fn take(&mut self) -> Result<TensorRef> {
-        let want = self.list.next().expect("binding list in expected() order");
-        bind(self.g, &want)
+/// Binds a pair of matrices that may be stored either separately
+/// (`first_name`, `second_name`) or row-concatenated in `fused_name`
+/// (`[cols, first_rows + second_rows]`, with `first_name` occupying rows
+/// `0..first_rows` and `second_name` occupying `first_rows..`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "describes both unfused and fused tensor names and row splits"
+)]
+fn bind_pair(
+    g: &Gguf,
+    shard_base: usize,
+    first_name: &str,
+    second_name: &str,
+    fused_name: &str,
+    allowed: &[WType],
+    cols: u64,
+    first_rows: u64,
+    second_rows: u64,
+) -> Result<(TensorRef, TensorRef)> {
+    if let Some(t) = g.tensor(fused_name) {
+        let Some(ty) = WType::from_ggml(t.ggml_type).filter(|ty| allowed.contains(ty)) else {
+            return Err(Error::Format(format!(
+                "tensor {fused_name} has type {}, expected one of {allowed:?}",
+                ggml_name(t.ggml_type),
+            )));
+        };
+        let want = [cols, first_rows + second_rows];
+        if t.dims != want {
+            return Err(Error::Format(format!(
+                "tensor {fused_name} has dims {:?}, expected {want:?}",
+                t.dims
+            )));
+        }
+        let rb = u(ty.row_bytes(to_usize(cols)));
+        let base_off = g.tensor_abs_offset(t);
+        let shard = shard_base + t.shard;
+        let first_bytes = rb * first_rows;
+        let second_bytes = rb * second_rows;
+        let a = TensorRef {
+            name: first_name.to_owned(),
+            ty,
+            dims: vec![cols, first_rows],
+            shard,
+            offset: base_off,
+            bytes: first_bytes,
+            data: OnceLock::new(),
+            values: OnceLock::new(),
+        };
+        let b = TensorRef {
+            name: second_name.to_owned(),
+            ty,
+            dims: vec![cols, second_rows],
+            shard,
+            offset: base_off + first_bytes,
+            bytes: second_bytes,
+            data: OnceLock::new(),
+            values: OnceLock::new(),
+        };
+        return Ok((a, b));
     }
+    let a = bind_one(
+        g,
+        shard_base,
+        first_name,
+        allowed,
+        &[cols, first_rows],
+        false,
+    )?;
+    let b = bind_one(
+        g,
+        shard_base,
+        second_name,
+        allowed,
+        &[cols, second_rows],
+        false,
+    )?;
+    Ok((a, b))
 }
 
 impl Model {
-    /// Reads the header, validates the shape (`Config::from_gguf`) and binds
-    /// every trunk tensor. Nothing but the header is read.
+    /// Reads the header (and any sibling split shards), validates the shape
+    /// (`Config::from_gguf`), and binds every trunk tensor (plus in-file MTP
+    /// if present). Nothing but the header is read.
     ///
     /// # Errors
-    /// `Error::Io` when the file cannot be read; `Error::Format` for a
+    /// `Error::Io` when a file cannot be read; `Error::Format` for a
     /// missing tensor, a wrong type or shape, or a short n-gram table;
-    /// `Error::Unsupported` for fused tensors, mixed or unsupported expert
-    /// types, and a `Q8_0` n-gram table.
+    /// `Error::Unsupported` for mixed or unsupported expert types.
     pub fn open(path: &Path) -> Result<Self> {
-        let g = Gguf::open(path)?;
-        let cfg = Config::from_gguf(&g)?;
-        if let Some(t) = g.tensors.iter().find(|t| is_fused(&t.name)) {
-            return Err(Error::Unsupported(format!(
-                "fused tensor {} is not supported",
-                t.name
-            )));
+        Self::open_with_mtp(path, None)
+    }
+
+    /// Like [`Model::open`], optionally attaching a standalone MTP sidecar
+    /// GGUF (e.g. `ggml-org`'s `mtp-Qwen4-35B-A3B-Q8_0.gguf`) when the trunk
+    /// checkpoint has no in-file MTP block (`n_nextn == 0`).
+    ///
+    /// # Errors
+    /// As [`Model::open`], or if the MTP sidecar is invalid or incompatible.
+    pub fn open_with_mtp(path: &Path, mtp_path: Option<&Path>) -> Result<Self> {
+        let (g, shard_paths) = Gguf::open_all(path)?;
+        let mut files = Vec::with_capacity(shard_paths.len() + usize::from(mtp_path.is_some()));
+        for p in &shard_paths {
+            files.push(File::open(p)?);
         }
-        let experts = expert_type(&g, &cfg)?;
+        let mut cfg = Config::from_gguf(&g)?;
+        let experts = expert_type(&g, 0..cfg.n_trunk())?;
         let mut layers = Vec::with_capacity(cfg.n_trunk());
         for il in 0..cfg.n_trunk() {
-            layers.push(bind_layer(&g, &cfg, il, experts)?);
+            layers.push(bind_layer(&g, 0, &cfg, il, experts)?);
         }
         let mtp = if cfg.n_nextn == 1 {
-            Some(bind_mtp(&g, &cfg, cfg.n_trunk(), experts)?)
+            let il = cfg.n_trunk();
+            let mtp_experts = expert_type(&g, il..=il)?;
+            Some(bind_mtp(&g, 0, &cfg, il, mtp_experts)?)
+        } else if let Some(mp) = mtp_path {
+            let mg = Gguf::open(mp)?;
+            validate_mtp_sidecar(&mg, &cfg)?;
+            let mtp_shard = files.len();
+            files.push(File::open(mp)?);
+            let il = cfg.n_trunk();
+            cfg.n_nextn = 1;
+            cfg.n_layer = il + 1;
+            let mtp_experts = expert_type(&mg, il..=il)?;
+            Some(bind_mtp(&mg, mtp_shard, &cfg, il, mtp_experts)?)
         } else {
             None
         };
-        let mut globals = Binder {
-            g: &g,
-            list: expected_globals(&cfg).into_iter(),
-        };
-        let token_embd = globals.take()?;
-        let output = globals.take()?;
+        let e = u(cfg.n_embd);
+        let hc = u(cfg.hc_dim());
+        let lr = u(cfg.hc_lowrank);
+        let nv = u(cfg.n_vocab);
+        let token_embd = bind_one(&g, 0, "token_embd.weight", DENSE_TYPES, &[e, nv], false)?;
+        let output = bind_one(&g, 0, "output.weight", DENSE_TYPES, &[e, nv], false)?;
         let output_hc = HcWeights {
-            norm: globals.take()?,
-            down: globals.take()?,
-            up: globals.take()?,
+            norm: bind_one(&g, 0, "output_hc_norm.weight", &[WType::F32], &[hc], false)?,
+            down: bind_one(&g, 0, "output_hc_down.weight", HC_TYPES, &[hc, lr], false)?,
+            up: bind_one(&g, 0, "output_hc_up.weight", HC_TYPES, &[lr, hc], false)?,
             inject: None,
         };
-        let ngram = bind_ngram(&g, &cfg)?;
+        let ngram = bind_ngram(&g, 0, &cfg)?;
         Ok(Self {
             path: path.to_path_buf(),
-            file: File::open(path)?,
+            files,
             cfg,
             token_embd,
             output,
@@ -588,31 +724,37 @@ impl Model {
         &self.output_hc
     }
 
-    /// `n` bytes at absolute offset `offset`, counted as resident.
-    fn load(&self, offset: u64, n: u64) -> Result<Arc<[u8]>> {
+    /// `n` bytes at absolute offset `offset` in shard `shard`, counted as resident.
+    fn load(&self, shard: usize, offset: u64, n: u64) -> Result<Arc<[u8]>> {
         let mut buf = vec![0u8; to_usize(n)];
-        pread_exact(&self.file, &mut buf, offset)?;
+        pread_exact(&self.files[shard], &mut buf, offset)?;
         Ok(buf.into())
     }
 
-    /// Reads `buf.len()` raw bytes at absolute file offset `offset` without
-    /// caching them in host RAM (used by Metal weight loading).
+    /// Reads `buf.len()` raw bytes at absolute file offset `offset` in shard
+    /// `shard` without caching them in host RAM (used by Metal weight loading).
     ///
     /// # Errors
     /// `Error::Io` when the read fails.
     #[cfg(all(feature = "metal", target_os = "macos"))]
-    pub(crate) fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()> {
-        pread_exact(&self.file, buf, offset)?;
+    pub(crate) fn read_exact_at(&self, shard: usize, buf: &mut [u8], offset: u64) -> Result<()> {
+        pread_exact(&self.files[shard], buf, offset)?;
         Ok(())
     }
 
-    /// Fills `lock` once with `n` bytes at `offset`; a racing loser's read
-    /// is dropped uncounted.
-    fn resident(&self, lock: &OnceLock<Arc<[u8]>>, offset: u64, n: u64) -> Result<Arc<[u8]>> {
+    /// Fills `lock` once with `n` bytes at `offset` in `shard`; a racing
+    /// loser's read is dropped uncounted.
+    fn resident(
+        &self,
+        lock: &OnceLock<Arc<[u8]>>,
+        shard: usize,
+        offset: u64,
+        n: u64,
+    ) -> Result<Arc<[u8]>> {
         if let Some(d) = lock.get() {
             return Ok(Arc::clone(d));
         }
-        let d = self.load(offset, n)?;
+        let d = self.load(shard, offset, n)?;
         if lock.set(Arc::clone(&d)).is_ok() {
             self.resident.fetch_add(n, Ordering::Relaxed);
             return Ok(d);
@@ -625,7 +767,7 @@ impl Model {
     /// # Errors
     /// `Error::Io` when the read fails.
     pub fn rows(&self, t: &TensorRef) -> Result<WeightRows> {
-        let data = self.resident(&t.data, t.offset, t.bytes)?;
+        let data = self.resident(&t.data, t.shard, t.offset, t.bytes)?;
         Ok(WeightRows {
             data,
             start: 0,
@@ -645,7 +787,7 @@ impl Model {
     pub fn expert_rows(&self, x: &Experts, e: usize) -> Result<WeightRows> {
         let sb = x.slice_bytes();
         let off = x.tensor.offset + u(e) * sb;
-        let data = self.resident(&x.slices[e], off, sb)?;
+        let data = self.resident(&x.slices[e], x.tensor.shard, off, sb)?;
         Ok(WeightRows {
             data,
             start: 0,
@@ -655,24 +797,33 @@ impl Model {
         })
     }
 
-    /// The values of an F32 tensor (norms, conv kernels, router, biases),
-    /// loaded on first use.
+    /// The values of an F32/F16/BF16 tensor (norms, conv kernels, router,
+    /// biases), loaded on first use and dequantized to `f32`.
     ///
     /// # Errors
-    /// `Error::Io` when the read fails; `Error::Format` if `t` is not F32.
+    /// `Error::Io` when the read fails; `Error::Format` if `t` is not F32/F16/BF16.
     ///
     /// # Panics
     /// Never: a lost race finds the winner's values set.
     pub fn f32s(&self, t: &TensorRef) -> Result<Arc<[f32]>> {
-        if t.ty != WType::F32 {
-            return Err(Error::Format(format!("tensor {} is not F32", t.name)));
+        if !matches!(t.ty, WType::F32 | WType::F16 | WType::Bf16) {
+            return Err(Error::Format(format!(
+                "tensor {} has type {:?}, expected F32/F16/BF16",
+                t.name, t.ty
+            )));
         }
         if let Some(v) = t.values.get() {
             return Ok(Arc::clone(v));
         }
-        let raw = self.load(t.offset, t.bytes)?;
-        let mut vals = vec![0.0f32; raw.len() / 4];
-        qf32::dequant_row(&raw, &mut vals);
+        let raw = self.load(t.shard, t.offset, t.bytes)?;
+        let n_elems: usize = t.dims.iter().map(|&d| to_usize(d)).product();
+        let mut vals = vec![0.0f32; n_elems];
+        match t.ty {
+            WType::F32 => qf32::dequant_row(&raw, &mut vals),
+            WType::F16 => f16::dequant_row(&raw, &mut vals),
+            WType::Bf16 => bf16::dequant_row(&raw, &mut vals),
+            _ => unreachable!(),
+        }
         let vals: Arc<[f32]> = vals.into();
         if t.values.set(Arc::clone(&vals)).is_ok() {
             self.resident.fetch_add(t.bytes, Ordering::Relaxed);
@@ -697,13 +848,25 @@ impl Model {
         }
         let rb = u(t.ty.row_bytes(t.cols()));
         let mut buf = vec![0u8; to_usize(rb)];
-        pread_exact(&self.file, &mut buf, t.offset + tok * rb)?;
-        q8_0::dequant_row(&buf, &mut out[..t.cols()]);
+        pread_exact(&self.files[t.shard], &mut buf, t.offset + tok * rb)?;
+        let dst = &mut out[..t.cols()];
+        match t.ty {
+            WType::Q8_0 => q8_0::dequant_row(&buf, dst),
+            WType::F16 => f16::dequant_row(&buf, dst),
+            WType::Bf16 => bf16::dequant_row(&buf, dst),
+            WType::F32 => qf32::dequant_row(&buf, dst),
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "token_embd type {other:?} is not supported"
+                )));
+            }
+        }
         Ok(())
     }
 
-    /// N-gram table rows (`ple_head_dim` BF16 values each) by `pread`, row
-    /// `i` landing at `out[i * ple_head_dim..]`, as `qwen4_ngram_read`.
+    /// N-gram table rows (`ple_head_dim` values each, `BF16`, `Q8_0`, or
+    /// `IQ4_NL`) by `pread`, row `i` landing at `out[i * ple_head_dim..]`, as
+    /// `qwen4_ngram_read`.
     ///
     /// # Errors
     /// `Error::Format` for a row at or past the table's end (the C's
@@ -721,10 +884,26 @@ impl Model {
                     t.dims[1]
                 )));
             }
-            pread_exact(&self.file, &mut buf, t.offset + row * rb)?;
-            bf16::dequant_row(&buf, &mut out[i * dim..(i + 1) * dim]);
+            pread_exact(&self.files[t.shard], &mut buf, t.offset + row * rb)?;
+            let dst = &mut out[i * dim..(i + 1) * dim];
+            match t.ty {
+                WType::Bf16 => bf16::dequant_row(&buf, dst),
+                WType::Q8_0 => q8_0::dequant_row(&buf, dst),
+                WType::Iq4Nl => iq4_nl::dequant_row(&buf, dst),
+                other => {
+                    return Err(Error::Unsupported(format!(
+                        "n-gram table type {other:?} is not supported"
+                    )));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Size on disk of the n-gram PLE table (`per_layer_token_embd.weight`).
+    #[must_use]
+    pub fn ngram_bytes(&self) -> u64 {
+        self.ngram.byte_len()
     }
 
     /// Bytes loaded so far (resident tensors, expert slices, F32 values).
@@ -733,11 +912,11 @@ impl Model {
         self.resident.load(Ordering::Relaxed)
     }
 
-    /// Every tensor the Metal graph keeps resident, in file order: all trunk
-    /// layer tensors (all 256 experts of each), the MTP block 40 (when
-    /// present), `output` and `output_hc_*`. Not `token_embd` (staged per
-    /// token on the host, as `qwen4_graph_stage_inputs` does), not the n-gram
-    /// table.
+    /// Every tensor the Metal graph keeps resident, in `(shard, offset)` file
+    /// order: all trunk layer tensors (all 256 experts of each), the MTP
+    /// block 40 (when present), `output` and `output_hc_*`. Not `token_embd`
+    /// (staged per token on the host, as `qwen4_graph_stage_inputs` does),
+    /// not the n-gram table.
     #[must_use]
     pub fn metal_resident(&self) -> Vec<&TensorRef> {
         let mut v: Vec<&TensorRef> = vec![&self.output];
@@ -750,7 +929,7 @@ impl Model {
             v.extend([&m.eh_proj, &m.enorm, &m.hnorm]);
             push_hc(&mut v, &m.hc_head);
         }
-        v.sort_by_key(|t| t.offset);
+        v.sort_by_key(|t| (t.shard, t.offset));
         v
     }
 
@@ -886,10 +1065,42 @@ fn push_layer_preload<'a>(
     matrices.extend([&f.router, &f.shexp_gate_inp]);
 }
 
-/// The routed experts' type: all `Q4_K` or all `Q8_0` over every trunk layer.
-fn expert_type(g: &Gguf, cfg: &Config) -> Result<WType> {
+/// Validates that a standalone MTP sidecar GGUF matches the trunk `cfg`.
+fn validate_mtp_sidecar(mg: &Gguf, cfg: &Config) -> Result<()> {
+    match mg.str("general.architecture") {
+        Some(crate::qwen4::ARCH) => {}
+        other => {
+            return Err(Error::Unsupported(format!(
+                "MTP sidecar architecture {} is not {}",
+                other.unwrap_or("(none)"),
+                crate::qwen4::ARCH
+            )));
+        }
+    }
+    let embd = mg
+        .u32(&format!("{}.embedding_length", crate::qwen4::ARCH))
+        .unwrap_or(0) as usize;
+    if embd != cfg.n_embd {
+        return Err(Error::Format(format!(
+            "MTP sidecar embedding_length {embd} != trunk {}",
+            cfg.n_embd
+        )));
+    }
+    let nextn = mg
+        .u32(&format!("{}.nextn_predict_layers", crate::qwen4::ARCH))
+        .unwrap_or(0);
+    if nextn != 1 {
+        return Err(Error::Format(format!(
+            "MTP sidecar nextn_predict_layers is {nextn}, expected 1"
+        )));
+    }
+    Ok(())
+}
+
+/// The routed experts' type: all `Q4_K` or all `Q8_0` over `layers`.
+fn expert_type(g: &Gguf, layers: impl IntoIterator<Item = usize>) -> Result<WType> {
     let mut found: Option<u32> = None;
-    for il in 0..cfg.n_trunk() {
+    for il in layers {
         for which in ["gate", "up", "down"] {
             let name = format!("blk.{il}.ffn_{which}_exps.weight");
             let t = g
@@ -922,70 +1133,366 @@ fn expert_type(g: &Gguf, cfg: &Config) -> Result<WType> {
         .ok_or_else(|| Error::Format("no routed experts".into()))
 }
 
-fn bind_hc(b: &mut Binder<'_>) -> Result<HcWeights> {
+fn bind_hc(g: &Gguf, shard_base: usize, il: usize, which: &str, cfg: &Config) -> Result<HcWeights> {
+    let hc = u(cfg.hc_dim());
+    let lr = u(cfg.hc_lowrank);
+    let n_hc = u(cfg.n_hc);
+    let norm = bind_one(
+        g,
+        shard_base,
+        &format!("blk.{il}.hc_{which}_norm.weight"),
+        &[WType::F32],
+        &[hc],
+        false,
+    )?;
+    let (down, inject) = bind_pair(
+        g,
+        shard_base,
+        &format!("blk.{il}.hc_{which}_down.weight"),
+        &format!("blk.{il}.hc_{which}_inject.weight"),
+        &format!("blk.{il}.hc_{which}_down_inject.weight"),
+        HC_TYPES,
+        hc,
+        lr,
+        n_hc,
+    )?;
+    let up = bind_one(
+        g,
+        shard_base,
+        &format!("blk.{il}.hc_{which}_up.weight"),
+        HC_TYPES,
+        &[lr, hc],
+        false,
+    )?;
     Ok(HcWeights {
-        norm: b.take()?,
-        down: b.take()?,
-        up: b.take()?,
-        inject: Some(b.take()?),
+        norm,
+        down,
+        up,
+        inject: Some(inject),
     })
 }
 
-fn bind_layer(g: &Gguf, cfg: &Config, il: usize, experts: WType) -> Result<Layer> {
-    let mut b = Binder {
+fn bind_gdn(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<GdnWeights> {
+    let e = u(cfg.n_embd);
+    let hv = u(cfg.lin_v_heads);
+    let vd = hv * u(cfg.lin_head_dim);
+    let conv_dim = u(cfg.lin_conv_dim());
+    let (qkv, gate) = bind_pair(
         g,
-        list: expected(il, cfg, experts).into_iter(),
-    };
-    let hc_attn = bind_hc(&mut b)?;
-    let hc_ffn = bind_hc(&mut b)?;
+        shard_base,
+        &format!("blk.{il}.attn_qkv.weight"),
+        &format!("blk.{il}.attn_gate.weight"),
+        &format!("blk.{il}.attn_qkv_gate.weight"),
+        DENSE_TYPES,
+        e,
+        conv_dim,
+        vd,
+    )?;
+    // In llama.cpp's `ssm_beta_alpha.weight`, `beta` is rows `0..hv` and
+    // `alpha` is rows `hv..2*hv` (`create_merged(SSM_BETA_ALPHA_CAT, SSM_BETA, SSM_ALPHA)`).
+    let (beta, alpha) = bind_pair(
+        g,
+        shard_base,
+        &format!("blk.{il}.ssm_beta.weight"),
+        &format!("blk.{il}.ssm_alpha.weight"),
+        &format!("blk.{il}.ssm_beta_alpha.weight"),
+        DENSE_TYPES,
+        e,
+        hv,
+        hv,
+    )?;
+    Ok(GdnWeights {
+        qkv,
+        gate,
+        alpha,
+        beta,
+        conv: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ssm_conv1d.weight"),
+            &[WType::F32],
+            &[u(cfg.lin_conv), conv_dim],
+            false,
+        )?,
+        a: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ssm_a"),
+            &[WType::F32],
+            &[hv],
+            false,
+        )?,
+        dt_bias: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ssm_dt.bias"),
+            &[WType::F32],
+            &[hv],
+            false,
+        )?,
+        norm: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ssm_norm.weight"),
+            &[WType::F32],
+            &[u(cfg.lin_head_dim)],
+            false,
+        )?,
+        out: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ssm_out.weight"),
+            DENSE_TYPES,
+            &[vd, e],
+            false,
+        )?,
+    })
+}
+
+fn bind_attn(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<AttnWeights> {
+    let e = u(cfg.n_embd);
+    let d = u(cfg.head_dim);
+    let q = u(cfg.n_head) * d;
+    let kv = u(cfg.n_head_kv) * d;
+    let di = u(cfg.idx_head_dim);
+    Ok(AttnWeights {
+        q: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.attn_q.weight"),
+            DENSE_TYPES,
+            &[e, 2 * q],
+            false,
+        )?,
+        k: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.attn_k.weight"),
+            DENSE_TYPES,
+            &[e, kv],
+            false,
+        )?,
+        v: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.attn_v.weight"),
+            DENSE_TYPES,
+            &[e, kv],
+            false,
+        )?,
+        q_norm: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.attn_q_norm.weight"),
+            &[WType::F32],
+            &[d],
+            false,
+        )?,
+        k_norm: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.attn_k_norm.weight"),
+            &[WType::F32],
+            &[d],
+            false,
+        )?,
+        output: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.attn_output.weight"),
+            DENSE_TYPES,
+            &[q, e],
+            false,
+        )?,
+        idx_q: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.indexer.q_proj.weight"),
+            &[WType::Bf16],
+            &[e, u(cfg.idx_heads) * di],
+            false,
+        )?,
+        idx_k: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.indexer.k_proj.weight"),
+            &[WType::Bf16],
+            &[e, di],
+            false,
+        )?,
+        idx_q_norm: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.indexer.q_norm.weight"),
+            &[WType::F32],
+            &[di],
+            false,
+        )?,
+        idx_k_norm: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.indexer.k_norm.weight"),
+            &[WType::F32],
+            &[di],
+            false,
+        )?,
+    })
+}
+
+fn bind_ple(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<PleWeights> {
+    let e = u(cfg.n_embd);
+    let hc = u(cfg.hc_dim());
+    let emb = u(cfg.ple_heads() * cfg.ple_head_dim);
+    Ok(PleWeights {
+        key: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ple_key.weight"),
+            DENSE_TYPES,
+            &[emb, hc],
+            false,
+        )?,
+        value: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ple_value.weight"),
+            DENSE_TYPES,
+            &[emb, e],
+            false,
+        )?,
+        norm_key: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ple_norm_key.weight"),
+            &[WType::F32],
+            &[hc],
+            false,
+        )?,
+        norm_query: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ple_norm_query.weight"),
+            &[WType::F32],
+            &[hc],
+            false,
+        )?,
+        norm_conv: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ple_norm_conv.weight"),
+            &[WType::F32],
+            &[hc],
+            false,
+        )?,
+        conv: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ple_conv1d.weight"),
+            CONV_TYPES,
+            &[u(cfg.ple_conv), hc],
+            false,
+        )?,
+    })
+}
+
+fn bind_ffn(
+    g: &Gguf,
+    shard_base: usize,
+    cfg: &Config,
+    il: usize,
+    experts: WType,
+) -> Result<FfnWeights> {
+    let e = u(cfg.n_embd);
+    let ne = u(cfg.n_expert);
+    let ff = u(cfg.n_ff_exp);
+    Ok(FfnWeights {
+        router: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_gate_inp.weight"),
+            &[WType::F32],
+            &[e, ne],
+            false,
+        )?,
+        shexp_gate_inp: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_gate_inp_shexp.weight"),
+            &[WType::F32],
+            &[e, 1],
+            true,
+        )?,
+        gate_shexp: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_gate_shexp.weight"),
+            DENSE_TYPES,
+            &[e, ff],
+            false,
+        )?,
+        up_shexp: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_up_shexp.weight"),
+            DENSE_TYPES,
+            &[e, ff],
+            false,
+        )?,
+        down_shexp: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_down_shexp.weight"),
+            DENSE_TYPES,
+            &[ff, e],
+            false,
+        )?,
+        gate_exps: Experts::new(bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_gate_exps.weight"),
+            &[experts],
+            &[e, ff, ne],
+            false,
+        )?),
+        up_exps: Experts::new(bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_up_exps.weight"),
+            &[experts],
+            &[e, ff, ne],
+            false,
+        )?),
+        down_exps: Experts::new(bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.ffn_down_exps.weight"),
+            &[experts],
+            &[ff, e, ne],
+            false,
+        )?),
+    })
+}
+
+fn bind_layer(
+    g: &Gguf,
+    shard_base: usize,
+    cfg: &Config,
+    il: usize,
+    experts: WType,
+) -> Result<Layer> {
+    let hc_attn = bind_hc(g, shard_base, il, "attn", cfg)?;
+    let hc_ffn = bind_hc(g, shard_base, il, "ffn", cfg)?;
     let mixer = if cfg.is_linear(il) {
-        Mixer::Gdn(GdnWeights {
-            qkv: b.take()?,
-            gate: b.take()?,
-            alpha: b.take()?,
-            beta: b.take()?,
-            conv: b.take()?,
-            a: b.take()?,
-            dt_bias: b.take()?,
-            norm: b.take()?,
-            out: b.take()?,
-        })
+        Mixer::Gdn(bind_gdn(g, shard_base, cfg, il)?)
     } else {
-        Mixer::Attn(AttnWeights {
-            q: b.take()?,
-            k: b.take()?,
-            v: b.take()?,
-            q_norm: b.take()?,
-            k_norm: b.take()?,
-            output: b.take()?,
-            idx_q: b.take()?,
-            idx_k: b.take()?,
-            idx_q_norm: b.take()?,
-            idx_k_norm: b.take()?,
-        })
+        Mixer::Attn(bind_attn(g, shard_base, cfg, il)?)
     };
     let ple = if il == cfg.ple_layer {
-        Some(PleWeights {
-            key: b.take()?,
-            value: b.take()?,
-            norm_key: b.take()?,
-            norm_query: b.take()?,
-            norm_conv: b.take()?,
-            conv: b.take()?,
-        })
+        Some(bind_ple(g, shard_base, cfg, il)?)
     } else {
         None
     };
-    let ffn = FfnWeights {
-        router: b.take()?,
-        shexp_gate_inp: b.take()?,
-        gate_shexp: b.take()?,
-        up_shexp: b.take()?,
-        down_shexp: b.take()?,
-        gate_exps: Experts::new(b.take()?),
-        up_exps: Experts::new(b.take()?),
-        down_exps: Experts::new(b.take()?),
-    };
+    let ffn = bind_ffn(g, shard_base, cfg, il, experts)?;
     Ok(Layer {
         hc_attn,
         hc_ffn,
@@ -995,19 +1502,66 @@ fn bind_layer(g: &Gguf, cfg: &Config, il: usize, experts: WType) -> Result<Layer
     })
 }
 
-fn bind_mtp(g: &Gguf, cfg: &Config, il: usize, experts: WType) -> Result<MtpLayerWeights> {
-    let layer = bind_layer(g, cfg, il, experts)?;
-    let mut b = Binder {
+fn bind_mtp(
+    g: &Gguf,
+    shard_base: usize,
+    cfg: &Config,
+    il: usize,
+    experts: WType,
+) -> Result<MtpLayerWeights> {
+    let layer = bind_layer(g, shard_base, cfg, il, experts)?;
+    let e = u(cfg.n_embd);
+    let hc = u(cfg.hc_dim());
+    let lr = u(cfg.hc_lowrank);
+    let eh_proj = bind_one(
         g,
-        list: expected_mtp_extra(il, cfg).into_iter(),
-    };
-    let eh_proj = b.take()?;
-    let enorm = b.take()?;
-    let hnorm = b.take()?;
+        shard_base,
+        &format!("blk.{il}.nextn.eh_proj.weight"),
+        DENSE_TYPES,
+        &[2 * e, e],
+        false,
+    )?;
+    let enorm = bind_one(
+        g,
+        shard_base,
+        &format!("blk.{il}.nextn.enorm.weight"),
+        &[WType::F32],
+        &[e],
+        false,
+    )?;
+    let hnorm = bind_one(
+        g,
+        shard_base,
+        &format!("blk.{il}.nextn.hnorm.weight"),
+        &[WType::F32],
+        &[hc],
+        false,
+    )?;
     let hc_head = HcWeights {
-        norm: b.take()?,
-        down: b.take()?,
-        up: b.take()?,
+        norm: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.nextn.hc_head_norm.weight"),
+            &[WType::F32],
+            &[hc],
+            false,
+        )?,
+        down: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.nextn.hc_head_down.weight"),
+            HC_TYPES,
+            &[hc, lr],
+            false,
+        )?,
+        up: bind_one(
+            g,
+            shard_base,
+            &format!("blk.{il}.nextn.hc_head_up.weight"),
+            HC_TYPES,
+            &[lr, hc],
+            false,
+        )?,
         inject: None,
     };
     Ok(MtpLayerWeights {
@@ -1019,27 +1573,20 @@ fn bind_mtp(g: &Gguf, cfg: &Config, il: usize, experts: WType) -> Result<MtpLaye
     })
 }
 
-/// `per_layer_token_embd.weight`: BF16, `[ple_head_dim, rows]`, with rows
-/// covering every head's `offset + vocab`.
-fn bind_ngram(g: &Gguf, cfg: &Config) -> Result<TensorRef> {
+/// `per_layer_token_embd.weight`: `BF16`, `Q8_0`, or `IQ4_NL`,
+/// `[ple_head_dim, rows]`, with rows covering every head's `offset + vocab`.
+fn bind_ngram(g: &Gguf, shard_base: usize, cfg: &Config) -> Result<TensorRef> {
     let name = "per_layer_token_embd.weight";
     let t = g
         .tensor(name)
         .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-    match WType::from_ggml(t.ggml_type) {
-        Some(WType::Bf16) => {}
-        Some(WType::Q8_0) => {
-            return Err(Error::Unsupported(
-                "Q8_0 n-gram tables are not supported".into(),
-            ));
-        }
-        _ => {
-            return Err(Error::Format(format!(
-                "tensor {name} has type {}, expected BF16",
-                ggml_name(t.ggml_type)
-            )));
-        }
-    }
+    let Some(ty @ (WType::Bf16 | WType::Q8_0 | WType::Iq4Nl)) = WType::from_ggml(t.ggml_type)
+    else {
+        return Err(Error::Format(format!(
+            "tensor {name} has type {}, expected BF16, Q8_0, or IQ4_NL",
+            ggml_name(t.ggml_type)
+        )));
+    };
     let need = cfg
         .ple_head_offsets
         .iter()
@@ -1053,7 +1600,7 @@ fn bind_ngram(g: &Gguf, cfg: &Config) -> Result<TensorRef> {
             t.dims, cfg.ple_head_dim
         )));
     }
-    bind(g, &(name.into(), WType::Bf16, t.dims.clone()))
+    bind_one(g, shard_base, name, &[ty], &t.dims, false)
 }
 
 /// Reads exactly `buf.len()` bytes at `offset` without moving a shared cursor:
@@ -1225,6 +1772,7 @@ mod tests {
             name: "blk.0.ffn_gate_exps.weight".into(),
             ty: WType::Q4K,
             dims: vec![2048, 512, 256],
+            shard: 0,
             offset: 1000,
             bytes: 1152 * 512 * 256,
             data: OnceLock::new(),
@@ -1237,6 +1785,7 @@ mod tests {
             name: "blk.0.ffn_down_exps.weight".into(),
             ty: WType::Q8_0,
             dims: vec![512, 2048, 256],
+            shard: 0,
             offset: 0,
             bytes: 544 * 2048 * 256,
             data: OnceLock::new(),
@@ -1493,5 +2042,156 @@ mod tests {
         assert!(!m0.has_mtp());
         assert!(m0.mtp().is_none());
         assert_eq!(m0.metal_resident().len(), 1020);
+    }
+
+    fn write_synthetic_standard_trunk(dir: &Path) -> PathBuf {
+        let mut cfg = a3b_config();
+        cfg.n_nextn = 0;
+        cfg.n_layer = 40;
+        let trunk_path = dir.join("std-00001-of-00002.gguf");
+        let shard2_path = dir.join("std-00002-of-00002.gguf");
+        let b1 = crate::qwen4::tests::a3b_header_builder(0)
+            .kv_u16("split.no", 0)
+            .kv_u16("split.count", 2);
+        let mut b2 = crate::testgguf::Builder::new()
+            .kv_u16("split.no", 1)
+            .kv_u16("split.count", 2);
+        let mut off = 0u64;
+        for il in 0..40 {
+            for (name, ty, dims) in expected(il, &cfg, WType::Q4K) {
+                if name.ends_with("hc_attn_inject.weight")
+                    || name.ends_with("hc_ffn_inject.weight")
+                    || name.ends_with("attn_gate.weight")
+                    || name.ends_with("ssm_alpha.weight")
+                {
+                    continue;
+                }
+                if name.ends_with("hc_attn_down.weight") {
+                    b2 = b2.tensor(
+                        &format!("blk.{il}.hc_attn_down_inject.weight"),
+                        &[8192, 260],
+                        WType::Q8_0.ggml_type(),
+                        off,
+                    );
+                } else if name.ends_with("hc_ffn_down.weight") {
+                    b2 = b2.tensor(
+                        &format!("blk.{il}.hc_ffn_down_inject.weight"),
+                        &[8192, 260],
+                        WType::Bf16.ggml_type(),
+                        off,
+                    );
+                } else if name.ends_with("attn_qkv.weight") {
+                    b2 = b2.tensor(
+                        &format!("blk.{il}.attn_qkv_gate.weight"),
+                        &[2048, 12288],
+                        WType::Q8_0.ggml_type(),
+                        off,
+                    );
+                } else if name.ends_with("ssm_beta.weight") {
+                    b2 = b2.tensor(
+                        &format!("blk.{il}.ssm_beta_alpha.weight"),
+                        &[2048, 64],
+                        WType::Bf16.ggml_type(),
+                        off,
+                    );
+                } else if name.ends_with("ffn_gate_inp_shexp.weight") {
+                    b2 = b2.tensor(&name, &[2048], WType::F32.ggml_type(), off);
+                } else if name.ends_with("ple_conv1d.weight") || name.ends_with("hc_ffn_up.weight")
+                {
+                    b2 = b2.tensor(&name, &dims, WType::Bf16.ggml_type(), off);
+                } else {
+                    b2 = b2.tensor(&name, &dims, ty.ggml_type(), off);
+                }
+                off += 64;
+            }
+        }
+        for (name, ty, dims) in expected_globals(&cfg) {
+            let t = if name.starts_with("output_hc_") && !name.contains("norm") {
+                WType::Bf16
+            } else {
+                ty
+            };
+            b2 = b2.tensor(&name, &dims, t.ggml_type(), off);
+            off += 64;
+        }
+        b2 = b2.tensor(
+            "per_layer_token_embd.weight",
+            &[128, 160_003_584],
+            WType::Iq4Nl.ggml_type(),
+            off,
+        );
+        std::fs::write(&trunk_path, b1.build()).unwrap();
+        std::fs::write(&shard2_path, b2.build()).unwrap();
+        trunk_path
+    }
+
+    #[test]
+    fn synthetic_standard_fused_iq4nl_and_mtp_sidecar_binds() {
+        let dir = std::env::temp_dir().join(format!("qwen4_std_synth_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let trunk_path = write_synthetic_standard_trunk(&dir);
+        let mtp_path = dir.join("mtp-q8.gguf");
+
+        let mut cfg_mtp = a3b_config();
+        cfg_mtp.n_nextn = 1;
+        cfg_mtp.n_layer = 41;
+        let mut bm = crate::qwen4::tests::a3b_header_builder(1);
+        let mut moff = 0u64;
+        for (name, ty, dims) in expected(40, &cfg_mtp, WType::Q8_0)
+            .into_iter()
+            .chain(expected_mtp_extra(40, &cfg_mtp))
+        {
+            if name.ends_with("hc_attn_inject.weight") || name.ends_with("hc_ffn_inject.weight") {
+                continue;
+            }
+            if name.ends_with("hc_attn_down.weight") {
+                bm = bm.tensor(
+                    "blk.40.hc_attn_down_inject.weight",
+                    &[8192, 260],
+                    WType::Q8_0.ggml_type(),
+                    moff,
+                );
+            } else if name.ends_with("hc_ffn_down.weight") {
+                bm = bm.tensor(
+                    "blk.40.hc_ffn_down_inject.weight",
+                    &[8192, 260],
+                    WType::Q8_0.ggml_type(),
+                    moff,
+                );
+            } else if name.ends_with("ffn_gate_inp_shexp.weight") {
+                bm = bm.tensor(&name, &[2048], WType::F32.ggml_type(), moff);
+            } else {
+                bm = bm.tensor(&name, &dims, ty.ggml_type(), moff);
+            }
+            moff += 64;
+        }
+        std::fs::write(&mtp_path, bm.build()).unwrap();
+
+        let m = Model::open_with_mtp(&trunk_path, Some(&mtp_path)).unwrap();
+        assert!(m.has_mtp());
+        assert_eq!(m.metal_resident().len(), 1052);
+        assert_eq!(m.layer(0).ffn.gate_exps.tensor.ty, WType::Q4K);
+        assert_eq!(m.mtp().unwrap().layer.ffn.gate_exps.tensor.ty, WType::Q8_0);
+        assert_eq!(m.layer(0).hc_attn.down.shard(), 1);
+        assert_eq!(m.mtp().unwrap().eh_proj.shard(), 2);
+        let l0 = m.layer(0);
+        assert_eq!(
+            l0.hc_attn.inject.as_ref().unwrap().file_offset(),
+            l0.hc_attn.down.file_offset() + l0.hc_attn.down.byte_len()
+        );
+        if let Mixer::Gdn(gdn) = &l0.mixer {
+            assert_eq!(
+                gdn.gate.file_offset(),
+                gdn.qkv.file_offset() + gdn.qkv.byte_len()
+            );
+            assert_eq!(
+                gdn.alpha.file_offset(),
+                gdn.beta.file_offset() + gdn.beta.byte_len()
+            );
+        } else {
+            panic!("layer 0 must be GDN");
+        }
+        assert_eq!(m.ngram.ty, WType::Iq4Nl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

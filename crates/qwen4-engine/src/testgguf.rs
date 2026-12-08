@@ -28,6 +28,12 @@ impl Builder {
         self.n_kv += 1;
     }
 
+    pub(crate) fn kv_u16(mut self, key: &str, v: u16) -> Self {
+        self.key(key, 2);
+        self.kvs.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+
     pub(crate) fn kv_u32(mut self, key: &str, v: u32) -> Self {
         self.key(key, 4);
         self.kvs.extend_from_slice(&v.to_le_bytes());

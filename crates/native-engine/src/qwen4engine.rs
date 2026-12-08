@@ -185,7 +185,7 @@ pub fn ram_refusal(ram: usize, resident_bytes: u64) -> Option<String> {
 /// # Errors
 /// When the file cannot be opened or fails `qwen4::Config::from_gguf`.
 pub fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
-    let g = Gguf::open(path).map_err(|e| qwen_err(&e))?;
+    let (g, _) = Gguf::open_all(path).map_err(|e| qwen_err(&e))?;
     let cfg = Config::from_gguf(&g).map_err(|e| qwen_err(&e))?;
     Ok((
         effective_context_length(cfg.native_ctx, yarn_factor_from_env()),
@@ -258,7 +258,22 @@ impl Qwen4Model {
         cap: usize,
         steering: Option<&SteeringInit>,
     ) -> Result<Arc<Self>, EngineError> {
-        let model = Arc::new(Model::open(path).map_err(|e| qwen_err(&e))?);
+        Self::open_with_options(path, None, device, cap, steering)
+    }
+
+    /// Like [`Self::open_with_steering`], also attaching an optional standalone
+    /// MTP sidecar GGUF when the trunk checkpoint has no in-file MTP block.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_steering`], plus MTP sidecar validation errors.
+    pub fn open_with_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Arc<Self>, EngineError> {
+        let model = Arc::new(Model::open_with_mtp(path, mtp_path).map_err(|e| qwen_err(&e))?);
         let resident_bytes: u64 = model.metal_resident().iter().map(|t| t.byte_len()).sum();
         if let Some(msg) = ram_refusal(crate::nativeengine::physical_memory(), resident_bytes) {
             return Err(EngineError::new(msg));
@@ -645,8 +660,22 @@ impl Qwen4Engine {
         backend: Option<engine_api::Backend>,
         steering: Option<&SteeringInit>,
     ) -> Result<Self, EngineError> {
+        Self::open_with_options(path, None, ctx, backend, steering)
+    }
+
+    /// Opens a Qwen4 GGUF with optional MTP sidecar and directional steering.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_steering`], plus MTP sidecar validation errors.
+    pub fn open_with_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        ctx: i32,
+        backend: Option<engine_api::Backend>,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Self, EngineError> {
         Self::open_with(path, ctx, backend, |p, dev, cap| {
-            Qwen4Family::open_with_steering(p, dev, cap, steering)
+            Qwen4Family::open_with_options(p, mtp_path, dev, cap, steering)
         })
     }
 }
@@ -662,13 +691,28 @@ impl Qwen4Family {
         cap: usize,
         steering: Option<&SteeringInit>,
     ) -> Result<(Arc<Qwen4Model>, Self), EngineError> {
-        let g = Gguf::open(path).map_err(|e| qwen_err(&e))?;
+        Self::open_with_options(path, None, device, cap, steering)
+    }
+
+    /// Opens a Qwen4 model and family state with optional MTP sidecar and
+    /// directional steering.
+    ///
+    /// # Errors
+    /// When the GGUF, MTP sidecar, or steering vector fails to load or validate.
+    pub fn open_with_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<(Arc<Qwen4Model>, Self), EngineError> {
+        let (g, _) = Gguf::open_all(path).map_err(|e| qwen_err(&e))?;
         let chat_format = chat_format_from_env();
         let vocab = Vocab::from_gguf(&g)
             .map_err(|e| qwen_err(&e))?
             .with_chat_format(chat_format);
         let top_k = sampling_top_k(&g);
-        let model = Qwen4Model::open_with_steering(path, device, cap, steering)?;
+        let model = Qwen4Model::open_with_options(path, mtp_path, device, cap, steering)?;
         let prefill_chunk = model.prefill_chunk();
         Ok((
             model,

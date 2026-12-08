@@ -52,6 +52,7 @@ mod bench {
 
     struct Args {
         model: PathBuf,
+        mtp_model: Option<PathBuf>,
         mode: Mode,
         ctx: usize,
         prefill: usize,
@@ -79,6 +80,7 @@ mod bench {
             || home.join(".plank/models/qwen4/Qwen4-35B-A3B-qwen4exp-Q4K.gguf"),
             PathBuf::from,
         );
+        let mut mtp_model = std::env::var_os("QWEN4_MTP_GGUF").map(PathBuf::from);
         let mut mode = None;
         let mut ctx = 2048usize;
         let mut prefill = 2048usize;
@@ -109,6 +111,9 @@ mod bench {
                     mode = Some(Mode::Prefill);
                 }
                 "--model" => model = PathBuf::from(it.next().unwrap_or_else(|| usage())),
+                "--mtp-model" => {
+                    mtp_model = Some(PathBuf::from(it.next().unwrap_or_else(|| usage())));
+                }
                 "--ctx" => {
                     ctx = it
                         .next()
@@ -145,6 +150,7 @@ mod bench {
         }
         Args {
             model,
+            mtp_model,
             mode: mode.unwrap_or_else(|| usage()),
             ctx: ctx.max(1),
             prefill: prefill.max(1),
@@ -255,7 +261,7 @@ mod bench {
             eprintln!("prompt files not found under ~/.cache/plank-qwen4-oracle/");
             std::process::exit(1);
         }
-        let g = Gguf::open(model_path).unwrap_or_else(|e| {
+        let (g, _) = Gguf::open_all(model_path).unwrap_or_else(|e| {
             eprintln!("{}: {e}", model_path.display());
             std::process::exit(1)
         });
@@ -352,7 +358,7 @@ mod bench {
         );
         let mut extra = String::new();
         if a.model.exists() {
-            let m = Model::open(&a.model).unwrap_or_else(|e| {
+            let m = Model::open_with_mtp(&a.model, a.mtp_model.as_deref()).unwrap_or_else(|e| {
                 eprintln!("{}: {e}", a.model.display());
                 std::process::exit(1)
             });
@@ -426,7 +432,10 @@ mod bench {
             "Metal",
         );
         let bw = or_die(probe::bandwidth(&ctx, PROBE_BYTES, 2, 10), "probe");
-        let model = Arc::new(or_die(Model::open(&args.model), "Model::open"));
+        let model = Arc::new(or_die(
+            Model::open_with_mtp(&args.model, args.mtp_model.as_deref()),
+            "Model::open_with_mtp",
+        ));
         let prompt = load_prompt_tokens(&args.model, args.ctx);
         let (head8, tail8) = format_edge_ids(&prompt);
         println!(
@@ -728,7 +737,10 @@ mod bench {
             }),
             "Metal",
         );
-        let model = Arc::new(or_die(Model::open(&args.model), "Model::open"));
+        let model = Arc::new(or_die(
+            Model::open_with_mtp(&args.model, args.mtp_model.as_deref()),
+            "Model::open_with_mtp",
+        ));
         let prompt = load_prompt_tokens(&args.model, args.prefill);
         let (head8, tail8) = format_edge_ids(&prompt);
         println!(
@@ -873,7 +885,7 @@ mod bench {
             eprintln!("Metal context: {e}");
             std::process::exit(1)
         });
-        let g_hdr = Gguf::open(&args.model).unwrap_or_else(|e| {
+        let (g_hdr, _) = Gguf::open_all(&args.model).unwrap_or_else(|e| {
             eprintln!("{}: {e}", args.model.display());
             std::process::exit(1)
         });
@@ -883,10 +895,12 @@ mod bench {
                 std::process::exit(1)
             })
             .with_chat_format(ChatFormat::C);
-        let model = Arc::new(Model::open(&args.model).unwrap_or_else(|e| {
-            eprintln!("{}: {e}", args.model.display());
-            std::process::exit(1)
-        }));
+        let model = Arc::new(
+            Model::open_with_mtp(&args.model, args.mtp_model.as_deref()).unwrap_or_else(|e| {
+                eprintln!("{}: {e}", args.model.display());
+                std::process::exit(1)
+            }),
+        );
         if !model.has_mtp() {
             eprintln!("model {} has no MTP block (blk.40)", args.model.display());
             std::process::exit(1);

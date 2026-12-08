@@ -8,6 +8,7 @@
 pub mod bf16;
 pub mod f16;
 pub mod f32;
+pub mod iq4_nl;
 pub mod q4_k;
 pub mod q8_0;
 
@@ -71,7 +72,7 @@ mod tests {
     #[test]
     fn dot_f64_is_dequant_then_f64_dot() {
         let n = 512;
-        let formats: [(&str, usize, Dequant, Dot); 5] = [
+        let formats: [(&str, usize, Dequant, Dot); 6] = [
             ("f32", 4 * n, super::f32::dequant_row, super::f32::dot_f64),
             ("f16", 2 * n, super::f16::dequant_row, super::f16::dot_f64),
             (
@@ -91,6 +92,12 @@ mod tests {
                 super::q4_k::row_bytes(n),
                 super::q4_k::dequant_row,
                 super::q4_k::dot_f64,
+            ),
+            (
+                "iq4_nl",
+                super::iq4_nl::row_bytes(n),
+                super::iq4_nl::dequant_row,
+                super::iq4_nl::dot_f64,
             ),
         ];
         let x: Vec<f32> = bytes(n, 99)
