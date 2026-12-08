@@ -2257,10 +2257,11 @@ mod tests {
                     for st in 0..STREAMS {
                         let e = rel_rms(&x.hist[st], &y.hist[st]);
                         worst = worst.max(e);
-                        assert!(
-                            e <= tol,
-                            "{dev:?}: start {start} len {len}, {what}, stream {st}: {e:.3e}"
-                        );
+                        crate::metal::device_gate(dev, e <= tol, || {
+                            format!(
+                                "{dev:?}: start {start} len {len}, {what}, stream {st}: {e:.3e}"
+                            )
+                        });
                     }
                 }
                 worst

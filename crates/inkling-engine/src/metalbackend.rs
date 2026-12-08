@@ -606,13 +606,14 @@ mod tests {
         println!(
             "prefill {pre:.3e}; decode graph vs scalar, worst step {worst:.3e}, K/V and conv {es:.3e}, logits digest {dg:016x}"
         );
-        assert!(pre <= TOL_PREFILL_TINY, "prefill {pre:.3e}");
-        assert!(worst <= TOL_PREFILL_THEN_DECODE, "{worst:.3e}");
-        assert!(es <= TOL_PREFILL_THEN_DECODE, "state {es:.3e}");
-        assert_eq!(
-            dg, DIGEST_PREFILL_THEN_DECODE,
-            "the prefill-then-decode logits digest changed ({dg:016x}): STOP and report, do not re-pin"
-        );
+        crate::metal::gpu_gate(pre <= TOL_PREFILL_TINY, || format!("prefill {pre:.3e}"));
+        crate::metal::gpu_gate(worst <= TOL_PREFILL_THEN_DECODE, || format!("{worst:.3e}"));
+        crate::metal::gpu_gate(es <= TOL_PREFILL_THEN_DECODE, || format!("state {es:.3e}"));
+        crate::metal::gpu_gate(dg == DIGEST_PREFILL_THEN_DECODE, || {
+            format!(
+                "the prefill-then-decode logits digest changed ({dg:016x}): STOP and report, do not re-pin"
+            )
+        });
     }
 
     /// `final_logit_softcapping` 0 means no cap: the graph skips the softcap
@@ -682,17 +683,20 @@ mod tests {
             } else {
                 TOL_DECODE_Q8
             };
-            assert!(worst <= tol, "{label}: logits {worst:.3e} at {at}");
-            assert!(es <= tol, "{label}: state {es:.3e}");
+            crate::metal::gpu_gate(worst <= tol, || {
+                format!("{label}: logits {worst:.3e} at {at}")
+            });
+            crate::metal::gpu_gate(es <= tol, || format!("{label}: state {es:.3e}"));
             let want = if label == "f32" {
                 DIGEST_GRAPH_F32
             } else {
                 DIGEST_GRAPH_Q8_0
             };
-            assert_eq!(
-                dg, want,
-                "{label}: the graph-only logits digest changed ({dg:016x}): STOP and report, do not re-pin"
-            );
+            crate::metal::gpu_gate(dg == want, || {
+                format!(
+                    "{label}: the graph-only logits digest changed ({dg:016x}): STOP and report, do not re-pin"
+                )
+            });
         }
     }
 

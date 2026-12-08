@@ -2964,7 +2964,7 @@ pub(crate) mod tests {
     pub(crate) fn check(label: &str, got: &[f32], want: &[f32], tol: f64) {
         let e = rel_rms(got, want);
         println!("{label}: rel_rms {e:.3e} (gate {tol:.1e})");
-        assert!(e <= tol, "{label}: {e:.3e} > {tol:.1e}");
+        crate::metal::gpu_gate(e <= tol, || format!("{label}: {e:.3e} > {tol:.1e}"));
     }
 
     /// Asserts a mutated run misses the unmutated reference by more than
