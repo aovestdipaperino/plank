@@ -160,6 +160,8 @@ pub struct Scratch {
     pub logits: Buffer,
     pub argmax_idx: Buffer,
     pub argmax_tmp: Buffer,
+    pub topk_tmp: Buffer,
+    pub topk_out: Buffer,
     bytes: u64,
 }
 
@@ -236,6 +238,8 @@ impl Scratch {
             logits: alloc(N_VOCAB)?,
             argmax_idx: alloc(2)?,
             argmax_tmp: alloc(N_VOCAB.div_ceil(4096) * 2)?,
+            topk_tmp: alloc(N_VOCAB.div_ceil(4096) * 64 * 2)?,
+            topk_out: alloc(64 * 2)?,
             bytes: 0,
         };
         s.bytes = total;

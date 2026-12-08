@@ -162,11 +162,27 @@ fn metal_target_type(t: &TensorRef) -> WType {
     if t.name.ends_with("ple_conv1d.weight") && t.ty == WType::Bf16 {
         return WType::F32;
     }
+    // `hc_gate_mix` has an M5 prefetch kernel (`kernel_qwen4_hc_gate_mix*_f16_pf`)
+    // for F16 only; keeping `hc_*_up` as F16 hits it on all 80 mixes.
+    if (t.name.ends_with("hc_attn_up.weight")
+        || t.name.ends_with("hc_ffn_up.weight")
+        || t.name.ends_with("output_hc_up.weight")
+        || t.name.ends_with("hc_head_up.weight"))
+        && t.ty != WType::F16
+    {
+        return WType::F16;
+    }
+    // `hc_*_down` and `ssm_beta`/`ssm_alpha` go through `dense::gemv` / `gdn_front`,
+    // where Q8_0 halves DRAM traffic vs F16 and uses Metal 4 NAX on prefill.
     if t.ty == WType::Bf16
         && !t.name.ends_with("indexer.q_proj.weight")
         && !t.name.ends_with("indexer.k_proj.weight")
     {
-        return WType::F16;
+        return if t.cols().is_multiple_of(32) {
+            WType::Q8_0
+        } else {
+            WType::F16
+        };
     }
     t.ty
 }
@@ -394,6 +410,7 @@ fn read_and_convert(m: &Model, job: &mut ReadJob<'_>) -> Result<()> {
                     dst_row[4 * i..4 * i + 4].copy_from_slice(&b);
                 }
             }
+            WType::Q8_0 => q8_0::quantize_row(&f32_row, dst_row),
             other => {
                 return Err(Error::Unsupported(format!(
                     "cannot convert {} to {other:?}",

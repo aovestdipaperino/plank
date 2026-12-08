@@ -90,6 +90,10 @@ pub const fn think_of(mode: ThinkMode) -> Think {
 
 fn sampling_top_k(g: &Gguf) -> Option<usize> {
     g.u32("general.sampling.top_k")
+        .or_else(|| {
+            g.i32("general.sampling.top_k")
+                .and_then(|v| u32::try_from(v).ok())
+        })
         .filter(|&k| k > 0)
         .and_then(|k| usize::try_from(k).ok())
 }
@@ -105,9 +109,35 @@ pub(crate) fn filter_logits_k(logits: &mut [f32], k: usize, greedy: bool) {
     if greedy || k == 0 || k >= logits.len() {
         return;
     }
-    let mut sorted = logits.to_vec();
-    let (_, kth, _) = sorted.select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a));
-    let threshold = *kth;
+    let mut top: Vec<f32> = Vec::with_capacity(k);
+    let mut min_pos = 0usize;
+    let mut min_val = f32::INFINITY;
+    for &l in logits.iter() {
+        if l.is_nan() {
+            continue;
+        }
+        if top.len() < k {
+            if l < min_val {
+                min_val = l;
+                min_pos = top.len();
+            }
+            top.push(l);
+        } else if l > min_val {
+            top[min_pos] = l;
+            min_pos = 0;
+            min_val = top[0];
+            for (j, &v) in top.iter().enumerate().skip(1) {
+                if v < min_val {
+                    min_val = v;
+                    min_pos = j;
+                }
+            }
+        }
+    }
+    if top.len() < k {
+        return;
+    }
+    let threshold = min_val;
     for l in logits.iter_mut() {
         if l.total_cmp(&threshold).is_lt() {
             *l = f32::NEG_INFINITY;
@@ -541,6 +571,14 @@ impl NativeSession for Qwen4Session {
         dispatch_session_mut!(self, s => s.step_greedy(tok).map(Some).map_err(|e| qwen_err(&e)))
     }
 
+    fn step_sample(
+        &mut self,
+        tok: u32,
+        sample: &mut dyn FnMut(&[f32]) -> u32,
+    ) -> Result<Option<u32>, EngineError> {
+        dispatch_session_mut!(self, s => s.step_with(tok, sample).map(Some).map_err(|e| qwen_err(&e)))
+    }
+
     fn supports_spec(&self) -> bool {
         dispatch_session!(self, s => s.supports_spec())
     }
@@ -555,6 +593,26 @@ impl NativeSession for Qwen4Session {
 
     fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
         dispatch_session!(self, s => s.spec_verify_slot_logits(slot))
+    }
+
+    fn spec_verify_slot_sample(
+        &self,
+        slot: usize,
+        sample: &mut dyn FnMut(&[f32]) -> u32,
+    ) -> Option<u32> {
+        dispatch_session!(self, s => s.spec_verify_slot_with(slot, sample))
+    }
+
+    fn step_topk(&mut self, tok: u32, k: usize) -> Result<Option<Vec<(u32, f32)>>, EngineError> {
+        dispatch_session_mut!(self, s => s.step_topk(tok, k).map_err(|e| qwen_err(&e)))
+    }
+
+    fn spec_verify_slot_topk(
+        &self,
+        slot: usize,
+        k: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>, EngineError> {
+        dispatch_session!(self, s => s.spec_verify_slot_topk(slot, k).map_err(|e| qwen_err(&e)))
     }
 
     fn spec_commit(&mut self, accepted: usize) -> Result<(), EngineError> {
@@ -895,6 +953,10 @@ impl NativeFamily for Qwen4Family {
         }
     }
 
+    fn top_k(&self) -> usize {
+        self.top_k.unwrap_or(0)
+    }
+
     fn prefill_chunk(&self, _keys: usize) -> usize {
         self.prefill_chunk
     }
@@ -970,6 +1032,14 @@ mod tests {
         fn kv_u32(mut self, k: &str, v: u32) -> Self {
             Self::put_str(&mut self.kv, k);
             self.kv.extend_from_slice(&4u32.to_le_bytes()); // GGUF_TYPE_UINT32
+            self.kv.extend_from_slice(&v.to_le_bytes());
+            self.count += 1;
+            self
+        }
+
+        fn kv_i32(mut self, k: &str, v: i32) -> Self {
+            Self::put_str(&mut self.kv, k);
+            self.kv.extend_from_slice(&5u32.to_le_bytes()); // GGUF_TYPE_INT32
             self.kv.extend_from_slice(&v.to_le_bytes());
             self.count += 1;
             self
@@ -1336,6 +1406,37 @@ mod tests {
                 f32::NEG_INFINITY
             ]
         );
+    }
+
+    #[test]
+    fn sampling_top_k_accepts_i32_and_u32() {
+        let dir = std::env::temp_dir().join(format!("plank-topk-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let signed_path = dir.join("i32.gguf");
+        let unsigned_path = dir.join("u32.gguf");
+        let neg_path = dir.join("neg.gguf");
+        std::fs::write(
+            &signed_path,
+            MiniGguf::new().kv_i32("general.sampling.top_k", 20).build(),
+        )
+        .unwrap();
+        std::fs::write(
+            &unsigned_path,
+            MiniGguf::new().kv_u32("general.sampling.top_k", 40).build(),
+        )
+        .unwrap();
+        std::fs::write(
+            &neg_path,
+            MiniGguf::new().kv_i32("general.sampling.top_k", -1).build(),
+        )
+        .unwrap();
+        assert_eq!(sampling_top_k(&Gguf::open(&signed_path).unwrap()), Some(20));
+        assert_eq!(
+            sampling_top_k(&Gguf::open(&unsigned_path).unwrap()),
+            Some(40)
+        );
+        assert_eq!(sampling_top_k(&Gguf::open(&neg_path).unwrap()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

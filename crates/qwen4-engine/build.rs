@@ -22,6 +22,7 @@ const SOURCES: &[&str] = &[
     "cpy.metal",
     "glu.metal",
     "qwen4.metal",
+    "topk.metal",
 ];
 
 fn main() {

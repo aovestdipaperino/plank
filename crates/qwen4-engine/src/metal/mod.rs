@@ -657,19 +657,45 @@ impl Buffer {
         }
     }
 
+    /// Zero-copy view of `n` little-endian `f32` values from f32 index `first`
+    /// in this shared-storage buffer (between batches only).
+    ///
+    /// # Panics
+    /// If the range is outside the buffer.
+    #[cfg(target_endian = "little")]
+    #[must_use]
+    pub fn as_f32_slice(&self, first: usize, n: usize) -> &[f32] {
+        let byte_off = first.checked_mul(4).expect("f32 offset overflow");
+        let byte_len = n.checked_mul(4).expect("f32 length overflow");
+        assert!(byte_off + byte_len <= self.len, "slice outside the buffer");
+        // SAFETY: `MTLBuffer::contents()` is page-aligned (4-byte aligned for
+        // f32), the range is inside the live buffer, and callers only read
+        // between completed GPU batches.
+        unsafe {
+            std::slice::from_raw_parts(self.raw.contents().as_ptr().cast::<f32>().add(first), n)
+        }
+    }
+
     /// Reads `n` f32 values from f32 index `first`.
     ///
     /// # Panics
     /// If the range is outside the buffer.
     #[must_use]
     pub fn read_f32(&self, first: usize, n: usize) -> Vec<f32> {
-        let mut raw = vec![0u8; n * 4];
-        self.get(first * 4, &mut raw);
-        raw.as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect()
+        #[cfg(target_endian = "little")]
+        {
+            self.as_f32_slice(first, n).to_vec()
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let mut raw = vec![0u8; n * 4];
+            self.get(first * 4, &mut raw);
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c))
+                .collect()
+        }
     }
 
     /// Whether the f32 values from f32 index `first` have exactly the bits

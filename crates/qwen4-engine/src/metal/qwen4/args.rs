@@ -548,3 +548,15 @@ pub struct MtpCombineArgs {
 }
 const _: () = assert!(size_of::<MtpCombineArgs>() == 8);
 pod!(MtpCombineArgs);
+
+/// `qwen4_topk_args` (`metal/topk.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TopkArgs {
+    pub n: u32,
+    pub k: u32,
+    pub finish: u32,
+    pub pad: u32,
+}
+const _: () = assert!(size_of::<TopkArgs>() == 16);
+pod!(TopkArgs);

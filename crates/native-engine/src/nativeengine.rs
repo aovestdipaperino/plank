@@ -125,11 +125,58 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
         Ok(None)
     }
 
+    /// Optional zero-copy single-token sampled step: advances by `tok` and
+    /// passes the logits slice directly to `sample` without copying the full
+    /// vocabulary to a `Vec<f32>`. Returns `Ok(None)` when not implemented.
+    ///
+    /// # Errors
+    /// When the backend step fails.
+    fn step_sample(
+        &mut self,
+        _tok: u32,
+        _sample: &mut dyn FnMut(&[f32]) -> u32,
+    ) -> Result<Option<u32>, EngineError> {
+        Ok(None)
+    }
+
     /// Optional single-slot logit readback (`0..=drafted.len()`) from the last
     /// [`Self::spec_verify_greedy`] call, used to sample the mismatch or bonus token
     /// on non-greedy turns without copying all verify rows.
     fn spec_verify_slot_logits(&self, _slot: usize) -> Option<Vec<f32>> {
         None
+    }
+
+    /// Optional zero-copy single-slot sampling from the last
+    /// [`Self::spec_verify_greedy`] call.
+    fn spec_verify_slot_sample(
+        &self,
+        _slot: usize,
+        _sample: &mut dyn FnMut(&[f32]) -> u32,
+    ) -> Option<u32> {
+        None
+    }
+
+    /// Optional GPU-side top-K AR step: feeds `tok` and returns the top `k`
+    /// `(token_id, logit)` pairs computed on the device without touching the
+    /// full-vocab logits buffer from the CPU.
+    ///
+    /// # Errors
+    /// When the backend step fails.
+    fn step_topk(&mut self, _tok: u32, _k: usize) -> Result<Option<Vec<(u32, f32)>>, EngineError> {
+        Ok(None)
+    }
+
+    /// Optional GPU-side top-K extraction for verify row `slot` from the last
+    /// [`Self::spec_verify_greedy`] call.
+    ///
+    /// # Errors
+    /// When the backend kernel fails.
+    fn spec_verify_slot_topk(
+        &self,
+        _slot: usize,
+        _k: usize,
+    ) -> Result<Option<Vec<(u32, f32)>>, EngineError> {
+        Ok(None)
     }
 
     /// Commits `accepted` tokens (`1..=drafted.len()+1`) from the last [`Self::spec_verify`] call
@@ -373,6 +420,11 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
 
     /// Applied to each step's logits before sampling (default: nothing).
     fn filter_logits(&self, _logits: &mut [f32], _greedy: bool) {}
+
+    /// Checkpoint `top_k` cap (`0` = disabled), used by zero-copy sampling.
+    fn top_k(&self) -> usize {
+        0
+    }
 
     /// Optional token id banned whenever a pass runs with [`ThinkMode::Off`]
     /// (both session-wide `--nothink` and closed-think recovery), for a family
@@ -1043,11 +1095,50 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                     // under `--nothink`, read back the mismatch/bonus slot's
                     // logits before committing so sampling masks the banned id.
                     let bonus_banned = Some(target_toks[next_slot]) == ban;
-                    let sampled_next = if !hit_stop && (!is_greedy || bonus_banned) {
-                        self.session.spec_verify_slot_logits(next_slot)
-                    } else {
-                        None
-                    };
+                    let mut sampled_tok: Option<u32> = None;
+                    let mut sampled_next: Option<Vec<f32>> = None;
+                    if !hit_stop && (!is_greedy || bonus_banned) {
+                        let tk = self.family.top_k();
+                        let gpu_k = if is_greedy {
+                            1 + usize::from(ban.is_some())
+                        } else if tk > 0 {
+                            tk + usize::from(ban.is_some())
+                        } else {
+                            0
+                        };
+                        if gpu_k > 0
+                            && let Some(pairs) =
+                                self.session.spec_verify_slot_topk(next_slot, gpu_k)?
+                            && !pairs.is_empty()
+                        {
+                            sampled_tok = Some(sampler.sample_candidates(
+                                &pairs,
+                                tk,
+                                ban,
+                                opts.temperature,
+                                opts.top_p,
+                                opts.min_p,
+                                is_greedy,
+                            ));
+                        }
+                        if sampled_tok.is_none() {
+                            sampled_tok =
+                                self.session.spec_verify_slot_sample(next_slot, &mut |row| {
+                                    sampler.sample_top_k(
+                                        row,
+                                        tk,
+                                        ban,
+                                        opts.temperature,
+                                        opts.top_p,
+                                        opts.min_p,
+                                        is_greedy,
+                                    )
+                                });
+                        }
+                        if sampled_tok.is_none() {
+                            sampled_next = self.session.spec_verify_slot_logits(next_slot);
+                        }
+                    }
                     self.session.spec_commit(n_match + 1)?;
                     spec.steps += 1;
                     spec.drafted += count(cur_k);
@@ -1055,7 +1146,9 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                     if hit_stop {
                         break;
                     }
-                    if let Some(slot_logits) = sampled_next {
+                    if let Some(tok) = sampled_tok {
+                        forced_tok = Some(tok);
+                    } else if let Some(slot_logits) = sampled_next {
                         logits = slot_logits;
                     } else {
                         forced_tok = Some(target_toks[next_slot]);
@@ -1127,6 +1220,43 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                 && ban.is_none()
                 && let Some(next_t) = self.session.step_greedy(t)?
             {
+                forced_tok = Some(next_t);
+                continue;
+            }
+            let tk = self.family.top_k();
+            let gpu_k = if is_greedy {
+                1 + usize::from(ban.is_some())
+            } else if tk > 0 {
+                tk + usize::from(ban.is_some())
+            } else {
+                0
+            };
+            if gpu_k > 0
+                && let Some(pairs) = self.session.step_topk(t, gpu_k)?
+                && !pairs.is_empty()
+            {
+                forced_tok = Some(sampler.sample_candidates(
+                    &pairs,
+                    tk,
+                    ban,
+                    opts.temperature,
+                    opts.top_p,
+                    opts.min_p,
+                    is_greedy,
+                ));
+                continue;
+            }
+            if let Some(next_t) = self.session.step_sample(t, &mut |row| {
+                sampler.sample_top_k(
+                    row,
+                    tk,
+                    ban,
+                    opts.temperature,
+                    opts.top_p,
+                    opts.min_p,
+                    is_greedy,
+                )
+            })? {
                 forced_tok = Some(next_t);
                 continue;
             }

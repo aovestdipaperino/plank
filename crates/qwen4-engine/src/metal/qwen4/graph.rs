@@ -76,11 +76,19 @@ const MAX_ALL_ROWS: usize = 128;
 pub enum Out<'a> {
     /// Do not run the output head or read anything back.
     None,
+    /// Run the output head on the last token into `s.logits` without copying to host.
+    LastInPlace,
     /// Run the output head on the last token and copy its `N_VOCAB` logits.
     Last(&'a mut [f32]),
     /// Run the output head and `kernel_qwen4_argmax` on the last token and
     /// read back only the 4-byte winning token id.
     Argmax(&'a mut u32),
+    /// Run the output head and `kernel_qwen4_topk` on the last token and read
+    /// back only the top `k` (`1..=64`) `(token_id, logit)` pairs.
+    TopK {
+        k: usize,
+        out: &'a mut Vec<(u32, f32)>,
+    },
     /// Run the output head on every token in the batch (`T <= 128`) and copy
     /// all `T * N_VOCAB` logits.
     AllRows(&'a mut [f32]),
@@ -669,10 +677,17 @@ impl Graph {
         Ok(targets)
     }
 
-    /// Reads back the `N_VOCAB` logits for verify row `slot` (`0` or `1`)
-    /// retained in `all_logits` by the most recent [`Self::forward_verify_two`].
+    /// Zero-copy borrow of the last token's logits (`N_VOCAB` values) in
+    /// `self.s.logits` after `Out::LastInPlace` / `Out::Last`.
     #[must_use]
-    pub fn read_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+    pub fn logits_slice(&self) -> &[f32] {
+        self.s.logits.as_f32_slice(0, N_VOCAB)
+    }
+
+    /// Zero-copy borrow of verify row `slot` (`0` or `1`) retained in
+    /// `all_logits` by the most recent [`Self::forward_verify_two`].
+    #[must_use]
+    pub fn verify_slot_logits_slice(&self, slot: usize) -> Option<&[f32]> {
         if slot >= 2 || !self.snap_valid {
             return None;
         }
@@ -680,7 +695,56 @@ impl Graph {
         if buf.len() < 2 * N_VOCAB * 4 {
             return None;
         }
-        Some(buf.read_f32(slot * N_VOCAB, N_VOCAB))
+        Some(buf.as_f32_slice(slot * N_VOCAB, N_VOCAB))
+    }
+
+    /// Reads back the `N_VOCAB` logits for verify row `slot` (`0` or `1`)
+    /// retained in `all_logits` by the most recent [`Self::forward_verify_two`].
+    #[must_use]
+    pub fn read_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.verify_slot_logits_slice(slot).map(<[f32]>::to_vec)
+    }
+
+    /// Runs `kernel_qwen4_topk` on verify row `slot` (`0` or `1`) retained in
+    /// `all_logits` by the most recent [`Self::forward_verify_two`], reading
+    /// back only `k` (`1..=64`) `(token_id, logit)` pairs instead of all 1 MB
+    /// of vocabulary logits.
+    ///
+    /// # Errors
+    /// When `k` is out of range or the Metal dispatch fails.
+    pub fn verify_slot_topk(&self, slot: usize, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        if slot >= 2 || !self.snap_valid {
+            return Ok(None);
+        }
+        let Some(buf) = self.all_logits.as_ref() else {
+            return Ok(None);
+        };
+        if buf.len() < 2 * N_VOCAB * 4 {
+            return Ok(None);
+        }
+        let mut batch = self.ctx.batch()?;
+        moe::topk(
+            &mut batch,
+            &self.s,
+            buf.f32s(slot * N_VOCAB, N_VOCAB),
+            N_VOCAB,
+            k,
+        )?;
+        batch.finish()?;
+        Ok(Some(self.read_topk_pairs(k)))
+    }
+
+    fn read_topk_pairs(&self, k: usize) -> Vec<(u32, f32)> {
+        let raw = self.s.topk_out.read_i32(0, k * 2);
+        let mut pairs = Vec::with_capacity(k);
+        for &[a, b] in raw.as_chunks::<2>().0 {
+            let bits = a.cast_unsigned();
+            let idx = b.cast_unsigned();
+            if (idx as usize) < N_VOCAB {
+                pairs.push((idx, f32::from_bits(bits)));
+            }
+        }
+        pairs
     }
 
     /// O(1) swap-rollback after a rejected speculative draft: swaps the live
@@ -949,7 +1013,7 @@ impl Graph {
         let r_buf = if r_alt { &self.s.hc_u } else { &self.s.r };
         match out {
             Out::None => Ok(()),
-            Out::Last(_) | Out::Argmax(_) => {
+            Out::LastInPlace | Out::Last(_) | Out::Argmax(_) | Out::TopK { .. } => {
                 let last_r = r_buf.f32s((t - 1) * HC_DIM, HC_DIM);
                 hc::mix(batch, &self.s, &self.w.output_hc, last_r, 1)?;
                 dense::gemv(
@@ -959,8 +1023,12 @@ impl Graph {
                     self.s.mixed.all(),
                     1,
                 )?;
-                if matches!(out, Out::Argmax(_)) {
-                    moe::argmax(batch, &self.s, self.s.logits.all(), N_VOCAB)?;
+                match out {
+                    Out::Argmax(_) => moe::argmax(batch, &self.s, self.s.logits.all(), N_VOCAB)?,
+                    Out::TopK { k, .. } => {
+                        moe::topk(batch, &self.s, self.s.logits.all(), N_VOCAB, *k)?;
+                    }
+                    _ => {}
                 }
                 Ok(())
             }
@@ -1014,7 +1082,7 @@ impl Graph {
 
     fn read_out(&self, t: usize, out: Out<'_>) -> Result<()> {
         match out {
-            Out::None => Ok(()),
+            Out::None | Out::LastInPlace => Ok(()),
             Out::Last(dst) => {
                 let row = self.s.logits.read_f32(0, N_VOCAB);
                 dst[..N_VOCAB].copy_from_slice(&row);
@@ -1024,6 +1092,10 @@ impl Graph {
                 let raw = self.s.argmax_idx.read_i32(0, 1)[0];
                 *dst = u32::try_from(raw)
                     .map_err(|_| Error::Format(format!("qwen4 argmax returned {raw}")))?;
+                Ok(())
+            }
+            Out::TopK { k, out } => {
+                *out = self.read_topk_pairs(k);
                 Ok(())
             }
             Out::AllRows(dst) => {

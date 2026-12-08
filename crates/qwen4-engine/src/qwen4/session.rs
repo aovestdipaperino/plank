@@ -133,6 +133,39 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     fn supports_spec(&self) -> bool {
         false
     }
+    /// Advances by one token and passes its logits slice directly to `f`
+    /// without copying the full vocabulary into a `Vec<f32>` when the backend
+    /// supports zero-copy access (e.g. Metal unified memory).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    fn forward_with<R>(&mut self, tok: u32, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+        let logits = self
+            .forward(&[tok], true)?
+            .expect("forward(want_logits=true) returns logits");
+        Ok(f(&logits))
+    }
+    /// Passes verify row `slot`'s logits slice directly to `f` without copying.
+    fn spec_verify_slot_with<R>(&self, slot: usize, f: impl FnOnce(&[f32]) -> R) -> Option<R> {
+        self.spec_verify_slot_logits(slot).map(|v| f(&v))
+    }
+    /// Advances by one token and returns the top `k` `(token_id, logit)` pairs
+    /// computed on the device (e.g. GPU top-K kernel), or `Ok(None)` when not
+    /// supported by the backend.
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    fn forward_topk(&mut self, _tok: u32, _k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        Ok(None)
+    }
+    /// Extracts the top `k` `(token_id, logit)` pairs for verify row `slot` on
+    /// the device, or `Ok(None)` when not supported or no verify is active.
+    ///
+    /// # Errors
+    /// A backend failure.
+    fn spec_verify_slot_topk(&self, _slot: usize, _k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        Ok(None)
+    }
     /// Runs speculative verification for `token` with up to `max_k` drafted
     /// tokens; returns `Ok(Some((drafts, targets)))` on success or `Ok(None)`
     /// to fall back to plain `forward_greedy(token)`.
@@ -1138,6 +1171,63 @@ impl<S: Stepper> Session<S> {
             return Err(self.undo(old, e));
         }
         Ok(logits)
+    }
+
+    /// One token as a span of 1; passes its logits slice directly to `f`
+    /// without copying or caching the full-vocab `Vec<f32>`.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn step_with<R>(&mut self, tok: u32, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+        self.check_room(1)?;
+        self.pending_spec = None;
+        let old = self.tokens.len();
+        let out = match self.s.forward_with(tok, f) {
+            Ok(v) => v,
+            Err(e) => return Err(self.undo(old, e)),
+        };
+        self.logits = None;
+        if let Err(e) = self.after_span(&[tok], false) {
+            return Err(self.undo(old, e));
+        }
+        Ok(out)
+    }
+
+    /// Passes verify row `slot`'s logits slice directly to `f` without copying.
+    #[must_use]
+    pub fn spec_verify_slot_with<R>(&self, slot: usize, f: impl FnOnce(&[f32]) -> R) -> Option<R> {
+        self.s.spec_verify_slot_with(slot, f)
+    }
+
+    /// One token as a span of 1; returns the top `k` `(token_id, logit)` pairs
+    /// computed on the device without reading back the full vocabulary, or
+    /// `Ok(None)` when the backend does not support GPU top-K.
+    ///
+    /// # Errors
+    /// As [`Self::prefill`].
+    pub fn step_topk(&mut self, tok: u32, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        self.check_room(1)?;
+        self.pending_spec = None;
+        let old = self.tokens.len();
+        let pairs = match self.s.forward_topk(tok, k) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err(self.undo(old, e)),
+        };
+        self.logits = None;
+        if let Err(e) = self.after_span(&[tok], false) {
+            return Err(self.undo(old, e));
+        }
+        Ok(Some(pairs))
+    }
+
+    /// Extracts the top `k` `(token_id, logit)` pairs for verify row `slot` on
+    /// the device without reading back all `N_VOCAB` logits.
+    ///
+    /// # Errors
+    /// A backend failure.
+    pub fn spec_verify_slot_topk(&self, slot: usize, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        self.s.spec_verify_slot_topk(slot, k)
     }
 
     /// One token as a span of 1; returns the argmax of its logits, which are

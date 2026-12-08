@@ -390,6 +390,15 @@ impl Gguf {
         }
     }
 
+    /// An `i32` value, `None` if absent or another type.
+    #[must_use]
+    pub fn i32(&self, key: &str) -> Option<i32> {
+        match self.metadata.get(key)? {
+            Value::I32(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     /// An `f32` value (an `f64` is narrowed), `None` if absent or another type.
     #[must_use]
     #[expect(

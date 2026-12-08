@@ -18,7 +18,9 @@
 
 use std::sync::Arc;
 
-use super::args::{ArgmaxArgs, MoeArgs, MoeMmArgs, MoeReduceArgs, RouterTopkArgs, RowsF16Args};
+use super::args::{
+    ArgmaxArgs, MoeArgs, MoeMmArgs, MoeReduceArgs, RouterTopkArgs, RowsF16Args, TopkArgs,
+};
 use super::weights::ResFfn;
 use super::{N_EMBD, N_EXPERT, N_EXPERT_USED, N_FF_EXP, N_HC, Scratch, dense};
 use crate::metal::{Args, Batch, Buffer, Fc, Grid, View, ops};
@@ -1135,6 +1137,84 @@ pub fn argmax_to(
     )
 }
 
+/// Maximum `k` supported by [`topk`] (`kernel_qwen4_topk`).
+pub const TOPK_MAX_K: usize = 64;
+
+/// Two-pass GPU top-K extraction over `logits[0..n_vocab]`, writing `k`
+/// `uint2(logit_bits, token_id)` pairs into `scratch.topk_out` in descending
+/// logit order (ties broken by lowest index).
+///
+/// # Errors
+/// `n_vocab == 0`, `k == 0 || k > TOPK_MAX_K`, `chunks * k > 4096`, undersized
+/// buffers, or a Metal failure.
+pub fn topk(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    logits: View<'_>,
+    n_vocab: usize,
+    k: usize,
+) -> Result<()> {
+    if n_vocab == 0 || i32::try_from(n_vocab).is_err() {
+        return Err(Error::Format("qwen4 topk: bad n_vocab".into()));
+    }
+    if k == 0 || k > TOPK_MAX_K {
+        return Err(Error::Format(format!(
+            "qwen4 topk: k={k} outside 1..={TOPK_MAX_K}"
+        )));
+    }
+    if !logits.holds_f32(n_vocab) {
+        return Err(Error::Format("qwen4 topk: undersized logits".into()));
+    }
+    let chunks = n_vocab.div_ceil(4096);
+    let n_partials = chunks * k;
+    if n_partials > 4096 {
+        return Err(Error::Format(format!(
+            "qwen4 topk: partials {n_partials} exceed 4096"
+        )));
+    }
+    if scratch.topk_tmp.len() < n_partials * 8 {
+        return Err(Error::Format("qwen4 topk: undersized topk_tmp".into()));
+    }
+    if scratch.topk_out.len() < k * 8 {
+        return Err(Error::Format("qwen4 topk: undersized topk_out".into()));
+    }
+    let k_u32 = u32::try_from(k).map_err(|_| Error::Format("topk k".into()))?;
+    let args1 = TopkArgs {
+        n: u32::try_from(n_vocab).map_err(|_| Error::Format("topk n".into()))?,
+        k: k_u32,
+        finish: 0,
+        pad: 0,
+    };
+    let kargs1 = Args::new()
+        .val(0, &args1)
+        .buf(1, logits)
+        .buf(2, scratch.topk_tmp.all())
+        .buf(3, scratch.topk_out.all());
+    batch.dispatch(
+        "kernel_qwen4_topk",
+        0,
+        &kargs1,
+        Grid::Groups([chunks, 1, 1], [256, 1, 1]),
+    )?;
+    let args2 = TopkArgs {
+        n: u32::try_from(n_partials).map_err(|_| Error::Format("topk partials".into()))?,
+        k: k_u32,
+        finish: 1,
+        pad: 0,
+    };
+    let kargs2 = Args::new()
+        .val(0, &args2)
+        .buf(1, logits)
+        .buf(2, scratch.topk_tmp.all())
+        .buf(3, scratch.topk_out.all());
+    batch.dispatch(
+        "kernel_qwen4_topk",
+        0,
+        &kargs2,
+        Grid::Groups([1, 1, 1], [256, 1, 1]),
+    )
+}
+
 fn env_bool(name: &str) -> Option<bool> {
     let val = std::env::var(name).ok()?;
     let s = val.trim();
@@ -1154,4 +1234,60 @@ fn env_u32(name: &str, default: u32, lo: u32, hi: u32) -> u32 {
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .map_or(default, |v| v.clamp(lo, hi))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metal::Context;
+    use crate::metal::qwen4::N_VOCAB;
+
+    #[test]
+    fn metal_topk_matches_cpu_exact() {
+        let ctx = Context::new().expect("Metal context");
+        let scratch = Scratch::new(&ctx, 1, 64).expect("scratch");
+        let mut host = vec![-20.0_f32; N_VOCAB];
+        // Deterministic pseudo-random values across all 248,320 logits.
+        let mut st = 0x9e37_79b9_7f4a_7c15_u64;
+        for v in &mut host {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let h = u16::try_from((st >> 48) & 0xffff).unwrap_or(0);
+            *v = f32::from(h) / 65536.0 * 20.0 - 10.0;
+        }
+        // Inject ties, NaNs, and -inf across different 4096-element chunks.
+        host[13] = f32::NAN;
+        host[4095] = 12.5;
+        host[4096] = 12.5;
+        host[120_000] = 15.25;
+        host[248_319] = 12.5;
+        host[50_000] = f32::NEG_INFINITY;
+
+        scratch.logits.write_f32(0, &host);
+
+        let mut expected: Vec<(u32, f32)> = host
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                (
+                    u32::try_from(i).unwrap(),
+                    if v.is_nan() { f32::NEG_INFINITY } else { v },
+                )
+            })
+            .collect();
+        expected.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+
+        for k in [1, 2, 21, 64] {
+            let mut batch = ctx.batch().expect("batch");
+            topk(&mut batch, &scratch, scratch.logits.all(), N_VOCAB, k).expect("topk");
+            batch.finish().expect("finish");
+            let raw = scratch.topk_out.read_i32(0, k * 2);
+            let got: Vec<(u32, f32)> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&[a, b]| (b.cast_unsigned(), f32::from_bits(a.cast_unsigned())))
+                .collect();
+            assert_eq!(got, expected[..k], "mismatch at k={k}");
+        }
+    }
 }

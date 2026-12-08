@@ -163,6 +163,26 @@ impl Stepper for MetalStepper {
         Ok(next)
     }
 
+    fn forward_with<R>(&mut self, tok: u32, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+        self.pending_draft = None;
+        self.active_verify = None;
+        self.g.forward(&[tok], Out::LastInPlace)?;
+        self.last_r_row = Some(0);
+        Ok(f(self.g.logits_slice()))
+    }
+
+    fn forward_topk(&mut self, tok: u32, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        if k == 0 || k > super::moe::TOPK_MAX_K {
+            return Ok(None);
+        }
+        self.pending_draft = None;
+        self.active_verify = None;
+        let mut pairs = Vec::new();
+        self.g.forward(&[tok], Out::TopK { k, out: &mut pairs })?;
+        self.last_r_row = Some(0);
+        Ok(Some(pairs))
+    }
+
     fn save_ckpt(&self) -> Result<MetalCkpt> {
         let ctx = self.g.context();
         let mut lin_state = Vec::with_capacity(self.g.lin_states().len());
@@ -495,6 +515,19 @@ impl Stepper for MetalStepper {
         self.active_verify
             .as_ref()
             .and_then(|_| self.g.read_verify_slot_logits(slot))
+    }
+
+    fn spec_verify_slot_with<R>(&self, slot: usize, f: impl FnOnce(&[f32]) -> R) -> Option<R> {
+        self.active_verify
+            .as_ref()
+            .and_then(|_| self.g.verify_slot_logits_slice(slot).map(f))
+    }
+
+    fn spec_verify_slot_topk(&self, slot: usize, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
+        if k == 0 || k > super::moe::TOPK_MAX_K || self.active_verify.is_none() {
+            return Ok(None);
+        }
+        self.g.verify_slot_topk(slot, k)
     }
 
     fn spec_commit(&mut self, accepted: usize) -> Result<()> {

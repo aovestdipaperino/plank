@@ -12,6 +12,33 @@ pub const BLOCK_VALUES: usize = 32;
 /// Bytes per weight block: f16 scale plus 32 quants.
 pub const BLOCK_BYTES: usize = 34;
 
+/// Quantizes `src` (length a multiple of 32) into `Q8_0` weight blocks in `dst`.
+///
+/// # Panics
+/// If `src.len()` is not a multiple of 32 or `dst.len() < row_bytes(src.len())`.
+pub fn quantize_row(src: &[f32], dst: &mut [u8]) {
+    assert_eq!(src.len() % BLOCK_VALUES, 0, "Q8_0 row length % 32 != 0");
+    let nb = src.len() / BLOCK_VALUES;
+    assert!(dst.len() >= nb * BLOCK_BYTES, "Q8_0 dst too short");
+    for b in 0..nb {
+        let chunk = &src[b * BLOCK_VALUES..(b + 1) * BLOCK_VALUES];
+        let mut amax = 0.0f32;
+        for &v in chunk {
+            let ax = v.abs();
+            if ax > amax {
+                amax = ax;
+            }
+        }
+        let d = amax / 127.0;
+        let id = if d == 0.0 { 0.0 } else { 1.0 / d };
+        let off = b * BLOCK_BYTES;
+        dst[off..off + 2].copy_from_slice(&f16::from_f32(d).to_le_bytes());
+        for (i, &v) in chunk.iter().enumerate() {
+            dst[off + 2 + i] = lrint_i8(v * id).to_le_bytes()[0];
+        }
+    }
+}
+
 /// A quantized activation vector: `qs` padded to whole blocks with zeros, one
 /// f32 scale per block.
 #[derive(Debug, Clone, PartialEq)]
