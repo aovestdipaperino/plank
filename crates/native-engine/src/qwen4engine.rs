@@ -591,6 +591,15 @@ impl NativeSession for Qwen4Session {
         dispatch_session_mut!(self, s => s.spec_verify_greedy(token, max_k).map_err(|e| qwen_err(&e)))
     }
 
+    fn spec_verify_topk(
+        &mut self,
+        token: u32,
+        max_k: usize,
+        topk_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        dispatch_session_mut!(self, s => s.spec_verify_topk(token, max_k, topk_k).map_err(|e| qwen_err(&e)))
+    }
+
     fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
         dispatch_session!(self, s => s.spec_verify_slot_logits(slot))
     }

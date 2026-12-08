@@ -180,6 +180,20 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         Ok(None)
     }
+    /// Like [`Self::spec_verify_greedy`], but when `topk_k > 0` fuses GPU
+    /// top-K extraction into the verify command buffer so a subsequent
+    /// [`Self::spec_verify_slot_topk`] needs no extra GPU round-trip.
+    ///
+    /// # Errors
+    /// As [`Self::spec_verify_greedy`].
+    fn spec_verify_topk(
+        &mut self,
+        token: u32,
+        max_k: usize,
+        _topk_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.spec_verify_greedy(token, max_k)
+    }
     /// Reads back the full `N_VOCAB` logits for verify slot `slot` from the
     /// active uncommitted verify step (for non-greedy speculative sampling).
     fn spec_verify_slot_logits(&self, _slot: usize) -> Option<Vec<f32>> {
@@ -1268,12 +1282,26 @@ impl<S: Stepper> Session<S> {
         token: u32,
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.spec_verify_topk(token, max_k, 0)
+    }
+
+    /// Like [`Self::spec_verify_greedy`], fusing GPU top-K extraction when
+    /// `topk_k > 0`.
+    ///
+    /// # Errors
+    /// As [`Self::spec_verify_greedy`].
+    pub fn spec_verify_topk(
+        &mut self,
+        token: u32,
+        max_k: usize,
+        topk_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         self.pending_spec = None;
         if !self.s.supports_spec() || max_k == 0 || self.tokens.len() + 2 > self.cfg.ctx {
             return Ok(None);
         }
         let old = self.tokens.len();
-        match self.s.spec_verify_greedy(token, max_k) {
+        match self.s.spec_verify_topk(token, max_k, topk_k) {
             Ok(Some((drafts, targets))) => {
                 if let Some(&draft) = drafts.first() {
                     self.pending_spec = Some([token, draft]);

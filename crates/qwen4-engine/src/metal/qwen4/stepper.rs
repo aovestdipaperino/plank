@@ -53,11 +53,12 @@ pub struct HostImage {
     pos3: Vec<i32>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct MetalPendingVerify {
     pos0: usize,
     draft: u32,
     targets: [u32; 2],
+    cached_topk: Option<[Vec<(u32, f32)>; 2]>,
 }
 
 /// The Metal backend for M3's [`Session`](crate::qwen4::session::Session).
@@ -478,6 +479,15 @@ impl Stepper for MetalStepper {
         token: u32,
         max_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.spec_verify_topk(token, max_k, 0)
+    }
+
+    fn spec_verify_topk(
+        &mut self,
+        token: u32,
+        max_k: usize,
+        topk_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         self.active_verify = None;
         if !self.supports_spec() || max_k == 0 || self.g.pos() + 2 > self.g.ctx_cap() {
             return Ok(None);
@@ -502,11 +512,19 @@ impl Stepper for MetalStepper {
             }
         };
         let pos0 = self.g.pos();
-        let targets = self.g.forward_verify_two([token, draft])?;
+        let (targets, cached_topk) = if topk_k > 0 && topk_k <= super::moe::TOPK_MAX_K {
+            let pairs = self.g.forward_verify_two_topk([token, draft], topk_k)?;
+            let t0 = pairs[0].first().map_or(0, |&(id, _)| id);
+            let t1 = pairs[1].first().map_or(0, |&(id, _)| id);
+            ([t0, t1], Some(pairs))
+        } else {
+            (self.g.forward_verify_two([token, draft])?, None)
+        };
         self.active_verify = Some(MetalPendingVerify {
             pos0,
             draft,
             targets,
+            cached_topk,
         });
         Ok(Some((vec![draft], targets.to_vec())))
     }
@@ -524,8 +542,16 @@ impl Stepper for MetalStepper {
     }
 
     fn spec_verify_slot_topk(&self, slot: usize, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
-        if k == 0 || k > super::moe::TOPK_MAX_K || self.active_verify.is_none() {
+        if k == 0 || k > super::moe::TOPK_MAX_K {
             return Ok(None);
+        }
+        let Some(v) = self.active_verify.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(cached) = v.cached_topk.as_ref().and_then(|arr| arr.get(slot))
+            && cached.len() >= k
+        {
+            return Ok(Some(cached[..k].to_vec()));
         }
         self.g.verify_slot_topk(slot, k)
     }

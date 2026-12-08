@@ -125,6 +125,21 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
         Ok(None)
     }
 
+    /// Like [`Self::spec_verify_greedy`], fusing GPU top-K extraction when
+    /// `topk_k > 0` so [`Self::spec_verify_slot_topk`] avoids a second GPU sync.
+    ///
+    /// # Errors
+    /// When drafting or verification fails.
+    #[allow(clippy::type_complexity)]
+    fn spec_verify_topk(
+        &mut self,
+        token: u32,
+        max_k: usize,
+        _topk_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        self.spec_verify_greedy(token, max_k)
+    }
+
     /// Optional zero-copy single-token sampled step: advances by `tok` and
     /// passes the logits slice directly to `sample` without copying the full
     /// vocabulary to a `Vec<f32>`. Returns `Ok(None)` when not implemented.
@@ -1053,7 +1068,15 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             let exact_sampling =
                 !is_greedy && std::env::var_os("PLANK_INKLING_EXACT_SAMPLING").is_some();
             if opts.mtp && !exact_sampling && rem > 0 && self.session.supports_spec() {
-                if let Some((drafted, target_toks)) = self.session.spec_verify_greedy(t, rem)? {
+                let tk = self.family.top_k();
+                let verify_topk_k = if !is_greedy && tk > 0 {
+                    tk + usize::from(ban.is_some())
+                } else {
+                    0
+                };
+                if let Some((drafted, target_toks)) =
+                    self.session.spec_verify_topk(t, rem, verify_topk_k)?
+                {
                     let cur_k = drafted.len();
                     let mut n_match = 0usize;
                     let mut hit_stop = false;

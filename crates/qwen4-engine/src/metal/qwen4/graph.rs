@@ -97,6 +97,12 @@ pub enum Out<'a> {
     /// back only the two 4-byte winning token ids (retaining `all_logits` for
     /// optional [`Graph::read_verify_slot_logits`]).
     VerifyTwo(&'a mut [u32; 2]),
+    /// Speculative `T = 2` verify with fused GPU top-K on both rows in the
+    /// same command buffer (eliminates a second GPU sync on sampled MTP).
+    VerifyTwoTopK {
+        k: usize,
+        out: &'a mut [Vec<(u32, f32)>; 2],
+    },
 }
 
 /// One session's GPU state and the graph that advances it
@@ -677,6 +683,43 @@ impl Graph {
         Ok(targets)
     }
 
+    /// Speculative `T = 2` verify forward with fused `kernel_qwen4_topk` on
+    /// both rows in the same command buffer, returning both rows' top-`k`
+    /// `(token_id, logit)` pairs (where index `0` is the exact argmax).
+    ///
+    /// # Errors
+    /// As [`Self::forward_verify_two`], or if `k` is outside `1..=TOPK_MAX_K`.
+    pub fn forward_verify_two_topk(
+        &mut self,
+        toks: [u32; 2],
+        k: usize,
+    ) -> Result<[Vec<(u32, f32)>; 2]> {
+        if self.snap_ple_hist.is_none() {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::forward_verify_two_topk: model has no MTP block".into(),
+            ));
+        }
+        let mut pairs: [Vec<(u32, f32)>; 2] = [Vec::new(), Vec::new()];
+        let out = Out::VerifyTwoTopK { k, out: &mut pairs };
+        self.validate_forward(&toks, &out)?;
+
+        let pos0 = self.pos;
+        let flush_layer = default_flush_layer(self.w.layers.len(), 2);
+        self.stage_inputs_verify_two(toks)?;
+        self.snap_pos = pos0 + 1;
+        self.snap_mrope_delta = self.mrope_delta;
+
+        let mut batch = self.ctx.batch()?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, 2, false, flush_layer, true)?;
+        self.encode_head(&mut batch, 2, r_alt, &out)?;
+        batch.finish()?;
+
+        self.read_out(2, out)?;
+        self.pos = pos0 + 2;
+        self.snap_valid = true;
+        Ok(pairs)
+    }
+
     /// Zero-copy borrow of the last token's logits (`N_VOCAB` values) in
     /// `self.s.logits` after `Out::LastInPlace` / `Out::Last`.
     #[must_use]
@@ -735,7 +778,11 @@ impl Graph {
     }
 
     fn read_topk_pairs(&self, k: usize) -> Vec<(u32, f32)> {
-        let raw = self.s.topk_out.read_i32(0, k * 2);
+        self.read_topk_pairs_at(0, k)
+    }
+
+    fn read_topk_pairs_at(&self, pair_offset: usize, k: usize) -> Vec<(u32, f32)> {
+        let raw = self.s.topk_out.read_i32(pair_offset * 2, k * 2);
         let mut pairs = Vec::with_capacity(k);
         for &[a, b] in raw.as_chunks::<2>().0 {
             let bits = a.cast_unsigned();
@@ -987,7 +1034,7 @@ impl Graph {
                     }
                 }
             }
-            Out::VerifyTwo(_) => {
+            Out::VerifyTwo(_) | Out::VerifyTwoTopK { .. } => {
                 if t != 2 {
                     return Err(Error::Unsupported(format!(
                         "qwen4 Graph::forward Out::VerifyTwo requires T == 2 (got {t})"
@@ -1077,6 +1124,36 @@ impl Graph {
                     N_VOCAB,
                 )
             }
+            Out::VerifyTwoTopK { k, .. } => {
+                hc::mix(batch, &self.s, &self.w.output_hc, r_buf.all(), 2)?;
+                let logits_buf = self
+                    .all_logits
+                    .as_ref()
+                    .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?;
+                dense::gemv(
+                    batch,
+                    logits_buf.all(),
+                    &self.w.output,
+                    self.s.mixed.all(),
+                    2,
+                )?;
+                moe::topk_to(
+                    batch,
+                    &self.s,
+                    logits_buf.f32s(0, N_VOCAB),
+                    self.s.topk_out.view(0, *k * 8),
+                    N_VOCAB,
+                    *k,
+                )?;
+                moe::topk_to(
+                    batch,
+                    &self.s,
+                    logits_buf.f32s(N_VOCAB, N_VOCAB),
+                    self.s.topk_out.view(moe::TOPK_MAX_K * 8, *k * 8),
+                    N_VOCAB,
+                    *k,
+                )
+            }
         }
     }
 
@@ -1116,6 +1193,11 @@ impl Graph {
                     *slot = u32::try_from(v)
                         .map_err(|_| Error::Format(format!("qwen4 verify argmax returned {v}")))?;
                 }
+                Ok(())
+            }
+            Out::VerifyTwoTopK { k, out } => {
+                out[0] = self.read_topk_pairs_at(0, k);
+                out[1] = self.read_topk_pairs_at(moe::TOPK_MAX_K, k);
                 Ok(())
             }
         }

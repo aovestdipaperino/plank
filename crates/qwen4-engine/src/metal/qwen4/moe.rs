@@ -1154,6 +1154,30 @@ pub fn topk(
     n_vocab: usize,
     k: usize,
 ) -> Result<()> {
+    topk_to(
+        batch,
+        scratch,
+        logits,
+        scratch.topk_out.view(0, k * 8),
+        n_vocab,
+        k,
+    )
+}
+
+/// Like [`topk`], writing `k` `uint2(logit_bits, token_id)` pairs into
+/// `out_pairs` (at least `k * 8` bytes).
+///
+/// # Errors
+/// `n_vocab == 0`, `k == 0 || k > TOPK_MAX_K`, `chunks * k > 4096`, undersized
+/// buffers, or a Metal failure.
+pub fn topk_to(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    logits: View<'_>,
+    out_pairs: View<'_>,
+    n_vocab: usize,
+    k: usize,
+) -> Result<()> {
     if n_vocab == 0 || i32::try_from(n_vocab).is_err() {
         return Err(Error::Format("qwen4 topk: bad n_vocab".into()));
     }
@@ -1175,8 +1199,8 @@ pub fn topk(
     if scratch.topk_tmp.len() < n_partials * 8 {
         return Err(Error::Format("qwen4 topk: undersized topk_tmp".into()));
     }
-    if scratch.topk_out.len() < k * 8 {
-        return Err(Error::Format("qwen4 topk: undersized topk_out".into()));
+    if out_pairs.bytes() < k * 8 {
+        return Err(Error::Format("qwen4 topk: undersized out_pairs".into()));
     }
     let k_u32 = u32::try_from(k).map_err(|_| Error::Format("topk k".into()))?;
     let args1 = TopkArgs {
@@ -1189,7 +1213,7 @@ pub fn topk(
         .val(0, &args1)
         .buf(1, logits)
         .buf(2, scratch.topk_tmp.all())
-        .buf(3, scratch.topk_out.all());
+        .buf(3, out_pairs);
     batch.dispatch(
         "kernel_qwen4_topk",
         0,
@@ -1206,7 +1230,7 @@ pub fn topk(
         .val(0, &args2)
         .buf(1, logits)
         .buf(2, scratch.topk_tmp.all())
-        .buf(3, scratch.topk_out.all());
+        .buf(3, out_pairs);
     batch.dispatch(
         "kernel_qwen4_topk",
         0,

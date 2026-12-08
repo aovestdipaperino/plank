@@ -239,7 +239,7 @@ impl Scratch {
             argmax_idx: alloc(2)?,
             argmax_tmp: alloc(N_VOCAB.div_ceil(4096) * 2)?,
             topk_tmp: alloc(N_VOCAB.div_ceil(4096) * 64 * 2)?,
-            topk_out: alloc(64 * 2)?,
+            topk_out: alloc(2 * 64 * 2)?,
             bytes: 0,
         };
         s.bytes = total;
