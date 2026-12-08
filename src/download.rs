@@ -473,6 +473,26 @@ pub fn ensure_model_in(
     ensure_model_in_with(catalog, sel, is_tty, content_length)
 }
 
+fn collect_missing_shards(
+    catalog: &crate::engines::Catalog,
+    sel: &crate::engines::Selection,
+) -> Result<Vec<(String, PathBuf, Option<u64>)>, String> {
+    let mut jobs = Vec::new();
+    for (role, shard_path) in &sel.main_shards {
+        if shard_path.exists() {
+            continue;
+        }
+        let Some((shard_url, shard_bytes)) = role_offer_in(catalog, sel, role) else {
+            return Err(format!(
+                "no {role} shard at {} and no url to fetch it from",
+                shard_path.display()
+            ));
+        };
+        jobs.push((shard_url, shard_path.clone(), shard_bytes));
+    }
+    Ok(jobs)
+}
+
 /// [`ensure_model_in`] against an injected size probe, so a test never makes
 /// a real network call.
 ///
@@ -485,48 +505,69 @@ fn ensure_model_in_with(
     probe: impl FnOnce(&str) -> Option<u64>,
 ) -> Result<(), String> {
     let path = sel.main.as_path();
-    if path.exists() {
+    let extra_jobs = collect_missing_shards(catalog, sel)?;
+    if path.exists() && extra_jobs.is_empty() {
         return Ok(());
     }
-    let offer = main_offer_with(sel, || role_offer_in(catalog, sel, "main"));
-    let Some((url, bytes)) = offer else {
-        return Err(format!(
-            "no model at {}; pass --model <name|path> or download it first",
-            path.display()
-        ));
+    let (url, main_bytes) = if path.exists() {
+        (extra_jobs[0].0.clone(), extra_jobs[0].2)
+    } else {
+        let Some(offer) = main_offer_with(sel, || role_offer_in(catalog, sel, "main")) else {
+            return Err(format!(
+                "no model at {}; pass --model <name|path> or download it first",
+                path.display()
+            ));
+        };
+        offer
     };
     if !is_tty {
+        let missing_path = if path.exists() {
+            extra_jobs[0].1.as_path()
+        } else {
+            path
+        };
         return Err(if sel.managed_main {
             format!(
                 "no model at {}; pass --model <name|path> or download it first",
-                path.display()
+                missing_path.display()
             )
         } else {
             format!(
                 "no model at {}; run plank in a terminal to download it from {url}, or put the file at that path",
-                path.display()
+                missing_path.display()
             )
         });
     }
-    let bytes = bytes.or_else(|| probe(&url));
-    let Some(bytes) = bytes else {
-        return Err(format!(
+    let first_bytes = main_bytes.or_else(|| probe(&url)).ok_or_else(|| {
+        format!(
             "cannot download {url}: the server does not report a size; download it to {} yourself",
             path.display()
-        ));
+        )
+    })?;
+    let extra_bytes: u64 = extra_jobs.iter().filter_map(|(_, _, b)| *b).sum();
+    let total_bytes = if path.exists() {
+        extra_bytes
+    } else {
+        first_bytes + extra_bytes
     };
-    let bytes = Some(bytes);
     let label = sel.id.map_or("the model", |id| id.as_str());
-    // A leftover .part file means a previous download can be resumed.
-    let resuming = partial_bytes(path) > 0;
+    let done = partial_bytes(path)
+        + extra_jobs
+            .iter()
+            .map(|(_, p, _)| partial_bytes(p))
+            .sum::<u64>();
+    let resuming = done > 0;
     eprintln!("No model found at {}.", path.display());
     if resuming {
         eprintln!(
             "A partial download exists ({:.1} GB); plank can resume it from:",
-            gb(partial_bytes(path))
+            gb(done)
         );
     } else {
-        eprintln!("plank can download {label} ({}) from:", size_text(bytes, 0));
+        eprintln!(
+            "plank can download {label} ({}) from:",
+            size_text(Some(total_bytes), 0)
+        );
     }
     eprintln!("  {url}");
     eprint!(
@@ -538,13 +579,18 @@ fn ensure_model_in_with(
     std::io::stdin()
         .read_line(&mut answer)
         .map_err(|e| e.to_string())?;
-    // Default to yes: Enter (empty) accepts.
     if matches!(answer.trim(), "n" | "N" | "no") {
         return Err(
             "no model available; re-run with --model <name|path> or download it".to_string(),
         );
     }
-    download(&url, path)
+    if !path.exists() {
+        download(&url, path)?;
+    }
+    for (shard_url, shard_path, _) in extra_jobs {
+        download(&shard_url, &shard_path)?;
+    }
+    Ok(())
 }
 
 /// Size of the partial download alongside `dest`, or 0 if none.
@@ -585,11 +631,13 @@ pub fn missing_roles(
     sel: &crate::engines::Selection,
     exists: &dyn Fn(&Path) -> bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    let roles = [
-        ("main", Some(&sel.main)),
-        ("mtp", sel.mtp.as_ref()),
-        ("vision", sel.vision.as_ref()),
-    ];
+    let mut roles: Vec<(&str, Option<&PathBuf>)> = Vec::with_capacity(3 + sel.main_shards.len());
+    roles.push(("main", Some(&sel.main)));
+    for (r, p) in &sel.main_shards {
+        roles.push((r.as_str(), Some(p)));
+    }
+    roles.push(("mtp", sel.mtp.as_ref()));
+    roles.push(("vision", sel.vision.as_ref()));
     let mut out = Vec::new();
     for (role, path) in roles {
         let Some(path) = path.filter(|p| !exists(p)) else {
@@ -2874,6 +2922,7 @@ mod tests {
         let sel = crate::engines::Selection {
             id: None,
             main: missing,
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: false,
@@ -2931,6 +2980,7 @@ mod tests {
         let sel = crate::engines::Selection {
             id: Some(EngineId::new("qwen4").unwrap()),
             main,
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: true,
@@ -3223,6 +3273,7 @@ mod tests {
         let sel = crate::engines::Selection {
             id: None,
             main: root.join("some/custom/model.gguf"),
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: false,
@@ -3253,6 +3304,7 @@ mod tests {
         let clone = crate::engines::Selection {
             id: None,
             main: root.join("models/patched/missing-clone.gguf"),
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: false,

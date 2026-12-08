@@ -254,7 +254,9 @@ pub fn downloads_dir() -> PathBuf {
 pub fn local_path_for_in(root: &Path, id: EngineId, role: &str) -> Option<PathBuf> {
     match role {
         "main" => Some(root.join(format!("{id}.gguf"))),
-        "mtp" | "vision" => Some(root.join(format!("{id}.{role}.gguf"))),
+        "main-2" | "main-3" | "main-4" | "mtp" | "vision" => {
+            Some(root.join(format!("{id}.{role}.gguf")))
+        }
         _ => None,
     }
 }

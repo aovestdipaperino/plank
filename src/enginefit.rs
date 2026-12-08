@@ -543,17 +543,19 @@ fn fit_of(
     downloading: Option<u8>,
     staged: bool,
 ) -> Fit {
-    let roles: [(&str, Option<&PathBuf>); 3] = [
-        ("main", Some(&sel.main)),
-        ("mtp", sel.mtp.as_ref()),
-        ("vision", sel.vision.as_ref()),
-    ];
+    let mut roles: Vec<(&str, Option<&PathBuf>)> = Vec::with_capacity(3 + sel.main_shards.len());
+    roles.push(("main", Some(&sel.main)));
+    for (r, p) in &sel.main_shards {
+        roles.push((r.as_str(), Some(p)));
+    }
+    roles.push(("mtp", sel.mtp.as_ref()));
+    roles.push(("vision", sel.vision.as_ref()));
     let mut missing = 0u64;
     let mut size_known = true;
-    // The main file is what makes an engine installed: a missing companion is
-    // never fetched by the helper, whose full manifest would re-fetch the main
-    // (only the removed C engine opened companions at load).
-    let installed = exists(&sel.main);
+    // The main file (and any split-GGUF shards) is what makes an engine
+    // installed: a missing companion is never fetched by the helper, whose
+    // full manifest would re-fetch the main.
+    let installed = exists(&sel.main) && sel.main_shards.iter().all(|(_, p)| exists(p));
     for (role, path) in roles {
         if installed {
             break;

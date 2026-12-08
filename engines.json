@@ -3,29 +3,67 @@
   "default": "qwen4fast",
   "engines": {
     "qwen4fast": {
-      "version": 1,
-      "released": "2026-12-07",
-      "notes": "Qwen4-35B-A3B (Q4_K experts); runs on the native Rust engine",
+      "version": 2,
+      "released": "2026-12-08",
+      "notes": "Qwen4-35B-A3B (Q4_K experts, IQ4_NL n-gram, Q8_0 MTP); runs on the native Rust engine",
       "family": "qwen4",
       "kvBytesPerToken": 26240,
+      "residentBytes": 21800000000,
       "main": {
-        "name": "Qwen4-35B-A3B-qwen4exp-Q4K.gguf",
-        "url": "https://huggingface.co/enzinol/Qwen4-35B-A3B-qwen4exp-GGUF/resolve/8930859234bf55755b1860f5e0f731a17de39f2e/Qwen4-35B-A3B-qwen4exp-Q4K.gguf",
-        "bytes": 63017779200,
-        "sha256": "08c681c782ed49766a8963d2d910ce25e9302cc6461e15d44aeb0852f232c81b"
+        "name": "Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf",
+        "bytes": 10948032,
+        "sha256": "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c"
+      },
+      "main-2": {
+        "name": "Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K-00002-of-00003.gguf",
+        "bytes": 27989660224,
+        "sha256": "5adee87dac6970b651dae0221d822f8ffbe99f3dbd49b9f654c750ae091a0634"
+      },
+      "main-3": {
+        "name": "Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q4_K-00003-of-00003.gguf",
+        "bytes": 4897230240,
+        "sha256": "70d8ede707bb6c36bdd91c3d728b76378e61a991177cdcc7b65bee70dde5f5e7"
+      },
+      "mtp": {
+        "name": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "bytes": 2006806176,
+        "sha256": "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2"
       }
     },
     "qwen4": {
-      "version": 1,
-      "released": "2026-12-07",
-      "notes": "Qwen4-35B-A3B (Q8_0 experts); runs on the native Rust engine",
+      "version": 2,
+      "released": "2026-12-08",
+      "notes": "Qwen4-35B-A3B (Q8_0 experts, IQ4_NL n-gram, Q8_0 MTP); runs on the native Rust engine",
       "family": "qwen4",
       "kvBytesPerToken": 26240,
+      "residentBytes": 37900000000,
       "main": {
-        "name": "Qwen4-35B-A3B-qwen4exp-Q8_0.gguf",
-        "url": "https://huggingface.co/enzinol/Qwen4-35B-A3B-qwen4exp-GGUF/resolve/8930859234bf55755b1860f5e0f731a17de39f2e/Qwen4-35B-A3B-qwen4exp-Q8_0.gguf",
-        "bytes": 79526559744,
-        "sha256": "75e3cd8f3fca448378ab464ba89344fc7be3a983318f9c26b16fc39fdf6a7a7e"
+        "name": "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+        "bytes": 10948032,
+        "sha256": "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+      },
+      "main-2": {
+        "name": "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf",
+        "bytes": 42619392576,
+        "sha256": "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+      },
+      "main-3": {
+        "name": "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf",
+        "bytes": 6373625248,
+        "sha256": "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
+      },
+      "mtp": {
+        "name": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        "bytes": 2006806176,
+        "sha256": "26cf4dec3de9cbca3ed3f5a72278b091f86ab90320d4eaffc2b1557b744f7eb2"
       }
     },
     "gemma4-e4b": {

@@ -44,7 +44,10 @@ fn compiled_in_default() -> &'static str {
 }
 
 /// Roles this build knows how to load. Others are carried in `raw` only.
-pub const ROLES: [&str; 3] = ["main", "mtp", "vision"];
+pub const ROLES: [&str; 6] = ["main", "main-2", "main-3", "main-4", "mtp", "vision"];
+
+/// Extra split-GGUF shard roles belonging to `main` (shards 2..=4).
+pub const MAIN_SHARD_ROLES: [&str; 3] = ["main-2", "main-3", "main-4"];
 
 /// Whether `s` is a valid engine name: `[a-z0-9-]+`.
 #[must_use]
@@ -506,6 +509,8 @@ pub struct Selection {
     pub id: Option<EngineId>,
     /// Main model file.
     pub main: PathBuf,
+    /// Additional split-GGUF shards of `main` (`main-2`, `main-3`, …), in order.
+    pub main_shards: Vec<(String, PathBuf)>,
     /// The engine's mtp companion, if it declares one.
     pub mtp: Option<PathBuf>,
     /// The engine's vision encoder, if it declares one.
@@ -542,10 +547,15 @@ fn select(root: &Path, entry: &EngineEntry, id: EngineId) -> Selection {
                 .flatten()
         })
     };
+    let main_shards: Vec<(String, PathBuf)> = MAIN_SHARD_ROLES
+        .iter()
+        .filter_map(|&r| role(r).map(|p| (r.to_string(), p)))
+        .collect();
     let raw = serde_json::from_str::<serde_json::Value>(&entry.raw).ok();
     Selection {
         id: Some(id),
         main: role("main").expect("parse guarantees a main role"),
+        main_shards,
         mtp: role("mtp"),
         vision: role("vision"),
         managed_main: entry.files.contains_key("main"),
@@ -624,6 +634,7 @@ pub fn resolve_with_note_in(
                 Selection {
                     id: None,
                     main: path,
+                    main_shards: Vec::new(),
                     mtp: None,
                     vision: None,
                     managed_main: false,
@@ -808,6 +819,7 @@ pub fn inherit_companions_in(
         Some(engine) => Selection {
             id: engine.id,
             main: sel.main,
+            main_shards: engine.main_shards,
             mtp: engine.mtp,
             vision: engine.vision,
             managed_main: false,
@@ -1457,6 +1469,7 @@ mod tests {
         Selection {
             id: None,
             main,
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: false,
@@ -1746,28 +1759,35 @@ mod tests {
     fn the_shipped_qwen4_engines_are_the_default_and_pinned() {
         let raw: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
         assert_eq!(raw["default"], "qwen4fast");
-        for (name, bytes, sha) in [
+        for (name, main_bytes, main_sha, shard2_bytes) in [
             (
                 "qwen4fast",
-                63_017_779_200_u64,
-                "08c681c782ed49766a8963d2d910ce25e9302cc6461e15d44aeb0852f232c81b",
+                10_948_032_u64,
+                "3541f3a49fa532033534566924d059f408365636fb0bb7e43743e3a1868e972c",
+                27_989_660_224_u64,
             ),
             (
                 "qwen4",
-                79_526_559_744_u64,
-                "75e3cd8f3fca448378ab464ba89344fc7be3a983318f9c26b16fc39fdf6a7a7e",
+                10_948_032_u64,
+                "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97",
+                42_619_392_576_u64,
             ),
         ] {
             let e = &raw["engines"][name];
             assert_eq!(e["family"], "qwen4", "{name}");
             assert_eq!(e["kvBytesPerToken"], 26_240, "{name}");
-            assert_eq!(e["main"]["bytes"], bytes, "{name}");
-            assert_eq!(e["main"]["sha256"], sha, "{name}");
-            let url = e["main"]["url"].as_str().unwrap();
-            assert!(
-                url.contains("/resolve/8930859234bf55755b1860f5e0f731a17de39f2e/"),
-                "pinned, not main: {url}"
-            );
+            assert_eq!(e["main"]["bytes"], main_bytes, "{name}");
+            assert_eq!(e["main"]["sha256"], main_sha, "{name}");
+            assert_eq!(e["main-2"]["bytes"], shard2_bytes, "{name}");
+            assert!(e["main-3"]["bytes"].as_u64().unwrap() > 0, "{name}");
+            assert!(e["mtp"]["bytes"].as_u64().unwrap() > 0, "{name}");
+            for role in ["main", "main-2", "main-3", "mtp"] {
+                let url = e[role]["url"].as_str().unwrap();
+                assert!(
+                    url.contains("/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/"),
+                    "pinned, not main ({role}): {url}"
+                );
+            }
         }
         let c = parse(SHIPPED, Layer::Published, &mut Vec::new()).unwrap();
         assert!(c.engines.contains_key("qwen4fast") && c.engines.contains_key("qwen4"));

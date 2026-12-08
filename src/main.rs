@@ -1778,6 +1778,25 @@ fn make_qwen4_engine(
     plank::download::check_manifest_at_startup(sel);
     plank::downloader::spawn_watcher();
     plank::download::ensure_model(sel)?;
+    if cfg.generation.mtp
+        && let Some(ref mtp_path) = sel.mtp
+        && let Err(e) = plank::download::ensure_role(sel, "mtp", mtp_path)
+    {
+        eprintln!("plank: mtp companion unavailable ({e}); continuing without MTP");
+    }
+    let mtp_path: Option<std::path::PathBuf> = if cfg.generation.mtp {
+        sel.mtp
+            .as_ref()
+            .filter(|p| p.exists())
+            .cloned()
+            .or_else(|| {
+                std::env::var_os("PLANK_QWEN4_MTP_PATH")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists())
+            })
+    } else {
+        None
+    };
     eprintln!("plank: loading model {}...", model.display());
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size
@@ -1795,8 +1814,14 @@ fn make_qwen4_engine(
             ffn_scale: cfg.engine.dir_steering_ffn,
             from_user: cfg.engine.dir_steering_from_user,
         });
-    let engine = Qwen4Engine::open_with_steering(&model, ctx, backend, steering.as_ref())
-        .map_err(|e| e.to_string())?;
+    let engine = Qwen4Engine::open_with_options(
+        &model,
+        mtp_path.as_deref(),
+        ctx,
+        backend,
+        steering.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
     eprintln!(
         "plank: model ready: {} ({})",
         engine.model_name(),
@@ -1821,7 +1846,7 @@ fn make_qwen4_engine(
     }
     let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
         plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
-        Qwen4Engine::open_with_steering(&model, ctx, backend, steering.as_ref())
+        Qwen4Engine::open_with_options(&model, mtp_path.as_deref(), ctx, backend, steering.as_ref())
             .map(|e| Box::new(e) as Box<dyn Engine>)
             .map_err(|e| e.to_string())
     });
@@ -3105,6 +3130,7 @@ mod tests {
         let mut sel = plank::engines::Selection {
             id: None,
             main: missing.clone(),
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: true,
@@ -3136,6 +3162,7 @@ mod tests {
         plank::engines::Selection {
             id: None,
             main: main.to_path_buf(),
+            main_shards: Vec::new(),
             mtp: None,
             vision: None,
             managed_main: true,
