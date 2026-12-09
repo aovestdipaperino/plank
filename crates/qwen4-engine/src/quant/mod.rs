@@ -10,6 +10,8 @@ pub mod f16;
 pub mod f32;
 pub mod iq4_nl;
 pub mod q4_k;
+pub mod q5_0;
+pub mod q6_k;
 pub mod q8_0;
 
 /// `(float)i` for an integer partial sum. The C converts `int` to `float`
@@ -72,7 +74,7 @@ mod tests {
     #[test]
     fn dot_f64_is_dequant_then_f64_dot() {
         let n = 512;
-        let formats: [(&str, usize, Dequant, Dot); 6] = [
+        let formats: [(&str, usize, Dequant, Dot); 8] = [
             ("f32", 4 * n, super::f32::dequant_row, super::f32::dot_f64),
             ("f16", 2 * n, super::f16::dequant_row, super::f16::dot_f64),
             (
@@ -80,6 +82,12 @@ mod tests {
                 2 * n,
                 super::bf16::dequant_row,
                 super::bf16::dot_f64,
+            ),
+            (
+                "q5_0",
+                super::q5_0::row_bytes(n),
+                super::q5_0::dequant_row,
+                super::q5_0::dot_f64,
             ),
             (
                 "q8_0",
@@ -92,6 +100,12 @@ mod tests {
                 super::q4_k::row_bytes(n),
                 super::q4_k::dequant_row,
                 super::q4_k::dot_f64,
+            ),
+            (
+                "q6_k",
+                super::q6_k::row_bytes(n),
+                super::q6_k::dequant_row,
+                super::q6_k::dot_f64,
             ),
             (
                 "iq4_nl",
