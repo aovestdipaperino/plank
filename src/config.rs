@@ -76,6 +76,10 @@ pub struct AgentConfig {
     /// False when `--no-session` was given: the headless run leaves no
     /// transcript under `~/.plank/kvcache`. Interactive runs always save.
     pub save_session: bool,
+    /// True when `--nomemory` was given: skip the end-of-turn automatic
+    /// memory extraction pass regardless of `memory.autoExtract`. Useful for
+    /// benchmarks.
+    pub no_memory: bool,
     /// True when `--minimal-prompt` was given: start with the smallest prompt
     /// this build can produce — no MCP servers, skills, templates, plugin
     /// agents, WASM components, or session-start context. For measuring
@@ -320,6 +324,7 @@ impl Default for AgentConfig {
             debug: false,
             show_memory_stats: false,
             save_session: true,
+            no_memory: false,
             minimal_prompt: false,
             barebone: false,
             ui_remote: None,
@@ -517,6 +522,8 @@ Options:
                            need a -p prompt
       --no-session         with --ui console: do not save the transcript
                            to ~/.plank/kvcache at exit
+      --nomemory           do not update memories at the end of a turn
+                           (skips automatic memory extraction)
       --dump-config        print every effective setting with the layer it came
                            from (default, plugin, ~/.plank, ./.plank, CLI) and exit
       --fake-gpu           run without loading a model, on a stand-in engine
@@ -1421,6 +1428,7 @@ pub fn parse_options_with(
             "--debug" => c.debug = true,
             "--show-memory-stats" => c.show_memory_stats = true,
             "--no-session" => c.save_session = false,
+            "--nomemory" => c.no_memory = true,
             "--dump-config" => c.dump_config = true,
             "--fake-gpu" => c.fake_gpu = true,
             "--dump-profiles" => c.dump_profiles = true,
@@ -2159,6 +2167,13 @@ mod tests {
         );
         let c = parse_options(&args(&["--ui", "console", "--no-session"])).unwrap();
         assert!(!c.save_session);
+    }
+
+    #[test]
+    fn nomemory_flag_sets_no_memory() {
+        assert!(!parse_options(&args(&[])).unwrap().no_memory);
+        let c = parse_options(&args(&["--nomemory"])).unwrap();
+        assert!(c.no_memory);
     }
 
     #[test]

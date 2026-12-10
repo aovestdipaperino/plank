@@ -18775,7 +18775,7 @@ impl Agent<'_> {
     /// sidechain's own `turn_start` never reaches this call.
     fn enqueue_memory_job(&mut self, turn: std::time::Duration) -> bool {
         let settings = crate::settings::active();
-        self.extract_state.enabled = settings.memory.auto_extract;
+        self.extract_state.enabled = settings.memory.auto_extract && !self.cfg.no_memory;
         self.extract_state.every_n = settings.memory.extract_every_n_turns;
         self.extract_state.min_turn =
             std::time::Duration::from_secs(u64::from(settings.memory.min_turn_seconds));
@@ -41045,6 +41045,30 @@ or the user's next message aborts before its first token"
         assert!(prompts.lock().unwrap()[0].contains("[user]\nhello"));
         assert!(!agent.memory_jobs_pending());
         assert!(!agent.process_memory_job(), "an empty queue runs nothing");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nomemory_flag_suppresses_end_of_turn_memory_updates() {
+        let _auto_extract_on = enable_auto_extract_for_test();
+        let dir = scratch_dir("memextract-nomemory");
+        let mut cfg = test_cfg();
+        cfg.no_memory = true;
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine = ScriptedEngine {
+            replies: vec!["[]".to_string()],
+            prompts: prompts.clone(),
+            ..ScriptedEngine::default()
+        };
+        let mut agent = test_agent(&dir, engine, &cfg);
+        agent.session.push(Message::user("hello"));
+        agent.session.push(Message::assistant("hi"));
+        assert!(
+            !agent.enqueue_memory_job(std::time::Duration::MAX),
+            "--nomemory suppresses end-of-turn extraction even when autoExtract is on"
+        );
+        assert!(!agent.memory_jobs_pending());
+        assert!(prompts.lock().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
