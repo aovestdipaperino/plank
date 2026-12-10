@@ -1124,11 +1124,13 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   30 tokens optimistic until it is recounted on the real model file (see the
   test's own instructions). The window floor has a 473-token margin over the
   usable minimum, so nothing is known to break.
-- **`TOOLS_PROMPT_QWEN` still says "Tool calls are not allowed inside
-  <think></think>".** The old switch only ever stripped the DSML prompt's
-  line, never the Qwen one, so the removal did not touch it. Qwen is
-  unreachable without its feature; drop the sentence if that dialect is
-  revived.
+- **The prompt sentence went in two later steps.** The old switch only ever
+  stripped the DSML prompt's line, so the guard's removal left "Tool calls are
+  not allowed inside <think></think>" in `TOOLS_PROMPT_QWEN`; `89a910d3`
+  dropped it there. The DSML copy in `TOOLS_PROMPT_INTRO` outlived the DSML
+  prompt itself (`e3c2e2ab`) as dead text, since `native_prose` cuts the whole
+  call-shape block it sat in, and was deleted afterwards. No prompt plank
+  builds carries it now.
 
 ## Part 2 — Environment & tooling
 

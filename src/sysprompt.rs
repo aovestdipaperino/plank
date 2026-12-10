@@ -23,7 +23,6 @@ You have access to native DSML tools. Invoke tools by writing exactly this shape
 <｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n\
 </｜DSML｜invoke>\n\
 </｜DSML｜tool_calls>\n\n\
-Tool calls are not allowed inside <think></think>; finish thinking before emitting DSML.\n\n\
 String parameters use raw text and string=\"true\". Numbers and booleans use JSON text and string=\"false\".\n\n\
 Inside string values only, escape a literal closing parameter tag as &lt;/｜DSML｜parameter>. \
 To write that escaped spelling literally, use &amp;lt;/｜DSML｜parameter>. Other HTML entities are unchanged.\n\n\
@@ -988,7 +987,7 @@ const GEMMA_WORKING_STYLE_RESPELLINGS: [(&str, &str); 4] = [
 /// everything DSML-specific taken out.
 ///
 /// Dropped: the DSML call-shape block of [`TOOLS_PROMPT_INTRO`] (with its
-/// in-think line, `string=` rule and entity escaping), the `### Available
+/// `string=` rule and entity escaping), the `### Available
 /// Tool Schemas` block (the declarations replace it) and the SSML spelling
 /// note. Respelled: the anchored-edit example, the Rules line about strict
 /// DSML syntax, and the working style's stanza wording. Everything else is
