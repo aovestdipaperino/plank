@@ -267,6 +267,27 @@ pub fn system_fingerprint(
     trusted_len: usize,
     variant: &str,
 ) -> String {
+    system_fingerprint_for(
+        model,
+        system,
+        think,
+        trusted_len,
+        variant,
+        crate::profile::active_name(),
+    )
+}
+
+/// Like [`system_fingerprint`], with an explicit profile name (`None` for the
+/// default unprofiled prompt, which keeps pre-profile hashes byte-identical).
+#[must_use]
+pub fn system_fingerprint_for(
+    model: &str,
+    system: &str,
+    think: ThinkMode,
+    trusted_len: usize,
+    variant: &str,
+    profile: Option<&str>,
+) -> String {
     let mut data = model.as_bytes().to_vec();
     data.push(0);
     data.extend_from_slice(think.name().as_bytes());
@@ -276,6 +297,10 @@ pub fn system_fingerprint(
     data.extend_from_slice(variant.as_bytes());
     data.push(0);
     data.extend_from_slice(system.as_bytes());
+    if let Some(p) = profile.filter(|s| !s.is_empty()) {
+        data.push(0);
+        data.extend_from_slice(p.as_bytes());
+    }
     crate::session::sha1_hex(&data)
 }
 
@@ -361,11 +386,13 @@ fn tier_label(kind: TierKind, labels: &TierLabels, split: bool) -> crate::kvmeta
             } else {
                 labels.global_mcp.clone()
             },
+            profile: crate::profile::active_name().map(str::to_owned),
         },
         TierKind::SystemTail => crate::kvmeta::KvLabel::System {
             think_mode: labels.think_mode.clone(),
             trusted_len: labels.trusted_len,
             global_mcp: labels.global_mcp.clone(),
+            profile: crate::profile::active_name().map(str::to_owned),
         },
         TierKind::ProjectStable | TierKind::SessionHooks => crate::kvmeta::KvLabel::Project {
             project_path: labels.project_path.clone(),
@@ -1171,6 +1198,17 @@ mod tests {
     }
 
     #[test]
+    fn system_fingerprint_changes_with_profile_name() {
+        let m = crate::engine::ThinkMode::Medium;
+        let default = system_fingerprint_for("model-a", "sys", m, 0, "", None);
+        let hal = system_fingerprint_for("model-a", "sys", m, 0, "", Some("hal"));
+        let devil = system_fingerprint_for("model-a", "sys", m, 0, "", Some("d3v1l"));
+        assert_eq!(default, system_fingerprint("model-a", "sys", m, 0, ""));
+        assert_ne!(default, hal);
+        assert_ne!(hal, devil);
+    }
+
+    #[test]
     fn system_fingerprint_changes_with_steering_variant() {
         use ThinkMode::Medium;
         let plain = system_fingerprint("model-a", "sys", Medium, 0, "");
@@ -1263,6 +1301,7 @@ mod tests {
                 think_mode,
                 trusted_len,
                 global_mcp,
+                ..
             } => {
                 assert_eq!(think_mode, "max");
                 assert_eq!(trusted_len, 12);

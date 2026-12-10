@@ -827,10 +827,15 @@ impl SessionStore {
                 let Some(stem) = name.strip_suffix(PAYLOAD_EXT) else {
                     continue;
                 };
-                let fp = stem
-                    .strip_prefix(SYSPROMPT_PREFIX)
-                    .or_else(|| stem.strip_prefix(&format!("{PROJECT_STEM}-")))
-                    .unwrap_or(stem);
+                let fp = if let Some(rest) = stem.strip_prefix(SYSPROMPT_PREFIX) {
+                    // `sysprompt-<fp>` (default) or `sysprompt-<profile>-<fp>`:
+                    // `<fp>` is always the final `-`-delimited segment.
+                    rest.rsplit_once('-').map_or(rest, |(_, tail)| tail)
+                } else if let Some(rest) = stem.strip_prefix(&format!("{PROJECT_STEM}-")) {
+                    rest
+                } else {
+                    stem
+                };
                 out.push((path, fp.to_owned()));
             }
         }
@@ -991,17 +996,38 @@ impl SessionStore {
     /// [`sysprompt_note_name`].
     #[must_use]
     pub fn system_prompt_note(&self) -> Option<String> {
-        fs::read_to_string(self.dir.join(sysprompt_note_name(family()))).ok()
+        self.system_prompt_note_for(crate::profile::active_name())
+    }
+
+    /// Like [`Self::system_prompt_note`], scoped to an explicit profile name.
+    #[must_use]
+    pub fn system_prompt_note_for(&self, profile: Option<&str>) -> Option<String> {
+        fs::read_to_string(self.dir.join(sysprompt_note_name_for(family(), profile))).ok()
     }
 
     /// Records `system` as the prompt text behind the live family's current
-    /// Tier 1 checkpoint.
+    /// Tier 1 checkpoint (scoped to the active profile, if any).
     ///
     /// # Errors
     /// Returns the underlying [`io::Error`] when the write fails. Best-effort:
     /// losing the sidecar costs only the explanation on the next miss.
     pub fn store_system_prompt_note(&self, system: &str) -> io::Result<()> {
-        fs::write(self.dir.join(sysprompt_note_name(family())), system)
+        self.store_system_prompt_note_for(crate::profile::active_name(), system)
+    }
+
+    /// Like [`Self::store_system_prompt_note`], scoped to an explicit profile name.
+    ///
+    /// # Errors
+    /// Returns the underlying [`io::Error`] when the write fails.
+    pub fn store_system_prompt_note_for(
+        &self,
+        profile: Option<&str>,
+        system: &str,
+    ) -> io::Result<()> {
+        fs::write(
+            self.dir.join(sysprompt_note_name_for(family(), profile)),
+            system,
+        )
     }
 
     /// Filesystem location backing a [`KvKey`].
@@ -1837,16 +1863,37 @@ fn is_sysprompt_note(name: &str) -> bool {
         || (name.starts_with(SYSPROMPT_NOTE_PREFIX) && name.ends_with(SYSPROMPT_NOTE_SUFFIX))
 }
 
-/// Note filename for one model family: `sysprompt-last.<family>.prompt`.
-///
-/// The families share one cache directory, so an untagged note is whichever
-/// family launched last. Diffing a `DeepSeek` prompt against a note left by a
-/// Qwen run explains a Tier 1 miss with a cross-dialect diff that has nothing
-/// to do with why the checkpoint missed — a confidently wrong diagnosis
-/// exactly when families are being alternated.
-fn sysprompt_note_name(family: crate::gguf::ModelFamily) -> String {
+/// Sanitizes a profile name for use in cache filenames (`sysprompt-<profile>-<fp>`
+/// and `sysprompt-last.<family>.<profile>.prompt`).
+fn sanitize_profile_tag(profile: &str) -> Option<String> {
+    let clean: String = profile
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// Note filename for one model family and optional profile:
+/// `sysprompt-last.<family>.prompt` (no profile) or
+/// `sysprompt-last.<family>.<profile>.prompt` (with `--profile`).
+fn sysprompt_note_name_for(family: crate::gguf::ModelFamily, profile: Option<&str>) -> String {
     let tag = family_ext(family).trim_end_matches(LEGACY_FILE_EXT);
-    format!("{SYSPROMPT_NOTE_PREFIX}{tag}{SYSPROMPT_NOTE_SUFFIX}")
+    match profile.and_then(sanitize_profile_tag) {
+        Some(p) => format!("{SYSPROMPT_NOTE_PREFIX}{tag}.{p}{SYSPROMPT_NOTE_SUFFIX}"),
+        None => format!("{SYSPROMPT_NOTE_PREFIX}{tag}{SYSPROMPT_NOTE_SUFFIX}"),
+    }
+}
+
+/// Note filename for one model family under the active profile.
+#[cfg(test)]
+fn sysprompt_note_name(family: crate::gguf::ModelFamily) -> String {
+    sysprompt_note_name_for(family, crate::profile::active_name())
 }
 
 /// File-stem prefix of the Tier 2 project-stable KV checkpoints (issue #60):
@@ -1946,10 +1993,20 @@ pub fn kv_role(key: &KvKey) -> crate::kvmeta::KvRole {
 }
 
 /// File name of the Tier 1 system-prompt checkpoint keyed by its fingerprint
-/// `fp1`: `sysprompt-<fp1>.kv_raw`. Model-global, at the cache root.
+/// `fp1` and active profile: `sysprompt-<fp1>.kv_raw` (no profile) or
+/// `sysprompt-<profile>-<fp1>.kv_raw` (with `--profile`).
 #[must_use]
 pub fn sysprompt_checkpoint_name(fp1: &str) -> String {
-    format!("{SYSPROMPT_PREFIX}{fp1}{PAYLOAD_EXT}")
+    sysprompt_checkpoint_name_for(crate::profile::active_name(), fp1)
+}
+
+/// Like [`sysprompt_checkpoint_name`], with an explicit profile name.
+#[must_use]
+pub fn sysprompt_checkpoint_name_for(profile: Option<&str>, fp1: &str) -> String {
+    match profile.and_then(sanitize_profile_tag) {
+        Some(p) => format!("{SYSPROMPT_PREFIX}{p}-{fp1}{PAYLOAD_EXT}"),
+        None => format!("{SYSPROMPT_PREFIX}{fp1}{PAYLOAD_EXT}"),
+    }
 }
 
 /// Whether `s` is a valid session id (or lookup prefix): non-empty, at most 80
@@ -3177,6 +3234,58 @@ mod tests {
     /// The two families share one cache directory, so their notes must not
     /// share one filename: an untagged note is whichever family launched last,
     /// and diffing against it explains a DS4-family miss with a Qwen diff.
+    #[test]
+    fn system_prompt_cache_and_notes_are_scoped_by_profile() {
+        assert_eq!(
+            sysprompt_checkpoint_name_for(None, "a19f"),
+            "sysprompt-a19f.kv_raw"
+        );
+        assert_eq!(
+            sysprompt_checkpoint_name_for(Some("hal"), "a19f"),
+            "sysprompt-hal-a19f.kv_raw"
+        );
+        assert_eq!(
+            sysprompt_checkpoint_name_for(Some("my-profile"), "deadbeef"),
+            "sysprompt-my-profile-deadbeef.kv_raw"
+        );
+        let hal_note = sysprompt_note_name_for(crate::gguf::ModelFamily::Qwen, Some("hal"));
+        let def_note = sysprompt_note_name_for(crate::gguf::ModelFamily::Qwen, None);
+        assert_eq!(hal_note, "sysprompt-last.qwn.hal.prompt");
+        assert_eq!(def_note, "sysprompt-last.qwn.prompt");
+        assert!(is_sysprompt_note(&hal_note));
+
+        let dir = temp_dir("profile-sysprompt-cache");
+        let store = SessionStore::open(&dir).unwrap();
+        store
+            .store_system_prompt_note_for(None, "default prompt")
+            .unwrap();
+        store
+            .store_system_prompt_note_for(Some("hal"), "hal prompt")
+            .unwrap();
+        assert_eq!(
+            store.system_prompt_note_for(None).as_deref(),
+            Some("default prompt")
+        );
+        assert_eq!(
+            store.system_prompt_note_for(Some("hal")).as_deref(),
+            Some("hal prompt")
+        );
+        assert_eq!(store.system_prompt_note_for(Some("d3v1l")), None);
+
+        // `kv_blob_paths` extracts the hex fingerprint from both unprofiled
+        // and profile-scoped system checkpoint filenames.
+        std::fs::write(dir.join("sysprompt-hal-deadbeef.kv_raw"), b"kv").unwrap();
+        std::fs::write(dir.join("sysprompt-cafe1234.kv_raw"), b"kv").unwrap();
+        let fps: Vec<String> = store
+            .kv_blob_paths()
+            .into_iter()
+            .map(|(_, fp)| fp)
+            .collect();
+        assert!(fps.contains(&"deadbeef".to_owned()), "{fps:?}");
+        assert!(fps.contains(&"cafe1234".to_owned()), "{fps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_system_prompt_note_is_named_per_family() {
         let qwen = sysprompt_note_name(crate::gguf::ModelFamily::Qwen);
@@ -5153,6 +5262,7 @@ hello\n";
                     think_mode: "max".into(),
                     trusted_len: 12,
                     global_mcp: vec!["tokensave".into()],
+                    profile: None,
                 },
             )
             .unwrap();
@@ -5474,6 +5584,7 @@ hello\n";
             think_mode: "max".into(),
             trusted_len: 3,
             global_mcp: vec!["tokensave".into()],
+            profile: None,
         }
     }
 

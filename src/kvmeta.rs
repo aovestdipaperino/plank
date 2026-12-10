@@ -80,6 +80,9 @@ pub enum KvLabel {
         trusted_len: usize,
         /// Global MCP servers whose tool defs entered this prefix.
         global_mcp: Vec<String>,
+        /// Active profile name when the checkpoint was built under `--profile`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     /// Tier 2 detail.
     Project {

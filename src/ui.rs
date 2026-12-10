@@ -3775,7 +3775,19 @@ struct StatsSection {
     input: u64,
     output: u64,
     thinking: u64,
+    tool_calls: u64,
+    loops: u64,
     speeds: Option<crate::speeds::Record>,
+}
+
+/// Session-wide totals for the multi-engine `Total` block in [`render_run_stats`].
+#[derive(Clone, Copy, Default)]
+struct StatsTotals {
+    input: u64,
+    output: u64,
+    thinking: u64,
+    tool_calls: u64,
+    loops: u64,
 }
 
 /// What a row of the end-of-session stats table shows, which picks its color.
@@ -3789,8 +3801,10 @@ enum StatsRowKind {
     Output,
     /// Thinking tokens (subset of output/generated), drawn in cyan.
     Thinking,
-    /// Time spent running tools, drawn in yellow.
+    /// Tool calls and time spent running tools, drawn in yellow.
     Tools,
+    /// Detected reasoning or tool-call loops, drawn in blue.
+    Loops,
 }
 
 /// One row of the end-of-session stats table: a label and the
@@ -3817,6 +3831,7 @@ impl StatsRow {
             StatsRowKind::Output => "  ↓ output/generated",
             StatsRowKind::Thinking => "    ↳ thinking",
             StatsRowKind::Tools => "  · tools",
+            StatsRowKind::Loops => "  · loops",
         };
         Self {
             kind,
@@ -3833,7 +3848,7 @@ impl StatsRow {
 /// Engines that never reported a rate — the echo stub and online providers,
 /// whose throughput is someone else's network — keep their token counts and
 /// leave the time and rate cells blank.
-fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64, u64)) -> Vec<Vec<StatsRow>> {
+fn run_stats_blocks(sections: &[StatsSection], totals: StatsTotals) -> Vec<Vec<StatsRow>> {
     let timed = |secs: f64, tps: f64| {
         if secs > 0.0 {
             [fmt_secs(secs), format!("{tps:.1} tok/s")]
@@ -3870,10 +3885,28 @@ fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64, u64)) -> Vec<V
                 ],
             ));
         }
-        if r.tool_secs > 0.0 {
+        if sec.tool_calls > 0 || r.tool_secs > 0.0 {
             block.push(StatsRow::figure(
                 StatsRowKind::Tools,
-                [String::new(), fmt_secs(r.tool_secs), String::new()],
+                [
+                    if sec.tool_calls > 0 {
+                        fmt_u64(sec.tool_calls)
+                    } else {
+                        String::new()
+                    },
+                    if r.tool_secs > 0.0 {
+                        fmt_secs(r.tool_secs)
+                    } else {
+                        String::new()
+                    },
+                    String::new(),
+                ],
+            ));
+        }
+        if sec.loops > 0 {
+            block.push(StatsRow::figure(
+                StatsRowKind::Loops,
+                [fmt_u64(sec.loops), String::new(), String::new()],
             ));
         }
         blocks.push(block);
@@ -3882,18 +3915,27 @@ fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64, u64)) -> Vec<V
         let total = |n: u64| [fmt_u64(n), String::new(), String::new()];
         let mut block = vec![
             StatsRow::heading("Total"),
-            StatsRow::figure(StatsRowKind::Input, total(totals.0)),
-            StatsRow::figure(StatsRowKind::Output, total(totals.1)),
+            StatsRow::figure(StatsRowKind::Input, total(totals.input)),
+            StatsRow::figure(StatsRowKind::Output, total(totals.output)),
         ];
-        if totals.2 > 0 {
+        if totals.thinking > 0 {
             block.push(StatsRow::figure(
                 StatsRowKind::Thinking,
                 [
-                    fmt_u64(totals.2),
+                    fmt_u64(totals.thinking),
                     String::new(),
-                    think_share(totals.2, totals.1),
+                    think_share(totals.thinking, totals.output),
                 ],
             ));
+        }
+        if totals.tool_calls > 0 {
+            block.push(StatsRow::figure(
+                StatsRowKind::Tools,
+                total(totals.tool_calls),
+            ));
+        }
+        if totals.loops > 0 {
+            block.push(StatsRow::figure(StatsRowKind::Loops, total(totals.loops)));
         }
         blocks.push(block);
     }
@@ -3901,14 +3943,15 @@ fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64, u64)) -> Vec<V
 }
 
 /// Renders the end-of-session stats as a box-drawn table: input in red,
-/// output in green, thinking in cyan, tools in yellow, rates and borders dimmed.
+/// output in green, thinking in cyan, tools in yellow, loops in blue, rates
+/// and borders dimmed.
 ///
 /// Pure so the layout is testable; widths count chars, which is exact for the
 /// glyphs used here.
 fn render_run_stats(
     elapsed: &str,
     sections: &[StatsSection],
-    totals: (u64, u64, u64),
+    totals: StatsTotals,
     color: bool,
 ) -> Vec<String> {
     use std::fmt::Write as _;
@@ -3921,6 +3964,7 @@ fn render_run_stats(
         StatsRowKind::Output => paint("\x1b[32m"),
         StatsRowKind::Thinking => paint("\x1b[36m"),
         StatsRowKind::Tools => paint("\x1b[33m"),
+        StatsRowKind::Loops => paint("\x1b[94m"),
     };
     let blocks = run_stats_blocks(sections, totals);
 
@@ -4053,6 +4097,17 @@ impl ThinkTokenCounter {
     }
 }
 
+/// One engine's accumulated counters inside [`SessionStats`].
+#[derive(Debug, Clone)]
+struct EngineTally {
+    label: String,
+    input: u64,
+    output: u64,
+    thinking: u64,
+    tool_calls: u64,
+    loops: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SessionStats {
     /// Tokens the model ingested (prompt / prefill), summed over all passes.
@@ -4061,29 +4116,59 @@ struct SessionStats {
     output_tokens: u64,
     /// Subset of [`Self::output_tokens`] generated inside thinking blocks.
     thinking_tokens: u64,
+    /// Total tool calls dispatched across the session.
+    tool_calls: u64,
+    /// Total reasoning or tool-call loops detected by the guards.
+    loops: u64,
     /// The same tally split by the engine that served the pass, in the order
-    /// each engine first contributed: `(label, input, output, thinking)`.
+    /// each engine first contributed.
     ///
     /// A `Vec` rather than a map so the main engine leads the report: it is the
     /// one that served the ordinary turns, and the sub-agent engines below it
     /// read as the exceptions they are. There are never more than a handful.
-    by_engine: Vec<(String, u64, u64, u64)>,
+    by_engine: Vec<EngineTally>,
 }
 
 impl SessionStats {
+    fn entry_mut(&mut self, engine: &str) -> &mut EngineTally {
+        if let Some(pos) = self.by_engine.iter().position(|r| r.label == engine) {
+            return &mut self.by_engine[pos];
+        }
+        self.by_engine.push(EngineTally {
+            label: engine.to_owned(),
+            input: 0,
+            output: 0,
+            thinking: 0,
+            tool_calls: 0,
+            loops: 0,
+        });
+        self.by_engine.last_mut().expect("just pushed")
+    }
+
     /// Adds one pass's tally, to the total and to `engine`'s row.
     fn add(&mut self, engine: &str, input: u64, output: u64, thinking: u64) {
         self.input_tokens += input;
         self.output_tokens += output;
         self.thinking_tokens += thinking;
-        if let Some(row) = self.by_engine.iter_mut().find(|r| r.0 == engine) {
-            row.1 += input;
-            row.2 += output;
-            row.3 += thinking;
-        } else {
-            self.by_engine
-                .push((engine.to_owned(), input, output, thinking));
+        let row = self.entry_mut(engine);
+        row.input += input;
+        row.output += output;
+        row.thinking += thinking;
+    }
+
+    /// Records `count` dispatched tool calls against `engine`.
+    fn add_tool_calls(&mut self, engine: &str, count: u64) {
+        if count == 0 {
+            return;
         }
+        self.tool_calls += count;
+        self.entry_mut(engine).tool_calls += count;
+    }
+
+    /// Records one detected reasoning or tool-call loop against `engine`.
+    fn add_loop(&mut self, engine: &str) {
+        self.loops += 1;
+        self.entry_mut(engine).loops += 1;
     }
 }
 
@@ -4577,6 +4662,8 @@ impl Agent<'_> {
         // Charged to whichever engine is driving this turn — during a sidechain
         // that is the alt engine, same rule as the token tally.
         let _tool_clock = ToolClock::start(self.engine.model_name());
+        let stats_label = engine_stats_label(&*self.engine);
+        self.stats.add_tool_calls(&stats_label, calls.len() as u64);
         // The `recall` tool searches the current session's pre-compaction
         // portion alongside the saved-session index.
         self.tool_ctx
@@ -4608,6 +4695,9 @@ impl Agent<'_> {
         let has_block = nudges
             .iter()
             .any(|n| matches!(n, crate::guard::Nudge::Block(_)));
+        if has_block {
+            self.stats.add_loop(&stats_label);
+        }
         // A stanza refused in full is one the model answered a refusal with
         // verbatim; the guard counts them and the turn loop ends the turn once
         // there are three in a row (`LoopGuard::tripped`).
@@ -5890,6 +5980,7 @@ impl Agent<'_> {
             );
             if pass.looped {
                 trips += 1;
+                self.stats.add_loop(&engine_stats_label(&*self.engine));
                 self.report_guard(&repeat_trip_text(pass.tool_error.as_deref(), trips));
                 // The sidechain's next quiet pass gets the same closed-think
                 // recovery the main turn does; its cap is left alone, since
@@ -7021,6 +7112,7 @@ impl Agent<'_> {
                     repeat_trips += 1;
                 }
                 let trips = if draft { draft_trips } else { repeat_trips };
+                self.stats.add_loop(&engine_stats_label(&*self.engine));
                 self.report_guard(&repeat_trip_text(preflight_error.as_deref(), trips));
                 if let Some(line) = self.loop_repro_line() {
                     println!("{}", self.debug_line(&line));
@@ -8648,15 +8740,15 @@ impl Agent<'_> {
             .stats
             .by_engine
             .iter()
-            .map(|(label, input, output, _thinking)| {
+            .map(|e| {
                 // Speed records are keyed by bare model name; the tally label
                 // carries the `(local)` mark, so strip it to join the two.
-                let model = label.strip_suffix(" (local)").unwrap_or(label);
+                let model = e.label.strip_suffix(" (local)").unwrap_or(&e.label);
                 let rec = crate::speeds::session_totals(model);
                 (
-                    label.clone(),
-                    *input,
-                    *output,
+                    e.label.clone(),
+                    e.input,
+                    e.output,
                     (!rec.is_empty()).then_some(rec),
                 )
             })
@@ -12477,16 +12569,18 @@ the original is frozen and listed in /tree"
         let rows: Vec<StatsSection> = s
             .by_engine
             .iter()
-            .map(|(label, input, output, thinking)| {
+            .map(|e| {
                 // Speed records are keyed by bare model name; the tally label
                 // carries the `(local)` mark, so strip it to join the two.
-                let model = label.strip_suffix(" (local)").unwrap_or(label);
+                let model = e.label.strip_suffix(" (local)").unwrap_or(&e.label);
                 let rec = crate::speeds::session_totals(model);
                 StatsSection {
-                    label: label.clone(),
-                    input: *input,
-                    output: *output,
-                    thinking: *thinking,
+                    label: e.label.clone(),
+                    input: e.input,
+                    output: e.output,
+                    thinking: e.thinking,
+                    tool_calls: e.tool_calls,
+                    loops: e.loops,
                     speeds: (!rec.is_empty()).then_some(rec),
                 }
             })
@@ -12496,7 +12590,13 @@ the original is frozen and listed in /tree"
         for line in render_run_stats(
             &elapsed,
             &rows,
-            (s.input_tokens, s.output_tokens, s.thinking_tokens),
+            StatsTotals {
+                input: s.input_tokens,
+                output: s.output_tokens,
+                thinking: s.thinking_tokens,
+                tool_calls: s.tool_calls,
+                loops: s.loops,
+            },
             self.color,
         ) {
             println!("{line}");
@@ -13480,6 +13580,7 @@ the original is frozen and listed in /tree"
         );
         if pass.looped {
             slot.trips += 1;
+            self.stats.add_loop(&engine_stats_label(&*slot.engine));
             self.report_guard_for(
                 Some(&slot.label),
                 &repeat_trip_text(pass.tool_error.as_deref(), slot.trips),
@@ -18131,6 +18232,7 @@ impl Agent<'_> {
                     repeat_trips += 1;
                 }
                 let trips = if draft { draft_trips } else { repeat_trips };
+                self.stats.add_loop(&engine_stats_label(&*self.engine));
                 self.report_guard(&repeat_trip_text(Some(&f.payload), trips));
                 if let Some(line) = self.loop_repro_line() {
                     let _ = tx.send(UiEvent::Dim(line));
@@ -25881,9 +25983,20 @@ mod tests {
             input: 19_973,
             output: 1_526,
             thinking: 0,
+            tool_calls: 0,
+            loops: 0,
             speeds: Some(stats_record((4_240, 12.0), (1_526, 49.3), 3.2)),
         }];
-        let lines = render_run_stats("6:14", &sections, (19_973, 1_526, 0), false);
+        let lines = render_run_stats(
+            "6:14",
+            &sections,
+            StatsTotals {
+                input: 19_973,
+                output: 1_526,
+                ..StatsTotals::default()
+            },
+            false,
+        );
         let table = lines.join("\n");
         assert_eq!(lines[0], "Session stats  ·  6:14");
         assert!(table.contains("19,973"), "{table}");
@@ -25891,6 +26004,7 @@ mod tests {
         assert!(table.contains("31.0 tok/s"), "{table}");
         assert!(table.contains("· tools"), "{table}");
         assert!(!table.contains("thinking"), "{table}");
+        assert!(!table.contains("loops"), "{table}");
         // One engine: no totals block repeating the same numbers.
         assert!(!table.contains("Total"), "{table}");
         let width = lines[1].chars().count();
@@ -25901,23 +26015,41 @@ mod tests {
     }
 
     #[test]
-    fn run_stats_table_shows_thinking_row_and_share() {
+    fn run_stats_table_shows_thinking_tools_and_blue_loops() {
         let sections = [StatsSection {
             label: "Qwen4 35B A3B (local)".into(),
             input: 22_440,
             output: 5_027,
             thinking: 3_412,
+            tool_calls: 12,
+            loops: 2,
             speeds: Some(stats_record((22_440, 11.1), (5_027, 83.0), 1.7)),
         }];
-        let lines = render_run_stats("1:50", &sections, (22_440, 5_027, 3_412), false);
+        let totals = StatsTotals {
+            input: 22_440,
+            output: 5_027,
+            thinking: 3_412,
+            tool_calls: 12,
+            loops: 2,
+        };
+        let lines = render_run_stats("1:50", &sections, totals, false);
         let table = lines.join("\n");
         assert!(table.contains("↳ thinking"), "{table}");
         assert!(table.contains("3,412"), "{table}");
         assert!(table.contains("67.9%"), "{table}");
+        assert!(table.contains("· tools"), "{table}");
+        assert!(table.contains("12"), "{table}");
+        assert!(table.contains("· loops"), "{table}");
         let width = lines[1].chars().count();
         assert!(
             lines[1..].iter().all(|l| l.chars().count() == width),
             "{table}"
+        );
+        // Color mode paints the loops row in blue.
+        let colored = render_run_stats("1:50", &sections, totals, true).join("\n");
+        assert!(
+            colored.contains("\x1b[94m  · loops"),
+            "loops row should be blue: {colored}"
         );
     }
 
@@ -25944,6 +26076,8 @@ mod tests {
                 input: 100,
                 output: 10,
                 thinking: 4,
+                tool_calls: 0,
+                loops: 1,
                 speeds: Some(stats_record((100, 1.0), (10, 1.0), 0.0)),
             },
             StatsSection {
@@ -25951,16 +26085,30 @@ mod tests {
                 input: 50,
                 output: 5,
                 thinking: 0,
+                tool_calls: 0,
+                loops: 0,
                 speeds: None,
             },
         ];
-        let lines = render_run_stats("0:05", &sections, (150, 15, 4), false);
+        let lines = render_run_stats(
+            "0:05",
+            &sections,
+            StatsTotals {
+                input: 150,
+                output: 15,
+                thinking: 4,
+                tool_calls: 0,
+                loops: 1,
+            },
+            false,
+        );
         let table = lines.join("\n");
         assert!(table.contains("Total"), "{table}");
         assert!(table.contains("150"), "{table}");
         assert!(table.contains("↳ thinking"), "{table}");
         assert!(table.contains("26.7%"), "{table}");
-        // No tool time recorded, so no tools row.
+        assert!(table.contains("· loops"), "{table}");
+        // No tool calls or tool time recorded, so no tools row.
         assert!(!table.contains("tools"), "{table}");
         let width = lines[1].chars().count();
         assert!(
@@ -36878,13 +37026,14 @@ mod tests {
             agent.stats.by_engine
         );
         // The main engine leads: it served first.
-        let (_, main_in, main_out, _) = agent.stats.by_engine[0].clone();
-        assert_eq!((main_in, main_out), (130, 45));
-        let (alt_label, alt_in, alt_out, _) = agent.stats.by_engine[1].clone();
-        assert_eq!((alt_in, alt_out), (50, 7));
+        let main_row = &agent.stats.by_engine[0];
+        assert_eq!((main_row.input, main_row.output), (130, 45));
+        let alt_row = &agent.stats.by_engine[1];
+        assert_eq!((alt_row.input, alt_row.output), (50, 7));
         assert!(
-            alt_label.contains("(local)"),
-            "a local engine is marked as such: {alt_label}"
+            alt_row.label.contains("(local)"),
+            "a local engine is marked as such: {}",
+            alt_row.label
         );
         std::fs::remove_dir_all(&dir).ok();
     }

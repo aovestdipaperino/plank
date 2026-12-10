@@ -473,8 +473,14 @@ fn detail_of(m: &KvMeta) -> String {
         KvLabel::System {
             think_mode,
             global_mcp,
+            profile,
             ..
-        } => format!("{think_mode} · {} global MCP tools", global_mcp.len()),
+        } => match profile.as_deref() {
+            Some(p) if !p.is_empty() => {
+                format!("{p} · {think_mode} · {} global MCP tools", global_mcp.len())
+            }
+            _ => format!("{think_mode} · {} global MCP tools", global_mcp.len()),
+        },
         KvLabel::Project {
             project_path,
             agents_files,
