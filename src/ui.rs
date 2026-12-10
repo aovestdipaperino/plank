@@ -3774,6 +3774,7 @@ struct StatsSection {
     label: String,
     input: u64,
     output: u64,
+    thinking: u64,
     speeds: Option<crate::speeds::Record>,
 }
 
@@ -3786,6 +3787,8 @@ enum StatsRowKind {
     Input,
     /// Tokens generated, drawn in green.
     Output,
+    /// Thinking tokens (subset of output/generated), drawn in cyan.
+    Thinking,
     /// Time spent running tools, drawn in yellow.
     Tools,
 }
@@ -3812,6 +3815,7 @@ impl StatsRow {
             StatsRowKind::Heading => "",
             StatsRowKind::Input => "  ↑ input/prefill",
             StatsRowKind::Output => "  ↓ output/generated",
+            StatsRowKind::Thinking => "    ↳ thinking",
             StatsRowKind::Tools => "  · tools",
         };
         Self {
@@ -3829,12 +3833,21 @@ impl StatsRow {
 /// Engines that never reported a rate — the echo stub and online providers,
 /// whose throughput is someone else's network — keep their token counts and
 /// leave the time and rate cells blank.
-fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64)) -> Vec<Vec<StatsRow>> {
+fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64, u64)) -> Vec<Vec<StatsRow>> {
     let timed = |secs: f64, tps: f64| {
         if secs > 0.0 {
             [fmt_secs(secs), format!("{tps:.1} tok/s")]
         } else {
             Default::default()
+        }
+    };
+    let think_share = |thinking: u64, output: u64| {
+        if output > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let pct = (thinking as f64) * 100.0 / (output as f64);
+            format!("{pct:.1}%")
+        } else {
+            String::new()
         }
     };
     let mut blocks: Vec<Vec<StatsRow>> = Vec::new();
@@ -3847,6 +3860,16 @@ fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64)) -> Vec<Vec<St
             StatsRow::figure(StatsRowKind::Input, [fmt_u64(sec.input), pt, pr]),
             StatsRow::figure(StatsRowKind::Output, [fmt_u64(sec.output), gt, gr]),
         ];
+        if sec.thinking > 0 {
+            block.push(StatsRow::figure(
+                StatsRowKind::Thinking,
+                [
+                    fmt_u64(sec.thinking),
+                    String::new(),
+                    think_share(sec.thinking, sec.output),
+                ],
+            ));
+        }
         if r.tool_secs > 0.0 {
             block.push(StatsRow::figure(
                 StatsRowKind::Tools,
@@ -3857,24 +3880,35 @@ fn run_stats_blocks(sections: &[StatsSection], totals: (u64, u64)) -> Vec<Vec<St
     }
     if sections.len() != 1 {
         let total = |n: u64| [fmt_u64(n), String::new(), String::new()];
-        blocks.push(vec![
+        let mut block = vec![
             StatsRow::heading("Total"),
             StatsRow::figure(StatsRowKind::Input, total(totals.0)),
             StatsRow::figure(StatsRowKind::Output, total(totals.1)),
-        ]);
+        ];
+        if totals.2 > 0 {
+            block.push(StatsRow::figure(
+                StatsRowKind::Thinking,
+                [
+                    fmt_u64(totals.2),
+                    String::new(),
+                    think_share(totals.2, totals.1),
+                ],
+            ));
+        }
+        blocks.push(block);
     }
     blocks
 }
 
 /// Renders the end-of-session stats as a box-drawn table: input in red,
-/// output in green, tools in yellow, rates and borders dimmed.
+/// output in green, thinking in cyan, tools in yellow, rates and borders dimmed.
 ///
 /// Pure so the layout is testable; widths count chars, which is exact for the
 /// glyphs used here.
 fn render_run_stats(
     elapsed: &str,
     sections: &[StatsSection],
-    totals: (u64, u64),
+    totals: (u64, u64, u64),
     color: bool,
 ) -> Vec<String> {
     use std::fmt::Write as _;
@@ -3885,6 +3919,7 @@ fn render_run_stats(
         StatsRowKind::Heading => bold,
         StatsRowKind::Input => paint("\x1b[31m"),
         StatsRowKind::Output => paint("\x1b[32m"),
+        StatsRowKind::Thinking => paint("\x1b[36m"),
         StatsRowKind::Tools => paint("\x1b[33m"),
     };
     let blocks = run_stats_blocks(sections, totals);
@@ -3975,31 +4010,79 @@ struct SessionUsage {
 /// local turns too: output is the generated tokens, input the prompt tokens
 /// ingested (from the provider `usage` block when present, else the
 /// context-size delta of the pass).
+/// Counts thinking tokens during a single generation pass.
+///
+/// Local engines emit one [`EngineEvent::Text`] per generated token, so
+/// `think_events` is the exact thinking token count. Online providers stream
+/// multi-token SSE chunks, so when `is_provider` is true we estimate thinking
+/// tokens proportionally by UTF-8 byte share of the billed output count.
+#[derive(Debug, Default)]
+struct ThinkTokenCounter {
+    think_events: u64,
+    think_bytes: u64,
+    total_bytes: u64,
+}
+
+impl ThinkTokenCounter {
+    fn note(&mut self, chunk: &str, is_thinking: bool) {
+        let bytes = chunk.len() as u64;
+        self.total_bytes += bytes;
+        if is_thinking {
+            self.think_events += 1;
+            self.think_bytes += bytes;
+        }
+    }
+
+    fn finish(&self, output_tokens: u64, is_provider: bool) -> u64 {
+        if self.think_events == 0 || output_tokens == 0 {
+            return 0;
+        }
+        if is_provider {
+            if self.total_bytes == 0 {
+                return 0;
+            }
+            let est = (u128::from(output_tokens) * u128::from(self.think_bytes)
+                + u128::from(self.total_bytes) / 2)
+                / u128::from(self.total_bytes);
+            u64::try_from(est)
+                .unwrap_or(output_tokens)
+                .min(output_tokens)
+        } else {
+            self.think_events.min(output_tokens)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct SessionStats {
     /// Tokens the model ingested (prompt / prefill), summed over all passes.
     input_tokens: u64,
     /// Tokens the model generated, summed over all passes.
     output_tokens: u64,
+    /// Subset of [`Self::output_tokens`] generated inside thinking blocks.
+    thinking_tokens: u64,
     /// The same tally split by the engine that served the pass, in the order
-    /// each engine first contributed.
+    /// each engine first contributed: `(label, input, output, thinking)`.
     ///
     /// A `Vec` rather than a map so the main engine leads the report: it is the
     /// one that served the ordinary turns, and the sub-agent engines below it
     /// read as the exceptions they are. There are never more than a handful.
-    by_engine: Vec<(String, u64, u64)>,
+    by_engine: Vec<(String, u64, u64, u64)>,
 }
 
 impl SessionStats {
     /// Adds one pass's tally, to the total and to `engine`'s row.
-    fn add(&mut self, engine: &str, input: u64, output: u64) {
+    fn add(&mut self, engine: &str, input: u64, output: u64, thinking: u64) {
         self.input_tokens += input;
         self.output_tokens += output;
+        self.thinking_tokens += thinking;
         if let Some(row) = self.by_engine.iter_mut().find(|r| r.0 == engine) {
             row.1 += input;
             row.2 += output;
+            row.3 += thinking;
         } else {
-            self.by_engine.push((engine.to_owned(), input, output));
+            self.by_engine
+                .push((engine.to_owned(), input, output, thinking));
         }
     }
 }
@@ -4395,6 +4478,7 @@ impl Agent<'_> {
         self.rescue_prefix_before_rebuild(prompt_text);
         // The plain REPL has no `LiveStatus`, so it samples `/toks` itself.
         let mut toks = crate::toks::Sampler::default();
+        let mut think_counter = ThinkTokenCounter::default();
         let pressure = self.sensor.clone();
         let gate = self.pressure_gate();
         let result = self.engine.generate(
@@ -4415,7 +4499,9 @@ impl Agent<'_> {
                     bar.clear();
                     toks.note_token();
                     assistant_text.push_str(&t);
+                    let was_thinking = stream.in_think();
                     stream.push(&t);
+                    think_counter.note(&t, was_thinking || stream.in_think());
                     // Tee the exact bytes the local renderer sees to the
                     // debug console; a no-op unless showThinking is off
                     // and a console is connected.
@@ -4457,7 +4543,7 @@ impl Agent<'_> {
         stream.finish();
         crate::debugmirror::flush();
         bar.clear();
-        self.record_usage(&stats);
+        self.record_usage_with_thinking(&stats, &think_counter);
         self.note_ctx_used(stats.ctx_used);
         self.last_guard = repeat.snapshot();
         Ok((stream, assistant_text, stats))
@@ -5525,6 +5611,7 @@ impl Agent<'_> {
             raw_text,
             stats,
             crate::insights::GuardSnapshot::default(),
+            &ThinkTokenCounter::default(),
         ) {
             Err(abort) => {
                 if !abort.partial.is_empty() {
@@ -5937,7 +6024,7 @@ impl Agent<'_> {
             sink,
             preflight,
         )?;
-        self.record_usage(&pass.stats);
+        self.record_usage_with_thinking_count(&pass.stats, pass.thinking_tokens);
         self.note_ctx_used(pass.stats.ctx_used);
         Ok(pass)
     }
@@ -6006,6 +6093,8 @@ struct QuietPass {
     /// Returned rather than recorded, because usage accounting lives on the
     /// `Agent` and a pass may run on a thread that cannot touch it.
     stats: crate::engine::GenerationStats,
+    /// Subset of this pass's generated tokens emitted inside thinking blocks.
+    thinking_tokens: u64,
     /// What the reasoning guard saw, for the repro dump's pass note.
     guard: crate::insights::GuardSnapshot,
 }
@@ -6515,6 +6604,7 @@ fn generate_pass(
         crate::debugmirror::begin_in_think();
     }
     let mut assistant_text = String::new();
+    let mut think_counter = ThinkTokenCounter::default();
     let preflight_stop = AtomicBool::new(false);
     let greedy = AtomicBool::new(false);
     let mut repeat = turn_repeat_guard(engine.ctx_size());
@@ -6554,7 +6644,9 @@ fn generate_pass(
         &mut |ev| {
             if let EngineEvent::Text(t) = &ev {
                 assistant_text.push_str(t);
+                let was_thinking = stream.in_think();
                 stream.push(t);
+                think_counter.note(t, was_thinking || stream.in_think());
                 // Tee to whichever console window this thread is routed to
                 // — a sub-agent's when a `SubagentMirror` guard is active,
                 // the parent's otherwise.
@@ -6586,7 +6678,13 @@ fn generate_pass(
     };
     stream.finish();
     crate::debugmirror::flush();
-    finish_quiet_pass(&stream, assistant_text, stats, repeat.snapshot())
+    finish_quiet_pass(
+        &stream,
+        assistant_text,
+        stats,
+        repeat.snapshot(),
+        &think_counter,
+    )
 }
 
 /// Shapes a finished quiet pass into what the sub-agent loops act on: an
@@ -6612,6 +6710,7 @@ fn finish_quiet_pass<S: RenderSink>(
     mut assistant_text: String,
     stats: crate::engine::GenerationStats,
     guard: crate::insights::GuardSnapshot,
+    think_counter: &ThinkTokenCounter,
 ) -> Result<QuietPass, QuietAbort> {
     let preflight_error = stream.preflight_error().map(str::to_owned);
     if stopped_by_user(
@@ -6626,6 +6725,11 @@ fn finish_quiet_pass<S: RenderSink>(
             partial: assistant_text,
         });
     }
+    let pass_output = stats.usage.map_or_else(
+        || u64::try_from(stats.generated.max(0)).unwrap_or(0),
+        |u| u64::try_from(u.output_tokens.max(0)).unwrap_or(0),
+    );
+    let thinking_tokens = think_counter.finish(pass_output, stats.usage.is_some());
     let finished = stream.finished();
     let ended_in_think = finished.ended_in_think;
     if let Some(err) = preflight_error.as_deref().or(finished.error) {
@@ -6641,6 +6745,7 @@ fn finish_quiet_pass<S: RenderSink>(
             tool_error: Some(payload),
             looped: is_reasoning_stop(preflight_error.as_deref()),
             stats,
+            thinking_tokens,
             guard,
         });
     }
@@ -6652,6 +6757,7 @@ fn finish_quiet_pass<S: RenderSink>(
         tool_error: None,
         looped: false,
         stats,
+        thinking_tokens,
         guard,
     })
 }
@@ -8426,7 +8532,29 @@ impl Agent<'_> {
     /// Folds a completed pass's provider usage into the session tally. A no-op
     /// for local engines (`stats.usage` is `None`), so `/usage` stays empty
     /// unless an online provider is driving the turns.
+    #[cfg(test)]
     fn record_usage(&mut self, stats: &crate::engine::GenerationStats) {
+        self.record_usage_with_thinking_count(stats, 0);
+    }
+
+    fn record_usage_with_thinking(
+        &mut self,
+        stats: &crate::engine::GenerationStats,
+        think_counter: &ThinkTokenCounter,
+    ) {
+        let output = stats.usage.map_or_else(
+            || u64::try_from(stats.generated.max(0)).unwrap_or(0),
+            |u| u64::try_from(u.output_tokens.max(0)).unwrap_or(0),
+        );
+        let thinking = think_counter.finish(output, stats.usage.is_some());
+        self.record_usage_with_thinking_count(stats, thinking);
+    }
+
+    fn record_usage_with_thinking_count(
+        &mut self,
+        stats: &crate::engine::GenerationStats,
+        thinking: u64,
+    ) {
         // Speculation figures for the footer, kept here rather than beside each
         // `last_ctx_used` assignment: there are three generate paths (the plain
         // REPL, the quiet pass, the TUI worker) and only this call is on all
@@ -8488,10 +8616,12 @@ impl Agent<'_> {
         // Attributed to `self.engine`, which during a sidechain *is* the alt
         // engine — the swap happens before the pass, so this needs no notion of
         // sub-agents to split their tokens out correctly.
+        let output_u64 = u64::try_from(output.max(0)).unwrap_or(0);
         self.stats.add(
             &engine_stats_label(&*self.engine),
             u64::try_from(input.max(0)).unwrap_or(0),
-            u64::try_from(output.max(0)).unwrap_or(0),
+            output_u64,
+            thinking.min(output_u64),
         );
 
         if let Some(u) = stats.usage {
@@ -8518,7 +8648,7 @@ impl Agent<'_> {
             .stats
             .by_engine
             .iter()
-            .map(|(label, input, output)| {
+            .map(|(label, input, output, _thinking)| {
                 // Speed records are keyed by bare model name; the tally label
                 // carries the `(local)` mark, so strip it to join the two.
                 let model = label.strip_suffix(" (local)").unwrap_or(label);
@@ -12347,7 +12477,7 @@ the original is frozen and listed in /tree"
         let rows: Vec<StatsSection> = s
             .by_engine
             .iter()
-            .map(|(label, input, output)| {
+            .map(|(label, input, output, thinking)| {
                 // Speed records are keyed by bare model name; the tally label
                 // carries the `(local)` mark, so strip it to join the two.
                 let model = label.strip_suffix(" (local)").unwrap_or(label);
@@ -12356,6 +12486,7 @@ the original is frozen and listed in /tree"
                     label: label.clone(),
                     input: *input,
                     output: *output,
+                    thinking: *thinking,
                     speeds: (!rec.is_empty()).then_some(rec),
                 }
             })
@@ -12365,7 +12496,7 @@ the original is frozen and listed in /tree"
         for line in render_run_stats(
             &elapsed,
             &rows,
-            (s.input_tokens, s.output_tokens),
+            (s.input_tokens, s.output_tokens, s.thinking_tokens),
             self.color,
         ) {
             println!("{line}");
@@ -13339,7 +13470,7 @@ the original is frozen and listed in /tree"
             }
             Ok(pass) => pass,
         };
-        self.fold_fanout_usage(slot, pass.stats.usage);
+        self.fold_fanout_usage(slot, pass.stats.usage, pass.thinking_tokens);
         slot.session.push(Message::assistant(pass.assistant_text));
         self.note_pass(
             Some(&slot.label),
@@ -13400,8 +13531,14 @@ the original is frozen and listed in /tree"
     /// `self.last_ctx_used`, which describes the main engine's context, not this
     /// slot's. Fan-out is provider-only by construction, so there is nothing to
     /// fall back to when `usage` is absent.
-    fn fold_fanout_usage(&mut self, slot: &FanoutSlot, usage: Option<crate::engine::TokenUsage>) {
+    fn fold_fanout_usage(
+        &mut self,
+        slot: &FanoutSlot,
+        usage: Option<crate::engine::TokenUsage>,
+        thinking_tokens: u64,
+    ) {
         let Some(u) = usage else { return };
+        let out_u64 = u64::try_from(u.output_tokens).unwrap_or(0);
         self.stats.add(
             &engine_stats_label(&*slot.engine),
             u64::try_from(
@@ -13410,7 +13547,8 @@ the original is frozen and listed in /tree"
                     + i64::from(u.cache_write_tokens),
             )
             .unwrap_or(0),
-            u64::try_from(u.output_tokens).unwrap_or(0),
+            out_u64,
+            thinking_tokens.min(out_u64),
         );
         self.usage.total.add(u);
         self.usage.turns += 1;
@@ -19353,6 +19491,7 @@ impl Agent<'_> {
         shared.set_jobs(self.tool_ctx.bash.rows());
         shared.set_context(self.context_breakdown());
         let mut assistant_text = String::new();
+        let mut think_counter = ThinkTokenCounter::default();
 
         // Polled between tokens, and relayed into prefill by the progress
         // callback. The raise has to happen on this thread: the cancel flag is
@@ -19376,7 +19515,9 @@ impl Agent<'_> {
         let mut on_event = |ev: EngineEvent| {
             if let EngineEvent::Text(t) = &ev {
                 assistant_text.push_str(t);
+                let was_thinking = stream.in_think();
                 stream.push(t);
+                think_counter.note(t, was_thinking || stream.in_think());
                 if is_main {
                     shared.push_live_pass(t);
                 }
@@ -19483,7 +19624,7 @@ impl Agent<'_> {
             self.pressure_stop = false;
             e.to_string()
         })?;
-        self.record_usage(&stats);
+        self.record_usage_with_thinking(&stats, &think_counter);
         self.note_ctx_used(stats.ctx_used);
         self.last_guard = repeat.snapshot();
         stream.finish();
@@ -25739,15 +25880,17 @@ mod tests {
             label: "DeepSeek V4 Flash".into(),
             input: 19_973,
             output: 1_526,
+            thinking: 0,
             speeds: Some(stats_record((4_240, 12.0), (1_526, 49.3), 3.2)),
         }];
-        let lines = render_run_stats("6:14", &sections, (19_973, 1_526), false);
+        let lines = render_run_stats("6:14", &sections, (19_973, 1_526, 0), false);
         let table = lines.join("\n");
         assert_eq!(lines[0], "Session stats  ·  6:14");
         assert!(table.contains("19,973"), "{table}");
         assert!(table.contains("353.3 tok/s"), "{table}");
         assert!(table.contains("31.0 tok/s"), "{table}");
         assert!(table.contains("· tools"), "{table}");
+        assert!(!table.contains("thinking"), "{table}");
         // One engine: no totals block repeating the same numbers.
         assert!(!table.contains("Total"), "{table}");
         let width = lines[1].chars().count();
@@ -25758,25 +25901,65 @@ mod tests {
     }
 
     #[test]
+    fn run_stats_table_shows_thinking_row_and_share() {
+        let sections = [StatsSection {
+            label: "Qwen4 35B A3B (local)".into(),
+            input: 22_440,
+            output: 5_027,
+            thinking: 3_412,
+            speeds: Some(stats_record((22_440, 11.1), (5_027, 83.0), 1.7)),
+        }];
+        let lines = render_run_stats("1:50", &sections, (22_440, 5_027, 3_412), false);
+        let table = lines.join("\n");
+        assert!(table.contains("↳ thinking"), "{table}");
+        assert!(table.contains("3,412"), "{table}");
+        assert!(table.contains("67.9%"), "{table}");
+        let width = lines[1].chars().count();
+        assert!(
+            lines[1..].iter().all(|l| l.chars().count() == width),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn think_token_counter_local_and_provider() {
+        let mut c = ThinkTokenCounter::default();
+        c.note("let me think", true);
+        c.note(" carefully", true);
+        c.note("</think>", true);
+        c.note("answer", false);
+        // Local: exact event count, clamped to output.
+        assert_eq!(c.finish(4, false), 3);
+        assert_eq!(c.finish(2, false), 2);
+        // Provider: proportional by byte share (30 of 36 bytes = 83.3% -> 83 of 100).
+        assert_eq!(c.finish(100, true), 83);
+        assert_eq!(ThinkTokenCounter::default().finish(100, false), 0);
+    }
+
+    #[test]
     fn run_stats_table_several_engines_adds_totals_and_blank_cells() {
         let sections = [
             StatsSection {
                 label: "flash (local)".into(),
                 input: 100,
                 output: 10,
+                thinking: 4,
                 speeds: Some(stats_record((100, 1.0), (10, 1.0), 0.0)),
             },
             StatsSection {
                 label: "remote".into(),
                 input: 50,
                 output: 5,
+                thinking: 0,
                 speeds: None,
             },
         ];
-        let lines = render_run_stats("0:05", &sections, (150, 15), false);
+        let lines = render_run_stats("0:05", &sections, (150, 15, 4), false);
         let table = lines.join("\n");
         assert!(table.contains("Total"), "{table}");
         assert!(table.contains("150"), "{table}");
+        assert!(table.contains("↳ thinking"), "{table}");
+        assert!(table.contains("26.7%"), "{table}");
         // No tool time recorded, so no tools row.
         assert!(!table.contains("tools"), "{table}");
         let width = lines[1].chars().count();
@@ -36695,9 +36878,9 @@ mod tests {
             agent.stats.by_engine
         );
         // The main engine leads: it served first.
-        let (_, main_in, main_out) = agent.stats.by_engine[0].clone();
+        let (_, main_in, main_out, _) = agent.stats.by_engine[0].clone();
         assert_eq!((main_in, main_out), (130, 45));
-        let (alt_label, alt_in, alt_out) = agent.stats.by_engine[1].clone();
+        let (alt_label, alt_in, alt_out, _) = agent.stats.by_engine[1].clone();
         assert_eq!((alt_in, alt_out), (50, 7));
         assert!(
             alt_label.contains("(local)"),
