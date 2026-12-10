@@ -164,13 +164,14 @@ while a debug console is actually connected to the session (not merely
 <code>--debug</code> on the command line), <code>⏸ paused: memory</code>
 while plank has released the engine under memory pressure and is waiting
 to take it back, one <code>✍️</code> per span while the memory
-extraction pass takes notes, the task counter, and the remote marker.
-When a tool is running its name sits in the notification slot and
-blinks; otherwise a rotating tip appears there. There is no
-<code>idle</code> word: the prompt caret's colour already says the model
-is waiting. The figures that change many times a second — prefill and
-generation tokens and rates, the MTP per-step numbers — are not in the
-status bar at all; they float at the right end of the rule
+extraction pass takes notes (click it, or press <code>Ctrl+B</code>, for
+a panel showing what the pass is reading and writing), the task counter,
+and the remote marker. When a tool is running its name sits in the
+notification slot and blinks; otherwise a rotating tip appears there.
+There is no <code>idle</code> word: the prompt caret's colour already
+says the model is waiting. The figures that change many times a second —
+prefill and generation tokens and rates, the MTP per-step numbers — are
+not in the status bar at all; they float at the right end of the rule
 <em>below</em> the prompt, the way the session name floats on the rule
 above it, and the rule goes back to a plain line when the turn ends. The
 memory extraction pass keeps its figures to itself unless plank was
@@ -234,7 +235,8 @@ the last pass. It is the number to quote when something felt slow.</p>
 </tr>
 <tr>
 <td><code>Ctrl-B</code> / <code>Ctrl-F</code></td>
-<td>left / right one character</td>
+<td>left / right one character (REPL; in the TUI <code>Ctrl-B</code> is
+the memory panel)</td>
 </tr>
 <tr>
 <td><code>Alt+Left</code> / <code>Alt+Right</code></td>
@@ -305,6 +307,11 @@ line)</td>
 <tr>
 <td><code>Esc</code></td>
 <td>interrupt the generation</td>
+</tr>
+<tr>
+<td><code>Ctrl-B</code></td>
+<td>stop a running memory pass and show its panel (or toggle the panel
+when none runs)</td>
 </tr>
 <tr>
 <td><code>←</code> on an empty prompt</td>

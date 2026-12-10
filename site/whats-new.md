@@ -7,6 +7,14 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+**v8.0.5: watch the memory pass, and stop it with Ctrl+B.**
+The `✍️` that shows in the footer while plank takes notes is now clickable: it
+opens a closable panel with what the memory pass is reading, its reasoning and
+its reply as they stream, and how it ended. The panel keeps the last pass after
+it finishes and stays up until you close it. Ctrl+B toggles the same panel, and
+pressed while a pass runs it stops the pass and holds the notes until your next
+turn.
+
 **v8.0.4: LeanQwen-35B-A3B default engine and thinking-token recap.**
 `qwen4-engine` now supports standard `llama-quantize Q4_K_M` checkpoints
 (`Q6_K`, `Q5_0`, mixed per-layer routed experts, and `F32` indexer projections),
