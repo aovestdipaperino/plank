@@ -152,9 +152,28 @@ pub struct ExtractState {
     /// the span is held and re-judged as part of a larger one — while
     /// capping how large the held span can grow.
     pub held_span_cap: usize,
+    /// Set when the user stopped a pass with Ctrl+B: the queued jobs wait
+    /// for the next turn instead of restarting at the next idle moment.
+    paused: bool,
 }
 
 impl ExtractState {
+    /// Holds queued passes until the next turn (Ctrl+B on a running pass).
+    pub fn pause(&mut self) {
+        self.paused = true;
+    }
+
+    /// Lets queued passes run again; called as a turn starts.
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    /// Whether queued passes are held; see [`pause`](Self::pause).
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     /// Records that the model wrote memory itself this turn, suppressing the
     /// passive pass exactly once.
     pub fn note_tool_write(&mut self) {

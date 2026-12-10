@@ -388,9 +388,19 @@ state word — one mark per queued span, the running one included, so
 right end of the rule below the prompt, where a turn's figures go; without
 the flag the rule stays plain while notes are taken: no throbber or verb, no progress
 line under the output, no scrollback line, no window title change, and the
-JSON reply itself is never rendered (`sub_sink_render_sink` is null for the
-pass), because this is housekeeping the user did not ask for, and the
-conversation should not fill with it. **A prompt submitted during the pass interrupts it**
+JSON reply never reaches the scrollback, because this is housekeeping the
+user did not ask for, and the conversation should not fill with it. What the
+pass says is kept instead: `sub_sink_render_sink` hands it `memview::ViewSink`,
+which streams the task, the reasoning (always, even with thinking hidden:
+`generate_quiet_with` forces `show_thinking` for this sink) and the reply
+into a process-wide buffer (`src/memview.rs`, latest pass only). Clicking the footer `✍️`
+(`tui::memory_click`) or pressing Ctrl+B opens it as a closable report panel
+(`ActiveReport::LiveMemory`), refreshed whenever the buffer's `seq` moves and
+carried between the idle and busy loops (`MEMORY_PANEL_SHOWN` /
+`MEMORY_PANEL_CARRY`) so it stays up across a pass or a turn. **Ctrl+B
+during a pass stops it** like a typed prompt does, but the requeued job then
+waits for the next turn (`ExtractState::pause`, cleared by `tui_turn`)
+instead of restarting at the next idle moment. **A prompt submitted during the pass interrupts it**
 (`TurnShared::memory_pass` makes the busy loop raise the worker interrupt
 as it queues the line): the job goes back to the front of the queue,
 uncounted, and the typed line starts its turn at once — the user never waits

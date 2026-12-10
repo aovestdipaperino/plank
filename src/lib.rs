@@ -95,6 +95,7 @@ pub mod manifest;
 pub mod memextract;
 pub mod memory;
 pub mod mempressure;
+pub mod memview;
 #[cfg(feature = "builtin_editor")]
 pub mod miniedit;
 pub mod names;

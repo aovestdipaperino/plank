@@ -700,6 +700,17 @@ fn btw_user_message(question: &str) -> String {
 /// A [`RenderSink`] that discards everything. Used by the sub-agent driver
 /// (issue #50), whose sidechain generation must run the same [`StreamRenderer`]
 /// call/greedy detection as a normal turn but produce no on-screen output.
+/// The memory panel's outcome line for a pass cut short: Ctrl+B holds the
+/// queue until the next turn, anything else (a typed prompt, Esc) retries it
+/// at the next idle moment.
+fn memory_interrupt_outcome() -> &'static str {
+    if crate::memview::hold_requested() {
+        "stopped with Ctrl+B; the notes wait for the next turn"
+    } else {
+        "interrupted; the notes will be retried at the next idle moment"
+    }
+}
+
 struct NullSink;
 
 impl RenderSink for NullSink {
@@ -6080,6 +6091,10 @@ impl Agent<'_> {
         let reconciled = crate::debugmirror::reconcile();
         self.backfill_console(&reconciled);
         let sink = self.sub_sink_render_sink();
+        // The memory pass's sink is the `✍️` panel's buffer, never the screen,
+        // so it always carries the reasoning: with thinking hidden (the
+        // default) the panel would otherwise show `…` for most of the pass.
+        let to_memory_panel = self.extract_state.is_running();
         let bufs = self
             .engine
             .wants_structured()
@@ -6088,9 +6103,10 @@ impl Agent<'_> {
             opts: live_opts,
             think_off: matches!(live_opts.think_mode, crate::engine::ThinkMode::Off),
             display: PassDisplay {
-                show_thinking: crate::settings::show_thinking_effective(),
+                show_thinking: to_memory_panel || crate::settings::show_thinking_effective(),
                 show_tool_calls: crate::settings::active().ui.show_tool_calls,
-                think_status: !crate::settings::show_thinking_effective()
+                think_status: !to_memory_panel
+                    && !crate::settings::show_thinking_effective()
                     && self.session.transcript.last().is_some_and(|m| {
                         m.role == crate::session::Role::User && m.text.starts_with("<tool_result>")
                     }),
@@ -6151,9 +6167,10 @@ impl Agent<'_> {
         // not something to show: on the TUI the sub-agent sink would land it
         // in the main log as model text, on the plain REPL it would print.
         // Its footer status still flows, through `pass_status_ctx`, which
-        // reads `sub_sink` directly rather than this sink.
+        // reads `sub_sink` directly rather than this sink. The text goes to
+        // the footer `✍️` panel's buffer instead, readable on demand.
         if self.extract_state.is_running() {
-            return Box::new(NullSink);
+            return Box::new(crate::memview::ViewSink);
         }
         match &self.sub_sink {
             SubSinkTarget::Null => Box::new(NullSink),
@@ -6259,6 +6276,12 @@ enum ActiveReport {
     LiveContext(tui::ReportPanel),
     LiveTasks(tui::ReportPanel),
     LiveJobs(tui::ReportPanel),
+    /// The memory pass's conversation (`memview`), re-rendered when the
+    /// buffer's `seq` moves past the one shown.
+    LiveMemory {
+        panel: tui::ReportPanel,
+        seq: u64,
+    },
     Stats {
         scope: crate::stats::Scope,
         panel: tui::ReportPanel,
@@ -6285,6 +6308,7 @@ impl ActiveReport {
             | Self::LiveContext(p)
             | Self::LiveTasks(p)
             | Self::LiveJobs(p)
+            | Self::LiveMemory { panel: p, .. }
             | Self::Stats { panel: p, .. }
             | Self::BangOutput(p)
             | Self::ExitConfirm(p) => Some(p),
@@ -6299,6 +6323,7 @@ impl ActiveReport {
             | Self::LiveContext(p)
             | Self::LiveTasks(p)
             | Self::LiveJobs(p)
+            | Self::LiveMemory { panel: p, .. }
             | Self::Stats { panel: p, .. }
             | Self::BangOutput(p)
             | Self::ExitConfirm(p) => Some(p),
@@ -6311,6 +6336,41 @@ impl ActiveReport {
 
     fn is_jobs(&self) -> bool {
         matches!(self, Self::LiveJobs(_))
+    }
+
+    fn is_memory(&self) -> bool {
+        matches!(self, Self::LiveMemory { .. })
+    }
+
+    /// Opens the memory panel, or leaves it as it is when already open. It
+    /// follows the tail, so a running pass's reply streams into view.
+    fn open_memory(&mut self) {
+        if self.is_memory() {
+            return;
+        }
+        let seq = crate::memview::seq();
+        let mut panel = tui::ReportPanel::new(MEMORY_REPORT_TITLE, &crate::memview::render());
+        panel.follow_tail();
+        *self = Self::LiveMemory { panel, seq };
+    }
+
+    fn toggle_memory(&mut self) {
+        if self.is_memory() {
+            self.clear();
+        } else {
+            self.open_memory();
+        }
+    }
+
+    /// Re-renders an open memory panel when the pass has said more since.
+    fn refresh_memory(&mut self) {
+        if let Self::LiveMemory { panel, seq } = self {
+            let now = crate::memview::seq();
+            if now != *seq {
+                *seq = now;
+                panel.set_text(&crate::memview::render());
+            }
+        }
     }
 
     fn stats_scope(&self) -> Option<crate::stats::Scope> {
@@ -6447,6 +6507,9 @@ struct ForkFrame {
 
 /// Border title of the `/jobs` report panel.
 const JOBS_REPORT_TITLE: &str = "jobs";
+
+/// Border title of the memory pass panel (footer `✍️`, Ctrl+B).
+const MEMORY_REPORT_TITLE: &str = "memory pass";
 
 /// Border title of the `/context` report panel.
 const CONTEXT_REPORT_TITLE: &str = "context";
@@ -15364,6 +15427,14 @@ impl Agent<'_> {
             if let Some(panel) = CARRIED_BANG_PANEL.lock().ok().and_then(|mut s| s.take()) {
                 report.open_bang(panel);
             }
+            // The memory panel as the last pass or turn left it.
+            match MEMORY_PANEL_CARRY.swap(0, Ordering::Relaxed) {
+                MEMORY_PANEL_OPEN => report.open_memory(),
+                MEMORY_PANEL_CLOSED if report.is_memory() => report.clear(),
+                _ => {}
+            }
+            report.refresh_memory();
+            MEMORY_PANEL_SHOWN.store(report.is_memory(), Ordering::Relaxed);
             if IMAGES_ENABLED && clip_checked.elapsed() >= Duration::from_secs(3) {
                 clip_has_image = crate::imagepaste::clipboard_has_image();
                 clip_checked = Instant::now();
@@ -15908,6 +15979,10 @@ impl Agent<'_> {
                             // glyph is the handle on it.
                             report.toggle_toks();
                             selection.cancel();
+                        } else if tui::memory_click(m.column, m.row) {
+                            // The footer's `✍️` toggles the memory pass panel.
+                            report.toggle_memory();
+                            selection.cancel();
                         } else if tui::camera_click(m.column, m.row) {
                             // The dir prefix's camera takes a `/repro` of the
                             // session as it stands, and says where it landed —
@@ -16339,6 +16414,9 @@ impl Agent<'_> {
                 KeyCode::Char('o') if ctrl => {
                     log.toggle_media_attachments();
                 }
+                // Ctrl+B shows the memory pass panel; at idle no pass is
+                // running, so there is nothing to stop (see the busy loop).
+                KeyCode::Char('b') if ctrl => report.toggle_memory(),
                 // Ctrl-R rates the last assistant turn into the feedback
                 // sidecar (never the transcript, model context, or KV).
                 KeyCode::Char('r') if ctrl => match self.rate_last_turn("+") {
@@ -17282,6 +17360,11 @@ impl Agent<'_> {
                 if let Some(notice) = agent.pending_memory_notice.take() {
                     let _ = tx.send(UiEvent::Dim(notice));
                 }
+                // Ctrl+B stopped it: the job is back on the queue, and must
+                // not restart at the very next idle moment.
+                if crate::memview::take_hold() {
+                    agent.extract_state.pause();
+                }
             },
         )
     }
@@ -17391,6 +17474,8 @@ impl Agent<'_> {
     ) -> Result<(), String> {
         // A turn is starting: whatever ghost the prompt was showing is over.
         input.ghost = None;
+        // And a memory queue held by Ctrl+B runs again after it.
+        self.extract_state.resume();
         let r = self.tui_turn_inner(terminal, log, view, input, btw, arcade, sub);
         if r.is_err() {
             self.goal = None;
@@ -18885,7 +18970,9 @@ impl Agent<'_> {
         if self.gpu_yield.is_pending() {
             return crate::suggest::IdleWork::Nothing;
         }
-        crate::suggest::idle_work(self.suggestion_pending, self.memory_jobs_pending())
+        // Ctrl+B on a running pass holds the queue until the next turn.
+        let memory = self.memory_jobs_pending() && !self.extract_state.is_paused();
+        crate::suggest::idle_work(self.suggestion_pending, memory)
     }
 
     /// Runs the oldest queued job: one sidechain generation against the live
@@ -18968,6 +19055,7 @@ impl Agent<'_> {
         // (`Status::memory_pass`): no title change and no scrollback line,
         // because this is housekeeping, not something the user asked for.
         self.extract_state.begin_pass();
+        crate::memview::begin(&task_text);
         let fork_at = self.begin_sidechain(task_text.clone(), true);
         // The prefill and the generation share one quiet window, so the job
         // has one console window from start to finish. Two windows left the
@@ -18991,11 +19079,18 @@ impl Agent<'_> {
             // A cut-off generation surfaces here as an abort, not through the
             // stats (`finish_quiet_pass`); it is not a fault.
             Err(e) => {
-                self.requeue_memory_job(job, e == QUIET_ABORT_INTERRUPTED);
+                let cut = e == QUIET_ABORT_INTERRUPTED;
+                crate::memview::finish(if cut {
+                    memory_interrupt_outcome().to_owned()
+                } else {
+                    format!("failed: {e}")
+                });
+                self.requeue_memory_job(job, cut);
                 return false;
             }
         };
         if interrupted || crate::interrupt::pending() {
+            crate::memview::finish(memory_interrupt_outcome());
             self.requeue_memory_job(job, true);
             return false;
         }
@@ -19014,22 +19109,27 @@ impl Agent<'_> {
         } else {
             None
         };
-        match verdicts {
-            Some(verdicts) => {
-                let date = crate::context::current_local_iso_date();
-                let notes = crate::memory::apply_verdicts_to(
-                    &self.tool_ctx.cwd,
-                    &verdicts,
-                    &date,
-                    self.tool_ctx.memory_log_path.as_deref(),
-                    self.tool_ctx.memory_user_root.as_deref(),
-                );
-                // Reported on every successful pass, changes or not: the
-                // mark in the footer said notes were being taken, and this
-                // is the one line that says the taking is over.
-                self.report_memory_changes(&notes, started.elapsed());
-            }
-            None => self.note_unusable_memory_reply(),
+        if let Some(verdicts) = verdicts {
+            let date = crate::context::current_local_iso_date();
+            let notes = crate::memory::apply_verdicts_to(
+                &self.tool_ctx.cwd,
+                &verdicts,
+                &date,
+                self.tool_ctx.memory_log_path.as_deref(),
+                self.tool_ctx.memory_user_root.as_deref(),
+            );
+            // Reported on every successful pass, changes or not: the
+            // mark in the footer said notes were being taken, and this
+            // is the one line that says the taking is over.
+            self.report_memory_changes(&notes, started.elapsed());
+            crate::memview::finish(
+                self.pending_memory_notice
+                    .clone()
+                    .unwrap_or_else(|| "memory completed".to_owned()),
+            );
+        } else {
+            crate::memview::finish("the reply held no usable verdicts; nothing was written");
+            self.note_unusable_memory_reply();
         }
         true
     }
@@ -22473,6 +22573,11 @@ fn busy_ui_loop(
     // same treatment as at idle — instead of being dumped into the scrollback
     // where it interleaves with the model's streaming output.
     let mut report = ActiveReport::None;
+    // The memory panel left open at idle stays open across the pass or turn,
+    // and its state comes back to the idle loop on the way out.
+    if MEMORY_PANEL_SHOWN.load(Ordering::Relaxed) {
+        report.open_memory();
+    }
     // Latest task-list snapshot (issue #35), updated on every `UiEvent::Tasks`
     // and passed to `draw` for the status-bar counter and the contextual strip.
     let mut task_view = tui::TaskView::default();
@@ -22923,8 +23028,25 @@ fn busy_ui_loop(
             {
                 *slot = Some(panel);
             }
+            // Written on every exit, not only when the panel was involved:
+            // a pass that hands straight on to a turn (a prompt typed during
+            // it) starts the next busy loop without passing through idle, so
+            // `SHOWN` must already say what this loop left on screen.
+            let shown = report.is_memory();
+            MEMORY_PANEL_SHOWN.store(shown, Ordering::Relaxed);
+            MEMORY_PANEL_CARRY.store(
+                if shown {
+                    MEMORY_PANEL_OPEN
+                } else {
+                    MEMORY_PANEL_CLOSED
+                },
+                Ordering::Relaxed,
+            );
             return Ok(());
         }
+        // The memory pass streams without status ticks of its own while
+        // thinking, so the panel catches up on every loop, not on a status.
+        report.refresh_memory();
         // An open easter egg wants the shared 20 Hz animation tick; the idle
         // 100 ms poll would render it at ten frames a second.
         let poll = if arcade.is_open() {
@@ -23400,6 +23522,16 @@ fn busy_ui_loop(
                         shared.quiet_quit.store(true, Ordering::Relaxed);
                         raise_worker_interrupt(shared);
                     }
+                    // Ctrl+B stops a running memory pass and shows what it
+                    // said; the queue then waits for the next turn. With no
+                    // pass running it just toggles the panel.
+                    KeyCode::Char('b') if ctrl => {
+                        if memory_pass_stop(shared) {
+                            report.open_memory();
+                        } else {
+                            report.toggle_memory();
+                        }
+                    }
                     KeyCode::Char('u') if ctrl => input.buf.kill_to_start(),
                     KeyCode::Char('k') if ctrl => input.buf.kill_to_end(),
                     KeyCode::Char('w') if ctrl => input.buf.delete_prev_word(),
@@ -23526,6 +23658,11 @@ fn busy_ui_loop(
                 // idle. The samples are process-wide, so this needs no agent.
                 MouseEventKind::Down(MouseButton::Left) if tui::toks_click(m.column, m.row) => {
                     report.toggle_toks();
+                    selection.cancel();
+                }
+                // The footer's `✍️` toggles the memory pass panel, as at idle.
+                MouseEventKind::Down(MouseButton::Left) if tui::memory_click(m.column, m.row) => {
+                    report.toggle_memory();
                     selection.cancel();
                 }
                 // The repro shutter, as at idle: the dump is what a `/repro`
@@ -24900,6 +25037,30 @@ fn kvcache_pane_for(store: &SessionStore, live: Vec<String>) -> crate::kvpane::K
 /// the idle loop is the one place they all return to.
 static CARRIED_BANG_PANEL: Mutex<Option<tui::ReportPanel>> = Mutex::new(None);
 
+/// Whether the idle loop is showing the memory panel, read by `busy_ui_loop`
+/// as it starts so the panel stays up across a pass or a turn.
+static MEMORY_PANEL_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// The memory panel's state as `busy_ui_loop` left it, for the idle loop to
+/// adopt: [`MEMORY_PANEL_OPEN`], [`MEMORY_PANEL_CLOSED`], or `0` for nothing
+/// to hand over. Process-wide for the reason [`CARRIED_BANG_PANEL`] is.
+static MEMORY_PANEL_CARRY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+const MEMORY_PANEL_OPEN: u8 = 1;
+const MEMORY_PANEL_CLOSED: u8 = 2;
+
+/// Stops the memory pass the busy loop is running, if one is: the job goes
+/// back on the queue and the queue waits for the next turn
+/// (`ExtractState::pause`, applied by `tui_memory_pass`). Returns whether a
+/// pass was stopped.
+fn memory_pass_stop(shared: &TurnShared) -> bool {
+    if !(shared.is_quiet_pass() && crate::memview::is_running()) {
+        return false;
+    }
+    crate::memview::request_hold();
+    raise_worker_interrupt(shared);
+    true
+}
+
 /// Renders a finished `!!` command as the body of a [`tui::ReportPanel`], or
 /// `None` when the command produced nothing to show — an empty pane explains
 /// less than the one-line outcome the caller logs instead.
@@ -26140,6 +26301,51 @@ mod tests {
             Some("1 pid 10 done, exit 0")
         );
     }
+
+    /// The footer `✍️` and Ctrl+B toggle the memory panel; opening it again
+    /// while open keeps it, and it never displaces itself.
+    #[test]
+    fn memory_panel_toggles_and_open_is_idempotent() {
+        let mut report = ActiveReport::None;
+        report.toggle_memory();
+        assert!(report.is_memory());
+        assert_eq!(
+            report.panel().map(tui::ReportPanel::title),
+            Some(MEMORY_REPORT_TITLE)
+        );
+        report.open_memory();
+        assert!(report.is_memory(), "open on an open panel keeps it");
+        report.toggle_memory();
+        assert!(!report.is_open());
+        // Another panel is replaced, as every footer toggle does.
+        report.open_jobs("1 pid 10 running");
+        report.toggle_memory();
+        assert!(report.is_memory());
+    }
+
+    /// Ctrl+B pauses the memory queue: a queued job is no longer idle work
+    /// until a turn resumes it.
+    #[test]
+    fn a_paused_memory_queue_waits_for_the_next_turn() {
+        let dir = scratch_dir("mem-paused");
+        let cfg = test_cfg();
+        let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "x".to_string(),
+            live_task: None,
+            depth: 1,
+            tail_hash: 0,
+            attempts: 0,
+            resume: None,
+        });
+        assert_eq!(agent.idle_work(), crate::suggest::IdleWork::MemoryPass);
+        agent.extract_state.pause();
+        assert_eq!(agent.idle_work(), crate::suggest::IdleWork::Nothing);
+        agent.extract_state.resume();
+        assert_eq!(agent.idle_work(), crate::suggest::IdleWork::MemoryPass);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// `--skills off` leaves the session with no skills at all — not even the
     /// compiled-in ones, which is what makes the flag different from an empty
     /// skills directory.
@@ -41631,6 +41837,31 @@ or the user's next message aborts before its first token"
                 .take()
                 .is_some_and(|n| n.starts_with("memory completed in ")),
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What the front end does not show, the footer `✍️` panel does: the
+    /// pass's reasoning (even with thinking hidden, the default) and its
+    /// reply stream into `memview`, and the outcome closes it.
+    #[test]
+    fn the_memory_pass_streams_its_conversation_into_the_panel_buffer() {
+        let _auto_extract_on = enable_auto_extract_for_test();
+        let dir = scratch_dir("memextract-queue-panel");
+        let cfg = test_cfg();
+        let engine = ScriptedEngine {
+            replies: vec!["<think>nothing durable in a greeting</think>[]".to_string()],
+            ..ScriptedEngine::default()
+        };
+        let mut agent = test_agent(&dir, engine, &cfg);
+        agent.session.push(Message::user("hello"));
+        agent.session.push(Message::assistant("hi"));
+        assert!(agent.enqueue_memory_job(std::time::Duration::MAX));
+        assert!(agent.process_memory_job());
+        assert!(!crate::memview::is_running());
+        let text = crate::memview::render();
+        assert!(text.contains("nothing durable in a greeting"), "{text}");
+        assert!(text.contains("\n[]\n"), "the reply: {text}");
+        assert!(text.contains("memory completed in "), "the outcome: {text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 

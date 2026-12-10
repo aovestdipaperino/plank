@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **The memory pass can be watched and stopped.** Clicking a footer `✍️`
+  opens a closable panel showing the extraction pass's conversation: its
+  task, its reasoning, the verdict reply as it streams, and how it ended. The
+  panel stays up across passes and turns until closed (Esc, `[■]`, a second
+  click), and keeps the last pass after it ends. **Ctrl+B** toggles the same
+  panel; pressed while a pass runs, it stops the pass and opens the panel, and
+  the queued notes wait for the next turn instead of restarting at the next
+  idle moment. TUI only: the plain REPL keeps Ctrl-B as cursor-left.
+
 ## [8.0.0] - 2026-12-07
 
 plank 8.0 is the first release with no C engine and no DeepSeek. Qwen4-35B-A3B
