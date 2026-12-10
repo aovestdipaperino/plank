@@ -1,7 +1,21 @@
 {
   "version": 2,
-  "default": "qwen4fast",
+  "default": "leanqwen",
   "engines": {
+    "leanqwen": {
+      "version": 1,
+      "released": "2026-12-10",
+      "notes": "LeanQwen-35B-A3B Q4_K_M (headroomlabs coding-agent fine-tune of Qwen4-35B-A3B, built-in MTP); runs on the native Rust engine",
+      "family": "qwen4",
+      "kvBytesPerToken": 26240,
+      "residentBytes": 25000000000,
+      "main": {
+        "name": "LeanQwen-35B-A3B-Q4_K_M.gguf",
+        "url": "https://huggingface.co/headroomlabs/LeanQwen-35B-A3B-GGUF/resolve/ac887ef4e3ca7b025d3c6b527aa85628023d6ad1/LeanQwen-35B-A3B-Q4_K_M.gguf",
+        "bytes": 36107027744,
+        "sha256": "ff21b58a1aa1c375bbf9a564a4800023114d8d0b3728af99925a241ef9832ca4"
+      }
+    },
     "qwen4fast": {
       "version": 2,
       "released": "2026-12-08",
