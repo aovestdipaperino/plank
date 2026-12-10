@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use crate::metal::{Buffer, Context};
-use crate::quant::{bf16, f16, f32 as qf32, q8_0};
+use crate::quant::{bf16, f16, f32 as qf32, q4_k, q5_0, q6_k, q8_0};
 use crate::qwen4::model::{
     AttnWeights, FfnWeights, GdnWeights, HcWeights, Mixer, Model, PleWeights, TensorRef, WType,
 };
@@ -172,9 +172,20 @@ fn metal_target_type(t: &TensorRef) -> WType {
     {
         return WType::F16;
     }
-    // `hc_*_down` and `ssm_beta`/`ssm_alpha` go through `dense::gemv` / `gdn_front`,
-    // where Q8_0 halves DRAM traffic vs F16 and uses Metal 4 NAX on prefill.
-    if t.ty == WType::Bf16
+    // Routed experts: Metal MoE kernels support Q4_K and Q8_0 natively;
+    // convert Q6_K routed experts (e.g. mixed Q4_K_M checkpoints) to Q8_0 once
+    // at load time so they hit the existing Q8_0 MoE kernels.
+    if t.dims.len() == 3 {
+        return if t.ty == WType::Q6K {
+            WType::Q8_0
+        } else {
+            t.ty
+        };
+    }
+    // Dense projections (`dense::gemv` / `gdn_front` / `output`): Metal dense
+    // kernels take Q8_0/F16/F32/BF16, and Q8_0 halves DRAM traffic vs F16 and
+    // uses Metal 4 NAX on prefill.
+    if matches!(t.ty, WType::Bf16 | WType::Q4K | WType::Q6K | WType::Q5_0)
         && !t.name.ends_with("indexer.q_proj.weight")
         && !t.name.ends_with("indexer.k_proj.weight")
     {
@@ -386,9 +397,12 @@ fn read_and_convert(m: &Model, job: &mut ReadJob<'_>) -> Result<()> {
         match job.src_ty {
             WType::Bf16 => bf16::dequant_row(src_row, &mut f32_row),
             WType::Q8_0 => q8_0::dequant_row(src_row, &mut f32_row),
+            WType::Q6K => q6_k::dequant_row(src_row, &mut f32_row),
+            WType::Q4K => q4_k::dequant_row(src_row, &mut f32_row),
+            WType::Q5_0 => q5_0::dequant_row(src_row, &mut f32_row),
             WType::F32 => qf32::dequant_row(src_row, &mut f32_row),
             WType::F16 => f16::dequant_row(src_row, &mut f32_row),
-            other => {
+            other @ WType::Iq4Nl => {
                 return Err(Error::Unsupported(format!(
                     "cannot convert {} from {other:?} to {:?}",
                     job.name, job.dst_ty

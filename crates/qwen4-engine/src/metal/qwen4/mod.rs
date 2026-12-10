@@ -292,5 +292,5 @@ pub fn bytes_per_token(m: &Model, ctx: usize) -> u64 {
 
 /// Whether `t` is a routed-expert tensor (`[in, out, n_expert]`).
 fn is_expert(t: &TensorRef) -> bool {
-    t.dims.len() == 3 && matches!(t.ty, WType::Q4K | WType::Q8_0)
+    t.dims.len() == 3 && matches!(t.ty, WType::Q4K | WType::Q6K | WType::Q8_0)
 }

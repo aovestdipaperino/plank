@@ -271,6 +271,16 @@ mod tests {
                     b[3] &= 0x3F;
                 }
             }
+            WType::Q6K => {
+                for b in data.as_chunks_mut::<210>().0 {
+                    b[209] &= 0x3F;
+                }
+            }
+            WType::Q5_0 => {
+                for b in data.as_chunks_mut::<22>().0 {
+                    b[1] &= 0x3F;
+                }
+            }
             WType::Iq4Nl => {
                 for b in data.as_chunks_mut::<18>().0 {
                     b[1] &= 0x3F;

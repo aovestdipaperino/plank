@@ -139,6 +139,15 @@ href="https://github.com/aovestdipaperino/plank/blob/main/CHANGELOG.md">full
 changelog</a> has every last fix; this page has the ones you will
 actually notice.</p>
 <h2 id="just-landed">Just landed</h2>
+<p><strong>v8.0.4: LeanQwen-35B-A3B default engine and thinking-token
+recap.</strong> <code>qwen4-engine</code> now supports standard
+<code>llama-quantize Q4_K_M</code> checkpoints (<code>Q6_K</code>,
+<code>Q5_0</code>, mixed per-layer routed experts, and <code>F32</code>
+indexer projections), and <code>leanqwen</code>
+(<code>headroomlabs/LeanQwen-35B-A3B-GGUF</code> Q4_K_M, with built-in
+MTP) is the new default engine in <code>engines.json</code>. Session
+stats at exit now also track and display thinking tokens separately with
+their share of generated output.</p>
 <p><strong>v8.0.2: Standard public Qwen4 GGUFs
 (<code>ggml-org/Qwen4-35B-A3B-GGUF</code>).</strong>
 <code>qwen4-engine</code> now loads standard multi-shard

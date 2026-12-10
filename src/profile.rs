@@ -1054,7 +1054,7 @@ mod tests {
             spec.grids.get("chatbgt").map(String::as_str),
             Some("dev.plank.csvedit")
         );
-        assert_eq!(spec.recommended_model.as_deref(), Some("qwen4fast"));
+        assert_eq!(spec.recommended_model.as_deref(), Some("leanqwen"));
     }
 
     #[test]
@@ -1724,7 +1724,7 @@ mod tests {
         let text = std::fs::read_to_string(&manifest).expect("chatbgt manifest is readable");
         let spec = parse(&text, &root).expect("chatbgt declares a profile");
         assert_eq!(spec.display_name.as_deref(), Some("ChatBGT"));
-        assert_eq!(spec.recommended_model.as_deref(), Some("qwen4fast"));
+        assert_eq!(spec.recommended_model.as_deref(), Some("leanqwen"));
         assert!(spec.system_prompt.is_file(), "prompt file is missing");
         assert!(spec.logo.is_none(), "chatbgt exercises the logo fallback");
         assert!(spec.warnings.is_empty(), "{:?}", spec.warnings);

@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
-use crate::quant::{bf16, f16, f32 as qf32, iq4_nl, q4_k, q8_0};
+use crate::quant::{bf16, f16, f32 as qf32, iq4_nl, q4_k, q5_0, q6_k, q8_0};
 use crate::qwen4::Config;
 
 /// The weight formats Qwen4 checkpoints use.
@@ -29,21 +29,25 @@ pub enum WType {
     F32,
     F16,
     Bf16,
+    Q5_0,
     Q8_0,
     Q4K,
+    Q6K,
     Iq4Nl,
 }
 
 impl WType {
-    /// GGUF type ids 0, 1, 30, 8, 12 and 20; anything else is `None`.
+    /// GGUF type ids 0, 1, 6, 8, 12, 14, 20 and 30; anything else is `None`.
     #[must_use]
     pub fn from_ggml(t: u32) -> Option<Self> {
         match t {
             0 => Some(Self::F32),
             1 => Some(Self::F16),
+            6 => Some(Self::Q5_0),
             30 => Some(Self::Bf16),
             8 => Some(Self::Q8_0),
             12 => Some(Self::Q4K),
+            14 => Some(Self::Q6K),
             20 => Some(Self::Iq4Nl),
             _ => None,
         }
@@ -55,20 +59,24 @@ impl WType {
         match self {
             Self::F32 => 4 * n,
             Self::F16 | Self::Bf16 => 2 * n,
+            Self::Q5_0 => q5_0::row_bytes(n),
             Self::Q8_0 => q8_0::row_bytes(n),
             Self::Q4K => q4_k::row_bytes(n),
+            Self::Q6K => q6_k::row_bytes(n),
             Self::Iq4Nl => iq4_nl::row_bytes(n),
         }
     }
 
-    /// GGUF/GGML type id (`0` F32, `1` F16, `8` `Q8_0`, `12` `Q4_K`, `20` `IQ4_NL`, `30` BF16).
+    /// GGUF/GGML type id (`0` F32, `1` F16, `6` `Q5_0`, `8` `Q8_0`, `12` `Q4_K`, `14` `Q6_K`, `20` `IQ4_NL`, `30` BF16).
     #[must_use]
     pub const fn ggml_type(self) -> u32 {
         match self {
             Self::F32 => 0,
             Self::F16 => 1,
+            Self::Q5_0 => 6,
             Self::Q8_0 => 8,
             Self::Q4K => 12,
+            Self::Q6K => 14,
             Self::Iq4Nl => 20,
             Self::Bf16 => 30,
         }
@@ -81,9 +89,11 @@ fn ggml_name(t: u32) -> String {
         0 => "F32".into(),
         1 => "F16".into(),
         2 => "Q4_0".into(),
+        6 => "Q5_0".into(),
         8 => "Q8_0".into(),
         10 => "Q2_K".into(),
         12 => "Q4_K".into(),
+        14 => "Q6_K".into(),
         16 => "IQ2_XXS".into(),
         20 => "IQ4_NL".into(),
         30 => "BF16".into(),
@@ -177,8 +187,10 @@ impl WeightRows {
             WType::F32 => qf32::dot_f64(row, x),
             WType::F16 => f16::dot_f64(row, x),
             WType::Bf16 => bf16::dot_f64(row, x),
+            WType::Q5_0 => q5_0::dot_f64(row, x),
             WType::Q8_0 => q8_0::dot_f64(row, x),
             WType::Q4K => q4_k::dot_f64(row, x),
+            WType::Q6K => q6_k::dot_f64(row, x),
             WType::Iq4Nl => iq4_nl::dot_f64(row, x),
         }
     }
@@ -190,8 +202,10 @@ impl WeightRows {
             WType::F32 => qf32::dequant_row(row, out),
             WType::F16 => f16::dequant_row(row, out),
             WType::Bf16 => bf16::dequant_row(row, out),
+            WType::Q5_0 => q5_0::dequant_row(row, out),
             WType::Q8_0 => q8_0::dequant_row(row, out),
             WType::Q4K => q4_k::dequant_row(row, out),
+            WType::Q6K => q6_k::dequant_row(row, out),
             WType::Iq4Nl => iq4_nl::dequant_row(row, out),
         }
     }
@@ -473,12 +487,31 @@ fn expected_globals(cfg: &Config) -> Vec<Expect> {
 }
 
 /// Allowed types for hyper-connection projection matrices (`F16` in the
-/// oracle; `BF16` or `Q8_0` in `llama.cpp` / `ggml-org` / Unsloth GGUFs).
-const HC_TYPES: &[WType] = &[WType::F16, WType::Bf16, WType::Q8_0, WType::F32];
+/// oracle; `BF16`, `Q8_0`, `Q4_K`, or `Q6_K` in `llama.cpp` / `ggml-org` /
+/// Unsloth / `Q4_K_M` GGUFs).
+const HC_TYPES: &[WType] = &[
+    WType::F16,
+    WType::Bf16,
+    WType::Q8_0,
+    WType::Q6K,
+    WType::Q4K,
+    WType::F32,
+];
 
-/// Allowed types for dense linear projections (`Q8_0` in the oracle; `BF16`
-/// or `F16` on `ssm_beta_alpha` in `ggml-org` GGUFs).
-const DENSE_TYPES: &[WType] = &[WType::Q8_0, WType::Bf16, WType::F16, WType::F32];
+/// Allowed types for dense linear projections (`Q8_0` in the oracle; `BF16`,
+/// `F16`, `Q4_K`, or `Q6_K` in standard `llama.cpp` GGUFs).
+const DENSE_TYPES: &[WType] = &[
+    WType::Q8_0,
+    WType::Q6K,
+    WType::Q4K,
+    WType::Bf16,
+    WType::F16,
+    WType::F32,
+];
+
+/// Allowed types for routed `MoE` expert tensors (`Q4_K`, `Q6_K`, or `Q8_0`;
+/// may vary per tensor/layer in mixed `Q4_K_M` checkpoints).
+const EXPERT_TYPES: &[WType] = &[WType::Q4K, WType::Q6K, WType::Q8_0];
 
 /// Allowed types for 1-D convolution weights (`F32` in the oracle; `BF16` in
 /// `ggml-org` and `F16` in Unsloth on `ple_conv1d.weight`).
@@ -635,15 +668,15 @@ impl Model {
             files.push(File::open(p)?);
         }
         let mut cfg = Config::from_gguf(&g)?;
-        let experts = expert_type(&g, 0..cfg.n_trunk())?;
+        validate_experts(&g, 0..cfg.n_trunk())?;
         let mut layers = Vec::with_capacity(cfg.n_trunk());
         for il in 0..cfg.n_trunk() {
-            layers.push(bind_layer(&g, 0, &cfg, il, experts)?);
+            layers.push(bind_layer(&g, 0, &cfg, il)?);
         }
         let mtp = if cfg.n_nextn == 1 {
             let il = cfg.n_trunk();
-            let mtp_experts = expert_type(&g, il..=il)?;
-            Some(bind_mtp(&g, 0, &cfg, il, mtp_experts)?)
+            validate_experts(&g, il..=il)?;
+            Some(bind_mtp(&g, 0, &cfg, il)?)
         } else if let Some(mp) = mtp_path {
             let mg = Gguf::open(mp)?;
             validate_mtp_sidecar(&mg, &cfg)?;
@@ -652,8 +685,8 @@ impl Model {
             let il = cfg.n_trunk();
             cfg.n_nextn = 1;
             cfg.n_layer = il + 1;
-            let mtp_experts = expert_type(&mg, il..=il)?;
-            Some(bind_mtp(&mg, mtp_shard, &cfg, il, mtp_experts)?)
+            validate_experts(&mg, il..=il)?;
+            Some(bind_mtp(&mg, mtp_shard, &cfg, il)?)
         } else {
             None
         };
@@ -852,14 +885,13 @@ impl Model {
         let dst = &mut out[..t.cols()];
         match t.ty {
             WType::Q8_0 => q8_0::dequant_row(&buf, dst),
+            WType::Q6K => q6_k::dequant_row(&buf, dst),
+            WType::Q4K => q4_k::dequant_row(&buf, dst),
+            WType::Q5_0 => q5_0::dequant_row(&buf, dst),
+            WType::Iq4Nl => iq4_nl::dequant_row(&buf, dst),
             WType::F16 => f16::dequant_row(&buf, dst),
             WType::Bf16 => bf16::dequant_row(&buf, dst),
             WType::F32 => qf32::dequant_row(&buf, dst),
-            other => {
-                return Err(Error::Unsupported(format!(
-                    "token_embd type {other:?} is not supported"
-                )));
-            }
         }
         Ok(())
     }
@@ -889,7 +921,10 @@ impl Model {
             match t.ty {
                 WType::Bf16 => bf16::dequant_row(&buf, dst),
                 WType::Q8_0 => q8_0::dequant_row(&buf, dst),
+                WType::Q5_0 => q5_0::dequant_row(&buf, dst),
                 WType::Iq4Nl => iq4_nl::dequant_row(&buf, dst),
+                WType::Q4K => q4_k::dequant_row(&buf, dst),
+                WType::Q6K => q6_k::dequant_row(&buf, dst),
                 other => {
                     return Err(Error::Unsupported(format!(
                         "n-gram table type {other:?} is not supported"
@@ -1097,40 +1132,29 @@ fn validate_mtp_sidecar(mg: &Gguf, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// The routed experts' type: all `Q4_K` or all `Q8_0` over `layers`.
-fn expert_type(g: &Gguf, layers: impl IntoIterator<Item = usize>) -> Result<WType> {
-    let mut found: Option<u32> = None;
+/// Validates routed experts over `layers`: each tensor must be `Q4_K`, `Q6_K`,
+/// or `Q8_0` (may vary per tensor/layer in mixed `Q4_K_M` checkpoints).
+fn validate_experts(g: &Gguf, layers: impl IntoIterator<Item = usize>) -> Result<()> {
+    let mut saw_any = false;
     for il in layers {
         for which in ["gate", "up", "down"] {
             let name = format!("blk.{il}.ffn_{which}_exps.weight");
             let t = g
                 .tensor(&name)
                 .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-            match WType::from_ggml(t.ggml_type) {
-                Some(WType::Q4K | WType::Q8_0) => {}
-                _ => {
-                    return Err(Error::Unsupported(format!(
-                        "{} routed experts ({name}) are not supported",
-                        ggml_name(t.ggml_type)
-                    )));
-                }
+            if !WType::from_ggml(t.ggml_type).is_some_and(|ty| EXPERT_TYPES.contains(&ty)) {
+                return Err(Error::Unsupported(format!(
+                    "{} routed experts ({name}) are not supported",
+                    ggml_name(t.ggml_type)
+                )));
             }
-            match found {
-                None => found = Some(t.ggml_type),
-                Some(f) if f != t.ggml_type => {
-                    return Err(Error::Unsupported(format!(
-                        "mixed routed expert types: {} and {} ({name})",
-                        ggml_name(f),
-                        ggml_name(t.ggml_type)
-                    )));
-                }
-                Some(_) => {}
-            }
+            saw_any = true;
         }
     }
-    found
-        .and_then(WType::from_ggml)
-        .ok_or_else(|| Error::Format("no routed experts".into()))
+    if !saw_any {
+        return Err(Error::Format("no routed experts".into()));
+    }
+    Ok(())
 }
 
 fn bind_hc(g: &Gguf, shard_base: usize, il: usize, which: &str, cfg: &Config) -> Result<HcWeights> {
@@ -1308,7 +1332,7 @@ fn bind_attn(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<Att
             g,
             shard_base,
             &format!("blk.{il}.indexer.q_proj.weight"),
-            &[WType::Bf16],
+            &[WType::Bf16, WType::F32, WType::F16],
             &[e, u(cfg.idx_heads) * di],
             false,
         )?,
@@ -1316,7 +1340,7 @@ fn bind_attn(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<Att
             g,
             shard_base,
             &format!("blk.{il}.indexer.k_proj.weight"),
-            &[WType::Bf16],
+            &[WType::Bf16, WType::F32, WType::F16],
             &[e, di],
             false,
         )?,
@@ -1395,13 +1419,7 @@ fn bind_ple(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<PleW
     })
 }
 
-fn bind_ffn(
-    g: &Gguf,
-    shard_base: usize,
-    cfg: &Config,
-    il: usize,
-    experts: WType,
-) -> Result<FfnWeights> {
+fn bind_ffn(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<FfnWeights> {
     let e = u(cfg.n_embd);
     let ne = u(cfg.n_expert);
     let ff = u(cfg.n_ff_exp);
@@ -1450,7 +1468,7 @@ fn bind_ffn(
             g,
             shard_base,
             &format!("blk.{il}.ffn_gate_exps.weight"),
-            &[experts],
+            EXPERT_TYPES,
             &[e, ff, ne],
             false,
         )?),
@@ -1458,7 +1476,7 @@ fn bind_ffn(
             g,
             shard_base,
             &format!("blk.{il}.ffn_up_exps.weight"),
-            &[experts],
+            EXPERT_TYPES,
             &[e, ff, ne],
             false,
         )?),
@@ -1466,20 +1484,14 @@ fn bind_ffn(
             g,
             shard_base,
             &format!("blk.{il}.ffn_down_exps.weight"),
-            &[experts],
+            EXPERT_TYPES,
             &[ff, e, ne],
             false,
         )?),
     })
 }
 
-fn bind_layer(
-    g: &Gguf,
-    shard_base: usize,
-    cfg: &Config,
-    il: usize,
-    experts: WType,
-) -> Result<Layer> {
+fn bind_layer(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<Layer> {
     let hc_attn = bind_hc(g, shard_base, il, "attn", cfg)?;
     let hc_ffn = bind_hc(g, shard_base, il, "ffn", cfg)?;
     let mixer = if cfg.is_linear(il) {
@@ -1492,7 +1504,7 @@ fn bind_layer(
     } else {
         None
     };
-    let ffn = bind_ffn(g, shard_base, cfg, il, experts)?;
+    let ffn = bind_ffn(g, shard_base, cfg, il)?;
     Ok(Layer {
         hc_attn,
         hc_ffn,
@@ -1502,14 +1514,8 @@ fn bind_layer(
     })
 }
 
-fn bind_mtp(
-    g: &Gguf,
-    shard_base: usize,
-    cfg: &Config,
-    il: usize,
-    experts: WType,
-) -> Result<MtpLayerWeights> {
-    let layer = bind_layer(g, shard_base, cfg, il, experts)?;
+fn bind_mtp(g: &Gguf, shard_base: usize, cfg: &Config, il: usize) -> Result<MtpLayerWeights> {
+    let layer = bind_layer(g, shard_base, cfg, il)?;
     let e = u(cfg.n_embd);
     let hc = u(cfg.hc_dim());
     let lr = u(cfg.hc_lowrank);
@@ -1573,17 +1579,20 @@ fn bind_mtp(
     })
 }
 
-/// `per_layer_token_embd.weight`: `BF16`, `Q8_0`, or `IQ4_NL`,
-/// `[ple_head_dim, rows]`, with rows covering every head's `offset + vocab`.
+/// `per_layer_token_embd.weight`: `BF16`, `Q8_0`, `Q5_0`, `IQ4_NL`, `Q4_K`,
+/// or `Q6_K`, `[ple_head_dim, rows]`, with rows covering every head's
+/// `offset + vocab`.
 fn bind_ngram(g: &Gguf, shard_base: usize, cfg: &Config) -> Result<TensorRef> {
     let name = "per_layer_token_embd.weight";
     let t = g
         .tensor(name)
         .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-    let Some(ty @ (WType::Bf16 | WType::Q8_0 | WType::Iq4Nl)) = WType::from_ggml(t.ggml_type)
+    let Some(
+        ty @ (WType::Bf16 | WType::Q8_0 | WType::Q5_0 | WType::Iq4Nl | WType::Q4K | WType::Q6K),
+    ) = WType::from_ggml(t.ggml_type)
     else {
         return Err(Error::Format(format!(
-            "tensor {name} has type {}, expected BF16, Q8_0, or IQ4_NL",
+            "tensor {name} has type {}, expected BF16, Q8_0, Q5_0, IQ4_NL, Q4_K, or Q6_K",
             ggml_name(t.ggml_type)
         )));
     };
@@ -1637,17 +1646,22 @@ mod tests {
     fn wtype_ids_and_row_bytes() {
         assert_eq!(WType::from_ggml(0), Some(WType::F32));
         assert_eq!(WType::from_ggml(1), Some(WType::F16));
+        assert_eq!(WType::from_ggml(6), Some(WType::Q5_0));
         assert_eq!(WType::from_ggml(30), Some(WType::Bf16));
         assert_eq!(WType::from_ggml(8), Some(WType::Q8_0));
         assert_eq!(WType::from_ggml(12), Some(WType::Q4K));
-        for t in [2, 10, 14, 16, 39] {
+        assert_eq!(WType::from_ggml(14), Some(WType::Q6K));
+        assert_eq!(WType::from_ggml(20), Some(WType::Iq4Nl));
+        for t in [2, 10, 16, 39] {
             assert_eq!(WType::from_ggml(t), None, "type {t}");
         }
         assert_eq!(WType::F32.row_bytes(8192), 32768);
         assert_eq!(WType::F16.row_bytes(8192), 16384);
         assert_eq!(WType::Bf16.row_bytes(128), 256);
+        assert_eq!(WType::Q5_0.row_bytes(128), 88);
         assert_eq!(WType::Q8_0.row_bytes(2048), 2176);
         assert_eq!(WType::Q4K.row_bytes(2048), 1152);
+        assert_eq!(WType::Q6K.row_bytes(2048), 1680);
     }
 
     #[test]
@@ -2193,5 +2207,72 @@ mod tests {
         }
         assert_eq!(m.ngram.ty, WType::Iq4Nl);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn synthetic_q4km_mixed_experts_q5_0_ngram_and_f32_indexer_binds() {
+        let mut cfg = a3b_config();
+        cfg.n_nextn = 1;
+        cfg.n_layer = 41;
+        let mut b = crate::qwen4::tests::a3b_header_builder(1);
+        let mut off = 0u64;
+        for il in 0..41 {
+            for (name, ty, dims) in expected(il, &cfg, WType::Q4K) {
+                let actual_ty = if (name.ends_with("ffn_down_exps.weight")
+                    || name.ends_with("ffn_down_shexp.weight"))
+                    && il % 2 == 0
+                {
+                    WType::Q6K
+                } else if name.ends_with("indexer.q_proj.weight")
+                    || name.ends_with("indexer.k_proj.weight")
+                {
+                    WType::F32
+                } else if name.ends_with("hc_attn_up.weight") || name.ends_with("attn_q.weight") {
+                    WType::Q4K
+                } else {
+                    ty
+                };
+                b = b.tensor(&name, &dims, actual_ty.ggml_type(), off);
+                off += 64;
+            }
+        }
+        for (name, ty, dims) in expected_mtp_extra(40, &cfg) {
+            let actual_ty = if name.ends_with("eh_proj.weight") {
+                WType::Q4K
+            } else {
+                ty
+            };
+            b = b.tensor(&name, &dims, actual_ty.ggml_type(), off);
+            off += 64;
+        }
+        for (name, ty, dims) in expected_globals(&cfg) {
+            let actual_ty = if name == "token_embd.weight" {
+                WType::Q4K
+            } else if name == "output.weight" {
+                WType::Q6K
+            } else {
+                ty
+            };
+            b = b.tensor(&name, &dims, actual_ty.ggml_type(), off);
+            off += 64;
+        }
+        b = b.tensor(
+            "per_layer_token_embd.weight",
+            &[128, 160_003_584],
+            WType::Q5_0.ggml_type(),
+            off,
+        );
+        let path =
+            std::env::temp_dir().join(format!("qwen4_q4km_synth_{}.gguf", std::process::id()));
+        std::fs::write(&path, b.build()).expect("write synthetic q4km gguf");
+        let m = Model::open(&path).expect("open synthetic Q4_K_M checkpoint");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(m.layer(0).ffn.gate_exps.tensor.ty, WType::Q4K);
+        assert_eq!(m.layer(0).ffn.down_exps.tensor.ty, WType::Q6K);
+        assert_eq!(m.layer(1).ffn.down_exps.tensor.ty, WType::Q4K);
+        assert_eq!(m.token_embd.ty, WType::Q4K);
+        assert_eq!(m.output.ty, WType::Q6K);
+        assert_eq!(m.ngram.ty, WType::Q5_0);
+        assert!(m.has_mtp());
     }
 }

@@ -1758,7 +1758,22 @@ mod tests {
     #[test]
     fn the_shipped_qwen4_engines_are_the_default_and_pinned() {
         let raw: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
-        assert_eq!(raw["default"], "qwen4fast");
+        assert_eq!(raw["default"], "leanqwen");
+        let lq = &raw["engines"]["leanqwen"];
+        assert_eq!(lq["family"], "qwen4");
+        assert_eq!(lq["kvBytesPerToken"], 26_240);
+        assert_eq!(lq["main"]["bytes"], 36_107_027_744_u64);
+        assert_eq!(
+            lq["main"]["sha256"],
+            "ff21b58a1aa1c375bbf9a564a4800023114d8d0b3728af99925a241ef9832ca4"
+        );
+        assert!(
+            lq["main"]["url"]
+                .as_str()
+                .unwrap()
+                .contains("/resolve/ac887ef4e3ca7b025d3c6b527aa85628023d6ad1/"),
+            "leanqwen must be pinned to a Hub commit"
+        );
         for (name, main_bytes, main_sha, shard2_bytes) in [
             (
                 "qwen4fast",
@@ -1790,6 +1805,10 @@ mod tests {
             }
         }
         let c = parse(SHIPPED, Layer::Published, &mut Vec::new()).unwrap();
-        assert!(c.engines.contains_key("qwen4fast") && c.engines.contains_key("qwen4"));
+        assert!(
+            c.engines.contains_key("leanqwen")
+                && c.engines.contains_key("qwen4fast")
+                && c.engines.contains_key("qwen4")
+        );
     }
 }

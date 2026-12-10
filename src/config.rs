@@ -446,7 +446,7 @@ Options:
                            the rule below the prompt (default: the rule stays
                            plain while notes are taken)
   -m, --model NAME|PATH    run an engine from engines.json (--dump-engines lists
-                           them; default qwen4fast, or `default` in
+                           them; default leanqwen, or `default` in
                            engines.json / ~/.plank/engines.local.json) or load a
                            GGUF/.ggd file directly. --model:NAME must name an engine.
                            A .ggd weight delta loads as the model it derives,

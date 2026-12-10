@@ -7,6 +7,14 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+**v8.0.4: LeanQwen-35B-A3B default engine and thinking-token recap.**
+`qwen4-engine` now supports standard `llama-quantize Q4_K_M` checkpoints
+(`Q6_K`, `Q5_0`, mixed per-layer routed experts, and `F32` indexer projections),
+and `leanqwen` (`headroomlabs/LeanQwen-35B-A3B-GGUF` Q4_K_M, with built-in MTP)
+is the new default engine in `engines.json`. Session stats at exit now also
+track and display thinking tokens separately with their share of generated
+output.
+
 **v8.0.2: Standard public Qwen4 GGUFs (`ggml-org/Qwen4-35B-A3B-GGUF`).**
 `qwen4-engine` now loads standard multi-shard `llama.cpp` Qwen4 GGUFs directly
 (fused HC/GDN tensors, `IQ4_NL`/`Q8_0` n-gram tables, and standalone MTP
