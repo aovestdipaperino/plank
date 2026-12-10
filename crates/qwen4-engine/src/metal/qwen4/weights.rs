@@ -402,7 +402,7 @@ fn read_and_convert(m: &Model, job: &mut ReadJob<'_>) -> Result<()> {
             WType::Q5_0 => q5_0::dequant_row(src_row, &mut f32_row),
             WType::F32 => qf32::dequant_row(src_row, &mut f32_row),
             WType::F16 => f16::dequant_row(src_row, &mut f32_row),
-            other => {
+            other @ WType::Iq4Nl => {
                 return Err(Error::Unsupported(format!(
                     "cannot convert {} from {other:?} to {:?}",
                     job.name, job.dst_ty
