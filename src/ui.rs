@@ -5350,23 +5350,12 @@ impl Agent<'_> {
                 .to_string();
         }
         let requested = call.arg_value("name").unwrap_or("").trim();
-        // A name the model could not have known about must not burn a round:
-        // fall back to the general-purpose sub-agent and say so in the report.
-        // `auto: false` definitions are `/subagent`-only, so they are treated
-        // as absent here exactly like a typo — the model was never offered
-        // them, so from its side there is no difference.
         let matched = self
             .agents
             .iter()
             .find(|d| d.name == requested && d.auto)
             .cloned();
-        let fallback_note = if requested.is_empty() || matched.is_some() {
-            None
-        } else {
-            Some(format!(
-                "note: no agent named '{requested}' is available; ran a general-purpose sub-agent instead.\n"
-            ))
-        };
+        let fallback_note = self.unknown_agent_note(call);
         let name = matched.as_ref().map_or("", |d| d.name.as_str());
         let instructions = matched.as_ref().map(|d| d.body.clone());
         // Resolve the alternate engine *before* forking, so a missing key or an
@@ -13433,7 +13422,15 @@ the original is frozen and listed in /tree"
             let mut results = Vec::with_capacity(local_specs.len());
             for (group, group_calls) in local_specs.chunks(budget).zip(calls.chunks(budget)) {
                 match self.run_batched_fanout(group) {
-                    Some(r) => results.extend(r),
+                    Some(r) => {
+                        for ((tool, report), call) in r.into_iter().zip(group_calls) {
+                            let report = match self.unknown_agent_note(call) {
+                                Some(note) => format!("{note}{report}"),
+                                None => report,
+                            };
+                            results.push((tool, report));
+                        }
+                    }
                     // Declined (memory, fork): the same calls, serially.
                     None => {
                         for call in group_calls {
@@ -13500,6 +13497,20 @@ the original is frozen and listed in /tree"
         Some(results)
     }
 
+    /// The report's leading note when `call` names an agent the model was
+    /// never offered. Such a name must not burn a round: the call runs as
+    /// the general-purpose sub-agent and says so. `auto: false` definitions
+    /// are `/subagent`-only, so they count as absent exactly like a typo.
+    fn unknown_agent_note(&self, call: &ToolCall) -> Option<String> {
+        let requested = call.arg_value("name").unwrap_or("").trim();
+        if requested.is_empty() || self.agents.iter().any(|d| d.name == requested && d.auto) {
+            return None;
+        }
+        Some(format!(
+            "note: no agent named '{requested}' is available; ran a general-purpose sub-agent instead.\n"
+        ))
+    }
+
     /// Resolves a block of `agent` calls into `(label, task, body)` specs for
     /// [`Agent::run_batched_fanout`], or `None` when the block is not eligible.
     ///
@@ -13530,11 +13541,12 @@ the original is frozen and listed in /tree"
                 return None;
             }
             let name = call.arg_value("name").unwrap_or("").trim();
-            if name.is_empty() {
+            // A name nothing offers runs general-purpose, as on the serial
+            // path (`run_agent_tool`); the caller adds the same note.
+            let Some(def) = self.agents.iter().find(|d| d.name == name && d.auto) else {
                 local_specs.push((String::new(), task.to_owned(), None));
                 continue;
-            }
-            let def = self.agents.iter().find(|d| d.name == name && d.auto)?;
+            };
             if def.engine.is_some() || def.isolate {
                 return None;
             }
@@ -40157,18 +40169,31 @@ mod tests {
         assert_eq!(agent.session.transcript.len(), before, "parent restored");
     }
 
-    /// A name no definition offers goes to the serial path, which runs it
-    /// general-purpose and tells the model so.
+    /// A name no definition offers still batches: the call runs as the
+    /// general-purpose sub-agent, and its report carries the same note the
+    /// serial path gives.
     #[test]
-    fn an_unknown_agent_name_keeps_the_block_serial() {
+    fn an_unknown_agent_name_batches_as_general_purpose_with_a_note() {
         let dir = scratch_dir("fanout-batched-unknown");
         let cfg = test_cfg();
-        let mut agent = test_agent_boxed(&dir, Box::new(BatchEngine::default()), &cfg);
+        let engine = BatchEngine::default();
+        let calls_seen = std::sync::Arc::clone(&engine.calls);
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
         let calls = vec![
             agent_call("task alpha", None),
             agent_call("task beta", Some("nope")),
         ];
-        assert!(agent.run_agent_fanout(&calls).is_none());
+        let results = agent.run_agent_fanout(&calls).expect("batched");
+        assert_eq!(calls_seen.lock().unwrap().len(), 1, "one batched pass");
+        assert!(!results[0].1.contains("no agent named"), "{:?}", results[0]);
+        assert!(
+            results[1]
+                .1
+                .starts_with("note: no agent named 'nope' is available"),
+            "{:?}",
+            results[1]
+        );
+        assert!(results[1].1.contains("report beta"), "{:?}", results[1]);
     }
 
     #[test]
