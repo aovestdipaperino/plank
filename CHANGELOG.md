@@ -17,6 +17,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the queued notes wait for the next turn instead of restarting at the next
   idle moment. TUI only: the plain REPL keeps Ctrl-B as cursor-left.
 
+- **Qwen4 runs parallel sub-agents as one batch.** A block of `agent` calls
+  decodes as forked slots in batched passes instead of one sub-agent after
+  another, so four sub-agents read the weights once per step. A sub-agent
+  that finishes runs its tools while the others keep decoding, the last slot
+  decoding alone speculates with MTP, memory is bounded with a fall-back to
+  serial, and a sub-agent's GPU request can unload the model mid fan-out.
+
+### Fixed
+
+- **A force quit saves the session and prints the stats table.** The second
+  Ctrl-C that force-quits a stuck turn used to exit with nothing saved and no
+  token table. It now saves the session as of the last finished step (the
+  transcript; a resume prefills it again) and prints the usual table. During
+  the background memory pass that second Ctrl-C quits normally, as Ctrl-D
+  does, and an interrupted memory pass now leaves a line in the scrollback.
+
 ## [8.0.0] - 2026-12-07
 
 plank 8.0 is the first release with no C engine and no DeepSeek. Qwen4-35B-A3B
