@@ -151,6 +151,50 @@ pub(crate) fn core(
     pos0: usize,
     t: usize,
 ) -> Result<()> {
+    let io = CoreIo::of(scratch);
+    core_io(batch, scratch, &io, w, cache, pos3, rope, pos0, t)
+}
+
+/// Where [`core_io`] reads its projected rows and writes its output:
+/// `scratch`'s own buffers for [`core`], a fan-out driver's rows for a slot,
+/// so the slot's core needs no copies in and out.
+pub(crate) struct CoreIo<'a> {
+    pub qg: View<'a>,
+    pub kp: View<'a>,
+    pub vp: View<'a>,
+    pub iq: View<'a>,
+    pub ik: View<'a>,
+    pub attn_o: View<'a>,
+}
+
+impl<'a> CoreIo<'a> {
+    /// `scratch`'s own projection and output buffers.
+    pub(crate) fn of(scratch: &'a Scratch) -> Self {
+        Self {
+            qg: scratch.qg.all(),
+            kp: scratch.kp.all(),
+            vp: scratch.vp.all(),
+            iq: scratch.iq.all(),
+            ik: scratch.ik.all(),
+            attn_o: scratch.attn_o.all(),
+        }
+    }
+}
+
+/// [`core`] with its projected rows read from, and its output written to,
+/// `io` instead of `scratch`; every temporary stays in `scratch`.
+#[expect(clippy::too_many_arguments, reason = "the planned interface plus io")]
+pub(crate) fn core_io(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    io: &CoreIo<'_>,
+    w: &ResAttn,
+    cache: &LayerCache,
+    pos3: View<'_>,
+    rope: &RopeArgs,
+    pos0: usize,
+    t: usize,
+) -> Result<()> {
     if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
             "qwen4::attn::core requires T in 1..={} (got {t})",
@@ -162,7 +206,7 @@ pub(crate) fn core(
             "qwen4 attn::core: pos0 + t exceeds cache_cap or pos3".into(),
         ));
     }
-    attn_prep(batch, scratch, w, cache, pos3, rope, pos0, t)?;
+    attn_prep(batch, scratch, io, w, cache, pos3, rope, pos0, t)?;
 
     let last = pos0 + t - 1;
     let first_block = pos0 / RATIO;
@@ -179,7 +223,7 @@ pub(crate) fn core(
         )?;
     }
 
-    attention_core(batch, scratch, cache, n_blocks_after, pos0, t)
+    attention_core(batch, scratch, io.attn_o, cache, n_blocks_after, pos0, t)
 }
 
 /// `ds4_gpu_qwen4_attn_prep_tensor` (`ds4_metal.m` ~49141).
@@ -187,6 +231,7 @@ pub(crate) fn core(
 fn attn_prep(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
+    io: &CoreIo<'_>,
     w: &ResAttn,
     cache: &LayerCache,
     pos3: View<'_>,
@@ -220,11 +265,11 @@ fn attn_prep(
         0,
         &Args::new()
             .val(0, &args)
-            .buf(1, scratch.qg.all())
-            .buf(2, scratch.kp.all())
-            .buf(3, scratch.vp.all())
-            .buf(4, scratch.iq.all())
-            .buf(5, scratch.ik.all())
+            .buf(1, io.qg)
+            .buf(2, io.kp)
+            .buf(3, io.vp)
+            .buf(4, io.iq)
+            .buf(5, io.ik)
             .buf(6, w.q_norm.buf.all())
             .buf(7, w.k_norm.buf.all())
             .buf(8, w.idx_q_norm.buf.all())
@@ -280,6 +325,7 @@ fn idx_block_key(
 fn attention_core(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
+    attn_o: View<'_>,
     cache: &LayerCache,
     n_blocks_after: usize,
     pos0: usize,
@@ -297,7 +343,7 @@ fn attention_core(
     if n_dense > 0 {
         attn_decode(
             batch,
-            scratch.attn_o.all(),
+            attn_o,
             scratch.q.all(),
             scratch.gate.all(),
             cache,
@@ -319,7 +365,7 @@ fn attention_core(
     let sp0 = pos0 + n_dense;
     let q_sp = scratch.q.f32s(n_dense * Q_DIM, n_sparse * Q_DIM);
     let gate_sp = scratch.gate.f32s(n_dense * Q_DIM, n_sparse * Q_DIM);
-    let o_sp = scratch.attn_o.f32s(n_dense * Q_DIM, n_sparse * Q_DIM);
+    let o_sp = attn_o.f32s(n_dense * Q_DIM, n_sparse * Q_DIM);
     let iqn_sp = scratch.iqn.f32s(n_dense * IQ_DIM, n_sparse * IQ_DIM);
 
     idx_score(batch, scratch, cache, iqn_sp, n_sparse, n_blocks_after, sp0)?;

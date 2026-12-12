@@ -17,7 +17,7 @@ use super::weights::{ResMixer, Weights};
 use super::{
     HC_DIM, IDX_HEAD_DIM, IQ_DIM, KV_DIM, LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_DIM,
     LIN_V_HEADS, N_EMBD, N_HC, N_VOCAB, PLE_CONV, PLE_NGRAM, Q_DIM, Scratch, dense, gdn, hc, moe,
-    ple, probe,
+    ple,
 };
 use crate::metal::{Args, Batch, Buffer, Context, Grid, View};
 use crate::qwen4::model::{Model, WType};
@@ -544,40 +544,27 @@ impl Graph {
                     }
                     for (i, slot) in slots_ro.iter().enumerate().filter(|_| !skip("attnrow")) {
                         // The core's temporaries are sized by the slot's own
-                        // context, so it runs on the slot's scratch: the
-                        // projected row goes in, the attention output comes
-                        // back.
-                        for (buf_d, buf_s, n) in [
-                            (&slot.s.qg, &this.s.qg, 2 * Q_DIM),
-                            (&slot.s.kp, &this.s.kp, KV_DIM),
-                            (&slot.s.vp, &this.s.vp, KV_DIM),
-                            (&slot.s.iq, &this.s.iq, IQ_DIM),
-                            (&slot.s.ik, &this.s.ik, IDX_HEAD_DIM),
-                        ] {
-                            probe::copy_f32(
-                                &mut batch,
-                                buf_d.f32s(0, n),
-                                buf_s.f32s(i * n, n),
-                                n,
-                                1,
-                            )?;
-                        }
+                        // context, so it runs on the slot's scratch, reading
+                        // its projected row from the driver's rows and
+                        // writing its output back there.
+                        let io = attn::CoreIo {
+                            qg: this.s.qg.f32s(i * 2 * Q_DIM, 2 * Q_DIM),
+                            kp: this.s.kp.f32s(i * KV_DIM, KV_DIM),
+                            vp: this.s.vp.f32s(i * KV_DIM, KV_DIM),
+                            iq: this.s.iq.f32s(i * IQ_DIM, IQ_DIM),
+                            ik: this.s.ik.f32s(i * IDX_HEAD_DIM, IDX_HEAD_DIM),
+                            attn_o: this.s.attn_o.f32s(i * Q_DIM, Q_DIM),
+                        };
                         let cache = slot.caches[il].as_ref().expect("attention cache");
-                        attn::core(
+                        attn::core_io(
                             &mut batch,
                             &slot.s,
+                            &io,
                             aw,
                             cache,
                             slot.pos3.all(),
                             &slot.rope,
                             slot.pos,
-                            1,
-                        )?;
-                        probe::copy_f32(
-                            &mut batch,
-                            this.s.attn_o.f32s(i * Q_DIM, Q_DIM),
-                            slot.s.attn_o.f32s(0, Q_DIM),
-                            Q_DIM,
                             1,
                         )?;
                     }

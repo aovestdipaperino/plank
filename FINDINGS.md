@@ -5200,6 +5200,14 @@ named definition, so the common case never reached it on any engine.
   shared projections 2.8 ms (flat in the slot count: they batch), head 1.9
   ms, per-slot GDN scan 1.6 ms, per-slot PLE conv about 0. Identical slots
   (one suffix, one token) time the same as different ones (43.5 vs 44.7 ms).
+- **Batching the slots' attention would gain little.** The per-slot core
+  reads its projected rows from, and writes its output to, the driver's rows
+  (`attn::core_io`), saving six copies per slot and layer, about 1 ms of 44.
+  On a concurrent encoder with *no* barriers in the slots' attention at all
+  (wrong tokens, an upper bound) an 8-slot step saves only 3.5 of 54 ms: the
+  rest is each slot reading its own cache and block keys, which a fused
+  kernel would read just the same. Stage-major interleaving of the slots'
+  chains is therefore worth about 6% at best.
 - **Measured in plank** (`/tmp` sudoku prompt, one `agent` call per
   language, decode time only, tool time excluded): with lockstep rounds 74,
   77 and 90 tok/s at 2, 4 and 8 sub-agents, because replies differ a lot in
