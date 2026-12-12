@@ -165,7 +165,9 @@ mod tests {
 
     /// The bytes of the Inkling tools prompt, with the GPU suspend note,
     /// when [`TOOLS_PROMPT_TOKENS`] was counted (21,053), plus the 123 bytes
-    /// of `FLINT_NO_DRAFT_LINE` that every Inkling prompt now carries; about
-    /// 30 tokens, well inside the floor's margin over the usable minimum.
-    const COUNTED_PROMPT_BYTES: usize = 21_176;
+    /// of `FLINT_NO_DRAFT_LINE` that every Inkling prompt now carries and the
+    /// 140 bytes of the `agent` tool's "same response" sentence; about 60
+    /// tokens together, well inside the floor's 473-token margin over the
+    /// usable minimum.
+    const COUNTED_PROMPT_BYTES: usize = 21_316;
 }

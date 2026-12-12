@@ -1458,6 +1458,15 @@ impl<S: Stepper> Session<S> {
         }
         self.pending_spec = None;
         self.s.invalidate_spec();
+        // A slot copies the backend state, so it must be exactly the tokens
+        // the session records (an uncommitted speculative row would not be).
+        if self.s.len() != self.tokens.len() {
+            return Err(Error::Format(format!(
+                "qwen4: backend holds {} tokens, the session {}",
+                self.s.len(),
+                self.tokens.len()
+            )));
+        }
         let cap = self.tokens.len() + suffix_cap;
         let mut slots = Vec::with_capacity(n);
         for _ in 0..n {

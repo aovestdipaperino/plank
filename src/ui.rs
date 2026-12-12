@@ -5486,7 +5486,29 @@ impl Agent<'_> {
                 let width = crate::settings::active().agents.max_parallel.max(1);
                 let mut reports = Vec::with_capacity(specs.len());
                 for group in specs.chunks(width) {
-                    reports.extend(self.run_batched_fanout(group));
+                    match self.run_batched_fanout(group) {
+                        Some(r) => reports.extend(r),
+                        None => {
+                            for (name, task, _) in group {
+                                let call = ToolCall {
+                                    name: "agent".to_string(),
+                                    args: vec![
+                                        crate::call::ToolArg {
+                                            name: "name".to_string(),
+                                            value: name.clone(),
+                                            is_string: true,
+                                        },
+                                        crate::call::ToolArg {
+                                            name: "task".to_string(),
+                                            value: task.clone(),
+                                            is_string: true,
+                                        },
+                                    ],
+                                };
+                                reports.push(("agent".to_string(), self.run_agent_tool(&call)));
+                            }
+                        }
+                    }
                 }
                 let mut out = String::new();
                 for (i, (st, (_, report))) in parsed.iter().zip(reports).enumerate() {
@@ -5527,10 +5549,15 @@ impl Agent<'_> {
     /// their shared prefix KV, driving the native sub-agent UX (roster rows,
     /// live tok/s speed meter, buffered sub-agent panes, sidechain dumps) while
     /// dispatching tool calls safely on the main thread between rounds.
+    ///
+    /// `None` when the engine turns the block down before decoding anything
+    /// (`generate_batch` answering `None` on the first round: no batching
+    /// here, slots that would not fit in memory, a fork that failed); the
+    /// caller then runs the same calls as serial sub-agents.
     fn run_batched_fanout(
         &mut self,
         specs: &[(String, String, Option<String>)],
-    ) -> Vec<(String, String)> {
+    ) -> Option<Vec<(String, String)>> {
         const MAX_ROUNDS: usize = 40;
         let mut slots = open_batched_slots(specs, self.active_goal(), &self.session);
 
@@ -5559,15 +5586,27 @@ impl Agent<'_> {
                         .push(Message::user(crate::agents::final_round_reminder()));
                 }
             }
-            if !self.run_batched_round(&env, &mut slots, last_round) {
-                break;
+            match self.run_batched_round(&env, &mut slots, last_round, round == 0) {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    self.tool_ctx.subagent_depth -= 1;
+                    self.tool_ctx.status_sink = parent_sink;
+                    for _ in &slots {
+                        self.emit_sub(crate::worker::UiEvent::SubEnd);
+                    }
+                    self.emit_sub(crate::worker::UiEvent::Dim(
+                        "batched sub-agents unavailable; running them one at a time".to_owned(),
+                    ));
+                    return None;
+                }
             }
             self.dispatch_batched_tool_calls(&mut slots);
         }
         self.tool_ctx.subagent_depth -= 1;
         self.tool_ctx.status_sink = parent_sink;
 
-        self.collect_batched_results(&slots)
+        Some(self.collect_batched_results(&slots))
     }
 
     /// Routes tool status notices into the sub-agent pane instead of the main
@@ -5610,14 +5649,17 @@ impl Agent<'_> {
     }
 
     /// One batched generation over every live slot, then each slot's result
-    /// folded back into its own transcript. Returns `false` when the rounds
-    /// should stop (no live slot, or the engine cannot batch).
+    /// folded back into its own transcript. Returns `Some(false)` when the
+    /// rounds should stop (no live slot, or the engine stopped batching
+    /// mid-fan-out), and `None` when `first` and the engine declined the
+    /// block, so nothing has been decoded and the caller can go serial.
     fn run_batched_round(
         &mut self,
         env: &BatchedEnv,
         slots: &mut [BatchedSlot],
         last_round: bool,
-    ) -> bool {
+        first: bool,
+    ) -> Option<bool> {
         let mut live_indices: Vec<usize> = Vec::new();
         let mut prompt_strings: Vec<String> = Vec::new();
         for (i, slot) in slots.iter().enumerate() {
@@ -5628,7 +5670,7 @@ impl Agent<'_> {
             }
         }
         if live_indices.is_empty() {
-            return false;
+            return Some(false);
         }
         let prompt_refs: Vec<&str> = prompt_strings.iter().map(String::as_str).collect();
         let mirror_ids: Vec<crate::debugmirror::MirrorId> = live_indices
@@ -5680,17 +5722,20 @@ impl Agent<'_> {
         }
 
         let Some(batch_res) = batch_res else {
+            if first {
+                return None;
+            }
             for &idx in &live_indices {
                 slots[idx].error = Some("batched generation unavailable".to_owned());
                 slots[idx].done = true;
             }
-            return false;
+            return Some(false);
         };
 
         for (idx, res) in live_indices.into_iter().zip(batch_res) {
             self.absorb_batched_result(env, &mut slots[idx], res, last_round);
         }
-        true
+        Some(true)
     }
 
     /// Folds one slot's batched generation result into its transcript: an
@@ -13386,8 +13431,16 @@ the original is frozen and listed in /tree"
             // `agents.maxParallel` bounds how many decode together; a wider
             // block runs as consecutive batches, results kept in call order.
             let mut results = Vec::with_capacity(local_specs.len());
-            for group in local_specs.chunks(budget) {
-                results.extend(self.run_batched_fanout(group));
+            for (group, group_calls) in local_specs.chunks(budget).zip(calls.chunks(budget)) {
+                match self.run_batched_fanout(group) {
+                    Some(r) => results.extend(r),
+                    // Declined (memory, fork): the same calls, serially.
+                    None => {
+                        for call in group_calls {
+                            results.push(("agent".to_string(), self.run_agent_tool(call)));
+                        }
+                    }
+                }
             }
             return Some(results);
         }
@@ -39957,6 +40010,9 @@ mod tests {
     #[derive(Debug, Default)]
     struct BatchEngine {
         calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        /// Answers `generate_batch` with `None`, as an engine declining a
+        /// fan-out that would not fit in memory does.
+        decline: bool,
     }
 
     impl Engine for BatchEngine {
@@ -39991,6 +40047,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(prompts.iter().map(|p| (*p).to_string()).collect());
+            if self.decline {
+                return None;
+            }
             Some(
                 prompts
                     .iter()
@@ -40070,6 +40129,32 @@ mod tests {
         assert_eq!(widths, [2, 1]);
         let _settings_guard =
             crate::settings::install_for_test(crate::settings::Settings::default());
+    }
+
+    /// An engine that declines the block (slots that would not fit) gets the
+    /// same calls back as serial sub-agents, each with its own report.
+    #[test]
+    fn a_declined_batched_fanout_falls_back_to_serial_sub_agents() {
+        let dir = scratch_dir("fanout-batched-declined");
+        let cfg = test_cfg();
+        let engine = BatchEngine {
+            decline: true,
+            ..BatchEngine::default()
+        };
+        let calls_seen = std::sync::Arc::clone(&engine.calls);
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        let before = agent.session.transcript.len();
+        let calls = vec![
+            agent_call("task alpha", None),
+            agent_call("task beta", None),
+        ];
+        let results = agent.run_agent_fanout(&calls).expect("handled");
+        assert_eq!(calls_seen.lock().unwrap().len(), 1, "asked once");
+        assert_eq!(results.len(), 2);
+        for r in &results {
+            assert!(r.1.contains("serial"), "ran serially: {r:?}");
+        }
+        assert_eq!(agent.session.transcript.len(), before, "parent restored");
     }
 
     /// A name no definition offers goes to the serial path, which runs it

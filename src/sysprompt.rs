@@ -525,7 +525,7 @@ fn push_agent_and_plan_specs(specs: &mut Vec<crate::engine::ToolSpec>) {
     });
     specs.push(crate::engine::ToolSpec {
         name: "agent".to_string(),
-        description: "Delegate a self-contained sub-task to a fresh sub-agent that works in its own scoped context and returns only a final report. Use this to keep your own context small: hand off open-ended research or a bounded multi-step chore, then continue from its report. 'task' is a complete, standalone instruction; 'name' optionally selects a configured agent persona. The sub-agent cannot ask you questions, so make 'task' fully specified.".to_string(),
+        description: "Delegate a self-contained sub-task to a fresh sub-agent that works in its own scoped context and returns only a final report. Use this to keep your own context small: hand off open-ended research or a bounded multi-step chore, then continue from its report. 'task' is a complete, standalone instruction; 'name' optionally selects a configured agent persona. The sub-agent cannot ask you questions, so make 'task' fully specified. For several independent sub-tasks, put all their agent calls in the same response rather than one per turn: they can then run together.".to_string(),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -2272,7 +2272,7 @@ fn append_fanout_schema(out: &mut String) {
          \x20 \"type\": \"function\",\n\
          \x20 \"function\": {\n\
          \x20   \"name\": \"fanout\",\n\
-         \x20   \"description\": \"Run a list of independent subtasks, each delegated to a named sub-agent, and join their reports into one deterministic result. Subtasks run serially on the shared engine — this buys structure, not speed.\",\n\
+         \x20   \"description\": \"Run a list of independent subtasks, each delegated to a named sub-agent, and join their reports into one deterministic result. Subtasks run together when the engine can batch them, otherwise one after another.\",\n\
          \x20   \"parameters\": {\n\
          \x20     \"type\": \"object\",\n\
          \x20     \"properties\": {\n\
@@ -2326,7 +2326,7 @@ fn append_agent_and_plan_schemas(out: &mut String) {
          \x20 \"type\": \"function\",\n\
          \x20 \"function\": {\n\
          \x20   \"name\": \"agent\",\n\
-         \x20   \"description\": \"Delegate a self-contained sub-task to a fresh sub-agent that works in its own scoped context and returns only a final report. Use this to keep your own context small: hand off open-ended research (locate where X is handled, summarize how Y works) or a bounded multi-step chore, then continue from its report. 'task' is a complete, standalone instruction; 'name' optionally selects a configured agent persona. The sub-agent cannot ask you questions, so make 'task' fully specified.\",\n\
+         \x20   \"description\": \"Delegate a self-contained sub-task to a fresh sub-agent that works in its own scoped context and returns only a final report. Use this to keep your own context small: hand off open-ended research (locate where X is handled, summarize how Y works) or a bounded multi-step chore, then continue from its report. 'task' is a complete, standalone instruction; 'name' optionally selects a configured agent persona. The sub-agent cannot ask you questions, so make 'task' fully specified. For several independent sub-tasks, put all their agent calls in the same response rather than one per turn: they can then run together.\",\n\
          \x20   \"parameters\": {\n\
          \x20     \"type\": \"object\",\n\
          \x20     \"properties\": {\n\

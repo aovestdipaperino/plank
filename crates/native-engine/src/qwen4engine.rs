@@ -710,6 +710,13 @@ impl NativeSession for Qwen4Session {
         true
     }
 
+    /// A slot's GDN states and conv histories (about 63 MiB on the A3B
+    /// shape, twice with its rollback marks), its working buffers and its
+    /// share of the batched driver: 256 MiB, rounded up.
+    fn slot_overhead_bytes(&self) -> usize {
+        256 << 20
+    }
+
     fn slot_truncate(&mut self, slot: usize, n: usize) -> Result<usize, EngineError> {
         dispatch_session_mut!(self, s => s.slot_truncate(slot, n).map_err(|e| qwen_err(&e)))
     }
@@ -1571,5 +1578,147 @@ mod tests {
         assert!(!echo.supports_steering());
         assert_eq!(echo.kv_variant(), "");
         assert_eq!(echo.steering_ffn(), None);
+    }
+
+    /// The real model through the whole fan-out life cycle plank drives: a
+    /// parent turn (with MTP when the file carries a head), two batched
+    /// rounds of two sub-agents, and the parent's next turn. Checks what the
+    /// fake session cannot: that the parent's tokens survive the fork, that
+    /// round two resumes the slots instead of re-forking, and that the
+    /// parent's next turn reuses its own KV. Skipped without `QWEN4_GGUF`.
+    #[test]
+    #[expect(clippy::too_many_lines, reason = "one life cycle, read top to bottom")]
+    fn a_real_fanout_resumes_its_slots_and_keeps_the_parent() {
+        use engine_api::engine::{Engine as _, EngineEvent, GenerationOptions, Prompt, kv_events};
+        let Ok(path) = std::env::var("QWEN4_GGUF") else {
+            eprintln!("skipped: QWEN4_GGUF unset");
+            return;
+        };
+        let mut e =
+            Qwen4Engine::open_with_steering(Path::new(&path), 8192, None, None).expect("open");
+        let opts = GenerationOptions {
+            n_predict: 40,
+            temperature: 0.0,
+            mtp: true,
+            ..GenerationOptions::default()
+        };
+        let mut reply = String::new();
+        let parent = "[system]\nYou are a terse coding assistant.\n[user]\nPlan two small tasks, then say done.\n";
+        let st = e
+            .generate(
+                Prompt::Flat(parent),
+                &opts,
+                &|| false,
+                &|| true,
+                &mut |ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        reply.push_str(&t);
+                    }
+                },
+            )
+            .expect("parent turn");
+        let parent_held = e.session.tokens().len();
+        eprintln!(
+            "parent: prefilled {}, generated {}, holds {parent_held}",
+            st.prefill_tokens, st.generated
+        );
+
+        let after_reply = format!("{parent}[assistant]\n{reply}\n");
+        let r1: Vec<String> = ["A: list the files", "B: count the lines"]
+            .iter()
+            .map(|t| format!("{after_reply}[user]\nSub-task {t}. Answer in one sentence.\n"))
+            .collect();
+        let mark = kv_events().0.len();
+        let refs: Vec<&str> = r1.iter().map(String::as_str).collect();
+        let out1 = e
+            .generate_batch(&refs, &opts, &|| false, &mut |_, _| {})
+            .expect("batched")
+            .into_iter()
+            .map(|r| r.expect("slot").0)
+            .collect::<Vec<_>>();
+        let ev1: Vec<String> = kv_events()
+            .0
+            .into_iter()
+            .skip(mark)
+            .filter(|l| l.contains("fanout"))
+            .collect();
+        eprintln!("round 1: {ev1:#?}");
+        assert!(e.fanout.is_some(), "the slots persist");
+        let fork = ev1
+            .iter()
+            .find(|l| l.contains("fanout fork"))
+            .expect("forked");
+        let kept: usize = fork.rsplit("kept ").next().unwrap().trim().parse().unwrap();
+        assert!(
+            kept * 10 >= parent_held * 9,
+            "the fork reuses the parent's KV (kept {kept} of {parent_held}): {fork}"
+        );
+
+        let r2: Vec<String> = r1
+            .iter()
+            .zip(&out1)
+            .map(|(p, o)| format!("{p}[assistant]\n{o}\n[user]\nTool result: ok.\n"))
+            .collect();
+        let mark = kv_events().0.len();
+        let refs: Vec<&str> = r2.iter().map(String::as_str).collect();
+        let out2 = e
+            .generate_batch(&refs, &opts, &|| false, &mut |_, _| {})
+            .expect("batched")
+            .into_iter()
+            .map(|r| r.expect("slot").0)
+            .collect::<Vec<_>>();
+        let ev2: Vec<String> = kv_events()
+            .0
+            .into_iter()
+            .skip(mark)
+            .filter(|l| l.contains("fanout"))
+            .collect();
+        eprintln!("round 2: {ev2:#?}\nreplies: {out2:?}");
+        assert!(
+            !ev2.iter().any(|l| l.contains("fanout fork")),
+            "round 2 resumes, not re-forks"
+        );
+        for (i, p) in r2.iter().enumerate() {
+            let line = ev2
+                .iter()
+                .find(|l| l.contains(&format!("fanout slot {i}:")))
+                .expect("resumed slot");
+            let prefills: usize = line
+                .rsplit("prefills ")
+                .next()
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let new_text = p.len() - r1[i].len();
+            assert!(
+                prefills <= new_text,
+                "slot {i} prefills only what round 2 added ({prefills} tokens for {new_text} bytes): {line}"
+            );
+        }
+
+        let next = format!(
+            "{after_reply}[user]\nTool result: {} / {}\n",
+            out2[0], out2[1]
+        );
+        let before = e.session.tokens().to_vec();
+        let mark = kv_events().0.len();
+        let st = e
+            .generate(Prompt::Flat(&next), &opts, &|| false, &|| true, &mut |_| {})
+            .expect("parent's next turn");
+        let ev3: Vec<String> = kv_events().0.into_iter().skip(mark).collect();
+        let after = e.session.tokens();
+        let shared = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "parent next: held {} before, {shared} survive, {} after ({} generated): {ev3:#?}",
+            before.len(),
+            after.len(),
+            st.generated
+        );
+        assert!(e.fanout.is_none(), "a plain turn ends the fan-out");
+        assert!(
+            shared * 10 >= parent_held * 9,
+            "the parent's next turn reuses its KV: {shared} of {parent_held} tokens kept"
+        );
     }
 }

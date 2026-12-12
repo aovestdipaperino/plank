@@ -280,18 +280,53 @@ mod metal {
 
     /// `Graph::forward_slots_greedy` against the same slots stepped one at a
     /// time: every row's logits and argmax, over several steps fed the
-    /// reference argmax, for 1, 2 and 3 slots at different depths.
+    /// reference argmax, for 1 to 16 slots at different depths (the row
+    /// kernels switch paths past 2 and past 8 rows), unsteered and steered.
     #[test]
+    #[expect(clippy::cast_precision_loss, reason = "small synthetic values")]
     fn metal_batched_slot_step_matches_lone_slot_steps() {
         use qwen4_engine::metal::qwen4::graph::Out;
+        use qwen4_engine::qwen4::steering::SteeringConfig;
         let Some((c, m, w)) = bundle() else { return };
         #[expect(non_snake_case, reason = "reads as the constant it stands for")]
         let N_VOCAB = m.config().n_vocab;
-        let suffixes: [&[u32]; 3] = [&SUFFIX_A, &SUFFIX_B, &SUFFIX_A[..2]];
-        for n in 1..=3 {
+        let n_trunk = m.config().n_trunk();
+        let n_embd = m.config().n_embd;
+        // A unit direction per layer, deterministic.
+        let mut dirs = vec![0.0f32; n_trunk * n_embd];
+        for (i, d) in dirs.iter_mut().enumerate() {
+            *d = (((i * 2_654_435_761) % 1000) as f32 / 500.0 - 1.0) / (n_embd as f32).sqrt();
+        }
+        let steer = SteeringConfig::from_dirs(
+            Arc::from(dirs),
+            n_trunk,
+            n_embd,
+            "0123456789ab".to_owned(),
+            0.0,
+            4.0,
+        )
+        .expect("steering");
+        // Suffixes of different lengths, so the slots sit at different depths.
+        let suffix = |i: usize| -> Vec<u32> {
+            (0..=(i % 5))
+                .map(|k| 2_000 + 97 * u32::try_from(i * 7 + k).expect("small"))
+                .collect()
+        };
+        for (n, steered) in [
+            (1, false),
+            (2, false),
+            (3, false),
+            (4, false),
+            (9, false),
+            (16, false),
+            (3, true),
+        ] {
             let mut parent =
                 Graph::new(Arc::clone(&c), Arc::clone(&w), Arc::clone(&m), CFG.ctx, 16)
                     .expect("Graph::new");
+            if steered {
+                parent.set_steering(Some(&steer)).expect("steer");
+            }
             parent.forward(&PREFIX, Out::None).expect("prefix");
             let fork = |suffix: &[u32]| {
                 let mut g = parent.fork_slot(64, 16).expect("fork_slot");
@@ -299,8 +334,8 @@ mod metal {
                 g.forward(suffix, Out::Last(&mut row)).expect("suffix");
                 (g, argmax(&row))
             };
-            let mut lone: Vec<(Graph, u32)> = suffixes[..n].iter().map(|s| fork(s)).collect();
-            let mut batched: Vec<Graph> = suffixes[..n].iter().map(|s| fork(s).0).collect();
+            let mut lone: Vec<(Graph, u32)> = (0..n).map(|i| fork(&suffix(i))).collect();
+            let mut batched: Vec<Graph> = (0..n).map(|i| fork(&suffix(i)).0).collect();
             let mut driver = parent.fanout_driver(n).expect("driver");
             for step in 0..STEPS {
                 let toks: Vec<u32> = lone.iter().map(|(_, t)| *t).collect();
@@ -315,14 +350,11 @@ mod metal {
                     .forward_slots_greedy(&mut refs, &toks, Some(&mut got))
                     .expect("batched step");
                 for i in 0..n {
-                    let label = format!("n={n} step={step} row={i}");
+                    let label = format!("n={n} steered={steered} step={step} row={i}");
                     let rw = &want[i * N_VOCAB..(i + 1) * N_VOCAB];
-                    close(&label, &got[i * N_VOCAB..(i + 1) * N_VOCAB], rw);
-                    assert_eq!(
-                        ids[i],
-                        argmax(&got[i * N_VOCAB..(i + 1) * N_VOCAB]),
-                        "{label}: GPU argmax"
-                    );
+                    let rg = &got[i * N_VOCAB..(i + 1) * N_VOCAB];
+                    close(&label, rg, rw);
+                    assert_eq!(ids[i], argmax(rg), "{label}: GPU argmax");
                     lone[i].1 = argmax(rw);
                 }
                 for (b, (l, _)) in batched.iter().zip(&lone) {
@@ -330,6 +362,58 @@ mod metal {
                 }
             }
         }
+    }
+
+    /// Steering reaches the slots: a steered parent's slot decodes what a
+    /// steered lone graph decodes, not what an unsteered one does.
+    #[test]
+    fn metal_steering_is_carried_into_slots_and_the_driver() {
+        use qwen4_engine::metal::qwen4::graph::Out;
+        use qwen4_engine::qwen4::steering::SteeringConfig;
+        let Some((c, m, w)) = bundle() else { return };
+        let n_trunk = m.config().n_trunk();
+        let n_embd = m.config().n_embd;
+        let dirs: Vec<f32> = (0..n_trunk * n_embd)
+            .map(|i| if i % n_embd == 0 { 1.0 } else { 0.0 })
+            .collect();
+        let steer = SteeringConfig::from_dirs(
+            Arc::from(dirs),
+            n_trunk,
+            n_embd,
+            "aaaaaaaaaaaa".to_owned(),
+            0.0,
+            8.0,
+        )
+        .expect("steering");
+        let n_vocab = m.config().n_vocab;
+        let last = |g: &mut Graph, t: u32| {
+            let mut row = vec![0.0f32; n_vocab];
+            g.forward(&[t], Out::Last(&mut row)).expect("step");
+            row
+        };
+        let mut plain =
+            Graph::new(Arc::clone(&c), Arc::clone(&w), Arc::clone(&m), CFG.ctx, 16).expect("g");
+        let mut steered =
+            Graph::new(Arc::clone(&c), Arc::clone(&w), Arc::clone(&m), CFG.ctx, 16).expect("g");
+        steered.set_steering(Some(&steer)).expect("steer");
+        plain.forward(&PREFIX, Out::None).expect("prefix");
+        steered.forward(&PREFIX, Out::None).expect("prefix");
+        let mut slot = steered.fork_slot(64, 16).expect("fork");
+        let want = last(&mut steered, 7);
+        let differs = last(&mut plain, 7);
+        let got = last(&mut slot, 7);
+        assert!(
+            want.iter()
+                .zip(&differs)
+                .any(|(a, b)| a.to_bits() != b.to_bits()),
+            "the steering must change the logits for this check to mean anything"
+        );
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "a forked slot carries the parent's steering"
+        );
     }
 
     #[test]

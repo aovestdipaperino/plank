@@ -306,6 +306,37 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
     fn retain_slots(&mut self, _order: &[usize]) -> Result<(), EngineError> {
         Err(EngineError::unsupported())
     }
+
+    /// Bytes one fan-out slot costs beyond its copy of the KV rows: its
+    /// recurrent state and working buffers. Counted against the fan-out
+    /// memory budget ([`FANOUT_RAM_DIVISOR`]).
+    fn slot_overhead_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// A fan-out's slots may hold at most this fraction of the machine's RAM
+/// (`1 / FANOUT_RAM_DIVISOR`): each slot copies the forked KV rows, so a wide
+/// fan-out at depth is the one thing here whose memory grows with a setting
+/// (`agents.maxParallel`). A fan-out past it is refused, and the sub-agents
+/// run one at a time instead.
+pub const FANOUT_RAM_DIVISOR: usize = 4;
+
+/// What `n` slots forked at `depth` and growing to `depth + suffix` cost.
+#[must_use]
+pub fn fanout_bytes(
+    n: usize,
+    depth: usize,
+    suffix: usize,
+    kv_per_token: usize,
+    overhead: usize,
+) -> usize {
+    n.saturating_mul(
+        depth
+            .saturating_add(suffix)
+            .saturating_mul(kv_per_token)
+            .saturating_add(overhead),
+    )
 }
 
 impl<M> NativeSession for Session<M>
@@ -1712,8 +1743,15 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
             // Sync the parent session's KV to the shared prefix [0..common)
             let shared = &full_prompts[0][..common];
+            let held = self.session.tokens().len();
             let reused = common_prefix(self.session.tokens(), shared);
             let kept = self.session.truncate(reused);
+            kv_debug(|| {
+                format!(
+                    "{} fanout fork {n} at {common}: session held {held}, reused {reused}, kept {kept}",
+                    F::LABEL
+                )
+            });
             if kept < common {
                 let mut pref_cb = |ev| on_event(0, ev);
                 match self.prefill(kept, &shared[kept..], interrupt, &mut pref_cb) {
@@ -1728,6 +1766,25 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                 .map(|v| v.len() - common)
                 .max()
                 .unwrap_or(1);
+            // Refused, not failed: `None` sends the block back to serial
+            // sub-agents, which share the one live session.
+            let need = fanout_bytes(
+                n,
+                common,
+                max_suf_len,
+                F::kv_bytes_per_token(&self.model),
+                self.session.slot_overhead_bytes(),
+            );
+            let budget = physical_memory() / FANOUT_RAM_DIVISOR;
+            if need > budget {
+                kv_debug(|| {
+                    format!(
+                        "{} fanout of {n} at depth {common} needs {need} bytes, over {budget}: serial",
+                        F::LABEL
+                    )
+                });
+                return None;
+            }
             let suffix_cap = if persist {
                 // Slots that persist hold every later round too: give them the
                 // whole window (their caches commit only as written).
@@ -1746,8 +1803,9 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             };
 
             if let Err(e) = self.session.fork_slots(n, suffix_cap) {
+                kv_debug(|| format!("{} fanout fork of {n} failed: {e}: serial", F::LABEL));
                 self.session.drop_slots();
-                return Some(failed_all(&e));
+                return None;
             }
             for s in 0..n {
                 if interrupt() {
@@ -1998,6 +2056,8 @@ mod tests {
         /// `(slot, length)`, in order.
         forks: Vec<usize>,
         slot_prefills: Vec<(usize, usize)>,
+        /// What one slot claims to cost beyond its KV copy.
+        slot_overhead: usize,
     }
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2117,6 +2177,9 @@ mod tests {
         }
         fn slots_persist(&self) -> bool {
             self.fanout == FakeFanout::Persist
+        }
+        fn slot_overhead_bytes(&self) -> usize {
+            self.slot_overhead
         }
         fn slot_truncate(&mut self, slot: usize, n: usize) -> Result<usize, EngineError> {
             let st = &mut self.slots[slot];
@@ -2940,5 +3003,38 @@ mod tests {
         ];
         batch(&mut e, &other, &["a", "b"]);
         assert_eq!(e.session.forks, [2, 2]);
+    }
+
+    /// A fan-out whose slots would not fit the memory budget is declined
+    /// (`None`, so the caller runs the sub-agents serially) before any fork.
+    #[test]
+    fn a_fanout_over_the_memory_budget_is_declined_before_forking() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Persist;
+        e.session.slot_overhead = physical_memory() / FANOUT_RAM_DIVISOR / 2 + 1;
+        let (r1, _) = fanout_rounds();
+        let refs: Vec<&str> = r1.iter().map(String::as_str).collect();
+        let opts = GenerationOptions::default();
+        assert!(
+            e.generate_batch(&refs, &opts, &|| false, &mut |_, _| {})
+                .is_none()
+        );
+        assert!(e.session.forks.is_empty() && e.fanout.is_none());
+        // Half that fits.
+        e.session.slot_overhead /= 2;
+        assert!(
+            e.generate_batch(&refs, &opts, &|| false, &mut |_, _| {})
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn fanout_bytes_counts_every_slots_rows_and_overhead() {
+        assert_eq!(fanout_bytes(3, 100, 20, 10, 7), 3 * (120 * 10 + 7));
+        assert_eq!(
+            fanout_bytes(usize::MAX, 1, 1, 1, 1),
+            usize::MAX,
+            "saturates"
+        );
     }
 }
