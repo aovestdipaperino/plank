@@ -7,7 +7,8 @@
 //! the slots' steps are interleaved, and the parent session must come out of
 //! a fan-out untouched.
 //!
-//! Needs a Qwen4 GGUF (`QWEN4_GGUF`, else the default Q4K path); skipped
+//! Needs a Qwen4 GGUF (`QWEN4_ANY_GGUF`, any Qwen4 file, else `QWEN4_GGUF`
+//! or the default Q4K path); skipped
 //! without one. Run the Metal half with `--test-threads=1`.
 
 mod qwen4_common;
@@ -40,8 +41,15 @@ fn never() -> bool {
 fn model() -> Option<Arc<Model>> {
     static M: OnceLock<Option<Arc<Model>>> = OnceLock::new();
     M.get_or_init(|| {
-        let Some(p) = q4k_path() else {
-            eprintln!("skipping fan-out tests: no Qwen4 GGUF (set QWEN4_GGUF)");
+        // These tests compare slots with each other, not with recorded
+        // values, so any Qwen4 file will do: `QWEN4_ANY_GGUF` names one
+        // without making the fixture tests, which read `QWEN4_GGUF`, run on
+        // a checkpoint they were not recorded from.
+        let Some(p) = std::env::var_os("QWEN4_ANY_GGUF")
+            .map(std::path::PathBuf::from)
+            .or_else(q4k_path)
+        else {
+            eprintln!("skipping fan-out tests: no Qwen4 GGUF (set QWEN4_ANY_GGUF)");
             return None;
         };
         Some(Arc::new(Model::open(&p).expect("open Qwen4 model")))

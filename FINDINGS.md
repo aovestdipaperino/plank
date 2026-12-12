@@ -5238,7 +5238,13 @@ named definition, so the common case never reached it on any engine.
   the decoder applies resumes between steps and blocks only when every live
   slot is out on a tool. Before this, every slot waited while one ran a
   build: in the 8-language run, about 480 s of decode in 679 s of wall time.
-  A GPU-yield cycle cannot run inside a fan-out (the stand-in holds no GPU).
+  A sub-agent's command that asks for the GPU still gets it: the dispatcher
+  counts the held engine as yieldable (`Agent::fanout_engine_could_yield`),
+  `Agent::reclaim_fanout_engine` has the decoder end its fan-out and send
+  the engine back, the usual cycle runs, and a new fan-out picks up every
+  sub-agent still owed a reply (`Agent::decode_streamed_epoch`), a reply
+  that was mid-decode starting over, so nothing partial reaches a
+  transcript. Its slots are re-forked from the reopened parent.
 - **The model invents agent names** (`csharp-sudoku`). The serial path runs
   an unknown name as the general-purpose sub-agent with a note; the batched
   path now does the same instead of refusing the whole block.

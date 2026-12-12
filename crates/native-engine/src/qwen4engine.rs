@@ -1594,13 +1594,15 @@ mod tests {
     /// rounds of two sub-agents, and the parent's next turn. Checks what the
     /// fake session cannot: that the parent's tokens survive the fork, that
     /// round two resumes the slots instead of re-forking, and that the
-    /// parent's next turn reuses its own KV. Skipped without `QWEN4_GGUF`.
+    /// parent's next turn reuses its own KV. Skipped without `QWEN4_ANY_GGUF`
+    /// (any Qwen4 file) or `QWEN4_GGUF`.
     #[test]
     #[expect(clippy::too_many_lines, reason = "one life cycle, read top to bottom")]
     fn a_real_fanout_resumes_its_slots_and_keeps_the_parent() {
         use engine_api::engine::{Engine as _, EngineEvent, GenerationOptions, Prompt, kv_events};
-        let Ok(path) = std::env::var("QWEN4_GGUF") else {
-            eprintln!("skipped: QWEN4_GGUF unset");
+        let Ok(path) = std::env::var("QWEN4_ANY_GGUF").or_else(|_| std::env::var("QWEN4_GGUF"))
+        else {
+            eprintln!("skipped: QWEN4_ANY_GGUF and QWEN4_GGUF unset");
             return;
         };
         let mut e =

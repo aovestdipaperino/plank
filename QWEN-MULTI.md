@@ -64,6 +64,20 @@ its own GPU state (a *slot*), then decode all slots in one pass.
    attention core reads and writes the driver's rows directly
    (`attn::core_io`).
 
+10. **GPU yield inside a fan-out.** A sub-agent's command that asks for the
+    GPU (exit 75 and the marker, or `suspend_model`) used to find only the
+    stand-in engine and run without a cycle. Now the decoder hands the
+    engine back, ending its fan-out; the cycle unloads, re-runs and
+    reopens; and a new fan-out resumes every sub-agent still owed a reply.
+    A reply that was mid-decode starts over rather than being committed
+    half-finished.
+11. **Fixture tests on the wrong file.** `the_q4k_file_binds` and the
+    `*_matches_the_c` tests failed only because the fan-out tests had been
+    run with `QWEN4_GGUF` pointing at LeanQwen, while every parity test in
+    the crate reads that variable as the recorded Q4K checkpoint. The
+    fan-out tests compare slots with each other and take any Qwen4 file,
+    so they now read `QWEN4_ANY_GGUF` first.
+
 ## Measurements
 
 Model LeanQwen Q4_K_M on an M5 Max. The benchmark prompt: sudoku generators
@@ -130,10 +144,12 @@ its length instead of 89%, and the time with nothing decoding fell from
 - MoE is the largest share of a batched step and is bound by reading
   expert weights; a different model or quantization would change it, not a
   kernel tweak.
-- A sub-agent decoding alone leaves the GPU idle while it runs its tools;
-  nothing in the fan-out can overlap that.
-- A GPU-yield cycle cannot run inside a fan-out (the stand-in engine holds
-  no GPU).
+- A sub-agent decoding alone leaves the GPU idle while it runs its tools.
+  This is not fixable inside the fan-out: its next prompt is the tool's
+  output, so there is nothing to decode until the tool ends, exactly as for
+  a serial sub-agent.
+- Replies that were mid-decode when a sub-agent's tool takes the GPU for a
+  yield start over afterwards (see below).
 
 ## Knobs
 

@@ -1619,6 +1619,38 @@ struct BatchedSlot {
 
 /// What every round of a batched fan-out reads and never changes, captured
 /// once up front.
+/// Opens each `live` slot's debug-mirror reply inside `<think>` when a
+/// fan-out begins: every slot on the `first` one; after a GPU yield only those
+/// whose reply starts over (they were `decoding`), the rest having had theirs
+/// opened when their next prompt was rendered.
+fn open_epoch_mirrors(
+    mirror_ids: &[crate::debugmirror::MirrorId],
+    live: &[usize],
+    decoding: &[bool],
+    first: bool,
+) {
+    for &i in live {
+        if !first && decoding[i] {
+            crate::debugmirror::push_to(
+                mirror_ids[i],
+                "\n[the reply starts over after a GPU yield]\n",
+            );
+        }
+        if first || decoding[i] {
+            crate::debugmirror::push_to(mirror_ids[i], "<think>");
+        }
+    }
+}
+
+/// What a streamed fan-out keeps across the fan-outs a GPU yield splits it
+/// into, per slot: the prompt it decodes next (`None` once done), its reply
+/// count, and whether it is decoding now.
+struct Epoch<'a> {
+    prompts: &'a mut [Option<String>],
+    replies: &'a mut [usize],
+    decoding: &'a mut [bool],
+}
+
 /// What every message of a streamed fan-out needs to know about it.
 struct Streamed<'a> {
     mirror_ids: &'a [crate::debugmirror::MirrorId],
@@ -1632,6 +1664,19 @@ enum ToDecoder {
     Resume(usize, String),
     /// Every sub-agent is done: hand the engine back.
     Stop,
+    /// A sub-agent's tool needs the GPU unloaded: end the fan-out now and
+    /// send the engine back on [`FanoutHold::engine_back`].
+    Release,
+}
+
+/// How the agent takes the engine back from a streamed fan-out's decoder
+/// thread ([`Agent::reclaim_fanout_engine`]).
+struct FanoutHold {
+    to_decoder: std::sync::mpsc::Sender<ToDecoder>,
+    engine_back: std::sync::mpsc::Receiver<Box<dyn Engine>>,
+    /// Whether the engine could be unloaded for a GPU yield, as asked of it
+    /// before it moved (its stand-in answers no).
+    releasable: bool,
 }
 
 /// What the decoder thread sends back.
@@ -1646,45 +1691,65 @@ enum FromDecoder {
 
 /// The decoder thread of a streamed fan-out: steps the engine's batch while
 /// any slot decodes, applies resumes between steps, and waits for one when
-/// every live slot is out running its tools. Returns the engine at
-/// [`ToDecoder::Stop`] (or when the agent's side hangs up).
+/// every live slot is out running its tools. `live[k]` is the agent's slot
+/// index of the fan-out's slot `k`; every index sent or received is the
+/// agent's. Returns the engine at [`ToDecoder::Stop`] (or when the agent's
+/// side hangs up), and `None` after a [`ToDecoder::Release`], which sends it
+/// back on `back` instead.
 fn decode_fanout(
     mut engine: Box<dyn Engine>,
-    slots: usize,
+    live: &[usize],
     rx: &std::sync::mpsc::Receiver<ToDecoder>,
     tx: &std::sync::mpsc::Sender<FromDecoder>,
+    back: &std::sync::mpsc::Sender<Box<dyn Engine>>,
     on_event: &mut dyn FnMut(usize, EngineEvent),
-) -> Box<dyn Engine> {
+) -> Option<Box<dyn Engine>> {
     use std::sync::mpsc::TryRecvError;
-    let mut decoding = slots;
+    let release = |mut engine: Box<dyn Engine>| {
+        engine.fanout_end();
+        let _ = back.send(engine);
+        None
+    };
+    let mut decoding = live.len();
+    let mut on_local = |k: usize, ev: EngineEvent| on_event(live[k], ev);
     loop {
         loop {
             let msg = if decoding == 0 {
                 match rx.recv() {
                     Ok(msg) => msg,
-                    Err(_) => return engine,
+                    Err(_) => return Some(engine),
                 }
             } else {
                 match rx.try_recv() {
                     Ok(msg) => msg,
                     Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return engine,
+                    Err(TryRecvError::Disconnected) => return Some(engine),
                 }
             };
             match msg {
-                ToDecoder::Stop => return engine,
-                ToDecoder::Resume(i, prompt) => match engine.fanout_resume(i, &prompt) {
-                    Ok(()) => decoding += 1,
-                    Err(e) => {
-                        let _ = tx.send(FromDecoder::ResumeFailed(i, e));
+                ToDecoder::Stop => return Some(engine),
+                ToDecoder::Release => return release(engine),
+                ToDecoder::Resume(i, prompt) => {
+                    let Some(k) = live.iter().position(|&g| g == i) else {
+                        continue;
+                    };
+                    match engine.fanout_resume(k, &prompt) {
+                        Ok(()) => decoding += 1,
+                        Err(e) => {
+                            let _ = tx.send(FromDecoder::ResumeFailed(i, e));
+                        }
                     }
-                },
+                }
             }
         }
-        match engine.fanout_step(&crate::interrupt::pending, on_event) {
+        match engine.fanout_step(&crate::interrupt::pending, &mut on_local) {
             Ok(finished) => {
                 decoding = decoding.saturating_sub(finished.len());
                 if !finished.is_empty() {
+                    let finished = finished
+                        .into_iter()
+                        .map(|(k, result)| (live[k], result))
+                        .collect();
                     let _ = tx.send(FromDecoder::Finished(finished));
                 }
             }
@@ -1692,11 +1757,13 @@ fn decode_fanout(
                 let _ = tx.send(FromDecoder::Failed(e));
                 // Nothing more to step; wait for the agent to let go.
                 while let Ok(msg) = rx.recv() {
-                    if matches!(msg, ToDecoder::Stop) {
-                        break;
+                    match msg {
+                        ToDecoder::Stop => break,
+                        ToDecoder::Release => return release(engine),
+                        ToDecoder::Resume(..) => {}
                     }
                 }
-                return engine;
+                return Some(engine);
             }
         }
     }
@@ -3227,6 +3294,9 @@ struct Agent<'a> {
     /// The GPU-yield cycle's reopen factory and any reopen still owed
     /// (`gpuyield`).
     gpu_yield: GpuYield,
+    /// Set while a streamed fan-out's decoder thread owns the engine: how to
+    /// take it back when a sub-agent's tool needs the GPU unloaded.
+    fanout_hold: Option<FanoutHold>,
     /// The direction a `/steer` switched to on the live engine, which `cfg`
     /// (fixed at launch) no longer names. A GPU-yield reopen comes back on
     /// the launch direction and re-applies this one.
@@ -5055,6 +5125,12 @@ impl Agent<'_> {
         if let Some(refusal) = crate::tools::bash::git_guard_refusal(&mut self.tool_ctx, command) {
             return refusal;
         }
+        if self.fanout_engine_could_yield()
+            && !crate::tools::bash::backgrounds_itself(command)
+            && self.gpu_yield.cycles_this_turn() < GPU_YIELD_CYCLES_PER_TURN
+        {
+            self.reclaim_fanout_engine();
+        }
         let slot = match self.gpu_slot() {
             None => Err(SUSPEND_IGNORED_NO_MODEL.to_owned()),
             Some(_) if crate::tools::bash::backgrounds_itself(command) => {
@@ -5107,6 +5183,11 @@ impl Agent<'_> {
         // the `!o.interrupted` guard in `run_bang`.
         if call.name != "bash" || !exit.needs_gpu || crate::interrupt::pending() {
             return first;
+        }
+        if self.fanout_engine_could_yield()
+            && self.gpu_yield.cycles_this_turn() < GPU_YIELD_CYCLES_PER_TURN
+        {
+            self.reclaim_fanout_engine();
         }
         let Some(slot) = self.gpu_slot() else {
             return first;
@@ -5181,9 +5262,10 @@ impl Agent<'_> {
         second
     }
 
-    /// Whether a `bash` result could start the GPU-yield cycle right now.
+    /// Whether a `bash` result could start the GPU-yield cycle right now,
+    /// counting an engine a streamed fan-out would hand back for it.
     fn gpu_yield_armed(&self) -> bool {
-        self.gpu_slot().is_some()
+        self.gpu_slot().is_some() || self.fanout_engine_could_yield()
     }
 
     /// The slot whose engine would free the GPU if dropped, when the cycle is
@@ -5763,17 +5845,24 @@ impl Agent<'_> {
         max_rounds: usize,
     ) -> bool {
         let n = slots.len();
-        let prompts: Vec<String> = slots
+        // The prompt each slot decodes next: kept until its reply ends, so a
+        // fan-out restarted after a GPU yield can decode it again.
+        let mut prompts: Vec<Option<String>> = slots
             .iter()
-            .map(|slot| render_transcript(&recovery_session(&slot.session), &env.system))
+            .map(|slot| {
+                Some(render_transcript(
+                    &recovery_session(&slot.session),
+                    &env.system,
+                ))
+            })
             .collect();
-        let prompt_refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
         let mirror_ids: Vec<crate::debugmirror::MirrorId> =
             slots.iter().map(|s| s.mirror.id()).collect();
         let opens_think = !env.think_off() && !env.wants_structured;
-        let mut live = env.status_tx.as_ref().map(|_| {
+        let mut live_status = env.status_tx.as_ref().map(|_| {
             LiveStatus::new(
-                self.engine.count_tokens(prompt_refs[0]),
+                self.engine
+                    .count_tokens(prompts[0].as_deref().unwrap_or_default()),
                 env.fanout_start,
                 self.engine.ctx_size(),
                 self.power_percent,
@@ -5782,67 +5871,151 @@ impl Agent<'_> {
                 self.tool_ctx.bash.running_count(),
             )
         });
-        let mut on_event = |bi: usize, ev: EngineEvent| {
+        let mut on_event = |i: usize, ev: EngineEvent| {
             if let EngineEvent::Text(t) = &ev
                 && !t.is_empty()
-                && let Some(&mid) = mirror_ids.get(bi)
+                && let Some(&mid) = mirror_ids.get(i)
             {
                 crate::debugmirror::push_to(mid, t);
             }
-            if let (Some(live), Some(tx)) = (live.as_mut(), env.status_tx.as_ref())
+            if let (Some(live), Some(tx)) = (live_status.as_mut(), env.status_tx.as_ref())
                 && let Some(status) = live.on_event(&ev, false, false, false)
             {
                 let _ = tx.send(UiEvent::Status(status));
             }
         };
+        let mut replies = vec![0usize; n];
+        let mut decoding = vec![false; n];
+        let mut first = true;
+        loop {
+            for (i, slot) in slots.iter().enumerate() {
+                if slot.done {
+                    prompts[i] = None;
+                }
+            }
+            let live: Vec<usize> = (0..n).filter(|&i| prompts[i].is_some()).collect();
+            if live.is_empty() {
+                break;
+            }
+            match self.begin_streamed_epoch(env, &live, &prompts, &mut on_event) {
+                Ok(()) => {}
+                Err(None) if first => return false,
+                Err(failure) => {
+                    let failure = failure.unwrap_or_else(|| {
+                        "the sub-agents could not resume after the GPU yield".to_owned()
+                    });
+                    for &i in &live {
+                        slots[i].error = Some(failure.clone());
+                        slots[i].done = true;
+                    }
+                    break;
+                }
+            }
+            if opens_think {
+                open_epoch_mirrors(&mirror_ids, &live, &decoding, first);
+            }
+            first = false;
+            for &i in &live {
+                decoding[i] = true;
+            }
+            let streamed = Streamed {
+                mirror_ids: &mirror_ids,
+                opens_think,
+                max_rounds,
+            };
+            let mut epoch = Epoch {
+                prompts: &mut prompts,
+                replies: &mut replies,
+                decoding: &mut decoding,
+            };
+            if !self.decode_streamed_epoch(env, slots, &live, &streamed, &mut epoch, &mut on_event)
+            {
+                break;
+            }
+        }
+        for &mid in &mirror_ids {
+            crate::debugmirror::flush_to(mid);
+        }
+        true
+    }
+
+    /// Begins a fan-out over the `live` slots' prompts. `Err(None)` when the
+    /// engine declines it, `Err(Some(reason))` when it fails.
+    fn begin_streamed_epoch(
+        &mut self,
+        env: &BatchedEnv,
+        live: &[usize],
+        prompts: &[Option<String>],
+        on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Result<(), Option<String>> {
+        let prompt_refs: Vec<&str> = live
+            .iter()
+            .map(|&i| prompts[i].as_deref().unwrap_or_default())
+            .collect();
         let local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
         let begun = self.engine.fanout_begin(
             &prompt_refs,
             &env.opts,
             &crate::interrupt::pending,
-            &mut on_event,
+            &mut |k, ev| on_event(live[k], ev),
         );
         drop(local_pass);
         match begun {
-            None => return false,
-            Some(Err(e)) => {
-                for slot in slots.iter_mut() {
-                    slot.error = Some(e.to_string());
-                    slot.done = true;
-                }
-                return true;
-            }
-            Some(Ok(())) => {}
+            None => Err(None),
+            Some(Err(e)) => Err(Some(e.to_string())),
+            Some(Ok(())) => Ok(()),
         }
-        if opens_think {
-            for &mid in &mirror_ids {
-                crate::debugmirror::push_to(mid, "<think>");
-            }
-        }
-        // The engine decodes on its own thread while this one runs the
-        // finished sub-agents' tools, which need the whole agent: a sub-agent
-        // waiting on a build no longer holds the others' decoding up. The
-        // engine's place is held by a stand-in that answers its identity and
-        // refuses to generate.
+    }
+
+    /// One fan-out over the `live` slots, begun by the caller: the engine
+    /// decodes on its own thread while this one runs the finished
+    /// sub-agents' tools, which need the whole agent, so a sub-agent waiting
+    /// on a build no longer holds the others' decoding up. The engine's
+    /// place is held by a stand-in that answers its identity and refuses to
+    /// generate. `true` when a sub-agent's tool took the engine back for a
+    /// GPU yield ([`Agent::reclaim_fanout_engine`]): the caller begins a new
+    /// fan-out over the slots still owed a reply.
+    fn decode_streamed_epoch(
+        &mut self,
+        env: &BatchedEnv,
+        slots: &mut [BatchedSlot],
+        live: &[usize],
+        streamed: &Streamed<'_>,
+        epoch: &mut Epoch<'_>,
+        on_event: &mut (dyn FnMut(usize, EngineEvent) + Send),
+    ) -> bool {
         let stand_in = Box::new(FanoutBusyEngine::standing_in_for(&*self.engine));
+        let releasable = self.engine.can_release_gpu();
         let engine = std::mem::replace(&mut self.engine, stand_in);
         let (to_decoder, decoder_rx) = std::sync::mpsc::channel::<ToDecoder>();
         let (decoder_tx, from_decoder) = std::sync::mpsc::channel::<FromDecoder>();
+        let (back_tx, engine_back) = std::sync::mpsc::channel::<Box<dyn Engine>>();
+        self.fanout_hold = Some(FanoutHold {
+            to_decoder: to_decoder.clone(),
+            engine_back,
+            releasable,
+        });
         let local_pass = engine.is_local().then(crate::status::LocalPass::begin);
-        let mut replies = vec![0usize; n];
-        let engine = std::thread::scope(|scope| {
-            let decoder = scope
-                .spawn(move || decode_fanout(engine, n, &decoder_rx, &decoder_tx, &mut on_event));
+        let returned = std::thread::scope(|scope| {
+            let decoder = scope.spawn(move || {
+                decode_fanout(engine, live, &decoder_rx, &decoder_tx, &back_tx, on_event)
+            });
             while !slots.iter().all(|s| s.done) {
+                // After a release the decoder is gone: the messages it sent
+                // before are still read, then the channel closes.
                 let Ok(msg) = from_decoder.recv() else { break };
-                let streamed = Streamed {
-                    mirror_ids: &mirror_ids,
-                    opens_think,
-                    max_rounds,
-                };
-                for (i, prompt) in self.on_decoder_message(env, slots, &mut replies, &streamed, msg)
+                if let FromDecoder::Finished(finished) = &msg {
+                    for (i, _) in finished {
+                        epoch.decoding[*i] = false;
+                    }
+                }
+                for (i, prompt) in self.on_decoder_message(env, slots, epoch.replies, streamed, msg)
                 {
-                    let _ = to_decoder.send(ToDecoder::Resume(i, prompt));
+                    if self.fanout_hold.is_some() {
+                        let _ = to_decoder.send(ToDecoder::Resume(i, prompt.clone()));
+                        epoch.decoding[i] = true;
+                    }
+                    epoch.prompts[i] = Some(prompt);
                 }
             }
             let _ = to_decoder.send(ToDecoder::Stop);
@@ -5850,13 +6023,39 @@ impl Agent<'_> {
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
-        self.engine = engine;
         drop(local_pass);
-        self.engine.fanout_end();
-        for &mid in &mirror_ids {
-            crate::debugmirror::flush_to(mid);
+        self.fanout_hold = None;
+        match returned {
+            Some(mut engine) => {
+                engine.fanout_end();
+                self.engine = engine;
+                false
+            }
+            None => true,
         }
-        true
+    }
+
+    /// Takes the engine back from a streamed fan-out's decoder thread, which
+    /// ends its fan-out first, so a GPU-yield cycle can unload it. The
+    /// fan-out then restarts over the sub-agents still owed a reply
+    /// ([`Agent::decode_streamed_epoch`]).
+    fn reclaim_fanout_engine(&mut self) {
+        let Some(hold) = self.fanout_hold.take() else {
+            return;
+        };
+        if hold.to_decoder.send(ToDecoder::Release).is_ok()
+            && let Ok(engine) = hold.engine_back.recv()
+        {
+            crate::engine::kv_debug(|| "gpu yield: fan-out engine reclaimed".to_owned());
+            self.engine = engine;
+        }
+    }
+
+    /// Whether a streamed fan-out holds an engine a GPU-yield cycle could
+    /// unload, once [`Agent::reclaim_fanout_engine`] takes it back.
+    fn fanout_engine_could_yield(&self) -> bool {
+        self.fanout_hold.as_ref().is_some_and(|h| h.releasable)
+            && self.gpu_yield.is_armed_and_loaded()
     }
 
     /// Handles one message from a streamed fan-out's decoder: marks failed
@@ -24609,6 +24808,7 @@ fn new_agent(
         warm_note: None,
         parked_engines: Vec::new(),
         gpu_yield: GpuYield::new(reopen),
+        fanout_hold: None,
         steer_switch: None,
     };
     // Speculation may have fallen away since the flags were parsed, and the 0
@@ -28823,6 +29023,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -35983,6 +36184,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -36121,6 +36323,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -36251,6 +36454,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -37844,6 +38048,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -38098,6 +38303,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -38218,6 +38424,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -38327,6 +38534,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -38629,6 +38837,7 @@ mod tests {
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -40457,10 +40666,30 @@ mod tests {
     struct StepEngine {
         log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         slots: Vec<(usize, String)>,
+        /// Alpha's command, when not the half-second sleep.
+        alpha_command: Option<String>,
+        /// Beta's steps, when not six.
+        beta_steps: usize,
+        /// What [`Engine::can_release_gpu`] answers.
+        releasable: bool,
     }
 
     impl StepEngine {
-        fn reply_for(prompt: &str) -> (usize, String) {
+        fn reply_for(&self, prompt: &str) -> (usize, String) {
+            if let Some(command) = &self.alpha_command
+                && prompt.contains("task alpha")
+                && !prompt.contains("<tool_result>")
+            {
+                return (
+                    2,
+                    format!(
+                        "<tool_call>\n<function=bash>\n<parameter=command>\n{command}\n</parameter>\n</function>\n</tool_call>"
+                    ),
+                );
+            }
+            if !prompt.contains("task alpha") && self.beta_steps > 0 {
+                return (self.beta_steps, "report beta\n".to_owned());
+            }
             if prompt.contains("task alpha") {
                 if prompt.contains("<tool_result>") {
                     (2, "report alpha\n".to_owned())
@@ -40487,6 +40716,9 @@ mod tests {
         fn supports_batch_fanout(&self) -> bool {
             true
         }
+        fn can_release_gpu(&self) -> bool {
+            self.releasable
+        }
         fn generate(
             &mut self,
             _prompt: crate::engine::Prompt<'_>,
@@ -40505,7 +40737,7 @@ mod tests {
             _interrupt: &dyn Fn() -> bool,
             _on_event: &mut dyn FnMut(usize, EngineEvent),
         ) -> Option<Result<(), EngineError>> {
-            self.slots = prompts.iter().map(|p| Self::reply_for(p)).collect();
+            self.slots = prompts.iter().map(|p| self.reply_for(p)).collect();
             self.log
                 .lock()
                 .unwrap()
@@ -40533,7 +40765,7 @@ mod tests {
         }
         fn fanout_resume(&mut self, slot: usize, prompt: &str) -> Result<(), EngineError> {
             self.log.lock().unwrap().push(format!("resume {slot}"));
-            self.slots[slot] = Self::reply_for(prompt);
+            self.slots[slot] = self.reply_for(prompt);
             Ok(())
         }
         fn fanout_end(&mut self) {
@@ -40569,6 +40801,73 @@ mod tests {
             ],
             "beta's reply ended while alpha's tool ran"
         );
+    }
+
+    /// A sub-agent's command that asks for the GPU during a fan-out gets it:
+    /// the decoder hands the engine back (ending its fan-out), the cycle
+    /// unloads it, re-runs the command and reopens, and a new fan-out picks
+    /// up both sub-agents, beta's interrupted reply starting over.
+    #[test]
+    fn a_gpu_request_inside_a_fanout_reclaims_the_engine_and_resumes() {
+        let _interrupt_guard = crate::interrupt::test_guard();
+        let dir = gpu_dir("fanout");
+        let counter = dir.join("runs");
+        let cfg = test_cfg();
+        let engine = StepEngine {
+            alpha_command: Some(gpu_command(&counter, false)),
+            beta_steps: 60,
+            releasable: true,
+            ..StepEngine::default()
+        };
+        let log = std::sync::Arc::clone(&engine.log);
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        let (l, c) = (std::sync::Arc::clone(&log), counter.clone());
+        let reopen_log = std::sync::Arc::clone(&log);
+        arm_gpu_yield(
+            &mut agent,
+            &dir,
+            Box::new(move || {
+                reopen_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("reopen(runs={})", runs(&c)));
+                Ok(Box::new(StepEngine {
+                    log: std::sync::Arc::clone(&l),
+                    beta_steps: 60,
+                    releasable: true,
+                    ..StepEngine::default()
+                }) as Box<dyn Engine>)
+            }),
+        );
+        let calls = vec![
+            agent_call("task alpha", None),
+            agent_call("task beta", None),
+        ];
+        let results = agent.run_agent_fanout(&calls).expect("batched");
+        assert!(results[0].1.contains("report alpha"), "{:?}", results[0]);
+        assert!(results[1].1.contains("report beta"), "{:?}", results[1]);
+        assert_eq!(runs(&counter), 2, "the command ran again after the reopen");
+        assert_eq!(
+            logged(&log),
+            [
+                "begin 2",
+                "finish 0",
+                "end",
+                "reopen(runs=2)",
+                "begin 2",
+                "finish 0",
+                "finish 1",
+                "end"
+            ],
+            "release, cycle, then one fan-out over both sub-agents"
+        );
+        assert!(
+            agent.engine.can_release_gpu(),
+            "the reopened engine is back"
+        );
+        assert!(agent.fanout_hold.is_none());
+        drop(agent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `agents.maxParallel` caps how many slots decode together: a wider block
@@ -41652,6 +41951,7 @@ or the user's next message aborts before its first token"
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
@@ -43283,6 +43583,7 @@ or the user's next message aborts before its first token"
             local_alt_warmed: false,
             parked_engines: Vec::new(),
             gpu_yield: GpuYield::default(),
+            fanout_hold: None,
             steer_switch: None,
             warm_note: None,
         };
