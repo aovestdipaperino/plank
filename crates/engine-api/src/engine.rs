@@ -1019,6 +1019,10 @@ impl std::fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+/// A fan-out slot whose reply ended in an [`Engine::fanout_step`]: its index,
+/// its reply text and the reply's stats.
+pub type FinishedSlot = (usize, (String, GenerationStats));
+
 /// Narrow inference surface the agent runs against.
 ///
 /// The transcript is plain text with the chat template already applied by the
@@ -1286,6 +1290,52 @@ pub trait Engine: Debug + Send {
     ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
         None
     }
+
+    /// Starts a fan-out the caller drives step by step: like
+    /// [`generate_batch`](Self::generate_batch), but nothing is decoded yet.
+    /// The caller then calls [`fanout_step`](Self::fanout_step) until every
+    /// slot is finished, giving a finished slot its next prompt with
+    /// [`fanout_resume`](Self::fanout_resume) while the others keep
+    /// decoding, and ends with [`fanout_end`](Self::fanout_end). `None` when
+    /// this engine cannot (the caller falls back to `generate_batch`
+    /// rounds); `Some(Err)` when it could but failed before decoding.
+    fn fanout_begin(
+        &mut self,
+        _prompts: &[&str],
+        _opts: &GenerationOptions,
+        _interrupt: &dyn Fn() -> bool,
+        _on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Result<(), EngineError>> {
+        None
+    }
+
+    /// One decode step of the running fan-out. Returns the slots whose reply
+    /// ended during it, each with its text and stats, once per reply. An
+    /// interrupt finishes every live slot, marked interrupted.
+    ///
+    /// # Errors
+    /// No running fan-out, or a failed step (the fan-out is then over).
+    fn fanout_step(
+        &mut self,
+        _interrupt: &dyn Fn() -> bool,
+        _on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Result<Vec<FinishedSlot>, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Gives a finished slot its next prompt, which must extend the slot's
+    /// previous prompt and reply the way a transcript does; only what it
+    /// adds is prefilled.
+    ///
+    /// # Errors
+    /// No running fan-out, a slot that is still decoding, a prompt that left
+    /// the fan-out's shared prefix, or a failed prefill.
+    fn fanout_resume(&mut self, _slot: usize, _prompt: &str) -> Result<(), EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Ends the running fan-out, if any.
+    fn fanout_end(&mut self) {}
 
     /// Approximate token count of `text` for context accounting.
     fn count_tokens(&self, text: &str) -> i32 {

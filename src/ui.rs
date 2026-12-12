@@ -1590,6 +1590,16 @@ struct SubagentDone {
     mirrored: bool,
 }
 
+/// Where a streamed fan-out slot stands when its reply ends: its index, how
+/// many replies it has had (this one included) out of `max_rounds`, and its
+/// debug mirror when replies open inside `<think>`.
+struct StreamedReply {
+    index: usize,
+    replies: usize,
+    max_rounds: usize,
+    mirror: Option<crate::debugmirror::MirrorId>,
+}
+
 /// One sub-agent of a [`Agent::run_batched_fanout`]: its own transcript plus
 /// the bookkeeping the lockstep rounds need.
 struct BatchedSlot {
@@ -5564,8 +5574,12 @@ impl Agent<'_> {
         let parent_sink = self.route_status_to_sub_pane();
         let env = self.batched_env();
         self.tool_ctx.subagent_depth += 1;
+        // Step-driven when the engine offers it, so a sub-agent whose reply
+        // ended runs its tools and decodes on while the others still do;
+        // otherwise lockstep rounds.
+        let streamed = self.run_streamed_fanout(&env, &mut slots, MAX_ROUNDS);
         for round in 0..MAX_ROUNDS {
-            if slots.iter().all(|s| s.done) || crate::interrupt::pending() {
+            if streamed || slots.iter().all(|s| s.done) || crate::interrupt::pending() {
                 break;
             }
             let last_round = round + 1 == MAX_ROUNDS;
@@ -5596,6 +5610,144 @@ impl Agent<'_> {
         self.tool_ctx.status_sink = parent_sink;
 
         Some(self.collect_batched_results(&slots))
+    }
+
+    /// Drives the slots through the engine's step-driven fan-out
+    /// ([`Engine::fanout_begin`]): every live slot decodes in the same batched
+    /// steps, and a slot whose reply ends has its tool calls run and its next
+    /// turn prefilled right away, rejoining the batch while the others keep
+    /// decoding, instead of every slot waiting for the slowest each round.
+    /// Each slot gets at most `max_rounds` replies, the last one under the
+    /// final-round reminder. `false` when the engine has no such fan-out (or
+    /// declined this one), with nothing decoded: the caller runs rounds.
+    fn run_streamed_fanout(
+        &mut self,
+        env: &BatchedEnv,
+        slots: &mut [BatchedSlot],
+        max_rounds: usize,
+    ) -> bool {
+        let n = slots.len();
+        let prompts: Vec<String> = slots
+            .iter()
+            .map(|slot| render_transcript(&recovery_session(&slot.session), &env.system))
+            .collect();
+        let prompt_refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+        let mirror_ids: Vec<crate::debugmirror::MirrorId> =
+            slots.iter().map(|s| s.mirror.id()).collect();
+        let opens_think = !env.think_off() && !env.wants_structured;
+        let mut live = env.status_tx.as_ref().map(|_| {
+            LiveStatus::new(
+                self.engine.count_tokens(prompt_refs[0]),
+                env.fanout_start,
+                self.engine.ctx_size(),
+                self.power_percent,
+                self.think,
+                self.engine.model_name(),
+                self.tool_ctx.bash.running_count(),
+            )
+        });
+        let mut on_event = |bi: usize, ev: EngineEvent| {
+            if let EngineEvent::Text(t) = &ev
+                && !t.is_empty()
+                && let Some(&mid) = mirror_ids.get(bi)
+            {
+                crate::debugmirror::push_to(mid, t);
+            }
+            if let (Some(live), Some(tx)) = (live.as_mut(), env.status_tx.as_ref())
+                && let Some(status) = live.on_event(&ev, false, false, false)
+            {
+                let _ = tx.send(UiEvent::Status(status));
+            }
+        };
+        let local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
+        let begun = self.engine.fanout_begin(
+            &prompt_refs,
+            &env.opts,
+            &crate::interrupt::pending,
+            &mut on_event,
+        );
+        drop(local_pass);
+        match begun {
+            None => return false,
+            Some(Err(e)) => {
+                for slot in slots.iter_mut() {
+                    slot.error = Some(e.to_string());
+                    slot.done = true;
+                }
+                return true;
+            }
+            Some(Ok(())) => {}
+        }
+        if opens_think {
+            for &mid in &mirror_ids {
+                crate::debugmirror::push_to(mid, "<think>");
+            }
+        }
+        let mut replies = vec![0usize; n];
+        while !slots.iter().all(|s| s.done) {
+            let local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
+            let stepped = self
+                .engine
+                .fanout_step(&crate::interrupt::pending, &mut on_event);
+            drop(local_pass);
+            let finished = match stepped {
+                Ok(finished) => finished,
+                Err(e) => {
+                    for slot in slots.iter_mut().filter(|s| !s.done) {
+                        slot.error = Some(e.to_string());
+                        slot.done = true;
+                    }
+                    break;
+                }
+            };
+            for (i, result) in finished {
+                crate::debugmirror::flush_to(mirror_ids[i]);
+                replies[i] += 1;
+                let reply = StreamedReply {
+                    index: i,
+                    replies: replies[i],
+                    max_rounds,
+                    mirror: opens_think.then_some(mirror_ids[i]),
+                };
+                self.after_streamed_reply(env, &mut slots[i..=i], &reply, result);
+            }
+        }
+        self.engine.fanout_end();
+        for &mid in &mirror_ids {
+            crate::debugmirror::flush_to(mid);
+        }
+        true
+    }
+
+    /// Folds a streamed slot's finished reply into its transcript and, unless
+    /// that ended it, runs its tool calls and gives the engine its next
+    /// prompt. `slot` is the one-slot slice of that sub-agent.
+    fn after_streamed_reply(
+        &mut self,
+        env: &BatchedEnv,
+        slot: &mut [BatchedSlot],
+        reply: &StreamedReply,
+        result: (String, crate::engine::GenerationStats),
+    ) {
+        let last = reply.replies >= reply.max_rounds;
+        self.absorb_batched_result(env, &mut slot[0], Ok(result), last);
+        if slot[0].done {
+            return;
+        }
+        self.dispatch_batched_tool_calls(slot);
+        let slot = &mut slot[0];
+        if reply.replies + 1 == reply.max_rounds && !slot.force_final {
+            slot.session
+                .push(Message::user(crate::agents::final_round_reminder()));
+        }
+        let prompt = render_transcript(&recovery_session(&slot.session), &env.system);
+        if let Some(mid) = reply.mirror {
+            crate::debugmirror::push_to(mid, "<think>");
+        }
+        if let Err(e) = self.engine.fanout_resume(reply.index, &prompt) {
+            slot.error = Some(e.to_string());
+            slot.done = true;
+        }
     }
 
     /// Routes tool status notices into the sub-agent pane instead of the main
@@ -40113,6 +40265,126 @@ mod tests {
                 "slot forked from the parent: {p}"
             );
         }
+    }
+
+    /// A local engine with the step-driven fan-out: each slot's reply takes
+    /// a scripted number of steps, and every finish and resume is logged.
+    /// Alpha first lists the directory (a tool call) and reports after the
+    /// result; beta takes three times as long and reports at once.
+    #[derive(Debug, Default)]
+    struct StepEngine {
+        log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        slots: Vec<(usize, String)>,
+    }
+
+    impl StepEngine {
+        fn reply_for(prompt: &str) -> (usize, String) {
+            if prompt.contains("task alpha") {
+                if prompt.contains("<tool_result>") {
+                    (2, "report alpha\n".to_owned())
+                } else {
+                    (
+                        2,
+                        "<tool_call>\n<function=list>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>"
+                            .to_owned(),
+                    )
+                }
+            } else {
+                (6, "report beta\n".to_owned())
+            }
+        }
+    }
+
+    impl Engine for StepEngine {
+        fn ctx_size(&self) -> i32 {
+            100_000
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("serial\n".to_string()));
+            Ok(GenerationStats::default())
+        }
+        fn fanout_begin(
+            &mut self,
+            prompts: &[&str],
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Result<(), EngineError>> {
+            self.slots = prompts.iter().map(|p| Self::reply_for(p)).collect();
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("begin {}", prompts.len()));
+            Some(Ok(()))
+        }
+        fn fanout_step(
+            &mut self,
+            _interrupt: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Result<Vec<crate::engine::FinishedSlot>, EngineError> {
+            let mut finished = Vec::new();
+            for (i, (left, reply)) in self.slots.iter_mut().enumerate() {
+                if *left == 0 {
+                    continue;
+                }
+                *left -= 1;
+                if *left == 0 {
+                    self.log.lock().unwrap().push(format!("finish {i}"));
+                    finished.push((i, (reply.clone(), GenerationStats::default())));
+                }
+            }
+            Ok(finished)
+        }
+        fn fanout_resume(&mut self, slot: usize, prompt: &str) -> Result<(), EngineError> {
+            self.log.lock().unwrap().push(format!("resume {slot}"));
+            self.slots[slot] = Self::reply_for(prompt);
+            Ok(())
+        }
+        fn fanout_end(&mut self) {
+            self.log.lock().unwrap().push("end".to_owned());
+        }
+    }
+
+    /// On an engine with the step-driven fan-out, a sub-agent whose reply
+    /// ended runs its tool call and decodes its next turn while the other is
+    /// still on its first: no round waits for the slowest.
+    #[test]
+    fn a_finished_sub_agent_runs_its_tools_and_resumes_while_another_decodes() {
+        let dir = scratch_dir("fanout-streamed");
+        let cfg = test_cfg();
+        let engine = StepEngine::default();
+        let log = std::sync::Arc::clone(&engine.log);
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        let before = agent.session.transcript.len();
+        let calls = vec![
+            agent_call("task alpha", None),
+            agent_call("task beta", None),
+        ];
+        let results = agent.run_agent_fanout(&calls).expect("batched");
+        assert!(results[0].1.contains("report alpha"), "{:?}", results[0]);
+        assert!(results[1].1.contains("report beta"), "{:?}", results[1]);
+        assert_eq!(agent.session.transcript.len(), before, "parent untouched");
+        let log = log.lock().unwrap().clone();
+        assert_eq!(
+            log,
+            [
+                "begin 2", "finish 0", "resume 0", "finish 0", "finish 1", "end"
+            ],
+            "alpha ran its tool and finished before beta's first reply ended"
+        );
     }
 
     /// `agents.maxParallel` caps how many slots decode together: a wider block
