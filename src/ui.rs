@@ -40668,6 +40668,8 @@ mod tests {
         slots: Vec<(usize, String)>,
         /// Alpha's command, when not the half-second sleep.
         alpha_command: Option<String>,
+        /// Whether alpha's command asks for `suspend_model`.
+        alpha_suspends: bool,
         /// Beta's steps, when not six.
         beta_steps: usize,
         /// What [`Engine::can_release_gpu`] answers.
@@ -40680,10 +40682,15 @@ mod tests {
                 && prompt.contains("task alpha")
                 && !prompt.contains("<tool_result>")
             {
+                let suspend = if self.alpha_suspends {
+                    "<parameter=suspend_model>\ntrue\n</parameter>\n"
+                } else {
+                    ""
+                };
                 return (
                     2,
                     format!(
-                        "<tool_call>\n<function=bash>\n<parameter=command>\n{command}\n</parameter>\n</function>\n</tool_call>"
+                        "<tool_call>\n<function=bash>\n<parameter=command>\n{command}\n</parameter>\n{suspend}</function>\n</tool_call>"
                     ),
                 );
             }
@@ -40809,12 +40816,29 @@ mod tests {
     /// up both sub-agents, beta's interrupted reply starting over.
     #[test]
     fn a_gpu_request_inside_a_fanout_reclaims_the_engine_and_resumes() {
+        gpu_yield_inside_a_fanout(false);
+    }
+
+    /// The same with `suspend_model`: no failed first run, the command runs
+    /// once, while the model is unloaded.
+    #[test]
+    fn a_suspend_model_call_inside_a_fanout_reclaims_the_engine_and_resumes() {
+        gpu_yield_inside_a_fanout(true);
+    }
+
+    fn gpu_yield_inside_a_fanout(suspend: bool) {
         let _interrupt_guard = crate::interrupt::test_guard();
-        let dir = gpu_dir("fanout");
+        let dir = gpu_dir(if suspend { "fanout-suspend" } else { "fanout" });
         let counter = dir.join("runs");
         let cfg = test_cfg();
+        let command = if suspend {
+            format!("echo run >> '{}'", counter.display())
+        } else {
+            gpu_command(&counter, false)
+        };
         let engine = StepEngine {
-            alpha_command: Some(gpu_command(&counter, false)),
+            alpha_command: Some(command),
+            alpha_suspends: suspend,
             beta_steps: 60,
             releasable: true,
             ..StepEngine::default()
@@ -40846,14 +40870,16 @@ mod tests {
         let results = agent.run_agent_fanout(&calls).expect("batched");
         assert!(results[0].1.contains("report alpha"), "{:?}", results[0]);
         assert!(results[1].1.contains("report beta"), "{:?}", results[1]);
-        assert_eq!(runs(&counter), 2, "the command ran again after the reopen");
+        let want_runs = if suspend { 1 } else { 2 };
+        assert_eq!(runs(&counter), want_runs, "the command's runs");
+        let reopened = format!("reopen(runs={want_runs})");
         assert_eq!(
             logged(&log),
             [
                 "begin 2",
                 "finish 0",
                 "end",
-                "reopen(runs=2)",
+                reopened.as_str(),
                 "begin 2",
                 "finish 0",
                 "finish 1",

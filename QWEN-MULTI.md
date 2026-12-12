@@ -158,3 +158,5 @@ its length instead of 89%, and the time with nothing decoding fell from
 - `PLANK_QWEN4_FANOUT_MTP=0`: no speculation on the last slot.
 - `agents.maxParallel`: how many slots decode together.
 - `PLANK_KV_DEBUG=<file>`: the fan-out and decode throughput lines.
+- `QWEN4_ANY_GGUF`: the Qwen4 file the fan-out tests run on (any file;
+  `QWEN4_GGUF` stays the recorded Q4K checkpoint the parity tests need).

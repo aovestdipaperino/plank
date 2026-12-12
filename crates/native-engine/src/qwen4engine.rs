@@ -1732,4 +1732,103 @@ mod tests {
             "the parent's next turn reuses its KV: {shared} of {parent_held} tokens kept"
         );
     }
+
+    /// What a GPU yield inside a streamed fan-out does to the real engine:
+    /// a fan-out aborted with both slots mid-reply, the parent's KV saved,
+    /// the engine dropped and reopened with that KV restored, then a new
+    /// fan-out over one unchanged prompt and one a tool result extended.
+    /// The snapshot must restore, the second fan-out must begin (a decline
+    /// there fails every sub-agent), its fork must keep the parent's
+    /// tokens, and both replies must finish. Skipped without
+    /// `QWEN4_ANY_GGUF` or `QWEN4_GGUF`.
+    #[test]
+    fn a_real_fanout_survives_a_gpu_yield_mid_reply() {
+        use engine_api::engine::{Engine as _, EngineEvent, GenerationOptions, Prompt, kv_events};
+        let Ok(path) = std::env::var("QWEN4_ANY_GGUF").or_else(|_| std::env::var("QWEN4_GGUF"))
+        else {
+            eprintln!("skipped: QWEN4_ANY_GGUF and QWEN4_GGUF unset");
+            return;
+        };
+        let open =
+            || Qwen4Engine::open_with_steering(Path::new(&path), 8192, None, None).expect("open");
+        let opts = GenerationOptions {
+            n_predict: 40,
+            temperature: 0.0,
+            mtp: true,
+            ..GenerationOptions::default()
+        };
+        let mut e = open();
+        let parent = "[system]\nYou are a terse coding assistant.\n[user]\nPlan two small tasks, then say done.\n";
+        let mut reply = String::new();
+        e.generate(
+            Prompt::Flat(parent),
+            &opts,
+            &|| false,
+            &|| true,
+            &mut |ev| {
+                if let EngineEvent::Text(t) = ev {
+                    reply.push_str(&t);
+                }
+            },
+        )
+        .expect("parent turn");
+        let parent_held = e.session.tokens().len();
+        let after_reply = format!("{parent}[assistant]\n{reply}\n");
+        let prompts: Vec<String> = ["A: list the files", "B: count the lines"]
+            .iter()
+            .map(|t| format!("{after_reply}[user]\nSub-task {t}. Answer in one sentence.\n"))
+            .collect();
+        let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+        e.fanout_begin(&refs, &opts, &|| false, &mut |_, _| {})
+            .expect("offered")
+            .expect("begun");
+        for _ in 0..3 {
+            let finished = e.fanout_step(&|| false, &mut |_, _| {}).expect("step");
+            assert!(finished.is_empty(), "both slots are still mid-reply");
+        }
+        e.fanout_end();
+        let kv = e
+            .get_kv()
+            .expect("the parent's KV after the aborted fan-out");
+        drop(e);
+
+        let mut e = open();
+        e.set_kv(&kv)
+            .expect("the snapshot restores on the reopened engine");
+        let resumed = [
+            prompts[0].clone(),
+            format!(
+                "{}[assistant]\nI will list them.\n[user]\nTool result: a.rs b.rs\n",
+                prompts[1]
+            ),
+        ];
+        let refs: Vec<&str> = resumed.iter().map(String::as_str).collect();
+        let mark = kv_events().0.len();
+        e.fanout_begin(&refs, &opts, &|| false, &mut |_, _| {})
+            .expect("the reopened engine offers the fan-out")
+            .expect("begun");
+        let fork = kv_events()
+            .0
+            .into_iter()
+            .skip(mark)
+            .find(|l| l.contains("fanout fork"))
+            .expect("forked");
+        let kept: usize = fork.rsplit("kept ").next().unwrap().trim().parse().unwrap();
+        assert!(
+            kept * 10 >= parent_held * 9,
+            "the fork reuses the restored parent (kept {kept} of {parent_held}): {fork}"
+        );
+        let mut done = [false; 2];
+        for _ in 0..200 {
+            for (i, (text, _)) in e.fanout_step(&|| false, &mut |_, _| {}).expect("step") {
+                assert!(!text.is_empty(), "slot {i} replied");
+                done[i] = true;
+            }
+            if done.iter().all(|&d| d) {
+                break;
+            }
+        }
+        e.fanout_end();
+        assert_eq!(done, [true, true], "both replies finish");
+    }
 }
