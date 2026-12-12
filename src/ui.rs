@@ -711,6 +711,16 @@ fn memory_interrupt_outcome() -> &'static str {
     }
 }
 
+/// The scrollback line for a pass cut short after `took`, e.g. `memory
+/// interrupted after 12s; the notes will be retried at the next idle moment`.
+fn memory_interrupt_notice(took: &str) -> String {
+    let outcome = memory_interrupt_outcome();
+    match outcome.split_once("; ") {
+        Some((what, then)) => format!("memory {what} after {took}; {then}"),
+        None => format!("memory {outcome} after {took}"),
+    }
+}
+
 struct NullSink;
 
 impl RenderSink for NullSink {
@@ -9369,6 +9379,7 @@ impl Agent<'_> {
             self.usage.total.add(u);
             self.usage.turns += 1;
         }
+        self.publish_exit_snapshot();
 
         // Inside a sub-agent, credit the run's roster row too. The serial path
         // has exactly one run open, so the row needs no naming.
@@ -13187,6 +13198,40 @@ the original is frozen and listed in /tree"
     /// At session end, saves the transcript and prints where it landed and how
     /// to resume it. A session with no activity this run (nothing pushed since
     /// it was started or loaded) is silently skipped.
+    /// Publishes what a force quit needs to leave like a normal exit: the
+    /// session as it stands and the stats table. Called before a turn or a
+    /// quiet pass hands the agent to the worker and after every pass, so the
+    /// copy is at most one pass old. A sidechain's transcript is not the
+    /// session's, so inside one only the stats are refreshed.
+    fn publish_exit_snapshot(&self) {
+        let Ok(mut slot) = EXIT_SNAPSHOT.lock() else {
+            return;
+        };
+        let mut snap = self.exit_snapshot();
+        if self.in_sidechain() {
+            snap.session = slot.take().and_then(|old| old.session);
+        }
+        *slot = Some(snap);
+    }
+
+    /// The agent's half of [`Self::publish_exit_snapshot`]: the session to
+    /// save (stamped as [`Self::save_session`] stamps it, `None` when clean
+    /// or inside a sidechain) and the stats table.
+    fn exit_snapshot(&self) -> ExitSnapshot {
+        let session = (!self.in_sidechain() && self.session.dirty).then(|| {
+            let mut s = self.session.clone();
+            s.cwd = self.tool_ctx.cwd.to_string_lossy().into_owned();
+            s.render = Some(crate::session::RenderState::active());
+            s
+        });
+        ExitSnapshot {
+            session,
+            store: self.store.clone(),
+            color: self.color,
+            stats: self.run_stats_lines(),
+        }
+    }
+
     fn report_session_on_exit(&mut self) {
         let Some((id, path)) = self.save_for_exit() else {
             return;
@@ -13211,9 +13256,22 @@ the original is frozen and listed in /tree"
     /// session save, so it reports even when the final session was empty
     /// (e.g. after `/clear`).
     fn report_run_stats(&self) {
+        let lines = self.run_stats_lines();
+        if lines.is_empty() {
+            return;
+        }
+        println!();
+        for line in lines {
+            println!("{line}");
+        }
+    }
+
+    /// The lines of [`Self::report_run_stats`]'s table, empty when nothing was
+    /// generated. Shared with the force-quit snapshot ([`ExitSnapshot`]).
+    fn run_stats_lines(&self) -> Vec<String> {
         let s = &self.stats;
         if s.input_tokens == 0 && s.output_tokens == 0 {
-            return;
+            return Vec::new();
         }
         let rows: Vec<StatsSection> = s
             .by_engine
@@ -13235,8 +13293,7 @@ the original is frozen and listed in /tree"
             })
             .collect();
         let elapsed = fmt_duration(self.session_start.elapsed());
-        println!();
-        for line in render_run_stats(
+        render_run_stats(
             &elapsed,
             &rows,
             StatsTotals {
@@ -13247,9 +13304,7 @@ the original is frozen and listed in /tree"
                 loops: s.loops,
             },
             self.color,
-        ) {
-            println!("{line}");
-        }
+        )
     }
 
     /// Writes a `/repro` diagnostic dump — the exact rendered engine input
@@ -18050,6 +18105,7 @@ impl Agent<'_> {
         let cols = terminal.size().map_or(80, |s| usize::from(s.width));
         shared.enter_quiet_pass(self.idle_status_text(cols));
         let live = LiveCommands::capture(self);
+        self.publish_exit_snapshot();
         // Served, never `None`: a lend made during the pass is then answered
         // or released by construction rather than by no tool asking.
         let frame_bridge = self.tool_ctx.frame_bridge.clone();
@@ -18191,6 +18247,7 @@ impl Agent<'_> {
             // Snapshot the read-only reports so `/context` & co. stay usable
             // while the worker owns the engine for this turn.
             let live = LiveCommands::capture(self);
+            self.publish_exit_snapshot();
             if run_main {
                 // Capture both `run_worker_ui`'s own outer error and the
                 // worker's inner `Result` instead of `?`-propagating either
@@ -19721,19 +19778,17 @@ impl Agent<'_> {
             // A cut-off generation surfaces here as an abort, not through the
             // stats (`finish_quiet_pass`); it is not a fault.
             Err(e) => {
-                let cut = e == QUIET_ABORT_INTERRUPTED;
-                crate::memview::finish(if cut {
-                    memory_interrupt_outcome().to_owned()
+                if e == QUIET_ABORT_INTERRUPTED {
+                    self.memory_pass_interrupted(job, started.elapsed());
                 } else {
-                    format!("failed: {e}")
-                });
-                self.requeue_memory_job(job, cut);
+                    crate::memview::finish(format!("failed: {e}"));
+                    self.requeue_memory_job(job, false);
+                }
                 return false;
             }
         };
         if interrupted || crate::interrupt::pending() {
-            crate::memview::finish(memory_interrupt_outcome());
-            self.requeue_memory_job(job, true);
+            self.memory_pass_interrupted(job, started.elapsed());
             return false;
         }
         let verdicts = if usable {
@@ -20145,6 +20200,19 @@ impl Agent<'_> {
             many => format!("memory completed in {took}: {} update(s)", many.len()),
         };
         self.pending_memory_notice = Some(summary);
+    }
+
+    /// The closing line for a pass the user cut short, so an interrupted pass
+    /// ends with a line in the scrollback as a finished one does
+    /// ([`Self::report_memory_changes`]); without it the footer mark simply
+    /// vanished and only the memory panel said what happened.
+    /// Also closes the memory panel's entry and puts the job back on the
+    /// queue, the same for a pass cut off in its prefill or its generation.
+    fn memory_pass_interrupted(&mut self, job: crate::memextract::MemoryJob, elapsed: Duration) {
+        crate::memview::finish(memory_interrupt_outcome());
+        let took = crate::status::format_elapsed(elapsed.as_secs_f64());
+        self.pending_memory_notice = Some(memory_interrupt_notice(&took));
+        self.requeue_memory_job(job, true);
     }
 
     /// Starts a turn driven by finished background jobs rather than a user
@@ -20707,6 +20775,7 @@ impl Agent<'_> {
         let shared = TurnShared::default();
         shared.push_btw(question.to_owned());
         let live = LiveCommands::capture(self);
+        self.publish_exit_snapshot();
         // Served, never `None`: a lend made during the pass is then answered
         // or released by construction rather than by no tool asking.
         let frame_bridge = self.tool_ctx.frame_bridge.clone();
@@ -23081,6 +23150,56 @@ fn quit_while_warming() {
     std::process::exit(130);
 }
 
+/// What [`force_quit`] can still save and report. The worker owns the agent
+/// while a turn runs and cannot be stopped, so the agent publishes this copy
+/// as it goes ([`Agent::publish_exit_snapshot`]).
+struct ExitSnapshot {
+    /// The session to save, `None` when nothing changed since the last save.
+    session: Option<crate::session::Session>,
+    store: SessionStore,
+    color: bool,
+    /// The rendered stats table, empty when nothing was generated.
+    stats: Vec<String>,
+}
+
+static EXIT_SNAPSHOT: Mutex<Option<ExitSnapshot>> = Mutex::new(None);
+
+/// Saves the published session and prints the stats table, as a normal exit
+/// does. Only the transcript is written: the KV belongs to the engine the
+/// stuck worker holds, so a resume prefills the conversation again.
+fn report_force_quit_snapshot() {
+    let Some(snap) = EXIT_SNAPSHOT.lock().ok().and_then(|mut s| s.take()) else {
+        return;
+    };
+    let (bold, dim, reset) = if snap.color {
+        ("\x1b[1m", "\x1b[38;5;238m", ANSI_RESET)
+    } else {
+        ("", "", "")
+    };
+    if let Some(mut session) = snap.session {
+        match snap.store.save(&mut session) {
+            Ok(id) => {
+                let path = snap
+                    .store
+                    .find(&id)
+                    .map_or_else(|_| snap.store.dir().join(format!("{id}.kv")), |(_, p)| p);
+                println!();
+                println!("{bold}Session saved{reset} {dim}{}{reset}", path.display());
+                let short = crate::session::display_id(&id);
+                let command = resume_command(crate::profile::active_name(), short);
+                println!("Resume it later with:  {bold}{command}{reset}");
+            }
+            Err(e) => eprintln!("plank: the session could not be saved: {e}"),
+        }
+    }
+    if !snap.stats.is_empty() {
+        println!();
+        for line in snap.stats {
+            println!("{line}");
+        }
+    }
+}
+
 /// Last resort when the worker will not stop: restore the terminal and leave.
 ///
 /// This exits the *process*, not the turn. The worker runs on a scoped thread
@@ -23104,7 +23223,8 @@ fn force_quit(stuck_at: &str) -> ! {
     // explicitly or not at all — and this is the exit where a console left
     // hanging mid-stream most needs to be told what happened.
     crate::debugmirror::disconnect(crate::debugmirror::REASON_FORCE_QUIT);
-    eprintln!("plank: force quit — the turn was abandoned and not saved.");
+    eprintln!("plank: force quit — the step in flight was abandoned.");
+    report_force_quit_snapshot();
     std::process::exit(130);
 }
 
@@ -23856,6 +23976,27 @@ fn busy_ui_loop(
                             // thread holding `&mut Agent`, so the scope cannot
                             // be left while it runs and there is no safe way to
                             // abandon it.
+                            //
+                            // A quiet background pass (the memory pass) is
+                            // not a turn the user asked for, so its escalation
+                            // quits *gracefully* first, as Ctrl-D does: the
+                            // pass stops at its next poll and plank leaves
+                            // through the normal exit, which saves the session
+                            // and prints the token table that a force quit's
+                            // `process::exit` skips. Only a further press,
+                            // once that request has itself gone unanswered
+                            // past the grace period, force-quits.
+                            if interrupt_escalation.is_stuck()
+                                && shared.is_quiet_pass()
+                                && !shared.quiet_quit.load(Ordering::Relaxed)
+                            {
+                                shared.quiet_quit.store(true, Ordering::Relaxed);
+                                raise_worker_interrupt(shared);
+                                interrupt_escalation = InterruptEscalation::Pending {
+                                    since: Instant::now(),
+                                };
+                                continue;
+                            }
                             if interrupt_escalation.is_stuck() {
                                 force_quit(&force_quit_site(&status_line, interrupt_escalation));
                             }
@@ -27202,6 +27343,36 @@ mod tests {
                 args: Vec::new(),
             })
             .collect()
+    }
+
+    #[test]
+    fn a_force_quit_snapshot_saves_a_resumable_session() {
+        let dir = scratch_dir("force-quit-snapshot");
+        let cfg = test_cfg();
+        let mut agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
+        // Nothing happened yet: nothing to save, and no table.
+        let snap = agent.exit_snapshot();
+        assert!(snap.session.is_none());
+        assert!(snap.stats.is_empty());
+
+        agent.session.push(Message::user("hello there"));
+        agent.stats.add("Test (local)", 100, 20, 5);
+        let snap = agent.exit_snapshot();
+        assert!(!snap.stats.is_empty(), "the stats table is in the snapshot");
+        let mut session = snap.session.expect("a used session is in the snapshot");
+        let id = snap.store.save(&mut session).expect("saves");
+        // Resumable through the store, as `plank /resume <id>` finds it.
+        assert!(agent.store.find(&id).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_interrupted_memory_pass_leaves_a_scrollback_line() {
+        // Ctrl+B is not held in a test, so this is the plain interrupt text.
+        assert_eq!(
+            memory_interrupt_notice("12s"),
+            "memory interrupted after 12s; the notes will be retried at the next idle moment"
+        );
     }
 
     #[test]
