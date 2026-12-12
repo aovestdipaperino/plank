@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use super::gdn;
-use super::graph::{Graph, Out};
+use super::graph::{Graph, MAX_FANOUT_ROWS, Out};
 use super::mtp::MtpOut;
 use super::{LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_VOCAB};
 use crate::metal::Buffer;
@@ -61,10 +61,24 @@ struct MetalPendingVerify {
     cached_topk: Option<[Vec<(u32, f32)>; 2]>,
 }
 
+/// Whether fan-out slots step together in one batched pass
+/// ([`Graph::forward_slots_greedy`]); `PLANK_QWEN4_FANOUT_BATCH=0` keeps the
+/// slots stepping one after another, for comparison.
+fn batch_fanout_enabled() -> bool {
+    std::env::var("PLANK_QWEN4_FANOUT_BATCH").map_or(true, |v| v != "0")
+}
+
+/// Most tokens one forward call of a fan-out slot's graph runs; a longer
+/// slot prefill is chunked. Bounds each slot's [`Scratch`](super::Scratch).
+pub const SLOT_CAP_TOKENS: usize = 512;
+
 /// The Metal backend for M3's [`Session`](crate::qwen4::session::Session).
 #[derive(Debug)]
 pub struct MetalStepper {
     g: Graph,
+    /// The batched fan-out driver ([`Graph::fanout_driver`]) while slots
+    /// forked from this stepper live; `None` otherwise.
+    fanout: Option<Graph>,
     last_r_row: Option<usize>,
     pending_draft: Option<(u32, u32)>,
     active_verify: Option<MetalPendingVerify>,
@@ -76,6 +90,7 @@ impl MetalStepper {
     pub const fn new(g: Graph) -> Self {
         Self {
             g,
+            fanout: None,
             last_r_row: None,
             pending_draft: None,
             active_verify: None,
@@ -162,6 +177,76 @@ impl Stepper for MetalStepper {
         self.g.forward(&[tok], Out::Argmax(&mut next))?;
         self.last_r_row = Some(0);
         Ok(next)
+    }
+
+    /// Forks a slot graph ([`Graph::fork_slot`]) whose per-call token cap is
+    /// the parent's, clamped to [`SLOT_CAP_TOKENS`] so a fan-out of many
+    /// slots does not multiply the parent's prefill scratch.
+    fn fork(&self, cap: usize) -> Result<Self> {
+        let cap_tokens = self.g.cap_tokens().min(SLOT_CAP_TOKENS);
+        Ok(Self::new(self.g.fork_slot(cap, cap_tokens)?))
+    }
+
+    /// Allocates the batched driver unless `PLANK_QWEN4_FANOUT_BATCH=0`,
+    /// which keeps the interleaved per-slot steps.
+    fn begin_fanout(&mut self, n: usize) -> Result<()> {
+        self.fanout = if batch_fanout_enabled() && n <= MAX_FANOUT_ROWS {
+            Some(self.g.fanout_driver(n)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn end_fanout(&mut self) {
+        self.fanout = None;
+    }
+
+    /// One batched pass over every active slot ([`Graph::forward_slots_greedy`])
+    /// when a driver is live, else the slots one after another.
+    fn forward_greedy_slots(
+        &mut self,
+        slots: &mut [Self],
+        active: &[(usize, u32)],
+    ) -> Result<Vec<u32>> {
+        let Some(driver) = self
+            .fanout
+            .as_mut()
+            .filter(|d| active.len() <= d.fanout_driver_rows())
+        else {
+            let mut out = Vec::with_capacity(active.len());
+            for &(sid, tok) in active {
+                let slot = slots
+                    .get_mut(sid)
+                    .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {sid}")))?;
+                out.push(slot.forward_greedy(tok)?);
+            }
+            return Ok(out);
+        };
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Gather the active slots' graphs in `active` order. Indices are
+        // distinct (`Session::step_batch` checks), so each `&mut` is unique.
+        let mut by_index: Vec<Option<&mut Graph>> =
+            slots.iter_mut().map(|s| Some(&mut s.g)).collect();
+        let mut graphs: Vec<&mut Graph> = Vec::with_capacity(active.len());
+        for &(sid, _) in active {
+            let g = by_index
+                .get_mut(sid)
+                .and_then(Option::take)
+                .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {sid}")))?;
+            graphs.push(g);
+        }
+        let toks: Vec<u32> = active.iter().map(|&(_, t)| t).collect();
+        let out = driver.forward_slots_greedy(&mut graphs, &toks, None)?;
+        for &(sid, _) in active {
+            let st = &mut slots[sid];
+            st.last_r_row = None;
+            st.pending_draft = None;
+            st.active_verify = None;
+        }
+        Ok(out)
     }
 
     fn forward_with<R>(&mut self, tok: u32, f: impl FnOnce(&[f32]) -> R) -> Result<R> {

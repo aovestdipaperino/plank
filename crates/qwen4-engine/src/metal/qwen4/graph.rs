@@ -15,8 +15,9 @@ use super::mtp::{self, MAX_MTP_TOKENS, MtpOut, MtpScratch};
 use super::profile::{self, Stage};
 use super::weights::{ResMixer, Weights};
 use super::{
-    HC_DIM, LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_HEADS, N_EMBD, N_HC, N_VOCAB, PLE_CONV,
-    PLE_NGRAM, Scratch, dense, gdn, hc, moe, ple,
+    HC_DIM, IDX_HEAD_DIM, IQ_DIM, KV_DIM, LIN_CONV, LIN_CONV_DIM, LIN_HEAD_DIM, LIN_V_DIM,
+    LIN_V_HEADS, N_EMBD, N_HC, N_VOCAB, PLE_CONV, PLE_NGRAM, Q_DIM, Scratch, dense, gdn, hc, moe,
+    ple, probe,
 };
 use crate::metal::{Args, Batch, Buffer, Context, Grid, View};
 use crate::qwen4::model::{Model, WType};
@@ -25,6 +26,10 @@ use crate::qwen4::ple::{self as cpu_ple, PleHash};
 use crate::qwen4::rope::{Rope, text_pos3};
 use crate::qwen4::steering::{self, SteeringConfig};
 use crate::{Error, Result};
+
+/// Most slots one batched fan-out step decodes ([`Graph::fanout_driver`]):
+/// the driver reads each row's argmax back from `s.topk_out`, 256 `i32`s.
+pub const MAX_FANOUT_ROWS: usize = 64;
 
 /// Default prefill chunk size (`cap_tokens`) for a Qwen4 Metal [`Graph`].
 pub const DEFAULT_PREFILL_CHUNK: usize = 2048;
@@ -265,6 +270,368 @@ impl Graph {
             steer_attn_scale: 0.0,
             steer_ffn_scale: 0.0,
         })
+    }
+
+    /// A new graph on the same weights holding a GPU copy of this graph's
+    /// state at `pos()` (GDN states and conv histories, attention rows
+    /// `0..pos()` with their block keys, PLE history and previous tokens,
+    /// positions, `mrope_delta`, steering), with room for `ctx_cap`
+    /// positions and `cap_tokens` tokens per forward. The copy shares nothing
+    /// mutable with `self`, so the two advance independently: this is one
+    /// sub-agent slot of a batched fan-out. The MTP state is not carried; a
+    /// slot decodes without speculation.
+    ///
+    /// # Errors
+    /// `ctx_cap` below `pos()`, or a Metal allocation failure.
+    pub fn fork_slot(&self, ctx_cap: usize, cap_tokens: usize) -> Result<Self> {
+        let n = self.pos;
+        if ctx_cap < n {
+            return Err(Error::Format(format!(
+                "qwen4 Graph::fork_slot: capacity {ctx_cap} below the {n} tokens held"
+            )));
+        }
+        let mut g = Self::new(
+            Arc::clone(&self.ctx),
+            Arc::clone(&self.w),
+            Arc::clone(&self.m),
+            ctx_cap,
+            cap_tokens,
+        )?;
+        g.rope = self.rope;
+        self.copy_steering_to(&mut g)?;
+        let mut batch = self.ctx.batch()?;
+        for (dst, src) in g.lin_state.iter().zip(&self.lin_state) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                batch.copy(d.all(), s.all())?;
+            }
+        }
+        for (dst, src) in g.lin_hist.iter().zip(&self.lin_hist) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                batch.copy(d.all(), s.all())?;
+            }
+        }
+        for (dst, src) in g.caches.iter().zip(&self.caches) {
+            if let (Some(d), Some(s)) = (dst, src) {
+                s.copy_rows_to(&mut batch, d, n)?;
+            }
+        }
+        batch.copy(g.ple_hist.all(), self.ple_hist.all())?;
+        if n > 0 {
+            batch.copy(g.pos3.view(0, n * 16), self.pos3.view(0, n * 16))?;
+        }
+        batch.finish()?;
+        g.ple_prev.copy_from_slice(&self.ple_prev);
+        g.pos = n;
+        g.mrope_delta = self.mrope_delta;
+        Ok(g)
+    }
+
+    /// Gives `g` this graph's steering direction (a GPU copy), digest and
+    /// scales.
+    fn copy_steering_to(&self, g: &mut Self) -> Result<()> {
+        if let Some(src) = &self.steer_dirs {
+            let dst = g.ctx.buffer_lazy(src.len())?;
+            let mut batch = self.ctx.batch()?;
+            batch.copy(dst.all(), src.all())?;
+            batch.finish()?;
+            g.steer_dirs = Some(dst);
+        } else {
+            g.steer_dirs = None;
+        }
+        g.steer_digest.clone_from(&self.steer_digest);
+        g.steer_attn_scale = self.steer_attn_scale;
+        g.steer_ffn_scale = self.steer_ffn_scale;
+        Ok(())
+    }
+
+    /// The driver of a batched fan-out step ([`Self::forward_slots_greedy`]):
+    /// a graph on the same weights holding no session state of its own (one
+    /// position) whose scratch holds `rows` rows, one per slot, and which
+    /// carries this graph's steering.
+    ///
+    /// # Errors
+    /// `rows` outside `1..=MAX_FANOUT_ROWS`, or a Metal allocation failure.
+    pub fn fanout_driver(&self, rows: usize) -> Result<Self> {
+        if rows == 0 || rows > MAX_FANOUT_ROWS {
+            return Err(Error::Unsupported(format!(
+                "qwen4 fan-out of {rows} slots; at most {MAX_FANOUT_ROWS}"
+            )));
+        }
+        let mut g = Self::new(
+            Arc::clone(&self.ctx),
+            Arc::clone(&self.w),
+            Arc::clone(&self.m),
+            1,
+            rows,
+        )?;
+        g.rope = self.rope;
+        self.copy_steering_to(&mut g)?;
+        Ok(g)
+    }
+
+    /// Rows a [`Self::fanout_driver`] accepts: one `i32` argmax per row in
+    /// `s.topk_out`.
+    #[must_use]
+    pub const fn fanout_driver_rows(&self) -> usize {
+        self.s.cap_tokens
+    }
+
+    /// One batched decode step across fan-out slots: `toks[i]` is fed to
+    /// `slots[i]` at that slot's own position, and the argmax of each row is
+    /// returned in order. `self` is a [`Self::fanout_driver`]; the slots are
+    /// [`Self::fork_slot`] graphs on the same weights.
+    ///
+    /// Everything row-independent runs once over all rows in the driver's
+    /// scratch, so the weights it reads are read once per step rather than
+    /// once per slot: the HC mixes, the PLE key/value projections and gate,
+    /// the GDN `qkv`/`z` projections, norm and output projection, the
+    /// attention input and output projections, the `MoE` and shared expert, and
+    /// the output head. Only what carries per-sequence state runs per slot:
+    /// the PLE conv and the GDN front and scan bound straight to the slot's
+    /// row of the driver's scratch and to the slot's own history and state,
+    /// and the attention core on the slot's own scratch and cache, its row
+    /// copied in and out. One command buffer encodes the whole step.
+    ///
+    /// When `logits` is given it receives every row's `N_VOCAB` logits.
+    ///
+    /// # Errors
+    /// A row count outside `1..=fanout_driver_rows()` or unequal to
+    /// `slots.len()`, a token outside the vocabulary, a full slot, or a Metal
+    /// failure. A slot's state is undefined after a failure.
+    ///
+    /// # Panics
+    /// Never: every per-slot layer buffer exists for that layer's kind.
+    #[allow(clippy::too_many_lines)]
+    pub fn forward_slots_greedy(
+        &mut self,
+        slots: &mut [&mut Self],
+        toks: &[u32],
+        logits: Option<&mut [f32]>,
+    ) -> Result<Vec<u32>> {
+        let b = toks.len();
+        if b == 0 || b > self.s.cap_tokens || slots.len() != b {
+            return Err(Error::Unsupported(format!(
+                "qwen4 forward_slots_greedy: {b} tokens for {} slots on a {}-row driver",
+                slots.len(),
+                self.s.cap_tokens
+            )));
+        }
+        if logits.as_ref().is_some_and(|l| l.len() < b * N_VOCAB) {
+            return Err(Error::Format(
+                "qwen4 forward_slots_greedy: logits slice too short".into(),
+            ));
+        }
+        for (slot, &tok) in slots.iter().zip(toks) {
+            if tok as usize >= N_VOCAB {
+                return Err(Error::Format(format!(
+                    "qwen4 token {tok} is outside the vocabulary ({N_VOCAB})"
+                )));
+            }
+            if slot.pos + 1 > slot.ctx_cap {
+                return Err(Error::Format(format!(
+                    "qwen4 fan-out slot is full ({} of {})",
+                    slot.pos, slot.ctx_cap
+                )));
+            }
+        }
+        let need = b * N_VOCAB * 4;
+        if self.all_logits.as_ref().is_none_or(|buf| buf.len() < need) {
+            self.all_logits = Some(self.ctx.buffer_lazy(need)?);
+        }
+
+        // Host staging: embeddings into the driver's rows; each slot's
+        // position and PLE n-gram rows into the slot itself.
+        let cfg = self.m.config();
+        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
+        let mut r_host = vec![0.0f32; b * HC_DIM];
+        let mut ids = [0u32; 32];
+        debug_assert!(heads <= ids.len());
+        let mut ple_host = vec![0.0f32; b * N_EMBD];
+        for (i, (slot, &tok)) in slots.iter_mut().zip(toks).enumerate() {
+            let base = i * HC_DIM;
+            self.m.embedding(tok, &mut r_host[base..base + N_EMBD])?;
+            for st in 1..cfg.n_hc {
+                r_host.copy_within(base..base + N_EMBD, base + st * N_EMBD);
+            }
+            let p = text_pos3(
+                u32::try_from(slot.pos).map_err(|_| Error::Format("pos fits u32".into()))?,
+            );
+            let row = [
+                p[0].cast_signed(),
+                p[1].cast_signed(),
+                p[2].cast_signed(),
+                0,
+            ];
+            slot.pos3.write_i32(slot.pos * 4, &row);
+            cpu_ple::step_rows(&slot.ple_hash, tok, &mut slot.ple_prev, &mut ids[..heads]);
+            self.m
+                .ngram_rows(&ids[..heads], &mut ple_host[i * N_EMBD..(i + 1) * N_EMBD])?;
+        }
+        self.s.r.write_f32(0, &r_host);
+        self.s.ple_emb.write_f32(0, &ple_host);
+
+        let this: &Self = self;
+        let slots_ro: Vec<&Self> = slots.iter().map(|g| &**g).collect();
+        let mut batch = this.ctx.batch()?;
+        let r = &this.s.r;
+        for (il, layer) in this.w.layers.iter().enumerate() {
+            if let Some(ple_w) = &layer.ple {
+                ple::gate(&mut batch, &this.s, ple_w, r.all(), b)?;
+                for (i, slot) in slots_ro.iter().enumerate() {
+                    ple::conv_row(
+                        &mut batch,
+                        ple_w,
+                        r.f32s(i * HC_DIM, HC_DIM),
+                        this.s.ple_gated.f32s(i * HC_DIM, HC_DIM),
+                        this.s.ple_normed.f32s(i * HC_DIM, HC_DIM),
+                        slot.ple_hist.all(),
+                    )?;
+                }
+            }
+
+            hc::mix(&mut batch, &this.s, &layer.hc_attn, r.all(), b)?;
+
+            match &layer.mixer {
+                ResMixer::Gdn(gw) => {
+                    gdn::project(&mut batch, &this.s, gw, b)?;
+                    for (i, slot) in slots_ro.iter().enumerate() {
+                        let st = slot.lin_state[il].as_ref().expect("GDN state");
+                        let hi = slot.lin_hist[il].as_ref().expect("GDN hist");
+                        gdn::front_scan_row(
+                            &mut batch,
+                            gw,
+                            this.s.qkv.f32s(i * LIN_CONV_DIM, LIN_CONV_DIM),
+                            this.s.mixed.f32s(i * N_EMBD, N_EMBD),
+                            this.s.ga.f32s(i * LIN_V_HEADS, LIN_V_HEADS),
+                            this.s.gb.f32s(i * LIN_V_HEADS, LIN_V_HEADS),
+                            this.s.lin_o.f32s(i * LIN_V_DIM, LIN_V_DIM),
+                            st.all(),
+                            hi.all(),
+                        )?;
+                    }
+                    gdn::out_rows(&mut batch, &this.s, gw, b)?;
+                }
+                ResMixer::Attn(aw) => {
+                    attn::project(&mut batch, &this.s, aw, b)?;
+                    for (i, slot) in slots_ro.iter().enumerate() {
+                        // The core's temporaries are sized by the slot's own
+                        // context, so it runs on the slot's scratch: the
+                        // projected row goes in, the attention output comes
+                        // back.
+                        for (buf_d, buf_s, n) in [
+                            (&slot.s.qg, &this.s.qg, 2 * Q_DIM),
+                            (&slot.s.kp, &this.s.kp, KV_DIM),
+                            (&slot.s.vp, &this.s.vp, KV_DIM),
+                            (&slot.s.iq, &this.s.iq, IQ_DIM),
+                            (&slot.s.ik, &this.s.ik, IDX_HEAD_DIM),
+                        ] {
+                            probe::copy_f32(
+                                &mut batch,
+                                buf_d.f32s(0, n),
+                                buf_s.f32s(i * n, n),
+                                n,
+                                1,
+                            )?;
+                        }
+                        let cache = slot.caches[il].as_ref().expect("attention cache");
+                        attn::core(
+                            &mut batch,
+                            &slot.s,
+                            aw,
+                            cache,
+                            slot.pos3.all(),
+                            &slot.rope,
+                            slot.pos,
+                            1,
+                        )?;
+                        probe::copy_f32(
+                            &mut batch,
+                            this.s.attn_o.f32s(i * Q_DIM, Q_DIM),
+                            slot.s.attn_o.f32s(0, Q_DIM),
+                            Q_DIM,
+                            1,
+                        )?;
+                    }
+                    dense::gemv(
+                        &mut batch,
+                        this.s.blk.all(),
+                        &aw.out,
+                        this.s.attn_o.all(),
+                        b,
+                    )?;
+                }
+            }
+            this.encode_steering_if_active(
+                &mut batch,
+                this.s.blk.all(),
+                il,
+                b,
+                this.steer_attn_scale,
+            )?;
+
+            let (mut r_alt, mut inj_alt) = (false, false);
+            this.encode_hc_ffn(
+                &mut batch,
+                &layer.hc_ffn,
+                b,
+                false,
+                &mut r_alt,
+                &mut inj_alt,
+            )?;
+            debug_assert!(!r_alt, "no ping-pong without decode fusions");
+            let inj = if inj_alt {
+                &this.s.inj_alt
+            } else {
+                &this.s.inj
+            };
+            moe::step_with_r(&mut batch, &this.s, &layer.ffn, r.all(), inj.all(), b)?;
+            this.encode_steering_if_active(
+                &mut batch,
+                r.all(),
+                il,
+                b * N_HC,
+                this.steer_ffn_scale,
+            )?;
+            if il + 1 == 2 {
+                batch.flush()?;
+            }
+        }
+
+        let all = this.all_logits.as_ref().expect("allocated above");
+        hc::mix(&mut batch, &this.s, &this.w.output_hc, r.all(), b)?;
+        dense::gemv(&mut batch, all.all(), &this.w.output, this.s.mixed.all(), b)?;
+        for i in 0..b {
+            moe::argmax_to(
+                &mut batch,
+                &this.s,
+                all.f32s(i * N_VOCAB, N_VOCAB),
+                this.s.topk_out.view(i * 4, 4),
+                N_VOCAB,
+            )?;
+        }
+        batch.finish()?;
+
+        let raw = self.s.topk_out.read_i32(0, b);
+        let mut out = Vec::with_capacity(b);
+        for v in raw {
+            out.push(
+                u32::try_from(v)
+                    .map_err(|_| Error::Format(format!("qwen4 fan-out argmax returned {v}")))?,
+            );
+        }
+        if let Some(dst) = logits {
+            let rows = self
+                .all_logits
+                .as_ref()
+                .expect("allocated")
+                .read_f32(0, b * N_VOCAB);
+            dst[..b * N_VOCAB].copy_from_slice(&rows);
+        }
+        for slot in slots.iter_mut() {
+            slot.pos += 1;
+            slot.snap_valid = false;
+        }
+        Ok(out)
     }
 
     /// Number of tokens currently in the session state.

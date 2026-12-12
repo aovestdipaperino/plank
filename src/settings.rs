@@ -272,9 +272,11 @@ pub struct AgentSettings {
     /// sub-agent — the roster is withheld. `/subagent <name>` is unaffected;
     /// this governs model initiative only.
     pub auto_route: bool,
-    /// Ceiling on concurrent sub-agents in one tool-call block. Only reachable
-    /// for provider-backed definitions; a KV-backed engine reports
-    /// `max_parallel() == 1` and forces serial regardless of this value.
+    /// Ceiling on concurrent sub-agents in one tool-call block: provider-backed
+    /// definitions fan out up to `min(this, engine.max_parallel())`, and a
+    /// local engine with `supports_batch_fanout` decodes up to this many
+    /// slots per batched pass (a wider block runs as consecutive batches).
+    /// `1` keeps every block serial.
     pub max_parallel: usize,
 }
 

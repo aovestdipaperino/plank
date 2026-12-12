@@ -6,7 +6,7 @@
 
 use super::{IDX_HEAD_DIM, KV_DIM};
 use crate::Result;
-use crate::metal::{Buffer, Context};
+use crate::metal::{Batch, Buffer, Context};
 use crate::qwen4::state::KvF16;
 
 /// One attention layer's GPU cache (`layer_k_cache`, `layer_v_cache`,
@@ -81,6 +81,33 @@ impl LayerCache {
             idx_k: self.ik.read_f32(0, n * IDX_HEAD_DIM),
             block_k: le_to_u16s(&self.block_k.read_bytes(0, n_blocks * IDX_HEAD_DIM * 2)),
         }
+    }
+
+    /// Encodes GPU copies of rows `0..n` (K, V, raw indexer keys) and the
+    /// pooled block keys through block `n / 4` (the one a later token
+    /// completes, so a fork carries its partial state) into `dst`.
+    ///
+    /// # Errors
+    /// `n` above either cache's capacity, or a Metal failure.
+    pub fn copy_rows_to(&self, batch: &mut Batch<'_>, dst: &Self, n: usize) -> Result<()> {
+        if n > self.ctx_cap || n > dst.ctx_cap {
+            return Err(crate::Error::Format(format!(
+                "qwen4 LayerCache::copy_rows_to: {n} rows past a capacity of {}/{}",
+                self.ctx_cap, dst.ctx_cap
+            )));
+        }
+        if n > 0 {
+            let kv = n * KV_DIM * 2;
+            batch.copy(dst.k.view(0, kv), self.k.view(0, kv))?;
+            batch.copy(dst.v.view(0, kv), self.v.view(0, kv))?;
+            let ik = n * IDX_HEAD_DIM * 4;
+            batch.copy(dst.ik.view(0, ik), self.ik.view(0, ik))?;
+        }
+        let blocks = (n / 4 + 1)
+            .min(self.ctx_cap / 4 + 1)
+            .min(dst.ctx_cap / 4 + 1);
+        let bk = blocks * IDX_HEAD_DIM * 2;
+        batch.copy(dst.block_k.view(0, bk), self.block_k.view(0, bk))
     }
 
     /// Zeroes rows `start..end` (clamped to `ctx_cap`) and any pooled block

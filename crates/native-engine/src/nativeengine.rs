@@ -27,6 +27,7 @@ use gemma_engine::template::{self, Kind};
 
 use engine_api::Backend;
 use engine_api::ds4tokens::{SectionKey, SpanRole, TokenTranscript, parse_sections};
+use engine_api::engine::kv_debug;
 use engine_api::engine::{
     Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, PrefillProgress,
     Prompt, ThinkMode, Utf8Stream,
@@ -279,6 +280,32 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
 
     /// Releases all temporary fanout slot buffers and returns to single-session mode.
     fn drop_slots(&mut self) {}
+
+    /// Whether fan-out slots can outlive one [`Engine::generate_batch`] call
+    /// ([`Self::slot_truncate`], [`Self::retain_slots`]), so a sub-agent's
+    /// next round prefills only what its transcript gained. Slots that do
+    /// are sized to the whole context, so a backend whose slot buffers are
+    /// committed up front should say no.
+    fn slots_persist(&self) -> bool {
+        false
+    }
+
+    /// Cuts slot `slot` back to at most `n` tokens past the fork point and
+    /// returns how many it keeps (possibly fewer, down to 0).
+    ///
+    /// # Errors
+    /// When unsupported, or the slot cannot be cut back or forked again.
+    fn slot_truncate(&mut self, _slot: usize, _n: usize) -> Result<usize, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Keeps only the slots `order` names, renumbered in that order.
+    ///
+    /// # Errors
+    /// When unsupported or `order` is invalid.
+    fn retain_slots(&mut self, _order: &[usize]) -> Result<(), EngineError> {
+        Err(EngineError::unsupported())
+    }
 }
 
 impl<M> NativeSession for Session<M>
@@ -509,6 +536,19 @@ pub struct NativeEngine<F: NativeFamily> {
     /// pass (e.g. memory pass `prefill_memory_prompt` -> `run_memory_round_with`)
     /// reuse the logits without truncating 1 token and replaying KV!
     pub(crate) prefill_logits: Option<(usize, Vec<f32>)>,
+    /// The fan-out whose slots outlive one [`Engine::generate_batch`] call
+    /// ([`NativeSession::slots_persist`]): what the next round must extend to
+    /// reuse them. `None` when no slots are live.
+    pub(crate) fanout: Option<FanoutTrack>,
+}
+
+/// A live fan-out across `generate_batch` calls: the tokens the slots were
+/// forked after, and per slot the tokens it holds past them (its prompt
+/// suffix plus every generated token it was fed).
+#[derive(Debug)]
+pub(crate) struct FanoutTrack {
+    prefix: Vec<u32>,
+    held: Vec<Vec<u32>>,
 }
 
 /// The span role a template kind is recorded under.
@@ -814,7 +854,106 @@ impl<F: NativeFamily> NativeEngine<F> {
             device_name,
             warm_pending: false,
             prefill_logits: None,
+            fanout: None,
         })
+    }
+
+    /// Prefills `suffix[from..]` into slot `slot` as up to two spans split at
+    /// `body` (where the generation prefix starts), so the slot keeps a
+    /// rollback mark at the end of the body; returns the first token.
+    ///
+    /// # Errors
+    /// A failed slot prefill.
+    fn prefill_slot_spans(
+        &mut self,
+        slot: usize,
+        suffix: &[u32],
+        from: usize,
+        body: usize,
+    ) -> Result<u32, EngineError> {
+        if from < body && body < suffix.len() {
+            self.session.prefill_slot(slot, &suffix[from..body])?;
+            self.session.prefill_slot(slot, &suffix[body..])
+        } else {
+            self.session.prefill_slot(slot, &suffix[from..])
+        }
+    }
+
+    /// Drops any live fan-out slots: they hold copies of the session's state,
+    /// so anything that moves the session on its own ends the fan-out.
+    fn end_fanout(&mut self) {
+        if self.fanout.take().is_some() {
+            self.session.drop_slots();
+        }
+    }
+
+    /// Continues the live fan-out for `prompts` when every one still extends
+    /// its fork prefix: each prompt takes the slot whose held tokens share
+    /// the longest run with it, the slot is cut back to that run (or to what
+    /// it can roll back to), and only the rest is prefilled. Fills `first`
+    /// with each slot's first token and returns the prefix length, or
+    /// `Ok(None)` when the prompts left the fan-out behind.
+    ///
+    /// # Errors
+    /// A slot that cannot be cut back, forked again or prefilled; the caller
+    /// then ends the fan-out.
+    fn resume_fanout(
+        &mut self,
+        prompts: &[Vec<u32>],
+        bodies: &[usize],
+        first: &mut [u32],
+    ) -> Result<Option<usize>, EngineError> {
+        let Some(track) = &self.fanout else {
+            return Ok(None);
+        };
+        let p = track.prefix.len();
+        if prompts.len() > track.held.len()
+            || !prompts
+                .iter()
+                .all(|f| f.len() > p && f[..p] == track.prefix[..])
+        {
+            return Ok(None);
+        }
+        let mut used = vec![false; track.held.len()];
+        let mut order = Vec::with_capacity(prompts.len());
+        let mut runs = Vec::with_capacity(prompts.len());
+        for f in prompts {
+            let suffix = &f[p..];
+            let (j, run) = track
+                .held
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| !used[*j])
+                .map(|(j, h)| (j, common_prefix(h, suffix)))
+                .max_by_key(|&(j, run)| (run, std::cmp::Reverse(j)))
+                .expect("at least as many slots as prompts");
+            used[j] = true;
+            order.push(j);
+            runs.push(run);
+        }
+        self.session.retain_slots(&order)?;
+        let mut held = Vec::with_capacity(prompts.len());
+        for (i, f) in prompts.iter().enumerate() {
+            let suffix = &f[p..];
+            // Keep one token back: its prefill yields the first logits.
+            let kept = self
+                .session
+                .slot_truncate(i, runs[i].min(suffix.len() - 1))?;
+            kv_debug(|| {
+                format!(
+                    "{} fanout slot {i}: holds {kept} of {}, prefills {}",
+                    F::LABEL,
+                    suffix.len(),
+                    suffix.len() - kept
+                )
+            });
+            first[i] = self.prefill_slot_spans(i, suffix, kept, bodies[i].saturating_sub(p))?;
+            held.push(suffix.to_vec());
+        }
+        if let Some(track) = &mut self.fanout {
+            track.held = held;
+        }
+        Ok(Some(p))
     }
 
     /// Bytes the KV cache takes at the full context this engine opened with:
@@ -939,6 +1078,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         greedy: &dyn Fn() -> bool,
         on_event: &mut dyn FnMut(EngineEvent),
     ) -> Result<GenerationStats, EngineError> {
+        self.end_fanout();
         if self.warm_pending {
             self.warm_sync(&mut |_| {})?;
         }
@@ -1421,6 +1561,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
     /// warm buffer stays: the walk re-appends every tier, and `warm_sync`
     /// matches it against the restored session's own tokens.
     fn set_kv(&mut self, cache: &KVCache) -> Result<(), EngineError> {
+        self.end_fanout();
         self.prefill_logits = None;
         self.session.restore(cache.kv())?;
         if self.warm_pending {
@@ -1480,10 +1621,17 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             return None;
         }
         self.warm_pending = false;
+        // A fan-out decodes user-turn text, as `generate` does: release any
+        // `--dir-steering-from user` hold before the slots copy the scale.
+        self.session.hold_steering(false);
         self.prefill_logits = None;
 
         let closed = self.closed_think_for(opts);
         let mut full_prompts: Vec<Vec<u32>> = Vec::with_capacity(prompts.len());
+        // Where each prompt's generation prefix starts: a slot prefills the
+        // body and the prefix as two spans, so it can roll back to the end of
+        // the body when the next round renders this turn without the prefix.
+        let mut bodies: Vec<usize> = Vec::with_capacity(prompts.len());
         for &flat in prompts {
             let mut tx = TokenTranscript::new();
             let mut kinds = Vec::new();
@@ -1492,6 +1640,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             let prefix =
                 Render::new(&self.family, self.think, self.trusted_len).generation_prefix(&kinds);
             let mut full = to_u32(tx.tokens());
+            bodies.push(full.len());
             full.extend_from_slice(&prefix);
             if let Some((_, ids)) = &closed {
                 full.extend_from_slice(ids);
@@ -1508,50 +1657,120 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                     .collect(),
             );
         }
-        let mut common = min_len.saturating_sub(1);
-        for ids in &full_prompts[1..] {
-            let mut k = 0;
-            while k < common && full_prompts[0][k] == ids[k] {
-                k += 1;
-            }
-            common = k;
-        }
-
         let max_len = full_prompts.iter().map(Vec::len).max().unwrap_or(0);
         if let Err(e) = self.check_fits(max_len) {
+            self.end_fanout();
             let msg = e.to_string();
             return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
         }
+        let interrupted_all = || {
+            (0..n)
+                .map(|_| {
+                    Ok((
+                        String::new(),
+                        GenerationStats {
+                            interrupted: true,
+                            ..GenerationStats::default()
+                        },
+                    ))
+                })
+                .collect()
+        };
+        let failed_all = |e: &EngineError| {
+            let msg = e.to_string();
+            (0..n).map(|_| Err(EngineError::new(msg.clone()))).collect()
+        };
 
-        // Sync the parent session's KV to the shared prefix [0..common)
-        let shared = &full_prompts[0][..common];
-        let reused = common_prefix(self.session.tokens(), shared);
-        let kept = self.session.truncate(reused);
-        if kept < common {
-            let mut pref_cb = |ev| on_event(0, ev);
-            match self.prefill(kept, &shared[kept..], interrupt, &mut pref_cb) {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return Some(
-                        (0..n)
-                            .map(|_| {
-                                Ok((
-                                    String::new(),
-                                    GenerationStats {
-                                        interrupted: true,
-                                        ..GenerationStats::default()
-                                    },
-                                ))
-                            })
-                            .collect(),
-                    );
-                }
+        let persist = self.session.slots_persist();
+        let mut cur_toks = vec![0u32; n];
+        let resumed = if persist && !interrupt() {
+            match self.resume_fanout(&full_prompts, &bodies, &mut cur_toks) {
+                Ok(r) => r,
                 Err(e) => {
-                    let msg = e.to_string();
-                    return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+                    kv_debug(|| format!("{} fanout resume failed: {e}", F::LABEL));
+                    self.end_fanout();
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
+        let common = if let Some(p) = resumed {
+            p
+        } else {
+            self.end_fanout();
+            let mut common = min_len.saturating_sub(1);
+            for ids in &full_prompts[1..] {
+                common = common.min(common_prefix(&full_prompts[0], ids));
+            }
+            // A lone prompt shares nothing with another: fork where the
+            // session already agrees with it rather than prefilling the
+            // prompt into the session itself.
+            if n == 1 {
+                common = common.min(common_prefix(self.session.tokens(), &full_prompts[0]));
+            }
+
+            // Sync the parent session's KV to the shared prefix [0..common)
+            let shared = &full_prompts[0][..common];
+            let reused = common_prefix(self.session.tokens(), shared);
+            let kept = self.session.truncate(reused);
+            if kept < common {
+                let mut pref_cb = |ev| on_event(0, ev);
+                match self.prefill(kept, &shared[kept..], interrupt, &mut pref_cb) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Some(interrupted_all()),
+                    Err(e) => return Some(failed_all(&e)),
+                }
+            }
+
+            let max_suf_len = full_prompts
+                .iter()
+                .map(|v| v.len() - common)
+                .max()
+                .unwrap_or(1);
+            let suffix_cap = if persist {
+                // Slots that persist hold every later round too: give them the
+                // whole window (their caches commit only as written).
+                self.session
+                    .ctx()
+                    .saturating_sub(common)
+                    .max(max_suf_len + 16)
+            } else {
+                let (max_tokens_i32, _) = engine_api::engine::pass_budget(
+                    opts.n_predict.min(4096),
+                    count(self.session.ctx()) - count(common + max_suf_len),
+                    opts.ctx_reserve,
+                );
+                let max_tokens = usize::try_from(max_tokens_i32.max(0)).unwrap_or(0);
+                (max_suf_len + max_tokens + 16).max(256)
+            };
+
+            if let Err(e) = self.session.fork_slots(n, suffix_cap) {
+                self.session.drop_slots();
+                return Some(failed_all(&e));
+            }
+            for s in 0..n {
+                if interrupt() {
+                    self.session.drop_slots();
+                    return Some(interrupted_all());
+                }
+                let body = bodies[s].saturating_sub(common);
+                match self.prefill_slot_spans(s, &full_prompts[s][common..], 0, body) {
+                    Ok(t) => cur_toks[s] = t,
+                    Err(e) => {
+                        self.session.drop_slots();
+                        return Some(failed_all(&e));
+                    }
+                }
+            }
+            if persist {
+                self.fanout = Some(FanoutTrack {
+                    prefix: full_prompts[0][..common].to_vec(),
+                    held: full_prompts.iter().map(|f| f[common..].to_vec()).collect(),
+                });
+            }
+            common
+        };
 
         let max_suf_len = full_prompts
             .iter()
@@ -1564,40 +1783,6 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             opts.ctx_reserve,
         );
         let max_tokens = usize::try_from(max_tokens_i32.max(0)).unwrap_or(0);
-        let suffix_cap = (max_suf_len + max_tokens + 16).max(256);
-
-        if let Err(e) = self.session.fork_slots(n, suffix_cap) {
-            let msg = e.to_string();
-            return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
-        }
-
-        let mut cur_toks = vec![0u32; n];
-        for s in 0..n {
-            if interrupt() {
-                self.session.drop_slots();
-                return Some(
-                    (0..n)
-                        .map(|_| {
-                            Ok((
-                                String::new(),
-                                GenerationStats {
-                                    interrupted: true,
-                                    ..GenerationStats::default()
-                                },
-                            ))
-                        })
-                        .collect(),
-                );
-            }
-            match self.session.prefill_slot(s, &full_prompts[s][common..]) {
-                Ok(t) => cur_toks[s] = t,
-                Err(e) => {
-                    self.session.drop_slots();
-                    let msg = e.to_string();
-                    return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
-                }
-            }
-        }
 
         let opening = closed.as_ref().map_or("", |(s, _)| s.as_str());
         let mut texts: Vec<String> = (0..n).map(|_| opening.to_owned()).collect();
@@ -1642,11 +1827,15 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             }
             match self.session.step_batch(&active) {
                 Ok(preds) => {
-                    for (idx, &(s, _)) in active.iter().enumerate() {
+                    for (idx, &(s, t)) in active.iter().enumerate() {
                         cur_toks[s] = preds[idx];
+                        if let Some(track) = &mut self.fanout {
+                            track.held[s].push(t);
+                        }
                     }
                 }
                 Err(e) => {
+                    self.end_fanout();
                     self.session.drop_slots();
                     let msg = e.to_string();
                     return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
@@ -1654,7 +1843,11 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             }
         }
 
-        self.session.drop_slots();
+        // Persistent slots stay for the next round; the rest go now.
+        if self.fanout.is_none() || interrupted {
+            self.end_fanout();
+            self.session.drop_slots();
+        }
         let elapsed = start.elapsed().as_secs_f64();
         let results = (0..n)
             .map(|s| {
@@ -1681,6 +1874,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
     /// [`Engine::warm_sync`], so a checkpoint restored in between is not paid
     /// for twice.
     fn warm_reset(&mut self, system: &str) -> Result<(), EngineError> {
+        self.end_fanout();
         self.session.hold_steering(true);
         self.transcript = TokenTranscript::new();
         self.kinds.clear();
@@ -1794,6 +1988,33 @@ mod tests {
         script: std::collections::VecDeque<u32>,
         /// The length of every prefill call, in order.
         prefills: Vec<usize>,
+        /// Fan-out support: off, on, or on with slots that persist.
+        fanout: FakeFanout,
+        /// Live fan-out slots, with the scripted reply each slot decodes.
+        slots: Vec<FakeSlot>,
+        /// Per slot, in fork order, the reply it decodes (then stop).
+        slot_scripts: Vec<std::collections::VecDeque<u32>>,
+        /// Every `fork_slots` call's slot count, and every slot prefill's
+        /// `(slot, length)`, in order.
+        forks: Vec<usize>,
+        slot_prefills: Vec<(usize, usize)>,
+    }
+
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    enum FakeFanout {
+        #[default]
+        Off,
+        Batch,
+        Persist,
+    }
+
+    /// One fan-out slot: the tokens it holds past the fork, where its last
+    /// prefill ended (its rollback mark), and its remaining reply.
+    #[derive(Debug, Default)]
+    struct FakeSlot {
+        held: Vec<u32>,
+        marks: Vec<usize>,
+        script: std::collections::VecDeque<u32>,
     }
 
     impl Fake {
@@ -1854,6 +2075,65 @@ mod tests {
                 .chunks(4)
                 .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 .collect();
+            Ok(())
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            self.fanout != FakeFanout::Off
+        }
+        fn fork_slots(&mut self, n: usize, _suffix_cap: usize) -> Result<(), EngineError> {
+            self.forks.push(n);
+            self.slots = (0..n)
+                .map(|i| FakeSlot {
+                    script: self.slot_scripts.get(i).cloned().unwrap_or_default(),
+                    ..FakeSlot::default()
+                })
+                .collect();
+            Ok(())
+        }
+        fn prefill_slot(&mut self, slot: usize, toks: &[u32]) -> Result<u32, EngineError> {
+            self.slot_prefills.push((slot, toks.len()));
+            let st = &mut self.slots[slot];
+            st.held.extend_from_slice(toks);
+            st.marks.push(st.held.len());
+            if st.marks.len() > 2 {
+                st.marks.remove(0);
+            }
+            // The reply's next token; feeding it (`step_batch`) consumes it.
+            Ok(st.script.front().copied().unwrap_or(0))
+        }
+        fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, EngineError> {
+            Ok(active
+                .iter()
+                .map(|&(s, t)| {
+                    let st = &mut self.slots[s];
+                    st.held.push(t);
+                    st.script.pop_front();
+                    st.script.front().copied().unwrap_or(0)
+                })
+                .collect())
+        }
+        fn drop_slots(&mut self) {
+            self.slots.clear();
+        }
+        fn slots_persist(&self) -> bool {
+            self.fanout == FakeFanout::Persist
+        }
+        fn slot_truncate(&mut self, slot: usize, n: usize) -> Result<usize, EngineError> {
+            let st = &mut self.slots[slot];
+            if st.held.len() <= n {
+                return Ok(st.held.len());
+            }
+            st.marks.retain(|&m| m <= n);
+            let keep = st.marks.last().copied().unwrap_or(0);
+            st.held.truncate(keep);
+            Ok(keep)
+        }
+        fn retain_slots(&mut self, order: &[usize]) -> Result<(), EngineError> {
+            let mut old: Vec<Option<FakeSlot>> = std::mem::take(&mut self.slots)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.slots = order.iter().map(|&i| old[i].take().unwrap()).collect();
             Ok(())
         }
     }
@@ -2540,5 +2820,125 @@ mod tests {
             !out_off.contains('T'),
             "banned token must not be sampled under ThinkMode::Off, got {out_off:?}"
         );
+    }
+
+    /// Two sub-agent prompts over one shared transcript, then the same two
+    /// with a tool round each: what `run_batched_fanout` sends on its first
+    /// and second rounds.
+    fn fanout_rounds() -> ([String; 2], [String; 2]) {
+        let base = format!("{T1}[assistant]\ncalls\n");
+        let r1 = [
+            format!("{base}[user]\ntask A\n"),
+            format!("{base}[user]\ntask B\n"),
+        ];
+        let r2 = [
+            format!("{}[assistant]\nxy\n[user]\nresult A\n", r1[0]),
+            format!("{}[assistant]\nz\n[user]\nresult B\n", r1[1]),
+        ];
+        (r1, r2)
+    }
+
+    /// `scripts[i]` is the reply of the slot forked `i`-th, or, for a live
+    /// fan-out, of live slot `i` before the engine matches prompts to slots.
+    fn batch(e: &mut NativeEngine<Fam>, prompts: &[String], scripts: &[&str]) -> Vec<String> {
+        e.session.slot_scripts = scripts
+            .iter()
+            .map(|r| r.bytes().map(u32::from).collect())
+            .collect();
+        for (st, r) in e.session.slots.iter_mut().zip(scripts) {
+            st.script = r.bytes().map(u32::from).collect();
+        }
+        let opts = GenerationOptions {
+            n_predict: 16,
+            temperature: 0.0,
+            ..GenerationOptions::default()
+        };
+        let refs: Vec<&str> = prompts.iter().map(String::as_str).collect();
+        e.generate_batch(&refs, &opts, &|| false, &mut |_, _| {})
+            .expect("batch supported")
+            .into_iter()
+            .map(|r| r.expect("slot ok").0)
+            .collect()
+    }
+
+    /// Without persistence every round forks afresh and prefills each
+    /// sub-agent's whole suffix again.
+    #[test]
+    fn a_fanout_without_persistence_reforks_every_round() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Batch;
+        let (r1, r2) = fanout_rounds();
+        assert_eq!(batch(&mut e, &r1, &["xy", "z"]), ["xy", "z"]);
+        assert!(e.session.slots.is_empty(), "slots dropped after the round");
+        batch(&mut e, &r2, &["a", "b"]);
+        assert_eq!(e.session.forks, [2, 2]);
+    }
+
+    /// With persistence the second round reuses each slot, matched by its
+    /// content, and prefills only what the slot's transcript gained.
+    #[test]
+    fn a_persistent_fanout_prefills_only_each_rounds_new_tokens() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Persist;
+        let (r1, r2) = fanout_rounds();
+        assert_eq!(batch(&mut e, &r1, &["xy", "z"]), ["xy", "z"]);
+        assert_eq!(e.session.slots.len(), 2, "slots kept for the next round");
+        // Each slot's first-round prompt suffix (prefilled as body, then
+        // generation prefix).
+        let mut first = [0usize; 2];
+        for &(slot, len) in &e.session.slot_prefills {
+            first[slot] += len;
+        }
+        assert_eq!(e.session.slot_prefills.len(), 4, "two spans per slot");
+        e.session.slot_prefills.clear();
+        // Out of order: the engine must match prompts to slots by content.
+        // The scripts follow the live slots (A's, then B's), so B's prompt,
+        // sent first, must come back with B's slot's reply.
+        let swapped = [r2[1].clone(), r2[0].clone()];
+        assert_eq!(batch(&mut e, &swapped, &["a", "b"]), ["b", "a"]);
+        assert_eq!(e.session.forks, [2], "no second fork");
+        // Each slot now holds exactly its prompt suffix plus what it was fed.
+        let prefix = e.fanout.as_ref().expect("still live").prefix.len();
+        let want = |p: &str| {
+            let mut tx = TokenTranscript::new();
+            let mut kinds = Vec::new();
+            Render::new(&e.family, e.think, e.trusted_len).reconcile(&mut tx, &mut kinds, p);
+            let mut t = to_u32(tx.tokens());
+            t.extend(Render::new(&e.family, e.think, e.trusted_len).generation_prefix(&kinds));
+            t[prefix..].to_vec()
+        };
+        let fed = |r: &str| -> Vec<u32> { r.bytes().map(u32::from).collect() };
+        let mut b = want(&swapped[0]);
+        b.extend(fed("b"));
+        assert_eq!(e.session.slots[0].held, b);
+        // Slot `i` serves prompt `i`, first-round slot `1 - i`: it kept at
+        // least that round's whole prompt and prefilled only the rest.
+        for &(slot, len) in &e.session.slot_prefills {
+            let kept = want(&swapped[slot]).len() - len;
+            assert!(
+                kept >= first[1 - slot],
+                "slot {slot} kept {kept} of a first prompt of {}",
+                first[1 - slot]
+            );
+        }
+
+        // A plain generation ends the fan-out and frees its slots.
+        pass(&mut e, T1, "k");
+        assert!(e.fanout.is_none() && e.session.slots.is_empty());
+    }
+
+    /// A round whose prompts no longer extend the fork prefix forks afresh.
+    #[test]
+    fn a_persistent_fanout_reforks_when_the_shared_prefix_changes() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Persist;
+        let (r1, _) = fanout_rounds();
+        batch(&mut e, &r1, &["xy", "z"]);
+        let other = [
+            "[system]\nsys\n[user]\nelse\n[user]\ntask A\n".to_owned(),
+            "[system]\nsys\n[user]\nelse\n[user]\ntask B\n".to_owned(),
+        ];
+        batch(&mut e, &other, &["a", "b"]);
+        assert_eq!(e.session.forks, [2, 2]);
     }
 }

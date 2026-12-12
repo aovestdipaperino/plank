@@ -1,0 +1,425 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! Sub-agent fan-out slots (`Session::fork_slots` / `prefill_slot` /
+//! `step_batch` / `drop_slots`): every slot must decode exactly what a fresh
+//! session fed the same prefix and suffix in the same spans decodes, however
+//! the slots' steps are interleaved, and the parent session must come out of
+//! a fan-out untouched.
+//!
+//! Needs a Qwen4 GGUF (`QWEN4_GGUF`, else the default Q4K path); skipped
+//! without one. Run the Metal half with `--test-threads=1`.
+
+mod qwen4_common;
+
+use std::sync::{Arc, OnceLock};
+
+use qwen4_common::q4k_path;
+use qwen4_engine::qwen4::model::Model;
+use qwen4_engine::qwen4::pool::Pool;
+use qwen4_engine::qwen4::session::{CpuStepper, Session, SessionConfig, Stepper, argmax};
+
+const CFG: SessionConfig = SessionConfig {
+    ctx: 128,
+    checkpoint_every: 8,
+    checkpoints: 3,
+};
+
+/// Shared prefix (the parent's transcript) and two different suffixes (the
+/// sub-agents' task turns). Arbitrary in-vocabulary ids; what matters is
+/// that the slots diverge from one another and from the parent.
+const PREFIX: [u32; 9] = [151_644, 872, 198, 785, 3_974, 315, 279, 1_879, 30];
+const SUFFIX_A: [u32; 5] = [3_838, 374, 220, 17, 10];
+const SUFFIX_B: [u32; 7] = [7_985, 264, 2_805, 32_794, 911, 279, 16_115];
+const STEPS: usize = 4;
+
+fn never() -> bool {
+    false
+}
+
+fn model() -> Option<Arc<Model>> {
+    static M: OnceLock<Option<Arc<Model>>> = OnceLock::new();
+    M.get_or_init(|| {
+        let Some(p) = q4k_path() else {
+            eprintln!("skipping fan-out tests: no Qwen4 GGUF (set QWEN4_GGUF)");
+            return None;
+        };
+        Some(Arc::new(Model::open(&p).expect("open Qwen4 model")))
+    })
+    .clone()
+}
+
+fn pool() -> &'static Arc<Pool> {
+    static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(Pool::new(0)))
+}
+
+/// What a fresh session decodes greedily after `prefix` then `suffix` (two
+/// spans), for `steps` tokens: the first from the suffix's logits.
+fn reference<S: Stepper>(mut s: Session<S>, suffix: &[u32], steps: usize) -> Vec<u32> {
+    s.prefill(&PREFIX, &never).expect("prefill prefix");
+    let logits = s
+        .prefill(suffix, &never)
+        .expect("prefill suffix")
+        .expect("logits");
+    let mut out = vec![argmax(&logits)];
+    while out.len() < steps {
+        let next = s.step_greedy(*out.last().expect("a token")).expect("step");
+        out.push(next);
+    }
+    out
+}
+
+/// Runs the two-slot fan-out on `parent` (already holding `PREFIX`), with
+/// slot 1 skipping its first step so the slots go out of lockstep, and
+/// returns each slot's greedy tokens.
+fn fan_out<S: Stepper>(parent: &mut Session<S>) -> [Vec<u32>; 2] {
+    parent.fork_slots(2, 32).expect("fork_slots");
+    let mut toks = [
+        vec![parent.prefill_slot(0, &SUFFIX_A).expect("prefill slot 0")],
+        vec![parent.prefill_slot(1, &SUFFIX_B).expect("prefill slot 1")],
+    ];
+    let mut round = 0;
+    while toks.iter().any(|t| t.len() < STEPS) {
+        let active: Vec<(usize, u32)> = (0..2)
+            .filter(|&s| toks[s].len() < STEPS && !(s == 1 && round == 0))
+            .map(|s| (s, *toks[s].last().expect("a token")))
+            .collect();
+        let next = parent.step_batch(&active).expect("step_batch");
+        for (&(s, _), t) in active.iter().zip(next) {
+            toks[s].push(t);
+        }
+        round += 1;
+    }
+    parent.drop_slots();
+    toks
+}
+
+/// The whole contract on one backend: slots match fresh sessions, and the
+/// parent's state is unchanged by the fan-out.
+fn check<S: Stepper>(label: &str, mut make: impl FnMut() -> Session<S>) {
+    let want_a = reference(make(), &SUFFIX_A, STEPS);
+    let want_b = reference(make(), &SUFFIX_B, STEPS);
+    assert_ne!(
+        want_a, want_b,
+        "{label}: the suffixes should decode differently"
+    );
+
+    let mut parent = make();
+    let before = parent
+        .prefill(&PREFIX, &never)
+        .expect("prefill")
+        .expect("logits");
+    let tokens_before = parent.tokens().to_vec();
+    let spans_before = parent.spans().to_vec();
+
+    let [got_a, got_b] = fan_out(&mut parent);
+    assert_eq!(
+        got_a, want_a,
+        "{label}: slot 0 diverged from a fresh session"
+    );
+    assert_eq!(
+        got_b, want_b,
+        "{label}: slot 1 diverged from a fresh session"
+    );
+
+    assert_eq!(parent.slot_count(), 0, "{label}: slots outlived drop_slots");
+    assert_eq!(
+        parent.tokens(),
+        tokens_before,
+        "{label}: parent tokens moved"
+    );
+    assert_eq!(parent.spans(), spans_before, "{label}: parent spans moved");
+    // The parent's recurrent and KV state: its next step must equal a fresh
+    // session's next step after the same prefix.
+    let probe = argmax(&before);
+    let got = parent.step(probe).expect("parent step");
+    let mut fresh = make();
+    fresh.prefill(&PREFIX, &never).expect("prefill");
+    let want = fresh.step(probe).expect("fresh step");
+    assert!(
+        got.iter()
+            .zip(&want)
+            .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "{label}: the parent's state changed across the fan-out"
+    );
+}
+
+/// What a fresh session's greedy next token is after `spans`, each
+/// prefilled as its own span.
+fn next_after<S: Stepper>(mut s: Session<S>, spans: &[&[u32]]) -> u32 {
+    let mut last = None;
+    for span in spans {
+        last = s.prefill(span, &never).expect("prefill");
+    }
+    argmax(&last.expect("logits"))
+}
+
+/// A slot cut back to one of its prefill marks, or past every mark (forked
+/// afresh), continues exactly as a fresh session fed the same spans.
+fn check_rollback<S: Stepper>(label: &str, mut make: impl FnMut() -> Session<S>) {
+    let mut parent = make();
+    parent.prefill(&PREFIX, &never).expect("prefill");
+    parent.fork_slots(1, 64).expect("fork_slots");
+    // Body, then "generation prefix", then two generated tokens.
+    parent.prefill_slot(0, &SUFFIX_A[..3]).expect("body");
+    let t = parent.prefill_slot(0, &SUFFIX_A[3..]).expect("prefix");
+    let u = parent.step_batch(&[(0, t)]).expect("step")[0];
+    parent.step_batch(&[(0, u)]).expect("step");
+    assert_eq!(parent.slot_len(0), Some(SUFFIX_A.len() + 2));
+
+    // Within the body mark: back to the end of the body.
+    assert_eq!(parent.slot_truncate(0, 4).expect("truncate"), 3, "{label}");
+    let got = parent.prefill_slot(0, &SUFFIX_B).expect("prefill");
+    let want = next_after(make(), &[&PREFIX, &SUFFIX_A[..3], &SUFFIX_B]);
+    assert_eq!(got, want, "{label}: resumed from the body mark");
+
+    // Before every mark: forked afresh from the parent.
+    assert_eq!(parent.slot_truncate(0, 1).expect("truncate"), 0, "{label}");
+    let got = parent.prefill_slot(0, &SUFFIX_B).expect("prefill");
+    let want = next_after(make(), &[&PREFIX, &SUFFIX_B]);
+    assert_eq!(got, want, "{label}: re-forked");
+
+    // A slot can no longer be re-forked once the parent moved on.
+    parent.step(1).expect("parent step");
+    assert!(
+        parent.slot_truncate(0, 0).is_err(),
+        "{label}: stale fork refused"
+    );
+    parent.drop_slots();
+}
+
+#[test]
+fn cpu_slot_rollback_matches_fresh_sessions() {
+    let Some(m) = model() else { return };
+    check_rollback("cpu", || {
+        let s = CpuStepper::new(Arc::clone(&m), Arc::clone(pool()), None, CFG.ctx);
+        Session::new(s, CFG).expect("Session::new")
+    });
+}
+
+#[test]
+fn cpu_fanout_slots_match_fresh_sessions_and_leave_the_parent() {
+    let Some(m) = model() else { return };
+    check("cpu", || {
+        let s = CpuStepper::new(Arc::clone(&m), Arc::clone(pool()), None, CFG.ctx);
+        Session::new(s, CFG).expect("Session::new")
+    });
+}
+
+#[test]
+fn slot_errors_leave_the_parent_usable() {
+    let Some(m) = model() else { return };
+    let s = CpuStepper::new(Arc::clone(&m), Arc::clone(pool()), None, CFG.ctx);
+    let mut parent = Session::new(s, CFG).expect("Session::new");
+    parent.prefill(&PREFIX, &never).expect("prefill");
+    parent.fork_slots(1, 2).expect("fork_slots");
+    assert!(parent.prefill_slot(1, &SUFFIX_A).is_err(), "no slot 1");
+    assert!(
+        parent.prefill_slot(0, &SUFFIX_B).is_err(),
+        "suffix past the cap"
+    );
+    assert!(parent.step_batch(&[(3, 1)]).is_err(), "no slot 3");
+    parent.drop_slots();
+    assert_eq!(parent.tokens(), PREFIX);
+    parent.step(1).expect("the parent still steps");
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal {
+    use super::*;
+    use qwen4_engine::metal::Context;
+    use qwen4_engine::metal::qwen4::graph::Graph;
+    use qwen4_engine::metal::qwen4::stepper::MetalStepper;
+    use qwen4_engine::metal::qwen4::weights::Weights;
+
+    fn bundle() -> Option<(Arc<Context>, Arc<Model>, Arc<Weights>)> {
+        static B: OnceLock<Option<(Arc<Context>, Arc<Weights>)>> = OnceLock::new();
+        let m = model()?;
+        let (c, w) = B
+            .get_or_init(|| {
+                let c = match Context::new() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("skipping Metal fan-out tests: {e}");
+                        return None;
+                    }
+                };
+                let w = Arc::new(Weights::load(&c, &m, 0).expect("load Metal weights"));
+                Some((c, w))
+            })
+            .clone()?;
+        Some((c, m, w))
+    }
+
+    fn session(
+        c: &Arc<Context>,
+        m: &Arc<Model>,
+        w: &Arc<Weights>,
+        chunk: usize,
+    ) -> Session<MetalStepper> {
+        let g = Graph::new(Arc::clone(c), Arc::clone(w), Arc::clone(m), CFG.ctx, chunk)
+            .expect("Graph::new");
+        Session::new(MetalStepper::new(g), CFG).expect("Session::new")
+    }
+
+    /// Batched rows run the T = B kernels where a lone slot runs T = 1, so
+    /// logits agree to the end-to-end bound the CPU/Metal parity tests use,
+    /// not bit for bit.
+    fn close(label: &str, got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len(), "{label}: length");
+        let mut worst = 0.0f32;
+        for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+            let bound = 2e-3 + 1e-4 * w.abs();
+            let d = (g - w).abs();
+            assert!(g.is_finite() && d <= bound, "{label}[{i}]: {g} vs {w}");
+            worst = worst.max(d / bound);
+        }
+        eprintln!("{label}: worst |d|/bound {worst:.3}");
+    }
+
+    /// `Graph::forward_slots_greedy` against the same slots stepped one at a
+    /// time: every row's logits and argmax, over several steps fed the
+    /// reference argmax, for 1, 2 and 3 slots at different depths.
+    #[test]
+    fn metal_batched_slot_step_matches_lone_slot_steps() {
+        use qwen4_engine::metal::qwen4::graph::Out;
+        let Some((c, m, w)) = bundle() else { return };
+        #[expect(non_snake_case, reason = "reads as the constant it stands for")]
+        let N_VOCAB = m.config().n_vocab;
+        let suffixes: [&[u32]; 3] = [&SUFFIX_A, &SUFFIX_B, &SUFFIX_A[..2]];
+        for n in 1..=3 {
+            let mut parent =
+                Graph::new(Arc::clone(&c), Arc::clone(&w), Arc::clone(&m), CFG.ctx, 16)
+                    .expect("Graph::new");
+            parent.forward(&PREFIX, Out::None).expect("prefix");
+            let fork = |suffix: &[u32]| {
+                let mut g = parent.fork_slot(64, 16).expect("fork_slot");
+                let mut row = vec![0.0f32; N_VOCAB];
+                g.forward(suffix, Out::Last(&mut row)).expect("suffix");
+                (g, argmax(&row))
+            };
+            let mut lone: Vec<(Graph, u32)> = suffixes[..n].iter().map(|s| fork(s)).collect();
+            let mut batched: Vec<Graph> = suffixes[..n].iter().map(|s| fork(s).0).collect();
+            let mut driver = parent.fanout_driver(n).expect("driver");
+            for step in 0..STEPS {
+                let toks: Vec<u32> = lone.iter().map(|(_, t)| *t).collect();
+                let mut want = vec![0.0f32; n * N_VOCAB];
+                for (i, (g, t)) in lone.iter_mut().enumerate() {
+                    g.forward(&[*t], Out::Last(&mut want[i * N_VOCAB..(i + 1) * N_VOCAB]))
+                        .expect("lone step");
+                }
+                let mut got = vec![0.0f32; n * N_VOCAB];
+                let mut refs: Vec<&mut Graph> = batched.iter_mut().collect();
+                let ids = driver
+                    .forward_slots_greedy(&mut refs, &toks, Some(&mut got))
+                    .expect("batched step");
+                for i in 0..n {
+                    let label = format!("n={n} step={step} row={i}");
+                    let rw = &want[i * N_VOCAB..(i + 1) * N_VOCAB];
+                    close(&label, &got[i * N_VOCAB..(i + 1) * N_VOCAB], rw);
+                    assert_eq!(
+                        ids[i],
+                        argmax(&got[i * N_VOCAB..(i + 1) * N_VOCAB]),
+                        "{label}: GPU argmax"
+                    );
+                    lone[i].1 = argmax(rw);
+                }
+                for (b, (l, _)) in batched.iter().zip(&lone) {
+                    assert_eq!(b.pos(), l.pos(), "n={n}: positions");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn metal_slot_rollback_matches_fresh_sessions() {
+        let Some((c, m, w)) = bundle() else { return };
+        check_rollback("metal", || session(&c, &m, &w, 16));
+    }
+
+    #[test]
+    fn metal_fanout_slots_match_fresh_sessions_and_leave_the_parent() {
+        let Some((c, m, w)) = bundle() else { return };
+        // Chunk 2: the suffix prefills span several forward calls; chunk 16:
+        // one call per span, as a live session runs them.
+        for chunk in [2, 16] {
+            check(&format!("metal chunk {chunk}"), || {
+                session(&c, &m, &w, chunk)
+            });
+        }
+    }
+}
+
+/// Decode throughput of batched slot steps against the same slots stepped
+/// one at a time, at a few fan-out widths. A measurement, not a check:
+/// `cargo test --release --features metal --test qwen4_fanout -- --ignored
+/// --nocapture`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "small synthetic ids and token counts"
+)]
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "timing; needs a model and an idle GPU"]
+fn metal_fanout_throughput() {
+    use qwen4_engine::metal::Context;
+    use qwen4_engine::metal::qwen4::graph::{Graph, Out};
+    use qwen4_engine::metal::qwen4::weights::Weights;
+    use std::time::Instant;
+    let Some(m) = model() else { return };
+    let c = Context::new().expect("Metal");
+    let w = Arc::new(Weights::load(&c, &m, 0).expect("weights"));
+    let depth = 4096;
+    let prefix: Vec<u32> = (0..depth)
+        .map(|i| 1_000 + (i * 7919 % 50_000) as u32)
+        .collect();
+    let mut parent = Graph::new(
+        Arc::clone(&c),
+        Arc::clone(&w),
+        Arc::clone(&m),
+        depth + 256,
+        512,
+    )
+    .expect("graph");
+    for chunk in prefix.chunks(512) {
+        parent.forward(chunk, Out::None).expect("prefix");
+    }
+    let steps = 32;
+    for n in [1usize, 2, 4, 8] {
+        let mut slots: Vec<Graph> = (0..n)
+            .map(|_| parent.fork_slot(depth + 128, 16).expect("fork"))
+            .collect();
+        let t0 = Instant::now();
+        let mut tok = vec![42u32; n];
+        for _ in 0..steps {
+            for (g, t) in slots.iter_mut().zip(tok.iter_mut()) {
+                let mut id = 0;
+                g.forward(&[*t], Out::Argmax(&mut id)).expect("lone");
+                *t = id;
+            }
+        }
+        let lone = t0.elapsed().as_secs_f64();
+        let mut slots: Vec<Graph> = (0..n)
+            .map(|_| parent.fork_slot(depth + 128, 16).expect("fork"))
+            .collect();
+        let mut driver = parent.fanout_driver(n).expect("driver");
+        let t0 = Instant::now();
+        let mut tok = vec![42u32; n];
+        for _ in 0..steps {
+            let mut refs: Vec<&mut Graph> = slots.iter_mut().collect();
+            tok = driver
+                .forward_slots_greedy(&mut refs, &tok, None)
+                .expect("batched");
+        }
+        let batched = t0.elapsed().as_secs_f64();
+        let total = (n * steps) as f64;
+        eprintln!(
+            "n={n}: interleaved {:.1} tok/s, batched {:.1} tok/s ({:.2}x)",
+            total / lone,
+            total / batched,
+            lone / batched
+        );
+    }
+}

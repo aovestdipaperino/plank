@@ -5165,3 +5165,50 @@ Interleaved 6-prompt benchmark (`code`, `prose`, `math`, `json`, `rust_edit`,
 
 
 
+
+## Qwen4 sub-agent fan-out (batched slots)
+
+A block of two or more `agent` calls on Qwen4 now runs as one fan-out
+(`Agent::run_batched_fanout`): each sub-agent is a *slot*, a GPU copy of the
+live session's state (`Graph::fork_slot`: GDN states and conv histories,
+attention rows `0..pos` with their pooled block keys, PLE history and previous
+tokens, `pos3`, steering), and every decode step feeds one token per live slot
+through one command buffer (`Graph::forward_slots_greedy`). Unnamed calls (the
+general-purpose sub-agent) qualify; before this, the batched path required a
+named definition, so the common case never reached it on any engine.
+
+- **What is batched and what is not.** Everything row-independent runs once
+  over all slot rows (HC mixes, PLE key/value and gate, GDN `qkv`/`z` and
+  output projection, attention q/k/v/indexer and output projections, MoE and
+  shared expert, output head). Per slot: the PLE conv and GDN front/scan,
+  bound straight to the slot's row of the driver scratch, and the attention
+  core on the slot's own scratch and cache. Logits agree with a lone slot's
+  T = 1 step to within 2.5% of the CPU/Metal end-to-end bound
+  (`2e-3 + 1e-4|x|`); one slot is bit-identical.
+- **Measured (LeanQwen Q4_K_M, M5 Max, depth 4096, no MTP on either side):**
+  1 slot 92 tok/s, 2 slots 138, 4 slots 157, 8 slots 189 aggregate
+  (`metal_fanout_throughput`, ignored test). Slots decode without MTP, which
+  gives serial decode about 1.39x, so against serial sub-agents *with* MTP the
+  gain is roughly 1.2x at 2 slots, 1.35x at 4, 1.65x at 8, and a fan-out's
+  last lone slot runs slower than a serial sub-agent would.
+- **Slots persist across rounds** (`NativeSession::slots_persist`,
+  `Session::slot_truncate`/`retain_slots`): `generate_batch` used to fork and
+  re-prefill every slot's whole private suffix every round, which made a
+  multi-round sub-agent quadratic in its own transcript. A live fan-out
+  (`NativeEngine::fanout`) is resumed when every prompt still extends the fork
+  prefix; prompts are matched to slots by longest common run (the UI drops
+  finished slots, so indices shift). Any plain `generate`, `warm_reset` or
+  `set_kv` ends it.
+- **The generation prefix is not part of the next round's rendering.** A
+  round's prompt ends with the generation prefix (and, thinking on, the
+  opened `<think>`), but the next round renders that assistant turn without
+  it, so the common run ends *inside* the prefix, before the slot's single
+  end-of-prefill rollback mark: every round re-forked. Slots therefore
+  prefill body and generation prefix as two spans and keep the last two
+  marks (`SLOT_MARKS`); the body mark is the one later rounds roll back to.
+- **Batched slots inherit the parent transcript**, as a serial local
+  sub-agent's fork does (only alt-engine sidechains are clean room). That is
+  also what keeps the parent's KV: with task-only slots the shared prefix was
+  the system prompt, and the fan-out truncated the parent to it.
+- Knobs: `PLANK_QWEN4_FANOUT=0` sends fan-outs back to serial sub-agents;
+  `PLANK_QWEN4_FANOUT_BATCH=0` keeps slots but steps them one at a time.

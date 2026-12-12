@@ -16,8 +16,12 @@
 //! One built-in general-purpose subagent, plus *named* agent definitions
 //! loaded from `~/.plank/agents/*.md` overlaid by `./.plank/agents/*.md`
 //! (issue #19). A named definition supplies extra instructions that frame the
-//! subagent's turn. Parallel/team orchestration remains out of scope (blocked
-//! on per-session KV save/restore; see the tracking issue).
+//! subagent's turn. A block of several `agent` calls runs concurrently in two
+//! cases (`Agent::run_agent_fanout`): provider-backed definitions, each on its
+//! own engine, and, on a local engine with `Engine::supports_batch_fanout`
+//! (Qwen4, Inkling), unnamed or local definitions decoded together in batched
+//! passes over slots forked from the parent's KV. Both are capped by
+//! `agents.maxParallel`.
 
 use crate::remote::provider::ProviderKind;
 use std::path::{Path, PathBuf};

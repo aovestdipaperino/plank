@@ -1610,12 +1610,9 @@ pub trait Engine: Debug + Send {
     ///
     /// The value is a *capability*, not a budget: the user's
     /// `agents.maxParallel` is minimised against it, so a local engine forces
-    /// serial dispatch no matter what the setting says.
-    ///
-    /// Routing local sidechains through `EngineHost` sessions
-    /// (which already do admission and round-robin scheduling) would let a
-    /// KV-backed engine report more than 1; that is the seam for parallel local
-    /// sub-agents, which remains future work.
+    /// this kind of dispatch serial no matter what the setting says. A local
+    /// engine runs sub-agents concurrently another way: forked slots decoded
+    /// in batched passes ([`Self::supports_batch_fanout`]).
     fn max_parallel(&self) -> usize {
         1
     }

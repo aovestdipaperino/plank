@@ -681,6 +681,43 @@ impl NativeSession for Qwen4Session {
         Ok(())
     }
 
+    /// Sub-agent fan-out forks independent slot states from the live
+    /// session (`Session::fork_slots`). On by default; `PLANK_QWEN4_FANOUT=0`
+    /// sends a fan-out back to serial sub-agents.
+    fn supports_batch_fanout(&self) -> bool {
+        std::env::var("PLANK_QWEN4_FANOUT").map_or(true, |v| v != "0")
+    }
+
+    fn fork_slots(&mut self, n_slots: usize, suffix_cap: usize) -> Result<(), EngineError> {
+        dispatch_session_mut!(self, s => s.fork_slots(n_slots, suffix_cap).map_err(|e| qwen_err(&e)))
+    }
+
+    fn prefill_slot(&mut self, slot_id: usize, toks: &[u32]) -> Result<u32, EngineError> {
+        dispatch_session_mut!(self, s => s.prefill_slot(slot_id, toks).map_err(|e| qwen_err(&e)))
+    }
+
+    fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, EngineError> {
+        dispatch_session_mut!(self, s => s.step_batch(active).map_err(|e| qwen_err(&e)))
+    }
+
+    fn drop_slots(&mut self) {
+        dispatch_session_mut!(self, s => s.drop_slots());
+    }
+
+    /// Qwen4 slot caches are committed as written, so a slot sized to the
+    /// whole context costs only what it holds.
+    fn slots_persist(&self) -> bool {
+        true
+    }
+
+    fn slot_truncate(&mut self, slot: usize, n: usize) -> Result<usize, EngineError> {
+        dispatch_session_mut!(self, s => s.slot_truncate(slot, n).map_err(|e| qwen_err(&e)))
+    }
+
+    fn retain_slots(&mut self, order: &[usize]) -> Result<(), EngineError> {
+        dispatch_session_mut!(self, s => s.retain_slots(order).map_err(|e| qwen_err(&e)))
+    }
+
     fn hold_steering(&mut self, hold: bool) {
         if !self.steer_from_user || !self.steer_loaded || self.steer_held == hold {
             return;

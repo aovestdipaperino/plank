@@ -134,43 +134,16 @@ pub(crate) fn step_snap(
         })?;
     }
 
-    let row_bytes = u32::try_from(w.alpha.ty.row_bytes(N_EMBD))
-        .map_err(|_| Error::Format("gdn_front row_bytes".into()))?;
-    let front_args = GdnFrontArgs {
-        n_tokens: t32,
-        n_k_head: u32::try_from(LIN_K_HEADS).map_err(|_| Error::Format("gdn n_k_head".into()))?,
-        n_v_head: u32::try_from(LIN_V_HEADS).map_err(|_| Error::Format("gdn n_v_head".into()))?,
-        head_dim: u32::try_from(LIN_HEAD_DIM).map_err(|_| Error::Format("gdn head_dim".into()))?,
-        conv_kernel: u32::try_from(LIN_CONV)
-            .map_err(|_| Error::Format("gdn conv_kernel".into()))?,
-        weight_type: w.alpha.ty.ggml_type(),
-        in_dim: u32::try_from(N_EMBD).map_err(|_| Error::Format("gdn in_dim".into()))?,
-        row_bytes,
-        snap_tok: if snap_hist.is_some() { 0 } else { u32::MAX },
-        snap2_tok: u32::MAX,
-        pad1: 0,
-        pad2: 0,
-    };
-    let snap_hist_view = snap_hist.unwrap_or(hist);
-    let nth = if batch.context().is_m5() { 1024 } else { 256 };
-    batch.dispatch(
-        "kernel_qwen4_gdn_front",
-        0,
-        &Args::new()
-            .val(0, &front_args)
-            .buf(1, scratch.qkv.all())
-            .buf(2, hist)
-            .buf(3, w.conv.buf.all())
-            .buf(4, scratch.mixed.all())
-            .buf(5, w.alpha.buf.all())
-            .buf(6, w.beta.buf.all())
-            .buf(7, w.a.buf.all())
-            .buf(8, w.dt_bias.buf.all())
-            .buf(9, scratch.ga.all())
-            .buf(10, scratch.gb.all())
-            .buf(11, snap_hist_view)
-            .buf(12, hist),
-        Grid::Groups([LIN_K_HEADS, 1, 1], [nth, 1, 1]),
+    dispatch_front(
+        batch,
+        w,
+        scratch.qkv.all(),
+        hist,
+        scratch.mixed.all(),
+        scratch.ga.all(),
+        scratch.gb.all(),
+        snap_hist,
+        t32,
     )?;
 
     scan_out_proj(batch, scratch, w, state, snap_state, t, t32)
@@ -248,6 +221,98 @@ fn scan_out_proj(
     t: usize,
     t32: u32,
 ) -> Result<()> {
+    dispatch_scan(
+        batch,
+        scratch.qkv.all(),
+        scratch.ga.all(),
+        scratch.gb.all(),
+        state,
+        scratch.lin_o.all(),
+        snap_state,
+        t,
+        t32,
+    )?;
+
+    dispatch_out(batch, scratch, w, t, t32)?;
+
+    dense::gemv(batch, scratch.blk.all(), &w.out, scratch.lin_o.all(), t)
+}
+
+/// `kernel_qwen4_gdn_front` over `t32` rows of explicit views: the conv over
+/// `qkv` with `hist` (in place), q/k normalisation, and the `alpha`/`beta`
+/// projections of `mixed` into `ga`/`gb`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches kernel_qwen4_gdn_front buffer bindings"
+)]
+fn dispatch_front(
+    batch: &mut Batch<'_>,
+    w: &ResGdn,
+    qkv: View<'_>,
+    hist: View<'_>,
+    mixed: View<'_>,
+    ga: View<'_>,
+    gb: View<'_>,
+    snap_hist: Option<View<'_>>,
+    t32: u32,
+) -> Result<()> {
+    let row_bytes = u32::try_from(w.alpha.ty.row_bytes(N_EMBD))
+        .map_err(|_| Error::Format("gdn_front row_bytes".into()))?;
+    let front_args = GdnFrontArgs {
+        n_tokens: t32,
+        n_k_head: u32::try_from(LIN_K_HEADS).map_err(|_| Error::Format("gdn n_k_head".into()))?,
+        n_v_head: u32::try_from(LIN_V_HEADS).map_err(|_| Error::Format("gdn n_v_head".into()))?,
+        head_dim: u32::try_from(LIN_HEAD_DIM).map_err(|_| Error::Format("gdn head_dim".into()))?,
+        conv_kernel: u32::try_from(LIN_CONV)
+            .map_err(|_| Error::Format("gdn conv_kernel".into()))?,
+        weight_type: w.alpha.ty.ggml_type(),
+        in_dim: u32::try_from(N_EMBD).map_err(|_| Error::Format("gdn in_dim".into()))?,
+        row_bytes,
+        snap_tok: if snap_hist.is_some() { 0 } else { u32::MAX },
+        snap2_tok: u32::MAX,
+        pad1: 0,
+        pad2: 0,
+    };
+    let snap_hist_view = snap_hist.unwrap_or(hist);
+    let nth = if batch.context().is_m5() { 1024 } else { 256 };
+    batch.dispatch(
+        "kernel_qwen4_gdn_front",
+        0,
+        &Args::new()
+            .val(0, &front_args)
+            .buf(1, qkv)
+            .buf(2, hist)
+            .buf(3, w.conv.buf.all())
+            .buf(4, mixed)
+            .buf(5, w.alpha.buf.all())
+            .buf(6, w.beta.buf.all())
+            .buf(7, w.a.buf.all())
+            .buf(8, w.dt_bias.buf.all())
+            .buf(9, ga)
+            .buf(10, gb)
+            .buf(11, snap_hist_view)
+            .buf(12, hist),
+        Grid::Groups([LIN_K_HEADS, 1, 1], [nth, 1, 1]),
+    )
+}
+
+/// `kernel_qwen4_gdn_scan_r4` (or `_scan` at `t in 3..=8`) over explicit
+/// views: advances `state` and writes the per-head outputs into `lin_o`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches kernel_qwen4_gdn_scan buffer bindings"
+)]
+fn dispatch_scan(
+    batch: &mut Batch<'_>,
+    qkv: View<'_>,
+    ga: View<'_>,
+    gb: View<'_>,
+    state: View<'_>,
+    lin_o: View<'_>,
+    snap_state: Option<View<'_>>,
+    t: usize,
+    t32: u32,
+) -> Result<()> {
     let scan_args = GdnScanArgs {
         n_tokens: t32,
         n_k_head: u32::try_from(LIN_K_HEADS).map_err(|_| Error::Format("scan n_k_head".into()))?,
@@ -261,11 +326,11 @@ fn scan_out_proj(
     let snap_view = snap_state.unwrap_or(state);
     let scan_kargs = Args::new()
         .val(0, &scan_args)
-        .buf(1, scratch.qkv.all())
-        .buf(2, scratch.ga.all())
-        .buf(3, scratch.gb.all())
+        .buf(1, qkv)
+        .buf(2, ga)
+        .buf(3, gb)
         .buf(4, state)
-        .buf(5, scratch.lin_o.all())
+        .buf(5, lin_o)
         .buf(6, snap_view)
         .buf(7, state);
     if t <= 2 || t > 8 {
@@ -283,7 +348,90 @@ fn scan_out_proj(
             Grid::Groups([LIN_HEAD_DIM, LIN_V_HEADS, 1], [32, 1, 1]),
         )?;
     }
+    Ok(())
+}
 
+/// The row-independent input projections of a GDN layer for a batched
+/// fan-out step: `qkv` and `gate` (z) gemvs over `t` rows of `s.mixed`.
+///
+/// # Errors
+/// A Metal failure.
+pub(crate) fn project(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResGdn,
+    t: usize,
+) -> Result<()> {
+    batch.overlap(|b| {
+        dense::gemv(b, scratch.qkv.all(), &w.qkv, scratch.mixed.all(), t)?;
+        dense::gemv(b, scratch.z.all(), &w.gate, scratch.mixed.all(), t)
+    })
+}
+
+/// The stateful middle of a GDN layer for one row of a batched fan-out
+/// step, bound to that row's views: the front (conv with `hist`, `alpha` and
+/// `beta` from `mixed`) and the scan advancing `state` into `lin_o`.
+///
+/// # Errors
+/// Mismatched `alpha`/`beta` types, undersized views, or a Metal failure.
+#[expect(clippy::too_many_arguments, reason = "one view per bound row")]
+pub(crate) fn front_scan_row(
+    batch: &mut Batch<'_>,
+    w: &ResGdn,
+    qkv: View<'_>,
+    mixed: View<'_>,
+    ga: View<'_>,
+    gb: View<'_>,
+    lin_o: View<'_>,
+    state: View<'_>,
+    hist: View<'_>,
+) -> Result<()> {
+    if w.alpha.ty != w.beta.ty {
+        return Err(Error::Format(
+            "qwen4 gdn_front requires matching alpha/beta types".into(),
+        ));
+    }
+    if !state.holds_f32(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM)
+        || !hist.holds_f32((LIN_CONV - 1) * LIN_CONV_DIM)
+        || !qkv.holds_f32(LIN_CONV_DIM)
+        || !mixed.holds_f32(N_EMBD)
+        || !ga.holds_f32(LIN_V_HEADS)
+        || !gb.holds_f32(LIN_V_HEADS)
+        || !lin_o.holds_f32(LIN_V_HEADS * LIN_HEAD_DIM)
+    {
+        return Err(Error::Format(
+            "qwen4 gdn::front_scan_row: undersized view".into(),
+        ));
+    }
+    dispatch_front(batch, w, qkv, hist, mixed, ga, gb, None, 1)?;
+    dispatch_scan(batch, qkv, ga, gb, state, lin_o, None, 1, 1)
+}
+
+/// The row-independent tail of a GDN layer for a batched fan-out step:
+/// `kernel_qwen4_gdn_out` (norm and gate by z, in place on `s.lin_o`) and the
+/// `ssm_out` gemv into `s.blk`, over `t` rows.
+///
+/// # Errors
+/// A Metal failure.
+pub(crate) fn out_rows(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResGdn,
+    t: usize,
+) -> Result<()> {
+    let t32 = u32::try_from(t).map_err(|_| Error::Format("gdn_out n_tokens".into()))?;
+    dispatch_out(batch, scratch, w, t, t32)?;
+    dense::gemv(batch, scratch.blk.all(), &w.out, scratch.lin_o.all(), t)
+}
+
+/// `kernel_qwen4_gdn_out` over `t` rows of `s.lin_o` (in place) with `s.z`.
+fn dispatch_out(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResGdn,
+    t: usize,
+    t32: u32,
+) -> Result<()> {
     let out_args = GdnOutArgs {
         n_tokens: t32,
         n_head: u32::try_from(LIN_V_HEADS).map_err(|_| Error::Format("gdn_out n_head".into()))?,
@@ -301,6 +449,5 @@ fn scan_out_proj(
             .buf(3, w.norm.buf.all()),
         Grid::Groups([LIN_V_HEADS, t, 1], [32, 1, 1]),
     )?;
-
-    dense::gemv(batch, scratch.blk.all(), &w.out, scratch.lin_o.all(), t)
+    Ok(())
 }

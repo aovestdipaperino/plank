@@ -212,6 +212,54 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     }
     /// Drops any pending speculative draft or uncommitted verify state.
     fn invalidate_spec(&mut self) {}
+    /// A new stepper on the same weights holding a copy of this state, with
+    /// room for `cap` tokens in all: one sub-agent slot of a fan-out. The
+    /// copy advances independently of `self`.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] when the backend cannot fork, `cap` below
+    /// `len()`, or an allocation failure.
+    fn fork(&self, _cap: usize) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(Error::Unsupported("stepper cannot fork slots".into()))
+    }
+    /// Called once a fan-out's `n` slots are forked, before any slot runs:
+    /// a backend that batches slot steps allocates what that needs here.
+    ///
+    /// # Errors
+    /// An allocation failure; the fan-out is then abandoned.
+    fn begin_fanout(&mut self, _n: usize) -> Result<()> {
+        Ok(())
+    }
+    /// Called when a fan-out's slots are dropped.
+    fn end_fanout(&mut self) {}
+    /// Advances each `(slot, token)` of `active` by one token and returns
+    /// the argmax of each, in `active` order. `slots` were made by
+    /// [`Self::fork`] on `self`, which is not advanced. The default steps
+    /// the slots one after another; a backend that can batch rows from
+    /// different slots into one pass overrides it.
+    ///
+    /// # Errors
+    /// A slot index out of range, or a backend failure.
+    fn forward_greedy_slots(
+        &mut self,
+        slots: &mut [Self],
+        active: &[(usize, u32)],
+    ) -> Result<Vec<u32>>
+    where
+        Self: Sized,
+    {
+        let mut out = Vec::with_capacity(active.len());
+        for &(sid, tok) in active {
+            let slot = slots
+                .get_mut(sid)
+                .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {sid}")))?;
+            out.push(slot.forward_greedy(tok)?);
+        }
+        Ok(out)
+    }
 }
 
 #[derive(Debug)]
@@ -330,6 +378,26 @@ impl Stepper for CpuStepper {
     fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
         let row = self.forward(&[tok], true)?.expect("logits were asked for");
         Ok(argmax(&row))
+    }
+
+    fn fork(&self, cap: usize) -> Result<Self> {
+        if cap < self.st.len() {
+            return Err(Error::Format(format!(
+                "qwen4: fork capacity {cap} below the {} tokens held",
+                self.st.len()
+            )));
+        }
+        Ok(Self {
+            model: Arc::clone(&self.model),
+            pool: Arc::clone(&self.pool),
+            yarn_factor: self.yarn_factor,
+            cap,
+            st: self.st.clone(),
+            steering: self.steering.clone(),
+            last_r: None,
+            pending_draft: None,
+            active_verify: None,
+        })
     }
 
     fn save_ckpt(&self) -> Result<Recurrent> {
@@ -749,6 +817,19 @@ pub struct Session<S: Stepper> {
     logits: Option<Vec<f32>>,
     last_replay: usize,
     pending_spec: Option<[u32; 2]>,
+    /// Fan-out slots forked at `tokens.len()` ([`Self::fork_slots`]); empty
+    /// outside a fan-out. The session itself never moves while they live.
+    slots: Vec<S>,
+    /// Per slot, the recurrent state at the end of its last
+    /// [`SLOT_MARKS`] prefills, oldest first: where [`Self::slot_truncate`]
+    /// rolls a slot back to when its generated tail (or the generation
+    /// prefix before it) does not survive into the next round's prompt.
+    slot_marks: Vec<Vec<S::Ckpt>>,
+    /// The session's tokens when the slots were forked: a slot re-forked
+    /// later must start from exactly these.
+    slot_prefix: Vec<u32>,
+    /// Total tokens each slot holds at most.
+    slot_cap: usize,
 }
 
 /// `n` as a span length.
@@ -785,6 +866,10 @@ impl<S: Stepper> Session<S> {
             logits: None,
             last_replay: 0,
             pending_spec: None,
+            slots: Vec::new(),
+            slot_marks: Vec::new(),
+            slot_prefix: Vec::new(),
+            slot_cap: 0,
         })
     }
 
@@ -1347,6 +1432,191 @@ impl<S: Stepper> Session<S> {
             return Err(self.undo(old, e));
         }
         Ok(())
+    }
+}
+
+/// Rollback marks a fan-out slot keeps: enough for a round's prompt body and
+/// its generation prefix, prefilled as two spans.
+pub const SLOT_MARKS: usize = 2;
+
+/// Fan-out slots: independent copies of the session's state at its current
+/// depth, each advanced by its own sub-agent, while the session itself (its
+/// tokens, spans and checkpoints) stays exactly where it was forked.
+impl<S: Stepper> Session<S> {
+    /// Forks `n` slots at `tokens().len()`, each with room for `suffix_cap`
+    /// more tokens. Any earlier slots are dropped first.
+    ///
+    /// # Errors
+    /// `n == 0`, a backend that cannot fork, or an allocation failure (no
+    /// slot is kept then).
+    pub fn fork_slots(&mut self, n: usize, suffix_cap: usize) -> Result<()> {
+        self.drop_slots();
+        if n == 0 {
+            return Err(Error::Format(
+                "qwen4: fork_slots needs at least one slot".into(),
+            ));
+        }
+        self.pending_spec = None;
+        self.s.invalidate_spec();
+        let cap = self.tokens.len() + suffix_cap;
+        let mut slots = Vec::with_capacity(n);
+        for _ in 0..n {
+            slots.push(self.s.fork(cap)?);
+        }
+        self.s.begin_fanout(n)?;
+        self.slot_marks = (0..n).map(|_| Vec::new()).collect();
+        self.slots = slots;
+        self.slot_prefix.clone_from(&self.tokens);
+        self.slot_cap = cap;
+        Ok(())
+    }
+
+    /// Tokens slot `slot` holds past the fork point, or `None` without
+    /// such a slot.
+    #[must_use]
+    pub fn slot_len(&self, slot: usize) -> Option<usize> {
+        self.slots
+            .get(slot)
+            .map(|s| s.len().saturating_sub(self.slot_prefix.len()))
+    }
+
+    /// Cuts slot `slot` back to at most `n` tokens past the fork point and
+    /// returns how many it keeps: all it holds when that is no more than
+    /// `n`, else the end of the newest of its last [`SLOT_MARKS`] prefills
+    /// within `n`, else none (the slot is forked afresh from the session).
+    ///
+    /// # Errors
+    /// No such slot; the session no longer at the fork point (a fresh fork
+    /// would start from the wrong state); or a backend failure.
+    pub fn slot_truncate(&mut self, slot: usize, n: usize) -> Result<usize> {
+        let base = self.slot_prefix.len();
+        let len = self
+            .slot_len(slot)
+            .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {slot}")))?;
+        if len <= n {
+            return Ok(len);
+        }
+        let marks = &mut self.slot_marks[slot];
+        while let Some(mark) = marks.last() {
+            if S::ckpt_depth(mark) <= base + n {
+                self.slots[slot].restore_ckpt(mark)?;
+                return Ok(S::ckpt_depth(mark) - base);
+            }
+            marks.pop();
+        }
+        if self.tokens != self.slot_prefix {
+            return Err(Error::Format(
+                "qwen4: the session moved since its slots were forked".into(),
+            ));
+        }
+        self.slots[slot] = self.s.fork(self.slot_cap)?;
+        Ok(0)
+    }
+
+    /// Keeps only the slots `order` names, renumbered in that order (slot
+    /// `i` becomes old slot `order[i]`).
+    ///
+    /// # Errors
+    /// An index out of range or named twice; the slots are then unchanged.
+    ///
+    /// # Panics
+    /// Never: `order` is checked to name each slot at most once first.
+    pub fn retain_slots(&mut self, order: &[usize]) -> Result<()> {
+        let mut seen = vec![false; self.slots.len()];
+        for &i in order {
+            match seen.get_mut(i) {
+                Some(f) if !*f => *f = true,
+                _ => return Err(Error::Format(format!("qwen4: bad slot order {order:?}"))),
+            }
+        }
+        let mut old: Vec<Option<(S, Vec<S::Ckpt>)>> = std::mem::take(&mut self.slots)
+            .into_iter()
+            .zip(std::mem::take(&mut self.slot_marks))
+            .map(Some)
+            .collect();
+        for &i in order {
+            let (st, mark) = old[i].take().expect("each index once");
+            self.slots.push(st);
+            self.slot_marks.push(mark);
+        }
+        if self.slots.is_empty() {
+            self.s.end_fanout();
+        }
+        Ok(())
+    }
+
+    /// Number of live fan-out slots.
+    #[must_use]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Prefills `toks` into slot `slot` and returns the argmax of its last
+    /// row.
+    ///
+    /// # Errors
+    /// No such slot, empty `toks`, too little room, or a backend failure.
+    ///
+    /// # Panics
+    /// If the backend returns no logits for a span that asked for them.
+    pub fn prefill_slot(&mut self, slot: usize, toks: &[u32]) -> Result<u32> {
+        let st = self
+            .slots
+            .get_mut(slot)
+            .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {slot}")))?;
+        if toks.is_empty() {
+            return Err(Error::Format("qwen4: prefill_slot with no tokens".into()));
+        }
+        if st.len() + toks.len() > st.cap() {
+            return Err(Error::Format(format!(
+                "qwen4: slot {slot} holds {} of {}; {} more do not fit",
+                st.len(),
+                st.cap(),
+                toks.len()
+            )));
+        }
+        let logits = st.forward(toks, true)?.expect("a prefill asks for logits");
+        let mark = st.save_ckpt()?;
+        let marks = &mut self.slot_marks[slot];
+        if marks.len() == SLOT_MARKS {
+            marks.remove(0);
+        }
+        marks.push(mark);
+        Ok(argmax(&logits))
+    }
+
+    /// Advances every `(slot, token)` of `active` by one token and returns
+    /// each slot's next greedy token, in `active` order.
+    ///
+    /// # Errors
+    /// No such slot, a slot out of room, or a backend failure.
+    pub fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>> {
+        let mut seen = vec![false; self.slots.len()];
+        for &(sid, _) in active {
+            if seen.get(sid).copied().unwrap_or(false) {
+                return Err(Error::Format(format!("qwen4: slot {sid} stepped twice")));
+            }
+            if let Some(f) = seen.get_mut(sid) {
+                *f = true;
+            }
+            let st = self
+                .slots
+                .get(sid)
+                .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {sid}")))?;
+            if st.len() >= st.cap() {
+                return Err(Error::Format(format!("qwen4: slot {sid} is full")));
+            }
+        }
+        self.s.forward_greedy_slots(&mut self.slots, active)
+    }
+
+    /// Drops every fan-out slot.
+    pub fn drop_slots(&mut self) {
+        if !self.slots.is_empty() {
+            self.slots.clear();
+            self.slot_marks.clear();
+            self.s.end_fanout();
+        }
     }
 }
 

@@ -92,6 +92,23 @@ pub fn step(
         ));
     }
 
+    project(batch, scratch, w, t)?;
+    core(batch, scratch, w, cache, pos3, rope, pos0, t)?;
+    dense::gemv(batch, scratch.blk.all(), &w.out, scratch.attn_o.all(), t)
+}
+
+/// The row-independent input projections of an attention layer over `t`
+/// rows of `s.mixed`: `q` (with its gate), `k`, `v`, and the indexer's
+/// `idx_q`/`idx_k`, into `s.qg`, `s.kp`, `s.vp`, `s.iq`, `s.ik`.
+///
+/// # Errors
+/// A Metal failure.
+pub(crate) fn project(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResAttn,
+    t: usize,
+) -> Result<()> {
     if t <= 2 {
         batch.overlap(|b| {
             dense::gemv(b, scratch.qg.all(), &w.q, scratch.mixed.all(), t)?;
@@ -114,7 +131,37 @@ pub fn step(
         dense::gemv(batch, scratch.iq.all(), &w.idx_q, scratch.mixed.all(), t)?;
         dense::gemv(batch, scratch.ik.all(), &w.idx_k, scratch.mixed.all(), t)?;
     }
+    Ok(())
+}
 
+/// The stateful middle of an attention layer over `t` rows already
+/// projected into `s` ([`project`]): rope and cache writes, the indexer's
+/// block keys, and sparse attention into `s.attn_o`.
+///
+/// # Errors
+/// `pos0 + t` past the cache or `pos3`, or a Metal failure.
+#[expect(clippy::too_many_arguments, reason = "the planned interface")]
+pub(crate) fn core(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResAttn,
+    cache: &LayerCache,
+    pos3: View<'_>,
+    rope: &RopeArgs,
+    pos0: usize,
+    t: usize,
+) -> Result<()> {
+    if t == 0 || t > scratch.cap_tokens {
+        return Err(Error::Unsupported(format!(
+            "qwen4::attn::core requires T in 1..={} (got {t})",
+            scratch.cap_tokens
+        )));
+    }
+    if pos0 + t > cache.ctx_cap() || pos3.bytes() < (pos0 + t) * 16 {
+        return Err(Error::Format(
+            "qwen4 attn::core: pos0 + t exceeds cache_cap or pos3".into(),
+        ));
+    }
     attn_prep(batch, scratch, w, cache, pos3, rope, pos0, t)?;
 
     let last = pos0 + t - 1;
@@ -132,8 +179,7 @@ pub fn step(
         )?;
     }
 
-    attention_core(batch, scratch, cache, n_blocks_after, pos0, t)?;
-    dense::gemv(batch, scratch.blk.all(), &w.out, scratch.attn_o.all(), t)
+    attention_core(batch, scratch, cache, n_blocks_after, pos0, t)
 }
 
 /// `ds4_gpu_qwen4_attn_prep_tensor` (`ds4_metal.m` ~49141).

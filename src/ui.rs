@@ -1595,7 +1595,11 @@ struct SubagentDone {
 struct BatchedSlot {
     label: String,
     task: String,
+    /// The parent transcript the slot was forked from, then the slot's own
+    /// turns from `base` on.
     session: Session,
+    /// Where the slot's own turns start in `session.transcript`.
+    base: usize,
     output: String,
     done: bool,
     force_final: bool,
@@ -1629,9 +1633,15 @@ impl BatchedEnv {
 /// Duplicate labels are disambiguated (e.g. four "general-purpose" subtasks ->
 /// "general-purpose #1" .. "general-purpose #4") so `SubagentPane::begin` opens a
 /// distinct roster row for every concurrent sub-agent.
+///
+/// Each slot starts from a copy of `parent`'s prefix and transcript, exactly
+/// as a serial sub-agent forks from it: the slot sees the same conversation,
+/// and the engine's shared prefix is the parent's live KV, so the fan-out
+/// neither re-prefills the conversation nor discards the parent's cache.
 fn open_batched_slots(
     specs: &[(String, String, Option<String>)],
     goal: Option<&crate::goal::GoalState>,
+    parent: &Session,
 ) -> Vec<BatchedSlot> {
     let mut label_totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for (label, _, _) in specs {
@@ -1650,6 +1660,9 @@ fn open_batched_slots(
                 label.clone()
             };
             let mut session = Session::new();
+            session.prefix.clone_from(&parent.prefix);
+            session.transcript.clone_from(&parent.transcript);
+            let base = session.transcript.len();
             session.push(Message::user(crate::agents::task_message(
                 body.as_deref(),
                 task,
@@ -1660,6 +1673,7 @@ fn open_batched_slots(
                 label: display_label,
                 task: task.clone(),
                 session,
+                base,
                 output: String::new(),
                 done: false,
                 force_final: false,
@@ -5469,7 +5483,11 @@ impl Agent<'_> {
                 }
             }
             if eligible {
-                let reports = self.run_batched_fanout(&specs);
+                let width = crate::settings::active().agents.max_parallel.max(1);
+                let mut reports = Vec::with_capacity(specs.len());
+                for group in specs.chunks(width) {
+                    reports.extend(self.run_batched_fanout(group));
+                }
                 let mut out = String::new();
                 for (i, (st, (_, report))) in parsed.iter().zip(reports).enumerate() {
                     let _ = writeln!(out, "Subtask {} ({name}):\n{report}", i + 1, name = st.name);
@@ -5514,7 +5532,7 @@ impl Agent<'_> {
         specs: &[(String, String, Option<String>)],
     ) -> Vec<(String, String)> {
         const MAX_ROUNDS: usize = 40;
-        let mut slots = open_batched_slots(specs, self.active_goal());
+        let mut slots = open_batched_slots(specs, self.active_goal(), &self.session);
 
         let labels: Vec<&str> = slots.iter().map(|s| s.label.as_str()).collect();
         self.emit_sub(crate::worker::UiEvent::Dim(crate::tui::subagents_signpost(
@@ -5801,7 +5819,9 @@ impl Agent<'_> {
             }
             self.emit_sub(crate::worker::UiEvent::SubEnd);
 
-            let report = last_assistant_text(&slot.session.transcript);
+            // Only the slot's own turns: a slot that never answered must not
+            // report the parent's last assistant message as its own.
+            let report = last_assistant_text(&slot.session.transcript[slot.base..]);
             let (out, outcome) = match (&slot.error, report) {
                 (Some(e), _) => (
                     format!("Tool error: sub-agent failed: {e}\n"),
@@ -13363,7 +13383,13 @@ the original is frozen and listed in /tree"
             return None;
         }
         if let Some(local_specs) = self.batched_fanout_specs(calls) {
-            return Some(self.run_batched_fanout(&local_specs));
+            // `agents.maxParallel` bounds how many decode together; a wider
+            // block runs as consecutive batches, results kept in call order.
+            let mut results = Vec::with_capacity(local_specs.len());
+            for group in local_specs.chunks(budget) {
+                results.extend(self.run_batched_fanout(group));
+            }
+            return Some(results);
         }
         // Resolve every call before touching the cache, so an ineligible block
         // leaves no engine removed and no transcript disturbed.
@@ -13428,8 +13454,13 @@ the original is frozen and listed in /tree"
     /// Inkling 2 Metal): when every call targets the main local engine (no alt
     /// engine, no git worktree isolation), decode all sub-agents together in
     /// batched GPU passes over a shared prefix.
+    ///
+    /// A call with no `name` is the general-purpose sub-agent and joins the
+    /// batch with no persona, labelled as the serial path labels it. A name
+    /// that matches no offered definition sends the block to the serial path,
+    /// which runs it general-purpose *and* tells the model so.
     fn batched_fanout_specs(
-        &self,
+        &mut self,
         calls: &[ToolCall],
     ) -> Option<Vec<(String, String, Option<String>)>> {
         if !self.engine.supports_batch_fanout() {
@@ -13446,13 +13477,27 @@ the original is frozen and listed in /tree"
                 return None;
             }
             let name = call.arg_value("name").unwrap_or("").trim();
+            if name.is_empty() {
+                local_specs.push((String::new(), task.to_owned(), None));
+                continue;
+            }
             let def = self.agents.iter().find(|d| d.name == name && d.auto)?;
             if def.engine.is_some() || def.isolate {
                 return None;
             }
             local_specs.push((def.name.clone(), task.to_owned(), Some(def.body.clone())));
         }
-        (local_specs.len() >= 2).then_some(local_specs)
+        if local_specs.len() < 2 {
+            return None;
+        }
+        // Label the unnamed ones only once the block is known to batch, so an
+        // ineligible block does not consume labels the serial path then skips.
+        for spec in &mut local_specs {
+            if spec.0.is_empty() {
+                spec.0 = self.next_unnamed_subagent_label();
+            }
+        }
+        Some(local_specs)
     }
 
     /// Takes the alt engine for every resolved spec and opens a [`FanoutSlot`]
@@ -39904,6 +39949,141 @@ mod tests {
         let _settings_guard =
             crate::settings::install_for_test(crate::settings::Settings::default());
         clear_vars(&vars);
+    }
+
+    /// A local engine that decodes a fan-out in batched passes: every
+    /// `generate_batch` call's prompts are recorded, and each prompt is
+    /// answered with a report naming the task it carries.
+    #[derive(Debug, Default)]
+    struct BatchEngine {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl Engine for BatchEngine {
+        fn ctx_size(&self) -> i32 {
+            100_000
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text("serial\n".to_string()));
+            Ok(GenerationStats::default())
+        }
+        fn generate_batch(
+            &mut self,
+            prompts: &[&str],
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(prompts.iter().map(|p| (*p).to_string()).collect());
+            Some(
+                prompts
+                    .iter()
+                    .map(|p| {
+                        let task = ["alpha", "beta", "gamma"]
+                            .into_iter()
+                            .find(|t| p.contains(&format!("task {t}")))
+                            .unwrap_or("none");
+                        Ok((
+                            format!("</think>report {task}\n"),
+                            GenerationStats::default(),
+                        ))
+                    })
+                    .collect(),
+            )
+        }
+    }
+
+    /// Unnamed `agent` calls (the general-purpose sub-agent) take the batched
+    /// path on an engine that offers it: one batched pass for the block, each
+    /// slot forked from the parent conversation as a serial sub-agent is, the
+    /// parent transcript left as it was, and each report in call order.
+    #[test]
+    fn unnamed_agent_calls_fan_out_in_batched_passes_over_the_parent_context() {
+        let dir = scratch_dir("fanout-batched-unnamed");
+        let cfg = test_cfg();
+        let engine = BatchEngine::default();
+        let calls_seen = std::sync::Arc::clone(&engine.calls);
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent
+            .session
+            .push(Message::user("parent question PARENT-MARK"));
+        let before = agent.session.transcript.len();
+        let calls = vec![
+            agent_call("task alpha", None),
+            agent_call("task beta", None),
+        ];
+        let results = agent.run_agent_fanout(&calls).expect("batched");
+        assert_eq!(results.len(), 2);
+        assert!(results[0].1.contains("report alpha"), "{:?}", results[0]);
+        assert!(results[1].1.contains("report beta"), "{:?}", results[1]);
+        assert_eq!(agent.session.transcript.len(), before, "parent untouched");
+        let seen = calls_seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "one batched pass: {seen:?}");
+        assert_eq!(seen[0].len(), 2);
+        for p in &seen[0] {
+            assert!(
+                p.contains("PARENT-MARK"),
+                "slot forked from the parent: {p}"
+            );
+        }
+    }
+
+    /// `agents.maxParallel` caps how many slots decode together: a wider block
+    /// runs as consecutive batches, still answered in call order.
+    #[test]
+    fn batched_fanout_runs_in_groups_of_max_parallel() {
+        let dir = scratch_dir("fanout-batched-groups");
+        let cfg = test_cfg();
+        let engine = BatchEngine::default();
+        let calls_seen = std::sync::Arc::clone(&engine.calls);
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        let mut settings = crate::settings::Settings::default();
+        settings.agents.max_parallel = 2;
+        let _settings_guard = crate::settings::install_for_test(settings);
+        let calls = vec![
+            agent_call("task alpha", None),
+            agent_call("task beta", None),
+            agent_call("task gamma", None),
+        ];
+        let results = agent.run_agent_fanout(&calls).expect("batched");
+        let reports: Vec<&str> = results.iter().map(|r| r.1.as_str()).collect();
+        assert!(reports[0].contains("report alpha"), "{reports:?}");
+        assert!(reports[1].contains("report beta"), "{reports:?}");
+        assert!(reports[2].contains("report gamma"), "{reports:?}");
+        let widths: Vec<usize> = calls_seen.lock().unwrap().iter().map(Vec::len).collect();
+        assert_eq!(widths, [2, 1]);
+        let _settings_guard =
+            crate::settings::install_for_test(crate::settings::Settings::default());
+    }
+
+    /// A name no definition offers goes to the serial path, which runs it
+    /// general-purpose and tells the model so.
+    #[test]
+    fn an_unknown_agent_name_keeps_the_block_serial() {
+        let dir = scratch_dir("fanout-batched-unknown");
+        let cfg = test_cfg();
+        let mut agent = test_agent_boxed(&dir, Box::new(BatchEngine::default()), &cfg);
+        let calls = vec![
+            agent_call("task alpha", None),
+            agent_call("task beta", Some("nope")),
+        ];
+        assert!(agent.run_agent_fanout(&calls).is_none());
     }
 
     #[test]

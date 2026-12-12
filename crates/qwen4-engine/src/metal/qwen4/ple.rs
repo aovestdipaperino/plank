@@ -73,16 +73,51 @@ pub(crate) fn apply_r_snap(
             "qwen4 ple::apply: undersized snap_ple_hist".into(),
         ));
     }
-    let weight_f16 = match weights.conv.ty {
-        WType::F16 => 1u32,
-        WType::F32 => 0u32,
-        other => {
-            return Err(Error::Unsupported(format!(
-                "qwen4 ple_conv unsupported tap type {other:?}"
-            )));
-        }
-    };
+    let weight_f16 = conv_weight_f16(weights)?;
+    gate(batch, scratch, weights, residual, t)?;
+    let t32 = u32::try_from(t).map_err(|_| Error::Format("ple n_tokens".into()))?;
+    ple_conv(
+        batch,
+        scratch,
+        weights,
+        residual,
+        ple_hist,
+        snap_ple_hist,
+        t32,
+        weight_f16,
+    )
+}
 
+/// `kernel_qwen4_ple_conv`'s tap-type flag.
+fn conv_weight_f16(weights: &ResPle) -> Result<u32> {
+    match weights.conv.ty {
+        WType::F16 => Ok(1),
+        WType::F32 => Ok(0),
+        other => Err(Error::Unsupported(format!(
+            "qwen4 ple_conv unsupported tap type {other:?}"
+        ))),
+    }
+}
+
+/// The row-independent half of the PLE block: the key/value gemvs over
+/// `s.ple_emb` and `kernel_qwen4_ple_gate` (one threadgroup per row) into
+/// `s.ple_gated` and `s.ple_normed`. Reads `residual`, writes nothing of it.
+///
+/// # Errors
+/// `t` outside `1..=s.cap_tokens`, or a Metal failure.
+pub(crate) fn gate(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    weights: &ResPle,
+    residual: View<'_>,
+    t: usize,
+) -> Result<()> {
+    if t == 0 || t > scratch.cap_tokens {
+        return Err(Error::Unsupported(format!(
+            "qwen4::ple::gate requires T in 1..={} (got {t})",
+            scratch.cap_tokens
+        )));
+    }
     if t <= 2 {
         batch.overlap(|b| {
             dense::gemv(
@@ -138,17 +173,34 @@ pub(crate) fn apply_r_snap(
             .buf(7, scratch.ple_gated.all())
             .buf(8, scratch.ple_normed.all()),
         Grid::Groups([t, 1, 1], [256, 1, 1]),
-    )?;
+    )
+}
 
-    ple_conv(
-        batch,
-        scratch,
-        weights,
-        residual,
-        ple_hist,
-        snap_ple_hist,
-        t32,
-        weight_f16,
+/// The stateful half of the PLE block for one token, bound to explicit
+/// rows (`HC_DIM` floats each) so a batched fan-out step can run it on one
+/// row of a shared scratch: the conv over `normed` and `ple_hist`, adding
+/// `gated + silu(conv)` into `residual` and advancing `ple_hist`.
+///
+/// # Errors
+/// An unsupported tap type, undersized views, or a Metal failure.
+pub(crate) fn conv_row(
+    batch: &mut Batch<'_>,
+    weights: &ResPle,
+    residual: View<'_>,
+    gated: View<'_>,
+    normed: View<'_>,
+    ple_hist: View<'_>,
+) -> Result<()> {
+    if !ple_hist.holds_f32((PLE_CONV - 1) * PLE_NGRAM * HC_DIM)
+        || !residual.holds_f32(HC_DIM)
+        || !gated.holds_f32(HC_DIM)
+        || !normed.holds_f32(HC_DIM)
+    {
+        return Err(Error::Format("qwen4 ple::conv_row: undersized view".into()));
+    }
+    let weight_f16 = conv_weight_f16(weights)?;
+    dispatch_conv(
+        batch, weights, residual, gated, normed, ple_hist, None, 1, weight_f16,
     )
 }
 
@@ -161,6 +213,34 @@ fn ple_conv(
     scratch: &Scratch,
     weights: &ResPle,
     residual: View<'_>,
+    ple_hist: View<'_>,
+    snap_ple_hist: Option<View<'_>>,
+    t32: u32,
+    weight_f16: u32,
+) -> Result<()> {
+    dispatch_conv(
+        batch,
+        weights,
+        residual,
+        scratch.ple_gated.all(),
+        scratch.ple_normed.all(),
+        ple_hist,
+        snap_ple_hist,
+        t32,
+        weight_f16,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches kernel_qwen4_ple_conv buffer bindings"
+)]
+fn dispatch_conv(
+    batch: &mut Batch<'_>,
+    weights: &ResPle,
+    residual: View<'_>,
+    gated: View<'_>,
+    normed: View<'_>,
     ple_hist: View<'_>,
     snap_ple_hist: Option<View<'_>>,
     t32: u32,
@@ -184,8 +264,8 @@ fn ple_conv(
         &Args::new()
             .val(0, &conv_args)
             .buf(1, residual)
-            .buf(2, scratch.ple_gated.all())
-            .buf(3, scratch.ple_normed.all())
+            .buf(2, gated)
+            .buf(3, normed)
             .buf(4, ple_hist)
             .buf(5, weights.conv.buf.all())
             .buf(6, snap_view)
