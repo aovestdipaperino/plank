@@ -1467,6 +1467,15 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         self.record_reply(reply_text, &prefix, &reply);
 
         let secs = start.elapsed().as_secs_f64();
+        let steady_tps = engine_api::engine::rate_since(steady_mark, generated);
+        kv_debug(|| {
+            format!(
+                "{} decode: {generated} tok in {secs:.2}s = {:.1} tok/s, steady {steady_tps:.1}, mtp {}",
+                F::LABEL,
+                f64::from(generated) / secs.max(1e-9),
+                opts.mtp
+            )
+        });
         Ok(GenerationStats {
             generated,
             tps: if secs > 0.0 {
@@ -1474,7 +1483,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             } else {
                 0.0
             },
-            steady_tps: engine_api::engine::rate_since(steady_mark, generated),
+            steady_tps,
             ctx_used: count(self.session.tokens().len()),
             interrupted,
             limit: engine_api::engine::pass_limit(generated, max_tokens, bound, interrupted),
@@ -1850,6 +1859,10 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         let mut done = vec![max_tokens == 0; n];
         let mut interrupted = false;
         let start = std::time::Instant::now();
+        // Decode time and tokens by how many slots stepped together, for the
+        // round's throughput line in the KV debug log.
+        let mut by_width: std::collections::BTreeMap<usize, (usize, f64)> =
+            std::collections::BTreeMap::new();
 
         loop {
             if interrupt() {
@@ -1883,7 +1896,12 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             if active.is_empty() {
                 break;
             }
-            match self.session.step_batch(&active) {
+            let step = std::time::Instant::now();
+            let stepped = self.session.step_batch(&active);
+            let entry = by_width.entry(active.len()).or_insert((0, 0.0));
+            entry.0 += active.len();
+            entry.1 += step.elapsed().as_secs_f64();
+            match stepped {
                 Ok(preds) => {
                     for (idx, &(s, t)) in active.iter().enumerate() {
                         cur_toks[s] = preds[idx];
@@ -1907,6 +1925,25 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             self.session.drop_slots();
         }
         let elapsed = start.elapsed().as_secs_f64();
+        kv_debug(|| {
+            let total: usize = generated.iter().sum();
+            let widths: Vec<String> = by_width
+                .iter()
+                .rev()
+                .map(|(w, (tok, secs))| {
+                    format!(
+                        "{w}x: {tok} tok {secs:.2}s {:.1} tok/s",
+                        f64::from(u32::try_from(*tok).unwrap_or(u32::MAX)) / secs.max(1e-9)
+                    )
+                })
+                .collect();
+            format!(
+                "{} fanout round: {n} slots, {total} tok in {elapsed:.2}s = {:.1} tok/s; {}",
+                F::LABEL,
+                f64::from(u32::try_from(total).unwrap_or(u32::MAX)) / elapsed.max(1e-9),
+                widths.join(", ")
+            )
+        });
         let results = (0..n)
             .map(|s| {
                 let gen_count = count(generated[s]);
