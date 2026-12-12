@@ -505,55 +505,189 @@ fn metal_fanout_throughput() {
     let Some(m) = model() else { return };
     let c = Context::new().expect("Metal");
     let w = Arc::new(Weights::load(&c, &m, 0).expect("weights"));
-    let depth = 4096;
-    let prefix: Vec<u32> = (0..depth)
-        .map(|i| 1_000 + (i * 7919 % 50_000) as u32)
-        .collect();
-    let mut parent = Graph::new(
-        Arc::clone(&c),
-        Arc::clone(&w),
-        Arc::clone(&m),
-        depth + 256,
-        512,
-    )
-    .expect("graph");
-    for chunk in prefix.chunks(512) {
-        parent.forward(chunk, Out::None).expect("prefix");
-    }
-    let steps = 32;
-    for n in [1usize, 2, 4, 8] {
-        let mut slots: Vec<Graph> = (0..n)
-            .map(|_| parent.fork_slot(depth + 128, 16).expect("fork"))
+    // QWEN4_FANOUT_DEPTHS / QWEN4_FANOUT_NS (comma lists) pick the
+    // depths and widths; QWEN4_FANOUT_SKIP_LONE=1 skips the interleaved run.
+    let list = |var: &str, default: &str| -> Vec<usize> {
+        std::env::var(var)
+            .unwrap_or_else(|_| default.to_owned())
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect()
+    };
+    let skip_lone = std::env::var("QWEN4_FANOUT_SKIP_LONE").is_ok_and(|v| v == "1");
+    for depth in list("QWEN4_FANOUT_DEPTHS", "4096") {
+        let prefix: Vec<u32> = (0..depth)
+            .map(|i| 1_000 + (i * 7919 % 50_000) as u32)
             .collect();
-        let t0 = Instant::now();
-        let mut tok = vec![42u32; n];
-        for _ in 0..steps {
-            for (g, t) in slots.iter_mut().zip(tok.iter_mut()) {
-                let mut id = 0;
-                g.forward(&[*t], Out::Argmax(&mut id)).expect("lone");
-                *t = id;
+        let mut parent = Graph::new(
+            Arc::clone(&c),
+            Arc::clone(&w),
+            Arc::clone(&m),
+            depth + 256,
+            512,
+        )
+        .expect("graph");
+        for chunk in prefix.chunks(512) {
+            parent.forward(chunk, Out::None).expect("prefix");
+        }
+        let steps = 32;
+        // QWEN4_FANOUT_SLOT_CAP sizes every slot's window (plank gives a
+        // persistent slot the whole context); QWEN4_FANOUT_WARM=1 runs the
+        // batched steps once before timing them.
+        let slot_cap = list("QWEN4_FANOUT_SLOT_CAP", "0")
+            .first()
+            .copied()
+            .unwrap_or(0)
+            .max(depth + 128);
+        for n in list("QWEN4_FANOUT_NS", "1,2,4,8") {
+            let mut slots: Vec<Graph> = (0..n)
+                .map(|_| parent.fork_slot(slot_cap, 16).expect("fork"))
+                .collect();
+            let t0 = Instant::now();
+            let mut tok = vec![42u32; n];
+            if !skip_lone {
+                for _ in 0..steps {
+                    for (g, t) in slots.iter_mut().zip(tok.iter_mut()) {
+                        let mut id = 0;
+                        g.forward(&[*t], Out::Argmax(&mut id)).expect("lone");
+                        *t = id;
+                    }
+                }
+            }
+            let lone = t0.elapsed().as_secs_f64().max(1e-9);
+            let mut slots: Vec<Graph> = (0..n)
+                .map(|_| parent.fork_slot(slot_cap, 16).expect("fork"))
+                .collect();
+            let mut driver = parent.fanout_driver(n).expect("driver");
+            let mut tok = vec![42u32; n];
+            // Warm the GPU up, then keep the best and the median of three
+            // trials: the clock and other load move single runs by 50%.
+            let mut trial = |count: usize| {
+                let t0 = Instant::now();
+                for _ in 0..count {
+                    let mut refs: Vec<&mut Graph> = slots.iter_mut().collect();
+                    tok = driver
+                        .forward_slots_greedy(&mut refs, &tok, None)
+                        .expect("batched");
+                }
+                t0.elapsed().as_secs_f64() * 1000.0 / count as f64
+            };
+            trial(8);
+            let mut ms: Vec<f64> = (0..3).map(|_| trial(steps)).collect();
+            ms.sort_by(f64::total_cmp);
+            let batched = ms[1] * steps as f64 / 1000.0;
+            let total = (n * steps) as f64;
+            let rate = |secs: f64| if secs > 1e-6 { total / secs } else { f64::NAN };
+            if skip_lone {
+                eprintln!(
+                    "depth={depth} n={n}: batched {:.1} tok/s, {:.2} ms/step best, {:.2} median",
+                    rate(batched),
+                    ms[0],
+                    ms[1]
+                );
+            } else {
+                eprintln!(
+                    "depth={depth} n={n}: interleaved {:.1} tok/s, batched {:.1} tok/s ({:.2}x), {:.2} ms/step best, {:.2} median",
+                    rate(lone),
+                    rate(batched),
+                    lone / batched,
+                    ms[0],
+                    ms[1]
+                );
             }
         }
-        let lone = t0.elapsed().as_secs_f64();
-        let mut slots: Vec<Graph> = (0..n)
-            .map(|_| parent.fork_slot(depth + 128, 16).expect("fork"))
+    }
+}
+
+/// Where a batched fan-out step's time goes, on slots that differ (each
+/// forked with its own suffix, so rows route to different experts) and, for
+/// comparison, on identical slots. Each configuration forks fresh slots,
+/// warms them up, then times its step with one stage left out
+/// ([`Graph::set_profile_skip`]); all of it in one process, alternating, so
+/// the GPU's drift between runs cannot bias one stage. Prints the median
+/// ms per step. `QWEN4_FANOUT_DEPTHS`, `QWEN4_FANOUT_NS` as in
+/// `metal_fanout_throughput`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "small synthetic ids and token counts"
+)]
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "timing; needs a model and an idle GPU"]
+fn metal_fanout_stage_profile() {
+    use std::fmt::Write as _;
+    const STAGES: [&str; 10] = [
+        "none", "same", "moe", "proj", "hc", "head", "attnrow", "gdnrow", "plerow", "none",
+    ];
+    use qwen4_engine::metal::Context;
+    use qwen4_engine::metal::qwen4::graph::{Graph, Out};
+    use qwen4_engine::metal::qwen4::weights::Weights;
+    use std::time::Instant;
+    let Some(m) = model() else { return };
+    let c = Context::new().expect("Metal");
+    let w = Arc::new(Weights::load(&c, &m, 0).expect("weights"));
+    let list = |var: &str, default: &str| -> Vec<usize> {
+        std::env::var(var)
+            .unwrap_or_else(|_| default.to_owned())
+            .split(',')
+            .filter_map(|v| v.trim().parse().ok())
+            .collect()
+    };
+    for depth in list("QWEN4_FANOUT_DEPTHS", "4096") {
+        let prefix: Vec<u32> = (0..depth)
+            .map(|i| 1_000 + (i * 7919 % 50_000) as u32)
             .collect();
-        let mut driver = parent.fanout_driver(n).expect("driver");
-        let t0 = Instant::now();
-        let mut tok = vec![42u32; n];
-        for _ in 0..steps {
-            let mut refs: Vec<&mut Graph> = slots.iter_mut().collect();
-            tok = driver
-                .forward_slots_greedy(&mut refs, &tok, None)
-                .expect("batched");
+        let mut parent = Graph::new(
+            Arc::clone(&c),
+            Arc::clone(&w),
+            Arc::clone(&m),
+            depth + 512,
+            512,
+        )
+        .expect("graph");
+        for chunk in prefix.chunks(512) {
+            parent.forward(chunk, Out::None).expect("prefix");
         }
-        let batched = t0.elapsed().as_secs_f64();
-        let total = (n * steps) as f64;
-        eprintln!(
-            "n={n}: interleaved {:.1} tok/s, batched {:.1} tok/s ({:.2}x)",
-            total / lone,
-            total / batched,
-            lone / batched
-        );
+        for n in list("QWEN4_FANOUT_NS", "1,8") {
+            let mut line = format!("depth={depth} n={n}:");
+            for stage in STAGES {
+                let same = stage == "same";
+                let mut tok = vec![42u32; n];
+                let mut slots: Vec<Graph> = (0..n)
+                    .map(|i| {
+                        let mut g = parent.fork_slot(depth + 256, 16).expect("fork");
+                        if !same {
+                            let suffix: Vec<u32> = (0..8)
+                                .map(|k| 2_000 + ((i * 7_919 + k * 104_729) % 60_000) as u32)
+                                .collect();
+                            let mut id = 0;
+                            g.forward(&suffix, Out::Argmax(&mut id)).expect("suffix");
+                            tok[i] = id;
+                        }
+                        g
+                    })
+                    .collect();
+                let mut driver = parent.fanout_driver(n).expect("driver");
+                let mut step = |driver: &mut Graph, count: usize| {
+                    let t0 = Instant::now();
+                    for _ in 0..count {
+                        let mut refs: Vec<&mut Graph> = slots.iter_mut().collect();
+                        tok = driver
+                            .forward_slots_greedy(&mut refs, &tok, None)
+                            .expect("batched");
+                    }
+                    t0.elapsed().as_secs_f64() * 1000.0 / count as f64
+                };
+                step(&mut driver, 4);
+                if !matches!(stage, "none" | "same") {
+                    driver.set_profile_skip(&[stage]);
+                }
+                let mut ms: Vec<f64> = (0..3).map(|_| step(&mut driver, 16)).collect();
+                ms.sort_by(f64::total_cmp);
+                let _ = write!(line, " {stage} {:.1}", ms[1]);
+            }
+            eprintln!("{line}");
+        }
     }
 }

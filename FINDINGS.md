@@ -5185,12 +5185,47 @@ named definition, so the common case never reached it on any engine.
   core on the slot's own scratch and cache. Logits agree with a lone slot's
   T = 1 step to within 2.5% of the CPU/Metal end-to-end bound
   (`2e-3 + 1e-4|x|`); one slot is bit-identical.
-- **Measured (LeanQwen Q4_K_M, M5 Max, depth 4096, no MTP on either side):**
-  1 slot 92 tok/s, 2 slots 138, 4 slots 157, 8 slots 189 aggregate
-  (`metal_fanout_throughput`, ignored test). Slots decode without MTP, which
-  gives serial decode about 1.39x, so against serial sub-agents *with* MTP the
-  gain is roughly 1.2x at 2 slots, 1.35x at 4, 1.65x at 8, and a fan-out's
-  last lone slot runs slower than a serial sub-agent would.
+- **Measured, isolated (LeanQwen Q4_K_M, M5 Max, idle and cool GPU):** one
+  batched step of 8 slots takes 37-39 ms at depth 4k and about 42 ms at 32k
+  (one slot: 11 ms), so 190-207 tok/s aggregate; depth costs little
+  (`metal_fanout_throughput`, ignored). **The GPU's state moves these numbers
+  by up to 50%**: after half an hour of sustained load (and with a Time
+  Machine backup running) the same step took 47-70 ms. Warm up, take a
+  median, and compare configurations in one process, alternating.
+- **Where an 8-slot step goes** (`metal_fanout_stage_profile`, ignored: the
+  time saved by leaving one stage out, slots forked with different suffixes,
+  depth 4k, 44 ms step): MoE 16 ms (3.2 ms for one slot: eight rows read up
+  to eight times the experts), per-slot attention core 8 ms (about 1 ms per
+  slot, mostly its many small dispatches and row copies), HC mixes 5.6 ms,
+  shared projections 2.8 ms (flat in the slot count: they batch), head 1.9
+  ms, per-slot GDN scan 1.6 ms, per-slot PLE conv about 0. Identical slots
+  (one suffix, one token) time the same as different ones (43.5 vs 44.7 ms).
+- **Measured in plank** (`/tmp` sudoku prompt, one `agent` call per
+  language, decode time only, tool time excluded): with lockstep rounds 74,
+  77 and 90 tok/s at 2, 4 and 8 sub-agents, because replies differ a lot in
+  length and most tokens decoded with one or two slots left; with the
+  step-driven fan-out and MTP on the lone slot 99, 92 and 104 tok/s, against
+  the parent's own MTP decode at 68-73 tok/s in the same runs (1.35-1.44x).
+  Those runs were on a warm GPU; the full batch ran at 97-115 tok/s there.
+- **The last slot speculates.** A slot decoding alone with MTP requested
+  steps through `Session::slot_spec_step` (draft with the slot's MTP head,
+  verify two tokens, keep what the model agrees with; greedy tokens are
+  unchanged, `metal_spec_stepped_slot_matches_plain_steps`). Forked slots
+  copy the parent's MTP cache rows. A batched step leaves the slot without a
+  hidden state to draft from, so its first lone step is plain.
+  `PLANK_QWEN4_FANOUT_MTP=0` turns it off.
+- **The fan-out is step-driven** (`Engine::fanout_begin`/`fanout_step`/
+  `fanout_resume`/`fanout_end`, `Agent::run_streamed_fanout`): a slot whose
+  reply ends is handed back at once, plank runs its tool calls and gives it
+  its next prompt (only the new turn is prefilled), and it rejoins the batch
+  while the others keep decoding. `generate_batch` runs on the same decode
+  loop (`NativeEngine::fanout_open`/`fanout_advance`/`fanout_close`).
+  Engines without persistent slots keep lockstep rounds. Tool calls still run
+  on the agent's thread, so every slot waits while one runs a build: in the
+  8-language run, about 480 s of decode in 679 s of wall time.
+- **The model invents agent names** (`csharp-sudoku`). The serial path runs
+  an unknown name as the general-purpose sub-agent with a note; the batched
+  path now does the same instead of refusing the whole block.
 - **Slots persist across rounds** (`NativeSession::slots_persist`,
   `Session::slot_truncate`/`retain_slots`): `generate_batch` used to fork and
   re-prefill every slot's whole private suffix every round, which made a

@@ -5684,12 +5684,16 @@ impl Agent<'_> {
             }
         }
         let mut replies = vec![0usize; n];
+        // One local pass across the decode steps, released only while
+        // finished slots run their tools: its start time is the footer's.
+        let mut local_pass = None;
         while !slots.iter().all(|s| s.done) {
-            let local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
+            if local_pass.is_none() {
+                local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
+            }
             let stepped = self
                 .engine
                 .fanout_step(&crate::interrupt::pending, &mut on_event);
-            drop(local_pass);
             let finished = match stepped {
                 Ok(finished) => finished,
                 Err(e) => {
@@ -5700,6 +5704,9 @@ impl Agent<'_> {
                     break;
                 }
             };
+            if !finished.is_empty() {
+                local_pass = None;
+            }
             for (i, result) in finished {
                 crate::debugmirror::flush_to(mirror_ids[i]);
                 replies[i] += 1;
@@ -5712,6 +5719,7 @@ impl Agent<'_> {
                 self.after_streamed_reply(env, &mut slots[i..=i], &reply, result);
             }
         }
+        drop(local_pass);
         self.engine.fanout_end();
         for &mid in &mirror_ids {
             crate::debugmirror::flush_to(mid);

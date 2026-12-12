@@ -114,6 +114,9 @@ pub enum Out<'a> {
 /// (`ds4_qwen4_gpu_graph`).
 #[derive(Debug)]
 pub struct Graph {
+    /// Stages a fan-out driver leaves out of its step, for profiling only
+    /// ([`Self::set_profile_skip`]); empty otherwise.
+    profile_skip: Vec<String>,
     ctx: Arc<Context>,
     w: Arc<Weights>,
     m: Arc<Model>,
@@ -250,6 +253,7 @@ impl Graph {
             mtp_scratch,
             mtp_cache,
             mtp_pos: 0,
+            profile_skip: Vec::new(),
             mtp_draft_rows_override: None,
             snap_lin_state,
             snap_lin_hist,
@@ -383,6 +387,15 @@ impl Graph {
         self.s.cap_tokens
     }
 
+    /// Profiling only: makes this fan-out driver leave `stages` out of every
+    /// [`Self::forward_slots_greedy`] step (`ple`, `plerow`, `hc`, `proj`,
+    /// `gdnrow`, `attnrow`, `moe`, `head`). The step's tokens and the slots'
+    /// state are then wrong; only its time means anything.
+    #[doc(hidden)]
+    pub fn set_profile_skip(&mut self, stages: &[&str]) {
+        self.profile_skip = stages.iter().map(|&s| s.to_owned()).collect();
+    }
+
     /// One batched decode step across fan-out slots: `toks[i]` is fed to
     /// `slots[i]` at that slot's own position, and the argmax of each row is
     /// returned in order. `self` is a [`Self::fanout_driver`]; the slots are
@@ -479,12 +492,13 @@ impl Graph {
 
         let this: &Self = self;
         let slots_ro: Vec<&Self> = slots.iter().map(|g| &**g).collect();
+        let skip = |stage: &str| this.profile_skip.iter().any(|s| s == stage);
         let mut batch = this.ctx.batch()?;
         let r = &this.s.r;
         for (il, layer) in this.w.layers.iter().enumerate() {
-            if let Some(ple_w) = &layer.ple {
+            if let Some(ple_w) = layer.ple.as_ref().filter(|_| !skip("ple")) {
                 ple::gate(&mut batch, &this.s, ple_w, r.all(), b)?;
-                for (i, slot) in slots_ro.iter().enumerate() {
+                for (i, slot) in slots_ro.iter().enumerate().filter(|_| !skip("plerow")) {
                     ple::conv_row(
                         &mut batch,
                         ple_w,
@@ -496,12 +510,16 @@ impl Graph {
                 }
             }
 
-            hc::mix(&mut batch, &this.s, &layer.hc_attn, r.all(), b)?;
+            if !skip("hc") {
+                hc::mix(&mut batch, &this.s, &layer.hc_attn, r.all(), b)?;
+            }
 
             match &layer.mixer {
                 ResMixer::Gdn(gw) => {
-                    gdn::project(&mut batch, &this.s, gw, b)?;
-                    for (i, slot) in slots_ro.iter().enumerate() {
+                    if !skip("proj") {
+                        gdn::project(&mut batch, &this.s, gw, b)?;
+                    }
+                    for (i, slot) in slots_ro.iter().enumerate().filter(|_| !skip("gdnrow")) {
                         let st = slot.lin_state[il].as_ref().expect("GDN state");
                         let hi = slot.lin_hist[il].as_ref().expect("GDN hist");
                         gdn::front_scan_row(
@@ -516,11 +534,15 @@ impl Graph {
                             hi.all(),
                         )?;
                     }
-                    gdn::out_rows(&mut batch, &this.s, gw, b)?;
+                    if !skip("proj") {
+                        gdn::out_rows(&mut batch, &this.s, gw, b)?;
+                    }
                 }
                 ResMixer::Attn(aw) => {
-                    attn::project(&mut batch, &this.s, aw, b)?;
-                    for (i, slot) in slots_ro.iter().enumerate() {
+                    if !skip("proj") {
+                        attn::project(&mut batch, &this.s, aw, b)?;
+                    }
+                    for (i, slot) in slots_ro.iter().enumerate().filter(|_| !skip("attnrow")) {
                         // The core's temporaries are sized by the slot's own
                         // context, so it runs on the slot's scratch: the
                         // projected row goes in, the attention output comes
@@ -559,13 +581,15 @@ impl Graph {
                             1,
                         )?;
                     }
-                    dense::gemv(
-                        &mut batch,
-                        this.s.blk.all(),
-                        &aw.out,
-                        this.s.attn_o.all(),
-                        b,
-                    )?;
+                    if !skip("proj") {
+                        dense::gemv(
+                            &mut batch,
+                            this.s.blk.all(),
+                            &aw.out,
+                            this.s.attn_o.all(),
+                            b,
+                        )?;
+                    }
                 }
             }
             this.encode_steering_if_active(
@@ -577,21 +601,25 @@ impl Graph {
             )?;
 
             let (mut r_alt, mut inj_alt) = (false, false);
-            this.encode_hc_ffn(
-                &mut batch,
-                &layer.hc_ffn,
-                b,
-                false,
-                &mut r_alt,
-                &mut inj_alt,
-            )?;
+            if !skip("hc") {
+                this.encode_hc_ffn(
+                    &mut batch,
+                    &layer.hc_ffn,
+                    b,
+                    false,
+                    &mut r_alt,
+                    &mut inj_alt,
+                )?;
+            }
             debug_assert!(!r_alt, "no ping-pong without decode fusions");
             let inj = if inj_alt {
                 &this.s.inj_alt
             } else {
                 &this.s.inj
             };
-            moe::step_with_r(&mut batch, &this.s, &layer.ffn, r.all(), inj.all(), b)?;
+            if !skip("moe") {
+                moe::step_with_r(&mut batch, &this.s, &layer.ffn, r.all(), inj.all(), b)?;
+            }
             this.encode_steering_if_active(
                 &mut batch,
                 r.all(),
@@ -605,8 +633,10 @@ impl Graph {
         }
 
         let all = this.all_logits.as_ref().expect("allocated above");
-        hc::mix(&mut batch, &this.s, &this.w.output_hc, r.all(), b)?;
-        dense::gemv(&mut batch, all.all(), &this.w.output, this.s.mixed.all(), b)?;
+        if !skip("head") {
+            hc::mix(&mut batch, &this.s, &this.w.output_hc, r.all(), b)?;
+            dense::gemv(&mut batch, all.all(), &this.w.output, this.s.mixed.all(), b)?;
+        }
         for i in 0..b {
             moe::argmax_to(
                 &mut batch,
