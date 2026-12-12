@@ -5220,9 +5220,17 @@ named definition, so the common case never reached it on any engine.
   its next prompt (only the new turn is prefilled), and it rejoins the batch
   while the others keep decoding. `generate_batch` runs on the same decode
   loop (`NativeEngine::fanout_open`/`fanout_advance`/`fanout_close`).
-  Engines without persistent slots keep lockstep rounds. Tool calls still run
-  on the agent's thread, so every slot waits while one runs a build: in the
-  8-language run, about 480 s of decode in 679 s of wall time.
+  Engines without persistent slots keep lockstep rounds.
+- **Tools run while the others decode.** During a streamed fan-out the engine
+  moves to a decoder thread (`decode_fanout`) and `Agent::engine` holds a
+  `FanoutBusyEngine` that answers the engine's identity (name, context,
+  locality, structured output: what tool dispatch asks) and refuses to
+  generate. The agent's thread runs a finished slot's tools, which need the
+  whole agent (permissions, hooks, `ask`), and sends its next prompt back;
+  the decoder applies resumes between steps and blocks only when every live
+  slot is out on a tool. Before this, every slot waited while one ran a
+  build: in the 8-language run, about 480 s of decode in 679 s of wall time.
+  A GPU-yield cycle cannot run inside a fan-out (the stand-in holds no GPU).
 - **The model invents agent names** (`csharp-sudoku`). The serial path runs
   an unknown name as the general-purpose sub-agent with a note; the batched
   path now does the same instead of refusing the whole block.
