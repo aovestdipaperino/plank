@@ -14,6 +14,16 @@ Install with `brew install aovestdipaperino/tap/plank-agent-beta`. Everything
 the betas below carried is in stable 7.0.0, and the 8.0.x betas start from
 stable 8.0.0.
 
+### 8.0.6
+
+**Parallel sub-agents share one batch on Qwen4.** A block of `agent` calls
+decodes as slots of one batch instead of one sub-agent after another, so the
+weights are read once per step for all of them. A finished sub-agent runs its
+tools while the others decode, and the last slot speculates with MTP.
+**A force quit keeps your session.** The second Ctrl-C that force-quits a
+stuck turn now saves the session and prints the stats table; during the
+memory pass it quits normally, as Ctrl-D does.
+
 ### 7.0.9
 
 **Flint joins the engines.** `plank --model flint` downloads Recursive's

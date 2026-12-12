@@ -7,6 +7,15 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+**v8.0.6: parallel sub-agents share one batch on Qwen4.**
+When the model calls several `agent` tools at once, plank no longer runs the
+sub-agents one after another: they decode together as slots of one batch, so
+the weights are read once per step for all of them. A sub-agent that finishes
+runs its tools while the others keep decoding, and the last one left decodes
+with MTP speculation. The same beta makes a force quit (a second Ctrl-C on a
+stuck turn) save your session and print the stats table instead of leaving
+with nothing.
+
 **v8.0.5: watch the memory pass, and stop it with Ctrl+B.**
 The `✍️` that shows in the footer while plank takes notes is now clickable: it
 opens a closable panel with what the memory pass is reading, its reasoning and
