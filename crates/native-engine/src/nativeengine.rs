@@ -278,6 +278,18 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
         Err(EngineError::unsupported())
     }
 
+    /// One step of a slot decoding alone, speculatively when the backend
+    /// can: feeds `tok` and returns the greedy continuation, `[next]` or,
+    /// when a draft was accepted, `[draft, next]` with the draft already fed.
+    /// `None` when the backend has no such step; the caller then uses
+    /// [`Self::step_batch`].
+    ///
+    /// # Errors
+    /// A failed step.
+    fn slot_spec_step(&mut self, _slot: usize, _tok: u32) -> Result<Option<Vec<u32>>, EngineError> {
+        Ok(None)
+    }
+
     /// Releases all temporary fanout slot buffers and returns to single-session mode.
     fn drop_slots(&mut self) {}
 
@@ -1863,6 +1875,9 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         // round's throughput line in the KV debug log.
         let mut by_width: std::collections::BTreeMap<usize, (usize, f64)> =
             std::collections::BTreeMap::new();
+        // A token a speculative step already fed, for slot `s`, and the one
+        // after it: emitted next without another step.
+        let mut prefed: Vec<Option<u32>> = vec![None; n];
 
         loop {
             if interrupt() {
@@ -1889,12 +1904,46 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                 generated[s] += 1;
                 if generated[s] >= max_tokens {
                     done[s] = true;
+                } else if let Some(next) = prefed[s].take() {
+                    cur_toks[s] = next;
                 } else {
                     active.push((s, t));
                 }
             }
             if active.is_empty() {
-                break;
+                if done.iter().all(|&d| d) {
+                    break;
+                }
+                continue;
+            }
+            // The last slot decoding alone speculates, as a lone generation
+            // would, instead of a one-row batched step.
+            if active.len() == 1 && opts.mtp {
+                let (s, t) = active[0];
+                let step = std::time::Instant::now();
+                match self.session.slot_spec_step(s, t) {
+                    Ok(Some(out)) if !out.is_empty() => {
+                        let entry = by_width.entry(0).or_insert((0, 0.0));
+                        entry.0 += out.len();
+                        entry.1 += step.elapsed().as_secs_f64();
+                        if let Some(track) = &mut self.fanout {
+                            track.held[s].push(t);
+                            if out.len() == 2 {
+                                track.held[s].push(out[0]);
+                            }
+                        }
+                        cur_toks[s] = out[0];
+                        prefed[s] = out.get(1).copied();
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.end_fanout();
+                        self.session.drop_slots();
+                        let msg = e.to_string();
+                        return Some((0..n).map(|_| Err(EngineError::new(msg.clone()))).collect());
+                    }
+                }
             }
             let step = std::time::Instant::now();
             let stepped = self.session.step_batch(&active);
@@ -1931,8 +1980,13 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                 .iter()
                 .rev()
                 .map(|(w, (tok, secs))| {
+                    let w = if *w == 0 {
+                        "1x+mtp".to_owned()
+                    } else {
+                        format!("{w}x")
+                    };
                     format!(
-                        "{w}x: {tok} tok {secs:.2}s {:.1} tok/s",
+                        "{w}: {tok} tok {secs:.2}s {:.1} tok/s",
                         f64::from(u32::try_from(*tok).unwrap_or(u32::MAX)) / secs.max(1e-9)
                     )
                 })
@@ -2095,6 +2149,10 @@ mod tests {
         slot_prefills: Vec<(usize, usize)>,
         /// What one slot claims to cost beyond its KV copy.
         slot_overhead: usize,
+        /// Lone slots take speculative steps that always accept the draft
+        /// while the script has one; counted in `spec_steps`.
+        slot_spec: bool,
+        spec_steps: usize,
     }
 
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -2197,6 +2255,26 @@ mod tests {
             }
             // The reply's next token; feeding it (`step_batch`) consumes it.
             Ok(st.script.front().copied().unwrap_or(0))
+        }
+        fn slot_spec_step(
+            &mut self,
+            slot: usize,
+            tok: u32,
+        ) -> Result<Option<Vec<u32>>, EngineError> {
+            if !self.slot_spec {
+                return Ok(None);
+            }
+            self.spec_steps += 1;
+            let st = &mut self.slots[slot];
+            st.held.push(tok);
+            st.script.pop_front();
+            let draft = st.script.front().copied().unwrap_or(0);
+            if st.script.len() < 2 {
+                return Ok(Some(vec![draft]));
+            }
+            st.held.push(draft);
+            st.script.pop_front();
+            Ok(Some(vec![draft, st.script.front().copied().unwrap_or(0)]))
         }
         fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, EngineError> {
             Ok(active
@@ -3073,5 +3151,47 @@ mod tests {
             usize::MAX,
             "saturates"
         );
+    }
+
+    /// The last slot decoding alone takes speculative steps when the turn
+    /// asks for MTP: two tokens per step where a draft is accepted, the
+    /// same replies, and the slot's held tokens still exactly what it fed.
+    #[test]
+    fn a_lone_slot_speculates_and_keeps_its_tokens() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Persist;
+        e.session.slot_spec = true;
+        let (r1, _) = fanout_rounds();
+        let refs: Vec<&str> = r1.iter().map(String::as_str).collect();
+        e.session.slot_scripts = ["ab", "cdefghij"]
+            .iter()
+            .map(|r| r.bytes().map(u32::from).collect())
+            .collect();
+        let opts = GenerationOptions {
+            n_predict: 16,
+            temperature: 0.0,
+            mtp: true,
+            ..GenerationOptions::default()
+        };
+        let out: Vec<String> = e
+            .generate_batch(&refs, &opts, &|| false, &mut |_, _| {})
+            .expect("batched")
+            .into_iter()
+            .map(|r| r.expect("slot").0)
+            .collect();
+        assert_eq!(out[0], "ab");
+        assert_eq!(out[1], "cdefghij");
+        assert!(
+            e.session.spec_steps > 0 && e.session.spec_steps < 6,
+            "{}",
+            e.session.spec_steps
+        );
+        let track = e.fanout.as_ref().expect("persisted");
+        for (s, slot) in e.session.slots.iter().enumerate() {
+            assert_eq!(
+                track.held[s], slot.held,
+                "slot {s}: tracked tokens are the fed ones"
+            );
+        }
     }
 }

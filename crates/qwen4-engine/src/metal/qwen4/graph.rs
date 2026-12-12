@@ -315,6 +315,12 @@ impl Graph {
                 s.copy_rows_to(&mut batch, d, n)?;
             }
         }
+        // The MTP predictor's rows too, so a slot that later decodes alone
+        // with speculation drafts from the same history the parent would.
+        let mtp_rows = self.mtp_pos.min(n);
+        if let (Some(d), Some(s)) = (&g.mtp_cache, &self.mtp_cache) {
+            s.copy_rows_to(&mut batch, d, mtp_rows)?;
+        }
         batch.copy(g.ple_hist.all(), self.ple_hist.all())?;
         if n > 0 {
             batch.copy(g.pos3.view(0, n * 16), self.pos3.view(0, n * 16))?;
@@ -322,6 +328,7 @@ impl Graph {
         batch.finish()?;
         g.ple_prev.copy_from_slice(&self.ple_prev);
         g.pos = n;
+        g.mtp_pos = if g.mtp_cache.is_some() { mtp_rows } else { 0 };
         g.mrope_delta = self.mrope_delta;
         Ok(g)
     }

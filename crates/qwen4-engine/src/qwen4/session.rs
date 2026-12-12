@@ -1619,6 +1619,50 @@ impl<S: Stepper> Session<S> {
         self.s.forward_greedy_slots(&mut self.slots, active)
     }
 
+    /// One speculative step on slot `slot`: feeds `tok`, drafts the token
+    /// after it with the MTP head, verifies both in one pass, and keeps what
+    /// the model agrees with. Returns the greedy continuation: `[next]` when
+    /// the draft was rejected, `[draft, next]` when it was accepted (the
+    /// draft is then already fed). When speculation is unavailable (no MTP
+    /// head, no room for two, no hidden state to draft from yet, as after a
+    /// batched step) the slot takes one plain step on its own, which leaves
+    /// that hidden state for the next call to draft from.
+    ///
+    /// # Errors
+    /// An unknown or full slot, or a backend failure (the slot is then
+    /// unusable).
+    pub fn slot_spec_step(&mut self, slot: usize, tok: u32) -> Result<Vec<u32>> {
+        let st = self
+            .slots
+            .get_mut(slot)
+            .ok_or_else(|| Error::Format(format!("qwen4: no fan-out slot {slot}")))?;
+        if st.len() >= st.cap() {
+            return Err(Error::Format(format!("qwen4: slot {slot} is full")));
+        }
+        let verified = if st.supports_spec() && st.len() + 2 <= st.cap() {
+            st.spec_verify_greedy(tok, 1)?
+        } else {
+            None
+        };
+        let Some((drafts, targets)) = verified else {
+            return Ok(vec![st.forward_greedy(tok)?]);
+        };
+        let (Some(&draft), Some(&t0), Some(&t1)) =
+            (drafts.first(), targets.first(), targets.get(1))
+        else {
+            return Err(Error::Format(
+                "qwen4: a verify step without a draft and two targets".into(),
+            ));
+        };
+        if draft == t0 {
+            st.spec_commit(2)?;
+            Ok(vec![draft, t1])
+        } else {
+            st.spec_commit(1)?;
+            Ok(vec![t0])
+        }
+    }
+
     /// Drops every fan-out slot.
     pub fn drop_slots(&mut self) {
         if !self.slots.is_empty() {

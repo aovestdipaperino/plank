@@ -416,6 +416,56 @@ mod metal {
         );
     }
 
+    /// A slot left to decode alone steps speculatively (MTP draft plus a
+    /// two-token verify) and yields exactly the tokens a plainly stepped slot
+    /// does, after batched steps have left it without a hidden state to
+    /// draft from.
+    #[test]
+    fn metal_spec_stepped_slot_matches_plain_steps() {
+        const N: usize = 40;
+        let Some((c, m, w)) = bundle() else { return };
+        let mut parent = session(&c, &m, &w, 16);
+        if !parent.supports_spec() {
+            eprintln!("skipped: the model has no MTP head");
+            return;
+        }
+        parent.prefill(&PREFIX, &never).expect("prefill");
+        parent.fork_slots(2, 64).expect("fork_slots");
+        let mut plain = vec![parent.prefill_slot(0, &SUFFIX_A).expect("prefill slot 0")];
+        let mut spec = vec![parent.prefill_slot(1, &SUFFIX_A).expect("prefill slot 1")];
+        // Two batched steps first, as a fan-out does before its tail.
+        for _ in 0..2 {
+            let next = parent
+                .step_batch(&[(0, *plain.last().unwrap()), (1, *spec.last().unwrap())])
+                .expect("step_batch");
+            plain.push(next[0]);
+            spec.push(next[1]);
+        }
+        while plain.len() < N {
+            let next = parent
+                .step_batch(&[(0, *plain.last().unwrap())])
+                .expect("plain");
+            plain.push(next[0]);
+        }
+        let mut calls = 0;
+        while spec.len() < N {
+            let got = parent
+                .slot_spec_step(1, *spec.last().unwrap())
+                .expect("spec step");
+            spec.extend(got);
+            calls += 1;
+        }
+        spec.truncate(N);
+        eprintln!("{N} tokens in {calls} speculative steps");
+        assert_eq!(spec, plain, "speculation changed the greedy tokens");
+        assert!(calls < N - 3, "no draft was ever accepted ({calls} steps)");
+        assert_eq!(
+            parent.slot_len(0),
+            Some(SUFFIX_A.len() + N - 1),
+            "the plain slot holds suffix and fed tokens"
+        );
+    }
+
     #[test]
     fn metal_slot_rollback_matches_fresh_sessions() {
         let Some((c, m, w)) = bundle() else { return };

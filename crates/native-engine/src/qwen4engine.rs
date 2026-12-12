@@ -700,6 +700,15 @@ impl NativeSession for Qwen4Session {
         dispatch_session_mut!(self, s => s.step_batch(active).map_err(|e| qwen_err(&e)))
     }
 
+    /// A lone slot speculates with the MTP head when the file has one
+    /// (`PLANK_QWEN4_FANOUT_MTP=0` keeps it on plain batched steps).
+    fn slot_spec_step(&mut self, slot: usize, tok: u32) -> Result<Option<Vec<u32>>, EngineError> {
+        if std::env::var("PLANK_QWEN4_FANOUT_MTP").is_ok_and(|v| v == "0") {
+            return Ok(None);
+        }
+        dispatch_session_mut!(self, s => s.slot_spec_step(slot, tok).map(Some).map_err(|e| qwen_err(&e)))
+    }
+
     fn drop_slots(&mut self) {
         dispatch_session_mut!(self, s => s.drop_slots());
     }
