@@ -2279,7 +2279,7 @@ pub fn session_identity_sha(title: &str, created_at: u64) -> String {
 /// preamble is suppressed in favour of the C's numeric `Reasoning Effort: N`
 /// line, which every level including `Low` and `Max` maps onto. `trusted_len`
 /// decides how much
-/// of the prompt is tokenized as rendered chat (native `｜DSML｜` versus
+/// of the prompt is tokenized as rendered chat (native control tokens versus
 /// spelled-out BPE pieces). Without them a payload written before either
 /// changed — including one written by a build with a different tokenization
 /// split — passes the staleness gate and is restored over a KV it does not

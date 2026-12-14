@@ -1471,7 +1471,7 @@ fn parse_tool_specs(component: &str, bytes: &[u8]) -> Option<Vec<WasmTool>> {
         let name = get("name");
         // A tool the model cannot name is not a tool. The character set is the
         // model's business, not ours, but a name with whitespace could not be
-        // written as a DSML element at all.
+        // written in a tool call at all.
         if name.is_empty() || name.split_whitespace().count() != 1 {
             continue;
         }

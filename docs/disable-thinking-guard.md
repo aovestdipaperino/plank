@@ -68,6 +68,14 @@ reasoning-rung stop and clear it, and consumed by the three generate paths,
 which pass an options copy with `think_mode: Off` when it is set and clear it
 in the same breath. One pass, never two.
 
+> **Since amended (2026-12-14):** on the main turn the override is now held
+> for up to `REPLY_ONLY_HOLD_PASSES` (2) further passes while no round lands a
+> change, through `ui::GuardTally`; a `write`/`edit` that succeeds, or a tool
+> that changes the git tree, releases it. One pass was not enough: in
+> `repro-loop-1797237936` the model spent it on `pwd` and reasoned the whole
+> plan again on the next. Sub-agents keep the one-pass override. See
+> `docs/LOOP-FINDINGS.md`, "One reply-only pass was spent on `pwd`".
+
 Set sites (all already branch on the stop and call `stub_last_reasoning`):
 
 - `run_turn` (plain REPL) after `is_reasoning_stop(preflight_error)`.

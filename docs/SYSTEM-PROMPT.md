@@ -11,8 +11,8 @@ session:
 | | Static tools prompt | Dynamic session context |
 | --- | --- | --- |
 | Source | `src/sysprompt.rs` (+ `src/resources/tools_prompt_after_edit.txt`) | `src/context.rs` |
-| Content | Tool descriptions, editing rules, DSML syntax, JSON schemas, MCP tool schemas and server instructions | git branch/status/commits, discovered AGENTS.md files, current date |
-| Stability | Byte-for-byte identical to the C reference (`tests/c_parity.rs`) | Recomputed at every session start |
+| Content | Tool descriptions, editing rules, the dialect's call syntax, JSON schemas, MCP tool schemas and server instructions | git branch/status/commits, discovered AGENTS.md files, current date |
+| Stability | Fingerprinted; pinned by prompt fixtures (`tests/plank_prompts.rs`, Gemma/Flint fixtures) | Recomputed at every session start |
 | Transcript position | The `[system]` section | The first `[user]` message of the session |
 | Cacheable | Yes — this is what `sysprompt.kv` snapshots | No — deliberately kept out of the cached prefix |
 
@@ -37,9 +37,10 @@ session:
 2. The user's `-sys`/`--system` text, appended after a blank line when
    non-empty.
 
-The C tokenizes these two parts differently — the built-in prompt goes through
-the chat template so the DSML markers become control tokens, user text is
-plain content — which is why they must stay separable (see the
+An engine may tokenize these two parts differently — the built-in prompt as
+rendered chat so its control spellings (Gemma's declarations, say) become
+control tokens, user text as plain content — which is why they must stay
+separable (see the
 `build_system_prompt` doc comment).
 
 The bytes matter because the DeepSeek V4 Flash model was trained on the C

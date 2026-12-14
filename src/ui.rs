@@ -859,7 +859,7 @@ fn turn_repeat_guard(ctx_size: i32) -> crate::insights::RepeatGuard {
 /// [`REPEAT_LOOP_ERROR`]: the guard has *not* proven a loop, only that the
 /// reasoning outran its budget, and telling a model that was thinking hard
 /// that it was repeating itself is a lie it then has to reconcile.
-const THINK_BUDGET_ERROR: &str = "generation stopped: the reasoning exhausted its budget; this does not establish a loop. The previous analysis is retained as unverified working context. Do not restart it or restate the options. Close the thinking and deliver one small result now: a supported finding for a review, the next edit for an implementation, or a concise blocker or question if you cannot proceed. Do not claim that unexecuted code or unchecked findings are verified. Your next reply has no reasoning step: write the answer, or the tool calls, directly.";
+const THINK_BUDGET_ERROR: &str = "generation stopped: the reasoning exhausted its budget; this does not establish a loop. The previous analysis is retained as unverified working context. Do not restart it or restate the options. Close the thinking and deliver one small result now: a supported finding for a review; for an implementation, the change itself (the next edit, or the new file with write) rather than another look around; or a concise blocker or question if you cannot proceed. Do not claim that unexecuted code or unchecked findings are verified. Your next reply has no reasoning step: write the answer, or the tool calls, directly.";
 
 /// Bytes a turn may generate without a successful direct file mutation before
 /// it is ended. Bytes rather than tokens because that is the unit the corpus
@@ -969,8 +969,9 @@ const DRAFT_ERROR: &str = "generation paused: lengthy structured reasoning reach
 /// the report, so the parent keeps the work done so far.
 const SUBAGENT_REPEAT_TRIP_CAP: usize = 2;
 
-/// Consecutive repeat-guard stops the main turn takes before it ends the
-/// turn instead of retrying. Same arithmetic as the sub-agent cap: at
+/// Repeat-guard stops (cycle or budget) the main turn takes, with no change
+/// landed in between (see [`GuardTally`]), before it ends the turn instead of
+/// retrying. Same arithmetic as the sub-agent cap: at
 /// temperature 0 the pass after [`REPEAT_LOOP_ERROR`] is the same prompt plus
 /// one message, and `repro-loop-1788708943`/`-1788709421` (one session, eight
 /// minutes apart) show the main turn looping, stopping, looping again the
@@ -978,7 +979,8 @@ const SUBAGENT_REPEAT_TRIP_CAP: usize = 2;
 /// prompt back to the one party who can change it materially.
 const MAIN_REPEAT_TRIP_CAP: usize = 2;
 
-/// Consecutive *draft-rung* stops a main turn may take before it is ended.
+/// *Draft-rung* stops a main turn may take, with no change landed in between
+/// (see [`GuardTally`]), before it is ended.
 ///
 /// Its own counter, well above [`MAIN_REPEAT_TRIP_CAP`], because a draft stop
 /// is not evidence that the pass was wasted: it says "write this out", and
@@ -1009,7 +1011,90 @@ fn is_draft_stop(payload: &str) -> bool {
 
 /// Shown when [`MAIN_REPEAT_TRIP_CAP`] ends a turn. The transcript keeps the
 /// guard's tool error as its last message, so the next prompt sees why.
-const MAIN_REPEAT_TRIPS_NOTICE: &str = "turn stopped: reasoning was cut short twice in a row for repetition, excessive drafting, or exhausting its budget. Narrow the request or ask for one concrete result.";
+const MAIN_REPEAT_TRIPS_NOTICE: &str = "turn stopped: reasoning was cut short twice without the work moving forward, for repetition, excessive drafting, or exhausting its budget. Narrow the request or ask for one concrete result.";
+
+/// Extra reply-only passes a main turn takes after the one every reasoning
+/// stop arms, while no pass has changed anything.
+///
+/// One reply-only pass was not enough (`repro-loop-1797237936`): the model
+/// spent it on `pwd`, the pass after that opened a think block again, and it
+/// redrafted the whole file it had been told to write until the budget cut it
+/// a second time. Holding the block closed until a pass lands a change makes
+/// the plan already in the transcript the thing the model acts on. Bounded,
+/// because a task whose next step is legitimately read-only (a review, a
+/// failing test to look at) should get its reasoning back.
+const REPLY_ONLY_HOLD_PASSES: usize = 2;
+
+/// A main turn's reasoning-stop bookkeeping: the cycle and draft tallies the
+/// caps read, and how many more passes stay reply-only.
+///
+/// A stop is cleared by a round that changed something — a `write` or `edit`
+/// that succeeded, or a tool that left the git tree different — or by a pass
+/// that could reason and finished without a stop. A reply-only recovery pass
+/// clears nothing: it used to zero the tallies whatever it did, so a budget
+/// stop, a `pwd`, another budget stop counted as one stop each time, and
+/// nothing bounded the turn (`repro-loop-1797237936`).
+#[derive(Debug, Default)]
+struct GuardTally {
+    /// Cycle and budget stops since the last change; see [`MAIN_REPEAT_TRIP_CAP`].
+    repeat: usize,
+    /// Draft stops since the last change; see [`MAIN_DRAFT_TRIP_CAP`].
+    draft: usize,
+    /// Reply-only passes still owed; see [`REPLY_ONLY_HOLD_PASSES`].
+    hold: usize,
+}
+
+impl GuardTally {
+    /// Counts a reasoning stop and returns its tally.
+    fn stopped(&mut self, draft: bool) -> usize {
+        self.hold = REPLY_ONLY_HOLD_PASSES;
+        if draft {
+            self.draft += 1;
+            self.draft
+        } else {
+            self.repeat += 1;
+            self.repeat
+        }
+    }
+
+    /// Records a dispatched round. Returns whether the next pass must stay
+    /// reply-only.
+    fn dispatched(&mut self, made_progress: bool) -> bool {
+        if made_progress {
+            *self = Self::default();
+            return false;
+        }
+        if self.hold == 0 {
+            return false;
+        }
+        self.hold -= 1;
+        true
+    }
+
+    /// Records a pass that ended without a reasoning stop. One that could
+    /// reason clears the tallies, as a consecutive count always did: a long
+    /// read-only turn (a review, an investigation) whose stops are far apart
+    /// is not the repro's shape. A reply-only pass clears nothing, because the
+    /// guard took its reasoning away; that is what kept a `pwd` between two
+    /// budget stops from resetting the count.
+    fn finished_clean(&mut self, could_reason: bool) {
+        if could_reason {
+            self.repeat = 0;
+            self.draft = 0;
+        }
+    }
+
+    /// Whether a cap ends the turn, and with which notice.
+    fn cap_notice(&self) -> Option<&'static str> {
+        if self.repeat >= MAIN_REPEAT_TRIP_CAP {
+            Some(MAIN_REPEAT_TRIPS_NOTICE)
+        } else if self.draft >= MAIN_DRAFT_TRIP_CAP {
+            Some(MAIN_DRAFT_TRIPS_NOTICE)
+        } else {
+            None
+        }
+    }
+}
 
 /// Reported to the parent when the forced report pass looped as well.
 const REPEAT_TRIPS_NOTICE: &str =
@@ -2243,9 +2328,7 @@ fn remote_wait_notice_due(gate: RemoteLines, queued: bool, noticed: &mut bool) -
 ///
 /// The split is a cache boundary, not a content change: the concatenation is
 /// exactly the old `combined()` block, in the same stable-then-volatile order
-/// #60 already established, and it stays out of the system prompt (so
-/// `tests/wire_parity.rs`, which pins the system prompt and the tool wire formats,
-/// is untouched). Splitting at a message boundary is what makes the Tier 2
+/// #60 already established, and it stays out of the system prompt. Splitting at a message boundary is what makes the Tier 2
 /// snapshot a reproducible token prefix — a mid-message boundary could shift
 /// under BPE merges across the seam. An empty half is skipped, so a project
 /// with no `AGENTS.md` still injects exactly one message, as before.
@@ -3237,6 +3320,10 @@ struct Agent<'a> {
     /// Set when a reasoning rung stopped the previous pass: the *next* pass
     /// runs with reasoning closed. See [`Agent::pass_opts`].
     reply_only_next: bool,
+    /// Whether the last pass [`Agent::pass_opts`] built could reason: false
+    /// for a reply-only recovery pass. Only a pass that could reason and still
+    /// finished without a stop clears a main turn's [`GuardTally`].
+    last_pass_could_reason: bool,
     /// When the current session began (process start, or the last `/clear`,
     /// `/resume`, or `/switch`), for the end-of-session duration.
     session_start: std::time::Instant,
@@ -4638,6 +4725,8 @@ impl Agent<'_> {
         } else {
             self.think
         };
+        self.last_pass_could_reason = !matches!(opts.think_mode, crate::engine::ThinkMode::Off)
+            || matches!(self.think, crate::engine::ThinkMode::Off);
         // Stop short of the window by what compaction needs, so a reply that
         // runs into it leaves a conversation that can still be summarized
         // (`agent_compact_reserve_tokens`, upstream `e33a5b2`).
@@ -4646,6 +4735,25 @@ impl Agent<'_> {
             opts.ctx_reserve = compact::compact_reserve(ctx);
         }
         opts
+    }
+
+    /// Appends `line` to the persisted anomaly log under this session's id, in
+    /// the agent's own repro folder (a test agent's never reaches `$HOME`).
+    fn note_anomaly(&self, line: &str) {
+        crate::repro::note_anomaly_in(&self.repro_dir, &self.session.id, line);
+    }
+
+    /// Logs a reply that is about to be committed with no text. The engine has
+    /// already recorded that pass's tokens, so a resumed session whose KV holds
+    /// them will diverge at this message; the log names the commit that wrote it.
+    fn note_empty_assistant(&self, site: &str, text: &str, transcript_len: usize) {
+        if text.is_empty() {
+            let line = format!(
+                "assistant commit: empty reply at {site} (transcript now {transcript_len} messages)"
+            );
+            crate::engine::kv_debug(|| line.clone());
+            self.note_anomaly(&line);
+        }
     }
 
     /// Arms the closed-think recovery for the next pass, which every
@@ -7570,10 +7678,8 @@ impl Agent<'_> {
         // Stop hooks run at most once per turn, so a hook that always exits 2
         // cannot loop the model forever.
         let mut stop_hook_ran = false;
-        // Passes in a row the repeat guard stopped; see `MAIN_REPEAT_TRIP_CAP`.
-        let mut repeat_trips = 0usize;
-        // The draft rung's own tally; see `MAIN_DRAFT_TRIP_CAP`.
-        let mut draft_trips = 0usize;
+        // Reasoning stops since the last change; see `GuardTally`.
+        let mut tally = GuardTally::default();
         // Byte-identical failed passes in a row; see `FailedPassStreak`.
         let mut failed_streak = crate::guard::FailedPassStreak::default();
         // Bytes generated since the last tool call with an effect; see
@@ -7718,7 +7824,7 @@ impl Agent<'_> {
                 finished.ended_in_think && turn_continues,
             );
             ungrounded += assistant_text.len();
-            note_empty_assistant(
+            self.note_empty_assistant(
                 "plain turn",
                 &assistant_text,
                 self.session.transcript.len() + 1,
@@ -7765,12 +7871,7 @@ impl Agent<'_> {
                 // deliver, not evidence the pass was wasted, and a cycle
                 // either side of one is still two cycles.
                 let draft = preflight_error.as_deref().is_some_and(is_draft_stop);
-                if draft {
-                    draft_trips += 1;
-                } else {
-                    repeat_trips += 1;
-                }
-                let trips = if draft { draft_trips } else { repeat_trips };
+                let trips = tally.stopped(draft);
                 self.stats.add_loop(&engine_stats_label(&*self.engine));
                 self.report_guard(&repeat_trip_text(preflight_error.as_deref(), trips));
                 if let Some(line) = self.loop_repro_line() {
@@ -7785,8 +7886,7 @@ impl Agent<'_> {
                 // reason — or draft — in.
                 self.arm_reply_only();
             } else {
-                repeat_trips = 0;
-                draft_trips = 0;
+                tally.finished_clean(self.last_pass_could_reason);
             }
             let st = Status {
                 // `real_interrupt`, not `stats.interrupted`: a pass that
@@ -7840,11 +7940,8 @@ impl Agent<'_> {
                 self.session.push(Message::user(format!(
                     "<tool_result>{payload}</tool_result>"
                 )));
-                if repeat_trips >= MAIN_REPEAT_TRIP_CAP {
-                    return self.stop_turn(MAIN_REPEAT_TRIPS_NOTICE);
-                }
-                if draft_trips >= MAIN_DRAFT_TRIP_CAP {
-                    return self.stop_turn(MAIN_DRAFT_TRIPS_NOTICE);
+                if let Some(notice) = tally.cap_notice() {
+                    return self.stop_turn(notice);
                 }
                 if failed_streak.tripped() {
                     if let Some(line) = self.loop_repro_line() {
@@ -7877,6 +7974,9 @@ impl Agent<'_> {
                 let made_progress =
                     self.tool_ctx.last_written.is_some() || self.tool_ctx.touched_tree;
                 self.tool_ctx.touched_tree = false;
+                if tally.dispatched(made_progress) {
+                    self.arm_reply_only();
+                }
                 let previews = std::mem::take(&mut self.tool_ctx.edit_previews);
                 crate::openfile::note_written(
                     &mut self.last_edited,
@@ -9008,7 +9108,7 @@ impl Agent<'_> {
                     open.spent,
                 );
                 crate::engine::kv_debug(|| line.clone());
-                crate::repro::note_anomaly(&line);
+                self.note_anomaly(&line);
                 self.session.push(Message::assistant(open.text));
             }
         }
@@ -13462,6 +13562,7 @@ the original is frozen and listed in /tree"
             note: note.trim(),
             guards_armed: crate::guard::guards_enabled(),
             passes: &self.passes,
+            repro_dir: &self.repro_dir,
         };
         // The live options, not the startup ones: `/temp` and `/mtp` change
         // how the very next pass samples, and a dump that reported the
@@ -18785,10 +18886,8 @@ impl Agent<'_> {
         // Stop hooks run at most once per turn, so a hook that always exits 2
         // cannot loop the model forever.
         let mut stop_hook_ran = false;
-        // Passes in a row the repeat guard stopped; see `MAIN_REPEAT_TRIP_CAP`.
-        let mut repeat_trips = 0usize;
-        // The draft rung's own tally; see `MAIN_DRAFT_TRIP_CAP`.
-        let mut draft_trips = 0usize;
+        // Reasoning stops since the last change; see `GuardTally`.
+        let mut tally = GuardTally::default();
         // Byte-identical failed passes in a row; see `FailedPassStreak`.
         let mut failed_streak = crate::guard::FailedPassStreak::default();
         // Bytes generated since the last tool call with an effect; see
@@ -18977,7 +19076,7 @@ impl Agent<'_> {
             let turn_continues = !out.interrupted && (!out.calls.is_empty() || out.error.is_some());
             close_open_think(&mut assistant_text, out.ended_in_think && turn_continues);
             ungrounded += assistant_text.len();
-            note_empty_assistant(
+            self.note_empty_assistant(
                 "tui turn",
                 &assistant_text,
                 self.session.transcript.len() + 1,
@@ -19009,13 +19108,7 @@ impl Agent<'_> {
             // error goes back to the model and the turn moves on.
             if let Some(f) = out.error.as_ref().filter(|e| e.looped) {
                 // Same split as the plain path, for the same reason.
-                let draft = is_draft_stop(&f.payload);
-                if draft {
-                    draft_trips += 1;
-                } else {
-                    repeat_trips += 1;
-                }
-                let trips = if draft { draft_trips } else { repeat_trips };
+                let trips = tally.stopped(is_draft_stop(&f.payload));
                 self.stats.add_loop(&engine_stats_label(&*self.engine));
                 self.report_guard(&repeat_trip_text(Some(&f.payload), trips));
                 if let Some(line) = self.loop_repro_line() {
@@ -19027,8 +19120,7 @@ impl Agent<'_> {
                 }
                 self.arm_reply_only();
             } else {
-                repeat_trips = 0;
-                draft_trips = 0;
+                tally.finished_clean(self.last_pass_could_reason);
             }
             if out.interrupted {
                 crate::interrupt::clear();
@@ -19048,11 +19140,8 @@ impl Agent<'_> {
                 self.session.push(Message::user(format!(
                     "<tool_result>{payload}</tool_result>"
                 )));
-                if repeat_trips >= MAIN_REPEAT_TRIP_CAP {
-                    return self.stop_turn(MAIN_REPEAT_TRIPS_NOTICE);
-                }
-                if draft_trips >= MAIN_DRAFT_TRIP_CAP {
-                    return self.stop_turn(MAIN_DRAFT_TRIPS_NOTICE);
+                if let Some(notice) = tally.cap_notice() {
+                    return self.stop_turn(notice);
                 }
                 if failed_streak.tripped() {
                     if let Some(line) = self.loop_repro_line() {
@@ -19085,6 +19174,9 @@ impl Agent<'_> {
                 let made_progress =
                     self.tool_ctx.last_written.is_some() || self.tool_ctx.touched_tree;
                 self.tool_ctx.touched_tree = false;
+                if tally.dispatched(made_progress) {
+                    self.arm_reply_only();
+                }
                 let previews = std::mem::take(&mut self.tool_ctx.edit_previews);
                 crate::openfile::note_written(
                     &mut self.last_edited,
@@ -20481,8 +20573,8 @@ impl Agent<'_> {
             // The aside gets a renderer of its own, so its thinking is split
             // from its answer the way any other generation's is. Tool calls are
             // denied for an aside, so it needs none of the dispatch machinery,
-            // but it must still know the model's dialect: a Flint call read as
-            // DSML opens like a Qwen one and shows as a malformed Qwen call.
+            // but it must still know the model's dialect: a Flint call read
+            // under the default dialect shows as a malformed Qwen call.
             let mut aside_renderer =
                 StreamRenderer::with_syntax(crate::worker::BtwSink(tx.clone()), self.tool_syntax());
             aside_renderer.set_freeze_on_error(true);
@@ -23096,19 +23188,6 @@ const EXIT_CONFIRM_TITLE: &str = "exit";
 const EXIT_CONFIRM_TEXT: &str =
     "The model is still working. Interrupt the turn and quit plank? [y/N]";
 
-/// Logs a reply that is about to be committed with no text. The engine has
-/// already recorded that pass's tokens, so a resumed session whose KV holds
-/// them will diverge at this message; the log names the commit that wrote it.
-fn note_empty_assistant(site: &str, text: &str, transcript_len: usize) {
-    if text.is_empty() {
-        let line = format!(
-            "assistant commit: empty reply at {site} (transcript now {transcript_len} messages)"
-        );
-        crate::engine::kv_debug(|| line.clone());
-        crate::repro::note_anomaly(&line);
-    }
-}
-
 /// Describes where a stuck turn was when the user forced it to quit: the status
 /// line the busy loop was showing (phase, verb, progress), how long the
 /// interrupt had gone unacknowledged, and the last KV event recorded, which
@@ -24775,9 +24854,8 @@ fn new_agent(
     }
     let wasm_tools = tool_ctx.wasm.registry.tools();
     // The dialect the loaded model speaks decides which tools prompt it gets,
-    // and which parser reads its output back (the DSML dialects share one
-    // prompt, with V4.1 respelling three tag names; Qwen has its own). Taken
-    // from the name the engine reports after detecting the file, not the path.
+    // and which parser reads its output back. Taken from the name the engine
+    // reports after detecting the file, not the path.
     let syntax = sysprompt::ToolSyntax::for_model_name(&engine.model_name());
     tool_ctx.edit_upto = edit_upto_for(engine.as_ref());
     let system = if cfg.tools {
@@ -24799,8 +24877,8 @@ fn new_agent(
     };
     drop(wasm_tools);
     // Tell the engine where the trusted control text ends before it tokenizes
-    // anything, so `｜DSML｜` in the prompt's examples prefills as the model's
-    // own token rather than as spelled-out BPE pieces.
+    // anything, so the control spellings in plank's own prompt text prefill as
+    // the model's own tokens rather than as spelled-out BPE pieces.
     engine.set_trusted_system_prefix(system.trusted_len);
     // And which reasoning level to build prompts at. Without this the engine
     // stays at its default while `cfg` says otherwise, so `--think-max` would
@@ -24930,6 +25008,7 @@ fn new_agent(
         passes: Vec::new(),
         last_guard: crate::insights::GuardSnapshot::default(),
         reply_only_next: false,
+        last_pass_could_reason: true,
         session_start: std::time::Instant::now(),
         sub_sink: SubSinkTarget::default(),
         fork_stack: Vec::new(),
@@ -29184,6 +29263,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -30641,7 +30721,7 @@ mod tests {
             "{section}"
         );
         // Dialect follows from the name, and the family follows from the
-        // dialect; a DSML model must never be labelled qwen.
+        // dialect.
         assert!(section.contains("- tool dialect: qwen"), "{section}");
         assert!(section.contains("- family: qwen"), "{section}");
         // The artifact set line is always present, in one of its two shapes,
@@ -36345,6 +36425,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -36484,6 +36565,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -36615,6 +36697,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -38209,6 +38292,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -38464,6 +38548,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -38501,7 +38586,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // spells out a whole `Agent` literal
     fn interrupted_mid_think_stanza_leaves_block_open() {
-        // A user interrupt lands while a DSML stanza is being streamed inside
+        // A user interrupt lands while a tool stanza is being streamed inside
         // <think>, cutting it off incomplete. The stream reports both
         // `stats.interrupted` and a parse error for the truncated stanza —
         // but a real interrupt never continues with a <tool_result>, so
@@ -38585,6 +38670,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -38618,7 +38704,7 @@ mod tests {
     fn open_think_with_no_call_or_error_is_not_synthetically_closed() {
         // The counterpart to `tool_call_inside_think_is_dispatched_and_the_
         // block_is_closed`: the model stops with <think> still open but
-        // produces no DSML at all (no call, no parse error, no interrupt) —
+        // produces no tool call at all (no call, no parse error, no interrupt) —
         // there is nothing to continue with, so `run_turn` must not append a
         // synthetic </think> here either. This exercises the production gate
         // in `run_turn` directly (not a re-derived copy), and would fail the
@@ -38695,6 +38781,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -38998,6 +39085,7 @@ mod tests {
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -39837,10 +39925,182 @@ mod tests {
             vec!["guard: stopped a reasoning loop".to_string()],
             "{events:?}"
         );
-        // The override is one pass. A third pass would think again.
+        // The turn ended on an answer, so nothing is held: a next pass
+        // would think again.
         assert!(!agent.reply_only_next, "the override was consumed");
         assert_eq!(agent.pass_opts().think_mode, ThinkMode::Low);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A read-only call `bash pwd` with no text, as the recovery pass in
+    /// `repro-loop-1797237936` made.
+    const PWD_CALL: &str = concat!(
+        "<tool_call>\n",
+        "<function=bash>\n",
+        "<parameter=command>\npwd\n</parameter>\n",
+        "</function>\n",
+        "</tool_call>\n",
+    );
+
+    /// `repro-loop-1797237936`: after a budget stop the reply-only pass ran
+    /// `pwd`, the next pass thought again and redrafted the file it had been
+    /// told to write. A pass that changes nothing keeps the block closed.
+    #[test]
+    fn reply_only_holds_until_a_pass_changes_something() {
+        let dir = scratch_dir("reply-only-hold");
+        let mut cfg = test_cfg();
+        cfg.generation.think_mode = crate::engine::ThinkMode::Low;
+        let modes: std::sync::Arc<std::sync::Mutex<Vec<ThinkMode>>> = std::sync::Arc::default();
+        let engine = ScriptedEngine {
+            replies: vec![
+                looping_reasoning(),
+                PWD_CALL.to_string(),
+                "Here is the file.\n".to_string(),
+            ],
+            pass_modes: Some(std::sync::Arc::clone(&modes)),
+            ..ScriptedEngine::default()
+        };
+        let mut agent = test_agent(&dir, engine, &cfg);
+        agent.session.push(Message::user("write the file"));
+        let shared = TurnShared::default();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let _no_extract = disable_auto_extract_for_test();
+        agent.worker_turn(&tx, &shared).unwrap();
+        assert_eq!(
+            *modes.lock().unwrap(),
+            vec![ThinkMode::Low, ThinkMode::Off, ThinkMode::Off],
+            "the pass after the read-only call is still reply-only"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The repro's shape end to end: a stop, a read-only `pwd` on the
+    /// reply-only pass, then a model that reopens reasoning and overruns
+    /// again. The `pwd` no longer resets the count, so the second stop ends
+    /// the turn instead of starting the count over.
+    #[test]
+    fn a_read_only_call_between_two_stops_does_not_reset_the_cap() {
+        let dir = scratch_dir("stop-pwd-stop");
+        let mut cfg = test_cfg();
+        cfg.generation.think_mode = crate::engine::ThinkMode::Low;
+        let prompts: std::sync::Arc<std::sync::Mutex<Vec<String>>> = std::sync::Arc::default();
+        let engine = ScriptedEngine {
+            replies: vec![
+                looping_reasoning(),
+                PWD_CALL.to_string(),
+                reopened_looping_reasoning(),
+                "Done.\n".to_string(),
+            ],
+            prompts: prompts.clone(),
+            ..ScriptedEngine::default()
+        };
+        let mut agent = test_agent(&dir, engine, &cfg);
+        agent.session.push(Message::user("write the file"));
+        let shared = TurnShared::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _no_extract = disable_auto_extract_for_test();
+        agent.worker_turn(&tx, &shared).unwrap();
+        drop(tx);
+        let events: Vec<UiEvent> = rx.try_iter().collect();
+        assert_eq!(
+            error_lines(&events),
+            vec![
+                "guard: stopped a reasoning loop".to_string(),
+                "guard: stopped a reasoning loop (2 in a row)".to_string(),
+                format!("guard: {MAIN_REPEAT_TRIPS_NOTICE}"),
+            ],
+            "{events:?}"
+        );
+        assert_eq!(
+            prompts.lock().unwrap().len(),
+            3,
+            "the fourth reply was never asked for"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A long read-only turn whose stops are far apart is not capped: a pass
+    /// that could reason and finished cleanly in between clears the count.
+    #[test]
+    fn a_clean_reasoning_pass_between_stops_clears_the_count() {
+        let dir = scratch_dir("stop-clean-stop");
+        let mut cfg = test_cfg();
+        cfg.generation.think_mode = crate::engine::ThinkMode::Low;
+        let modes: std::sync::Arc<std::sync::Mutex<Vec<ThinkMode>>> = std::sync::Arc::default();
+        let engine = ScriptedEngine {
+            replies: vec![
+                looping_reasoning(),
+                // The armed recovery pass and the REPLY_ONLY_HOLD_PASSES after it.
+                PWD_CALL.to_string(),
+                PWD_CALL.to_string(),
+                PWD_CALL.to_string(),
+                format!("Checked the folder.</think>Reading on.\n{PWD_CALL}"),
+                looping_reasoning(),
+                "Here is the finding.\n".to_string(),
+            ],
+            pass_modes: Some(std::sync::Arc::clone(&modes)),
+            ..ScriptedEngine::default()
+        };
+        let mut agent = test_agent(&dir, engine, &cfg);
+        agent.session.push(Message::user("review the module"));
+        let shared = TurnShared::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _no_extract = disable_auto_extract_for_test();
+        agent.worker_turn(&tx, &shared).unwrap();
+        drop(tx);
+        let events: Vec<UiEvent> = rx.try_iter().collect();
+        assert_eq!(
+            *modes.lock().unwrap(),
+            vec![
+                ThinkMode::Low,
+                ThinkMode::Off,
+                ThinkMode::Off,
+                ThinkMode::Off,
+                ThinkMode::Low,
+                ThinkMode::Low,
+                ThinkMode::Off,
+            ],
+            "{events:?}"
+        );
+        assert_eq!(
+            error_lines(&events),
+            vec![
+                "guard: stopped a reasoning loop".to_string(),
+                "guard: stopped a reasoning loop".to_string(),
+            ],
+            "the second stop counts as the first: {events:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The hold is bounded and resets on a change, and the tallies survive a
+    /// pass that changed nothing: a stop, `pwd`, then another stop is two
+    /// stops, which ends the turn.
+    #[test]
+    fn guard_tally_counts_stops_until_a_change_lands() {
+        let mut t = GuardTally::default();
+        assert_eq!(t.stopped(false), 1);
+        assert_eq!(t.cap_notice(), None);
+        // Read-only rounds: held for REPLY_ONLY_HOLD_PASSES more, then released.
+        for _ in 0..REPLY_ONLY_HOLD_PASSES {
+            assert!(t.dispatched(false));
+        }
+        assert!(!t.dispatched(false));
+        // The tally was not cleared by those rounds.
+        assert_eq!(t.stopped(false), 2);
+        assert_eq!(t.cap_notice(), Some(MAIN_REPEAT_TRIPS_NOTICE));
+        // A landed change clears everything, hold included.
+        let mut t = GuardTally::default();
+        t.stopped(true);
+        assert!(!t.dispatched(true));
+        assert_eq!((t.repeat, t.draft, t.hold), (0, 0, 0));
+        // Drafts keep their looser cap.
+        for _ in 0..MAIN_DRAFT_TRIP_CAP - 1 {
+            t.stopped(true);
+        }
+        assert_eq!(t.cap_notice(), None);
+        t.stopped(true);
+        assert_eq!(t.cap_notice(), Some(MAIN_DRAFT_TRIPS_NOTICE));
     }
 
     /// A draft stop is a nudge to deliver, not evidence the pass was wasted,
@@ -41509,7 +41769,7 @@ or the user's next message aborts before its first token"
     }
 
     /// An adjudication that answers with *work* instead of a verdict settles
-    /// nothing: a reply carrying a DSML tool call degrades to `Continue`, even
+    /// nothing: a reply carrying a tool call degrades to `Continue`, even
     /// when it also spells a terminal token out.
     #[test]
     fn worker_adjudication_with_tool_calls_keeps_going() {
@@ -42138,6 +42398,7 @@ or the user's next message aborts before its first token"
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),
@@ -43770,6 +44031,7 @@ or the user's next message aborts before its first token"
             passes: Vec::new(),
             last_guard: crate::insights::GuardSnapshot::default(),
             reply_only_next: false,
+            last_pass_could_reason: true,
             session_start: std::time::Instant::now(),
             sub_sink: SubSinkTarget::default(),
             fork_stack: Vec::new(),

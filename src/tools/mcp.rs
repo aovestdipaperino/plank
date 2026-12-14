@@ -1482,8 +1482,7 @@ pub fn append_resource_tool_schemas(out: &mut String, servers: &[McpServer]) {
     // Deliberately NOT gated on `alive`: a server that flapped is represented
     // by an offline shadow carrying its cached resources, and dropping these
     // two schemas would move `fp1` — the exact Tier 1 miss the advertisement
-    // cache exists to prevent. `build_tools_prompt(&[])` is still unaffected,
-    // so the parity fixtures do not move.
+    // cache exists to prevent. `build_tools_prompt(&[])` is still unaffected.
     let any = servers.iter().any(|s| !s.resources().is_empty());
     if !any {
         return;

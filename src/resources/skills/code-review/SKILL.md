@@ -72,13 +72,13 @@ those.
 These are the mistakes this codebase actually makes. Check every one the diff
 touches, and say explicitly which ones you checked.
 
-**C parity.** Wire formats and prompt text answer to the fixtures recorded
-from the C reference (`tests/fixtures/`), not to what reads better: the framing around tool output, the DSML call syntax and the
-system prompt have to come out as the exact bytes the model was trained on, so
-`tests/wire_parity.rs` still has to be green. Watch for `\`-continued Rust string
-literals anywhere the model will read the result - the continuation eats the
-next line's indentation, so the bytes change without the diff looking like it
-changed them.
+**Model-facing text.** A change to prompt text or tool output framing changes
+what every session prefills and fingerprints, so it should be deliberate, and
+the prompt fixtures (`tests/plank_prompts.rs`, the Gemma and Flint fixtures)
+should change with it. Watch for `\`-continued Rust string literals anywhere
+the model will read the result - the continuation eats the next line's
+indentation, so the bytes change without the diff looking like it changed
+them.
 
 **Write containment.** Every write path goes through
 `ToolContext::resolve_for_write`. It is one function on purpose: the Seatbelt

@@ -1237,9 +1237,7 @@ pub fn parse_bool_default(s: Option<&str>, def: bool) -> bool {
 /// but that text is a lie in plank: vision is in-process through the engine
 /// FFI, there is no CLI vision mode, and no subprocess is ever spawned. A model
 /// that reads the C's wording dutifully shells out to `ds4-agent --vision`,
-/// fails, and concludes vision is broken — so this string is deliberately
-/// *not* byte-for-byte with the C. Nothing in the frozen prompt depends on it;
-/// tool error text is not part of the wire format `tests/wire_parity.rs` pins.
+/// fails, and concludes vision is broken — so plank says what is true.
 pub const VIEW_IMAGE_NO_ENCODER: &str = "Tool error: view_image is unavailable: this plank build has no vision encoder loaded. Vision is in-process; there is no command-line vision mode, so do not shell out to retry.\n";
 
 /// `view_image` — stub for the C's visual-observation tool.

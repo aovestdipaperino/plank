@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! CPU MTP draft path unit tests and strict-FP C oracle parity (`mtp_c.json`).
+//! CPU MTP draft path unit tests and strict-FP recorded reference parity (`mtp_c.json`).
 
 mod qwen4_common;
 
@@ -262,7 +262,7 @@ fn eh_proj_split_and_single_rms_over_hc_dim() {
     }
 }
 
-/// Bit-exact CPU MTP parity against the strict-FP C oracle (`mtp_c.json`).
+/// Bit-exact CPU MTP parity against the strict-FP recorded reference (`mtp_c.json`).
 #[test]
 fn cpu_mtp_matches_strict_c() {
     let Some(path) = q4k_path() else {
@@ -353,7 +353,7 @@ fn cpu_mtp_matches_strict_c() {
     }
 }
 
-/// Session f16-cache MTP (`mtp_step_session`) matches the strict-FP C oracle
+/// Session f16-cache MTP (`mtp_step_session`) matches the strict-FP recorded reference
 /// within M3's f16-cache tolerance, and the 65,536-row pruned draft head
 /// matches `argmax(&full_logits[..65_536])`.
 #[test]

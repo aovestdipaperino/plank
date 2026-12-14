@@ -6,13 +6,14 @@ line-by-line translation: each C section became an idiomatic Rust module with
 its own tests, while preserving the model-facing behavior (prompt shape, tool
 protocol, output formats) that the model was trained on.
 
-The C reference was the source of truth for wire formats and prompt text. It
-lived in the `refs/ds4` git submodule until commit 5e78aebd removed it together
-with the C engine (`FINDINGS.md`, "The C engine is gone"); its bytes are now
-pinned only by the committed fixtures that `tests/wire_parity.rs` (prompt text
-and framing) and `crates/ds4-engine/tests/*_parity.rs` (kernels, MoE, Engram,
-logits, session, tokenizer, chat) replay. Those fixtures were recorded from the
-C at `refs/ds4` 68ba9aa5 and can no longer be regenerated.
+plank began as a port of a C reference agent, which lived in the `refs/ds4`
+git submodule until commit 5e78aebd removed it with the C engine (`FINDINGS.md`,
+"The C engine is gone"). Version 8 is a departure from it: nothing is checked
+against the C any more, and plank's prompts, tool framing and wire formats are
+its own to change. Model-facing text is pinned by plank's own fixtures
+(`tests/plank_prompts.rs`, the Gemma and Flint fixtures) so an edit is
+deliberate. The one C-recorded data left is `crates/qwen4-engine`'s numeric
+fixtures, kept as regression pins for the default engine.
 
 ## Design principles
 
@@ -21,8 +22,9 @@ C at `refs/ds4` 68ba9aa5 and can no longer be regenerated.
   keeps the whole app runnable without a model.
 - **Sink-agnostic rendering.** Model output flows through a streaming pipeline
   whose final destination (stdout, or a Ratatui buffer) is a swappable sink.
-- **Preserve model-facing formats.** Tool output framing, the DSML tool-call
-  syntax, and the system prompt are reproduced verbatim from the C reference.
+- **Deliberate model-facing formats.** Tool output framing, each dialect's
+  tool-call syntax and the tools prompt are pinned by fixtures, so a change to
+  what every session prefills is never accidental.
 - **Correctness before cleverness.** The KV cache reuses only a genuinely
   matching token prefix; a stale disk checkpoint is rebuilt, never trusted.
 - **The log-everything invariant.** Anything that reaches a model request must
@@ -519,8 +521,8 @@ fan-out slot and `plank serve` are not covered.
 
 The model can also ask before a command runs. `bash` accepts an extra
 `suspend_model` parameter (`tools::bash::suspend_model_requested`: `true`, `1`
-or `yes` in any case), which the trained bash schema deliberately does not
-declare, because that schema must stay byte-identical to the C. Both parsers
+or `yes` in any case), which the bash schema does not declare, so a provider
+launch's prompt never mentions it. Both parsers
 already pass an unknown parameter through, so only plank's prompt changes: a
 short `# GPU commands` note (`sysprompt::GPU_SUSPEND_NOTE`) with the call form
 in the model's dialect goes after the working style, inside the trusted span
@@ -553,8 +555,8 @@ command, not start an unload-run-reload cycle for it.
 ### Remote, hosted, and shared engines (`serve.rs`, `host.rs`, `remote/`)
 - `remote/provider.rs` — additional `Engine` impls for hosted providers
   (OpenAI-compatible and Anthropic Messages) over synchronous `ureq`+SSE.
-  Native provider tool calls are synthesized back into the canonical DSML
-  stanza and fed through the real `dsml.rs` parser, so dispatch is
+  Native provider tool calls are synthesized back into canonical Qwen
+  `<tool_call>` stanzas and fed through the real Qwen parser, so dispatch is
   backend-agnostic.
 - `remote/ds4_client.rs` — `RemoteDs4Engine`, a client `Engine` that speaks to a
   `plank serve` host; `serve.rs` is that HTTP+SSE host, generic over any
@@ -564,18 +566,19 @@ command, not start an unload-run-reload cycle for it.
   allow-list, bounded queues, a served web client) and the `plank remote <url>`
   terminal client.
 
-### Streaming display (`viz.rs`, `render.rs`, `dsml.rs`)
+### Streaming display (`crates/trace-stream`: `viz.rs`, `render.rs`, and the dialect parsers)
 Model text is fed byte-by-byte through a pipeline:
-1. `viz::StreamRenderer` detects the DSML tool-call marker (in plain text and
+1. `viz::StreamRenderer` detects the tool-call opener of the model's dialect
+   (`syntax::ToolSyntax`: Qwen, Gemma, Flint, Inkling; in plain text and
    inside `<think>` blocks), suppresses raw markup, and emits human-friendly
    tool banners. It routes output to a `RenderSink` (visible, thinking, and
-   red-styled error banners; raw DSML never reaches the screen, even on parse
-   failure). A DSML stanza opened inside `<think>` is dispatched as an
+   red-styled error banners; raw markup never reaches the screen, even on parse
+   failure). A stanza opened inside `<think>` is dispatched as an
    ordinary tool call once it reaches its stop token.
 2. `render.rs` (stdout path) turns that into ANSI: markdown, syntax
    highlighting, and gray thinking text.
-3. `dsml.rs` is the strict parser that turns a completed stanza into executable
-   `ToolCall`s.
+3. The dialect's strict parser (`qwen.rs`, `gemma.rs`, `flint.rs`) turns a
+   completed stanza into executable `ToolCall`s.
 4. The other dialects have their own incremental parsers in `trace-stream`,
    sharing `ToolCall` and the state enum with `dsml.rs`: `qwen.rs`,
    `gemma.rs`, and `flint.rs` for Flint's
@@ -594,10 +597,10 @@ REPL prints it inline, or — for `SubSinkTarget::Null` under
 uncorrupted.
 
 ### Tools (`tools/`)
-`dispatch` maps a `ToolCall` to an implementation, mirroring the C tool table:
+`dispatch` maps a `ToolCall` to an implementation:
 `files.rs` (read/more/write/list), `edit.rs` (edit with `[upto]` anchoring,
 search), `bash.rs` (sync + async jobs), `web.rs` (`google_search`, `visit_page`).
-Output framing matches the C byte-for-byte. Every tool that writes a path
+Every tool that writes a path
 resolves it through `ToolContext::resolve_for_write` (`tools/mod.rs`), the
 single write-containment choke point: with the sandbox enabled the target must
 sit under one of `Sandbox::write_roots` (cwd, the temp roots, the toolchain
@@ -1129,7 +1132,7 @@ it is gone (`FINDINGS.md`, "The C engine is gone").
 
 ## Testing
 
-Each module carries unit tests (the DSML parser, renderers, tools, session
+Each module carries unit tests (the dialect parsers, renderers, tools, session
 persistence, compaction thresholds, config parsing). The pure logic is testable
 without a model; the `EchoEngine` exercises the turn loop end-to-end. The
 pre-commit hook runs `cargo fmt` and `cargo clippy --workspace --all-targets`.

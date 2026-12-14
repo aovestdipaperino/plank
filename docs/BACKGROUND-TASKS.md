@@ -27,9 +27,8 @@ turn. The model re-reads the output file and reports. The user gets an idle
 prompt in between and can type.
 
 That is the behavior this plan adds. It is a **harness** feature, not a tool
-feature: the tool table, the DSML wire format and the observation text stay
-byte-identical to the C reference, because `tests/c_parity.rs` pins them and
-the model was trained on them.
+feature: the tool table, the call syntax and the observation text are
+unchanged.
 
 ## 2. What exists today
 

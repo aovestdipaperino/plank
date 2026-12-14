@@ -221,15 +221,7 @@ the `sysprompt-<fp1>.kv_raw` snapshots — survivable (they rebuild), but batch
 such changes so the fingerprint churns once rather than once per feature.
 
 **As of 3.4.0 the M8/M9/M10 tools ship on by default.** Their schemas are
-therefore part of the standing prompt, and `fp1` no longer matches the C
-agent's fingerprint for an out-of-the-box session. This is a deliberate,
-versioned deviation, not a regression: what parity still guarantees
-byte-for-byte is the C-*derived* text, checked independently by
-`tools_prompt_matches_c_source`, which passes unchanged. The committed
-`tests/fixtures/tools_prompt.txt` and `system_prompt_reminder.txt` fixtures
-were regenerated to include the three schemas — the diff is purely additive.
-Switch all three off to get a tools prompt that is byte-identical to the C
-agent's again.
+therefore part of the standing prompt.
 
 - **`tools.repeatAdvisory` (M1, default on).** The loop-guard advisory line
   (`[loop guard] you have called this tool with these arguments N times; the

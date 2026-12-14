@@ -13,9 +13,9 @@ use std::path::PathBuf;
 
 use crate::engine::{GenerationOptions, ThinkMode};
 
-/// Default system prompt, mirroring the C agent's default.
-pub const DEFAULT_SYSTEM_PROMPT: &str =
-    "You are a helpful coding assistant running inside ds4-agent.";
+/// Default system prompt: the C agent's default with its own name replaced
+/// by plank's.
+pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a helpful coding assistant running inside plank.";
 
 /// Default maximum tokens to generate.
 pub const DEFAULT_N_PREDICT: i32 = 50_000;
@@ -369,8 +369,7 @@ impl Default for AgentConfig {
 impl AgentConfig {
     /// Drops the C's default `-sys` line when a profile supplies the prompt.
     ///
-    /// The default ("You are a helpful coding assistant running inside
-    /// ds4-agent.") is an identity, and a profile's prompt is a different
+    /// The default ([`DEFAULT_SYSTEM_PROMPT`]) is an identity, and a profile's prompt is a different
     /// one: appending it after "You are d3v1l, …" and re-injecting it with
     /// every reminder told the model two things about who it is. A `-sys`
     /// the user typed is kept, since that is an explicit addition rather

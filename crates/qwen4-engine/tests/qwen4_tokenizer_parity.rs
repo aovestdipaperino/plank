@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Replays the C engine's recorded Qwen4 tokenizer output
+//! Replays the recorded Qwen4 tokenizer output
 //! (`fixtures/qwen4/tokenizer.json`, recorded at `refs/ds4` 68ba9aa5) against
 //! the Rust tokenizer. Needs the GGUF the fixture was recorded from:
 //! `QWEN4_GGUF`, else `~/.plank/models/qwen4/Qwen4-35B-A3B-qwen4exp-Q4K.gguf`.
@@ -83,12 +83,12 @@ fn rust_qwen4_tokenizer_matches_the_c_engine() {
         }
     }
     eprintln!(
-        "{}/{total} cases match the C engine",
+        "{}/{total} cases match the recorded reference",
         total - failures.len()
     );
     assert!(
         failures.is_empty(),
-        "{} case(s) differ from the C engine:\n{}",
+        "{} case(s) differ from the recorded reference:\n{}",
         failures.len(),
         failures.join("\n")
     );

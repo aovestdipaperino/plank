@@ -3,7 +3,7 @@
 
 //! End-to-end Qwen4 directional steering parity (M8 Task 4):
 //! - Rust Metal (`Graph`, both `T = 16` prefill and `T = 1` decode, plus
-//!   `PLANK_QWEN4_DECODE_FUSIONS=1` `r_alt` ping-pong) vs the C Metal oracle
+//!   `PLANK_QWEN4_DECODE_FUSIONS=1` `r_alt` ping-pong) vs the recorded Metal reference
 //!   (`fixtures/qwen4/steering_metal_c.json`);
 //! - Rust CPU (`Session<CpuStepper>`) vs Rust Metal (`Session<MetalStepper>`)
 //!   with steering enabled, and zero-scale CPU bit-exactness;

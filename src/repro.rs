@@ -114,6 +114,9 @@ pub struct Meta<'a> {
     /// One entry per generation pass this session, oldest first; see
     /// [`PassNote`]. Empty for dumps taken before any pass ran.
     pub passes: &'a [PassNote],
+    /// The folder holding the anomaly log (the agent's repro folder), read
+    /// for this session's entries only.
+    pub repro_dir: &'a Path,
 }
 
 /// One generation pass as the agent saw it end, for the `## Passes` table.
@@ -556,7 +559,11 @@ pub fn build_report(meta: &Meta, cfg: &AgentConfig, rendered_transcript: &str) -
 
     write_passes(&mut out, meta.passes);
     write_kv_events(&mut out);
-    write_anomalies(&mut out);
+    write_anomalies(
+        &mut out,
+        Some(meta.repro_dir.join(ANOMALY_FILE)),
+        Some(meta.session_id),
+    );
 
     let _ = writeln!(out, "## Rendered transcript (exact engine input)");
     let _ = writeln!(out);
@@ -619,7 +626,8 @@ pub fn build_panic_report(
     let _ = writeln!(out, "- panic: {}", panic.trim());
     let _ = writeln!(out);
     write_kv_events(&mut out);
-    write_anomalies(&mut out);
+    // A panic hook has no session to filter by: the latest lines, whoever's.
+    write_anomalies(&mut out, anomaly_path(), None);
     let _ = writeln!(out, "## Rendered transcript (exact engine input)");
     let _ = writeln!(out);
     let _ = writeln!(out, "----- BEGIN TRANSCRIPT -----");
@@ -713,7 +721,7 @@ mod tests {
             model: ModelMeta {
                 name: "DeepSeek V4 Flash Vision Experimental",
                 family: "ds4",
-                syntax: "dsml",
+                syntax: "qwen",
                 artifact_version: Some(7),
                 companion: "/home/u/.plank/inkling2-fast.mtp.gguf",
                 weights_file: "DeepSeek-V4-Flash-Vision-Exp-IQ2XXS.gguf",
@@ -733,6 +741,7 @@ mod tests {
             },
             guards_armed: true,
             passes: &[],
+            repro_dir: Path::new("/nonexistent/plank-repro-test"),
             session_id: "abc123",
             session_tag: "",
             session_path: "/home/u/.plank/kvcache/abc123.kv",
@@ -784,7 +793,7 @@ mod tests {
             "{section}"
         );
         assert!(section.contains("- family: ds4"), "{section}");
-        assert!(section.contains("- tool dialect: dsml"), "{section}");
+        assert!(section.contains("- tool dialect: qwen"), "{section}");
         assert!(section.contains("- artifact set: version 7"), "{section}");
         assert!(
             section.contains("- weights file: DeepSeek-V4-Flash-Vision-Exp-IQ2XXS.gguf"),
@@ -1067,15 +1076,22 @@ fn anomaly_path() -> Option<PathBuf> {
     Some(repro_dir(&cwd).join(ANOMALY_FILE))
 }
 
-/// Appends one timestamped anomaly line to the anomaly log. Best-effort: a
-/// failure to write never affects the turn that noticed it.
-pub fn note_anomaly(line: &str) {
-    if let Some(path) = anomaly_path() {
-        append_anomaly_in(&path, line);
-    }
+/// Appends one timestamped anomaly line for `session` to the anomaly log in
+/// `dir` (the agent's repro folder, so a test's agent writes to its own).
+/// Best-effort: a failure to write never affects the turn that noticed it.
+///
+/// The session id is in the line because the log outlives the process on
+/// purpose (a resume can surface the mismatch later) and is shared by every
+/// session: a dump shows only its own session's entries.
+pub fn note_anomaly_in(dir: &Path, session: &str, line: &str) {
+    append_anomaly_in(&dir.join(ANOMALY_FILE), &format!("[{session}] {line}"));
 }
 
-/// [`note_anomaly`] to an explicit file, creating its directory.
+/// Appends one timestamped line to an explicit file, creating its directory.
+///
+/// The whole line goes out in one `write_all`: `writeln!` on a `File` issues
+/// a write per formatted piece, and two processes appending at once
+/// interleaved their timestamps and texts mid-line (`repro-loop-1797237828`).
 pub fn append_anomaly_in(path: &Path, line: &str) {
     use std::io::Write as _;
     let secs = std::time::SystemTime::now()
@@ -1089,16 +1105,20 @@ pub fn append_anomaly_in(path: &Path, line: &str) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(file, "{secs} {line}");
+        let _ = file.write_all(format!("{secs} {line}\n").as_bytes());
     }
 }
 
 /// The `## Persisted KV anomalies` section: the most recent lines of the
-/// anomaly log, or a line saying there are none.
-fn write_anomalies(out: &mut String) {
-    let tail = anomaly_path()
+/// anomaly log at `path` — only `session`'s when one is given — or a line
+/// saying there are none.
+fn write_anomalies(out: &mut String, path: Option<PathBuf>, session: Option<&str>) {
+    let tail = path
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|text| anomaly_tail(&text, ANOMALY_LINES_SHOWN))
+        .map(|text| match session {
+            Some(id) => anomaly_tail(&session_lines(&text, id), ANOMALY_LINES_SHOWN),
+            None => anomaly_tail(&text, ANOMALY_LINES_SHOWN),
+        })
         .unwrap_or_default();
     let _ = writeln!(out, "## Persisted KV anomalies");
     let _ = writeln!(out);
@@ -1110,6 +1130,21 @@ fn write_anomalies(out: &mut String) {
         let _ = writeln!(out, "```");
     }
     let _ = writeln!(out);
+}
+
+/// The lines of an anomaly log written for `session` (`<secs> [<id>] …`).
+fn session_lines(text: &str, session: &str) -> String {
+    let tag = format!("[{session}] ");
+    text.lines()
+        .filter(|l| {
+            l.split_once(' ')
+                .is_some_and(|(_, rest)| rest.starts_with(&tag))
+        })
+        .fold(String::new(), |mut acc, l| {
+            acc.push_str(l);
+            acc.push('\n');
+            acc
+        })
 }
 
 /// The last `n` lines of `text`, each newline-terminated; empty when there are none.
@@ -1124,7 +1159,7 @@ fn anomaly_tail(text: &str, n: usize) -> String {
 
 #[cfg(test)]
 mod anomaly_log_tests {
-    use super::{anomaly_tail, append_anomaly_in};
+    use super::{ANOMALY_FILE, anomaly_tail, append_anomaly_in, note_anomaly_in, write_anomalies};
 
     #[test]
     fn anomalies_are_appended_and_the_tail_keeps_the_latest() {
@@ -1139,6 +1174,34 @@ mod anomaly_log_tests {
         assert!(tail.contains("anomaly-probe-4"));
         assert!(tail.contains("anomaly-probe-3"));
         assert!(!tail.contains("anomaly-probe-2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dump shows only its own session's entries, and the session id is in
+    /// each line `note_anomaly_in` writes.
+    #[test]
+    fn the_anomaly_section_keeps_only_this_session() {
+        let dir = std::env::temp_dir().join(format!("plank-anomaly-sess-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        note_anomaly_in(&dir, "brave-curie", "mine one");
+        note_anomaly_in(&dir, "other-session", "theirs");
+        note_anomaly_in(&dir, "brave-curie", "mine two");
+        let path = dir.join(ANOMALY_FILE);
+        let mut out = String::new();
+        write_anomalies(&mut out, Some(path.clone()), Some("brave-curie"));
+        assert!(out.contains("[brave-curie] mine one"), "{out}");
+        assert!(out.contains("[brave-curie] mine two"), "{out}");
+        assert!(!out.contains("theirs"), "{out}");
+        let mut none = String::new();
+        write_anomalies(&mut none, Some(path), Some("quiet-lovelace"));
+        assert!(none.contains("(none recorded)"), "{none}");
+        // Every line is whole: a timestamp, then the tagged text, one per line.
+        let text = std::fs::read_to_string(dir.join(ANOMALY_FILE)).unwrap();
+        for line in text.lines() {
+            let (secs, rest) = line.split_once(' ').unwrap();
+            assert!(secs.chars().all(|c| c.is_ascii_digit()), "{line}");
+            assert!(rest.starts_with('['), "{line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

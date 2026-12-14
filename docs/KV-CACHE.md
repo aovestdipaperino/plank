@@ -1561,10 +1561,8 @@ What this does cost is structural, and worth knowing before optimizing: the
 tool schema sits at **offset 0** of the trusted span, ahead of all ~24 KB of
 it. The most volatile part of the prompt is at the very front, so a three-line
 change to one tool description leaves nothing behind it reusable. The obvious
-remedy — moving volatile text later — is not available, because the prompt must
-stay byte-identical to the C reference (`tests/c_parity.rs`); what is available,
-if this is ever worth paying for, is an extra checkpoint at the end of the
-C-trained block, the same split `splits_system_tail` performs for MCP
+remedy is moving volatile text later; another, if this is ever worth paying
+for, is an extra checkpoint at the end of the schema block, the same split `splits_system_tail` performs for MCP
 definitions taken one boundary earlier.
 
 `kv_debug` logging reports, per generate, the prompt length, the cached prefix,

@@ -32,12 +32,19 @@ The guards, for orientation:
   per pass, whatever the tail looks like. Recognises nothing, so unlike the cycle rungs
   it has no `2p` latency floor and no period ceiling, and it is the only rung
   that catches a drifting loop. Stops through the same preflight channel with
-  `THINK_BUDGET_ERROR`, and counts towards `MAIN_REPEAT_TRIP_CAP`.
+  `THINK_BUDGET_ERROR`, and counts towards `MAIN_REPEAT_TRIP_CAP`. The main
+  turn's tallies clear on a round that lands a change or on a pass that could
+  reason and finished without a stop, never on a reply-only recovery pass
+  (`ui::GuardTally`), and the reply-only recovery is held until a change lands, for at most
+  `REPLY_ONLY_HOLD_PASSES` extra passes — see "One reply-only pass was spent
+  on `pwd`", below.
 - **Draft rung** — `RepeatGuard::drafting`: past `draft_min_bytes` (an eighth
   of the pass's think budget, so ~12.8 KiB on the 1M-token window, never below
   the 8 KiB `DRAFT_MIN_BYTES_FLOOR`) of
   reasoning, `DRAFT_HEADINGS` (10) numbered deliverable headings
-  (`**Bug 3:**`, `1. **Title**`, `### 4.`) or `DRAFT_FENCED_BYTES` (4 KiB)
+  (`**Bug 3:**`, `1. **Title**`, `### 4.`) or labelled design items
+  (`**Fish**: …`, `- **Glass**: …`, `4. Tank: …`; `is_labelled_item`) or
+  `DRAFT_FENCED_BYTES` (4 KiB)
   inside code fences means the reasoning is writing the answer, not deciding
   it. Checked after the cycle rungs and before the budget, stops through the
   same preflight channel with `DRAFT_ERROR` ("write this as your answer, not
@@ -100,6 +107,7 @@ argument for the design.
 | 2026-09-14 | *(this change)* | the no-progress budget moved behind its own `tools.noProgressGuard`, default **off**, ANDed with `tools.loopGuards` in `guard::no_progress_guard_enabled` | the byte budget is a volume heuristic, and read-only investigation turns are legitimate; opting in keeps the other rungs on by default |
 | 2026-09-08 | *(this change)* | `tools.loopGuards` and `/loopguard` (alias `/lg`): one switch over every rung — `LoopGuard::observe`/`tripped`, the gated `RepeatGuard` (cycles and think budget), the no-progress budget. Read through `guard::guards_enabled()` at each check, never captured at turn start, so the switch lands on a generation already streaming; `🔁` in the footer while armed, and the tripped marker moved to `♻ looping` | diagnosing the guards themselves, where every rung fires before the behaviour under study can be observed |
 | 2026-10-02 | *(this change)* | `read`/`more` answer a repeat whose exact output is still in the transcript with one line naming the `continue_offset` instead of the content (`tools::already_shown`); a refusal trip stubs the reasoning of every trailing byte-identical pass (`Agent::stub_repeated_reasoning`) | `repro-loop-1790956412`: one 500-line chunk re-read four times and refused four more, then copied again after "keep going" |
+| 2026-12-14 | *(this change)* | `ui::GuardTally`: the main turn's cycle/budget and draft tallies clear on a round that lands a change (a successful `write`/`edit`, or a tool that changed the git tree) or on a pass that could reason and finished without a stop, never on a reply-only recovery pass, and the closed-think recovery is held for up to `REPLY_ONLY_HOLD_PASSES` (2) more passes until one does; the draft rung counts labelled design items (`is_labelled_item`); `THINK_BUDGET_ERROR` names the write for an implementation | `repro-loop-1797237828` / `-1797237936`: a budget stop, a `pwd`, then the whole file redrafted in reasoning to the budget again — see "One reply-only pass was spent on `pwd`", below |
 | 2026-10-02 | *(this change)* | `guard::FailedPassStreak`: three byte-identical failed passes (same assistant text, same tool error) end the turn, both front ends, after the dump and `stub_repeated_reasoning`; the DSML parser accepts marker-less inner tags inside an open stanza (`trace-stream` 0.1.8) | `repro-1790964046`: 256 copies of one malformed stanza over 22 minutes, never counted because a parse failure never reaches `LoopGuard::observe` |
 
 Two patterns run through the table. First, every detector started advisory
@@ -1244,3 +1252,55 @@ pass whose mode is `Off` while the session's is not, streamed first and
 recorded as the reply's opening so KV reuse holds. A session-wide `Off` stays
 a no-op, as `docs/FLINT.md` explains. Whether the model behaves well after
 the prefilled block is measured by the harness2 evals, not argued.
+
+## One reply-only pass was spent on `pwd`
+
+`repro-loop-1797237828` and `-1797237936` are one turn on Qwen4 (LeanQwen,
+think low, 262,144-token window, so a 26,214-byte budget): "generate a
+realistic fish tank that runs in a browser using three.js". Pass 3 reasoned
+to the budget without a call: a few kilobytes weighing the brainstorming
+skill's approval gate against the user's saved feedback, then the whole file
+planned as twenty-nine labelled items (`**Fish**: …`, `1. **Tank**: …`) with
+794 bytes of fenced GLSL. The recovery pass obeyed — no reasoning, one tool
+call — but the call was `bash pwd`. Pass 5 opened a think block again, said
+"Now let's write the file", and reasoned the design out a second time,
+re-deciding choices pass 3 had made, until the budget cut it at the same
+26 KB. Nothing had been written in three and a half minutes.
+
+Three things let it through. The tallies reset on any pass that ended
+without a stop, so the `pwd` round zeroed `repeat_trips` and the second budget
+stop counted as the first: a stop, a read-only call, a stop could repeat
+without bound. The recovery lasted one pass, so the model spent it on the
+cheapest call it could make and had its reasoning back for the next. And the
+draft rung saw neither pass as a draft: pass 3 had 7 numbered headings and
+794 fenced bytes, pass 5 had none and 3,149, both under the gates, because a
+design written as `**Label**: description` items or `4. Tank: …` lines
+matched no heading shape.
+
+`ui::GuardTally` now holds the main turn's bookkeeping. A stop sets
+`REPLY_ONLY_HOLD_PASSES` (2) extra reply-only passes beyond the one it arms;
+each dispatched round that changes nothing spends one, and a round that
+lands a change — the same `last_written`/`touched_tree` evidence the
+no-progress budget uses — clears the tallies and the hold together. A pass
+that could reason and finished without a stop also clears the tallies, so a
+long read-only turn whose stops are far apart is not capped; a reply-only
+pass clears nothing, since the guard took its reasoning away. So on this
+turn the pass after `pwd` would have had no think block either, and a model
+that reopened one and overran again would end the turn at
+`MAIN_REPEAT_TRIP_CAP` (2) rather than looping. The draft rung also counts labelled items
+(`is_labelled_item`): read against the dumps, pass 3 would have paused at
+~8.7 KB instead of 26 KB, pass 5 at ~18 KB. Across the 261 think blocks of
+8 KB or more in `~/.plank/repro`, nine would newly pause; eight were already
+budget stops, and the ninth (`repro-loop-1796850041`, pass 1) was 15 KB of
+deliberation before a single `skill` call, in the session that then looped.
+`THINK_BUDGET_ERROR` now says what "the next edit" means for an
+implementation: the change itself, the next edit or the new file with
+`write`, "rather than another look around".
+
+The prompt was part of it. Qwen's working style still said "Put several
+`<｜DSML｜invoke>` blocks in one `<｜DSML｜tool_calls>` stanza" and "after
+`</think>` and before every `<｜DSML｜tool_calls>` stanza", syntax Qwen is
+never taught; only Gemma's prompt had those phrases respelled. The working
+style is now syntax-neutral for every dialect, and no plank prompt names
+DSML.
+

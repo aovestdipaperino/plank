@@ -83,4 +83,4 @@ Correctness is pinned by fixture-replay tests (kernels, tokenizer, chat, CPU for
 3. A `ModelFamily` variant and its `general.architecture` mapping in `gguf.rs`; a Cargo feature.
 4. An arm in `route_native_with` (or its own router) and its fit rules in `enginefit.rs`.
 5. Catalog entries with a `"family"` hint and `kvBytesPerToken`.
-6. A chat/tool-call translator in `trace-stream`, and parity fixtures for anything the model was trained on byte-for-byte.
+6. A chat/tool-call translator in `trace-stream`, and prompt fixtures pinning its model-facing text.

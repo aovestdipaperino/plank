@@ -545,7 +545,7 @@ fn usizes(v: &Value) -> Vec<usize> {
 
 #[test]
 fn route_matches_the_c() {
-    // Runs without a model: the recorded router logits to the C's top-8.
+    // Runs without a model: the recorded router logits to the reference's top-8.
     for c in cases("moe") {
         let r = moe::route(&bits(&c["logits"]), 8);
         assert_eq!(

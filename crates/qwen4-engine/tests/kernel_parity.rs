@@ -1,9 +1,8 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Replays `fixtures/kernels.json` (`f16` and `q8_0` families, recorded from
-//! the C kernels in `refs/ds4/ds4.c`) against the Rust quant kernels. No C is
-//! needed at test time.
+//! Replays `fixtures/kernels.json` (`f16` and `q8_0` families, a recorded
+//! reference) against the Rust quant kernels.
 //!
 //! Numeric policy: integer results (quantized bytes, block scales as bit
 //! patterns) match exactly. Final f32 results are compared by bit pattern

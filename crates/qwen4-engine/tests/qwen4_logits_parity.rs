@@ -130,7 +130,7 @@ fn argmax(v: &[f32]) -> usize {
     best
 }
 
-/// Gate 2c on one case: per position, the C's top-64 each within 1e-3 and
+/// Gate 2c on one case: per position, the reference's top-64 each within 1e-3 and
 /// the argmax equal. Returns (positions, hash matches, worst difference).
 fn check_logits(case: &Value, logits: &[Vec<f32>]) -> (usize, usize, f32) {
     let name = format!("{} ({})", case["name"], case["file"]);

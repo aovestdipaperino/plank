@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Metal MTP draft path kernel unit tests and end-to-end parity against the
-//! strict-FP CPU and C Metal oracles (`mtp_c.json`), plus `T=2` batch check
+//! strict-FP CPU and recorded Metal references (`mtp_c.json`), plus `T=2` batch check
 //! and 65,536-row pruned draft head verification.
 //!
 //! Run with `--test-threads=1`: holds resident Metal weights on the GPU.
@@ -254,7 +254,7 @@ fn gemv_rows_65536_matches_full_gemv_prefix() {
     println!("gemv_rows prefix OK: same-nsg bit-exact, cross-nsg max diff {max_cross_nsg:.3e}");
 }
 
-/// End-to-end Metal MTP (`T=1`) matches the strict-FP CPU and C Metal oracles
+/// End-to-end Metal MTP (`T=1`) matches the strict-FP CPU and recorded Metal references
 /// across all cases in `mtp_c.json`, with identical argmax at every position.
 #[test]
 fn metal_mtp_matches_cpu_and_c_oracle() {
@@ -280,7 +280,7 @@ fn metal_mtp_matches_cpu_and_c_oracle() {
         let mut logits = vec![0.0f32; N_VOCAB];
         let mut worst_vs_metal = 0.0f32;
         let mut worst_vs_cpu = 0.0f32;
-        // Run chunk = 2, matching the C Metal oracle's DS4_QWEN4_GPU_CHUNK=2.
+        // Run chunk = 2, matching the recorded Metal reference's DS4_QWEN4_GPU_CHUNK=2.
         let chunk = 2usize;
         let mut t0 = 0usize;
         while t0 < tokens.len() {
@@ -305,7 +305,7 @@ fn metal_mtp_matches_cpu_and_c_oracle() {
                     u32::try_from(metal_ref["argmax"].as_u64().expect("argmax")).expect("u32");
                 assert_eq!(
                     got_argmax, want_metal_argmax,
-                    "{name} pos {idx}: Metal argmax mismatch vs C Metal oracle"
+                    "{name} pos {idx}: Metal argmax mismatch vs recorded Metal reference"
                 );
 
                 for (id, want_v) in parse_top64(&metal_ref["top"]) {
@@ -314,7 +314,7 @@ fn metal_mtp_matches_cpu_and_c_oracle() {
                     let bound = 2e-3 + 1e-4 * want_v.abs();
                     assert!(
                         diff <= bound,
-                        "{name} pos {idx} id {id}: vs C Metal diff {diff} > {bound}"
+                        "{name} pos {idx} id {id}: vs recorded Metal diff {diff} > {bound}"
                     );
                 }
                 for (id, want_v) in parse_top64(&cpu_ref["top"]) {
@@ -330,7 +330,7 @@ fn metal_mtp_matches_cpu_and_c_oracle() {
             t0 += count;
         }
         println!(
-            "Metal MTP {name} ({} pos): worst vs C Metal {worst_vs_metal:.6}, vs CPU {worst_vs_cpu:.6}, top1 15/15 OK",
+            "Metal MTP {name} ({} pos): worst vs recorded Metal {worst_vs_metal:.6}, vs CPU {worst_vs_cpu:.6}, top1 15/15 OK",
             positions.len()
         );
     }

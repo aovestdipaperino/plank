@@ -16,9 +16,8 @@
 //! carrying a display path, so the model never sees `~/.plank/doc-cache` in a
 //! tool observation.
 //!
-//! Deliberately *not* here: a new tool. The system prompt's tool table is
-//! frozen by `tests/wire_parity.rs`, and appending to it would churn the Tier 1 KV
-//! fingerprint and force a full re-prefill on every session. Extending `read`
+//! Deliberately *not* here: a new tool. Appending to the system prompt's tool
+//! table would churn the Tier 1 KV fingerprint and force a full re-prefill on every session. Extending `read`
 //! by extension costs nothing on the prompt side.
 
 #[cfg(feature = "docparse")]

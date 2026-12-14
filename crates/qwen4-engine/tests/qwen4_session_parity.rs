@@ -267,8 +267,8 @@ fn greedy_step_matches_argmax_of_step() {
 #[ignore = "slow for the default gate: run with --release -- --ignored --nocapture"]
 // cargo test -p qwen4-engine --release --test qwen4_session_parity -- --ignored --nocapture session_drift_against_the_reference
 fn session_drift_against_the_reference() {
-    // Gate, stated before measuring: wherever the C's top-1 logit exceeds
-    // its top-2 by more than 0.05 the session's argmax equals the C's. The
+    // Gate, stated before measuring: wherever the reference's top-1 logit exceeds
+    // its top-2 by more than 0.05 the session's argmax equals the reference's. The
     // f16 cache is the only difference from the bit-exact RefState, and
     // these cases stay below position 2051, so selection is dense.
     let Some(m) = model("session_drift_against_the_reference") else {
@@ -400,7 +400,7 @@ fn restored_session_truncates_exactly() {
 }
 
 /// The C's top-64 at a recorded position: `(id, value)` sorted by value,
-/// descending, and the C's argmax.
+/// descending, and the reference's argmax.
 fn c_top(p: &Value) -> (Vec<(usize, f32)>, u32) {
     let mut top: Vec<(usize, f32)> = p["top"]
         .as_array()
@@ -489,8 +489,8 @@ fn long_checkpoint_512_replay() {
 #[ignore = "long: run with --release -- --ignored --nocapture"]
 // cargo test -p qwen4-engine --release --test qwen4_session_parity -- --ignored --nocapture long_
 fn long_session_drift_across_2051() {
-    // Gate, stated before measuring: wherever the C's top-1 leads its top-2
-    // by more than 0.05, the session's argmax equals the C's. The first
+    // Gate, stated before measuring: wherever the reference's top-1 leads its top-2
+    // by more than 0.05, the session's argmax equals the reference's. The first
     // f16-cache run through sparse selection.
     let Some(m) = model("long_session_drift_across_2051") else {
         return;

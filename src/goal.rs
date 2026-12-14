@@ -5,8 +5,8 @@
 //! loop and the `tui_turn` continuation hook).
 //!
 //! Nothing here touches the system prompt or the tool-call syntax: the goal and
-//! adjudication texts are ordinary *user* messages, which is what keeps
-//! `tests/wire_parity.rs` unaffected.
+//! adjudication texts are ordinary *user* messages, so the fingerprinted
+//! system prompt is unaffected.
 //!
 //! Context cost: every iteration appends two messages to the transcript (the
 //! adjudication prompt and its reply), so the default cap of 20 adds up to 40

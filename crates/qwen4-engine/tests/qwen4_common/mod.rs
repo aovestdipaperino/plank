@@ -86,7 +86,7 @@ pub fn fnv1a64(values: &[f32]) -> u64 {
 pub struct Rng(u64);
 
 impl Rng {
-    /// A zero seed is replaced, as in the C.
+    /// A zero seed is replaced, as in the reference.
     pub fn new(seed: u64) -> Self {
         Self(if seed == 0 {
             0x9E37_79B9_7F4A_7C15

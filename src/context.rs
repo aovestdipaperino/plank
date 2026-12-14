@@ -164,9 +164,7 @@ impl ContextContent {
     /// **stable-then-volatile** (issue #60): the reusable project instructions
     /// first, then the always-changing git status and date. This ordering is
     /// what lets the stable prefix stay a valid, cacheable KV tier while the
-    /// volatile bytes sit after it. It is not parity-constrained (the C
-    /// reference does not fix this first-user-message ordering; see
-    /// `tests/wire_parity.rs`).
+    /// volatile bytes sit after it.
     #[must_use]
     pub fn combined(&self) -> String {
         let mut out = self.stable_context();

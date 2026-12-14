@@ -926,9 +926,9 @@ fn protected_grant(ctx: &mut ToolContext, what: Protected) -> WriteGrant {
     }
 }
 
-/// The `bash` tool's `suspend_model` parameter (`gpuyield`). Deliberately
-/// absent from the trained bash schema, which must stay byte-identical to the
-/// C (FINDINGS.md); plank's own prompt note teaches it instead.
+/// The `bash` tool's `suspend_model` parameter (`gpuyield`). Absent from the
+/// bash schema; plank's own prompt note teaches it, only when a local model
+/// can be released.
 pub const SUSPEND_MODEL_PARAM: &str = "suspend_model";
 
 /// Whether `call` is a `bash` call asking plank to unload the model before

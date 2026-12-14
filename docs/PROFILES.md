@@ -37,7 +37,7 @@ for the Claude Code layout), alongside the plugin's existing `name`,
 | `prefix` | string, path to a prefix file | no | none: no scripted turns (`--prefix-file` wins when given) |
 
 The prompt file is the whole identity: plank's default `-sys` line ("You are
-a helpful coding assistant running inside ds4-agent.") is not appended under a
+a helpful coding assistant running inside plank.") is not appended under a
 profile, neither at launch nor in the periodic reminder. A `-sys` given on the
 command line still is, as an explicit addition.
 

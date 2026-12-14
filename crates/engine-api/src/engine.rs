@@ -20,10 +20,8 @@ use std::fmt::Debug;
 /// by an effort preamble prepended ahead of the system prompt (see
 /// [`effort_prefix`]).
 ///
-/// `Low` is a plank extension with no C counterpart — [`THINK_LOW_PREFIX`] is
-/// text plank invented, unlike [`THINK_MAX_PREFIX`], which `tests/wire_parity.rs`
-/// holds byte-equal to the C. Treat its effect as unverified: the model has no
-/// trained response to it.
+/// `Low` is a plank extension — [`THINK_LOW_PREFIX`] is text plank invented.
+/// Treat its effect as unverified: the model has no trained response to it.
 ///
 /// [`effort_prefix`]: ThinkMode::effort_prefix
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -297,9 +295,7 @@ pub const V41_MEDIUM_EFFORT: u8 = 75;
 /// [`ThinkMode::Max`] maps to.
 pub const V41_MAX_EFFORT: u8 = 100;
 
-/// The reasoning-effort preamble `Max` prepends ahead of the system prompt,
-/// byte-for-byte the C's `DS4_REASONING_EFFORT_MAX_PREFIX` (`refs/ds4/ds4.c`).
-/// Pinned by `tests/wire_parity.rs` with a fixture recorded from the C.
+/// The reasoning-effort preamble `Max` prepends ahead of the system prompt.
 pub const THINK_MAX_PREFIX: &str = concat!(
     "Reasoning Effort: Absolute maximum with no shortcuts permitted.\n",
     "You MUST be very thorough in your thinking and comprehensively decompose the problem to \
@@ -314,9 +310,7 @@ pub const THINK_MAX_PREFIX: &str = concat!(
 /// prompt, in the same position and by the same mechanism as
 /// [`THINK_MAX_PREFIX`].
 ///
-/// **Unlike every other model-facing string in plank, this one has no C
-/// counterpart** — it was never in the C, so `tests/wire_parity.rs` has no fixture for
-/// it and the model was not trained on it. It is a prompt-level experiment: the
+/// The model was not trained on it. It is a prompt-level experiment: the
 /// engine has no reasoning dial below `DS4_THINK_HIGH`, so asking for brevity in
 /// text is the only lever available. Expect the model to sometimes ignore it.
 /// If it proves ineffective, delete the level rather than escalating the wording.
@@ -1118,9 +1112,9 @@ pub trait Engine: Debug + Send {
     /// Byte length of the leading span of the system prompt that is trusted
     /// control text (`sysprompt::SplitSystemPrompt::trusted_len`).
     ///
-    /// A local engine tokenizes that span as *rendered chat*, so the literal
-    /// `｜DSML｜` in the prompt's examples becomes the model's dedicated DSML
-    /// vocabulary token instead of a spelled-out BPE sequence — what the model
+    /// A local engine may tokenize that span as *rendered chat*, so the
+    /// control spellings in plank's own prompt text become the model's
+    /// dedicated tokens instead of spelled-out BPE sequences — what the model
     /// was trained to read, and to emit. The remainder (MCP schemas, `-sys`
     /// text) stays plain content so it cannot forge control tokens.
     ///

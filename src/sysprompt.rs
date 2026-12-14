@@ -12,20 +12,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use trace_stream::syntax::ToolSyntax;
 
-/// Introductory section of the tools prompt (verbatim from C).
+/// The opening of plank's own tools prompt (Gemma, Flint, Inkling): the role
+/// line and the read guidance, from the C's prompt with its call-syntax
+/// section taken out. Each dialect teaches its own call shape next to its
+/// declarations, so nothing here names a syntax.
 const TOOLS_PROMPT_INTRO: &str = "You are a coding agent running in a local workspace. Use tools for local file and system work. \
 Avoid printing large file contents or large code blocks as answers; create or edit files with tools, \
 then summarize results briefly.\n\n\
-## Tools\n\n\
-You have access to native DSML tools. Invoke tools by writing exactly this shape:\n\n\
-<｜DSML｜tool_calls>\n\
-<｜DSML｜invoke name=\"$TOOL_NAME\">\n\
-<｜DSML｜parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜parameter>\n\
-</｜DSML｜invoke>\n\
-</｜DSML｜tool_calls>\n\n\
-String parameters use raw text and string=\"true\". Numbers and booleans use JSON text and string=\"false\".\n\n\
-Inside string values only, escape a literal closing parameter tag as &lt;/｜DSML｜parameter>. \
-To write that escaped spelling literally, use &amp;lt;/｜DSML｜parameter>. Other HTML entities are unchanged.\n\n\
 Read defaults to a context-sized bounded chunk, not the whole file. \
 For first looks at large files, prefer read with explicit max_lines around 80-160; \
 if read says more lines are available, call more with count=<lines> to read the next chunk. \
@@ -37,17 +30,14 @@ A whole-file read may fail if the result would not fit the current context; then
 /// `agent_build_qwen_tools_prompt` with `edit_upto`).
 /// [`tools_prompt_qwen`] swaps in the exact-edit rule when [`edit_upto`] is off.
 ///
-/// Qwen3.8 does not speak DSML. It is taught its own `<tool_call>` syntax and
-/// is handed JSON function schemas inside `<tools>`, which is why this is a
-/// separate prompt rather than a variation on [`TOOLS_PROMPT`]. Assembled from
-/// the C by decoding its string literals rather than retyping them, since
-/// every byte here is model-facing.
+/// Qwen is taught its own `<tool_call>` syntax and is handed JSON function
+/// schemas inside `<tools>`. Assembled from the C by decoding its string
+/// literals rather than retyping them, since every byte here is model-facing.
 ///
 /// Two deliberate omissions from the C, both because the text would be false
 /// of plank rather than merely different:
 ///
-/// - `AGENT_TOOL_CONTRACTS` is left out whole, exactly as the DSML prompt
-///   leaves it out. It asserts "Read output is limited to 128 KiB", which is
+/// - `AGENT_TOOL_CONTRACTS` is left out whole. It asserts "Read output is limited to 128 KiB", which is
 ///   the C's `AGENT_TOOL_MAX_BYTES` buffer limit and not plank's behaviour —
 ///   plank bounds a read by context, as the rules below still say — and that
 ///   write and edit "reject hard-linked files", which plank never checks.
@@ -153,12 +143,14 @@ pub fn inkling_syntax_reminder() -> &'static str {
     )
 }
 
-/// Editing-instructions section of the tools prompt, `[upto]` variant
-/// (verbatim from C, `agent_tools_prompt_edit_upto`).
+/// Editing-instructions section of the tools prompt, `[upto]` variant (from
+/// the C's `agent_tools_prompt_edit_upto`), up to where the anchored-edit
+/// example goes. Each dialect supplies the example, its label included, in
+/// its own call syntax, then [`TOOLS_PROMPT_EDIT_LINE_TAIL`] follows.
 ///
 /// Taught only when [`edit_upto`] holds; otherwise the prompt carries
 /// [`TOOLS_PROMPT_EDIT_EXACT`], as the C does without `--edit-upto`.
-const TOOLS_PROMPT_EDIT_LINE: &str = "## Editing files\n\n\
+const TOOLS_PROMPT_EDIT_LINE_HEAD: &str = "## Editing files\n\n\
 When editing files, state the target filename before the edit; for the edit tool, put path first.\n\
 Use write for new files or deliberate whole-file replacement. Use edit with path, old, and new for changes. \
 The old text must match exactly once in the current file; otherwise edit fails for safety.\n\
@@ -170,19 +162,10 @@ Do not use a generic tail anchor like:\n\
 - [upto]\n\
 - }\n\
 because the closing brace may match many functions. Instead include final lines that are unique near that function, \
-for example its last calculation and return line before the brace.\n\
-Example anchored edit:\n\
-<｜DSML｜tool_calls>\n\
-<｜DSML｜invoke name=\"edit\">\n\
-<｜DSML｜parameter name=\"path\" string=\"true\">/tmp/example.c</｜DSML｜parameter>\n\
-<｜DSML｜parameter name=\"old\" string=\"true\">static int parse(void) {\n    int ok = 0;\n\
-[upto]\n    return ok;\n\
-}</｜DSML｜parameter>\n\
-<｜DSML｜parameter name=\"new\" string=\"true\">static int parse(void) {\n    return parse_impl();\n\
-}</｜DSML｜parameter>\n\
-</｜DSML｜invoke>\n\
-</｜DSML｜tool_calls>\n\
-To insert text, use edit with old set to an exact unique anchor and new set to that anchor plus the added text.\n\
+for example its last calculation and return line before the brace.\n";
+
+/// The rest of the `[upto]` editing section, after the dialect's example.
+const TOOLS_PROMPT_EDIT_LINE_TAIL: &str = "To insert text, use edit with old set to an exact unique anchor and new set to that anchor plus the added text.\n\
 Use read raw=true only when you need plain file text without line numbers.\n\n";
 
 /// Editing-instructions section of the tools prompt, exact old/new variant
@@ -200,8 +183,8 @@ Use read raw=true only when you need plain file text without line numbers.\n\n";
 ///
 /// `tools.editUpto` decides when set. Unset, it follows the C, which made
 /// `[upto]` opt-in (`--edit-upto`, upstream `b030961`) because the V4 Flash
-/// checkpoint struggles with anchored edits: off for the DSML and Qwen
-/// dialects. Gemma's, Flint's and Inkling's prompts are plank's own and keep the anchor.
+/// checkpoint struggles with anchored edits: off for the Qwen dialect.
+/// Gemma's, Flint's and Inkling's prompts are plank's own and keep the anchor.
 #[must_use]
 pub fn edit_upto(syntax: ToolSyntax) -> bool {
     crate::settings::active()
@@ -215,38 +198,23 @@ pub fn edit_upto(syntax: ToolSyntax) -> bool {
 
 /// Trailing section of the tools prompt: web tools, schemas, rules.
 ///
-/// Byte-identical to the C `agent_tools_prompt_after_edit`. Kept as a
-/// resource file because a `\`-continued Rust string literal strips the
-/// next line's leading whitespace, silently deleting the indentation the
-/// JSON schemas carry (see FINDINGS.md); `tests/wire_parity.rs` enforces the
-/// byte identity.
+/// The C's `agent_tools_prompt_after_edit`, with its Rules line about strict
+/// DSML syntax reworded for any dialect. Kept as a resource file because a
+/// `\`-continued Rust string literal strips the next line's leading
+/// whitespace, silently deleting the indentation the JSON schemas carry (see
+/// FINDINGS.md). The builtin schemas are parsed out of it, and the Gemma and
+/// Flint fixtures pin the prose taken from it.
 const TOOLS_PROMPT_AFTER_EDIT: &str = include_str!("resources/tools_prompt_after_edit.txt");
 
 /// Token-estimate distance after which the system prompt reminder is re-injected.
 pub const SYSTEM_PROMPT_REMINDER_TOKENS: i32 = 50_000;
 
-/// Selects which system prompt a backend receives (design §4.4).
-///
-/// The `Ds4` prompt is the byte-parity DS4 prompt (DSML-in-prose tool
-/// instructions the local model was trained on); it must never be sent to a
-/// third-party provider. The `Provider` prompt is plank's own text — the same
-/// behavioral guidance minus the DSML syntax instructions, since native tool
-/// definitions replace them. The `Provider` variant is deliberately *not* under
-/// `tests/wire_parity.rs`: it is free to evolve.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SystemPrompt {
-    /// The byte-parity DS4 prompt (local / remote-ds4 engines).
-    Ds4,
-    /// The provider-facing prompt (OpenAI-compatible / Anthropic engines).
-    Provider,
-}
-
 /// The provider-facing system prompt (design §4.4).
 ///
-/// Same behavioral guidance as the DS4 prompt's prose — role, editing norms,
-/// web-tool norms, the workspace rules — but **without** the DSML tool-call
-/// syntax section (native provider tool definitions replace it) and without the
-/// verbatim DSML JSON-schema dump. Non-empty `-sys` user text is appended.
+/// Same behavioral guidance as the local prompts' prose — role, editing
+/// norms, web-tool norms, the workspace rules — but with no call-syntax
+/// section and no schema dump: native provider tool definitions replace both.
+/// Non-empty `-sys` user text is appended.
 #[must_use]
 pub fn provider_system_prompt(user_system: &str) -> String {
     if crate::profile::barebone() {
@@ -460,8 +428,7 @@ pub fn provider_tool_registry(
 /// No roster is interpolated into it: definitions are advertised in the session
 /// context instead (`context::agent_roster_context`), so that editing one
 /// rebuilds the small project-tier cache rather than invalidating the
-/// fingerprinted system prompt. Keeping this text fixed is also what keeps the
-/// C-parity fixtures valid.
+/// fingerprinted system prompt.
 const AGENT_NAME_DESC_EMPTY: &str =
     "optional configured agent name to act as; omit for a general-purpose sub-agent";
 
@@ -474,7 +441,7 @@ const AGENT_NAME_DESC_EMPTY: &str =
 /// them.
 ///
 /// The text path can leave directory tools undeclared because the model writes
-/// DSML there — free text, able to name any tool. A provider request has no
+/// its calls as free text there, able to name any tool. A provider request has no
 /// such freedom: an OpenAI-compatible gateway rejects a function name that was
 /// never declared, and llama.cpp constrains tool-call names with a grammar
 /// built from the `tools` array, so an undeclared name is literally
@@ -731,18 +698,14 @@ pub fn tools_prompt_qwen(upto: bool) -> std::borrow::Cow<'static, str> {
 
 /// [`TOOLS_PROMPT_QWEN`] with plank's own tools spliced into its schema list.
 ///
-/// The dialects differ in shape here, not just in wording. The DSML prompt is
-/// a run of schemas that plank can append to, so its extras go on the end; the
-/// Qwen prompt fences its schemas inside `<tools>` … `</tools>` and puts the
-/// call-format instructions and rules *after* that, so appending would advertise
-/// tools below the rules that describe how to call them. They are inserted
-/// instead. The schema shape is the same `{"type": "function", …}` object in
-/// both, which is what makes the splice possible at all.
+/// The Qwen prompt fences its schemas inside `<tools>` … `</tools>` and puts
+/// the call-format instructions and rules *after* that, so appending would
+/// advertise tools below the rules that describe how to call them. They are
+/// inserted instead, as the same `{"type": "function", …}` objects the fence
+/// already holds.
 ///
-/// The trusted span is empty, unlike the DSML path. That span exists so the
-/// literal `｜DSML｜` in the prompt's examples tokenizes as the model's own
-/// marker token rather than as spelled-out BPE pieces; this prompt contains no
-/// DSML, so there is nothing to preserve, and the C agrees — it hands an
+/// The trusted span is empty: the prompt has no control spellings that must
+/// tokenize as the model's own marker tokens, and the C agrees — it hands an
 /// XML-dialect tools prompt over as an ordinary system message rather than as
 /// rendered chat (`agent_syntax_is_xml_tool_call`).
 const QWEN_SCHEMA_FENCE: &str = "\n</tools>";
@@ -795,18 +758,14 @@ fn build_qwen_tools_prompt_parts(
 /// The opening of the Qwen schema fence, from the heading down to `<tools>`.
 const QWEN_TOOLS_OPEN: &str = "# Tools\n\nYou have access to the following functions:\n\n<tools>\n";
 
-/// Composes a profile's prompt for a Qwen model, the counterpart of
-/// [`compose_profile_prompt`].
+/// Composes a profile's prompt for a Qwen model.
 ///
-/// The dialects put their schemas in different places, so the token expands
-/// differently. Under DSML the call syntax precedes a schema block the
-/// composer appends; under Qwen the call-format instructions follow a
-/// `<tools>` fence, so [`TOOL_PROTOCOL_TOKEN`] expands to the whole Tools
-/// section of [`TOOLS_PROMPT_QWEN`] — the fence holding the allowed schemas,
-/// then the call format and its reminder — and stops before `# Rules`, which
-/// is plank's prose and is replaced like the rest of it. Without the token
-/// the fence alone is appended, so the model still sees its tools, as it does
-/// under DSML.
+/// The call-format instructions follow a `<tools>` fence, so
+/// [`TOOL_PROTOCOL_TOKEN`] expands to the whole Tools section of
+/// [`TOOLS_PROMPT_QWEN`] — the fence holding the allowed schemas, then the
+/// call format and its reminder — and stops before `# Rules`, which is
+/// plank's prose and is replaced like the rest of it. Without the token the
+/// fence alone is appended, so the model still sees its tools.
 ///
 /// Builtins are taken as the verbatim Qwen schema lines and filtered by name;
 /// the native extras have no Qwen spelling and render as they do in the plain
@@ -873,8 +832,7 @@ fn compose_qwen_profile_prompt(
 /// control spellings (`<|tool>`, `<|"|>`, …) to their atomic tokens only
 /// there, so plank's declarations get the form the model was trained on. MCP
 /// and WASM declarations and the server instructions come after it and are
-/// tokenized as plain text, exactly as DSML keeps MCP schemas past
-/// `trusted_len`: a third-party description that spells `<turn|>` or `<|"|>`
+/// tokenized as plain text, past `trusted_len`: a third-party description that spells `<turn|>` or `<|"|>`
 /// stays inert instead of closing the turn or the string it sits in.
 fn build_gemma_tools_prompt_parts(
     profile: Option<(&str, &crate::profile::ProfileSpec)>,
@@ -963,36 +921,12 @@ const GEMMA_EDIT_EXAMPLE: &str = concat!(
     "}<|\"|>}<tool_call|>\n",
 );
 
-/// [`WORKING_STYLE`]'s DSML-specific phrases and their Gemma wording.
-const GEMMA_WORKING_STYLE_RESPELLINGS: [(&str, &str); 4] = [
-    (
-        "Put several <｜DSML｜invoke> blocks in one <｜DSML｜tool_calls> stanza whenever the calls do not depend on each other's results: reading three files, running two searches, a glob plus a read. Every stanza costs a full round trip, so one stanza with five invokes is far cheaper than five stanzas with one.",
-        "Write several tool calls one after another in a single reply whenever the calls do not depend on each other's results: reading three files, running two searches, a glob plus a read. Every reply costs a full round trip, so one reply with five calls is far cheaper than five replies with one.",
-    ),
-    (
-        "After </think> and before every <｜DSML｜tool_calls> stanza, write",
-        "After your thinking and before every batch of tool calls, write",
-    ),
-    (
-        "as soon as you have it, after </think>, and move",
-        "as soon as you have it, outside your thinking, and move",
-    ),
-    (
-        "batching independent ones into a single stanza.",
-        "batching independent ones into a single reply.",
-    ),
-];
-
-/// plank's prose for a Gemma model: the DSML prompt's agent instructions with
-/// everything DSML-specific taken out.
+/// plank's prose for a Gemma model: the agent instructions shared by every
+/// dialect whose prompt is plank's own, with Gemma's anchored-edit example.
 ///
-/// Dropped: the DSML call-shape block of [`TOOLS_PROMPT_INTRO`] (with its
-/// `string=` rule and entity escaping), the `### Available
-/// Tool Schemas` block (the declarations replace it) and the SSML spelling
-/// note. Respelled: the anchored-edit example, the Rules line about strict
-/// DSML syntax, and the working style's stanza wording. Everything else is
-/// model-agnostic and kept verbatim, cut from the C constants rather than
-/// retyped so it cannot drift from the DSML prompt.
+/// Left out of the trailing section: its `### Available Tool Schemas` block
+/// (the declarations replace it) and the SSML spelling note. Everything else
+/// is model-agnostic and shared with the other dialects.
 fn gemma_prose() -> String {
     native_prose(ToolSyntax::Gemma, GEMMA_EDIT_EXAMPLE)
 }
@@ -1001,32 +935,15 @@ fn gemma_prose() -> String {
 /// Flint): [`gemma_prose`]'s text, with `edit_example` as the anchored-edit
 /// example and `syntax` deciding whether `[upto]` is taught.
 fn native_prose(syntax: ToolSyntax, edit_example: &str) -> String {
-    let intro = TOOLS_PROMPT_INTRO;
-    let shape = intro
-        .find("## Tools\n")
-        .expect("the intro has a Tools section");
-    let read = intro
-        .find("Read defaults to")
-        .expect("the intro ends with the read guidance");
     let mut out = String::with_capacity(8 * 1024);
-    out.push_str(&intro[..shape]);
-    out.push_str(&intro[read..]);
+    out.push_str(TOOLS_PROMPT_INTRO);
     insert_document_read_note(&mut out);
 
     if edit_upto(syntax) {
-        let edit = TOOLS_PROMPT_EDIT_LINE;
-        let example = edit
-            .find("Example anchored edit:\n")
-            .expect("the editing section has an example");
-        let example_end = edit[example..]
-            .find("</｜DSML｜tool_calls>\n")
-            .map(|at| example + at + "</｜DSML｜tool_calls>\n".len())
-            .expect("the example closes its stanza");
-        out.push_str(&edit[..example]);
+        out.push_str(TOOLS_PROMPT_EDIT_LINE_HEAD);
         out.push_str(edit_example);
-        out.push_str(&edit[example_end..]);
+        out.push_str(TOOLS_PROMPT_EDIT_LINE_TAIL);
     } else {
-        // No DSML in it, so nothing to respell.
         out.push_str(TOOLS_PROMPT_EDIT_EXACT);
     }
 
@@ -1038,20 +955,10 @@ fn native_prose(syntax: ToolSyntax, edit_example: &str) -> String {
         .find("# Rules")
         .expect("the trailing section ends with its Rules");
     out.push_str(&after[..schemas]);
-    out.push_str(&after[rules..].replace(
-        "- Always use strict syntax for DSML tool stanzas.",
-        "- Always use strict syntax for tool calls.",
-    ));
+    out.push_str(&after[rules..]);
 
     let mut style = String::new();
     append_working_style(&mut style);
-    for (from, to) in GEMMA_WORKING_STYLE_RESPELLINGS {
-        debug_assert!(
-            style.contains(from),
-            "working style no longer says {from:?}"
-        );
-        style = style.replace(from, to);
-    }
     if !out.ends_with('\n') {
         out.push('\n');
     }
@@ -1060,7 +967,7 @@ fn native_prose(syntax: ToolSyntax, edit_example: &str) -> String {
 }
 
 /// Composes a profile's prompt for a Gemma model, the counterpart of
-/// [`compose_profile_prompt`] and [`compose_qwen_profile_prompt`].
+/// [`compose_qwen_profile_prompt`].
 ///
 /// [`TOOL_PROTOCOL_TOKEN`] expands to the whole `# Tools` section: the call
 /// syntax, then the allowed builtins declared. Without the token the profile
@@ -1651,8 +1558,7 @@ fn gemma_value(v: &serde_json::Value) -> String {
 /// Plank-owned guidance on how to spend turns, appended after the native tool
 /// schemas and inside the trusted span.
 ///
-/// Not in the C constants, so it sits outside [`build_tools_prompt_base`] and
-/// the parity suite keeps locking the base byte-for-byte. Every line here was
+/// Every line here was
 /// earned by a measured failure (FINDINGS.md): a two-hour session that made 46
 /// tool calls at two per stanza, read 360K characters before deciding
 /// anything, and then deliberated between two equally good designs until its
@@ -1661,14 +1567,14 @@ fn gemma_value(v: &serde_json::Value) -> String {
 /// `\`-continued literal, so indentation cannot be stripped silently.
 const WORKING_STYLE: &str = "# Working style
 
-- Batch independent tool calls. Put several <｜DSML｜invoke> blocks in one <｜DSML｜tool_calls> stanza whenever the calls do not depend on each other's results: reading three files, running two searches, a glob plus a read. Every stanza costs a full round trip, so one stanza with five invokes is far cheaper than five stanzas with one.
+- Batch independent tool calls. Write several tool calls one after another in a single reply whenever the calls do not depend on each other's results: reading three files, running two searches, a glob plus a read. Every reply costs a full round trip, so one reply with five calls is far cheaper than five replies with one.
 - Explore briefly, then act. Once you have found the code to change and read it once, stop exploring and edit. Do not re-read a file you have already seen; do not read a file whole when a search would locate the lines.
 - Decide, do not deliberate. When two designs are both plausible, pick the smaller one that covers every call site, say so in one line, and proceed. The user can redirect you after seeing a result; they cannot use a decision you never made.
 - Keep reasoning short and forward-moving. Each thought must add a fact or a decision. If you notice yourself restating an earlier thought, stop thinking and emit the tool calls you have already planned.
-- Narrate progress outside your thinking. After </think> and before every <｜DSML｜tool_calls> stanza, write one or two plain sentences for the user: what the last results told you and what you are about to do. Your thinking is hidden from the user by default, so this line is the only status they see between tool rounds; without it a long thinking block looks like a stall.
-- Write findings as you find them. When the answer is a list — a review, an audit, a survey of options — emit each item to the user as soon as you have it, after </think>, and move to the next. Do not accumulate the list in your thinking and write it out at the end: the user sees nothing until then, and a stop loses all of it. Your thinking is for deciding what the next item is, not for drafting it.
+- Narrate progress outside your thinking. After your thinking and before every batch of tool calls, write one or two plain sentences for the user: what the last results told you and what you are about to do. Your thinking is hidden from the user by default, so this line is the only status they see between tool rounds; without it a long thinking block looks like a stall.
+- Write findings as you find them. When the answer is a list — a review, an audit, a survey of options — emit each item to the user as soon as you have it, outside your thinking, and move to the next. Do not accumulate the list in your thinking and write it out at the end: the user sees nothing until then, and a stop loses all of it. Your thinking is for deciding what the next item is, not for drafting it.
 - Edit from search output. Call search with context=5 to see the exact lines around a match, then edit directly from them; do not follow a search with a read of the same lines.
-- Edit files with the edit tool, not with a script. Do not pipe a change through sed, awk, perl or a throwaway Python script to touch several files at once: a regex that matches in one file matches somewhere you did not read in another, and the damage is silent and spread out. Make the edits one call at a time, batching independent ones into a single stanza. The exception is a change that is genuinely a simple, uniform replacement of one exact string across files you have already inspected — then say what you are running and check the result.
+- Edit files with the edit tool, not with a script. Do not pipe a change through sed, awk, perl or a throwaway Python script to touch several files at once: a regex that matches in one file matches somewhere you did not read in another, and the damage is silent and spread out. Make the edits one call at a time, batching independent ones into a single reply. The exception is a change that is genuinely a simple, uniform replacement of one exact string across files you have already inspected — then say what you are running and check the result.
 - Do not compact unless the user asks you to. The compact tool replaces the conversation with a summary, and only the user knows whether the detail it drops still matters. Asking for it outright is an instruction, and so is saying the context is too full and to carry on from a summary; merely running low on room is not. plank compacts on its own when it has to.
 - Stay in scope. Change the code the user asked about and its tests. Do not touch docs, changelogs, READMEs or examples unless the user asks.
 - Review changes per file with git diff -- <path>, or summarize with git diff --stat. A whole-repository diff is truncated and costs several turns to page through.
@@ -1677,7 +1583,7 @@ const WORKING_STYLE: &str = "# Working style
 
 /// Which tool to reach for when a shell command would also do, and how to
 /// treat the shell itself. Body only: each caller supplies the heading at its
-/// own level, so the DSML and provider prompts share these bytes.
+/// own level, so the local and provider prompts share these bytes.
 ///
 /// Earned by counting invokes across 30 `~/.plank/repro` dumps (FINDINGS.md,
 /// "The model reaches for grep three times as often as search"): bash `grep`
@@ -1687,7 +1593,7 @@ const WORKING_STYLE: &str = "# Working style
 /// describes `bash` as "Run a shell command." and never says what not to run
 /// through it, so the routing has to be taught here. Each line names the wrong
 /// command next to the right tool, the shape Claude Code's Bash description
-/// uses. Engine-neutral on purpose: no DSML, no tool-name placeholders.
+/// uses. Engine-neutral on purpose: no call syntax, no tool-name placeholders.
 pub const SHELL_RULES: &str = "bash is for commands, builds, tests and git. For anything a native tool does, use the tool:
 - search for content (NOT grep, rg or ag). Its output is edit-ready; grep output is not.
 - read for file contents (NOT cat, head, tail or sed -n).
@@ -1730,10 +1636,9 @@ pub const GIT_RULES: &str = "- Commit only when the user asks. Never push unless
 ";
 
 /// plank's note on the `bash` tool's `suspend_model` parameter, which the
-/// trained bash schema deliberately does not declare (FINDINGS.md): the
-/// schema text is what the model was trained on and must stay byte-identical
-/// to the C, so the parameter is taught here, after the trained block, and
-/// only when plank holds a local model it can release (`gpuyield`). Followed
+/// bash schema does not declare (FINDINGS.md): it is taught here, after the
+/// schema block, and only when plank holds a local model it can release
+/// (`gpuyield`), so a provider launch's prompt never mentions it. Followed
 /// by the one-line call form in the model's dialect.
 pub const GPU_SUSPEND_NOTE: &str = "bash also accepts suspend_model=\"true\": plank then unloads the model before running the command and reloads it afterwards, keeping this conversation. Use it only for a command that needs the GPU for itself, such as mex generating an illustration; it costs a model reload. Pass it as:
 ";
@@ -1759,8 +1664,7 @@ const GPU_SUSPEND_EXAMPLE_INKLING: &str =
 
 /// What the model is told when `tools.shell` is PowerShell: the trained
 /// prompt says `bash` runs a POSIX shell, and nothing else would correct it.
-/// Appended only then, so the default prompt (and `tests/wire_parity.rs`) is
-/// untouched.
+/// Appended only then, so the default prompt is untouched.
 pub const POWERSHELL_NOTE: &str = "The bash tool runs commands in PowerShell, not in a POSIX shell: write PowerShell (Get-ChildItem, Select-String, Get-Content, `$env:NAME`, `;` between statements). A command's exit status is 0 or 1 unless it ends with `exit N`; for a native program's code, end with `exit $LASTEXITCODE`.\n";
 
 /// The notes plank adds after the trained `bash` schema: [`GPU_SUSPEND_NOTE`]
@@ -1843,23 +1747,15 @@ fn append_wasm_tool_schemas(out: &mut String, tools: &[&crate::wasmreg::WasmTool
     }
 }
 
-/// The token a profile prompt may use to pull in the trained DSML call-syntax
-/// text instead of retyping it.
+/// The token a profile prompt may use to pull in the dialect's call-syntax
+/// text, with the schemas of the builtins it allows, instead of retyping it.
 ///
-/// On a Qwen model it expands to the Qwen Tools section instead, schemas
-/// included: see [`compose_qwen_profile_prompt`].
-///
-/// Expands to everything the base prompt says before `### Available Tool
-/// Schemas` — not just the call-shape grammar, but also its surrounding
-/// prose about specific builtins (`bash_status`, `bash_stop`, `google_search`,
-/// `visit_page`, the read/edit guidance). A profile that allow-lists only
-/// some builtins still receives all of this prose, including sentences about
-/// tools it does not have; there is no per-tool filtering of it.
+/// On a Qwen model it expands to the Qwen Tools section, schemas included
+/// (see [`compose_qwen_profile_prompt`]); on Gemma, Flint and Inkling to that
+/// dialect's tools section with its declarations. Without the token the
+/// schemas alone are appended, so the model still sees its tools.
 pub const TOOL_PROTOCOL_TOKEN: &str = "{{plank:tool-protocol}}";
 
-/// The DSML call-syntax section of the C prompt: everything from the top of
-/// the base prompt down to (not including) the schema block.
-///
 /// Renders `specs` as the `### Available Tool Schemas` block, in the same
 /// `OpenAI` function shape the C prompt uses.
 ///
@@ -1978,24 +1874,6 @@ fn compact(value: &serde_json::Value) -> String {
     }
 }
 
-/// Composes a profile's prompt: the profile text with
-/// [`TOOL_PROTOCOL_TOKEN`] expanded, followed by the schema block for the
-/// builtins the profile allows.
-///
-/// `parity` is threaded to [`tool_protocol_fragment`] so a profile under a
-/// permissive engine gets the matching in-think guidance instead of always
-/// the strict-parity text.
-///
-/// Note the omission: [`MARKER_SPELLING_NOTE`] is inserted into this same
-/// region of the default prompt (see [`insert_marker_spelling_note`]) but is
-/// deliberately not added here — a profile replaces the prompt wholesale, and
-/// `dsml.rs` already recovers the `SSML` misspelling via an alias, so the
-/// note would be advisory twice over. Not an oversight.
-///
-/// Returns the text and its trusted length, matching
-/// [`SplitSystemPrompt::trusted_len`]: all of it is plank-side text the user
-/// installed, so the whole span is trusted. MCP and WASM schemas are appended
-/// after it by the caller and stay outside.
 /// The active profile's prompt text and spec, or `None` for a plain run.
 ///
 /// The text is a borrow of what `main.rs` read once at activation
@@ -2070,13 +1948,9 @@ const TASK_SCHEMA: &str = "{\n\
 fn append_native_extra_schemas(out: &mut String) {
     append_native_extra_schemas_ungated_core(out);
     // The `recall` (M8), `fanout` (M9) and `run_code` (M10) tools are
-    // deliberate deviations from the C reference: the C agent has none of them.
-    // They are advertised by default and can be switched off individually
-    // (`tools.recall` / `tools.fanout` / `tools.runCode`). Because they are in
-    // the prompt, `fp1` differs from the C agent's fingerprint — the versioned
-    // deviation documented in docs/SYSTEM-PROMPT-OVERRIDES.md. What parity
-    // still holds byte-for-byte is the C-*derived* text, which
-    // `tools_prompt_matches_c_source` checks independently of this list.
+    // advertised by default and can be switched off individually
+    // (`tools.recall` / `tools.fanout` / `tools.runCode`); see
+    // docs/SYSTEM-PROMPT-OVERRIDES.md.
     if crate::settings::active().tools.recall {
         append_recall_schema(out);
     }
@@ -2316,8 +2190,8 @@ fn append_agent_and_plan_schemas(out: &mut String) {
     // Built as an owned line rather than inlined into the continued literal: a
     // `\`-continued literal strips the next line's leading whitespace, which
     // would corrupt the schema indentation (see CLAUDE.md). No roster is listed
-    // here — see `push_agent_and_plan_specs` — so this is byte-identical to the
-    // pre-roster build, which is what keeps the parity fixtures valid.
+    // here — see `push_agent_and_plan_specs` — so editing an agent definition
+    // never changes the fingerprinted prompt.
     let name_line = format!(
         "\x20       \"name\": {{\"type\": \"string\", \"description\": \"{AGENT_NAME_DESC_EMPTY}\"}}\n"
     );
@@ -2467,8 +2341,8 @@ pub const COMMIT_SIGNATURE_TRAILER: &str = "--Co-Authored by Plank (https://plan
 /// makes.
 ///
 /// It is appended *after* [`SplitSystemPrompt::trusted_len`] on purpose: it is
-/// plank's own text, but nothing in it teaches DSML, so there is no reason to
-/// widen the span that gets the control-text tokenizer. It is settings-derived
+/// plank's own text, but nothing in it is a control spelling, so there is no
+/// reason to widen the span that gets the control-text tokenizer. It is settings-derived
 /// yet still cache-stable — `settings.json` does not change within a session,
 /// and editing it correctly re-fingerprints `sysprompt.kv`.
 pub const COMMIT_SIGNATURE_INSTRUCTION: &str = concat!(
@@ -2508,24 +2382,18 @@ pub struct SplitSystemPrompt {
     pub text: String,
     /// Byte length of the leading span that is **trusted control text**.
     ///
-    /// This span is tokenized as *rendered chat*, so the literal `｜DSML｜` in
-    /// its examples becomes the model's dedicated DSML vocabulary token rather
-    /// than a spelled-out BPE sequence — the form the model was trained on.
-    /// The C does the same in `agent_append_system_prompt`, with the comment:
+    /// An engine may tokenize this span as *rendered chat*, so the control
+    /// spellings in plank's own text (Gemma's `<|tool>` declarations, say)
+    /// become the model's dedicated tokens rather than spelled-out BPE
+    /// sequences — the form the model was trained on. Text past it must stay
+    /// plain content, never control tokens.
     ///
-    /// > The built-in tool prompt is trusted DS4 control text. Tokenize it like
-    /// > a rendered chat prompt so the literal ｜DSML｜ markers in the examples
-    /// > become the model's dedicated DSML token. Do not apply that tokenizer
-    /// > to user supplied -sys text: arbitrary user text containing
-    /// > `<｜User｜>`, `<think>`, or `｜DSML｜` must remain plain content, not
-    /// > control tokens.
-    ///
-    /// That prohibition is a prompt-injection boundary, and plank's is **wider
-    /// than the C's**: the C's tools prompt is entirely built in, while plank
-    /// appends MCP tool schemas and server instructions to it. Those come from
+    /// That is a prompt-injection boundary: plank appends MCP tool schemas and
+    /// server instructions to the tools prompt, and those come from
     /// third-party processes, so they sit *outside* the trusted span alongside
-    /// `-sys` text. Every `｜DSML｜` the prompt teaches is in the built-in part,
-    /// so nothing is lost by drawing the line there.
+    /// `-sys` text. Every control spelling the prompt teaches is in the
+    /// built-in part, so nothing is lost by drawing the line there. Qwen's
+    /// span is empty: its prompt has none.
     ///
     /// Widening this span to cover MCP or user text would let either forge a
     /// turn boundary. Do not.
@@ -2555,9 +2423,6 @@ pub fn build_system_prompt_parts_with_wasm(
     syntax: ToolSyntax,
     gpu_suspend: bool,
 ) -> SplitSystemPrompt {
-    // The DSML dialects share one tools prompt, V4.1 differing only by the
-    // three tag names the builder respells inside the trusted span; Qwen is not
-    // DSML at all and takes its own.
     let (mut text, trusted_len) =
         build_tools_prompt_parts_with_wasm(mcp_servers, wasm_tools, syntax, gpu_suspend);
     if crate::settings::active().git.sign_commits {
@@ -2715,11 +2580,7 @@ mod tests {
     }
 
     /// The three plank-native tools (M8/M9/M10) are advertised by default and
-    /// can be switched off. They are still deviations from the C reference —
-    /// the C agent has none of them — so `fp1` differs from the C agent's
-    /// fingerprint for every session. What parity still guarantees is that the
-    /// C-*derived* text is byte-identical, which `tools_prompt_matches_c_source`
-    /// checks independently of this schema list.
+    /// can be switched off.
     /// The short reminder keeps the C's framing markers, carries the dialect's
     /// own syntax reminder and every advertised tool name, and stays a small
     /// fraction of the full reminder it replaces by default.
@@ -2764,8 +2625,7 @@ mod tests {
     }
 
     /// The `remember`/`forget` tools (Task 7) go through the same extra-
-    /// schemas mechanism as `recall`, so appending them can never touch the
-    /// frozen prompt region that `tests/wire_parity.rs` pins byte-for-byte.
+    /// schemas mechanism as `recall`.
     #[test]
     fn remember_schema_is_advertised_by_default_and_can_be_disabled() {
         let mut text = String::new();
@@ -2832,7 +2692,21 @@ mod tests {
         );
     }
 
-    /// `[upto]` is opt-in for the DSML and Qwen dialects, as in the C, and
+    /// Qwen's prompt teaches only its own `<tool_call>` syntax. Its working
+    /// style once named DSML stanzas the model never sees
+    /// (`repro-loop-1797237828`), so every dialect now reads the same
+    /// syntax-neutral wording.
+    #[test]
+    fn qwen_prompt_names_no_foreign_call_syntax() {
+        let (p, _) = build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Qwen, false);
+        assert!(p.contains("# Working style"));
+        assert!(p.contains("<tool_call>"));
+        assert!(!p.contains("DSML"), "DSML leaked");
+        assert!(!p.contains("stanza"), "DSML wording leaked");
+        assert!(p.contains("Write several tool calls one after another in a single reply"));
+    }
+
+    /// `[upto]` is opt-in for the Qwen dialect, as in the C, and
     /// kept for Gemma; `tools.editUpto` decides for all of them when set.
     #[test]
     fn upto_is_opt_in_except_for_gemma() {
@@ -3006,9 +2880,8 @@ mod tests {
             - text.matches(STATIC_MODE_ENUM_COMPACT).count()
     }
 
-    /// The C-parity fixtures depend on this: an empty roster must not perturb a
-    /// single byte of either schema path. If this fails, the fix is in the code,
-    /// never `PLANK_REGEN_FIXTURES=1`.
+    /// The fingerprinted prompt depends on this: an empty roster must not
+    /// perturb a single byte of either schema path.
     #[test]
     fn empty_roster_emits_todays_bytes_exactly() {
         let text = build_tools_prompt(&[]);

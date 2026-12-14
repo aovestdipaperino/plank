@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! Replays the C engine's recorded Qwen4 chat building
+//! Replays the recorded Qwen4 chat building
 //! (`fixtures/qwen4/chat.json`, recorded at `refs/ds4` 68ba9aa5:
 //! `ds4_chat_begin`, `ds4_chat_append_think_prefix`,
 //! `ds4_chat_append_message`, `ds4_chat_append_assistant_prefix`,
@@ -143,12 +143,12 @@ fn rust_qwen4_chat_matches_the_c_engine() {
         }
     }
     eprintln!(
-        "{}/{total} cases match the C engine",
+        "{}/{total} cases match the recorded reference",
         total - failures.len()
     );
     assert!(
         failures.is_empty(),
-        "{} case(s) differ from the C engine:\n{}",
+        "{} case(s) differ from the recorded reference:\n{}",
         failures.len(),
         failures.join("\n")
     );

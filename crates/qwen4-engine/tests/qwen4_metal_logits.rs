@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 //! End-to-end Qwen4 Metal decode graph (`metal::qwen4::graph::Graph`) against
-//! the C Metal oracle (`fixtures/qwen4/metal_c.json`) and the Rust CPU f16
+//! the recorded Metal reference (`fixtures/qwen4/metal_c.json`) and the Rust CPU f16
 //! session (`Session<CpuStepper>`).
 //!
-//! End-to-end bound (the C's own GPU check, `ds4.c` ~69222): per value,
+//! End-to-end bound (the reference's own GPU check, `ds4.c` ~69222): per value,
 //! `|r - c| <= 2e-3 + 1e-4 * |c|`, and argmax equal.
 //!
 //! Run with `--test-threads=1`: holds resident Metal weights on the GPU.
@@ -487,11 +487,11 @@ fn prefill_tracks_the_cpu_session() {
     };
     let Some(c) = ctx_auto() else { return };
     // cap_tokens = 8 runs batched prefill (batch_mm_q8, dense_mm, gdn_scan,
-    // attn_decode_npt8, moe_mid/down) with FP32 operands throughout so the C's
+    // attn_decode_npt8, moe_mid/down) with FP32 operands throughout so the reference's
     // 2e-3 + 1e-4 * |cpu| bound holds across all 40 layers. Above T = 8
     // (attn_mm_nax) and T = 32 (mul_mm_q8_0_nax), FP16-staged operands can
     // flip a near-tie MoE router choice on a layer (e.g. chat pos 28/39 and
-    // code pos 8, identical to the C Metal build which is pinned 100%
+    // code pos 8, identical to the recorded Metal reference which is pinned 100%
     // bit-exact in prefill_matches_the_c_metal); we also check T = 128 chunks
     // for zero argmax mismatches against the CPU session below.
     let mut g8 = Graph::new(

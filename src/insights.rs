@@ -1853,7 +1853,7 @@ impl DraftScan {
             self.fenced_bytes += line.len();
         } else {
             self.numbered.feed_line(trimmed);
-            if is_deliverable_heading(trimmed) {
+            if is_deliverable_heading(trimmed) || is_labelled_item(trimmed) {
                 self.headings += 1;
             }
         }
@@ -1886,6 +1886,54 @@ fn is_deliverable_heading(line: &str) -> bool {
         && (digits.starts_with(':') || digits.starts_with("**") || digits.starts_with(". "))
         && (bold || after_word.as_ptr() != rest.as_ptr());
     numbered_bold || labelled
+}
+
+/// Whether a reasoning line opens one labelled item of a design being
+/// written out: `**Fish**: procedural body…`, `- **Water surface**: plane…`,
+/// `3. Tank: glass box…`. Counted with the numbered headings.
+///
+/// `repro-loop-1797237828` and `-1797237936` planned a whole three.js file in
+/// reasoning as twenty-nine and twelve such items, with little fenced code and
+/// only a few `1. **Title**` headings, so neither draft gate fired and the
+/// budget cut each pass at 26 KB. A plain numbered thought still does not
+/// count (`1. read the file`): the label has to be capitalised and end in a
+/// colon followed by its description.
+fn is_labelled_item(line: &str) -> bool {
+    let mut rest = line;
+    // Optional list marker: `- `, `* `, `12. `, `3) `.
+    if let Some(r) = rest.strip_prefix("- ").or_else(|| rest.strip_prefix("* ")) {
+        rest = r;
+    } else {
+        let digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let n = rest.len() - digits.len();
+        if (1..=3).contains(&n)
+            && let Some(r) = digits
+                .strip_prefix(". ")
+                .or_else(|| digits.strip_prefix(") "))
+        {
+            rest = r.trim_start();
+        }
+    }
+    if let Some(bold) = rest.strip_prefix("**") {
+        // `**Label**:` — the label closes before the colon.
+        return bold.split_once("**").is_some_and(|(label, after)| {
+            (2..=60).contains(&label.len()) && after.trim_start().starts_with(':')
+        });
+    }
+    // `3. Label: description`, numbered only, so ordinary prose that happens
+    // to contain a colon never counts.
+    if rest.len() == line.len() || !line.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let Some((label, after)) = rest.split_once(": ") else {
+        return false;
+    };
+    !after.trim().is_empty()
+        && (2..=40).contains(&label.len())
+        && label.starts_with(|c: char| c.is_ascii_uppercase())
+        && label
+            .chars()
+            .all(|c| c.is_alphanumeric() || " /()&+-".contains(c))
 }
 
 /// A cycle the warn rung has confirmed, followed forward through the stream.
@@ -3565,6 +3613,65 @@ Tool result 3 (read):\nfine\n</tool_result>",
         }
         let _ = guard.feed("```\n");
         assert!(guard.drafting(), "fenced {} B", guard.draft.fenced_bytes);
+    }
+
+    /// `repro-loop-1797237828` / `-1797237936`: a whole file planned in
+    /// reasoning as labelled items, `**Water surface**: …` in one pass and
+    /// `4. Tank: …` in the next, with little fenced code. Both shapes count.
+    #[test]
+    fn a_design_written_out_as_labelled_items_is_a_draft() {
+        let filler = "Weighing the options before committing to one approach. ".repeat(160) + "\n";
+        for shape in [
+            |i: usize| {
+                format!(
+                    "**Component {i}**: built from a parametric profile, animated in the vertex shader, with its own material and a canvas texture.\n"
+                )
+            },
+            |i: usize| {
+                format!(
+                    "- **Part {i}**: additive plane over the floor, procedural pattern, faded at the edges, depthWrite off.\n"
+                )
+            },
+            |i: usize| {
+                format!(
+                    "{i}. Water surface: plane at the water line, sine waves in the vertex shader, analytic normals, transparent.\n"
+                )
+            },
+        ] {
+            let mut guard = RepeatGuard::with_window(8192).with_think_budget(16_384);
+            let _ = guard.feed(&filler);
+            for i in 1..=DRAFT_HEADINGS {
+                let _ = guard.feed(&shape(i));
+            }
+            assert!(guard.drafting(), "items {}", guard.draft.headings);
+        }
+    }
+
+    /// What the labelled-item match must leave alone: numbered thoughts,
+    /// prose with a colon, and a lowercase label.
+    #[test]
+    fn plain_thoughts_are_not_labelled_items() {
+        for line in [
+            "1. read the file",
+            "2. then: run the tests",
+            "Next: check the build.",
+            "The plan: write the file.",
+            "3. Check:",
+            "- Tetra: base silver, a cyan band along the side",
+            "**bold** emphasis without a label",
+            "12345. Big: number",
+        ] {
+            assert!(!is_labelled_item(line), "{line}");
+        }
+        for line in [
+            "**Fish**: procedural body geometry",
+            "- **Glass**: transmission material",
+            "1. **Tank**: glass box",
+            "4. Tank: glass box with a rim",
+            "12) Light rays: three additive quads",
+        ] {
+            assert!(is_labelled_item(line), "{line}");
+        }
     }
 
     /// The byte gate scales with the context window, through the think budget

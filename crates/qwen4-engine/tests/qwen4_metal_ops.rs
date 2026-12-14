@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The Qwen4 Metal host code (`metal::qwen4`) against the Rust CPU path,
-//! kernel by kernel, at the C's own tolerances (`tests/test_qwen4_kernels.c`
+//! kernel by kernel, at the reference's own tolerances (`tests/test_qwen4_kernels.c`
 //! `check_close`: with `scale = max(1e-6, max |ref|)`, a check passes when
 //! `max |got - ref| <= tol * scale`; a non-finite value fails).
 //!

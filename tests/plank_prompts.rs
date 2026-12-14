@@ -1,10 +1,5 @@
-//! Byte-lock fixtures for model-facing text plank deliberately does **not**
-//! share with the C reference.
-//!
-//! This is the mirror of `wire_parity.rs`. That suite locks the trained wire
-//! format *to* the C's recorded bytes, and a divergence there is a bug. The text here has no C
-//! counterpart to check against — it is plank's own — so nothing would notice
-//! an accidental edit. That matters most where the prompt is one half of a
+//! Byte-lock fixtures for model-facing text, so an accidental edit is
+//! noticed. That matters most where the prompt is one half of a
 //! contract whose other half is a parser: the compaction prompt names the
 //! `<summary>`/`<analysis>` tags that `compact::extract_summary` looks for, and
 //! a typo in either would fail silently at runtime (an empty or
