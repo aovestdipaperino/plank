@@ -441,7 +441,7 @@ fn repaint_idle(
         })
         .map_err(|e| e.to_string())?;
     crate::buddy::after_draw(completed.buffer);
-    crate::logo::after_draw(completed.buffer);
+    crate::tui::after_draw(completed.buffer);
     crate::cursor::place();
     Ok(completed.buffer.clone())
 }
@@ -1507,7 +1507,7 @@ impl CompactSink for TuiCompactSink<'_> {
                     &tui::RosterView::default(),
                 );
             })
-            .map(|done| crate::logo::after_draw(done.buffer));
+            .map(|done| crate::tui::after_draw(done.buffer));
         crate::cursor::place();
     }
 }
@@ -2072,7 +2072,7 @@ fn run_choice_panel(
     loop {
         terminal
             .draw(|f| tui::draw_ask(f, log, req, &state, status, view, tasks))
-            .map(|done| crate::logo::after_draw(done.buffer))
+            .map(|done| crate::tui::after_draw(done.buffer))
             .map_err(|e| e.to_string())?;
         let Some(ev) = next_event(None, Duration::from_millis(100))? else {
             continue;
@@ -9983,7 +9983,7 @@ impl Agent<'_> {
                         &tui::RosterView::default(),
                     );
                 })
-                .map(|done| crate::logo::after_draw(done.buffer));
+                .map(|done| crate::tui::after_draw(done.buffer));
             crate::cursor::place();
         });
         log.set_progress(None);
@@ -17903,7 +17903,7 @@ impl Agent<'_> {
             let _ = term
                 .borrow_mut()
                 .draw(|f| tui::draw_warm(f, &screen, notice.as_deref()))
-                .map(|done| crate::logo::after_draw(done.buffer));
+                .map(|done| crate::tui::after_draw(done.buffer));
         };
         let labels = self.tier_labels();
         crate::kvtier::warm(
@@ -21296,7 +21296,7 @@ impl Agent<'_> {
                                 &tui::RosterView::default(),
                             );
                         })
-                        .map(|done| crate::logo::after_draw(done.buffer));
+                        .map(|done| crate::tui::after_draw(done.buffer));
                     crate::cursor::place();
                 });
                 log.set_progress(None);
@@ -21560,7 +21560,7 @@ impl Agent<'_> {
                                         &tui::RosterView::default(),
                                     );
                                 })
-                                .map(|done| crate::logo::after_draw(done.buffer));
+                                .map(|done| crate::tui::after_draw(done.buffer));
                             crate::cursor::place();
                         }
                         // Nothing else is reading the keyboard while the
@@ -22185,7 +22185,7 @@ fn run_pick_panel(
     loop {
         if terminal
             .draw(|f| tui::draw_ask(f, log, &req, &state, "", view, &tui::TaskView::default()))
-            .map(|done| crate::logo::after_draw(done.buffer))
+            .map(|done| crate::tui::after_draw(done.buffer))
             .is_err()
         {
             return None;
@@ -22357,7 +22357,7 @@ fn drive_frame(
         }
         if let Err(e) = terminal
             .draw(|f| tui::draw_wasm_frame(f, &open))
-            .map(|done| crate::logo::after_draw(done.buffer))
+            .map(|done| crate::tui::after_draw(done.buffer))
         {
             let _ = session.close_frame(&open);
             break (FrameClose::Failed(e.to_string()), Err(e.to_string()));
@@ -22419,7 +22419,7 @@ fn run_ask_panel(
     loop {
         terminal
             .draw(|f| tui::draw_ask(f, log, &req, &state, status, view, tasks))
-            .map(|done| crate::logo::after_draw(done.buffer))
+            .map(|done| crate::tui::after_draw(done.buffer))
             .map_err(|e| e.to_string())?;
         let Some(ev) = next_event(None, Duration::from_millis(100))? else {
             continue;
@@ -23814,7 +23814,7 @@ fn busy_ui_loop(
             // quiet pass keeps it, placed or moved by the same call.
             .map(|done| {
                 crate::buddy::after_draw(done.buffer);
-                crate::logo::after_draw(done.buffer);
+                crate::tui::after_draw(done.buffer);
                 tui::rule_bottom_cells(done.buffer)
             })?;
         // The figures on the rule move every frame; the frame diff alone can
@@ -25363,7 +25363,7 @@ fn draw_bang_frame(
                 tui::draw_report(f, None, panel, 0);
             }
         })
-        .map(|done| crate::logo::after_draw(done.buffer));
+        .map(|done| crate::tui::after_draw(done.buffer));
     crate::cursor::place();
 }
 

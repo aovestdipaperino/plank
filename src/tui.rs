@@ -2807,6 +2807,80 @@ pub fn repaint_rule_if_changed(terminal: &mut ratatui::DefaultTerminal, row: Opt
     *last = Some(row);
 }
 
+/// What every front end runs once a frame is on screen: the Warp logo
+/// placement ([`crate::logo::after_draw`]) and [`settle_text_emoji`].
+pub fn after_draw(buf: &Buffer) {
+    crate::logo::after_draw(buf);
+    settle_text_emoji(buf);
+}
+
+/// Whether `symbol` is a text-style character turned emoji by U+FE0F
+/// (`✈️`, `❄️`, `☕️`): ratatui counts two columns for it, and terminals
+/// disagree — many advance the cursor by one.
+fn is_text_emoji(symbol: &str) -> bool {
+    let mut chars = symbol.chars();
+    matches!(
+        (chars.next(), chars.next(), chars.next()),
+        (Some(base), Some('\u{fe0f}'), None) if base.width() == Some(1)
+    )
+}
+
+/// The text-style emoji [`settle_text_emoji`] settled last frame, so an
+/// unchanged screen costs nothing.
+static SETTLED_EMOJI: std::sync::Mutex<Vec<(u16, u16, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Clears the cell to the right of each text-style emoji, then redraws the
+/// emoji over it.
+///
+/// Ratatui counts `✈️` as two columns and never writes the second, which it
+/// takes for the glyph's right half. A terminal that advances one column
+/// for it keeps whatever that cell last held, so a spinner verb reads
+/// `Traveling ✈️……` and its clock `3m522s`. Writing a space there first and
+/// the emoji after is right either way: a terminal that draws the emoji two
+/// wide covers the space, one that draws it one wide is left with a blank.
+/// The cursor and colours are saved and restored around the writes, so the
+/// frame's own cursor stays where ratatui put it.
+pub fn settle_text_emoji(buf: &Buffer) {
+    use ratatui::crossterm::style::{Print, SetBackgroundColor, SetForegroundColor};
+    use ratatui::crossterm::{cursor::MoveTo, queue};
+    let area = buf.area;
+    let mut found = Vec::new();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right().saturating_sub(1) {
+            let sym = buf[(x, y)].symbol();
+            if is_text_emoji(sym) {
+                found.push((x, y, sym.to_owned()));
+            }
+        }
+    }
+    let Ok(mut last) = SETTLED_EMOJI.lock() else {
+        return;
+    };
+    if *last == found {
+        return;
+    }
+    let mut seq: Vec<u8> = b"\x1b7".to_vec();
+    for (x, y, sym) in &found {
+        let here = &buf[(*x, *y)];
+        let right = &buf[(*x + 1, *y)];
+        let _ = queue!(
+            seq,
+            MoveTo(*x + 1, *y),
+            SetBackgroundColor(crossterm_color(right.bg)),
+            Print(' '),
+            MoveTo(*x, *y),
+            SetForegroundColor(crossterm_color(here.fg)),
+            SetBackgroundColor(crossterm_color(here.bg)),
+            Print(sym)
+        );
+    }
+    seq.extend_from_slice(b"\x1b8");
+    if !found.is_empty() {
+        let _ = crate::buddy::write_to_terminal(&String::from_utf8_lossy(&seq));
+    }
+    *last = found;
+}
+
 /// `color` for a raw crossterm write.
 fn crossterm_color(color: Color) -> ratatui::crossterm::style::Color {
     use ratatui::crossterm::style::Color as C;
@@ -12525,5 +12599,22 @@ mod rule_row_tests {
         let (mut buf, rule) = rule_with_label(" 72.1 t/s ");
         buf.set_string(3, 0, "menu", Style::default().bg(Color::Indexed(236)));
         assert!(row_cells(&buf, rule).is_none());
+    }
+}
+
+#[cfg(test)]
+mod text_emoji_tests {
+    use super::*;
+
+    /// Only a one-column character made emoji by U+FE0F is settled: an emoji
+    /// that is two columns on its own, or a plain character, is not.
+    #[test]
+    fn text_emoji_are_the_selector_forms_only() {
+        assert!(is_text_emoji("✈\u{fe0f}"));
+        assert!(is_text_emoji("❄\u{fe0f}"));
+        assert!(!is_text_emoji("✨"));
+        assert!(!is_text_emoji("🧠"));
+        assert!(!is_text_emoji("✈"));
+        assert!(!is_text_emoji("a"));
     }
 }
