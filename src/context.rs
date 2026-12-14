@@ -502,7 +502,9 @@ const CONTEXT_MARKERS: [&str; 5] = [
 ];
 
 /// True when `text` is one of the session-start context blocks plank injects
-/// into the transcript ([`push_session_context`](crate::ui)).
+/// into the transcript ([`push_session_context`](crate::ui)), or a hook's
+/// injected context (`<hook_context>…`, from a `SessionStart` or
+/// `UserPromptSubmit` hook), which nobody typed either.
 ///
 /// Recognized by the block's own opening line rather than by position: the
 /// stable unit starts with whichever of its parts exists, and both units are
@@ -512,8 +514,11 @@ const CONTEXT_MARKERS: [&str; 5] = [
 #[must_use]
 pub fn is_session_context(text: &str) -> bool {
     let text = text.trim_start();
-    CONTEXT_MARKERS.iter().any(|m| text.starts_with(m))
+    text.starts_with(HOOK_CONTEXT_OPEN) || CONTEXT_MARKERS.iter().any(|m| text.starts_with(m))
 }
+
+/// The opening tag plank wraps a hook's injected context in.
+const HOOK_CONTEXT_OPEN: &str = "<hook_context>";
 
 #[cfg(test)]
 mod tests {
@@ -561,6 +566,9 @@ mod tests {
         ));
         // What a user actually types is not scaffolding.
         assert!(!is_session_context("fix the resume replay"));
+        assert!(is_session_context(
+            "<hook_context>PONYTAIL MODE ACTIVE</hook_context>"
+        ));
         assert!(!is_session_context(
             "what does 'Agent instructions:' mean here?"
         ));

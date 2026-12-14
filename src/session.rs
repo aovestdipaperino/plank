@@ -5096,6 +5096,26 @@ hello\n";
         );
     }
 
+    /// A hook's injected context (`<hook_context>`, sent before the first
+    /// prompt and again before each one) is nobody's turn: the replay never
+    /// shows it, and the title is the prompt the user typed.
+    #[test]
+    fn hook_context_is_neither_replayed_nor_a_title() {
+        let hook = Message::user("<hook_context>PONYTAIL MODE ACTIVE: be lazy</hook_context>");
+        let transcript = vec![
+            hook.clone(),
+            Message::user("draw a fish tank"),
+            Message::assistant("Done."),
+            hook,
+            Message::user("the fish swim backward"),
+            Message::assistant("Fixed."),
+        ];
+        assert_eq!(title_from_transcript(&transcript, 0), "draw a fish tank");
+        let shown = render_history(&transcript, 6, false);
+        assert!(!shown.contains("PONYTAIL"), "{shown}");
+        assert!(shown.contains("the fish swim backward"), "{shown}");
+    }
+
     #[test]
     fn history_rendering_snapshot() {
         let transcript = vec![
