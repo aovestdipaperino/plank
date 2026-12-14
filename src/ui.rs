@@ -23758,7 +23758,7 @@ fn busy_ui_loop(
         if quiet {
             crate::buddy::offer();
         }
-        terminal
+        let rule_row = terminal
             .draw(|f| {
                 // The `/btw` split is about the main task, so it steps aside
                 // while the sub-agent pane is the one being followed.
@@ -23815,7 +23815,11 @@ fn busy_ui_loop(
             .map(|done| {
                 crate::buddy::after_draw(done.buffer);
                 crate::logo::after_draw(done.buffer);
+                tui::rule_bottom_cells(done.buffer)
             })?;
+        // The figures on the rule move every frame; the frame diff alone can
+        // leave stale cells there (`repaint_rule_if_changed`).
+        tui::repaint_rule_if_changed(terminal, rule_row);
         crate::cursor::place();
         remote_service(remote);
         if finished {

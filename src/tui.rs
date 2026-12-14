@@ -2707,6 +2707,9 @@ pub fn repaint_rule_bottom(terminal: &mut ratatui::DefaultTerminal) {
     let Some(rule) = RULE_BOTTOM_RECT.lock().ok().and_then(|r| *r) else {
         return;
     };
+    if let Ok(mut last) = LAST_RULE_ROW.lock() {
+        *last = None;
+    }
     let backend = terminal.backend_mut();
     let _ = queue!(
         backend,
@@ -2720,6 +2723,114 @@ pub fn repaint_rule_bottom(terminal: &mut ratatui::DefaultTerminal) {
         ResetColor
     );
     let _ = backend.flush();
+}
+
+/// One drawn row: its origin and each visible cell's symbol and foreground,
+/// wide symbols once, in order.
+pub type RuleRow = (u16, u16, Vec<(String, Color)>);
+
+/// The rule below the prompt as the frame just drawn holds it, for
+/// [`repaint_rule_if_changed`]. `None` without a rule, or when anything but
+/// plain coloured text covers it (an overlay with a background or a
+/// modifier), which the plain rewrite would not reproduce.
+#[must_use]
+pub fn rule_bottom_cells(buf: &Buffer) -> Option<RuleRow> {
+    let rule = RULE_BOTTOM_RECT.lock().ok().and_then(|r| *r)?;
+    row_cells(buf, rule)
+}
+
+/// The visible cells of the one-row `rule` in `buf` (see
+/// [`rule_bottom_cells`]).
+fn row_cells(buf: &Buffer, rule: Rect) -> Option<RuleRow> {
+    let area = buf.area;
+    if rule.y < area.y || rule.y >= area.bottom() || rule.right() > area.right() {
+        return None;
+    }
+    let mut cells = Vec::with_capacity(rule.width as usize);
+    let mut x = rule.x;
+    while x < rule.right() {
+        let cell = &buf[(x, rule.y)];
+        if cell.bg != Color::Reset || !cell.modifier.is_empty() {
+            return None;
+        }
+        if cell.diff_option == ratatui::buffer::CellDiffOption::Skip {
+            x += 1;
+            continue;
+        }
+        let sym = cell.symbol();
+        cells.push((sym.to_owned(), cell.fg));
+        x += u16::try_from(sym.width().max(1)).unwrap_or(1);
+    }
+    Some((rule.x, rule.y, cells))
+}
+
+/// The row [`repaint_rule_if_changed`] last wrote, so an unchanged row is
+/// left to the frame diff.
+static LAST_RULE_ROW: std::sync::Mutex<Option<RuleRow>> = std::sync::Mutex::new(None);
+
+/// Rewrites the rule below the prompt straight to the terminal, the whole
+/// row in one run, whenever the frame changed it — in practice whenever the
+/// figures on it move.
+///
+/// The frame diff writes only the cells it believes changed, at the columns
+/// ratatui measured. Once the terminal and ratatui disagree about a cell on
+/// this row (a glyph drawn wider than measured, a wide glyph half
+/// overwritten as the right-aligned label shifts), later digit updates land
+/// on the wrong cells and the figures read `7213 t/s` for `72.1`. Writing
+/// the whole row from its first column puts every cell back where the
+/// terminal itself lays it out, in the same frame.
+pub fn repaint_rule_if_changed(terminal: &mut ratatui::DefaultTerminal, row: Option<RuleRow>) {
+    use ratatui::crossterm::style::{Print, ResetColor, SetForegroundColor};
+    use ratatui::crossterm::{cursor::MoveTo, queue};
+    use std::io::Write as _;
+    let Some(row) = row else {
+        return;
+    };
+    let Ok(mut last) = LAST_RULE_ROW.lock() else {
+        return;
+    };
+    if last.as_ref() == Some(&row) {
+        return;
+    }
+    let backend = terminal.backend_mut();
+    let _ = queue!(backend, MoveTo(row.0, row.1));
+    let mut fg = None;
+    for (sym, color) in &row.2 {
+        if fg != Some(*color) {
+            let _ = queue!(backend, SetForegroundColor(crossterm_color(*color)));
+            fg = Some(*color);
+        }
+        let _ = queue!(backend, Print(sym));
+    }
+    let _ = queue!(backend, ResetColor);
+    let _ = backend.flush();
+    *last = Some(row);
+}
+
+/// `color` for a raw crossterm write.
+fn crossterm_color(color: Color) -> ratatui::crossterm::style::Color {
+    use ratatui::crossterm::style::Color as C;
+    match color {
+        Color::Reset => C::Reset,
+        Color::Black => C::Black,
+        Color::Red => C::DarkRed,
+        Color::Green => C::DarkGreen,
+        Color::Yellow => C::DarkYellow,
+        Color::Blue => C::DarkBlue,
+        Color::Magenta => C::DarkMagenta,
+        Color::Cyan => C::DarkCyan,
+        Color::Gray => C::Grey,
+        Color::DarkGray => C::DarkGrey,
+        Color::LightRed => C::Red,
+        Color::LightGreen => C::Green,
+        Color::LightYellow => C::Yellow,
+        Color::LightBlue => C::Blue,
+        Color::LightMagenta => C::Magenta,
+        Color::LightCyan => C::Cyan,
+        Color::White => C::White,
+        Color::Rgb(r, g, b) => C::Rgb { r, g, b },
+        Color::Indexed(i) => C::AnsiValue(i),
+    }
 }
 
 /// Columns of bare rule kept to the right of the session name, so the label
@@ -12367,5 +12478,52 @@ mod diff_highlight_tests {
         log.remove_open_media_attachments();
         assert_eq!(log.lines.len(), 3);
         assert_eq!(line_text(&log.lines[2]), "after");
+    }
+}
+
+#[cfg(test)]
+mod rule_row_tests {
+    use super::*;
+
+    fn rule_with_label(label: &str) -> (Buffer, Rect) {
+        let rule = Rect::new(0, 0, 30, 1);
+        let mut buf = Buffer::empty(rule);
+        buf.set_string(
+            0,
+            0,
+            "─".repeat(30),
+            Style::default().fg(Color::Indexed(114)),
+        );
+        let w = u16::try_from(label.width()).unwrap();
+        buf.set_string(
+            30 - 2 - w,
+            0,
+            label,
+            Style::default().fg(Color::Indexed(245)),
+        );
+        (buf, rule)
+    }
+
+    /// The rewrite reproduces the row cell for cell: the label's text in
+    /// order (dot included) and the rule around it, a wide glyph once.
+    #[test]
+    fn a_rule_row_reads_back_as_drawn() {
+        let (buf, rule) = rule_with_label(" ✨ 72.1 t/s ");
+        let (x, y, cells) = row_cells(&buf, rule).expect("a plain row");
+        assert_eq!((x, y), (0, 0));
+        let text: String = cells.iter().map(|(s, _)| s.as_str()).collect();
+        assert!(text.contains(" ✨ 72.1 t/s "), "{text}");
+        let columns: usize = cells.iter().map(|(s, _)| s.width().max(1)).sum();
+        assert_eq!(columns, 30, "the row covers the rule exactly: {text}");
+        assert_eq!(cells[0].1, Color::Indexed(114));
+    }
+
+    /// An overlay with a background on the row is not a plain rule; the
+    /// rewrite leaves it to the frame diff.
+    #[test]
+    fn an_overlay_on_the_rule_is_left_alone() {
+        let (mut buf, rule) = rule_with_label(" 72.1 t/s ");
+        buf.set_string(3, 0, "menu", Style::default().bg(Color::Indexed(236)));
+        assert!(row_cells(&buf, rule).is_none());
     }
 }
