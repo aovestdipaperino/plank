@@ -10,8 +10,10 @@ not fit. The reference implementation is llama.cpp at commit 50e24fd
 `crates/qwen4-engine/src/nemochonk/` cites the function it follows, the way
 the Qwen4 code cites `ds4.c`.
 
-This document describes the CPU reference and how plank runs it. The family
-is wired into plank on the CPU only; a Metal engine is a later plan.
+This document describes the CPU reference and how plank runs it. Plank runs
+the family on Metal by default on macOS (`NemoMetalStepper`,
+`crates/qwen4-engine/src/metal/nemochonk/`), and on the CPU reference with
+`--cpu`, off macOS, or on a paravirtual GPU.
 
 ## Running it in plank
 
@@ -19,12 +21,23 @@ NemoChonk is the `nemochonk` cargo feature, on by default, and it runs through
 `NemoFamily` in `crates/native-engine/src/nemochonkengine.rs`. Point plank at
 the GGUF with `plank -m <path>`: the file's own architecture routes it to the
 native engine, and a build without the feature refuses the file by name
-("this plank was built without NemoChonk support"). The model is not in the
-engine menu yet (the shipped `engines.json` has no entry; the catalog entry
-exists only in a test fixture), so it is never downloaded for you, and Metal is
-a later plan. The family declares no Metal kernels (`SUPPORTS_METAL` is
-false), so plank opens it on the CPU even on macOS, and an explicit `--metal`
-is refused.
+("this plank was built without NemoChonk support"). The shipped `engines.json`
+lists it as `nemochonk-nano` (pinned to a Hub commit, `kvBytesPerToken` 12,288,
+the Metal figure), so the engine menu offers it and `--model nemochonk-nano`
+downloads it; the catalog `version` stayed at 2 (FINDINGS.md, "catalog
+version").
+
+With no device chosen it opens on Metal on macOS (`SUPPORTS_METAL` is true)
+and on the CPU elsewhere. `NemoFamily::open` falls back to the CPU when no
+Metal context opens or the GPU is paravirtual (`metal_choice`), and the
+engine then reports `cpu` (`NativeFamily::device_label`). On Metal the K/V is
+f16 (12,288 bytes a token against the CPU's 20,480), a prefill forward is 64
+tokens, the session keeps up to 64 recurrent checkpoints (2 GiB of GPU
+buffers, counted by the weights' working-set check together with the KV and
+scratch), and one warm-up forward compiles the pipelines at open. The engine
+menu dims it where weights, 8K of KV, state and checkpoints exceed 75% of
+RAM (the GPU's working set on a 64 GB Mac), or 80% under `--cpu`. Snapshots
+are shared: a CPU snapshot restores on Metal and the other way round.
 
 The reasoning flags map onto the template's three efforts: `--nothink` and
 `--think-low` are `low`, `--think` is `high`, and `--think-max` is `max`.
@@ -259,7 +272,7 @@ renderer's types carry none; the caller has to supply them in the order the
 calls were made. The template's assistant `prefix` continuation is not
 supported either.
 
-Still true: the engine is CPU only, uses no MTP, renders
+Still true: the engine uses no MTP, renders
 tool results in call order with no call ids, and supports no `prefix`
 continuation.
 

@@ -214,14 +214,24 @@ impl Scratch {
 }
 
 /// Bytes a graph of `cap` positions and `chunk` tokens per call holds on
-/// top of the weights: the KV cache, the recurrent state and
-/// [`SessionConfig::CHECKPOINTS`] checkpoints of it, and the scratch (the
-/// reused modules' scratch estimated from their shapes). The working-set
-/// check of [`weights::load`] adds it.
+/// top of the weights, for a session keeping the default
+/// [`SessionConfig::CHECKPOINTS`] checkpoints: [`extra_bytes_for`] with that
+/// count.
 #[must_use]
 pub fn extra_bytes(c: &Config, cap: usize, chunk: usize) -> u64 {
+    extra_bytes_for(c, cap, chunk, SessionConfig::CHECKPOINTS)
+}
+
+/// Bytes a graph of `cap` positions and `chunk` tokens per call holds on
+/// top of the weights, for a session keeping `checkpoints` recurrent
+/// checkpoints: the KV cache, the recurrent state, `checkpoints + 1`
+/// checkpoints of it (the session saves a new one before it evicts), and
+/// the scratch (the reused modules' scratch estimated from their shapes).
+/// The working-set check of [`weights::load`] adds it.
+#[must_use]
+pub fn extra_bytes_for(c: &Config, cap: usize, chunk: usize, checkpoints: usize) -> u64 {
     let kv = KvCache::bytes_per_token(c) * cap;
-    let state = ckpt_bytes(c) * (1 + SessionConfig::CHECKPOINTS);
+    let state = ckpt_bytes(c) * (2 + checkpoints);
     let own: usize = scratch_floats(c, chunk).iter().sum::<usize>() * 4;
     let widest = c
         .ffns
@@ -269,10 +279,26 @@ impl NemoGraph {
     /// A zero `cap`, a `chunk` outside `1..=MAX_CHUNK`, weights plus
     /// [`extra_bytes`] past the working set, or a load or allocation failure.
     pub fn open(ctx: Arc<Context>, model: &Model, cap: usize, chunk: usize) -> Result<Self> {
+        Self::open_for(ctx, model, cap, chunk, SessionConfig::CHECKPOINTS)
+    }
+
+    /// As [`Self::open`], for a session keeping `checkpoints` recurrent
+    /// checkpoints: the working-set check counts them
+    /// ([`extra_bytes_for`]).
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_for(
+        ctx: Arc<Context>,
+        model: &Model,
+        cap: usize,
+        chunk: usize,
+        checkpoints: usize,
+    ) -> Result<Self> {
         let cfg = model.config().clone();
         let cap = cap.min(cfg.n_ctx);
         Self::check_shape(cap, chunk)?;
-        let extra = extra_bytes(&cfg, cap, chunk);
+        let extra = extra_bytes_for(&cfg, cap, chunk, checkpoints);
         let w = weights::load(&ctx, model, extra)?;
         Self::new(ctx, w, cfg, cap, chunk)
     }

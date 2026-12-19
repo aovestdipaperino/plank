@@ -1761,10 +1761,9 @@ fn route_native_with(
         }
         #[cfg(not(feature = "inkling"))]
         plank::gguf::ModelFamily::Inkling => Some(Err(INKLING_NOT_BUILT.to_string())),
-        // NemoChonk has no Metal kernels (`SUPPORTS_METAL` is false, so the
-        // device order skips Metal and an explicit `--metal` is refused by
-        // family) and no companion: the selection's `mtp` is dropped so the
-        // generic opener never fetches one.
+        // NemoChonk runs on Metal on macOS (the CPU under `--cpu`, off macOS
+        // or on a paravirtual GPU) and has no companion: the selection's
+        // `mtp` is dropped so the generic opener never fetches one.
         #[cfg(feature = "nemochonk")]
         plank::gguf::ModelFamily::NemoChonk => {
             let sel = plank::engines::Selection {
@@ -3326,16 +3325,30 @@ mod tests {
                 "{hint:?}"
             );
         }
+        // the native opener answers: `--cuda` is refused by family, and
+        // `--metal` reaches the family's own header check
+        let cfg = inkling_test_config(
+            inkling_test_selection(&path, None),
+            Some(plank::config::Backend::Cuda),
+        );
+        let cuda = route_native(&cfg);
         let cfg = inkling_test_config(
             inkling_test_selection(&path, None),
             Some(plank::config::Backend::Metal),
         );
-        let routed = route_native(&cfg);
+        let metal = route_native(&cfg);
         let _ = std::fs::remove_file(&path);
-        let Some(Err(err)) = routed else {
-            panic!("a NemoChonk file must route native and be refused for --metal");
+        let Some(Err(err)) = cuda else {
+            panic!("a NemoChonk file must route native and be refused for --cuda");
         };
-        assert!(err.to_lowercase().contains("metal"), "{err}");
+        assert!(err.contains("nemo has no CUDA kernels"), "{err}");
+        let Some(Err(err)) = metal else {
+            panic!("a header-only NemoChonk file must route native and fail to open");
+        };
+        assert!(
+            err.starts_with("nemochonk:") || err.contains("Metal"),
+            "{err}"
+        );
     }
 
     /// A build without the feature refuses a NemoChonk model by name.

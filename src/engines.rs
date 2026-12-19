@@ -1760,7 +1760,7 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_str(COMPILED_IN).unwrap();
         let e = &raw["engines"]["nemochonk-nano"];
         assert_eq!(e["family"], "nemochonk");
-        assert_eq!(e["kvBytesPerToken"], 20_480);
+        assert_eq!(e["kvBytesPerToken"], 12_288);
         assert_eq!(e["residentBytes"], 52_527_002_016_u64);
         assert_eq!(e["main"]["bytes"], 53_382_640_032_u64);
         assert!(
@@ -1773,13 +1773,19 @@ mod tests {
         assert!(c.engines.contains_key("nemochonk-nano"));
     }
 
-    /// `NemoChonk` reaches the shipped catalog with Metal (Plan 4); until then
-    /// the shipped catalog stays at version 2 and does not list it.
+    /// `NemoChonk` reaches the shipped catalog with Metal (Plan 4), as the
+    /// test catalog lists it, and the catalog `version` stays at 2 (see
+    /// FINDINGS.md, "catalog version").
     #[test]
-    fn the_shipped_catalog_does_not_yet_list_nemochonk_and_stays_at_version_2() {
+    fn the_shipped_catalog_lists_nemochonk_and_stays_at_version_2() {
         let raw: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
         assert_eq!(raw["version"], 2);
-        assert!(raw["engines"].get("nemochonk-nano").is_none());
+        let fixture: serde_json::Value = serde_json::from_str(COMPILED_IN).unwrap();
+        let e = &raw["engines"]["nemochonk-nano"];
+        assert_eq!(e, &fixture["engines"]["nemochonk-nano"]);
+        assert_eq!(e["family"], "nemochonk");
+        assert_eq!(e["kvBytesPerToken"], 12_288);
+        assert!(!e["notes"].as_str().unwrap().contains("CPU only"));
     }
 
     /// The shipped Qwen4 engines default, carry their family hint, and fetch

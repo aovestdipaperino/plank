@@ -44,7 +44,14 @@ const FC_MUL_MV: usize = 600;
 /// `inkling-engine`'s `paravirtual_gpu`.
 #[must_use]
 pub fn is_paravirtual(ctx: &Context) -> bool {
-    ctx.device_name().contains("Paravirtual")
+    is_paravirtual_name(&ctx.device_name())
+}
+
+/// Whether a Metal device named `name` is a paravirtual GPU
+/// ([`is_paravirtual`] on a context's [`Context::device_name`]).
+#[must_use]
+pub fn is_paravirtual_name(name: &str) -> bool {
+    name.contains("Paravirtual")
 }
 
 /// One function-constant value of a specialised pipeline.

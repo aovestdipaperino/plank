@@ -18,7 +18,8 @@ fn flint_engine_resolves() {
     assert!(none.is_none());
 }
 
-/// `NemoChonk` on the CPU stepper, through `NativeEngine`, on the toy GGUF
+/// `NemoChonk` on its default device (Metal on a Mac with a real GPU, else
+/// the CPU stepper), through `NativeEngine`, on the toy GGUF
 /// (byte tokens, real control ids), plus one ignored run on the real model.
 #[cfg(feature = "nemochonk")]
 mod nemochonk {
@@ -29,7 +30,7 @@ mod nemochonk {
     use engine_api::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
     use native_engine::nativeengine::NativeSession;
     use native_engine::nemochonkengine::{self, NemoEngine};
-    use qwen4_engine::nemochonk::toy::{self, ToyDims};
+    use qwen4_engine::nemochonk::toy::{self, ToyDims, ToyShape};
     use qwen4_engine::qwen4::payload::{self, Shape};
 
     /// The toy at `n_ctx` 512 in a temp file unique to the test, removed on
@@ -37,7 +38,18 @@ mod nemochonk {
     struct Toy(PathBuf);
 
     impl Toy {
+        /// The small toy, which only the CPU runs.
         fn new(tag: &str) -> Self {
+            Self::with_shape(tag, ToyShape::SMALL)
+        }
+
+        /// The toy at the Metal widths (attention heads of 256), which both
+        /// backends run.
+        fn metal(tag: &str) -> Self {
+            Self::with_shape(&format!("{tag}-metal"), ToyShape::METAL)
+        }
+
+        fn with_shape(tag: &str, shape: ToyShape) -> Self {
             let p = std::env::temp_dir().join(format!(
                 "plank-nemochonk-{tag}-{}-{:?}.gguf",
                 std::process::id(),
@@ -45,6 +57,7 @@ mod nemochonk {
             ));
             let dims = ToyDims {
                 n_ctx: 512,
+                shape,
                 ..ToyDims::default()
             };
             toy::write_with(&p, &dims).expect("write toy");
@@ -55,9 +68,19 @@ mod nemochonk {
             &self.0
         }
 
-        /// A fresh engine on the toy, reasoning off (the passes run off too,
-        /// so none is the closed-think recovery).
+        /// A fresh engine on the toy on the CPU, reasoning off (the passes
+        /// run off too, so none is the closed-think recovery). The tests
+        /// that use it pin the CPU's bit-exactness: a cut equals a fresh
+        /// run whatever the span boundaries, which Metal's chunked
+        /// kernels do not promise.
         fn engine(&self) -> NemoEngine {
+            let mut e = NemoEngine::open(self.path(), 512, Some(Backend::Cpu)).expect("open toy");
+            e.set_think_mode(ThinkMode::Off);
+            e
+        }
+
+        /// A fresh engine on the default device, reasoning off.
+        fn default_engine(&self) -> NemoEngine {
             let mut e = nemochonkengine::open(self.path(), 512, None).expect("open toy");
             e.set_think_mode(ThinkMode::Off);
             e
@@ -190,31 +213,130 @@ mod nemochonk {
         assert!(probe.common > 0 && !probe.rebuilds_from_zero(), "{probe:?}");
     }
 
-    /// The family declares no Metal kernels: the generic opener (the root's
-    /// `make_native_engine`, the GPU-yield reopen) puts it on the CPU with no
-    /// device chosen, and `--metal`/`--cuda` are refused naming `--cpu`.
+    /// Whether this machine has a real (not paravirtual) Metal GPU, where
+    /// the family opens on Metal by default.
+    fn real_gpu() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            qwen4_engine::metal::Context::new()
+                .is_ok_and(|c| !qwen4_engine::metal::is_paravirtual(&c))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// With no device chosen the generic opener (the root's
+    /// `make_native_engine`, the GPU-yield reopen) puts the family on Metal
+    /// on a Mac with a real GPU, on the CPU otherwise; `--cpu` is honoured
+    /// and `--cuda` refused naming `--cpu` and `--metal`.
     #[test]
-    fn nemochonk_refuses_metal_until_plan4() {
-        let toy = Toy::new("metal");
-        let err =
-            NemoEngine::open(toy.path(), 512, Some(Backend::Metal)).expect_err("metal refused");
-        assert_eq!(
-            err.to_string(),
-            "nemo has no Metal kernels yet; run it with --cpu"
-        );
+    fn nemochonk_toy_runs_on_metal_by_default() {
+        let toy = Toy::metal("default");
         let err = NemoEngine::open(toy.path(), 512, Some(Backend::Cuda)).expect_err("cuda");
         assert_eq!(
             err.to_string(),
-            "nemo has no CUDA kernels yet; run it with --cpu"
+            "nemo has no CUDA kernels yet; run it with --cpu (or --metal on macOS)"
         );
         let cpu = NemoEngine::open(toy.path(), 512, Some(Backend::Cpu)).expect("cpu");
         assert!(cpu.is_local());
         assert_eq!(cpu.device_name(), "cpu");
-        // the shared default skips Metal on every platform
-        let auto = NemoEngine::open(toy.path(), 512, None).expect("default device");
-        assert_eq!(auto.device_name(), "cpu");
+        assert!(!cpu.session.on_metal());
+        let want = if real_gpu() { "metal" } else { "cpu" };
+        if want == "cpu" {
+            println!("no real Metal GPU here: the default device is the CPU");
+        }
+        let mut auto = toy.default_engine();
+        assert_eq!(auto.device_name(), want);
+        assert_eq!(auto.session.on_metal(), want == "metal");
         let alias = nemochonkengine::open(toy.path(), 512, None).expect("alias");
-        assert_eq!(alias.device_name(), "cpu");
+        assert_eq!(alias.device_name(), want);
+        // it generates, and an explicit --metal is the same engine
+        let text = run(&mut auto, T1, 6);
+        assert!(auto.session.tokens().len() > 6, "{text:?}");
+        if want == "metal" {
+            let m = NemoEngine::open(toy.path(), 512, Some(Backend::Metal)).expect("metal");
+            assert_eq!(m.device_name(), "metal");
+        }
+    }
+
+    /// A snapshot taken on the CPU restores into a Metal session (the
+    /// payload is shared; K/V round to f16 on install), and the next step
+    /// agrees with the CPU's within the Metal tolerance, with the same
+    /// argmax.
+    #[test]
+    fn cpu_snapshot_restores_on_metal() {
+        if !real_gpu() {
+            println!("skipped: no real Metal GPU");
+            return;
+        }
+        let toy = Toy::metal("cpu2metal");
+        let mut cpu = toy.engine();
+        run(&mut cpu, T1, 6);
+        let kv = cpu.get_kv().expect("snapshot");
+        let mut gpu = toy.default_engine();
+        assert_eq!(gpu.device_name(), "metal");
+        gpu.set_kv(&kv).expect("restore on metal");
+        assert_eq!(gpu.session.tokens(), cpu.session.tokens());
+        assert_eq!(transcript_ids(&gpu), transcript_ids(&cpu));
+        let next = 38 + u32::from(b'x');
+        let lc = cpu.session.step(next).expect("cpu step");
+        let lg = gpu.session.step(next).expect("metal step");
+        assert_close(&lc, &lg, 0);
+        // and the restored engine reuses the whole prefix on the next turn
+        let probe = gpu.kv_reuse_probe(T1, ThinkMode::Off).expect("probe");
+        assert!(probe.common > 0 && !probe.rebuilds_from_zero(), "{probe:?}");
+    }
+
+    /// On Metal a cut restores a checkpoint and replays the recorded spans:
+    /// the next step agrees with a CPU run of the same tokens within the
+    /// Metal tolerance, with the same argmax. (Bit-exactness against a fresh
+    /// run is the CPU's alone: Metal's results depend on the span
+    /// boundaries.)
+    #[test]
+    fn a_cut_on_metal_agrees_with_the_cpu() {
+        if !real_gpu() {
+            println!("skipped: no real Metal GPU");
+            return;
+        }
+        let toy = Toy::metal("trunc");
+        let mut e = toy.default_engine();
+        assert_eq!(e.device_name(), "metal");
+        run(&mut e, T1, 8);
+        let toks = e.session.tokens().to_vec();
+        for k in [toks.len() - 3, 37, 5] {
+            assert_eq!(e.session.truncate(k), k);
+            let got = e.session.step(toks[k]).expect("step after cut");
+            let mut cpu = toy.engine();
+            cpu.session
+                .prefill(&toks[..k], &|| false)
+                .expect("cpu prefill");
+            let want = cpu.session.step(toks[k]).expect("cpu step");
+            assert_close(&want, &got, k);
+        }
+    }
+
+    fn assert_close(want: &[f32], got: &[f32], k: usize) {
+        assert_finite(got);
+        let argmax = |l: &[f32]| {
+            l.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| i)
+        };
+        assert_eq!(argmax(want), argmax(got), "argmax differs at {k}");
+        let scale = want.iter().fold(0f32, |m, x| m.max(x.abs())).max(1.0);
+        let worst = want
+            .iter()
+            .zip(got)
+            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        // f16 K/V and chunked kernels: up to ~4e-3 of the scale measured
+        // on the toy (a cut to 37 tokens, past the indexer's top-k)
+        assert!(
+            worst <= 1e-2 * scale,
+            "worst {worst} of scale {scale} at {k}"
+        );
     }
 
     #[test]
@@ -310,7 +432,7 @@ mod nemochonk {
     #[test]
     fn the_closed_think_recovery_opens_with_one_closed_block() {
         let toy = Toy::new("recovery");
-        let mut e = nemochonkengine::open(toy.path(), 512, None).expect("open toy");
+        let mut e = NemoEngine::open(toy.path(), 512, Some(Backend::Cpu)).expect("open toy");
         e.set_think_mode(ThinkMode::Medium);
         let text = run(&mut e, T1, 6);
         assert!(text.starts_with("<think></think>"), "{text:?}");

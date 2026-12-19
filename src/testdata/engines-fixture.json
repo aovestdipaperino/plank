@@ -108,9 +108,9 @@
     "nemochonk-nano": {
       "version": 1,
       "released": "2026-12-19",
-      "notes": "Mistral 5 Nano 95B-A7B (NemoChonk preview), MXFP4. CPU only in this build.",
+      "notes": "Mistral 5 Nano 95B-A7B (NemoChonk preview), MXFP4; native Metal engine (CPU with --cpu)",
       "family": "nemochonk",
-      "kvBytesPerToken": 20480,
+      "kvBytesPerToken": 12288,
       "residentBytes": 52527002016,
       "main": {
         "name": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",

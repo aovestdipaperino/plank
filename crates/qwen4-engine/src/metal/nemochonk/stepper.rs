@@ -69,10 +69,14 @@ fn f16_row(buf: &Buffer, first: usize, n: usize) -> Vec<f32> {
         .collect()
 }
 
+/// The largest finite f16. A CPU snapshot's f32 K/V past it is clamped on
+/// install rather than turned into an infinity.
+const F16_MAX: f32 = 65_504.0;
+
 fn put_f16(buf: &Buffer, v: &[f32]) {
     let bytes: Vec<u8> = v
         .iter()
-        .flat_map(|&x| f16::from_f32(x).to_le_bytes())
+        .flat_map(|&x| f16::from_f32(x.clamp(-F16_MAX, F16_MAX)).to_le_bytes())
         .collect();
     buf.write(0, &bytes);
 }
@@ -85,6 +89,23 @@ impl NemoMetalStepper {
     /// As [`NemoGraph::open`].
     pub fn with_chunk(ctx: Arc<Context>, model: &Model, cap: usize, chunk: usize) -> Result<Self> {
         let graph = NemoGraph::open(Arc::clone(&ctx), model, cap, chunk)?;
+        Ok(Self { graph, ctx })
+    }
+
+    /// As [`Self::with_chunk`], for a session keeping `checkpoints`
+    /// recurrent checkpoints, which the working-set check then counts
+    /// ([`NemoGraph::open_for`]).
+    ///
+    /// # Errors
+    /// As [`NemoGraph::open`].
+    pub fn with_checkpoints(
+        ctx: Arc<Context>,
+        model: &Model,
+        cap: usize,
+        chunk: usize,
+        checkpoints: usize,
+    ) -> Result<Self> {
+        let graph = NemoGraph::open_for(Arc::clone(&ctx), model, cap, chunk, checkpoints)?;
         Ok(Self { graph, ctx })
     }
 

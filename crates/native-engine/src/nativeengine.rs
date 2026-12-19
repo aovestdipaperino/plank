@@ -399,8 +399,8 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
     /// kernels exist for Metal and the CPU only.
     const SUPPORTS_CUDA: bool;
     /// Whether the family's kernels run on a Metal device. True for every
-    /// family but `NemoChonk`, whose Metal backend is not wired yet: with no
-    /// device chosen it then opens on the CPU, and `--metal` is refused.
+    /// family that ships today; a family without them opens on the CPU with
+    /// no device chosen, and `--metal` is refused.
     const SUPPORTS_METAL: bool = true;
 
     /// Opens the model at `path` on `device`, with rotary tables for `cap`
@@ -413,6 +413,13 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
         device: &Device,
         cap: usize,
     ) -> Result<(Arc<Self::Model>, Self), EngineError>;
+
+    /// Where `model` actually runs (`"metal"`, `"cpu"`), when the family may
+    /// choose otherwise than the device it was handed (`NemoChonk` opens on
+    /// the CPU on a paravirtual GPU); `None` keeps the device's own name.
+    fn device_label(_model: &Self::Model) -> Option<&'static str> {
+        None
+    }
 
     /// `(context_length, kv_bytes_per_token)` from the file header alone.
     ///
@@ -1000,6 +1007,7 @@ impl<F: NativeFamily> NativeEngine<F> {
         // Rotary tables are built for the capped context only, which also
         // makes `context_length()` the clamped context.
         let (model, family) = open_fn(path, device, cap)?;
+        let device_name = F::device_label(&model).unwrap_or(device_name);
         let ctx = F::context_length(&model);
         let need = F::kv_bytes_per_token(&model).saturating_mul(ctx);
         if need > physical_memory() / 2 {

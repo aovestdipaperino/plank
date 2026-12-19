@@ -9,12 +9,11 @@
 //! [`Vocab`](qwen4_engine::tokenizer::Vocab) (plus [`NemoIds`], the control
 //! ids read from it), so it is tested without a model. [`NemoFamily`], the
 //! [`NativeFamily`] impl, is a thin layer over these functions;
-//! [`NemoModel`] and [`NemoSession`] put the CPU reference
-//! ([`NemoCpuStepper`] under Qwen4's [`Session`]) behind [`NativeSession`],
-//! and [`open`] gives the [`NemoEngine`], on the CPU only for now: the
-//! family declares no Metal kernels (`SUPPORTS_METAL`), so with no device
-//! chosen it opens on the CPU and `--metal` is refused until the Metal
-//! backend is wired.
+//! [`NemoModel`] and [`NemoSession`] put a stepper under Qwen4's
+//! [`Session`] behind [`NativeSession`]: the Metal backend
+//! (`NemoMetalStepper`) on macOS, the CPU reference ([`NemoCpuStepper`])
+//! elsewhere, under `--cpu`, when no Metal context opens, or on a
+//! paravirtual GPU ([`metal_choice`]). [`open`] gives the [`NemoEngine`].
 //!
 //! # Session
 //!
@@ -22,10 +21,12 @@
 //! at or below the cut (each GDN block's state and conv window; the attention
 //! caches are just cut) and replays the recorded spans from there, which
 //! gives the state of a fresh run bit for bit. A checkpoint is about 30 MiB
-//! on the shipped model (measured), so the session keeps as many as
-//! [`CKPT_BUDGET_BYTES`] (3 GiB) holds, at most 96, one at the end of every
-//! prefill chunk and one every 64 tokens of a reply; eviction keeps them
-//! spread over the session. A restored snapshot holds one checkpoint, at its
+//! on the shipped model (measured), so on the CPU the session keeps as many
+//! as [`CKPT_BUDGET_BYTES`] (3 GiB) holds, at most 96, and on Metal (where
+//! they are GPU buffers and a replay runs at about 130 tokens a second) as
+//! many as [`METAL_CKPT_BUDGET_BYTES`] (2 GiB) holds, at most 64; one at the
+//! end of every prefill chunk and one every 64 tokens of a reply; eviction
+//! keeps them spread over the session. A restored snapshot holds one checkpoint, at its
 //! own depth, so a cut below it replays from zero. Snapshots are the session's payload with this
 //! family's own tag, which a Qwen4 session refuses, and the other way round.
 //!
@@ -123,10 +124,14 @@ use engine_api::{NEMOCHONK_TOOLS_CLOSE, NEMOCHONK_TOOLS_OPEN};
 use gemma_engine::Device;
 use gemma_engine::template::{Kind, split_tool_results};
 use qwen4_engine::gguf::{Gguf, Value};
+#[cfg(target_os = "macos")]
+use qwen4_engine::metal::Context;
+#[cfg(target_os = "macos")]
+use qwen4_engine::metal::nemochonk::stepper::NemoMetalStepper;
 use qwen4_engine::nemochonk::chat::{self, Effort, Tool, ToolCall};
 use qwen4_engine::nemochonk::config::{Config, Mixer};
 use qwen4_engine::nemochonk::model::Model;
-use qwen4_engine::nemochonk::session::NemoCpuStepper;
+use qwen4_engine::nemochonk::session::{NemoCpuStepper, ckpt_bytes};
 use qwen4_engine::qwen4::pool::Pool;
 use qwen4_engine::qwen4::session::{Session, SessionConfig, Stepper};
 use qwen4_engine::tokenizer::Vocab;
@@ -146,6 +151,13 @@ pub const RECURRENT_BYTES: u64 = 32 << 20;
 /// Tokens per CPU prefill forward: one interrupt poll per chunk, which at
 /// about 3 tokens a second keeps an interrupt within seconds.
 pub const CPU_PREFILL_CHUNK: usize = 32;
+/// Bytes of KV one token takes on Metal: K and V of the attention blocks in
+/// f16, the indexer key in f32.
+pub const METAL_KV_BYTES_PER_TOKEN: u64 = 12_288;
+/// Tokens per Metal prefill forward: the graph's own chunk
+/// (`graph::DEFAULT_CHUNK`), about half a second at ~130 tokens a second,
+/// so an interrupt is polled that often and each forward is one GPU call.
+pub const METAL_PREFILL_CHUNK: usize = 64;
 
 /// Opens a reasoning block in the text form of a reply.
 pub const THINK_OPEN: &str = "<think>";
@@ -659,12 +671,17 @@ pub fn render_section(
     out
 }
 
-/// Bytes of KV a `ctx`-token session takes on the CPU reference: the
-/// attention caches for `ctx` positions plus the fixed recurrent state.
+/// Bytes of KV a `ctx`-token session takes: the attention caches for `ctx`
+/// positions ([`METAL_KV_BYTES_PER_TOKEN`] on Metal, [`KV_BYTES_PER_TOKEN`]
+/// on the CPU) plus the fixed recurrent state.
 #[must_use]
-pub const fn kv_bytes_at_ctx(ctx: u64) -> u64 {
-    ctx.saturating_mul(KV_BYTES_PER_TOKEN)
-        .saturating_add(RECURRENT_BYTES)
+pub const fn kv_bytes_at_ctx(ctx: u64, metal: bool) -> u64 {
+    let per = if metal {
+        METAL_KV_BYTES_PER_TOKEN
+    } else {
+        KV_BYTES_PER_TOKEN
+    };
+    ctx.saturating_mul(per).saturating_add(RECURRENT_BYTES)
 }
 
 /// What a session's recurrent checkpoints may hold in all. A checkpoint is
@@ -687,25 +704,67 @@ const MAX_CKPTS: usize = 96;
 /// on one; inside a long reply this bounds what a cut replays, which at a
 /// few tokens a second on the CPU is what a truncation costs.
 const CKPT_EVERY: usize = 64;
+/// What a Metal session's checkpoints may hold in all: GPU buffers, counted
+/// by the graph's working-set check. A replay runs at about 130 tokens a
+/// second there, so [`METAL_MAX_CKPTS`] (64, 1.9 GiB) keeps a cut 128K tokens
+/// deep to about 2K tokens of replay (15 s).
+pub const METAL_CKPT_BUDGET_BYTES: usize = 2 << 30;
+/// Most checkpoints a Metal session keeps.
+const METAL_MAX_CKPTS: usize = 64;
 
-/// The refusal for a Metal device handed straight to [`NemoFamily`]'s open
-/// until the Metal backend is wired (`--metal` itself is refused earlier,
-/// by the shared device order).
-pub const METAL_REFUSAL: &str = "NemoChonk runs on the CPU in this build; Metal is not wired yet";
+/// Whether a model handed a Metal device (`device_is_metal`) runs on Metal:
+/// `Ok` for Metal, else why it runs on the CPU. `gpu` is the Metal context's
+/// device name, or why no context opened. A paravirtual GPU (a macOS VM's,
+/// as on the CI runners) runs on the CPU: its Metal results may differ from
+/// a real GPU's.
+///
+/// # Errors
+/// The reason the model runs on the CPU.
+pub fn metal_choice(device_is_metal: bool, gpu: Result<&str, &str>) -> Result<(), String> {
+    if !device_is_metal {
+        return Err("a CPU device was chosen".to_owned());
+    }
+    match gpu {
+        Err(e) => Err(format!("no Metal context: {e}")),
+        Ok(name) if qwen4_engine_paravirtual(name) => Err(format!("{name} is a paravirtual GPU")),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// `qwen4_engine::metal::is_paravirtual_name`, where the Metal module is
+/// built (macOS), and its rule spelled out elsewhere, so [`metal_choice`]
+/// is tested on every platform.
+fn qwen4_engine_paravirtual(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        qwen4_engine::metal::is_paravirtual_name(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        name.contains("Paravirtual")
+    }
+}
 
 fn nemo_err(e: &qwen4_engine::Error) -> EngineError {
     EngineError::new(format!("nemochonk: {e}"))
 }
 
 /// The session's checkpoint policy for a stepper whose checkpoint takes
-/// `ckpt_bytes`: as many as [`CKPT_BUDGET_BYTES`] holds, between 2 (the
-/// session's minimum) and [`MAX_CKPTS`], one every [`CKPT_EVERY`] tokens.
+/// `ckpt_bytes`: as many as the backend's budget holds ([`CKPT_BUDGET_BYTES`]
+/// on the CPU, [`METAL_CKPT_BUDGET_BYTES`] on Metal), between 2 (the
+/// session's minimum) and its cap ([`MAX_CKPTS`], `METAL_MAX_CKPTS`), one
+/// every [`CKPT_EVERY`] tokens.
 #[must_use]
-pub fn session_config(ctx: usize, ckpt_bytes: usize) -> SessionConfig {
+pub fn session_config(ctx: usize, ckpt_bytes: usize, metal: bool) -> SessionConfig {
+    let (budget, cap) = if metal {
+        (METAL_CKPT_BUDGET_BYTES, METAL_MAX_CKPTS)
+    } else {
+        (CKPT_BUDGET_BYTES, MAX_CKPTS)
+    };
     SessionConfig {
         ctx,
         checkpoint_every: CKPT_EVERY,
-        checkpoints: (CKPT_BUDGET_BYTES / ckpt_bytes.max(1)).clamp(2, MAX_CKPTS),
+        checkpoints: (budget / ckpt_bytes.max(1)).clamp(2, cap),
     }
 }
 
@@ -726,12 +785,22 @@ fn kv_bytes_per_token_of(cfg: &Config) -> usize {
     attn * (2 * cfg.head_dim + cfg.idx_dim) * 4
 }
 
-/// The opened `NemoChonk` weights and the CPU worker pool every session
-/// shares.
+/// Where a [`NemoModel`]'s sessions run.
+#[derive(Debug)]
+enum NemoBackend {
+    /// The CPU reference, on a worker pool every session shares.
+    Cpu { pool: Arc<Pool> },
+    /// Metal: each session's stepper loads the weights into this context's
+    /// buffers (one session per engine, so the model is held once).
+    #[cfg(target_os = "macos")]
+    Metal { ctx: Arc<Context> },
+}
+
+/// The opened `NemoChonk` weights and the backend every session shares.
 #[derive(Debug)]
 pub struct NemoModel {
     model: Arc<Model>,
-    pool: Arc<Pool>,
+    backend: NemoBackend,
     /// Positions a session may hold: the launch's cap, within the header's
     /// `context_length`.
     ctx_cap: usize,
@@ -740,11 +809,20 @@ pub struct NemoModel {
 
 impl NemoModel {
     /// Opens the weights at `path` with sessions of at most `cap` tokens
-    /// (`0`: the header's `context_length`).
+    /// (`0`: the header's `context_length`), on the CPU.
     ///
     /// # Errors
     /// When the file does not bind as a `NemoChonk` checkpoint.
     pub fn open(path: &Path, cap: usize) -> Result<Arc<Self>, EngineError> {
+        Self::open_on(path, cap, false)
+    }
+
+    /// As [`Self::open`], on Metal when `metal` is set and [`metal_choice`]
+    /// agrees (macOS with a real GPU), else on the CPU.
+    ///
+    /// # Errors
+    /// As [`Self::open`].
+    pub fn open_on(path: &Path, cap: usize, metal: bool) -> Result<Arc<Self>, EngineError> {
         let model = Arc::new(Model::open(path).map_err(|e| nemo_err(&e))?);
         let cfg = model.config();
         let ctx_cap = if cap == 0 {
@@ -752,13 +830,61 @@ impl NemoModel {
         } else {
             cap.min(cfg.n_ctx).max(1)
         };
-        let kv_bytes_per_token = kv_bytes_per_token_of(cfg);
+        let backend = Self::backend(metal);
+        let kv_bytes_per_token = match &backend {
+            NemoBackend::Cpu { .. } => kv_bytes_per_token_of(cfg),
+            #[cfg(target_os = "macos")]
+            NemoBackend::Metal { .. } => {
+                qwen4_engine::metal::nemochonk::cache::KvCache::bytes_per_token(cfg)
+            }
+        };
         Ok(Arc::new(Self {
             model,
-            pool: Arc::new(Pool::new(0)),
+            backend,
             ctx_cap,
             kv_bytes_per_token,
         }))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn backend(metal: bool) -> NemoBackend {
+        let ctx = metal.then(Context::new);
+        let gpu = match &ctx {
+            Some(Ok(c)) => Ok(c.device_name()),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Err(String::new()),
+        };
+        match (
+            metal_choice(metal, gpu.as_deref().map_err(String::as_str)),
+            ctx,
+        ) {
+            (Ok(()), Some(Ok(ctx))) => NemoBackend::Metal { ctx },
+            (why, _) => {
+                if let Err(why) = why {
+                    kv_debug(|| format!("nemochonk: on the CPU ({why})"));
+                }
+                NemoBackend::Cpu {
+                    pool: Arc::new(Pool::new(0)),
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn backend(_metal: bool) -> NemoBackend {
+        NemoBackend::Cpu {
+            pool: Arc::new(Pool::new(0)),
+        }
+    }
+
+    /// Whether sessions run on Metal.
+    #[must_use]
+    pub const fn on_metal(&self) -> bool {
+        match self.backend {
+            NemoBackend::Cpu { .. } => false,
+            #[cfg(target_os = "macos")]
+            NemoBackend::Metal { .. } => true,
+        }
     }
 
     /// Positions a session may hold.
@@ -768,30 +894,80 @@ impl NemoModel {
     }
 
     /// An empty session of at most `ctx` tokens (within [`Self::ctx_cap`]),
-    /// its checkpoints sized by [`session_config`].
+    /// its checkpoints sized by [`session_config`]. On Metal this loads the
+    /// weights into GPU buffers, refused when they, the KV, the state and
+    /// every checkpoint the session keeps pass the working set; then one
+    /// warm-up forward compiles the pipelines (about half a second that the
+    /// first prompt would otherwise pay) and the graph is reset.
     ///
     /// # Errors
     /// When the session cannot be set up.
     pub fn session(model: &Arc<Self>, ctx: usize) -> Result<NemoSession, EngineError> {
         let ctx = ctx.min(model.ctx_cap).max(1);
-        let stepper = NemoCpuStepper::new(Arc::clone(&model.model), Arc::clone(&model.pool), ctx);
-        let cfg = session_config(ctx, stepper.ckpt_bytes());
-        let session = Session::new(stepper, cfg).map_err(|e| nemo_err(&e))?;
-        Ok(NemoSession {
-            inner: NemoInner::Cpu(Box::new(session)),
-        })
+        let inner = match &model.backend {
+            NemoBackend::Cpu { pool } => {
+                let stepper = NemoCpuStepper::new(Arc::clone(&model.model), Arc::clone(pool), ctx);
+                let cfg = session_config(ctx, stepper.ckpt_bytes(), false);
+                NemoInner::Cpu(Box::new(
+                    Session::new(stepper, cfg).map_err(|e| nemo_err(&e))?,
+                ))
+            }
+            #[cfg(target_os = "macos")]
+            NemoBackend::Metal { ctx: gpu } => {
+                let cfg = session_config(ctx, ckpt_bytes(model.model.config()), true);
+                let mut stepper = NemoMetalStepper::with_checkpoints(
+                    Arc::clone(gpu),
+                    &model.model,
+                    ctx,
+                    METAL_PREFILL_CHUNK,
+                    cfg.checkpoints,
+                )
+                .map_err(|e| nemo_err(&e))?;
+                warm_up(&mut stepper, model.model.config().n_vocab);
+                NemoInner::Metal(Box::new(
+                    Session::new(stepper, cfg).map_err(|e| nemo_err(&e))?,
+                ))
+            }
+        };
+        Ok(NemoSession { inner })
     }
 }
 
-/// The session behind [`NemoSession`], by backend. Metal joins the CPU
-/// here once it is wired.
+/// One forward of a whole chunk and one single-token step on a fresh
+/// stepper, then a reset: the first GPU calls compile their pipelines, and
+/// this pays for both paths before any prompt does. A failure is only
+/// logged; the reset leaves the stepper empty either way.
+#[cfg(target_os = "macos")]
+fn warm_up(stepper: &mut NemoMetalStepper, n_vocab: usize) {
+    let tok = u32::from(n_vocab > 1);
+    let n = METAL_PREFILL_CHUNK.min(stepper.cap().saturating_sub(1));
+    if n > 0 {
+        let t = std::time::Instant::now();
+        let warm = stepper
+            .forward(&vec![tok; n], false)
+            .and_then(|_| stepper.forward_greedy(tok));
+        kv_debug(|| {
+            format!(
+                "nemochonk metal warm-up {:.2}s{}",
+                t.elapsed().as_secs_f64(),
+                warm.err()
+                    .map_or_else(String::new, |e| format!(" failed: {e}"))
+            )
+        });
+    }
+    stepper.reset();
+}
+
+/// The session behind [`NemoSession`], by backend.
 #[derive(Debug)]
 enum NemoInner {
     Cpu(Box<Session<NemoCpuStepper>>),
+    #[cfg(target_os = "macos")]
+    Metal(Box<Session<NemoMetalStepper>>),
 }
 
 /// A live `NemoChonk` session behind [`NativeSession`]: Qwen4's
-/// [`Session`] over the CPU stepper, whose truncation restores a recurrent
+/// [`Session`] over the Metal or the CPU stepper, whose truncation restores a recurrent
 /// checkpoint and replays, bit-identical to a fresh run. No fan-out,
 /// speculation or steering.
 #[derive(Debug)]
@@ -803,6 +979,8 @@ macro_rules! nemo_session {
     ($self:expr, $s:ident => $body:expr) => {
         match &$self.inner {
             NemoInner::Cpu($s) => $body,
+            #[cfg(target_os = "macos")]
+            NemoInner::Metal($s) => $body,
         }
     };
 }
@@ -811,6 +989,8 @@ macro_rules! nemo_session_mut {
     ($self:expr, $s:ident => $body:expr) => {
         match &mut $self.inner {
             NemoInner::Cpu($s) => $body,
+            #[cfg(target_os = "macos")]
+            NemoInner::Metal($s) => $body,
         }
     };
 }
@@ -837,7 +1017,17 @@ impl NemoSession {
     /// Most checkpoints the session keeps ([`session_config`]).
     #[must_use]
     pub fn checkpoint_budget(&self) -> usize {
-        session_config(self.ctx(), self.ckpt_bytes()).checkpoints
+        session_config(self.ctx(), self.ckpt_bytes(), self.on_metal()).checkpoints
+    }
+
+    /// Whether the session runs on Metal.
+    #[must_use]
+    pub const fn on_metal(&self) -> bool {
+        match self.inner {
+            NemoInner::Cpu(_) => false,
+            #[cfg(target_os = "macos")]
+            NemoInner::Metal(_) => true,
+        }
     }
 }
 
@@ -895,6 +1085,8 @@ pub struct NemoFamily {
     /// The `[MODEL_SETTINGS]` effort, seeded from the launch's default
     /// reasoning level (`NativeEngine` reports only a change).
     effort: Effort,
+    /// Tokens per prefill forward on the model's backend.
+    prefill_chunk: usize,
 }
 
 impl NemoFamily {
@@ -918,17 +1110,18 @@ impl NemoFamily {
 }
 
 /// `NemoChonk` behind [`engine_api::engine::Engine`]: one model, one live
-/// session, and the token transcript its KV was built from. Its family
-/// declares no Metal or CUDA kernels, so [`NativeEngine::open`] (and so the
-/// root's generic opener) puts it on the CPU with no device chosen and
-/// refuses `--metal` and `--cuda`.
+/// session, and the token transcript its KV was built from. With no device
+/// chosen [`NativeEngine::open`] (and so the root's generic opener) puts it
+/// on Metal on macOS, on the CPU elsewhere; the family falls back to the
+/// CPU on a paravirtual GPU ([`metal_choice`]). It has no CUDA kernels, so
+/// `--cuda` is refused.
 pub type NemoEngine = NativeEngine<NemoFamily>;
 
 /// [`NemoEngine::open`]: the `NemoChonk` GGUF at `path` with a `ctx`-token
-/// window (`<= 0`: sized from RAM), on the CPU.
+/// window (`<= 0`: sized from RAM), on Metal or the CPU.
 ///
 /// # Errors
-/// `--metal`, `--cuda`, or anything [`NativeEngine::open`] refuses.
+/// `--cuda`, or anything [`NativeEngine::open`] refuses.
 pub fn open(path: &Path, ctx: i32, backend: Option<Backend>) -> Result<NemoEngine, EngineError> {
     NemoEngine::open(path, ctx, backend)
 }
@@ -939,20 +1132,16 @@ impl NativeFamily for NemoFamily {
     type Translator = NemoTranslator;
     const LABEL: &'static str = "nemo";
     const SUPPORTS_CUDA: bool = false;
-    /// Not until the Metal backend is wired: the shared device order then
-    /// skips Metal, and `--metal` is refused before the file is touched.
-    const SUPPORTS_METAL: bool = false;
+    const SUPPORTS_METAL: bool = true;
 
-    /// Refuses a Metal device all the same, for a caller that hands one in
-    /// directly: a CPU session must never be labelled Metal.
+    /// Opens on Metal when handed a Metal device and [`metal_choice`]
+    /// agrees, else on the CPU; [`NativeFamily::device_label`] then names
+    /// where it actually runs.
     fn open(
         path: &Path,
         device: &Device,
         cap: usize,
     ) -> Result<(Arc<Self::Model>, Self), EngineError> {
-        if device.is_metal() {
-            return Err(EngineError::new(METAL_REFUSAL));
-        }
         let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
         let vocab = Vocab::from_gguf(&g).map_err(|e| nemo_err(&e))?;
         let ids = NemoIds::from_gguf(&g, &vocab)?;
@@ -961,7 +1150,12 @@ impl NativeFamily for NemoFamily {
             .filter(|n| n.starts_with("NemoChonk"))
             .unwrap_or(MODEL_NAME)
             .to_owned();
-        let model = NemoModel::open(path, cap)?;
+        let model = NemoModel::open_on(path, cap, device.is_metal())?;
+        let prefill_chunk = if model.on_metal() {
+            METAL_PREFILL_CHUNK
+        } else {
+            CPU_PREFILL_CHUNK
+        };
         Ok((
             model,
             Self {
@@ -969,8 +1163,13 @@ impl NativeFamily for NemoFamily {
                 ids,
                 name,
                 effort: effort_of(ThinkMode::default()),
+                prefill_chunk,
             },
         ))
+    }
+
+    fn device_label(model: &Self::Model) -> Option<&'static str> {
+        Some(if model.on_metal() { "metal" } else { "cpu" })
     }
 
     fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
@@ -1054,7 +1253,7 @@ impl NativeFamily for NemoFamily {
     }
 
     fn prefill_chunk(&self, _keys: usize) -> usize {
-        CPU_PREFILL_CHUNK
+        self.prefill_chunk
     }
 }
 
@@ -1112,30 +1311,57 @@ mod tests {
     fn checkpoints_stay_within_the_budget() {
         // 30 MiB measured on the shipped model; 32 MiB is the bound
         for ckpt in [30 << 20, 32 << 20] {
-            let real = session_config(4096, ckpt);
+            let real = session_config(4096, ckpt, false);
             assert_eq!(real.checkpoints, 96);
             assert_eq!(real.checkpoint_every, 64);
             assert!(real.checkpoints * ckpt <= CKPT_BUDGET_BYTES);
         }
         assert_eq!(
-            session_config(4096, 4 << 30).checkpoints,
+            session_config(4096, 4 << 30, false).checkpoints,
             2,
             "never below two"
         );
         assert_eq!(
-            session_config(4096, 4096).checkpoints,
+            session_config(4096, 4096, false).checkpoints,
             MAX_CKPTS,
             "never above the cap"
         );
-        assert_eq!(session_config(4096, 0).checkpoints, MAX_CKPTS);
+        assert_eq!(session_config(4096, 0, false).checkpoints, MAX_CKPTS);
+    }
+
+    #[test]
+    fn metal_checkpoints_stay_within_their_budget() {
+        for ckpt in [30 << 20, 32 << 20] {
+            let real = session_config(4096, ckpt, true);
+            assert_eq!(real.checkpoints, METAL_MAX_CKPTS);
+            assert_eq!(real.checkpoint_every, CKPT_EVERY);
+            assert!(real.checkpoints * ckpt <= METAL_CKPT_BUDGET_BYTES);
+        }
+        assert_eq!(session_config(4096, 4 << 30, true).checkpoints, 2);
+        assert_eq!(session_config(4096, 1, true).checkpoints, METAL_MAX_CKPTS);
+    }
+
+    #[test]
+    fn a_paravirtual_gpu_falls_back_to_cpu() {
+        assert_eq!(metal_choice(true, Ok("Apple M5 Max")), Ok(()));
+        let why = metal_choice(true, Ok("Apple Paravirtual device")).unwrap_err();
+        assert!(why.contains("paravirtual"), "{why}");
+        let why = metal_choice(true, Err("no device")).unwrap_err();
+        assert!(why.contains("no Metal context"), "{why}");
+        assert!(metal_choice(false, Ok("Apple M5 Max")).is_err());
     }
 
     #[test]
     fn kv_bytes_grow_with_the_window_over_the_recurrent_floor() {
-        assert_eq!(kv_bytes_at_ctx(0), RECURRENT_BYTES);
+        assert_eq!(kv_bytes_at_ctx(0, false), RECURRENT_BYTES);
+        assert_eq!(kv_bytes_at_ctx(0, true), RECURRENT_BYTES);
         assert_eq!(
-            kv_bytes_at_ctx(1000),
+            kv_bytes_at_ctx(1000, false),
             1000 * KV_BYTES_PER_TOKEN + RECURRENT_BYTES
+        );
+        assert_eq!(
+            kv_bytes_at_ctx(1000, true),
+            1000 * METAL_KV_BYTES_PER_TOKEN + RECURRENT_BYTES
         );
     }
 
