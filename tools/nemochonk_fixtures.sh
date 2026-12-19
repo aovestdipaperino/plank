@@ -100,8 +100,10 @@ print(json.dumps({"messages": c["messages"], "tools": c["tools"], "effort": c["e
     stop_server
 }
 
-# Next-token distributions on a Metal llama-server, for three prompts sent as
-# token arrays with BOS (id 1) first: the server takes a token array as is and
+# Next-token distributions on a Metal llama-server, for four prompts sent as
+# token arrays with BOS (id 1) first; the fourth, 3,000 tokens of
+# src/nemochonk/gdn.rs, runs about 950 positions past the lightning
+# indexer's 2,048-position threshold: the server takes a token array as is and
 # adds no second BOS (`tokens_evaluated` equals the array's length, checked
 # below). Stores {"tokens", "top": [[id, logprob], ...]} per prompt in
 # logits.json; the logprobs are over the full vocabulary
@@ -110,12 +112,12 @@ print(json.dumps({"messages": c["messages"], "tools": c["tools"], "effort": c["e
 # layer_sums.json, for triage only. The server is stopped before
 # llama-eval-callback maps the same file.
 logits() {
-    local lib
-    lib=$(cd "$(dirname "$0")/.." && pwd)/crates/qwen4-engine/src/lib.rs
-    start_server -ngl 999
-    python3 -I - "$PORT" "$lib" "$tmp" <<'PY'
+    local src
+    src=$(cd "$(dirname "$0")/.." && pwd)/crates/qwen4-engine/src
+    start_server -ngl 999 -np 1
+    python3 -I - "$PORT" "$src/lib.rs" "$src/nemochonk/gdn.rs" "$tmp" <<'PY'
 import json, sys, urllib.request
-port, lib, out = sys.argv[1], sys.argv[2], sys.argv[3]
+port, lib, long_src, out = sys.argv[1:5]
 def post(path, body):
     req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", json.dumps(body).encode(),
                                  {"Content-Type": "application/json"})
@@ -129,8 +131,10 @@ while len(ids(text)) < 299:
     text += src
 prompts = [[1] + ids("The capital of France is"),
            [1] + ids("def fib(n):\n    "),
-           [1] + ids(text)[:299]]
+           [1] + ids(text)[:299],
+           [1] + ids(open(long_src).read())[:2999]]
 assert len(prompts[2]) == 300, len(prompts[2])
+assert len(prompts[3]) == 3000, len(prompts[3])
 cases = []
 for toks in prompts:
     r = post("/completion", {"prompt": toks, "n_predict": 1, "n_probs": 20, "temperature": 0,

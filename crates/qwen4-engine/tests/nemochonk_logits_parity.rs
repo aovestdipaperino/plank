@@ -3,11 +3,20 @@
 
 mod nemochonk_common;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use qwen4_engine::nemochonk::config::{Ffn, Mixer};
 use qwen4_engine::nemochonk::forward;
+use qwen4_engine::nemochonk::session::NemoCpuStepper;
 use qwen4_engine::qwen4::pool::Pool;
+use qwen4_engine::qwen4::session::{Session, SessionConfig};
+
+/// Prefill span length: the long case crosses the indexer threshold (2048
+/// cached positions) in the middle of its fifth span.
+const SPAN: usize = 512;
+/// Session context: the longest case (3,000 tokens) fits.
+const CTX: usize = 4096;
 
 #[test]
 fn the_real_file_binds_with_the_expected_layout() {
@@ -60,6 +69,10 @@ fn print_layer_sums(m: &qwen4_engine::nemochonk::model::Model, pool: &Pool) {
     }
 }
 
+/// Every case runs through `Session<NemoCpuStepper>` from empty, in
+/// prefill spans of [`SPAN`] tokens, so the session's span log and
+/// checkpoints run against the real model too; the 3,000-token case runs
+/// about 950 positions with the lightning indexer restricting attention.
 #[test]
 #[ignore = "long: run with --release -- --ignored --nocapture"]
 fn next_token_distribution_matches_llama_cpp() {
@@ -67,8 +80,9 @@ fn next_token_distribution_matches_llama_cpp() {
     let Some(path) = nemochonk_common::gguf() else {
         return;
     };
-    let m = qwen4_engine::nemochonk::model::Model::open(&path).expect("open");
-    let pool = Pool::new(0);
+    let m = Arc::new(qwen4_engine::nemochonk::model::Model::open(&path).expect("open"));
+    let pool = Arc::new(Pool::new(0));
+    let never = || false;
     let cases: Vec<serde_json::Value> =
         serde_json::from_str(include_str!("fixtures/nemochonk/logits.json")).expect("fixture");
     let mut failures = Vec::new();
@@ -79,14 +93,24 @@ fn next_token_distribution_matches_llama_cpp() {
             .iter()
             .map(|v| u32::try_from(v.as_u64().expect("id")).expect("u32"))
             .collect();
-        let mut st = forward::State::new(m.config());
+        let stepper = NemoCpuStepper::new(Arc::clone(&m), Arc::clone(&pool), CTX);
+        let mut session = Session::new(stepper, SessionConfig::new(CTX)).expect("session");
         let mut logits = None;
         let t0 = Instant::now();
-        for (i, &t) in tokens.iter().enumerate() {
-            logits = forward::step(&m, &pool, &mut st, t, i + 1 == tokens.len()).expect("step");
+        for span in tokens.chunks(SPAN) {
+            logits = session.prefill(span, &never).expect("prefill");
+            if tokens.len() > SPAN {
+                eprintln!(
+                    "  {} / {} tokens, {:.1}s",
+                    session.tokens().len(),
+                    tokens.len(),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
         }
         let secs = t0.elapsed().as_secs_f64();
-        let logits = logits.expect("last step has logits");
+        let logits = logits.expect("a prefill returns logits");
+        assert_eq!(session.tokens(), &tokens[..]);
         let lse = log_sum_exp(&logits);
         let top = c["top"].as_array().expect("top");
         let want_best = usize::try_from(top[0][0].as_u64().expect("id")).expect("usize");
@@ -110,7 +134,10 @@ fn next_token_distribution_matches_llama_cpp() {
             f64::from(u32::try_from(tokens.len()).expect("u32")) / secs
         );
         if best != want_best {
-            failures.push(format!("argmax for {tokens:?}: {best} vs {want_best}"));
+            failures.push(format!(
+                "{} tokens: argmax {best} vs llama.cpp {want_best}",
+                tokens.len()
+            ));
         }
     }
     if !failures.is_empty() {
