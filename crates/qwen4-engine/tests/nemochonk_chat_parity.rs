@@ -7,7 +7,11 @@
 mod nemochonk_common;
 
 use qwen4_engine::gguf::Gguf;
-use qwen4_engine::nemochonk::chat::{Effort, Message, Tool, ToolCall, render, render_tokens};
+use qwen4_engine::nemochonk::chat::render;
+use qwen4_engine::nemochonk::chat::{
+    Effort, Message, Tool, ToolCall, assistant_tokens, preamble_tokens, render_tokens,
+    system_tokens, tool_results_tokens, user_tokens,
+};
 use qwen4_engine::tokenizer::Vocab;
 use serde_json::Value;
 
@@ -159,4 +163,55 @@ fn tool_result_text_never_becomes_control_tokens() {
     assert_eq!(&ids[start..start + span.len()], span.as_slice());
     assert_eq!(ids[start + span.len()], close_t);
     assert_eq!(ids.iter().filter(|&&x| x == close_t).count(), 1);
+}
+
+#[test]
+fn sections_match_render_tokens_on_the_real_vocab() {
+    let Some(vocab) = open() else { return };
+    let tools = vec![Tool {
+        name: "read".into(),
+        description: "Read a file".into(),
+        parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+    }];
+    let args = "{\"path\": \"src/main.rs\"}";
+    let calls = vec![ToolCall {
+        name: "read".into(),
+        arguments: args.into(),
+    }];
+    let msgs = vec![
+        Message::System("You are a careful agent.".into()),
+        Message::User("Please read the file, caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}".into()),
+        Message::Assistant {
+            reasoning: "I should read it first.".into(),
+            content: "Reading now.".into(),
+            calls: calls.clone(),
+        },
+        Message::ToolResult("fn main() {}".into()),
+        Message::Assistant {
+            reasoning: String::new(),
+            content: "It is an empty main.".into(),
+            calls: vec![],
+        },
+        Message::User("Thanks, now summarise it.".into()),
+    ];
+    let eos = vocab.nemochonk_special("</s>").expect("eos");
+    let mut parts = vec![vocab.bos];
+    parts.extend(system_tokens(&vocab, "You are a careful agent."));
+    parts.extend(preamble_tokens(&vocab, &tools, Effort::High));
+    parts.extend(user_tokens(
+        &vocab,
+        "Please read the file, caf\u{e9} \u{65e5}\u{672c}\u{8a9e} \u{1f600}",
+    ));
+    parts.extend(assistant_tokens(
+        &vocab,
+        "I should read it first.",
+        "Reading now.",
+        &calls,
+    ));
+    parts.push(eos);
+    parts.extend(tool_results_tokens(&vocab, &["fn main() {}"]));
+    parts.extend(assistant_tokens(&vocab, "", "It is an empty main.", &[]));
+    parts.push(eos);
+    parts.extend(user_tokens(&vocab, "Thanks, now summarise it."));
+    assert_eq!(parts, render_tokens(&vocab, &msgs, &tools, Effort::High));
 }

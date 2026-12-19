@@ -281,9 +281,22 @@ fn sink_tokens(vocab: &Vocab, sink: Sink) -> Vec<i32> {
 ///
 /// The section functions below render one conversation section at a time and
 /// concatenate, after the BOS, to exactly [`render_tokens`] for the same
-/// conversation (a lone user message per run: two consecutive user sections
-/// give two `[INST]` pairs where the template joins them into one). Like
-/// `render_tokens` they panic on a vocab that is not `NemoChonk`'s.
+/// conversation, provided the caller passes one call per template *run*, not
+/// one per message:
+///
+/// - Consecutive user messages form one run: the template writes one
+///   `[INST]..[/INST]` pair with the texts joined by `"\n\n"`. Merge them
+///   with `"\n\n"` into a single [`user_tokens`] call; two calls give two
+///   `[INST]` pairs and the prefix diverges from `render_tokens`.
+/// - Consecutive assistant messages form one run: the contents are joined by
+///   `"\n\n"` (empty ones skipped), every call is emitted once at the end of
+///   the run, and there is a single `</s>`. Merge them (contents joined with
+///   `"\n\n"`, calls concatenated in order) into a single
+///   [`assistant_tokens`] call, then push the one `</s>` yourself. A
+///   `[THINK]` block on a later message of a run sits mid-run in the
+///   template and a single call cannot express it.
+///
+/// Like `render_tokens` they panic on a vocab that is not `NemoChonk`'s.
 #[must_use]
 pub fn system_tokens(vocab: &Vocab, system: &str) -> Vec<i32> {
     let mut out = Sink::default();
@@ -558,14 +571,15 @@ mod tests {
         let tv = test_vocab("concat");
         let v = &tv.1;
         let tools = vec![read_tool()];
+        let args = "{\"path\": \"a\"}";
         let calls = vec![ToolCall {
             name: "read".into(),
-            arguments: "{\"path\": \"a\"}".into(),
+            arguments: args.into(),
         }];
         let msgs = vec![
             Message::System("sys".into()),
             Message::User("hi".into()),
-            asst("r", "ok", &[("read", "{\"path\": \"a\"}")]),
+            asst("r", "ok", &[("read", args)]),
             Message::ToolResult("A".into()),
             asst("", "done", &[]),
             Message::User("again".into()),
