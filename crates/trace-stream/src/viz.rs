@@ -2026,6 +2026,11 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// is only read whole).
     fn scan_mistral_byte(&mut self) {
         let done = self.parser.state() == ParseState::Done;
+        // Mid-stanza with the name already shown there is nothing to do, and
+        // `pending_call` re-parses the whole buffer: skip it on every byte.
+        if !done && self.viz.tool_announced {
+            return;
+        }
         let call = if done {
             self.parser.calls().last().cloned()
         } else {
