@@ -1132,6 +1132,10 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   call-shape block it sat in, and was deleted afterwards. No prompt plank
   builds carries it now.
 
+## NemoChonk (Mistral 5): the CPU reference
+
+The family's design notes are in `docs/NEMOCHONK.md`; these are the traps.
+
 - **NemoChonk MXFP4 scale is half the E8M0 value, paired with a doubled
   codebook.** llama.cpp scales an MXFP4 block with
   `ggml_e8m0_to_fp32_half(e)`, which is `2^(e-128)` (a denormal for `e < 2`),
@@ -1153,8 +1157,13 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   llama.cpp 50e24fd, Metal, quiet machine: about 38 tokens per second decode
   without MTP against 26 to 28 with `--spec-draft-n-max 3` (38% acceptance).
   Draft 1 roughly breaks even (35 to 40, 68% acceptance). Measured with
-  `bench/nemochonk-baseline.sh spec`; the native engine skips MTP until the
-  acceptance rate improves.
+  `bench/nemochonk-baseline.sh spec`, which reads `llama-server`'s decode-only
+  timings over 512-token completions; the native engine skips MTP until the
+  acceptance rate improves. These are not comparable with the 50 to 56
+  tokens per second decode from `llama-bench` tg128
+  (`bench/nemochonk-baseline.sh bench`, with about 1,000 tokens per second
+  pp512 prefill): that is a different harness, and its tg128 figure is the
+  bar for the native Metal engine.
 
 ## Part 2 — Environment & tooling
 

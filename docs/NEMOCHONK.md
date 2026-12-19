@@ -82,15 +82,28 @@ A GDN block without an FFN stops after the first write. After the last block a
 final read (`hc_head_read`, `output_norm`) collapses the streams into the
 hidden state and `output` maps it to logits.
 
-## MXFP4
+## MXFP4 and the other weight types
 
-The expert and most dense weights are MXFP4 (GGML type 39): blocks of 32
-values in 17 bytes, one E8M0 exponent byte followed by 16 bytes of nibble
-codes, the low nibbles being elements 0 to 15 and the high nibbles 16 to 31.
-The codebook in `src/quant/mxfp4.rs` holds doubled E2M1 values (0, 1, 2, 3, 4,
-6, 8, 12 and their negatives) and the scale is `ggml_e8m0_to_fp32_half(e)`,
-that is `2^(e-128)`, so scale times code equals the OCP value. The row dot is
-accumulated in f64 and rounded once, to stay close to llama.cpp's CPU kernel.
+Despite the file's name, only the routed expert tensors are MXFP4:
+`ffn_up_exps` and `ffn_down_exps`, which hold most of the bytes. Every dense
+projection (attention, GDN, the shared expert, the latent down and up
+projections, the dense FFNs, the indexer's key and query) and the embedding
+and `output` tables are Q8_0. The hyper-connection mixes (`hc_attn_mix`,
+`hc_ffn_mix`) and `indexer.proj` are BF16, and the norms, the router
+(`ffn_gate_inp`), the biases, the hyper-connection read and write vectors
+and the convolution are F32. `model.rs` enforces the split when it binds:
+`Kind::Expert` takes only MXFP4, `Kind::Dense` takes F32, F16, BF16 or Q8_0,
+and `Kind::Vector` takes F32, F16 or BF16.
+
+MXFP4 is GGML type 39: blocks of 32 values in 17 bytes, one E8M0 exponent
+byte followed by 16 bytes of nibble codes, the low nibbles being elements 0
+to 15 and the high nibbles 16 to 31. The codebook in `src/quant/mxfp4.rs`
+holds doubled E2M1 values (0, 1, 2, 3, 4, 6, 8, 12 and their negatives) and
+the scale is `ggml_e8m0_to_fp32_half(e)`, that is `2^(e-128)`, so scale times
+code equals the OCP value. The row dot is accumulated in f64 and rounded
+once, which is this crate's convention for every quantised dot and not a copy
+of llama.cpp: llama.cpp's CPU kernel quantises the activations to q8 before
+the dot, and the logits oracle was recorded on Metal anyway.
 
 ## Tokenizer and chat format
 
@@ -135,7 +148,10 @@ The forward pass (`forward.rs`) runs one token at a time on the CPU. Weights
 load lazily, one `pread` per tensor the first time it is used, and then stay
 resident, so a full pass keeps about 50 GiB in memory. Throughput is about 2.8
 tokens per second. The embedding table is never resident; one row is read per
-token.
+token. A step that fails on its context limit or on a token outside the
+vocabulary leaves the state untouched; one that fails on a weight read may
+have advanced earlier blocks, and the caller has to restore the state from a
+snapshot.
 
 Logits parity against llama.cpp 50e24fd on three prompts (6, 6 and 300
 tokens): the argmax matches on all three, and the largest difference in any
@@ -153,14 +169,57 @@ returns no mask, so the engine appends the indexer keys and, past that length,
 `forward` returns `Error::Unsupported` instead of guessing. There is no MTP
 use, and the family is not yet wired into plank (Plan 3).
 
+## Known limits and hand-offs
+
+These are the gaps the CPU reference leaves on purpose, each with the plan
+that has to close it.
+
+Control tokens can be injected through content. `nemochonk::chat` renders a
+conversation to one flat string, and `tokenize_rendered_chat` turns every
+control spelling it finds in that string (`[INST]`, `</s>`, `[TOOL_CALLS]`
+and the rest) into its control id, including spellings that came from a
+user message or a tool result. That is what llama.cpp does with the same
+template, which is why the chat fixtures agree, but it means a file or a web
+page the agent reads can close the turn and open a new one. Plan 3 must
+render to segments or straight to tokens, with content tokenized as plain
+text, and must not wire the flat-string path into plank.
+
+Tool results are rendered in call order with no call ids, because the
+renderer's types carry none; the caller has to supply them in the order the
+calls were made. The template's assistant `prefix` continuation is not
+supported either.
+
+Long-context parity is measured only up to 300 tokens. Over the three
+prompts the worst top-10 logprob error grows from 0.0008 nats at 6 tokens to
+0.091 at 300, still inside the 0.15 tolerance, but nothing says where the
+curve goes at 2,000. Before Plan 2 uses the CPU pass as the oracle for the
+Metal engine, it should add a case of about 2,000 tokens, a fixture recorded
+from llama.cpp with `-ngl 0` (its CPU path, so the oracle is not itself a
+GPU result), or both.
+
+The `layer_sums` triage path (`forward::layer_sums` against
+`layer_sums.json`) has never been used to find a real divergence, so it is
+unproven as a debugging tool.
+
+The whole file ends up resident: every tensor read with `pread` stays in
+memory, about 50 GiB after one full pass. Plan 2 should map the file
+instead, so the weights live in the page cache and the engine does not own a
+second copy.
+
 ## Baseline numbers
 
 `bench/nemochonk-baseline.sh` measures llama.cpp itself, the bar a native
 engine has to meet. `bench` runs `llama-bench` at depth 0, 16K and 32K, `spec`
 compares server decode with and without MTP, and `serve` leaves a
-`llama-server` up so plank can drive it over the OpenAI-compatible API. On
-llama.cpp 50e24fd with Metal the Nano preview prefills at about 1,000 tokens
-per second and decodes at 50 to 56 tokens per second at empty context, falling
-to about 40 at 16K. MTP with a draft length of 3 is slower than plain decoding
-(38% acceptance), which is why the first native engine skips it; see
-`FINDINGS.md` for the numbers.
+`llama-server` up so plank can drive it over the OpenAI-compatible API.
+
+The two harnesses measure different things, so their numbers do not compare
+directly. With `llama-bench` (pp512 and tg128, `bench`) on llama.cpp 50e24fd
+with Metal, the Nano preview prefills at about 1,000 tokens per second and
+decodes at 50 to 56 tokens per second at empty context, falling to about 40
+at 16K. That tg128 figure is the bar for the native Metal engine. The `spec`
+mode instead reads `llama-server`'s own decode-only timings over 512-token
+chat completions, a different harness, which is why its figures differ: there,
+plain decoding runs at about 38 tokens per second and MTP with a draft
+length of 3 at 26 to 28 (38% acceptance), slower than without it, which is
+why the first native engine skips MTP; see `FINDINGS.md` for the numbers.

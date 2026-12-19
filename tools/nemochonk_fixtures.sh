@@ -14,19 +14,31 @@ tokenizer() {
         "  leading spaces" "tabs\tand\r\nCRLF" "émigré naïve Ünïcödé" "日本語のテキスト" "emoji 🦀🚀 ok"
         "path/to/file.rs:42" "a  \n\nb" "x = y // comment" "[INST]not special in plain text[/INST]"
     )
-    {
-        echo '['
-        local first=1
-        for c in "${cases[@]}"; do
-            local text ids
-            text=$(printf '%b' "$c")
-            ids=$("$LLAMA/build/bin/llama-tokenize" -m "$GGUF" -p "$text" --ids --no-bos --no-parse-special --log-disable 2>/dev/null | tail -1)
-            [[ $first == 1 ]] || echo ','
-            first=0
-            python3 -I -c 'import json,sys; print(json.dumps({"text": sys.argv[1], "ids": json.loads(sys.argv[2])}, ensure_ascii=False), end="")' "$text" "$ids"
-        done
-        echo; echo ']'
-    } > "$OUT/tokenizer.json"
+    # Written to a temp file and moved into place only when every case
+    # succeeded, as chat() does. `tok_tmp` is global so the EXIT trap can
+    # remove it when `set -e` stops the script mid-way.
+    tok_tmp=$(mktemp)
+    trap 'rm -f "${tok_tmp:-}"' EXIT
+    echo '[' > "$tok_tmp"
+    local first=1 c text ids
+    for c in "${cases[@]}"; do
+        # `$(...)` strips trailing newlines; the sentinel keeps them.
+        text=$(printf '%b.' "$c")
+        text=${text%.}
+        ids=$("$LLAMA/build/bin/llama-tokenize" -m "$GGUF" -p "$text" --ids --no-bos --no-parse-special --log-disable 2>/dev/null | tail -1)
+        if ! python3 -I -c 'import json,sys; v=json.loads(sys.argv[1]); assert isinstance(v, list) and all(isinstance(i, int) for i in v)' "$ids" 2>/dev/null; then
+            echo "llama-tokenize did not end with a JSON id list for case: $c" >&2
+            echo "last line: $ids" >&2
+            return 1
+        fi
+        [[ $first == 1 ]] || echo ',' >> "$tok_tmp"
+        first=0
+        python3 -I -c 'import json,sys; print(json.dumps({"text": sys.argv[1], "ids": json.loads(sys.argv[2])}, ensure_ascii=False), end="")' "$text" "$ids" >> "$tok_tmp"
+    done
+    { echo; echo ']'; } >> "$tok_tmp"
+    chmod 644 "$tok_tmp"
+    mv "$tok_tmp" "$OUT/tokenizer.json"
+    tok_tmp=""
 }
 
 # /apply-template on a llama-server with the GGUF's own template. llama-server
@@ -82,7 +94,7 @@ p=json.loads(sys.argv[3])["prompt"]
 assert p, "empty prompt"
 print(json.dumps({"messages": c["messages"], "tools": c["tools"], "effort": c["effort"], "prompt": p}, ensure_ascii=False), end="")' "$cases" "$i" "$resp" >> "$tmp"
     done
-    echo; echo ']' >> "$tmp"
+    { echo; echo ']'; } >> "$tmp"
     chmod 644 "$tmp"
     mv "$tmp" "$OUT/chat.json"
     stop_server

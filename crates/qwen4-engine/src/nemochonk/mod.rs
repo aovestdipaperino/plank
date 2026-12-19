@@ -1,8 +1,11 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! `NemoChonk` (Mistral 5) inference; this stub holds the architecture name the
-//! tokenizer keys on until the model lands.
+//! `NemoChonk` (Mistral 5) inference: the CPU reference forward pass
+//! (`forward`), its header and tensor binding (`config`, `model`), the
+//! mixers (`gdn`, `attn`), the feed-forward halves (`ffn`), the
+//! hyper-connection and norm ops (`ops`), and the native chat renderer
+//! (`chat`). See `docs/NEMOCHONK.md`.
 
 /// The `general.architecture` value of a `NemoChonk` GGUF.
 pub const ARCH: &str = "nemochonk";

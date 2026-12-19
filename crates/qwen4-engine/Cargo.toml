@@ -20,7 +20,9 @@ objc2-metal = { version = "0.3", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
 
 # `preserve_order` keeps a tool schema's keys as the caller wrote them, as the
-# GGUF template's `tojson` does.
+# GGUF template's `tojson` does. It changes serde_json's map order for every
+# build that links this crate and did not already get the feature through
+# deno_core (see FINDINGS.md, "`serde_json`'s `preserve_order` is on").
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
 
