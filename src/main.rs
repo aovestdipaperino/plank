@@ -1640,7 +1640,7 @@ fn make_fake_engine(cfg: &AgentConfig) -> Box<dyn Engine> {
 /// the model to the C engine (or the echo stub).
 fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     // The native families first, in both cfgs: none of the DeepSeek-sized
-    // gates below apply to Gemma, Flint, Inkling or Qwen4.
+    // gates below apply to Gemma, Flint, Inkling, NemoChonk or Qwen4.
     #[cfg(any(
         feature = "gemma",
         feature = "flint",
@@ -1651,16 +1651,17 @@ fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     if let Some(native) = route_native(cfg) {
         return Some(native);
     }
-    // With no native engine built there is no `route_native`; an Inkling file
-    // must still never reach the C engine, which exits on a file it cannot
+    // With no native engine built there is no `route_native`; an Inkling or
+    // NemoChonk file must still never reach the C engine, which exits on a file it cannot
     // load.
     #[cfg(not(any(
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     )))]
-    if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
+    if let Some(refusal) = refuse_unbuilt_native(cfg) {
         return Some(Err(refusal));
     }
     None
@@ -1677,8 +1678,8 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 }
 
 /// The echo stub, when no engine claimed the model. A named model is refused
-/// rather than silently answered by the stub; a Gemma, Flint, Inkling or
-/// Qwen4 model never gets here (see `route_native`).
+/// rather than silently answered by the stub; a Gemma, Flint, Inkling,
+/// `NemoChonk` or Qwen4 model never gets here (see `route_native`).
 fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(model) = &cfg.model_spec {
         return Err(format!("-m {model}: no engine in this build can run it"));
@@ -1690,7 +1691,7 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
 
 /// Opens the model on its native Rust engine when it is a Gemma, Flint,
-/// Inkling or Qwen4 model, `None` when it is none of them. Decided ahead of
+/// Inkling, `NemoChonk` or Qwen4 model, `None` when it is none of them. Decided ahead of
 /// every DeepSeek-sized gate in [`make_local_engine`] (the RAM floor and the
 /// single-instance model lock).
 #[cfg(any(
@@ -2423,8 +2424,9 @@ const NEMOCHONK_NOT_BUILT: &str =
 const INKLING_NOT_BUILT: &str =
     "this build has no Inkling engine; rebuild with the inkling feature";
 
-/// [`INKLING_NOT_BUILT`] when the selection is an Inkling model, on a build
-/// with no native engine at all (so no `route_native`).
+/// [`INKLING_NOT_BUILT`] or [`NEMOCHONK_NOT_BUILT`] when the selection is an
+/// Inkling or NemoChonk model, on a build with no native engine at all (so no
+/// `route_native`).
 #[cfg(not(any(
     feature = "gemma",
     feature = "flint",
@@ -2432,7 +2434,7 @@ const INKLING_NOT_BUILT: &str =
     feature = "nemochonk",
     feature = "qwen4"
 )))]
-fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
+fn refuse_unbuilt_native(cfg: &AgentConfig) -> Option<String> {
     let model = cfg.model_path.as_ref()?;
     let sel = cfg.selection.as_ref()?;
     match selection_family(sel, model) {
@@ -2447,7 +2449,7 @@ fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
 ///
 /// Downloads a missing managed main like the ds4 path does, but takes none of
 /// its DeepSeek-sized gates and no side artifacts: no native family (Gemma,
-/// Flint, Inkling) has an `mtp` or `vision` companion. The reopen factory only
+/// Flint, Inkling, `NemoChonk`) has an `mtp` or `vision` companion. The reopen factory only
 /// re-checks the file, since the native engine holds no process lock.
 ///
 /// # Errors
@@ -2458,8 +2460,7 @@ fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
     feature = "gemma",
     feature = "flint",
     all(feature = "inkling", target_os = "macos"),
-    feature = "nemochonk",
-    feature = "qwen4"
+    feature = "nemochonk"
 ))]
 fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     cfg: &AgentConfig,
@@ -3413,6 +3414,7 @@ mod tests {
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     )))]
     #[test]
@@ -3423,11 +3425,32 @@ mod tests {
         ));
         let cfg = inkling_test_config(inkling_test_selection(&absent, Some("inkling")), None);
         assert_eq!(
-            refuse_unbuilt_inkling(&cfg).as_deref(),
+            refuse_unbuilt_native(&cfg).as_deref(),
             Some(INKLING_NOT_BUILT)
         );
         let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
-        assert_eq!(refuse_unbuilt_inkling(&ds4), None);
+        assert_eq!(refuse_unbuilt_native(&ds4), None);
+    }
+
+    /// The same lean build refuses a NemoChonk model by name.
+    #[cfg(not(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "nemochonk",
+        feature = "qwen4"
+    )))]
+    #[test]
+    fn a_build_without_native_engines_refuses_a_nemochonk_model() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-nemochonk-unbuilt-{}-absent.gguf",
+            std::process::id()
+        ));
+        let cfg = inkling_test_config(inkling_test_selection(&absent, Some("nemochonk")), None);
+        assert_eq!(
+            refuse_unbuilt_native(&cfg).as_deref(),
+            Some(NEMOCHONK_NOT_BUILT)
+        );
     }
 
     #[test]
