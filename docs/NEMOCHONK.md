@@ -37,7 +37,11 @@ buffers, counted by the weights' working-set check together with the KV and
 scratch), and one warm-up forward compiles the pipelines at open. The engine
 menu dims it where weights, 8K of KV, state and checkpoints exceed 75% of
 RAM (the GPU's working set on a 64 GB Mac), or 80% under `--cpu`. Snapshots
-are shared: a CPU snapshot restores on Metal and the other way round.
+are shared: a CPU snapshot restores on Metal and the other way round. A cut
+on Metal restores a checkpoint and replays the recorded spans, which gives
+the pre-cut state bit for bit; unlike the CPU, a fresh run with other span
+boundaries differs from it within the Metal tolerance, because the chunked
+kernels depend on the boundaries.
 
 The reasoning flags map onto the template's three efforts: `--nothink` and
 `--think-low` are `low`, `--think` is `high`, and `--think-max` is `max`.

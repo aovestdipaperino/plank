@@ -19,8 +19,11 @@
 //!
 //! Truncation is exact: the session restores the newest recurrent checkpoint
 //! at or below the cut (each GDN block's state and conv window; the attention
-//! caches are just cut) and replays the recorded spans from there, which
-//! gives the state of a fresh run bit for bit. A checkpoint is about 30 MiB
+//! caches are just cut) and replays the recorded spans from there. On the
+//! CPU that gives the state of a fresh run bit for bit; on Metal it gives
+//! the state the same spans gave before the cut, bit for bit, while a fresh
+//! run with other span boundaries differs within the Metal tolerance (its
+//! chunked kernels depend on the boundaries). A checkpoint is about 30 MiB
 //! on the shipped model (measured), so on the CPU the session keeps as many
 //! as [`CKPT_BUDGET_BYTES`] (3 GiB) holds, at most 96, and on Metal (where
 //! they are GPU buffers and a replay runs at about 130 tokens a second) as
@@ -967,8 +970,9 @@ enum NemoInner {
 }
 
 /// A live `NemoChonk` session behind [`NativeSession`]: Qwen4's
-/// [`Session`] over the Metal or the CPU stepper, whose truncation restores a recurrent
-/// checkpoint and replays, bit-identical to a fresh run. No fan-out,
+/// [`Session`] over the Metal or the CPU stepper, whose truncation restores
+/// a recurrent checkpoint and replays the recorded spans (bit-identical to a
+/// fresh run on the CPU; to the pre-cut state on Metal). No fan-out,
 /// speculation or steering.
 #[derive(Debug)]
 pub struct NemoSession {
@@ -1189,7 +1193,10 @@ impl NativeFamily for NemoFamily {
     }
 
     /// A cut restores the newest recurrent checkpoint at or below it and
-    /// replays, which gives the same state, bit for bit, as a fresh run.
+    /// replays, so a divergence never rebuilds from zero. On the CPU the
+    /// state equals a fresh run's bit for bit; on Metal it equals the
+    /// pre-cut state for the same spans, and a fresh run with other span
+    /// boundaries within the Metal tolerance.
     fn truncates_exactly(&self) -> bool {
         true
     }

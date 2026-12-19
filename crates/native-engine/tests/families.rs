@@ -44,7 +44,7 @@ mod nemochonk {
         }
 
         /// The toy at the Metal widths (attention heads of 256), which both
-        /// backends run.
+        /// backends run, with the indexer's top-k at 16 (Task 8's Metal toy).
         fn metal(tag: &str) -> Self {
             Self::with_shape(&format!("{tag}-metal"), ToyShape::METAL)
         }
@@ -58,6 +58,7 @@ mod nemochonk {
             let dims = ToyDims {
                 n_ctx: 512,
                 shape,
+                idx_top_k: if shape == ToyShape::METAL { 16 } else { 4 },
                 ..ToyDims::default()
             };
             toy::write_with(&p, &dims).expect("write toy");
@@ -291,7 +292,8 @@ mod nemochonk {
 
     /// On Metal a cut restores a checkpoint and replays the recorded spans:
     /// the next step agrees with a CPU run of the same tokens within the
-    /// Metal tolerance, with the same argmax. (Bit-exactness against a fresh
+    /// Metal tolerance, with the same argmax, as an uncut Metal run of the
+    /// same tokens does. (Bit-exactness against a fresh
     /// run is the CPU's alone: Metal's results depend on the span
     /// boundaries.)
     #[test]
@@ -314,6 +316,16 @@ mod nemochonk {
                 .expect("cpu prefill");
             let want = cpu.session.step(toks[k]).expect("cpu step");
             assert_close(&want, &got, k);
+            // an uncut Metal run of the same tokens is as close: the cut
+            // adds nothing to the backends' baseline difference (measured
+            // equal on every cut here)
+            let mut fresh = toy.default_engine();
+            fresh
+                .session
+                .prefill(&toks[..k], &|| false)
+                .expect("metal prefill");
+            let base = fresh.session.step(toks[k]).expect("metal step");
+            assert_close(&want, &base, k);
         }
     }
 
@@ -331,10 +343,11 @@ mod nemochonk {
             .iter()
             .zip(got)
             .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-        // f16 K/V and chunked kernels: up to ~4e-3 of the scale measured
-        // on the toy (a cut to 37 tokens, past the indexer's top-k)
+        // f16 K/V and chunked kernels: about 1e-4 of the scale on the Metal
+        // toy (indexer top-k 16, as Task 8's); at top-k 4 an f16 rounding
+        // flipped an indexer pick and even an uncut run differed by 4e-3
         assert!(
-            worst <= 1e-2 * scale,
+            worst <= 1e-3 * scale,
             "worst {worst} of scale {scale} at {k}"
         );
     }
@@ -622,5 +635,55 @@ mod nemochonk {
         let ids = e.family.ids();
         assert_eq!(&last_span_ids(&e)[..2], &[ids.think, ids.think_end]);
         assert_eq!(transcript_ids(&e), e.session.tokens());
+    }
+
+    /// The real model on its default device (Metal here): a greedy reply,
+    /// then two cuts that restore a checkpoint and replay. A shallow cut
+    /// inside the reply, re-stepped over the recorded ids, and a deep cut
+    /// halfway into the prompt, prefilled back up to the reply and re-stepped,
+    /// must both reproduce every recorded greedy token.
+    #[test]
+    #[ignore = "long: opens the 53 GB NemoChonk GGUF"]
+    fn nemochonk_real_cut_reproduces_the_greedy_reply() {
+        let Some((mut e, text)) = real_paris(ThinkMode::Low, ThinkMode::Low, 48) else {
+            return;
+        };
+        println!("device {}; reply {text:?}", e.device_name());
+        let toks = e.session.tokens().to_vec();
+        let reply = last_span_ids(&e).len();
+        assert!(reply >= 12, "reply of {reply} ids");
+        let start = toks.len() - reply;
+        let argmax = |l: &[f32]| {
+            u32::try_from(
+                l.iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    .map(|(i, _)| i)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        // shallow: inside the reply
+        let k = toks.len() - 10;
+        assert_eq!(e.session.truncate(k), k);
+        println!("shallow cut to {k} replayed {}", e.session.last_replay());
+        for i in k..toks.len() - 1 {
+            let l = e.session.step(toks[i]).expect("step");
+            assert_eq!(argmax(&l), toks[i + 1], "shallow cut: token {}", i + 1);
+        }
+        // deep: halfway into the prompt
+        let k = start / 2;
+        assert_eq!(e.session.truncate(k), k);
+        println!("deep cut to {k} replayed {}", e.session.last_replay());
+        let l = e
+            .session
+            .prefill(&toks[k..start], &|| false)
+            .expect("prefill")
+            .expect("logits");
+        assert_eq!(argmax(&l), toks[start], "deep cut: first reply token");
+        for i in start..toks.len() - 1 {
+            let l = e.session.step(toks[i]).expect("step");
+            assert_eq!(argmax(&l), toks[i + 1], "deep cut: token {}", i + 1);
+        }
     }
 }
