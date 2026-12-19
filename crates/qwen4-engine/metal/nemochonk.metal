@@ -532,3 +532,170 @@ kernel void kernel_nemo_idx_topk(
     }
     if (tid == 0) sel_n[tok] = base;
 }
+
+/* --- FFN: router, relu^2 experts, dense relu^2 ---------------------------- *
+ * `nemochonk::ffn`: the router picks the top k experts by sigmoid(logit) +
+ * bias and weights them by the unbiased probabilities, normalised and scaled;
+ * the experts (and the shared expert and dense FFN) use the clamped relu^2,
+ * relu_sq_clamped(x, L) = max(L * tanh(x / L), 0)^2. The routed down rows and
+ * the weighted sum reuse kernel_qwen4_moe_down_mxfp4_pf and
+ * kernel_qwen4_moe_reduce. */
+
+#define NEMO_ROUTER_MAX_EXPERT 1024
+#define NEMO_ROUTER_MAX_K 32
+
+struct nemo_router_args {
+    uint32_t n_tokens;
+    uint32_t n_expert;   /* at most NEMO_ROUTER_MAX_EXPERT */
+    uint32_t k;          /* at most min(n_expert, NEMO_ROUTER_MAX_K) */
+    uint32_t pad0;
+    float    scale;      /* expert_weights_scale */
+    float    floor;      /* the floor on the summed weights */
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+/* `sigmoid_stable` with correctly rounded exp and division, so fast math
+ * does not move a probability past a near tie. */
+static inline float nemo_sigmoid_precise(float x) {
+    if (x >= 0.0f) return precise::divide(1.0f, 1.0f + precise::exp(-x));
+    const float e = precise::exp(x);
+    return precise::divide(e, 1.0f + e);
+}
+
+/* The u32 key whose unsigned order is f32::total_cmp's (the order the CPU
+ * sorts by): -0 below +0, NaNs by their bits. */
+static inline uint nemo_total_key(float f) {
+    const uint b = as_type<uint>(f);
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+/* `ffn::route` for one token per threadgroup. Expert i's rank is the number
+ * of experts whose key is larger, or equal with a lower index (the CPU's
+ * stable descending sort), so ranks are distinct and a tie goes to the lower
+ * index. The k lowest ranks are the picks, in rank order; thread 0 sums
+ * their probabilities in that order, floors the sum, and writes
+ * prob / sum * scale. */
+[[host_name("kernel_nemo_router")]]
+kernel void kernel_nemo_router(
+        constant nemo_router_args &args,
+        device const float *logits,   /* [n_tokens][n_expert] */
+        device const float *bias,     /* [n_expert] */
+        device int         *selected, /* [n_tokens][k] */
+        device float       *weights,  /* [n_tokens][k] */
+        uint   tok [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort nth [[threads_per_threadgroup]]) {
+    if (tok >= args.n_tokens) return;
+    threadgroup float prob[NEMO_ROUTER_MAX_EXPERT];
+    threadgroup uint key[NEMO_ROUTER_MAX_EXPERT];
+    threadgroup int pick[NEMO_ROUTER_MAX_K];
+    const uint n = args.n_expert, k = args.k;
+    device const float *row = logits + (uint64_t)tok * n;
+    for (uint i = tid; i < n; i += nth) {
+        const float p = nemo_sigmoid_precise(row[i]);
+        prob[i] = p;
+        key[i] = nemo_total_key(p + bias[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < n; i += nth) {
+        const uint ki = key[i];
+        uint rank = 0u;
+        for (uint j = 0; j < n; j++) {
+            const uint kj = key[j];
+            rank += (kj > ki || (kj == ki && j < i)) ? 1u : 0u;
+        }
+        if (rank < k) pick[rank] = (int)i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid != 0) return;
+    float sum = 0.0f;
+    for (uint r = 0; r < k; r++) sum += prob[pick[r]];
+    sum = max(sum, args.floor);
+    for (uint r = 0; r < k; r++) {
+        const int e = pick[r];
+        selected[(uint64_t)tok * k + r] = e;
+        weights[(uint64_t)tok * k + r] = precise::divide(prob[e], sum) * args.scale;
+    }
+}
+
+/* relu_sq_clamped(x, limit). */
+static inline float nemo_relu2(float x, float limit) {
+    const float y = max(limit * precise::tanh(precise::divide(x, limit)), 0.0f);
+    return y * y;
+}
+
+struct nemo_moe_up_args {
+    uint32_t n_tokens;
+    uint32_t n_slots;      /* experts per token */
+    uint32_t in_dim;       /* the latent width, a multiple of 32 */
+    uint32_t out_rows;     /* rows per expert */
+    uint32_t weight_type;  /* a qwen4_row_dot type: 39 for MXFP4 */
+    uint32_t row_bytes;
+    uint64_t expert_bytes;
+    float    limit;        /* relu_clamp */
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+
+#define NEMO_MOE_UP_NR 2
+
+/* mid[t][s][r] = relu_sq_clamped(up_row . x[t]) for the expert in slot s of
+ * token t; NEMO_MOE_UP_NR rows per simdgroup, one (slot, token) per grid
+ * y/z. Every token reads its own experts' rows: the decode form, and a
+ * correct (not weight-sharing) prefill form. */
+[[host_name("kernel_nemo_moe_up_relu2")]]
+kernel void kernel_nemo_moe_up_relu2(
+        constant nemo_moe_up_args &args,
+        device const char    *up_base,
+        device const int32_t *selected,  /* [T][n_slots] */
+        device const float   *x,         /* [T][in_dim] */
+        device float         *mid,       /* [T][n_slots][out_rows] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint slot = tgpig.y;
+    const uint tok = tgpig.z;
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * NEMO_MOE_UP_NR;
+    if (row0 >= args.out_rows || slot >= args.n_slots || tok >= args.n_tokens) return;
+    const uint64_t ebase =
+        (uint64_t)(uint)selected[(uint64_t)tok * args.n_slots + slot] * args.expert_bytes;
+    device const float *xt = x + (uint64_t)tok * args.in_dim;
+    device float *m = mid + ((uint64_t)tok * args.n_slots + slot) * args.out_rows;
+    for (uint r = row0; r < row0 + NEMO_MOE_UP_NR && r < args.out_rows; r++) {
+        const float v = qwen4_row_dot(up_base + ebase + (uint64_t)r * args.row_bytes, xt,
+                                      args.weight_type, args.in_dim, tiisg);
+        if (tiisg == 0) m[r] = nemo_relu2(v, args.limit);
+    }
+}
+
+struct nemo_ew_args {
+    uint32_t n;
+    float    limit;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+/* In place: h[i] = relu_sq_clamped(h[i], limit) (the dense and shared FFNs). */
+[[host_name("kernel_nemo_relu2")]]
+kernel void kernel_nemo_relu2(
+        constant nemo_ew_args &args,
+        device float *h,
+        uint i [[thread_position_in_grid]]) {
+    if (i >= args.n) return;
+    h[i] = nemo_relu2(h[i], args.limit);
+}
+
+/* out[i] = a[i] + b[i] (the shared expert plus the lifted routed sum). */
+[[host_name("kernel_nemo_add")]]
+kernel void kernel_nemo_add(
+        constant nemo_ew_args &args,
+        device const float *a,
+        device const float *b,
+        device float *out,
+        uint i [[thread_position_in_grid]]) {
+    if (i >= args.n) return;
+    out[i] = a[i] + b[i];
+}

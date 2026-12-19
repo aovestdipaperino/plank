@@ -14,11 +14,14 @@
 //! - [`cache`]: the attention blocks' f16 K/V and f32 indexer-key caches.
 //! - [`attn`]: `NoPE` multi-query attention over that cache.
 //! - [`indexer`]: the lightning indexer's keys, scores and exact top-k.
+//! - [`moe`]: the router, the latent `MoE` block and the dense `ReLU²` FFN,
+//!   each with its projections.
 
 pub mod attn;
 pub mod cache;
 pub mod gdn;
 pub mod hc;
 pub mod indexer;
+pub mod moe;
 pub mod norm;
 pub mod weights;

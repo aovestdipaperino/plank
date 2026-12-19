@@ -1957,3 +1957,359 @@ fn nemo_idx_refuses_bad_shapes_and_overlap() {
         "overlaps the scores",
     );
 }
+
+// --- FFN: router, latent MoE, dense relu² ----------------------------------
+
+/// Runs `moe::route` on `logits` (`[t][n]`) and `bias`; returns the GPU's
+/// picks and weights per token.
+fn route_gpu(
+    ctx: &Context,
+    logits: &[f32],
+    bias: &[f32],
+    k: usize,
+    scale: f32,
+) -> Vec<Vec<(usize, f32)>> {
+    use qwen4_engine::metal::nemochonk::moe;
+    let n = bias.len();
+    let t = logits.len() / n;
+    let b_l = ctx.buffer_f32(logits).unwrap();
+    let b_b = ctx.buffer_f32(bias).unwrap();
+    let b_s = ctx.buffer(t * k * 4).unwrap();
+    let b_w = ctx.buffer(t * k * 4).unwrap();
+    b_w.write_f32(0, &vec![f32::NAN; t * k]);
+    in_batch(ctx, |b| {
+        moe::route(
+            b,
+            b_l.all(),
+            b_b.all(),
+            b_s.all(),
+            b_w.all(),
+            n,
+            k,
+            scale,
+            t,
+        )
+    })
+    .expect("route");
+    let ids = b_s.read_i32(0, t * k);
+    let w = b_w.read_f32(0, t * k);
+    (0..t)
+        .map(|tok| {
+            (0..k)
+                .map(|r| {
+                    (
+                        usize::try_from(ids[tok * k + r]).unwrap_or(usize::MAX),
+                        w[tok * k + r],
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The GPU's picks against `ffn::route` on the same logits: the same ids
+/// in the same order, each weight within `tol`.
+fn route_compare(
+    what: &str,
+    gpu: &[Vec<(usize, f32)>],
+    logits: &[f32],
+    bias: &[f32],
+    k: usize,
+    scale: f32,
+    tol: f32,
+) -> Result<(), String> {
+    use qwen4_engine::nemochonk::ffn;
+    let n = bias.len();
+    let mut worst = 0f32;
+    for (tok, g) in gpu.iter().enumerate() {
+        let want = ffn::route(&logits[tok * n..(tok + 1) * n], bias, k, scale);
+        let gi: Vec<usize> = g.iter().map(|p| p.0).collect();
+        let wi: Vec<usize> = want.iter().map(|p| p.0).collect();
+        if gi != wi {
+            return Err(format!("{what} token {tok}: ids {gi:?}, cpu {wi:?}"));
+        }
+        for (a, b) in g.iter().zip(&want) {
+            worst = worst.max((a.1 - b.1).abs());
+        }
+    }
+    eprintln!("{what}: max weight err {worst:.3e}");
+    if worst <= tol {
+        Ok(())
+    } else {
+        Err(format!("{what}: weight err {worst:e} > {tol:e}"))
+    }
+}
+
+#[test]
+fn nemo_router_matches_the_cpu_route() {
+    let Some(ctx) = ctx() else { return };
+    // (experts, used, tokens, scale): the real router width and the toy's.
+    for (ci, &(n, k, t, scale)) in [(512, 10, 7, 2.5f32), (16, 4, 5, 3.16), (512, 32, 2, 1.0)]
+        .iter()
+        .enumerate()
+    {
+        let seed = 7000 + ci as u64;
+        let logits = rand_vec(seed, t * n, -8.0, 8.0);
+        let bias = rand_vec(seed + 1, n, -0.3, 0.3);
+        let gpu = route_gpu(&ctx, &logits, &bias, k, scale);
+        let res = route_compare(
+            &format!("router {k} of {n}"),
+            &gpu,
+            &logits,
+            &bias,
+            k,
+            scale,
+            1e-6,
+        );
+        gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+    }
+}
+
+#[test]
+fn nemo_router_ties_go_to_the_lower_index() {
+    let Some(ctx) = ctx() else { return };
+    let (n, k, scale) = (512usize, 10usize, 2.5f32);
+    let mut logits = rand_vec(7100, n, -8.0, 8.0);
+    let mut bias = rand_vec(7101, n, -0.3, 0.3);
+    // Copy the 10th pick's logit and bias onto three experts, one below it
+    // and two above it in index, so four experts tie at the cut and the CPU
+    // keeps the lowest index of them.
+    let cpu = qwen4_engine::nemochonk::ffn::route(&logits, &bias, k, scale);
+    let cut = cpu[k - 1].0;
+    let others: Vec<usize> = (0..n).filter(|e| cpu.iter().all(|p| p.0 != *e)).collect();
+    let lower = *others
+        .iter()
+        .find(|&&e| e < cut)
+        .expect("an expert below the cut");
+    let higher: Vec<usize> = others
+        .iter()
+        .copied()
+        .filter(|&e| e > cut)
+        .take(2)
+        .collect();
+    for e in std::iter::once(lower).chain(higher.iter().copied()) {
+        logits[e] = logits[cut];
+        bias[e] = bias[cut];
+    }
+    let tied = qwen4_engine::nemochonk::ffn::route(&logits, &bias, k, scale);
+    assert_eq!(
+        tied[k - 1].0,
+        lower.min(cut),
+        "the CPU keeps the lower index"
+    );
+    // A second token: every expert tied, so the picks are 0..k.
+    let mut two = logits.clone();
+    two.extend(std::iter::repeat_n(0.25f32, n));
+    let flat_bias = bias.clone();
+    let gpu = route_gpu(&ctx, &two[..n], &flat_bias, k, scale);
+    let res = route_compare(
+        "router tie at the cut",
+        &gpu,
+        &two[..n],
+        &bias,
+        k,
+        scale,
+        1e-6,
+    );
+    gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+    let zeros = vec![0f32; n];
+    let gpu = route_gpu(&ctx, &two[n..], &zeros, k, scale);
+    let ids: Vec<usize> = gpu[0].iter().map(|p| p.0).collect();
+    gpu_gate(&ctx, ids == (0..k).collect::<Vec<_>>(), || {
+        format!("all tied: {ids:?}")
+    });
+    let res = route_compare("router all tied", &gpu, &two[n..], &zeros, k, scale, 1e-6);
+    gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+}
+
+/// The Metal toy's model and resident weights.
+fn ffn_toy(
+    ctx: &Context,
+) -> (
+    TempToy,
+    Model,
+    qwen4_engine::metal::nemochonk::weights::NemoWeights,
+) {
+    let toy = TempToy::new("ffn", &ToyDims::metal());
+    let m = Model::open(&toy.0).expect("open toy");
+    let w = qwen4_engine::metal::nemochonk::weights::load(ctx, &m).expect("load weights");
+    (toy, m, w)
+}
+
+#[test]
+fn nemo_moe_block_matches_the_cpu() {
+    use qwen4_engine::metal::nemochonk::moe;
+    use qwen4_engine::metal::nemochonk::weights::FfnRes;
+    use qwen4_engine::nemochonk::ffn;
+    use qwen4_engine::nemochonk::model::FfnW;
+    let Some(ctx) = ctx() else { return };
+    let (_toy, model, mw) = ffn_toy(&ctx);
+    let cfg = model.config().clone();
+    let pool = Pool::new(2);
+    let n_embd = cfg.n_embd;
+    let k = cfg.n_expert_used;
+    let scratch = moe::Scratch::new(&ctx, &cfg, 24).expect("scratch");
+    let mut cases = 0;
+    for il in 0..cfg.n_layer {
+        let (FfnW::Moe(cw), FfnRes::Moe(gw)) = (&model.layer(il).ffn, &mw.layers[il].ffn) else {
+            continue;
+        };
+        // Amplitude 1 and 24: the larger drives the hidden rows into the
+        // relu² clamp's tanh.
+        for (ci, &(t, amp)) in [(1usize, 1.0f32), (3, 1.0), (7, 24.0), (20, 2.0), (1, 24.0)]
+            .iter()
+            .enumerate()
+        {
+            let seed = 7200 + 10 * il as u64 + ci as u64;
+            let x = rand_vec(seed, t * n_embd, -amp, amp);
+            let routed = rand_vec(seed + 5, t * n_embd, -amp, amp);
+            let mut want = vec![0f32; t * n_embd];
+            let mut want_route = Vec::new();
+            let gate = model.rows(&cw.gate).unwrap();
+            let bias = model.f32s(&cw.bias).unwrap();
+            for tok in 0..t {
+                let r = tok * n_embd..(tok + 1) * n_embd;
+                ffn::moe(
+                    &model,
+                    &pool,
+                    cw,
+                    &x[r.clone()],
+                    &routed[r.clone()],
+                    &mut want[r.clone()],
+                )
+                .unwrap();
+                let mut logits = vec![0f32; cfg.n_expert];
+                pool.matvec(&gate, &routed[r], &mut logits);
+                want_route.push(ffn::route(&logits, &bias, k, cfg.expert_scale));
+            }
+            let b_x = ctx.buffer_f32(&x).unwrap();
+            let b_r = ctx.buffer_f32(&routed).unwrap();
+            let b_o = ctx.buffer(t * n_embd * 4).unwrap();
+            b_o.write_f32(0, &vec![f32::NAN; t * n_embd]);
+            in_batch(&ctx, |b| {
+                moe::block(b, &cfg, &scratch, gw, b_x.all(), b_r.all(), b_o.all(), t)
+            })
+            .expect("moe block");
+            let got = b_o.read_f32(0, t * n_embd);
+            let what = format!("moe block {il} t {t} amp {amp}");
+            let res = close_tol(&what, &got, &want, 1e-3);
+            gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+            let ids = scratch.selected().read_f32(t * k);
+            let wts = scratch.weights().read_f32(t * k);
+            for (tok, cpu) in want_route.iter().enumerate() {
+                let gi: Vec<i32> = (0..k)
+                    .map(|r| ids[tok * k + r].to_bits().cast_signed())
+                    .collect();
+                let ci: Vec<i32> = cpu.iter().map(|p| i32::try_from(p.0).unwrap()).collect();
+                gpu_gate(&ctx, gi == ci, || {
+                    format!("{what} token {tok}: ids {gi:?} cpu {ci:?}")
+                });
+                for (r, p) in cpu.iter().enumerate() {
+                    let d = (wts[tok * k + r] - p.1).abs();
+                    gpu_gate(&ctx, d <= 1e-5, || {
+                        format!("{what} token {tok} weight {r}: {d}")
+                    });
+                }
+            }
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 15, "three MoE blocks of five cases");
+}
+
+#[test]
+fn nemo_dense_ffn_matches_the_cpu() {
+    use qwen4_engine::metal::nemochonk::moe;
+    use qwen4_engine::metal::nemochonk::weights::FfnRes;
+    use qwen4_engine::nemochonk::ffn;
+    use qwen4_engine::nemochonk::model::FfnW;
+    let Some(ctx) = ctx() else { return };
+    let (_toy, model, mw) = ffn_toy(&ctx);
+    let cfg = model.config().clone();
+    let pool = Pool::new(2);
+    let n_embd = cfg.n_embd;
+    let scratch = moe::Scratch::new(&ctx, &cfg, 24).expect("scratch");
+    let mut cases = 0;
+    for il in 0..cfg.n_layer {
+        let (FfnW::Dense(cw), FfnRes::Dense(gw)) = (&model.layer(il).ffn, &mw.layers[il].ffn)
+        else {
+            continue;
+        };
+        for (ci, &(t, amp)) in [(1usize, 1.0f32), (4, 1.0), (9, 40.0), (24, 1.0)]
+            .iter()
+            .enumerate()
+        {
+            let seed = 7400 + 10 * il as u64 + ci as u64;
+            let x = rand_vec(seed, t * n_embd, -amp, amp);
+            let mut want = vec![0f32; t * n_embd];
+            for tok in 0..t {
+                let r = tok * n_embd..(tok + 1) * n_embd;
+                ffn::dense(&model, &pool, cw, &x[r.clone()], &mut want[r]).unwrap();
+            }
+            let b_x = ctx.buffer_f32(&x).unwrap();
+            let b_o = ctx.buffer(t * n_embd * 4).unwrap();
+            b_o.write_f32(0, &vec![f32::NAN; t * n_embd]);
+            in_batch(&ctx, |b| {
+                moe::dense(b, &cfg, &scratch, gw, b_x.all(), b_o.all(), t)
+            })
+            .expect("dense ffn");
+            let got = b_o.read_f32(0, t * n_embd);
+            let res = close_tol(
+                &format!("dense ffn {il} t {t} amp {amp}"),
+                &got,
+                &want,
+                1e-3,
+            );
+            gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 8, "two dense blocks of four cases");
+}
+
+#[test]
+fn nemo_ffn_refuses_bad_shapes_and_overlap() {
+    use qwen4_engine::metal::nemochonk::moe;
+    use qwen4_engine::metal::nemochonk::weights::FfnRes;
+    let Some(ctx) = ctx() else { return };
+    let (_toy, model, mw) = ffn_toy(&ctx);
+    let cfg = model.config().clone();
+    let n_embd = cfg.n_embd;
+    let scratch = moe::Scratch::new(&ctx, &cfg, 4).expect("scratch");
+    let FfnRes::Moe(gw) = &mw.layers[2].ffn else {
+        panic!("block 2 is a MoE")
+    };
+    let b_x = ctx.buffer(8 * n_embd * 4).unwrap();
+    let b_o = ctx.buffer(8 * n_embd * 4).unwrap();
+    let err = |r: qwen4_engine::Result<()>| r.expect_err("refused").to_string();
+    let m1 = err(in_batch(&ctx, |b| {
+        moe::block(b, &cfg, &scratch, gw, b_x.all(), b_x.all(), b_o.all(), 5)
+    }));
+    assert!(m1.contains("past the scratch"), "{m1}");
+    let m2 = err(in_batch(&ctx, |b| {
+        moe::block(b, &cfg, &scratch, gw, b_x.all(), b_x.all(), b_x.all(), 2)
+    }));
+    assert!(m2.contains("overlaps an input"), "{m2}");
+    let m3 = err(in_batch(&ctx, |b| {
+        moe::block(
+            b,
+            &cfg,
+            &scratch,
+            gw,
+            b_x.f32s(0, n_embd),
+            b_x.all(),
+            b_o.all(),
+            2,
+        )
+    }));
+    assert!(m3.contains("input"), "{m3}");
+    let lb = ctx.buffer(16 * 4).unwrap();
+    let m4 = err(in_batch(&ctx, |b| {
+        moe::route(b, lb.all(), lb.all(), b_o.all(), b_x.all(), 16, 33, 1.0, 1)
+    }));
+    assert!(m4.contains("nemo router"), "{m4}");
+    let m5 = err(in_batch(&ctx, |b| {
+        moe::route(b, lb.all(), lb.all(), b_o.all(), b_o.all(), 16, 4, 1.0, 1)
+    }));
+    assert!(m5.contains("overlap"), "{m5}");
+}
