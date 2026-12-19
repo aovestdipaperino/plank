@@ -30,6 +30,10 @@ pub mod inklingengine;
     feature = "qwen4"
 ))]
 pub mod nativeengine;
+/// `NemoChonk` (Mistral 5): section rendering, reply translation, stops and
+/// effort over `qwen4-engine`'s `nemochonk` module.
+#[cfg(feature = "nemochonk")]
+pub mod nemochonkengine;
 #[cfg(feature = "qwen4")]
 pub mod qwen4engine;
 pub mod sys;
