@@ -25,9 +25,19 @@ use crate::qwen4::pool::{MatvecJob, Pool};
 /// `build_gdn_l2_norm(ctx0, x, 1e-6f)` in `build_gdp`.
 const L2_EPS: f32 = 1e-6;
 
-/// Recurrent state of one GDN layer: `s` is `[head][j][i]` (ggml's transposed
-/// layout, `s[h*D*D + j*D + i] = S[i][j]`, D = dk = 128), `conv` the last
-/// `conv-1` qkv rows, oldest first.
+/// Recurrent state of one GDN layer.
+///
+/// `s` is `[head][j][i]` with `j < dv` and `i < dk`, so
+/// `s[h*dv*dk + j*dk + i] = S[i][j]` (ggml's transposed layout, cut to the
+/// live columns). The kernel's state is `dk x dk` because `v` is zero-padded
+/// from `dv` to `dk`, but the padded columns `j >= dv` start at zero and stay
+/// zero (see [`mix`]), so they are not stored.
+///
+/// `conv` is the last `conv-1` qkv rows, oldest first, laid `[row][ch]`
+/// (`conv[row*channels + ch]`) so that shifting the window is one
+/// `copy_within` and appending a row is one contiguous copy. ggml's
+/// `conv_states` stores the transpose, `[ch][row]`; a snapshot shared with
+/// llama.cpp would need it transposed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GdnState {
     pub s: Vec<f32>,
@@ -39,7 +49,7 @@ impl GdnState {
     #[must_use]
     pub fn new(cfg: &Config) -> Self {
         Self {
-            s: vec![0.0; cfg.gdn_heads * cfg.gdn_dk * cfg.gdn_dk],
+            s: vec![0.0; cfg.gdn_heads * cfg.gdn_dv * cfg.gdn_dk],
             conv: vec![0.0; cfg.gdn_conv.saturating_sub(1) * cfg.gdn_channels()],
         }
     }
@@ -120,7 +130,7 @@ pub fn mix(cfg: &Config, st: &mut GdnState, proj: &Proj, wts: &MixW) -> Vec<f32>
     let scale = 1.0 / f32::from(u16::try_from(dk).expect("dk fits u16")).sqrt();
     let mut out = vec![0f32; heads * dv];
     for head in 0..heads {
-        let state = &mut st.s[head * dk * dk..(head + 1) * dk * dk];
+        let state = &mut st.s[head * dv * dk..(head + 1) * dv * dk];
         // Sub-step 0 alone decays: `g` is padded with zeros at the end.
         let mut g = softplus(proj.alpha[head] + wts.dt_b[head]) * wts.a[head];
         if cfg.decay_min < 0.0 {
@@ -137,7 +147,7 @@ pub fn mix(cfg: &Config, st: &mut GdnState, proj: &Proj, wts: &MixW) -> Vec<f32>
             let val = &mixed[v_off + sh * dv..][..dv];
             // v is zero-padded from dv to dk: columns `j >= dv` of S start
             // at zero and keep `delta_j = (0 - 0) * beta = 0`, so they stay
-            // zero and skipping them is exact.
+            // zero; `GdnState` does not store them and skipping them is exact.
             for (col, &vj) in val.iter().enumerate() {
                 let row = &mut state[col * dk..(col + 1) * dk];
                 let delta = (vj - dot(row, key)) * beta;
@@ -176,7 +186,8 @@ pub fn mix(cfg: &Config, st: &mut GdnState, proj: &Proj, wts: &MixW) -> Vec<f32>
 /// `out` (`n_embd`).
 ///
 /// # Errors
-/// If a weight cannot be read.
+/// If a weight cannot be read. Every weight, `wo` included, is fetched before
+/// [`mix`] advances `st`, so on an error the state is untouched.
 ///
 /// # Panics
 /// If `out` is shorter than `wo`'s rows.
@@ -236,6 +247,7 @@ pub fn step(
     let a = model.f32s(&layer.a)?;
     let dt_b = model.f32s(&layer.dt_b)?;
     let norm = model.f32s(&layer.norm)?;
+    let wo = model.rows(&layer.wo)?;
     let mixed = mix(
         cfg,
         st,
@@ -252,7 +264,7 @@ pub fn step(
             norm: &norm,
         },
     );
-    pool.matvec(&model.rows(&layer.wo)?, &mixed, out);
+    pool.matvec(&wo, &mixed, out);
     Ok(())
 }
 
@@ -346,6 +358,14 @@ mod tests {
         let kq = inner(key, query);
         let root = flt(key.len()).sqrt();
         val.iter().map(|vj| beta * kq * vj / root).collect()
+    }
+
+    #[test]
+    fn state_stores_only_the_live_value_columns() {
+        let cfg = toy(2, 4, 3, 3);
+        let st = GdnState::new(&cfg);
+        assert_eq!(st.s.len(), 2 * 3 * 4);
+        assert_eq!(st.conv.len(), 3 * cfg.gdn_channels());
     }
 
     #[test]
@@ -534,14 +554,8 @@ mod tests {
         let norm = vals(heads * dv, 0.6);
         let conv = one_tap(channels, 3);
         let mut st = GdnState::new(&cfg);
-        st.s = vals(heads * dk * dk, 0.11);
-        // Padded columns of a reachable state are zero.
-        for head in 0..heads {
-            for col in dv..dk {
-                let at = head * dk * dk + col * dk;
-                st.s[at..at + dk].fill(0.0);
-            }
-        }
+        assert_eq!(st.s.len(), heads * dv * dk);
+        st.s = vals(heads * dv * dk, 0.11);
         let s0 = st.s.clone();
         let got = mix(
             &cfg,
@@ -563,11 +577,12 @@ mod tests {
         let act: Vec<f32> = qkv.iter().map(|&v| swish(v)).collect();
         let mut want = Vec::new();
         for head in 0..heads {
-            // mat[row][col] = S[row][col]
+            // mat[row][col] = S[row][col]; the padded columns `col >= dv`
+            // are zero, as in the kernel's dk x dk state.
             let mut mat = [[0f32; 4]; 4];
             for (row, cells) in mat.iter_mut().enumerate() {
-                for (col, cell) in cells.iter_mut().enumerate() {
-                    *cell = s0[head * 16 + col * 4 + row];
+                for (col, cell) in cells.iter_mut().enumerate().take(dv) {
+                    *cell = s0[head * dv * dk + col * dk + row];
                 }
             }
             let decay = (soft(alpha[head] + dt_b[head]) * decay_a[head]).exp();
@@ -603,8 +618,16 @@ mod tests {
             ));
             for (row, cells) in mat.iter().enumerate() {
                 for (col, cell) in cells.iter().enumerate() {
-                    let got_cell = st.s[head * 16 + col * 4 + row];
-                    assert!((got_cell - cell).abs() < 1e-5, "S[{head}][{row}][{col}]");
+                    if col < dv {
+                        let got_cell = st.s[head * dv * dk + col * dk + row];
+                        assert!((got_cell - cell).abs() < 1e-5, "S[{head}][{row}][{col}]");
+                    } else {
+                        // The padded columns the state does not store stay zero.
+                        assert!(
+                            cell.abs() < 1e-12,
+                            "padded S[{head}][{row}][{col}] = {cell}"
+                        );
+                    }
                 }
             }
         }

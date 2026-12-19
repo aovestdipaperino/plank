@@ -103,8 +103,9 @@ pub(crate) fn check_room(cfg: &Config, cached: usize) -> Result<()> {
 /// (causal), writes `out` (`n_embd`, after `wo`).
 ///
 /// # Errors
-/// `Error::Unsupported` once the cache would exceed `cfg.idx_top_k`; the
-/// cache is untouched then. A weight that cannot be read propagates.
+/// `Error::Unsupported` once the cache would exceed `cfg.idx_top_k`. A weight
+/// that cannot be read propagates. Every weight, `wo` included, is fetched
+/// before the append, so on any error the cache is untouched.
 pub fn step(
     model: &Model,
     pool: &Pool,
@@ -151,11 +152,12 @@ pub fn step(
         &model.f32s(&layer.idx_k_norm_b)?,
         cfg.ln_eps,
     );
+    let wo = model.rows(&layer.wo)?;
     cache.k.extend_from_slice(&key);
     cache.v.extend_from_slice(&val);
     cache.idx_k.extend_from_slice(&ik_norm);
     let att = attend(&query, &cache.k, &cache.v, cfg.n_head, hd);
-    pool.matvec(&model.rows(&layer.wo)?, &att, out);
+    pool.matvec(&wo, &att, out);
     Ok(())
 }
 

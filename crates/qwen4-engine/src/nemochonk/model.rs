@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use super::config::{Config, Ffn, Mixer};
 use crate::error::{Error, Result};
 use crate::gguf::Gguf;
-use crate::quant::{bf16, f16, f32 as qf32, mxfp4, q8_0};
+use crate::quant::{bf16, f16, f32 as qf32, q8_0};
 use crate::qwen4::model::{WType, WeightRows, pread_exact};
 
 /// A tensor's location; its bytes load on first use and stay resident.
@@ -522,8 +522,9 @@ impl Model {
         pread_exact(&self.files[t.shard], &mut buf, t.offset + tok * rb as u64)?;
         let dst = &mut out[..t.cols()];
         match t.ty {
+            // `bind` with `Kind::Dense` admits only these four types (the
+            // shipped file's table is Q8_0), so MXFP4 cannot reach here.
             WType::Q8_0 => q8_0::dequant_row(&buf, dst),
-            WType::Mxfp4 => mxfp4::dequant_row(&buf, dst),
             WType::F16 => f16::dequant_row(&buf, dst),
             WType::Bf16 => bf16::dequant_row(&buf, dst),
             _ => qf32::dequant_row(&buf, dst),
