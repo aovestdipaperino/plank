@@ -9,4 +9,6 @@ pub const ARCH: &str = "nemochonk";
 
 pub mod chat;
 pub mod config;
+pub mod ffn;
 pub mod model;
+pub mod ops;
