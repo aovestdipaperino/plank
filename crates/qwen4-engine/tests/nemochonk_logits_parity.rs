@@ -3,7 +3,11 @@
 
 mod nemochonk_common;
 
+use std::time::Instant;
+
 use qwen4_engine::nemochonk::config::{Ffn, Mixer};
+use qwen4_engine::nemochonk::forward;
+use qwen4_engine::qwen4::pool::Pool;
 
 #[test]
 fn the_real_file_binds_with_the_expected_layout() {
@@ -20,4 +24,95 @@ fn the_real_file_binds_with_the_expected_layout() {
     assert_eq!(c.ffns[0], Ffn::Dense(12_288));
     assert_eq!(c.ffns[4], Ffn::Moe(4096));
     assert_eq!(c.gdn_channels(), 16_896);
+}
+
+fn argmax(v: &[f32]) -> usize {
+    v.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i)
+}
+
+fn log_sum_exp(v: &[f32]) -> f64 {
+    let max = v.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let s: f64 = v.iter().map(|&x| f64::from(x - max).exp()).sum();
+    f64::from(max) + s.ln()
+}
+
+/// On failure, the per-block stream sums of "The capital of France is"
+/// against `llama-eval-callback`'s `l_out-<il>` sums, to find the first
+/// diverging block.
+fn print_layer_sums(m: &qwen4_engine::nemochonk::model::Model, pool: &Pool) {
+    let want: Vec<f64> =
+        serde_json::from_str(include_str!("fixtures/nemochonk/layer_sums.json")).expect("sums");
+    let tokens: Vec<u32> = serde_json::from_str::<Vec<serde_json::Value>>(include_str!(
+        "fixtures/nemochonk/logits.json"
+    ))
+    .expect("fixture")[0]["tokens"]
+        .as_array()
+        .expect("tokens")
+        .iter()
+        .map(|v| u32::try_from(v.as_u64().expect("id")).expect("u32"))
+        .collect();
+    let got = forward::layer_sums(m, pool, &tokens).expect("layer sums");
+    for (il, (g, w)) in got.iter().zip(&want).enumerate() {
+        eprintln!("l_out-{il}: ours {g:.4} llama.cpp {w:.4} diff {:.4}", g - w);
+    }
+}
+
+#[test]
+fn next_token_distribution_matches_llama_cpp() {
+    let Some(path) = nemochonk_common::gguf() else {
+        return;
+    };
+    let m = qwen4_engine::nemochonk::model::Model::open(&path).expect("open");
+    let pool = Pool::new(0);
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/nemochonk/logits.json")).expect("fixture");
+    let mut failures = Vec::new();
+    for c in cases {
+        let tokens: Vec<u32> = c["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .map(|v| u32::try_from(v.as_u64().expect("id")).expect("u32"))
+            .collect();
+        let mut st = forward::State::new(m.config());
+        let mut logits = None;
+        let t0 = Instant::now();
+        for (i, &t) in tokens.iter().enumerate() {
+            logits = forward::step(&m, &pool, &mut st, t, i + 1 == tokens.len()).expect("step");
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        let logits = logits.expect("last step has logits");
+        let lse = log_sum_exp(&logits);
+        let top = c["top"].as_array().expect("top");
+        let want_best = usize::try_from(top[0][0].as_u64().expect("id")).expect("usize");
+        let mut worst = 0f64;
+        for pair in top.iter().take(10) {
+            let id = usize::try_from(pair[0].as_u64().expect("id")).expect("usize");
+            let want = pair[1].as_f64().expect("logprob");
+            let got = f64::from(logits[id]) - lse;
+            worst = worst.max((got - want).abs());
+            if (got - want).abs() >= 0.15 {
+                failures.push(format!(
+                    "{} tokens: token {id}: logprob {got} vs llama.cpp {want}",
+                    tokens.len()
+                ));
+            }
+        }
+        let best = argmax(&logits);
+        eprintln!(
+            "{} tokens: argmax {best} (llama.cpp {want_best}), max |dlogprob| top10 {worst:.4}, {secs:.1}s ({:.2} tok/s)",
+            tokens.len(),
+            f64::from(u32::try_from(tokens.len()).expect("u32")) / secs
+        );
+        if best != want_best {
+            failures.push(format!("argmax for {tokens:?}: {best} vs {want_best}"));
+        }
+    }
+    if !failures.is_empty() {
+        print_layer_sums(&m, &pool);
+        panic!("{}", failures.join("\n"));
+    }
 }

@@ -89,7 +89,7 @@ pub fn attend(q: &[f32], k: &[f32], v: &[f32], n_head: usize, head_dim: usize) -
 }
 
 /// `Error::Unsupported` once one more position would pass `idx_top_k`.
-fn check_room(cfg: &Config, cached: usize) -> Result<()> {
+pub(crate) fn check_room(cfg: &Config, cached: usize) -> Result<()> {
     if cached + 1 > cfg.idx_top_k {
         return Err(Error::Unsupported(format!(
             "nemochonk: contexts past {} tokens need the lightning indexer (Plan 2)",

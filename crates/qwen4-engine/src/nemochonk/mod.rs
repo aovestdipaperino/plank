@@ -11,6 +11,7 @@ pub mod attn;
 pub mod chat;
 pub mod config;
 pub mod ffn;
+pub mod forward;
 pub mod gdn;
 pub mod model;
 pub mod ops;
