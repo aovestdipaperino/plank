@@ -398,6 +398,10 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
     /// Whether the family's kernels run on a CUDA device. Flint's NVFP4
     /// kernels exist for Metal and the CPU only.
     const SUPPORTS_CUDA: bool;
+    /// Whether the family's kernels run on a Metal device. True for every
+    /// family but `NemoChonk`, whose Metal backend is not wired yet: with no
+    /// device chosen it then opens on the CPU, and `--metal` is refused.
+    const SUPPORTS_METAL: bool = true;
 
     /// Opens the model at `path` on `device`, with rotary tables for `cap`
     /// positions.
@@ -863,26 +867,34 @@ pub fn physical_memory() -> usize {
 /// The devices to try, in order, for a `--metal`/`--cuda`/`--cpu` choice
 /// (`None`: none given). An explicit choice is the only candidate, so a
 /// missing device is an error rather than a quiet fallback; with none, Metal
-/// (macOS), then CUDA (when built in and the family has the kernels), then
-/// the CPU.
+/// (macOS, when the family has the kernels), then CUDA (when built in and
+/// the family has the kernels), then the CPU.
 ///
 /// # Errors
-/// `--cuda` for a family without CUDA kernels.
+/// `--cuda` or `--metal` for a family without that backend's kernels.
 fn device_order(
     backend: Option<Backend>,
     label: &str,
     supports_cuda: bool,
+    supports_metal: bool,
 ) -> Result<Vec<Backend>, String> {
     Ok(match backend {
         Some(Backend::Cuda) if !supports_cuda => {
+            return Err(if supports_metal {
+                format!("{label} has no CUDA kernels yet; run it with --cpu (or --metal on macOS)")
+            } else {
+                format!("{label} has no CUDA kernels yet; run it with --cpu")
+            });
+        }
+        Some(Backend::Metal) if !supports_metal => {
             return Err(format!(
-                "{label} has no CUDA kernels yet; run it with --cpu (or --metal on macOS)"
+                "{label} has no Metal kernels yet; run it with --cpu"
             ));
         }
         Some(b) => vec![b],
         None => {
             let mut order = Vec::new();
-            if cfg!(target_os = "macos") {
+            if cfg!(target_os = "macos") && supports_metal {
                 order.push(Backend::Metal);
             }
             if cfg!(feature = "cuda") && supports_cuda {
@@ -916,7 +928,8 @@ fn open_device(backend: Backend) -> Result<(Device, &'static str), String> {
 fn pick_device<F: NativeFamily>(
     backend: Option<Backend>,
 ) -> Result<(Device, &'static str), EngineError> {
-    let order = device_order(backend, F::LABEL, F::SUPPORTS_CUDA).map_err(EngineError::new)?;
+    let order = device_order(backend, F::LABEL, F::SUPPORTS_CUDA, F::SUPPORTS_METAL)
+        .map_err(EngineError::new)?;
     let mut last = String::new();
     for b in order {
         match open_device(b) {
@@ -2382,23 +2395,45 @@ mod tests {
     #[test]
     fn device_order_honours_an_explicit_backend_and_falls_back_otherwise() {
         assert_eq!(
-            device_order(Some(Backend::Cpu), "gemma", true),
+            device_order(Some(Backend::Cpu), "gemma", true, true),
             Ok(vec![Backend::Cpu])
         );
         assert_eq!(
-            device_order(Some(Backend::Cuda), "gemma", true),
+            device_order(Some(Backend::Cuda), "gemma", true, true),
             Ok(vec![Backend::Cuda])
         );
-        let refused = device_order(Some(Backend::Cuda), "flint", false).unwrap_err();
+        let refused = device_order(Some(Backend::Cuda), "flint", false, true).unwrap_err();
         assert!(refused.contains("flint has no CUDA kernels"), "{refused}");
 
-        let auto = device_order(None, "gemma", true).unwrap();
+        let auto = device_order(None, "gemma", true, true).unwrap();
         assert_eq!(auto.last(), Some(&Backend::Cpu));
         assert_eq!(auto.contains(&Backend::Metal), cfg!(target_os = "macos"));
         assert_eq!(auto.contains(&Backend::Cuda), cfg!(feature = "cuda"));
         // A family without CUDA kernels never tries the CUDA device.
-        let flint = device_order(None, "flint", false).unwrap();
+        let flint = device_order(None, "flint", false, true).unwrap();
         assert!(!flint.contains(&Backend::Cuda));
+        assert!(refused.contains("--metal"), "{refused}");
+    }
+
+    /// A family without Metal kernels never tries the Metal device, and an
+    /// explicit `--metal` (or `--cuda`) is refused naming only `--cpu`.
+    #[test]
+    fn device_order_skips_metal_for_a_family_without_its_kernels() {
+        let auto = device_order(None, "nemo", false, false).unwrap();
+        assert_eq!(auto, vec![Backend::Cpu]);
+        let metal = device_order(Some(Backend::Metal), "nemo", false, false).unwrap_err();
+        assert_eq!(metal, "nemo has no Metal kernels yet; run it with --cpu");
+        let cuda = device_order(Some(Backend::Cuda), "nemo", false, false).unwrap_err();
+        assert_eq!(cuda, "nemo has no CUDA kernels yet; run it with --cpu");
+        assert_eq!(
+            device_order(Some(Backend::Cpu), "nemo", false, false),
+            Ok(vec![Backend::Cpu])
+        );
+        // with the kernels, `--metal` is the one candidate
+        assert_eq!(
+            device_order(Some(Backend::Metal), "gemma", true, true),
+            Ok(vec![Backend::Metal])
+        );
     }
 
     /// The CPU always opens; a backend this build lacks names the rebuild.
