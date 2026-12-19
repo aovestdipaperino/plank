@@ -303,7 +303,10 @@ mod nemochonk {
         };
         let t = std::time::Instant::now();
         let mut e = nemochonkengine::open(&path, 2048, None).expect("open");
-        e.set_think_mode(ThinkMode::Off);
+        // Low effort with reasoning allowed: under `Off` `[THINK]` is banned
+        // and the model, which still wants to reason, opens with
+        // `[TOOL_CALLS]` and writes its reasoning as prose instead.
+        e.set_think_mode(ThinkMode::Low);
         println!(
             "open: {:.1}s ({}); checkpoint {} MiB, {} kept",
             t.elapsed().as_secs_f64(),
@@ -319,7 +322,10 @@ mod nemochonk {
         let stats = e
             .generate(
                 Prompt::Flat(flat),
-                &opts(24),
+                &GenerationOptions {
+                    think_mode: ThinkMode::Low,
+                    ..opts(256)
+                },
                 &|| false,
                 &|| true,
                 &mut |ev| match ev {
