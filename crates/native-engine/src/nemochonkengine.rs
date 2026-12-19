@@ -7,9 +7,24 @@
 //!
 //! Everything here is a free function over the model's
 //! [`Vocab`](qwen4_engine::tokenizer::Vocab) (plus [`NemoIds`], the control
-//! ids read from it), so it is tested without a model. `NemoFamily`, the
-//! [`NativeFamily`](crate::nativeengine::NativeFamily) impl, comes with the
-//! model and session types and is a thin layer over these functions.
+//! ids read from it), so it is tested without a model. [`NemoFamily`], the
+//! [`NativeFamily`] impl, is a thin layer over these functions;
+//! [`NemoModel`] and [`NemoSession`] put the CPU reference
+//! ([`NemoCpuStepper`] under Qwen4's [`Session`]) behind [`NativeSession`],
+//! and [`open`] gives the [`NemoEngine`], on the CPU only for now: `--metal`
+//! is refused until the Metal backend is wired.
+//!
+//! # Session
+//!
+//! Truncation is exact: the session restores the newest recurrent checkpoint
+//! at or below the cut (each GDN block's state and conv window; the attention
+//! caches are just cut) and replays the recorded spans from there, which
+//! gives the state of a fresh run bit for bit. A checkpoint is about 32 MiB
+//! on the shipped model, so the session keeps as many as
+//! [`CKPT_BUDGET_BYTES`] (512 MiB) holds, at most 16, one at the end of every
+//! prefill chunk and one every 64 tokens of a reply; eviction keeps them
+//! spread over the session. Snapshots are the session's payload with this
+//! family's own tag, which a Qwen4 session refuses, and the other way round.
 //!
 //! # Rendering
 //!
@@ -47,7 +62,13 @@
 //! not build or cannot express per section:
 //!
 //! - consecutive user sections render as two `[INST]` pairs, where the
-//!   template joins consecutive user messages with `"\n\n"` inside one;
+//!   template joins consecutive user messages with `"\n\n"` inside one.
+//!   They occur after a turn interrupted before the model wrote anything:
+//!   `NativeEngine` records no empty reply, so when the flat transcript
+//!   carries no assistant section for that turn the next prompt follows the
+//!   last one directly, and the native adapter keeps each `[user]` section
+//!   its own span rather than merging them. An empty assistant section, the
+//!   other shape, renders to no ids and the next section's `</s>` closes it;
 //!   consecutive reply sections render as two runs, where the template joins
 //!   their contents and writes every call at the end (plank extends the
 //!   live reply's span instead of pushing a second one);
@@ -58,19 +79,40 @@
 //!   are rebuilt in the template's `tojson` spacing in their written order
 //!   (a value that parses as JSON and is not a string keeps its JSON type),
 //!   whitespace between and after stanzas is dropped, and a stanza that does
-//!   not parse is kept whole as content text.
+//!   not parse is kept whole as content text;
+//! - a reply whose content spells `<think>` as plain text (or whose
+//!   reasoning spells `</think>`) re-renders those tags as the `[THINK]` /
+//!   `[/THINK]` controls, which the sampled ids were not. Nothing is lost
+//!   but the cache: the span differs from what the session holds, so the
+//!   next pass re-prefills from there;
+//! - likewise, `[TOOL_CALLS]` written by the model as plain text (byte
+//!   tokens, not the control) cannot be told from the control in the text
+//!   form, so a rebuild promotes a well-formed stanza to controls, again at
+//!   the cost of a re-prefill only.
 //!
 //! An empty reply text renders to no ids at all; the next section's `</s>`
 //! still closes the turn.
 
-use engine_api::engine::{EngineError, ThinkMode, Utf8Stream, kv_debug};
+use std::path::Path;
+use std::sync::Arc;
+
+use engine_api::Backend;
+use engine_api::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
 use engine_api::{NEMOCHONK_TOOLS_CLOSE, NEMOCHONK_TOOLS_OPEN};
+use gemma_engine::Device;
 use gemma_engine::template::{Kind, split_tool_results};
 use qwen4_engine::gguf::{Gguf, Value};
 use qwen4_engine::nemochonk::chat::{self, Effort, Tool, ToolCall};
+use qwen4_engine::nemochonk::config::{Config, Mixer};
+use qwen4_engine::nemochonk::model::Model;
+use qwen4_engine::nemochonk::session::NemoCpuStepper;
+use qwen4_engine::qwen4::pool::Pool;
+use qwen4_engine::qwen4::session::{Session, SessionConfig, Stepper};
 use qwen4_engine::tokenizer::Vocab;
 use serde_json::{Map, Value as Json};
 use trace_stream::mistral::MistralParser;
+
+use crate::nativeengine::{NativeEngine, NativeFamily, NativeSession};
 
 /// The model's display name.
 pub const MODEL_NAME: &str = "NemoChonk Nano 95B A7B";
@@ -549,6 +591,396 @@ pub fn render_with(
     to_u32(out)
 }
 
+/// Bytes of KV a `ctx`-token session takes on the CPU reference: the
+/// attention caches for `ctx` positions plus the fixed recurrent state.
+#[must_use]
+pub const fn kv_bytes_at_ctx(ctx: u64) -> u64 {
+    ctx.saturating_mul(KV_BYTES_PER_TOKEN)
+        .saturating_add(RECURRENT_BYTES)
+}
+
+/// What a session's recurrent checkpoints may hold in all. A checkpoint is
+/// every GDN block's state and conv window (`Stepper::ckpt_bytes`, about
+/// 32 MiB on the shipped model), so the budget keeps 16 of them there; the
+/// session briefly holds one more before it evicts.
+pub const CKPT_BUDGET_BYTES: usize = 512 << 20;
+/// Most checkpoints a session keeps, however small each is (the toy's are a
+/// few kilobytes).
+const MAX_CKPTS: usize = 16;
+/// Tokens a reply runs between checkpoints. Every prefill chunk already ends
+/// on one; inside a long reply this bounds what a cut replays, which at a
+/// few tokens a second on the CPU is what a truncation costs.
+const CKPT_EVERY: usize = 64;
+
+/// The refusal for `--metal` until the Metal backend is wired.
+pub const METAL_REFUSAL: &str = "NemoChonk runs on the CPU in this build; Metal is not wired yet";
+
+fn nemo_err(e: &qwen4_engine::Error) -> EngineError {
+    EngineError::new(format!("nemochonk: {e}"))
+}
+
+/// The session's checkpoint policy for a stepper whose checkpoint takes
+/// `ckpt_bytes`: as many as [`CKPT_BUDGET_BYTES`] holds, between 2 (the
+/// session's minimum) and [`MAX_CKPTS`], one every [`CKPT_EVERY`] tokens.
+#[must_use]
+pub fn session_config(ctx: usize, ckpt_bytes: usize) -> SessionConfig {
+    SessionConfig {
+        ctx,
+        checkpoint_every: CKPT_EVERY,
+        checkpoints: (CKPT_BUDGET_BYTES / ckpt_bytes.max(1)).clamp(2, MAX_CKPTS),
+    }
+}
+
+/// `(context_length, kv_bytes_per_token)` from the header alone.
+///
+/// # Errors
+/// When the file cannot be read or its header is not a `NemoChonk` one.
+pub fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
+    let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
+    let cfg = Config::from_gguf(&g).map_err(|e| nemo_err(&e))?;
+    Ok((cfg.n_ctx, kv_bytes_per_token_of(&cfg)))
+}
+
+/// Bytes of KV one position takes: per attention block its K and V rows
+/// and its indexer key, all f32 (20,480 on the shipped model).
+fn kv_bytes_per_token_of(cfg: &Config) -> usize {
+    let attn = cfg.mixers.iter().filter(|m| **m == Mixer::Attn).count();
+    attn * (2 * cfg.head_dim + cfg.idx_dim) * 4
+}
+
+/// The opened `NemoChonk` weights and the CPU worker pool every session
+/// shares.
+#[derive(Debug)]
+pub struct NemoModel {
+    model: Arc<Model>,
+    pool: Arc<Pool>,
+    /// Positions a session may hold: the launch's cap, within the header's
+    /// `context_length`.
+    ctx_cap: usize,
+    kv_bytes_per_token: usize,
+}
+
+impl NemoModel {
+    /// Opens the weights at `path` with sessions of at most `cap` tokens
+    /// (`0`: the header's `context_length`).
+    ///
+    /// # Errors
+    /// When the file does not bind as a `NemoChonk` checkpoint.
+    pub fn open(path: &Path, cap: usize) -> Result<Arc<Self>, EngineError> {
+        let model = Arc::new(Model::open(path).map_err(|e| nemo_err(&e))?);
+        let cfg = model.config();
+        let ctx_cap = if cap == 0 {
+            cfg.n_ctx
+        } else {
+            cap.min(cfg.n_ctx).max(1)
+        };
+        let kv_bytes_per_token = kv_bytes_per_token_of(cfg);
+        Ok(Arc::new(Self {
+            model,
+            pool: Arc::new(Pool::new(0)),
+            ctx_cap,
+            kv_bytes_per_token,
+        }))
+    }
+
+    /// Positions a session may hold.
+    #[must_use]
+    pub const fn ctx_cap(&self) -> usize {
+        self.ctx_cap
+    }
+
+    /// An empty session of at most `ctx` tokens (within [`Self::ctx_cap`]),
+    /// its checkpoints sized by [`session_config`].
+    ///
+    /// # Errors
+    /// When the session cannot be set up.
+    pub fn session(model: &Arc<Self>, ctx: usize) -> Result<NemoSession, EngineError> {
+        let ctx = ctx.min(model.ctx_cap).max(1);
+        let stepper = NemoCpuStepper::new(Arc::clone(&model.model), Arc::clone(&model.pool), ctx);
+        let cfg = session_config(ctx, stepper.ckpt_bytes());
+        let session = Session::new(stepper, cfg).map_err(|e| nemo_err(&e))?;
+        Ok(NemoSession {
+            inner: NemoInner::Cpu(Box::new(session)),
+        })
+    }
+}
+
+/// The session behind [`NemoSession`], by backend. Metal joins the CPU
+/// here once it is wired.
+#[derive(Debug)]
+enum NemoInner {
+    Cpu(Box<Session<NemoCpuStepper>>),
+}
+
+/// A live `NemoChonk` session behind [`NativeSession`]: Qwen4's
+/// [`Session`] over the CPU stepper, whose truncation restores a recurrent
+/// checkpoint and replays, bit-identical to a fresh run. No fan-out,
+/// speculation or steering.
+#[derive(Debug)]
+pub struct NemoSession {
+    inner: NemoInner,
+}
+
+macro_rules! nemo_session {
+    ($self:expr, $s:ident => $body:expr) => {
+        match &$self.inner {
+            NemoInner::Cpu($s) => $body,
+        }
+    };
+}
+
+macro_rules! nemo_session_mut {
+    ($self:expr, $s:ident => $body:expr) => {
+        match &mut $self.inner {
+            NemoInner::Cpu($s) => $body,
+        }
+    };
+}
+
+impl NemoSession {
+    /// Tokens the last truncation replayed (0 for a no-op).
+    #[must_use]
+    pub fn last_replay(&self) -> usize {
+        nemo_session!(self, s => s.last_replay())
+    }
+
+    /// Depths of the recurrent checkpoints kept, ascending.
+    #[must_use]
+    pub fn checkpoint_depths(&self) -> Vec<usize> {
+        nemo_session!(self, s => s.checkpoint_depths())
+    }
+
+    /// Bytes one recurrent checkpoint takes.
+    #[must_use]
+    pub fn ckpt_bytes(&self) -> usize {
+        nemo_session!(self, s => s.stepper().ckpt_bytes())
+    }
+
+    /// Most checkpoints the session keeps ([`session_config`]).
+    #[must_use]
+    pub fn checkpoint_budget(&self) -> usize {
+        session_config(self.ctx(), self.ckpt_bytes()).checkpoints
+    }
+}
+
+impl NativeSession for NemoSession {
+    fn tokens(&self) -> &[u32] {
+        nemo_session!(self, s => s.tokens())
+    }
+
+    fn ctx(&self) -> usize {
+        nemo_session!(self, s => s.ctx())
+    }
+
+    fn reusable(&self, n: usize) -> usize {
+        nemo_session!(self, s => s.reusable(n))
+    }
+
+    fn truncate(&mut self, n: usize) -> usize {
+        match nemo_session_mut!(self, s => s.truncate(n)) {
+            Ok(len) => len,
+            Err(e) => {
+                kv_debug(|| format!("nemochonk truncate({n}) failed: {e}"));
+                self.tokens().len()
+            }
+        }
+    }
+
+    fn prefill(
+        &mut self,
+        toks: &[u32],
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        nemo_session_mut!(self, s => s.prefill(toks, interrupt).map_err(|e| nemo_err(&e)))
+    }
+
+    fn step(&mut self, tok: u32) -> Result<Vec<f32>, EngineError> {
+        nemo_session_mut!(self, s => s.step(tok).map_err(|e| nemo_err(&e)))
+    }
+
+    fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
+        nemo_session!(self, s => s.snapshot_kv().map_err(|e| nemo_err(&e)))
+    }
+
+    fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
+        nemo_session_mut!(self, s => s.restore(bytes).map_err(|e| nemo_err(&e)))
+    }
+}
+
+/// `NemoChonk`'s part of [`NativeEngine`]: its vocabulary, control ids,
+/// display name and the template's reasoning effort.
+#[derive(Debug)]
+pub struct NemoFamily {
+    vocab: Vocab,
+    ids: NemoIds,
+    name: String,
+    /// The `[MODEL_SETTINGS]` effort, seeded from the launch's default
+    /// reasoning level (`NativeEngine` reports only a change).
+    effort: Effort,
+}
+
+impl NemoFamily {
+    /// The family's control ids.
+    #[must_use]
+    pub fn ids(&self) -> &NemoIds {
+        &self.ids
+    }
+
+    /// The family's vocabulary.
+    #[must_use]
+    pub fn vocab(&self) -> &Vocab {
+        &self.vocab
+    }
+
+    /// The effort the next rendering writes.
+    #[must_use]
+    pub fn effort(&self) -> Effort {
+        self.effort
+    }
+}
+
+/// `NemoChonk` behind [`engine_api::engine::Engine`]: one model, one live
+/// session, and the token transcript its KV was built from. Open it with
+/// [`open`], which keeps it off Metal.
+pub type NemoEngine = NativeEngine<NemoFamily>;
+
+/// Opens the `NemoChonk` GGUF at `path` with a `ctx`-token window (`<= 0`:
+/// sized from RAM). `NemoChonk` runs on the CPU: `--metal` is refused until
+/// the Metal backend is wired, and with no choice the CPU is used rather
+/// than the shared Metal-first order.
+///
+/// # Errors
+/// `--metal`, `--cuda`, or anything [`NativeEngine::open`] refuses.
+pub fn open(path: &Path, ctx: i32, backend: Option<Backend>) -> Result<NemoEngine, EngineError> {
+    match backend {
+        Some(Backend::Metal) => Err(EngineError::new(METAL_REFUSAL)),
+        Some(Backend::Cuda) => Err(EngineError::new(
+            "NemoChonk has no CUDA kernels; run it with --cpu",
+        )),
+        Some(Backend::Cpu) | None => NemoEngine::open(path, ctx, Some(Backend::Cpu)),
+    }
+}
+
+impl NativeFamily for NemoFamily {
+    type Model = NemoModel;
+    type Session = NemoSession;
+    type Translator = NemoTranslator;
+    const LABEL: &'static str = "nemo";
+    const SUPPORTS_CUDA: bool = false;
+
+    /// Refuses a Metal device, so the shared open's Metal-first default
+    /// cannot run a CPU session labelled Metal: [`open`] asks for the CPU.
+    fn open(
+        path: &Path,
+        device: &Device,
+        cap: usize,
+    ) -> Result<(Arc<Self::Model>, Self), EngineError> {
+        if device.is_metal() {
+            return Err(EngineError::new(METAL_REFUSAL));
+        }
+        let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
+        let vocab = Vocab::from_gguf(&g).map_err(|e| nemo_err(&e))?;
+        let ids = NemoIds::from_gguf(&g, &vocab)?;
+        let name = g
+            .str("general.name")
+            .filter(|n| n.starts_with("NemoChonk"))
+            .unwrap_or(MODEL_NAME)
+            .to_owned();
+        let model = NemoModel::open(path, cap)?;
+        Ok((
+            model,
+            Self {
+                vocab,
+                ids,
+                name,
+                effort: effort_of(ThinkMode::default()),
+            },
+        ))
+    }
+
+    fn probe(path: &Path) -> Result<(usize, usize), EngineError> {
+        probe(path)
+    }
+
+    fn kv_bytes_per_token(model: &Self::Model) -> usize {
+        model.kv_bytes_per_token
+    }
+
+    fn context_length(model: &Self::Model) -> usize {
+        model.ctx_cap()
+    }
+
+    fn session(model: &Arc<Self::Model>, ctx: usize) -> Result<Self::Session, EngineError> {
+        NemoModel::session(model, ctx)
+    }
+
+    /// A cut restores the newest recurrent checkpoint at or below it and
+    /// replays, which gives the same state, bit for bit, as a fresh run.
+    fn truncates_exactly(&self) -> bool {
+        true
+    }
+
+    fn reply_closing(&self, tr: &Self::Translator) -> Vec<u32> {
+        self.ids.reply_closing(tr)
+    }
+
+    fn translator_for(&self, opts: &GenerationOptions) -> Self::Translator {
+        NemoTranslator::resumed(opts.continue_reply && !matches!(opts.think_mode, ThinkMode::Off))
+    }
+
+    fn think_changed(&mut self, mode: ThinkMode) {
+        self.effort = effort_of(mode);
+    }
+
+    fn model_name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn bos(&self) -> Option<u32> {
+        Some(self.ids.bos)
+    }
+
+    fn render(
+        &self,
+        kind: Kind,
+        text: &str,
+        prev: Option<Kind>,
+        _think: bool,
+        trusted_len: usize,
+    ) -> Vec<u32> {
+        render_with(&self.vocab, kind, text, prev, self.effort, trusted_len)
+    }
+
+    /// Nothing: the reply starts right after `[/INST]` or `[/TOOL_RESULTS]`.
+    fn generation_prefix(&self, _last: Option<Kind>, _think: bool) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn closed_think_reply(&self) -> Option<(String, Vec<u32>)> {
+        Some(self.ids.closed_think_reply())
+    }
+
+    fn is_stop(&self, id: u32) -> bool {
+        self.ids.is_stop(id)
+    }
+
+    fn count_tokens(&self, text: &str) -> usize {
+        self.vocab.tokenize_text(text).len()
+    }
+
+    fn translate(&self, tr: &mut Self::Translator, id: u32, utf8: &mut Utf8Stream) -> String {
+        translate(&self.vocab, &self.ids, tr, id, utf8)
+    }
+
+    fn banned_when_nothink(&self) -> Option<u32> {
+        Some(self.ids.banned_when_nothink())
+    }
+
+    fn prefill_chunk(&self, _keys: usize) -> usize {
+        CPU_PREFILL_CHUNK
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,6 +1029,34 @@ mod tests {
             "{prose}{NEMOCHONK_TOOLS_OPEN}{}{NEMOCHONK_TOOLS_CLOSE}{rest}",
             lines.join("\n")
         )
+    }
+
+    #[test]
+    fn checkpoints_stay_within_the_budget() {
+        let real = session_config(4096, 32 << 20);
+        assert_eq!(real.checkpoints, 16);
+        assert_eq!(real.checkpoint_every, 64);
+        assert!(real.checkpoints * (32 << 20) <= CKPT_BUDGET_BYTES);
+        assert_eq!(
+            session_config(4096, 1 << 30).checkpoints,
+            2,
+            "never below two"
+        );
+        assert_eq!(
+            session_config(4096, 4096).checkpoints,
+            16,
+            "never above sixteen"
+        );
+        assert_eq!(session_config(4096, 0).checkpoints, 16);
+    }
+
+    #[test]
+    fn kv_bytes_grow_with_the_window_over_the_recurrent_floor() {
+        assert_eq!(kv_bytes_at_ctx(0), RECURRENT_BYTES);
+        assert_eq!(
+            kv_bytes_at_ctx(1000),
+            1000 * KV_BYTES_PER_TOKEN + RECURRENT_BYTES
+        );
     }
 
     #[test]
