@@ -37,6 +37,15 @@ const SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/qwen4_metal_source.
 /// `FC_MUL_MV`: the function-constant index of `FC_mul_mv_nsg`.
 const FC_MUL_MV: usize = 600;
 
+/// Whether `ctx` runs on a paravirtual GPU (a macOS VM's "Apple Paravirtual
+/// device", as on the CI runners), where Metal results may differ from a real
+/// GPU's: Metal tests report a miss there rather than fail. Mirrors
+/// `inkling-engine`'s `paravirtual_gpu`.
+#[must_use]
+pub fn is_paravirtual(ctx: &Context) -> bool {
+    ctx.device_name().contains("Paravirtual")
+}
+
 /// One function-constant value of a specialised pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fc {

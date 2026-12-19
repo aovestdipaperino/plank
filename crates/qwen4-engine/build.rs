@@ -5,15 +5,17 @@
 //! the kernels vendored in `metal/` (copied unchanged from the ds4 C engine at
 //! `refs/ds4` commit 68ba9aa5, MIT, see `metal/LICENSE`): `prelude.metal`
 //! (ds4's `ds4_gpu_source` string), then every kernel file in the C's order,
-//! each behind the C's `// appended metal/<name>` line. The result is
-//! byte-identical to what the C's `ds4_gpu_full_source` compiled, goes to
+//! each behind the C's `// appended metal/<name>` line, then the non-vendored
+//! `topk.metal` and `nemochonk.metal` the same way. The result goes to
 //! `$OUT_DIR/qwen4_metal_source.metal`, and sets cfg `qwen4_metal_src`.
 
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `required_sources` of the C's `ds4_gpu_full_source`, in order.
+/// `required_sources` of the C's `ds4_gpu_full_source`, in order, then the
+/// files written here and not vendored: `topk.metal` and `nemochonk.metal`
+/// (the `NemoChonk` kernels, every symbol prefixed `nemo_`/`kernel_nemo_`).
 const SOURCES: &[&str] = &[
     "flash_attn.metal",
     "dense.metal",
@@ -23,6 +25,7 @@ const SOURCES: &[&str] = &[
     "glu.metal",
     "qwen4.metal",
     "topk.metal",
+    "nemochonk.metal",
 ];
 
 fn main() {

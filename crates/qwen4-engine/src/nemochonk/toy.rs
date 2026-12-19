@@ -7,25 +7,142 @@
 //! vocabulary [`Vocab::from_gguf`](crate::tokenizer::Vocab::from_gguf) loads,
 //! at a few hundred kilobytes instead of 53 GB.
 //!
-//! Four blocks cover every block kind the trunk has: block 0 is a GDN with a
-//! dense `ReLU²` FFN, block 1 a GDN without an FFN, block 2 MQA attention
-//! (with its lightning indexer) and a latent `MoE`, block 3 a GDN with a
-//! latent `MoE`. The GDN keeps the shipped head shape (`ssm.state_size` 128,
-//! `inner_size` 64 per head), which `from_gguf` requires; every other width
-//! is small. The routed experts are MXFP4, the one type their role accepts;
-//! everything else is F32.
+//! The widths and block layout are a [`ToyShape`]. [`ToyShape::SMALL`], the
+//! default, has four blocks covering every block kind the trunk has: block 0
+//! is a GDN with a dense `ReLU²` FFN, block 1 a GDN without an FFN, block 2
+//! MQA attention (with its lightning indexer) and a latent `MoE`, block 3 a
+//! GDN with a latent `MoE`. The GDN keeps the shipped head shape
+//! (`ssm.state_size` 128, `inner_size` 64 per head), which `from_gguf`
+//! requires; every other width is small. The routed experts are MXFP4, the
+//! one type their role accepts; everything else is F32.
+//!
+//! [`ToyShape::METAL`] ([`ToyDims::metal`]) is the same model at widths the
+//! reused Metal kernels can run: every row a multiple of 32, attention
+//! `head_dim` 256, six blocks, and the projections in `Q8_0` as shipped.
 //!
 //! Values come from a seeded LCG: projections uniform in a small range,
 //! norms near 1, `ssm_a` negative, hyper-connection mixes near the identity,
-//! so a full 64-token context stays finite.
+//! so a full context stays finite.
 
 use std::path::Path;
 
+use super::config::Mixer;
 use crate::error::Result;
 use crate::tokenizer::bpe::byte_chars;
 
+/// What a block's feed-forward half is in a [`ToyShape`] layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToyFfn {
+    None,
+    /// A dense `ReLU²` FFN of [`ToyShape::dense_width`].
+    Dense,
+    /// A latent `MoE` of [`ToyShape::expert_width`].
+    Moe,
+}
+
+/// How the toy stores the projections the shipped file keeps as `Q8_0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseInit {
+    /// F32, uniform in `±0.25` (the embedding and the output head in `±1`).
+    F32,
+    /// `Q8_0`, uniform in `±1/sqrt(fan_in)` (the embedding in `±1`), as the
+    /// shipped file's projections, so the Metal backend's `Q8_0` paths run.
+    /// The router (`ffn_gate_inp`) and `indexer.proj` stay F32 either way.
+    Q8_0,
+}
+
+/// The toy's widths and block layout. The GDN head shape (`GDN_DK`,
+/// `GDN_DV`), the convolution, the Householder count and the stream count are
+/// fixed by `from_gguf` and live on [`ToyDims`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToyShape {
+    pub n_embd: usize,
+    /// `vocab_size`: the control tokens, one token per byte, then padding
+    /// control tokens up to this count.
+    pub n_vocab: usize,
+    pub gdn_heads: usize,
+    pub n_head: usize,
+    pub head_dim: usize,
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    /// `moe_latent_size`; a multiple of 32 for the MXFP4 experts.
+    pub latent: usize,
+    /// `expert_feed_forward_length`; a multiple of 32 for the MXFP4 experts.
+    pub expert_width: usize,
+    /// `feed_forward_length` of a dense block.
+    pub dense_width: usize,
+    /// One `(mixer, ffn)` per block, in order.
+    pub blocks: &'static [(Mixer, ToyFfn)],
+    pub dense: DenseInit,
+}
+
+impl ToyShape {
+    /// The Plan 2 toy: a few hundred kilobytes, four blocks (GDN + dense, GDN
+    /// alone, attention + `MoE`, GDN + `MoE`), F32 projections.
+    pub const SMALL: Self = Self {
+        n_embd: 16,
+        n_vocab: ToyDims::N_CONTROL + 256,
+        gdn_heads: 2,
+        n_head: 2,
+        head_dim: 8,
+        idx_heads: 2,
+        idx_dim: 4,
+        n_expert: 4,
+        n_expert_used: 2,
+        latent: 32,
+        expert_width: 32,
+        dense_width: 16,
+        blocks: &[
+            (Mixer::Gdn, ToyFfn::Dense),
+            (Mixer::Gdn, ToyFfn::None),
+            (Mixer::Attn, ToyFfn::Moe),
+            (Mixer::Gdn, ToyFfn::Moe),
+        ],
+        dense: DenseInit::F32,
+    };
+
+    /// A toy the reused Metal kernels can run: every row width a multiple of
+    /// 32 (`n_embd` 256, attention `head_dim` 256 as the `attn_mm`
+    /// instantiations fix it, indexer `key_length` 128 as shipped), `Q8_0`
+    /// projections as shipped, a vocabulary padded to 320, 16 experts with 4
+    /// used, and six blocks: GDN with each FFN kind (dense, none, `MoE`), and
+    /// two non-adjacent attention blocks with a `MoE`, as every shipped
+    /// attention block has.
+    pub const METAL: Self = Self {
+        n_embd: 256,
+        n_vocab: 320,
+        gdn_heads: 2,
+        n_head: 2,
+        head_dim: 256,
+        idx_heads: 4,
+        idx_dim: 128,
+        n_expert: 16,
+        n_expert_used: 4,
+        latent: 64,
+        expert_width: 128,
+        dense_width: 512,
+        blocks: &[
+            (Mixer::Gdn, ToyFfn::Dense),
+            (Mixer::Gdn, ToyFfn::None),
+            (Mixer::Attn, ToyFfn::Moe),
+            (Mixer::Gdn, ToyFfn::Moe),
+            (Mixer::Attn, ToyFfn::Moe),
+            (Mixer::Gdn, ToyFfn::Dense),
+        ],
+        dense: DenseInit::Q8_0,
+    };
+
+    /// `block_count`.
+    #[must_use]
+    pub const fn n_layer(&self) -> usize {
+        self.blocks.len()
+    }
+}
+
 /// The toy's variable header values. The fixed widths are the associated
-/// constants.
+/// constants; the rest is [`ToyShape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ToyDims {
     /// `attention.indexer.top_k`: the attention block attends over every
@@ -36,6 +153,8 @@ pub struct ToyDims {
     /// The LCG seed every weight derives from; the header values above do
     /// not change the weights.
     pub seed: u64,
+    /// The widths and block layout; [`ToyShape::SMALL`] by default.
+    pub shape: ToyShape,
 }
 
 impl Default for ToyDims {
@@ -44,39 +163,50 @@ impl Default for ToyDims {
             idx_top_k: 4,
             n_ctx: 64,
             seed: 0x6e65_6d6f_6368_6f6e,
+            shape: ToyShape::SMALL,
         }
     }
 }
 
 impl ToyDims {
-    pub const N_EMBD: usize = 16;
-    pub const N_LAYER: usize = 4;
+    /// [`ToyShape::METAL`] with a 256-token context and an indexer `top_k`
+    /// of 16, so the indexer restricts attention from position 16.
+    #[must_use]
+    pub fn metal() -> Self {
+        Self {
+            idx_top_k: 16,
+            n_ctx: 256,
+            shape: ToyShape::METAL,
+            ..Self::default()
+        }
+    }
+
+    /// [`ToyShape::SMALL`]'s `n_embd`.
+    pub const N_EMBD: usize = ToyShape::SMALL.n_embd;
+    /// [`ToyShape::SMALL`]'s block count.
+    pub const N_LAYER: usize = ToyShape::SMALL.n_layer();
     /// Control tokens at ids `0..N_CONTROL`, named as the shipped model's.
     pub const N_CONTROL: usize = 38;
-    /// The control tokens, then one token per byte (id `N_CONTROL + byte`).
-    pub const N_VOCAB: usize = Self::N_CONTROL + 256;
+    /// [`ToyShape::SMALL`]'s vocabulary: the control tokens, then one token
+    /// per byte (id `N_CONTROL + byte`, in every shape).
+    pub const N_VOCAB: usize = ToyShape::SMALL.n_vocab;
     pub const BOS: u32 = 1;
     pub const EOS: u32 = 2;
     pub const N_STREAM: usize = 3;
-    pub const GDN_HEADS: usize = 2;
     /// `ssm.state_size`, fixed at 128 by `from_gguf`.
     pub const GDN_DK: usize = 128;
     /// `ssm.inner_size / group_count`, fixed at 64 by `from_gguf`.
     pub const GDN_DV: usize = 64;
     pub const GDN_CONV: usize = 4;
     pub const HOUSEHOLDER: usize = 3;
-    pub const N_HEAD: usize = 2;
-    pub const HEAD_DIM: usize = 8;
-    pub const IDX_HEADS: usize = 2;
-    pub const IDX_DIM: usize = 4;
-    pub const N_EXPERT: usize = 4;
-    pub const N_EXPERT_USED: usize = 2;
-    /// `moe_latent_size`; a multiple of 32 for the MXFP4 experts.
-    pub const LATENT: usize = 32;
-    /// `expert_feed_forward_length`; a multiple of 32 for the MXFP4 experts.
-    pub const EXPERT_WIDTH: usize = 32;
-    /// `feed_forward_length` of the dense block.
-    pub const DENSE_WIDTH: usize = 16;
+    /// [`ToyShape::SMALL`]'s `head_dim`.
+    pub const HEAD_DIM: usize = ToyShape::SMALL.head_dim;
+    /// [`ToyShape::SMALL`]'s `idx_dim`.
+    pub const IDX_DIM: usize = ToyShape::SMALL.idx_dim;
+    /// [`ToyShape::SMALL`]'s `expert_width`.
+    pub const EXPERT_WIDTH: usize = ToyShape::SMALL.expert_width;
+    /// [`ToyShape::SMALL`]'s `dense_width`.
+    pub const DENSE_WIDTH: usize = ToyShape::SMALL.dense_width;
 }
 
 /// Writes the default toy to `path`.
@@ -101,8 +231,8 @@ pub fn write_with(path: &Path, dims: &ToyDims) -> Result<()> {
 pub fn bytes(dims: &ToyDims) -> Vec<u8> {
     let mut w = Writer::default();
     header(&mut w, dims);
-    tokenizer(&mut w);
-    tensors(&mut w, &mut Lcg(dims.seed));
+    tokenizer(&mut w, dims.shape.n_vocab);
+    tensors(&mut w, &mut Lcg(dims.seed), &dims.shape);
     w.finish()
 }
 
@@ -115,6 +245,7 @@ const T_STRING: u32 = 8;
 const T_ARRAY: u32 = 9;
 /// ggml tensor types.
 const GGML_F32: u32 = 0;
+const GGML_Q8_0: u32 = 8;
 const GGML_MXFP4: u32 = 39;
 const ALIGN: usize = 32;
 
@@ -254,39 +385,56 @@ fn u32_of(v: usize) -> u32 {
 
 fn header(w: &mut Writer, dims: &ToyDims) {
     type D = ToyDims;
+    let sh = &dims.shape;
     w.string("general.architecture", super::ARCH);
     w.string("general.name", "NemoChonk toy");
     w.u32("general.alignment", u32_of(ALIGN));
     let k = |s: &str| arch_key(s);
-    w.u32(&k("block_count"), u32_of(D::N_LAYER));
-    w.u32(&k("embedding_length"), u32_of(D::N_EMBD));
-    w.u32(&k("vocab_size"), u32_of(D::N_VOCAB));
+    w.u32(&k("block_count"), u32_of(sh.n_layer()));
+    w.u32(&k("embedding_length"), u32_of(sh.n_embd));
+    w.u32(&k("vocab_size"), u32_of(sh.n_vocab));
     w.u32(&k("context_length"), dims.n_ctx);
-    w.u32(&k("attention.head_count"), u32_of(D::N_HEAD));
-    w.i32s(&k("attention.head_count_kv"), &[0, 0, 1, 0]);
-    w.u32(&k("attention.key_length"), u32_of(D::HEAD_DIM));
-    w.u32(&k("attention.value_length"), u32_of(D::HEAD_DIM));
+    w.u32(&k("attention.head_count"), u32_of(sh.n_head));
+    let kv: Vec<i32> = sh
+        .blocks
+        .iter()
+        .map(|(m, _)| i32::from(*m == Mixer::Attn))
+        .collect();
+    w.i32s(&k("attention.head_count_kv"), &kv);
+    w.u32(&k("attention.key_length"), u32_of(sh.head_dim));
+    w.u32(&k("attention.value_length"), u32_of(sh.head_dim));
     w.f32(&k("attention.layer_norm_rms_epsilon"), 1e-5);
     w.f32(&k("attention.layer_norm_epsilon"), 1e-6);
-    w.u32(&k("attention.indexer.head_count"), u32_of(D::IDX_HEADS));
-    w.u32(&k("attention.indexer.key_length"), u32_of(D::IDX_DIM));
+    w.u32(&k("attention.indexer.head_count"), u32_of(sh.idx_heads));
+    w.u32(&k("attention.indexer.key_length"), u32_of(sh.idx_dim));
     w.u32(&k("attention.indexer.top_k"), dims.idx_top_k);
-    w.u32(&k("ssm.group_count"), u32_of(D::GDN_HEADS));
-    w.u32(&k("ssm.time_step_rank"), u32_of(D::GDN_HEADS));
+    w.u32(&k("ssm.group_count"), u32_of(sh.gdn_heads));
+    w.u32(&k("ssm.time_step_rank"), u32_of(sh.gdn_heads));
     w.u32(&k("ssm.state_size"), u32_of(D::GDN_DK));
-    w.u32(&k("ssm.inner_size"), u32_of(D::GDN_DV * D::GDN_HEADS));
+    w.u32(&k("ssm.inner_size"), u32_of(D::GDN_DV * sh.gdn_heads));
     w.u32(&k("ssm.conv_kernel"), u32_of(D::GDN_CONV));
-    w.u32(&k("expert_count"), u32_of(D::N_EXPERT));
-    w.u32(&k("expert_used_count"), u32_of(D::N_EXPERT_USED));
+    w.u32(&k("expert_count"), u32_of(sh.n_expert));
+    w.u32(&k("expert_used_count"), u32_of(sh.n_expert_used));
     w.u32(&k("expert_shared_count"), 1);
     w.f32(&k("expert_weights_scale"), 3.16);
     w.bool(&k("expert_weights_norm"), true);
     w.u32(&k("expert_gating_func"), 2);
     w.string(&k("router_bias_space"), "score");
-    w.u32(&k("moe_latent_size"), u32_of(D::LATENT));
-    let (dw, ew) = (u32_of(D::DENSE_WIDTH), u32_of(D::EXPERT_WIDTH));
-    w.u32s(&k("feed_forward_length"), &[dw, 0, 0, 0]);
-    w.u32s(&k("expert_feed_forward_length"), &[0, 0, ew, ew]);
+    w.u32(&k("moe_latent_size"), u32_of(sh.latent));
+    let width = |want: ToyFfn, v: usize| -> Vec<u32> {
+        sh.blocks
+            .iter()
+            .map(|(_, f)| if *f == want { u32_of(v) } else { 0 })
+            .collect()
+    };
+    w.u32s(
+        &k("feed_forward_length"),
+        &width(ToyFfn::Dense, sh.dense_width),
+    );
+    w.u32s(
+        &k("expert_feed_forward_length"),
+        &width(ToyFfn::Moe, sh.expert_width),
+    );
     w.u32(&k("hyper_connection.count"), u32_of(D::N_STREAM));
 }
 
@@ -318,7 +466,7 @@ const CONTROL: [(usize, &str); 19] = [
 const TOKEN_NORMAL: i32 = 1;
 const TOKEN_CONTROL: i32 = 3;
 
-fn tokenizer(w: &mut Writer) {
+fn tokenizer(w: &mut Writer, n_vocab: usize) {
     let mut tokens: Vec<Vec<u8>> = (0..ToyDims::N_CONTROL)
         .map(|id| {
             CONTROL
@@ -332,6 +480,10 @@ fn tokenizer(w: &mut Writer) {
     for c in byte_chars() {
         tokens.push(c.to_string().into_bytes());
         types.push(TOKEN_NORMAL);
+    }
+    for id in tokens.len()..n_vocab {
+        tokens.push(format!("<SPECIAL_{id}>").into_bytes());
+        types.push(TOKEN_CONTROL);
     }
     w.string("tokenizer.ggml.model", "gpt2");
     w.string("tokenizer.ggml.pre", "tekken-num3");
@@ -350,6 +502,7 @@ fn tokenizer(w: &mut Writer) {
 struct Gen<'a> {
     w: &'a mut Writer,
     rng: &'a mut Lcg,
+    shape: &'a ToyShape,
 }
 
 impl Gen<'_> {
@@ -360,8 +513,40 @@ impl Gen<'_> {
         self.w.tensor(name, dims, GGML_F32, &bytes);
     }
 
-    /// A projection or matrix: uniform in `±0.25`.
+    /// A `Q8_0` tensor uniform in about `±scale`: per 34-byte block of 32
+    /// values, the f16 scale `scale / 127` and 32 seeded codes in `-127..=127`.
+    fn q8_0(&mut self, name: &str, dims: &[usize], scale: f32) {
+        assert_eq!(dims[0] % 32, 0, "{name}: Q8_0 rows are whole blocks");
+        let blocks = dims.iter().product::<usize>() / 32;
+        let d = crate::quant::f16::from_f32(scale / 127.0).to_le_bytes();
+        let mut bytes = Vec::with_capacity(blocks * 34);
+        for _ in 0..blocks {
+            bytes.extend_from_slice(&d);
+            bytes.extend((0..32).map(|_| {
+                let q = i8::from_le_bytes([self.rng.byte()]).max(-127);
+                q.to_le_bytes()[0]
+            }));
+        }
+        self.w.tensor(name, dims, GGML_Q8_0, &bytes);
+    }
+
+    /// A projection or matrix the shipped file keeps as `Q8_0`: see
+    /// [`DenseInit`]. `f32_scale` is the F32 range.
+    fn dense(&mut self, name: &str, dims: &[usize], f32_scale: f32, q8_scale: f32) {
+        match self.shape.dense {
+            DenseInit::F32 => self.f32(name, dims, |r| r.uniform(f32_scale)),
+            DenseInit::Q8_0 => self.q8_0(name, dims, q8_scale),
+        }
+    }
+
+    /// A projection: [`Self::dense`] in `±0.25` (F32) or `±1/sqrt(fan_in)`.
     fn proj(&mut self, name: &str, dims: &[usize]) {
+        let fan_in = 1.0 / f32::from(u16::try_from(dims[0]).expect("toy width fits u16")).sqrt();
+        self.dense(name, dims, 0.25, fan_in);
+    }
+
+    /// An F32 projection in `±0.25`, whatever [`DenseInit`] says.
+    fn proj_f32(&mut self, name: &str, dims: &[usize]) {
         self.f32(name, dims, |r| r.uniform(0.25));
     }
 
@@ -392,7 +577,7 @@ impl Gen<'_> {
         self.f32(&format!("blk.{il}.{read}.weight"), &[3], |r| {
             1.0 / 3.0 + r.uniform(0.05)
         });
-        self.norm(&format!("blk.{il}.{norm}.weight"), &[ToyDims::N_EMBD]);
+        self.norm(&format!("blk.{il}.{norm}.weight"), &[self.shape.n_embd]);
     }
 
     /// `hc_*_mix` (about the identity) and `hc_*_write` (about 0.5).
@@ -411,7 +596,7 @@ impl Gen<'_> {
 
     fn gdn(&mut self, il: usize) {
         type D = ToyDims;
-        let (e, h) = (D::N_EMBD, D::GDN_HEADS);
+        let (e, h) = (self.shape.n_embd, self.shape.gdn_heads);
         let (dk, dv) = (D::GDN_DK * h, D::GDN_DV * h);
         let r = D::HOUSEHOLDER;
         let t = |n: &str| format!("blk.{il}.{n}");
@@ -433,29 +618,29 @@ impl Gen<'_> {
     }
 
     fn attn(&mut self, il: usize) {
-        type D = ToyDims;
-        let (e, hd) = (D::N_EMBD, D::HEAD_DIM);
-        let (ih, id) = (D::IDX_HEADS, D::IDX_DIM);
+        let sh = *self.shape;
+        let (e, hd) = (sh.n_embd, sh.head_dim);
+        let (ih, id) = (sh.idx_heads, sh.idx_dim);
         let t = |n: &str| format!("blk.{il}.{n}");
-        self.proj(&t("attn_q.weight"), &[e, hd * D::N_HEAD]);
+        self.proj(&t("attn_q.weight"), &[e, hd * sh.n_head]);
         self.proj(&t("attn_k.weight"), &[e, hd]);
         self.proj(&t("attn_v.weight"), &[e, hd]);
-        self.proj(&t("attn_output.weight"), &[hd * D::N_HEAD, e]);
+        self.proj(&t("attn_output.weight"), &[hd * sh.n_head, e]);
         self.proj(&t("indexer.attn_k.weight"), &[e, id]);
         self.norm(&t("indexer.k_norm.weight"), &[id]);
         self.bias(&t("indexer.k_norm.bias"), &[id]);
         self.norm(&t("indexer.q_norm.weight"), &[e]);
         self.bias(&t("indexer.q_norm.bias"), &[e]);
         self.proj(&t("indexer.attn_q_b.weight"), &[e, id * ih]);
-        self.proj(&t("indexer.proj.weight"), &[e, ih]);
+        self.proj_f32(&t("indexer.proj.weight"), &[e, ih]);
     }
 
     fn moe(&mut self, il: usize) {
-        type D = ToyDims;
-        let (e, lat, n, w) = (D::N_EMBD, D::LATENT, D::N_EXPERT, D::EXPERT_WIDTH);
+        let sh = *self.shape;
+        let (e, lat, n, w) = (sh.n_embd, sh.latent, sh.n_expert, sh.expert_width);
         let t = |s: &str| format!("blk.{il}.{s}");
         self.hc_read(il, "hc_moe_read", "ffn_pre_exp_norm");
-        self.proj(&t("ffn_gate_inp.weight"), &[e, n]);
+        self.proj_f32(&t("ffn_gate_inp.weight"), &[e, n]);
         self.bias(&t("exp_probs_b.bias"), &[n]);
         self.proj(&t("ffn_latent_down.weight"), &[e, lat]);
         self.proj(&t("ffn_latent_up.weight"), &[lat, e]);
@@ -467,35 +652,37 @@ impl Gen<'_> {
     }
 }
 
-fn tensors(writer: &mut Writer, rng: &mut Lcg) {
-    type D = ToyDims;
-    let mut g = Gen { w: writer, rng };
-    let (e, v) = (D::N_EMBD, D::N_VOCAB);
-    g.f32("token_embd.weight", &[e, v], |r| r.uniform(1.0));
-    for il in 0..D::N_LAYER {
+fn tensors(writer: &mut Writer, rng: &mut Lcg, shape: &ToyShape) {
+    let mut g = Gen {
+        w: writer,
+        rng,
+        shape,
+    };
+    let (e, v) = (shape.n_embd, shape.n_vocab);
+    g.dense("token_embd.weight", &[e, v], 1.0, 1.0);
+    for (il, &(mixer, ffn)) in shape.blocks.iter().enumerate() {
         g.hc_read(il, "hc_attn_read", "attn_norm");
         g.hc_write(il, "hc_attn_mix", "hc_attn_write");
-        if il == 2 {
-            g.attn(il);
-        } else {
-            g.gdn(il);
+        match mixer {
+            Mixer::Attn => g.attn(il),
+            Mixer::Gdn => g.gdn(il),
         }
-        if il != 1 {
+        if ffn != ToyFfn::None {
             g.hc_read(il, "hc_ffn_read", "ffn_norm");
             g.hc_write(il, "hc_ffn_mix", "hc_ffn_write");
         }
-        match il {
-            0 => {
-                let d = D::DENSE_WIDTH;
-                g.proj("blk.0.ffn_up.weight", &[e, d]);
-                g.proj("blk.0.ffn_down.weight", &[d, e]);
+        match ffn {
+            ToyFfn::Dense => {
+                let d = shape.dense_width;
+                g.proj(&format!("blk.{il}.ffn_up.weight"), &[e, d]);
+                g.proj(&format!("blk.{il}.ffn_down.weight"), &[d, e]);
             }
-            2 | 3 => g.moe(il),
-            _ => {}
+            ToyFfn::Moe => g.moe(il),
+            ToyFfn::None => {}
         }
     }
     g.norm("output_norm.weight", &[e]);
-    g.f32("hc_head_read.weight", &[D::N_STREAM], |r| {
+    g.f32("hc_head_read.weight", &[ToyDims::N_STREAM], |r| {
         1.0 / 3.0 + r.uniform(0.05)
     });
     g.proj("output.weight", &[e, v]);
@@ -545,6 +732,8 @@ mod tests {
             })
             .collect()
     }
+
+    const PINNED_FNV: u64 = 0x33cf_0470_d4b5_f605;
 
     const TOKENS: [u32; 10] = [1, 3, 40, 77, 120, 200, 4, 293, 55, 9];
 
@@ -637,6 +826,82 @@ mod tests {
         assert_eq!(back, text.as_bytes());
         let chat = v.tokenize_rendered_chat("[INST]hi[/INST]");
         assert_eq!(chat, [3, 38 + 104, 38 + 105, 4]);
+    }
+
+    /// FNV-1a over `bytes`.
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// The SMALL toy is the Plan 2 file byte for byte: its length and hash
+    /// were taken before `ToyShape` existed.
+    #[test]
+    fn the_small_toy_bytes_are_pinned() {
+        let b = bytes(&ToyDims::default());
+        assert_eq!((b.len(), fnv1a(&b)), (474_112, PINNED_FNV));
+    }
+
+    #[test]
+    fn the_metal_toy_opens_and_a_full_context_stays_finite() {
+        let dims = ToyDims::metal();
+        let toy = TempToy::new("metal", &dims);
+        let m = Model::open(&toy.0).expect("open metal toy");
+        let c = m.config();
+        let sh = ToyShape::METAL;
+        assert_eq!(
+            c.mixers,
+            [
+                Mixer::Gdn,
+                Mixer::Gdn,
+                Mixer::Attn,
+                Mixer::Gdn,
+                Mixer::Attn,
+                Mixer::Gdn
+            ]
+        );
+        assert_eq!(
+            c.ffns,
+            [
+                Ffn::Dense(sh.dense_width),
+                Ffn::None,
+                Ffn::Moe(sh.expert_width),
+                Ffn::Moe(sh.expert_width),
+                Ffn::Moe(sh.expert_width),
+                Ffn::Dense(sh.dense_width)
+            ]
+        );
+        assert_eq!(
+            (c.n_embd, c.head_dim, c.idx_dim, c.idx_heads, c.latent),
+            (256, 256, 128, 4, 64)
+        );
+        assert_eq!(
+            (c.gdn_dk, c.gdn_dv, c.n_expert, c.n_expert_used),
+            (128, 64, 16, 4)
+        );
+        assert_eq!((c.n_vocab, c.n_ctx, c.idx_top_k), (320, 256, 16));
+        let FfnW::Moe(moe) = &m.layer(4).ffn else {
+            panic!("block 4 is MoE")
+        };
+        assert_eq!(moe.up_exps.ty, WType::Mxfp4);
+        let tokens: Vec<u32> = (0..256u32).map(|i| (i * 37 + 5) % 320).collect();
+        let logits = run(&toy.0, &tokens);
+        for (i, l) in logits.iter().enumerate() {
+            assert_eq!(l.len(), 320, "token {i}");
+            assert!(
+                l.iter().all(|v| v.is_finite() && v.abs() < 1e3),
+                "token {i}: {l:?}"
+            );
+            assert!(l.iter().any(|&v| v != 0.0), "token {i} all zero");
+        }
+        let g = Gguf::open(&toy.0).expect("header");
+        let v = Vocab::from_gguf(&g).expect("vocab");
+        let ids = v.tokenize_text("ok");
+        assert_eq!(
+            ids,
+            [38 + u32::from(b'o'), 38 + u32::from(b'k')].map(|x| i32::try_from(x).unwrap())
+        );
     }
 
     #[test]
