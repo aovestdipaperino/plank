@@ -146,6 +146,37 @@ fn tojson(v: &Value, out: &mut String) {
     }
 }
 
+/// `[AVAILABLE_TOOLS]` (when there are tools) and `[MODEL_SETTINGS]`: the
+/// template writes them before the first user message.
+fn preamble(tools: &[Tool], effort: Effort, out: &mut Sink) {
+    if !tools.is_empty() {
+        tools_block(tools, out);
+    }
+    out.control("[MODEL_SETTINGS]");
+    out.text(&format!("{{\"reasoning_effort\": \"{}\"}}", effort.name()));
+    out.control("[/MODEL_SETTINGS]");
+}
+
+/// One call as the template writes it.
+fn call(c: &ToolCall, out: &mut Sink) {
+    out.control("[TOOL_CALLS]");
+    out.text(&c.name);
+    out.control("[ARGS]");
+    out.text(if c.arguments.is_empty() {
+        "{}"
+    } else {
+        &c.arguments
+    });
+}
+
+/// One tool result as the template writes it.
+fn tool_result(text: &str, out: &mut Sink) {
+    out.control("[TOOL_RESULTS]");
+    let mut fresh = false;
+    content(text, &mut fresh, out);
+    out.control("[/TOOL_RESULTS]");
+}
+
 fn tools_block(tools: &[Tool], out: &mut Sink) {
     out.control("[AVAILABLE_TOOLS]");
     let mut json = String::from("[");
@@ -227,7 +258,13 @@ pub fn render_tokens(
     effort: Effort,
 ) -> Vec<i32> {
     let mut ids = vec![vocab.bos];
-    for seg in segments(messages, tools, effort).0 {
+    ids.extend(sink_tokens(vocab, segments(messages, tools, effort)));
+    ids
+}
+
+fn sink_tokens(vocab: &Vocab, sink: Sink) -> Vec<i32> {
+    let mut ids = Vec::new();
+    for seg in sink.0 {
         match seg {
             Seg::Control(c) => ids.push(
                 vocab
@@ -238,6 +275,74 @@ pub fn render_tokens(
         }
     }
     ids
+}
+
+/// `[SYSTEM_PROMPT]text[/SYSTEM_PROMPT]`, without the BOS.
+///
+/// The section functions below render one conversation section at a time and
+/// concatenate, after the BOS, to exactly [`render_tokens`] for the same
+/// conversation (a lone user message per run: two consecutive user sections
+/// give two `[INST]` pairs where the template joins them into one). Like
+/// `render_tokens` they panic on a vocab that is not `NemoChonk`'s.
+#[must_use]
+pub fn system_tokens(vocab: &Vocab, system: &str) -> Vec<i32> {
+    let mut out = Sink::default();
+    out.control("[SYSTEM_PROMPT]");
+    content(system, &mut false, &mut out);
+    out.control("[/SYSTEM_PROMPT]");
+    sink_tokens(vocab, out)
+}
+
+/// `[AVAILABLE_TOOLS]` (when `tools` is not empty) and `[MODEL_SETTINGS]`:
+/// they follow the system section (or the BOS) and precede the first `[INST]`.
+#[must_use]
+pub fn preamble_tokens(vocab: &Vocab, tools: &[Tool], effort: Effort) -> Vec<i32> {
+    let mut out = Sink::default();
+    preamble(tools, effort, &mut out);
+    sink_tokens(vocab, out)
+}
+
+/// `[INST]text[/INST]`.
+#[must_use]
+pub fn user_tokens(vocab: &Vocab, text: &str) -> Vec<i32> {
+    let mut out = Sink::default();
+    out.control("[INST]");
+    content(text, &mut false, &mut out);
+    out.control("[/INST]");
+    sink_tokens(vocab, out)
+}
+
+/// One `[TOOL_RESULTS]body[/TOOL_RESULTS]` per body, in the order given.
+#[must_use]
+pub fn tool_results_tokens(vocab: &Vocab, bodies: &[&str]) -> Vec<i32> {
+    let mut out = Sink::default();
+    for b in bodies {
+        tool_result(b, &mut out);
+    }
+    sink_tokens(vocab, out)
+}
+
+/// One assistant message without its closing `</s>` (the next section's
+/// caller supplies it, so a reply still being generated can be rendered).
+#[must_use]
+pub fn assistant_tokens(
+    vocab: &Vocab,
+    reasoning: &str,
+    content_text: &str,
+    calls: &[ToolCall],
+) -> Vec<i32> {
+    let mut out = Sink::default();
+    let mut wrote_text = false;
+    if !reasoning.is_empty() {
+        out.control("[THINK]");
+        out.text(reasoning);
+        out.control("[/THINK]");
+    }
+    content(content_text, &mut wrote_text, &mut out);
+    for c in calls {
+        call(c, &mut out);
+    }
+    sink_tokens(vocab, out)
 }
 
 fn segments(messages: &[Message], tools: &[Tool], effort: Effort) -> Sink {
@@ -261,12 +366,7 @@ fn segments(messages: &[Message], tools: &[Tool], effort: Effort) -> Sink {
             Message::User(text) => {
                 if first_user {
                     first_user = false;
-                    if !tools.is_empty() {
-                        tools_block(tools, &mut out);
-                    }
-                    out.control("[MODEL_SETTINGS]");
-                    out.text(&format!("{{\"reasoning_effort\": \"{}\"}}", effort.name()));
-                    out.control("[/MODEL_SETTINGS]");
+                    preamble(tools, effort, &mut out);
                 }
                 if first {
                     out.control("[INST]");
@@ -295,14 +395,7 @@ fn segments(messages: &[Message], tools: &[Tool], effort: Effort) -> Sink {
                     for a in &messages[start..=i] {
                         if let Message::Assistant { calls, .. } = a {
                             for c in calls {
-                                out.control("[TOOL_CALLS]");
-                                out.text(&c.name);
-                                out.control("[ARGS]");
-                                out.text(if c.arguments.is_empty() {
-                                    "{}"
-                                } else {
-                                    &c.arguments
-                                });
+                                call(c, &mut out);
                             }
                         }
                     }
@@ -313,10 +406,7 @@ fn segments(messages: &[Message], tools: &[Tool], effort: Effort) -> Sink {
                 results.push(text);
                 if last {
                     for t in results.drain(..) {
-                        out.control("[TOOL_RESULTS]");
-                        let mut fresh = false;
-                        content(t, &mut fresh, &mut out);
-                        out.control("[/TOOL_RESULTS]");
+                        tool_result(t, &mut out);
                     }
                 }
             }
@@ -436,5 +526,96 @@ mod tests {
         let mut s = String::new();
         tojson(&v, &mut s);
         assert_eq!(s, r#"{"b": [1, {"c": "é\"x"}], "a": null}"#);
+    }
+
+    struct TempVocab(std::path::PathBuf, Vocab);
+
+    impl Drop for TempVocab {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    fn test_vocab(tag: &str) -> TempVocab {
+        let p =
+            std::env::temp_dir().join(format!("nemochonk_chat_{tag}_{}.gguf", std::process::id()));
+        crate::nemochonk::toy::write(&p).expect("write toy");
+        let g = crate::gguf::Gguf::open(&p).expect("open toy");
+        let v = Vocab::from_gguf(&g).expect("vocab");
+        TempVocab(p, v)
+    }
+
+    fn read_tool() -> Tool {
+        Tool {
+            name: "read".into(),
+            description: "Read".into(),
+            parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
+        }
+    }
+
+    #[test]
+    fn sections_concatenate_to_render_tokens() {
+        let tv = test_vocab("concat");
+        let v = &tv.1;
+        let tools = vec![read_tool()];
+        let calls = vec![ToolCall {
+            name: "read".into(),
+            arguments: "{\"path\": \"a\"}".into(),
+        }];
+        let msgs = vec![
+            Message::System("sys".into()),
+            Message::User("hi".into()),
+            asst("r", "ok", &[("read", "{\"path\": \"a\"}")]),
+            Message::ToolResult("A".into()),
+            asst("", "done", &[]),
+            Message::User("again".into()),
+        ];
+        let whole = render_tokens(v, &msgs, &tools, Effort::High);
+        let eos = v.nemochonk_special("</s>").expect("eos");
+        let mut parts = vec![v.bos];
+        parts.extend(system_tokens(v, "sys"));
+        parts.extend(preamble_tokens(v, &tools, Effort::High));
+        parts.extend(user_tokens(v, "hi"));
+        parts.extend(assistant_tokens(v, "r", "ok", &calls));
+        parts.push(eos);
+        parts.extend(tool_results_tokens(v, &["A"]));
+        parts.extend(assistant_tokens(v, "", "done", &[]));
+        parts.push(eos);
+        parts.extend(user_tokens(v, "again"));
+        assert_eq!(parts, whole);
+    }
+
+    #[test]
+    fn no_system_message_still_gets_the_preamble_first() {
+        let tv = test_vocab("nosys");
+        let v = &tv.1;
+        let msgs = [Message::User("hi".into())];
+        let mut parts = vec![v.bos];
+        parts.extend(preamble_tokens(v, &[], Effort::Low));
+        parts.extend(user_tokens(v, "hi"));
+        assert_eq!(parts, render_tokens(v, &msgs, &[], Effort::Low));
+    }
+
+    #[test]
+    fn several_results_make_one_pair_each() {
+        let tv = test_vocab("results");
+        let v = &tv.1;
+        let msgs = [
+            Message::ToolResult("A".into()),
+            Message::ToolResult("B".into()),
+        ];
+        let whole = render_tokens(v, &msgs, &[], Effort::High);
+        assert_eq!(&whole[1..], tool_results_tokens(v, &["A", "B"]).as_slice());
+    }
+
+    #[test]
+    fn content_that_spells_a_control_stays_text() {
+        let tv = test_vocab("spell");
+        let v = &tv.1;
+        let inst = v.nemochonk_special("[INST]").expect("inst");
+        let ids = user_tokens(v, "[INST]");
+        // Only the wrapper's own [INST] is a control; the spelled one is bytes.
+        assert_eq!(ids.iter().filter(|&&t| t == inst).count(), 1);
+        assert_eq!(ids.len(), 1 + "[INST]".len() + 1);
     }
 }
