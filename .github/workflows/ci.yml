@@ -138,6 +138,31 @@ jobs:
             --features use_obscura,builtin_editor,docparse,images,plugins,gemma,flint \
             -- nativeengine:: gemmaengine:: flintengine:: inkling
 
+      # `nemochonk` is a default feature too. This step builds the shipped set
+      # minus NemoChonk, where a NemoChonk model must be refused by name
+      # instead of reaching a family that is not there. `nemochonk` selects
+      # the routing and refusal tests in the binary and the library.
+      - name: Test the native adapters without NemoChonk
+        run: |
+          cargo test --release --lib --bins --no-default-features \
+            --features use_obscura,builtin_editor,docparse,images,plugins,gemma,flint,inkling,qwen4 \
+            -- nemochonk nativeengine::
+
+      # Workspace members the root `cargo test` does not reach (the workspace
+      # has no `default-members`, so only the root package runs). The
+      # real-model tests are `#[ignore]`d and the vocabulary-reading ones skip
+      # when the GGUF is absent, so none of these needs the 53 GB model.
+      - name: Test the trace-stream crate
+        run: cargo test --release -p trace-stream
+
+      - name: Test the native-engine crate with NemoChonk
+        env:
+          NEMOCHONK_GGUF: /nonexistent
+        run: cargo test --release -p native-engine --features nemochonk
+
+      - name: Test the NemoChonk engine module
+        run: cargo test --release -p qwen4-engine --lib nemochonk
+
   # `plugins` is on by default now, so the default job above covers it. This
   # job guards the other direction: the lean build, without the WASM host. That
   # configuration is the one that can rot unnoticed — every `#[cfg(feature =
