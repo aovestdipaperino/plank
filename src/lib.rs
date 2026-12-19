@@ -105,10 +105,17 @@ pub mod names;
     feature = "gemma",
     feature = "flint",
     feature = "inkling",
+    feature = "nemochonk",
     feature = "qwen4"
 ))]
 pub mod nativeengine {
     pub use native_engine::nativeengine::*;
+}
+/// `NemoChonk` (Mistral 5) behind [`engine::Engine`], over the native-Rust
+/// `qwen4-engine` CPU stepper. On by default.
+#[cfg(feature = "nemochonk")]
+pub mod nemochonkengine {
+    pub use native_engine::nemochonkengine::*;
 }
 pub mod notify;
 #[cfg(feature = "use_obscura")]
