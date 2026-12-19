@@ -16,12 +16,17 @@
 //! - [`indexer`]: the lightning indexer's keys, scores and exact top-k.
 //! - [`moe`]: the router, the latent `MoE` block and the dense `ReLU²` FFN,
 //!   each with its projections.
+//! - [`graph`]: the forward pass over every block, with the projections
+//!   the modules above leave to it, and the output head.
+//! - [`stepper`]: [`stepper::NemoMetalStepper`], the session backend.
 
 pub mod attn;
 pub mod cache;
 pub mod gdn;
+pub mod graph;
 pub mod hc;
 pub mod indexer;
 pub mod moe;
 pub mod norm;
+pub mod stepper;
 pub mod weights;

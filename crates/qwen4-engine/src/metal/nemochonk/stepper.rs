@@ -1,0 +1,291 @@
+// Copyright (c) 2026 Enzo Lombardi
+// SPDX-License-Identifier: MIT
+
+//! [`NemoMetalStepper`]: the `NemoChonk` Metal backend for the shared
+//! [`Session`](crate::qwen4::session::Session), driving [`NemoGraph`] as
+//! [`NemoCpuStepper`](crate::nemochonk::session::NemoCpuStepper) drives
+//! the CPU forward pass.
+//!
+//! - A checkpoint ([`NemoMetalCkpt`]) is a blit copy of every GDN block's
+//!   state and conv history, plus the depth. Restoring one blits them back
+//!   and moves the position; the K/V and indexer-key rows past it are never
+//!   read before a replay writes them again.
+//! - A span longer than the graph's chunk runs in chunks of it, in order,
+//!   so replaying a span always uses the same boundaries.
+//! - The snapshot body is the CPU stepper's
+//!   ([`write_state_body`]/[`read_state_body`]): the f16 K/V is widened to
+//!   f32 on write and rounded to f16 on install, so snapshots move both
+//!   ways between the backends (CPU to Metal rounds K/V to f16 once).
+
+use std::sync::Arc;
+
+use super::graph::{DEFAULT_CHUNK, NemoGraph, Out};
+use crate::metal::{Buffer, Context};
+use crate::nemochonk::forward::{LayerState, State};
+use crate::nemochonk::model::Model;
+use crate::nemochonk::session::{
+    body_bytes, ckpt_bytes, payload_shape, read_state_body, write_state_body,
+};
+use crate::quant::f16;
+use crate::qwen4::payload::Shape;
+use crate::qwen4::session::Stepper;
+use crate::{Error, Result};
+
+/// A validated snapshot body, not yet installed: the CPU's [`State`], with
+/// K/V in f32 (rounded to f16 on install).
+pub type HostImage = State;
+
+/// A recurrent checkpoint in GPU buffers: each GDN block's state and conv
+/// history (`None` on attention blocks), and the depth.
+#[derive(Debug)]
+pub struct NemoMetalCkpt {
+    depth: usize,
+    gdn_s: Vec<Option<Buffer>>,
+    gdn_conv: Vec<Option<Buffer>>,
+}
+
+/// The `NemoChonk` Metal backend.
+#[derive(Debug)]
+pub struct NemoMetalStepper {
+    graph: NemoGraph,
+    ctx: Arc<Context>,
+}
+
+/// Loads `model` on Metal with room for `cap` positions (never more than the
+/// header's `context_length`), [`DEFAULT_CHUNK`] tokens per GPU call.
+///
+/// # Errors
+/// As [`NemoGraph::open`].
+pub fn new(ctx: Arc<Context>, model: &Model, cap: usize) -> Result<NemoMetalStepper> {
+    NemoMetalStepper::with_chunk(ctx, model, cap, DEFAULT_CHUNK)
+}
+
+fn f16_row(buf: &Buffer, first: usize, n: usize) -> Vec<f32> {
+    buf.read_bytes(first * 2, n * 2)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f16::to_f32(u16::from_le_bytes(*b)))
+        .collect()
+}
+
+fn put_f16(buf: &Buffer, v: &[f32]) {
+    let bytes: Vec<u8> = v
+        .iter()
+        .flat_map(|&x| f16::from_f32(x).to_le_bytes())
+        .collect();
+    buf.write(0, &bytes);
+}
+
+impl NemoMetalStepper {
+    /// As [`new`], running at most `chunk` tokens per GPU call (a prefill
+    /// span is split into chunks of it).
+    ///
+    /// # Errors
+    /// As [`NemoGraph::open`].
+    pub fn with_chunk(ctx: Arc<Context>, model: &Model, cap: usize, chunk: usize) -> Result<Self> {
+        let graph = NemoGraph::open(Arc::clone(&ctx), model, cap, chunk)?;
+        Ok(Self { graph, ctx })
+    }
+
+    /// The graph, for diagnostics and tests.
+    #[must_use]
+    pub const fn graph(&self) -> &NemoGraph {
+        &self.graph
+    }
+
+    /// Mutable access to the graph, for diagnostics ([`NemoGraph::forward_sums`]).
+    pub const fn graph_mut(&mut self) -> &mut NemoGraph {
+        &mut self.graph
+    }
+
+    /// The GPU state at `len()` as the CPU's [`State`] (K/V widened to f32).
+    #[must_use]
+    pub fn download(&self) -> State {
+        let c = self.graph.config();
+        let rows = self.graph.pos();
+        let mut st = State::new(c);
+        for (il, l) in st.layers.iter_mut().enumerate() {
+            match l {
+                LayerState::Gdn(g) => {
+                    if let (Some(s), Some(conv)) =
+                        (&self.graph.gdn_states()[il], &self.graph.gdn_convs()[il])
+                    {
+                        g.s = s.read_f32(0, g.s.len());
+                        g.conv = conv.read_f32(0, g.conv.len());
+                    }
+                }
+                LayerState::Attn(a) => {
+                    if let Some(cache) = self.graph.kv().layer(il) {
+                        a.k = f16_row(&cache.k, 0, rows * c.head_dim);
+                        a.v = f16_row(&cache.v, 0, rows * c.head_dim);
+                        a.idx_k = cache.idx_k.read_f32(0, rows * c.idx_dim);
+                    }
+                }
+            }
+        }
+        st.pos = rows;
+        st
+    }
+
+    fn copy_set(&self, dst: &[Option<Buffer>], src: &[Option<Buffer>]) -> Result<()> {
+        let mut batch = self.ctx.batch()?;
+        for (d, s) in dst.iter().zip(src) {
+            if let (Some(d), Some(s)) = (d, s)
+                && let Err(e) = batch.copy(d.all(), s.all())
+            {
+                batch.finish().ok();
+                return Err(e);
+            }
+        }
+        batch.finish()
+    }
+
+    fn alloc_like(&self, src: &[Option<Buffer>]) -> Result<Vec<Option<Buffer>>> {
+        src.iter()
+            .map(|b| {
+                b.as_ref()
+                    .map(|b| self.ctx.buffer_lazy(b.len()))
+                    .transpose()
+            })
+            .collect()
+    }
+}
+
+impl Stepper for NemoMetalStepper {
+    type Ckpt = NemoMetalCkpt;
+    type Image = HostImage;
+
+    fn len(&self) -> usize {
+        self.graph.pos()
+    }
+
+    fn cap(&self) -> usize {
+        self.graph.cap()
+    }
+
+    fn forward(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>> {
+        let (pos, cap) = (self.graph.pos(), self.graph.cap());
+        if pos + toks.len() > cap {
+            return Err(Error::Format(format!(
+                "nemochonk: {} tokens past the {cap} the state holds",
+                pos + toks.len()
+            )));
+        }
+        let n_vocab = self.graph.config().n_vocab;
+        if let Some(&bad) = toks.iter().find(|&&t| t as usize >= n_vocab) {
+            return Err(Error::Format(format!(
+                "nemochonk: token {bad} past the {n_vocab} vocabulary"
+            )));
+        }
+        let chunk = self.graph.chunk();
+        let mut logits = None;
+        let n = toks.len().div_ceil(chunk);
+        for (i, c) in toks.chunks(chunk).enumerate() {
+            if want_logits && i + 1 == n {
+                let mut row = vec![0f32; n_vocab];
+                self.graph.forward(c, Out::Last(&mut row))?;
+                logits = Some(row);
+            } else {
+                self.graph.forward(c, Out::None)?;
+            }
+        }
+        Ok(logits)
+    }
+
+    fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
+        let mut next = 0u32;
+        self.graph.forward(&[tok], Out::Argmax(&mut next))?;
+        Ok(next)
+    }
+
+    fn forward_with<R>(&mut self, tok: u32, f: impl FnOnce(&[f32]) -> R) -> Result<R> {
+        self.graph.forward(&[tok], Out::LastInPlace)?;
+        Ok(f(self.graph.logits()))
+    }
+
+    fn save_ckpt(&self) -> Result<NemoMetalCkpt> {
+        let gdn_s = self.alloc_like(self.graph.gdn_states())?;
+        let gdn_conv = self.alloc_like(self.graph.gdn_convs())?;
+        self.copy_set(&gdn_s, self.graph.gdn_states())?;
+        self.copy_set(&gdn_conv, self.graph.gdn_convs())?;
+        Ok(NemoMetalCkpt {
+            depth: self.graph.pos(),
+            gdn_s,
+            gdn_conv,
+        })
+    }
+
+    /// Also right after a failed `forward`: the position is set to the
+    /// depth whatever the blocks appended.
+    fn restore_ckpt(&mut self, c: &NemoMetalCkpt) -> Result<()> {
+        if c.depth > self.graph.pos() {
+            return Err(Error::Format(format!(
+                "nemochonk: checkpoint at {} is past the state's {} tokens",
+                c.depth,
+                self.graph.pos()
+            )));
+        }
+        if c.gdn_s.len() != self.graph.gdn_states().len() {
+            return Err(Error::Format(
+                "nemochonk: checkpoint of another model".into(),
+            ));
+        }
+        self.copy_set(self.graph.gdn_states(), &c.gdn_s)?;
+        self.copy_set(self.graph.gdn_convs(), &c.gdn_conv)?;
+        self.graph.set_pos(c.depth);
+        Ok(())
+    }
+
+    fn ckpt_depth(c: &NemoMetalCkpt) -> usize {
+        c.depth
+    }
+
+    fn ckpt_bytes(&self) -> usize {
+        ckpt_bytes(self.graph.config())
+    }
+
+    fn reset(&mut self) {
+        self.graph.reset();
+    }
+
+    fn body_bytes(&self, rows: usize) -> usize {
+        body_bytes(self.graph.config(), rows)
+    }
+
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
+        write_state_body(self.graph.config(), &self.download(), out)
+    }
+
+    fn read_body(&self, rows: usize, body: &[u8]) -> Result<HostImage> {
+        read_state_body(self.graph.config(), self.graph.cap(), rows, body)
+    }
+
+    /// Uploads `img`: GDN state and history as they are, K/V rounded to
+    /// f16, the indexer keys as f32.
+    fn install(&mut self, img: HostImage) {
+        let g = &self.graph;
+        for (il, l) in img.layers.iter().enumerate() {
+            match l {
+                LayerState::Gdn(st) => {
+                    if let (Some(s), Some(conv)) = (&g.gdn_states()[il], &g.gdn_convs()[il]) {
+                        s.write_f32(0, &st.s);
+                        conv.write_f32(0, &st.conv);
+                    }
+                }
+                LayerState::Attn(a) => {
+                    if let Some(cache) = g.kv().layer(il) {
+                        put_f16(&cache.k, &a.k);
+                        put_f16(&cache.v, &a.v);
+                        cache.idx_k.write_f32(0, &a.idx_k);
+                    }
+                }
+            }
+        }
+        self.graph.set_pos(img.pos);
+    }
+
+    fn payload_shape(&self) -> Shape {
+        payload_shape(self.graph.config())
+    }
+}

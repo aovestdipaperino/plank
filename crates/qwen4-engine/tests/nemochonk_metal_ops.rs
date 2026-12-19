@@ -2132,7 +2132,7 @@ fn ffn_toy(
 ) {
     let toy = TempToy::new("ffn", &ToyDims::metal());
     let m = Model::open(&toy.0).expect("open toy");
-    let w = qwen4_engine::metal::nemochonk::weights::load(ctx, &m).expect("load weights");
+    let w = qwen4_engine::metal::nemochonk::weights::load(ctx, &m, 0).expect("load weights");
     (toy, m, w)
 }
 

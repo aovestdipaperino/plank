@@ -69,7 +69,7 @@ fn loads_the_metal_toy_and_reads_back_three_tensors() {
     let Some(ctx) = ctx() else { return };
     let toy = TempToy::new("three");
     let m = Model::open(&toy.0).expect("open toy");
-    let w = weights::load(&ctx, &m).expect("load");
+    let w = weights::load(&ctx, &m, 0).expect("load");
     assert_eq!(w.layers.len(), m.config().n_layer);
     assert_eq!(w.bytes(), weights::plan(&m).total);
 
@@ -152,7 +152,7 @@ fn loading_does_not_touch_the_cpu_model_caches() {
     let toy = TempToy::new("caches");
     let m = Model::open(&toy.0).expect("open toy");
     assert_eq!(m.resident_bytes(), 0);
-    let w = weights::load(&ctx, &m).expect("load");
+    let w = weights::load(&ctx, &m, 0).expect("load");
     assert_eq!(m.resident_bytes(), 0, "load went through the CPU caches");
     assert!(w.bytes() > 0);
     // The counter works: one CPU `rows()` fills exactly that tensor.

@@ -699,3 +699,28 @@ kernel void kernel_nemo_add(
     if (i >= args.n) return;
     out[i] = a[i] + b[i];
 }
+
+/* --- graph glue ---------------------------------------------------------- */
+
+struct nemo_pack_args {
+    uint32_t n_tokens;
+    uint32_t n;            /* floats per source row */
+    uint32_t dst_stride;   /* floats per destination row */
+    uint32_t dst_off;      /* first destination column */
+};
+
+/* Packs t source rows into columns [dst_off, dst_off + n) of t wider rows:
+ * dst[tok*dst_stride + dst_off + i] = src[tok*n + i]. The graph uses it to
+ * lay the GDN q, k and v projections side by side in each token's qkv row.
+ * One thread per element. */
+[[host_name("kernel_nemo_pack_cols")]]
+kernel void kernel_nemo_pack_cols(
+        constant nemo_pack_args &args,
+        device const float *src,
+        device float       *dst,
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint i = gid.x;
+    const uint tok = gid.y;
+    if (i >= args.n || tok >= args.n_tokens) return;
+    dst[(uint64_t)tok * args.dst_stride + args.dst_off + i] = src[(uint64_t)tok * args.n + i];
+}

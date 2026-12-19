@@ -109,28 +109,171 @@ impl NemoCpuStepper {
     fn cfg(&self) -> &Config {
         self.model.config()
     }
+}
 
-    /// The body's fixed words, `rows` aside, in layout order.
-    fn body_words(&self, rows: usize) -> [u32; BODY_FIXED_WORDS] {
-        let c = self.cfg();
-        [
-            BODY_MAGIC,
-            BODY_VERSION,
-            word(rows),
-            word(c.n_layer),
-            word(c.gdn_heads),
-            word(c.gdn_dv),
-            word(c.gdn_dk),
-            word(c.gdn_conv.saturating_sub(1)),
-            word(c.gdn_channels()),
-            word(c.head_dim),
-            word(c.idx_dim),
-        ]
+/// The body's fixed words for `rows` positions, in layout order.
+fn body_words(c: &Config, rows: usize) -> [u32; BODY_FIXED_WORDS] {
+    [
+        BODY_MAGIC,
+        BODY_VERSION,
+        word(rows),
+        word(c.n_layer),
+        word(c.gdn_heads),
+        word(c.gdn_dv),
+        word(c.gdn_dk),
+        word(c.gdn_conv.saturating_sub(1)),
+        word(c.gdn_channels()),
+        word(c.head_dim),
+        word(c.idx_dim),
+    ]
+}
+
+/// f32 values one GDN block's state and conv history hold.
+fn gdn_floats(c: &Config) -> usize {
+    c.gdn_heads * c.gdn_dv * c.gdn_dk + c.gdn_conv.saturating_sub(1) * c.gdn_channels()
+}
+
+/// Bytes one recurrent checkpoint holds: every GDN block's state and conv
+/// history, plus the depth.
+#[must_use]
+pub fn ckpt_bytes(c: &Config) -> usize {
+    let n_gdn = c.mixers.iter().filter(|m| **m == Mixer::Gdn).count();
+    n_gdn * gdn_floats(c) * 4 + size_of::<usize>()
+}
+
+/// The body length for `rows` positions on `c`'s model.
+#[must_use]
+pub fn body_bytes(c: &Config, rows: usize) -> usize {
+    let mut floats = 0;
+    for m in &c.mixers {
+        floats += match m {
+            Mixer::Gdn => gdn_floats(c),
+            Mixer::Attn => rows * (2 * c.head_dim + c.idx_dim),
+        };
     }
+    (BODY_FIXED_WORDS + c.n_layer + floats) * 4
+}
 
-    /// f32 values one GDN block's state and conv history hold.
-    fn gdn_floats(c: &Config) -> usize {
-        c.gdn_heads * c.gdn_dv * c.gdn_dk + c.gdn_conv.saturating_sub(1) * c.gdn_channels()
+/// Appends `st`'s body (the layout in the module doc). Shared by every
+/// `NemoChonk` backend, so their snapshots restore into one another.
+///
+/// # Errors
+/// An attention cache that does not hold exactly `st.pos` rows.
+pub fn write_state_body(c: &Config, st: &State, out: &mut Vec<u8>) -> Result<()> {
+    let rows = st.pos;
+    let (hd, idx) = (c.head_dim, c.idx_dim);
+    for w in body_words(c, rows) {
+        payload::put_u32(out, w);
+    }
+    for l in &st.layers {
+        payload::put_u32(
+            out,
+            match l {
+                LayerState::Gdn(_) => KIND_GDN,
+                LayerState::Attn(_) => KIND_ATTN,
+            },
+        );
+    }
+    for (il, l) in st.layers.iter().enumerate() {
+        match l {
+            LayerState::Gdn(g) => {
+                payload::put_f32s(out, &g.s);
+                payload::put_f32s(out, &g.conv);
+            }
+            LayerState::Attn(a) => {
+                if a.k.len() != rows * hd || a.v.len() != rows * hd || a.idx_k.len() != rows * idx {
+                    return Err(Error::Format(format!(
+                        "nemochonk snapshot: block {il} holds {} rows for {rows}",
+                        a.len(hd)
+                    )));
+                }
+                payload::put_f32s(out, &a.k);
+                payload::put_f32s(out, &a.v);
+                payload::put_f32s(out, &a.idx_k);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses and checks a body for `rows` positions (at most `cap`) into a
+/// [`State`], touching nothing else. Shared by every `NemoChonk` backend.
+///
+/// # Errors
+/// Rows past `cap`, a wrong length, or any word that disagrees with `c`.
+pub fn read_state_body(c: &Config, cap: usize, rows: usize, body: &[u8]) -> Result<State> {
+    let bad = |what: &str| Error::Format(format!("nemochonk snapshot: bad {what}"));
+    if rows > cap {
+        return Err(Error::Format(format!(
+            "nemochonk snapshot: {rows} rows past the {cap} the state holds"
+        )));
+    }
+    if body.len() != body_bytes(c, rows) {
+        return Err(bad("body length"));
+    }
+    let mut r = payload::Reader::new(body);
+    let names = [
+        "body magic",
+        "body version",
+        "body row count",
+        "layer count",
+        "GDN head count",
+        "GDN value width",
+        "GDN key width",
+        "conv history rows",
+        "GDN channels",
+        "head width",
+        "indexer width",
+    ];
+    for (want, name) in body_words(c, rows).into_iter().zip(names) {
+        if r.u32()? != want {
+            return Err(bad(name));
+        }
+    }
+    for m in &c.mixers {
+        let want = match m {
+            Mixer::Gdn => KIND_GDN,
+            Mixer::Attn => KIND_ATTN,
+        };
+        if r.u32()? != want {
+            return Err(bad("block kind"));
+        }
+    }
+    let (hd, idx) = (c.head_dim, c.idx_dim);
+    let mut st = State::new(c);
+    for l in &mut st.layers {
+        match l {
+            LayerState::Gdn(g) => {
+                g.s = r.f32s(g.s.len())?;
+                g.conv = r.f32s(g.conv.len())?;
+            }
+            LayerState::Attn(a) => {
+                a.k = r.f32s(rows * hd)?;
+                a.v = r.f32s(rows * hd)?;
+                a.idx_k = r.f32s(rows * idx)?;
+            }
+        }
+    }
+    if r.remaining() != 0 {
+        return Err(bad("body length"));
+    }
+    st.pos = rows;
+    Ok(st)
+}
+
+/// The snapshot header's model shape for `c`: `hc_dim` is the
+/// hyper-connection width (`n_embd * n_stream`), `head_dim` and
+/// `idx_head_dim` the MQA and indexer widths, and the tag [`PAYLOAD_TAG`],
+/// so neither family restores the other's blob.
+#[must_use]
+pub fn payload_shape(c: &Config) -> Shape {
+    Shape {
+        hc_dim: word(c.n_embd * c.n_stream),
+        n_layer: word(c.n_layer),
+        head_dim: word(c.head_dim),
+        idx_head_dim: word(c.idx_dim),
+        n_vocab: word(c.n_vocab),
+        tag: PAYLOAD_TAG,
     }
 }
 
@@ -225,9 +368,7 @@ impl Stepper for NemoCpuStepper {
     }
 
     fn ckpt_bytes(&self) -> usize {
-        let c = self.cfg();
-        let n_gdn = c.mixers.iter().filter(|m| **m == Mixer::Gdn).count();
-        n_gdn * Self::gdn_floats(c) * 4 + size_of::<usize>()
+        ckpt_bytes(self.cfg())
     }
 
     fn reset(&mut self) {
@@ -235,136 +376,24 @@ impl Stepper for NemoCpuStepper {
     }
 
     fn body_bytes(&self, rows: usize) -> usize {
-        let c = self.cfg();
-        let mut floats = 0;
-        for m in &c.mixers {
-            floats += match m {
-                Mixer::Gdn => Self::gdn_floats(c),
-                Mixer::Attn => rows * (2 * c.head_dim + c.idx_dim),
-            };
-        }
-        (BODY_FIXED_WORDS + c.n_layer + floats) * 4
+        body_bytes(self.cfg(), rows)
     }
 
     fn write_body(&self, out: &mut Vec<u8>) -> Result<()> {
-        let rows = self.st.pos;
-        let (hd, idx) = (self.cfg().head_dim, self.cfg().idx_dim);
-        for w in self.body_words(rows) {
-            payload::put_u32(out, w);
-        }
-        for l in &self.st.layers {
-            payload::put_u32(
-                out,
-                match l {
-                    LayerState::Gdn(_) => KIND_GDN,
-                    LayerState::Attn(_) => KIND_ATTN,
-                },
-            );
-        }
-        for (il, l) in self.st.layers.iter().enumerate() {
-            match l {
-                LayerState::Gdn(g) => {
-                    payload::put_f32s(out, &g.s);
-                    payload::put_f32s(out, &g.conv);
-                }
-                LayerState::Attn(a) => {
-                    if a.k.len() != rows * hd
-                        || a.v.len() != rows * hd
-                        || a.idx_k.len() != rows * idx
-                    {
-                        return Err(Error::Format(format!(
-                            "nemochonk snapshot: block {il} holds {} rows for {rows}",
-                            a.len(hd)
-                        )));
-                    }
-                    payload::put_f32s(out, &a.k);
-                    payload::put_f32s(out, &a.v);
-                    payload::put_f32s(out, &a.idx_k);
-                }
-            }
-        }
-        Ok(())
+        write_state_body(self.cfg(), &self.st, out)
     }
 
     fn read_body(&self, rows: usize, body: &[u8]) -> Result<State> {
-        let bad = |what: &str| Error::Format(format!("nemochonk snapshot: bad {what}"));
-        if rows > self.cap {
-            return Err(Error::Format(format!(
-                "nemochonk snapshot: {rows} rows past the {} the state holds",
-                self.cap
-            )));
-        }
-        if body.len() != self.body_bytes(rows) {
-            return Err(bad("body length"));
-        }
-        let mut r = payload::Reader::new(body);
-        let names = [
-            "body magic",
-            "body version",
-            "body row count",
-            "layer count",
-            "GDN head count",
-            "GDN value width",
-            "GDN key width",
-            "conv history rows",
-            "GDN channels",
-            "head width",
-            "indexer width",
-        ];
-        for (want, name) in self.body_words(rows).into_iter().zip(names) {
-            if r.u32()? != want {
-                return Err(bad(name));
-            }
-        }
-        let cfg = self.cfg();
-        for m in &cfg.mixers {
-            let want = match m {
-                Mixer::Gdn => KIND_GDN,
-                Mixer::Attn => KIND_ATTN,
-            };
-            if r.u32()? != want {
-                return Err(bad("block kind"));
-            }
-        }
-        let (hd, idx) = (cfg.head_dim, cfg.idx_dim);
-        let mut st = State::new(cfg);
-        for l in &mut st.layers {
-            match l {
-                LayerState::Gdn(g) => {
-                    g.s = r.f32s(g.s.len())?;
-                    g.conv = r.f32s(g.conv.len())?;
-                }
-                LayerState::Attn(a) => {
-                    a.k = r.f32s(rows * hd)?;
-                    a.v = r.f32s(rows * hd)?;
-                    a.idx_k = r.f32s(rows * idx)?;
-                }
-            }
-        }
-        if r.remaining() != 0 {
-            return Err(bad("body length"));
-        }
-        st.pos = rows;
-        Ok(st)
+        read_state_body(self.cfg(), self.cap, rows, body)
     }
 
     fn install(&mut self, img: State) {
         self.st = img;
     }
 
-    /// `hc_dim` is the hyper-connection width (`n_embd * n_stream`),
-    /// `head_dim` and `idx_head_dim` the MQA and indexer widths, and the tag
-    /// [`PAYLOAD_TAG`], so neither family restores the other's blob.
+    /// See [`payload_shape`].
     fn payload_shape(&self) -> Shape {
-        let c = self.cfg();
-        Shape {
-            hc_dim: word(c.n_embd * c.n_stream),
-            n_layer: word(c.n_layer),
-            head_dim: word(c.head_dim),
-            idx_head_dim: word(c.idx_dim),
-            n_vocab: word(c.n_vocab),
-            tag: PAYLOAD_TAG,
-        }
+        payload_shape(self.cfg())
     }
 }
 

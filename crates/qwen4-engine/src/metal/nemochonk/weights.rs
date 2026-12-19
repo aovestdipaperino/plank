@@ -228,15 +228,22 @@ struct ReadJob<'a> {
 /// - [`Error::Unsupported`] if a tensor exceeds `ctx.max_buffer_len()` or the
 ///   total exceeds `ctx.recommended_working_set()`, both checked before
 ///   anything is allocated or read, naming the tensor or the sizes.
+/// - [`Error::Unsupported`] if the weights plus `extra` bytes (the caller's
+///   KV cache, recurrent state, checkpoints and scratch) exceed the working
+///   set, also checked before anything is allocated.
 /// - [`Error::Metal`] if a buffer cannot be allocated.
 /// - [`Error::Io`] if a read fails.
-pub fn load(ctx: &Context, m: &Model) -> Result<NemoWeights> {
+pub fn load(ctx: &Context, m: &Model, extra: u64) -> Result<NemoWeights> {
     let p = plan(m);
-    check(
-        &p,
-        ctx.max_buffer_len() as u64,
-        ctx.recommended_working_set(),
-    )?;
+    let ws = ctx.recommended_working_set();
+    check(&p, ctx.max_buffer_len() as u64, ws)?;
+    if p.total.saturating_add(extra) > ws {
+        return Err(Error::Unsupported(format!(
+            "NemoChonk Metal weights ({} bytes) plus KV, state and scratch ({extra} bytes) \
+             exceed recommendedMaxWorkingSetSize ({ws} bytes)",
+            p.total
+        )));
+    }
     let tensors = m.trunk_tensors();
     let mut queue = VecDeque::with_capacity(tensors.len());
     for t in tensors {
