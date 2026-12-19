@@ -143,6 +143,17 @@ pub fn inkling_syntax_reminder() -> &'static str {
     )
 }
 
+/// The short Mistral tool-call syntax reminder, for a `NemoChonk` model: its
+/// native `[TOOL_CALLS]` stanza with the arguments as one JSON object.
+#[must_use]
+pub fn mistral_syntax_reminder() -> &'static str {
+    concat!(
+        "Tool-call syntax reminder:\n",
+        "[TOOL_CALLS]$TOOL_NAME[ARGS]{\"$KEY\": \"$STRING_VALUE\", \"$KEY2\": $NUMBER_OR_BOOL}\n",
+        "The arguments are one JSON object; repeat the whole stanza for each further call.\n",
+    )
+}
+
 /// Editing-instructions section of the tools prompt, `[upto]` variant (from
 /// the C's `agent_tools_prompt_edit_upto`), up to where the anchored-edit
 /// example goes. Each dialect supplies the example, its label included, in
@@ -184,7 +195,8 @@ Use read raw=true only when you need plain file text without line numbers.\n\n";
 /// `tools.editUpto` decides when set. Unset, it follows the C, which made
 /// `[upto]` opt-in (`--edit-upto`, upstream `b030961`) because the V4 Flash
 /// checkpoint struggles with anchored edits: off for the Qwen dialect.
-/// Gemma's, Flint's and Inkling's prompts are plank's own and keep the anchor.
+/// Gemma's, Flint's, Inkling's and Mistral's prompts are plank's own and keep
+/// the anchor.
 #[must_use]
 pub fn edit_upto(syntax: ToolSyntax) -> bool {
     crate::settings::active()
@@ -192,7 +204,7 @@ pub fn edit_upto(syntax: ToolSyntax) -> bool {
         .edit_upto
         .unwrap_or(matches!(
             syntax,
-            ToolSyntax::Gemma | ToolSyntax::Flint | ToolSyntax::Inkling
+            ToolSyntax::Gemma | ToolSyntax::Flint | ToolSyntax::Inkling | ToolSyntax::Mistral
         ))
 }
 
@@ -651,8 +663,13 @@ fn build_tools_prompt_parts_with_wasm(
             wasm_tools,
             gpu_suspend,
         ),
-        // todo(nemochonk): Task 5 replaces this with the Mistral builder.
-        ToolSyntax::Flint | ToolSyntax::Mistral => build_flint_tools_prompt_parts(
+        ToolSyntax::Flint => build_flint_tools_prompt_parts(
+            profile_prompt_source(),
+            mcp_servers,
+            wasm_tools,
+            gpu_suspend,
+        ),
+        ToolSyntax::Mistral => build_mistral_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
@@ -1024,6 +1041,7 @@ pub fn gemma_profile_prompt_for_tests(profile_text: &str, allow: &[&str]) -> Str
 
 pub use engine_api::{
     FLINT_TOOLS_CLOSE, FLINT_TOOLS_OPEN, INKLING_TOOLS_CLOSE, INKLING_TOOLS_OPEN,
+    NEMOCHONK_TOOLS_CLOSE, NEMOCHONK_TOOLS_OPEN,
 };
 
 /// Flint's guidance against drafting whole files in its reasoning, taught
@@ -1087,8 +1105,8 @@ fn build_flint_tools_prompt_parts(
     )
 }
 
-/// What differs between the fenced native dialects' tools prompts: Flint's
-/// and Inkling's share [`build_fenced_tools_prompt_parts`], so the bytes of
+/// What differs between the fenced native dialects' tools prompts: Flint's,
+/// Inkling's and Mistral's share [`build_fenced_tools_prompt_parts`], so the bytes of
 /// each can only differ where these say so.
 struct FencedDialect {
     syntax: ToolSyntax,
@@ -1097,8 +1115,9 @@ struct FencedDialect {
     close: &'static str,
 }
 
-/// The shared body of [`build_flint_tools_prompt_parts`] and
-/// [`build_inkling_tools_prompt_parts`].
+/// The shared body of [`build_flint_tools_prompt_parts`],
+/// [`build_inkling_tools_prompt_parts`] and
+/// [`build_mistral_tools_prompt_parts`].
 fn build_fenced_tools_prompt_parts(
     dialect: &FencedDialect,
     profile: Option<(&str, &crate::profile::ProfileSpec)>,
@@ -1207,6 +1226,55 @@ fn build_inkling_tools_prompt_parts(
             prose: inkling_prose,
             open: INKLING_TOOLS_OPEN,
             close: INKLING_TOOLS_CLOSE,
+        },
+        profile,
+        mcp_servers,
+        wasm_tools,
+        gpu_suspend,
+    )
+}
+
+/// The `PLANK_REGEN_FIXTURES` hook for `tests/nemochonk_engine_root.rs`: the
+/// `NemoChonk` (Mistral dialect) tools prompt with no MCP, WASM or profile.
+#[doc(hidden)]
+#[must_use]
+pub fn nemochonk_tools_prompt_for_tests() -> String {
+    build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Mistral, false).0
+}
+
+/// The anchored-edit example of [`TOOLS_PROMPT_EDIT_LINE`], as a Mistral
+/// call: the native `[TOOL_CALLS]NAME[ARGS]{json}` stanza, same file and
+/// values as [`FLINT_EDIT_EXAMPLE`]. The schemas sit in the fence.
+const MISTRAL_EDIT_EXAMPLE: &str = concat!(
+    "Example anchored edit:\n",
+    "[TOOL_CALLS]edit[ARGS]",
+    r#"{"path": "/tmp/example.c", "old": "static int parse(void) {\n    int ok = 0;\n[upto]\n    return ok;\n}", "new": "static int parse(void) {\n    return parse_impl();\n}"}"#,
+    "\n",
+);
+
+/// plank's prose for a `NemoChonk` model: the shared native text with the
+/// anchored-edit example in the Mistral stanza.
+fn mistral_prose() -> String {
+    native_prose(ToolSyntax::Mistral, MISTRAL_EDIT_EXAMPLE)
+}
+
+/// Builds the Mistral tools prompt and its trusted length: the Flint
+/// builder's shape (prose, then one [`flint_function_json`] line per tool
+/// inside the fence, trusted span ending after the builtins), with the
+/// Mistral prose and `NemoChonk`'s fence, whose lines the `NemoChonk` family
+/// lifts into the template's `[AVAILABLE_TOOLS]` block.
+fn build_mistral_tools_prompt_parts(
+    profile: Option<(&str, &crate::profile::ProfileSpec)>,
+    mcp_servers: &[crate::tools::mcp::McpServer],
+    wasm_tools: &[&crate::wasmreg::WasmTool],
+    gpu_suspend: bool,
+) -> (String, usize) {
+    build_fenced_tools_prompt_parts(
+        &FencedDialect {
+            syntax: ToolSyntax::Mistral,
+            prose: mistral_prose,
+            open: NEMOCHONK_TOOLS_OPEN,
+            close: NEMOCHONK_TOOLS_CLOSE,
         },
         profile,
         mcp_servers,
@@ -1663,6 +1731,11 @@ const GPU_SUSPEND_EXAMPLE_FLINT: &str =
 const GPU_SUSPEND_EXAMPLE_INKLING: &str =
     "bash with arguments {\"command\": \"$COMMAND\", \"suspend_model\": true}\n";
 
+/// The `suspend_model` argument as a Mistral call spells it: the whole
+/// `[TOOL_CALLS]` stanza, a tool name and its JSON object.
+const GPU_SUSPEND_EXAMPLE_MISTRAL: &str =
+    "[TOOL_CALLS]bash[ARGS]{\"command\": \"$COMMAND\", \"suspend_model\": true}\n";
+
 /// What the model is told when `tools.shell` is PowerShell: the trained
 /// prompt says `bash` runs a POSIX shell, and nothing else would correct it.
 /// Appended only then, so the default prompt is untouched.
@@ -1713,8 +1786,8 @@ fn append_gpu_suspend_note(out: &mut String, syntax: ToolSyntax) {
     out.push_str(match syntax {
         ToolSyntax::Qwen => GPU_SUSPEND_EXAMPLE_QWEN,
         ToolSyntax::Gemma => GPU_SUSPEND_EXAMPLE_GEMMA,
-        // todo(nemochonk): Task 5 gives Mistral its own example.
-        ToolSyntax::Flint | ToolSyntax::Mistral => GPU_SUSPEND_EXAMPLE_FLINT,
+        ToolSyntax::Flint => GPU_SUSPEND_EXAMPLE_FLINT,
+        ToolSyntax::Mistral => GPU_SUSPEND_EXAMPLE_MISTRAL,
         // Deliberate: Inkling's native tool format is translated to and from
         // Flint's stanza at the family boundary, but its prompt shows its own.
         ToolSyntax::Inkling => GPU_SUSPEND_EXAMPLE_INKLING,
@@ -2319,8 +2392,8 @@ pub fn build_short_system_prompt_reminder(
     let mut out = String::from("\n\n[System prompt reminder follows.]\n");
     out.push_str(match syntax {
         ToolSyntax::Qwen => qwen_syntax_reminder(),
-        // todo(nemochonk): Task 5 gives Mistral its own reminder.
-        ToolSyntax::Flint | ToolSyntax::Mistral => flint_syntax_reminder(),
+        ToolSyntax::Flint => flint_syntax_reminder(),
+        ToolSyntax::Mistral => mistral_syntax_reminder(),
         // Deliberate: its own reminder; the model never sees Flint's stanza.
         ToolSyntax::Inkling => inkling_syntax_reminder(),
         ToolSyntax::Gemma => gemma_syntax_reminder(),
@@ -3786,6 +3859,86 @@ mod tests {
             text.contains("\"old\""),
             "the anchored edit example shows its arguments as JSON"
         );
+    }
+
+    #[test]
+    fn the_nemochonk_prompt_fences_its_tools_and_spells_no_other_dialect() {
+        let p = nemochonk_tools_prompt_for_tests();
+        assert!(p.contains(NEMOCHONK_TOOLS_OPEN) && p.contains(NEMOCHONK_TOOLS_CLOSE));
+        for bad in ["<tool_call>", "<|tool_call", "<function=", "call:"] {
+            assert!(!p.contains(bad), "{bad}");
+        }
+        assert!(p.contains("[TOOL_CALLS]"));
+        // every fenced line is one function JSON object, builtins first and
+        // trusted, the fence closing right after them with no foreign tools
+        let (text, trusted) =
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Mistral, false);
+        assert_eq!(text, p);
+        let open = text.find(NEMOCHONK_TOOLS_OPEN).expect("the fence opens");
+        let close = text.find(NEMOCHONK_TOOLS_CLOSE).expect("the fence closes");
+        assert!(open < close);
+        assert_eq!(trusted, close);
+        let body = &text[open + NEMOCHONK_TOOLS_OPEN.len()..close];
+        let mut names = Vec::new();
+        for line in body.lines().filter(|l| !l.is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).expect(line);
+            let f = v.get("function").unwrap_or(&v);
+            names.push(f["name"].as_str().expect("a name").to_string());
+        }
+        for tool in ["bash", "read", "edit", "write"] {
+            assert!(names.iter().any(|n| n == tool), "{tool} in {names:?}");
+        }
+    }
+
+    /// Every Mistral-spelled text plank shows the model (the tools prompt
+    /// with and without the GPU note, the short reminder) carries none of
+    /// the Flint stand-ins it replaced: no Flint fence, no `<arg_key>` pair,
+    /// no `<tool_call>` tag.
+    #[test]
+    fn the_mistral_texts_carry_no_flint_stand_in() {
+        let texts = [
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Mistral, false).0,
+            build_tools_prompt_parts_with_wasm(&[], &[], ToolSyntax::Mistral, true).0,
+            build_short_system_prompt_reminder(&[], ToolSyntax::Mistral),
+            mistral_syntax_reminder().to_string(),
+        ];
+        for text in &texts {
+            for bad in [
+                FLINT_TOOLS_OPEN.trim(),
+                FLINT_TOOLS_CLOSE.trim(),
+                "<arg_key>",
+                "<tool_call>",
+            ] {
+                assert!(!text.contains(bad), "{bad} in {text}");
+            }
+        }
+        let gpu = &texts[1];
+        assert!(gpu.contains(&format!(
+            "{GPU_SUSPEND_NOTE}[TOOL_CALLS]bash[ARGS]{{\"command\": \"$COMMAND\", \"suspend_model\": true}}\n"
+        )));
+        assert!(texts[2].contains(mistral_syntax_reminder()));
+    }
+
+    /// The exact bytes of the Mistral reminder and anchored-edit example.
+    #[test]
+    fn the_mistral_texts_are_byte_exact() {
+        assert_eq!(
+            mistral_syntax_reminder(),
+            concat!(
+                "Tool-call syntax reminder:\n",
+                "[TOOL_CALLS]$TOOL_NAME[ARGS]{\"$KEY\": \"$STRING_VALUE\", \"$KEY2\": $NUMBER_OR_BOOL}\n",
+                "The arguments are one JSON object; repeat the whole stanza for each further call.\n",
+            )
+        );
+        assert!(edit_upto(ToolSyntax::Mistral));
+        let text = nemochonk_tools_prompt_for_tests();
+        assert!(text.contains(concat!(
+            "Example anchored edit:\n",
+            "[TOOL_CALLS]edit[ARGS]{\"path\": \"/tmp/example.c\", ",
+            "\"old\": \"static int parse(void) {\\n    int ok = 0;\\n[upto]\\n    return ok;\\n}\", ",
+            "\"new\": \"static int parse(void) {\\n    return parse_impl();\\n}\"}\n",
+        )));
+        assert!(text.contains(FLINT_NO_DRAFT_LINE));
     }
 
     /// The exact bytes the model reads for the three Inkling-specific texts.

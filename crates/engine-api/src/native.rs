@@ -43,6 +43,14 @@ pub const INKLING_TOOLS_OPEN: &str = "\n<!-- plank:inkling-tools -->\n";
 /// Closes the fence [`INKLING_TOOLS_OPEN`] opens.
 pub const INKLING_TOOLS_CLOSE: &str = "\n<!-- /plank:inkling-tools -->";
 
+/// Opens the plank-internal fence around `NemoChonk`'s tool lines, read by the
+/// `NemoChonk` family the way `FlintFamily` reads [`FLINT_TOOLS_OPEN`]: the
+/// lines between become the template's `[AVAILABLE_TOOLS]` block.
+pub const NEMOCHONK_TOOLS_OPEN: &str = "\n<!-- plank:nemochonk-tools -->\n";
+
+/// Closes the fence [`NEMOCHONK_TOOLS_OPEN`] opens.
+pub const NEMOCHONK_TOOLS_CLOSE: &str = "\n<!-- /plank:nemochonk-tools -->";
+
 /// The flag Inkling has no kernels for (`--cuda`, `--cpu`), or `None` for
 /// Metal or no flag: Inkling has Metal kernels only. The one rule both the
 /// engine menu (which dims Inkling under it) and the open
@@ -72,6 +80,8 @@ mod tests {
         assert_eq!(FLINT_TOOLS_CLOSE, "\n<!-- /plank:flint-tools -->");
         assert_eq!(INKLING_TOOLS_OPEN, "\n<!-- plank:inkling-tools -->\n");
         assert_eq!(INKLING_TOOLS_CLOSE, "\n<!-- /plank:inkling-tools -->");
+        assert_eq!(NEMOCHONK_TOOLS_OPEN, "\n<!-- plank:nemochonk-tools -->\n");
+        assert_eq!(NEMOCHONK_TOOLS_CLOSE, "\n<!-- /plank:nemochonk-tools -->");
     }
 
     #[test]

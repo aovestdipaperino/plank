@@ -774,10 +774,9 @@ fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax)
                 "Tool error: invalid Gemma tool call: {err}\n{}",
                 sysprompt::gemma_syntax_reminder()
             ),
-            // todo(nemochonk): Task 5 gives Mistral its own reminder.
             sysprompt::ToolSyntax::Mistral => format!(
                 "Tool error: invalid Mistral tool call: {err}\n{}",
-                sysprompt::flint_syntax_reminder()
+                sysprompt::mistral_syntax_reminder()
             ),
             sysprompt::ToolSyntax::Flint => format!(
                 "Tool error: invalid Flint tool call: {err}\n{}",
@@ -38446,6 +38445,34 @@ mod tests {
         );
         assert!(p.starts_with("Tool error: invalid tool call: junk\n"));
         assert!(p.contains(crate::sysprompt::inkling_syntax_reminder()));
+    }
+
+    /// A malformed Mistral call is named for Mistral and shows the
+    /// `[TOOL_CALLS]` stanza, never another dialect's tags or plank's fences.
+    #[test]
+    fn tool_error_for_mistral_spells_only_the_mistral_stanza() {
+        let p = tool_error_payload(
+            PassError::Markup,
+            "junk",
+            crate::sysprompt::ToolSyntax::Mistral,
+        );
+        assert!(
+            p.starts_with("Tool error: invalid Mistral tool call: junk\n"),
+            "{p}"
+        );
+        assert!(
+            p.ends_with(crate::sysprompt::mistral_syntax_reminder()),
+            "{p}"
+        );
+        assert!(p.contains("[TOOL_CALLS]$TOOL_NAME[ARGS]{"), "{p}");
+        for bad in [
+            crate::sysprompt::FLINT_TOOLS_OPEN.trim(),
+            crate::sysprompt::FLINT_TOOLS_CLOSE.trim(),
+            "<arg_key>",
+            "<tool_call>",
+        ] {
+            assert!(!p.contains(bad), "{bad} in {p}");
+        }
     }
 
     /// A malformed Flint call is named for Flint and never speaks DSML.
