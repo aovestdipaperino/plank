@@ -774,6 +774,11 @@ fn tool_error_payload(kind: PassError, err: &str, syntax: sysprompt::ToolSyntax)
                 "Tool error: invalid Gemma tool call: {err}\n{}",
                 sysprompt::gemma_syntax_reminder()
             ),
+            // todo(nemochonk): Task 5 gives Mistral its own reminder.
+            sysprompt::ToolSyntax::Mistral => format!(
+                "Tool error: invalid Mistral tool call: {err}\n{}",
+                sysprompt::flint_syntax_reminder()
+            ),
             sysprompt::ToolSyntax::Flint => format!(
                 "Tool error: invalid Flint tool call: {err}\n{}",
                 sysprompt::flint_syntax_reminder()
@@ -13541,6 +13546,7 @@ the original is frozen and listed in /tree"
                     crate::sysprompt::ToolSyntax::Gemma => "gemma",
                     crate::sysprompt::ToolSyntax::Flint => "flint",
                     crate::sysprompt::ToolSyntax::Inkling => "inkling",
+                    crate::sysprompt::ToolSyntax::Mistral => "mistral",
                 },
                 artifact_version,
                 companion: &companion,

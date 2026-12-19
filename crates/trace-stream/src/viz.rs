@@ -15,6 +15,7 @@
 use crate::call::{ParseState, ToolCall};
 use crate::flint::{FlintParser, START as FLINT_START};
 use crate::gemma::{GemmaParser, START as GEMMA_START};
+use crate::mistral::{MistralParser, START as MISTRAL_START};
 use crate::qwen::QwenParser;
 use crate::render::ThinkCodeSpan;
 use crate::syntax::ToolSyntax;
@@ -99,6 +100,7 @@ enum Dialect {
     Qwen,
     Gemma,
     Flint,
+    Mistral,
 }
 
 const THINK_OPEN: &[u8] = b"<think>";
@@ -387,10 +389,20 @@ fn start_match_any(
     tail: &[u8],
     gemma: bool,
     flint: bool,
+    mistral: bool,
     complete: &mut bool,
     matched: &mut Dialect,
 ) -> bool {
     *complete = false;
+    if mistral {
+        // `[TOOL_CALLS]` is this dialect's only opener; the others are text.
+        if tail.len() <= MISTRAL_START.len() && MISTRAL_START[..tail.len()] == *tail {
+            *complete = tail == MISTRAL_START;
+            *matched = Dialect::Mistral;
+            return true;
+        }
+        return false;
+    }
     if flint {
         if tail.len() <= FLINT_START.len() && FLINT_START[..tail.len()] == *tail {
             *complete = tail == FLINT_START;
@@ -673,6 +685,7 @@ enum Parser {
     Qwen(QwenParser),
     Gemma(GemmaParser),
     Flint(FlintParser),
+    Mistral(MistralParser),
 }
 
 impl Parser {
@@ -681,6 +694,7 @@ impl Parser {
             ToolSyntax::Qwen => Self::Qwen(QwenParser::new()),
             ToolSyntax::Gemma => Self::Gemma(GemmaParser::new()),
             ToolSyntax::Flint | ToolSyntax::Inkling => Self::Flint(FlintParser::new()),
+            ToolSyntax::Mistral => Self::Mistral(MistralParser::new()),
         }
     }
 
@@ -689,6 +703,7 @@ impl Parser {
             Self::Qwen(p) => p.state(),
             Self::Gemma(p) => p.state(),
             Self::Flint(p) => p.state(),
+            Self::Mistral(p) => p.state(),
         }
     }
 
@@ -697,6 +712,7 @@ impl Parser {
             Self::Qwen(p) => p.error().unwrap_or("malformed Qwen tool call"),
             Self::Gemma(p) => p.error().unwrap_or("malformed Gemma tool call"),
             Self::Flint(p) => p.error().unwrap_or("malformed Flint tool call"),
+            Self::Mistral(p) => p.error().unwrap_or("malformed Mistral tool call"),
         }
     }
 
@@ -705,6 +721,7 @@ impl Parser {
             Self::Qwen(p) => p.raw(),
             Self::Gemma(p) => p.raw(),
             Self::Flint(p) => p.raw(),
+            Self::Mistral(p) => p.raw(),
         }
     }
 
@@ -713,6 +730,7 @@ impl Parser {
             Self::Qwen(p) => p.calls(),
             Self::Gemma(p) => p.calls(),
             Self::Flint(p) => p.calls(),
+            Self::Mistral(p) => p.calls(),
         }
     }
 
@@ -721,6 +739,7 @@ impl Parser {
             Self::Qwen(p) => p.pending_call(),
             Self::Gemma(p) => p.pending_call(),
             Self::Flint(p) => p.pending_call(),
+            Self::Mistral(p) => p.pending_call(),
         }
     }
 
@@ -729,6 +748,7 @@ impl Parser {
             Self::Qwen(p) => p.param_close_prefix(),
             Self::Gemma(p) => p.param_close_prefix(),
             Self::Flint(p) => p.param_close_prefix(),
+            Self::Mistral(_) => false,
         }
     }
 
@@ -737,6 +757,7 @@ impl Parser {
             Self::Qwen(p) => p.feed(bytes),
             Self::Gemma(p) => p.feed(bytes),
             Self::Flint(p) => p.feed(bytes),
+            Self::Mistral(p) => p.feed(bytes),
         }
     }
 
@@ -745,6 +766,7 @@ impl Parser {
             Self::Qwen(p) => p.reset(),
             Self::Gemma(p) => p.reset(),
             Self::Flint(p) => p.reset(),
+            Self::Mistral(p) => p.reset(),
         }
     }
 
@@ -756,6 +778,7 @@ impl Parser {
             Self::Qwen(p) => p.finish(),
             Self::Gemma(p) => p.finish(),
             Self::Flint(p) => p.finish(),
+            Self::Mistral(p) => p.finish(),
         }
     }
 
@@ -767,6 +790,7 @@ impl Parser {
             Self::Qwen(p) => p.awaits_another_stanza(),
             Self::Gemma(p) => p.awaits_another_stanza(),
             Self::Flint(p) => p.awaits_another_stanza(),
+            Self::Mistral(p) => p.awaits_another_stanza(),
         }
     }
 
@@ -785,12 +809,18 @@ impl Parser {
         matches!(self, Self::Flint(_))
     }
 
+    /// True when this parser reads the Mistral dialect.
+    fn is_mistral(&self) -> bool {
+        matches!(self, Self::Mistral(_))
+    }
+
     /// The canonical opener of the dialect this parser reads.
     fn start_marker(&self) -> &'static [u8] {
         match self {
             Self::Qwen(_) => QWEN_START,
             Self::Gemma(_) => GEMMA_START,
             Self::Flint(_) => FLINT_START,
+            Self::Mistral(_) => MISTRAL_START,
         }
     }
 }
@@ -812,6 +842,9 @@ pub struct StreamRenderer<S> {
     /// identically, so this decides which one a stream adopts, and it never
     /// changes after construction.
     flint_opener: bool,
+    /// Whether `[TOOL_CALLS]` is the only stanza opener: true only when built
+    /// for Mistral, and never changed after construction.
+    mistral_opener: bool,
     /// Whether a Qwen stanza that fails at the byte after `<tool_call>` (no
     /// `<function=`) is re-read as Flint: for a consumer that cannot know the
     /// dialect and opts in ([`StreamRenderer::set_flint_sniffing`]).
@@ -928,6 +961,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             syntax,
             gemma_opener: syntax == ToolSyntax::Gemma,
             flint_opener: matches!(syntax, ToolSyntax::Flint | ToolSyntax::Inkling),
+            mistral_opener: matches!(syntax, ToolSyntax::Mistral),
             flint_sniffing: false,
             parser: Parser::for_syntax(syntax),
             viz: ToolViz::default(),
@@ -1881,6 +1915,10 @@ impl<S: RenderSink> StreamRenderer<S> {
             self.scan_flint_byte(c);
             return;
         }
+        if self.parser.is_mistral() {
+            self.scan_mistral_byte();
+            return;
+        }
         match &mut self.scan {
             StanzaScan::Between => {
                 if c == b'<' {
@@ -1981,6 +2019,37 @@ impl<S: RenderSink> StreamRenderer<S> {
         if done {
             self.viz_invoke_end();
         }
+    }
+
+    /// Mistral's display scan: the tool is announced once `[ARGS]` names it,
+    /// and the arguments are shown when the object closes (the JSON object
+    /// is only read whole).
+    fn scan_mistral_byte(&mut self) {
+        let done = self.parser.state() == ParseState::Done;
+        let call = if done {
+            self.parser.calls().last().cloned()
+        } else {
+            self.parser.pending_call()
+        };
+        let Some(call) = call else {
+            return;
+        };
+        if !self.viz.tool_announced {
+            self.viz_tool(&call.name);
+            self.viz.args_shown = 0;
+        }
+        if !done {
+            return;
+        }
+        for arg in call.args.iter().skip(self.viz.args_shown) {
+            self.viz_param_begin(&arg.name);
+            for &b in arg.value.as_bytes() {
+                self.viz_param_raw_byte(b);
+            }
+            self.viz_param_end();
+        }
+        self.viz.args_shown = call.args.len();
+        self.viz_invoke_end();
     }
 
     /// The Qwen dialect's display scan.
@@ -2124,6 +2193,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             &self.stanza_start_tail,
             self.gemma_opener,
             self.flint_opener,
+            self.mistral_opener,
             complete,
             matched,
         )
@@ -2145,6 +2215,11 @@ impl<S: RenderSink> StreamRenderer<S> {
             Dialect::Flint => {
                 if !self.parser.is_flint() {
                     self.parser = Parser::Flint(FlintParser::new());
+                }
+            }
+            Dialect::Mistral => {
+                if !self.parser.is_mistral() {
+                    self.parser = Parser::Mistral(MistralParser::new());
                 }
             }
         }
@@ -2280,7 +2355,10 @@ impl<S: RenderSink> StreamRenderer<S> {
             return;
         }
 
-        if !self.stanza_start_tail.is_empty() || c == b'<' {
+        // The byte every accepted opener begins with: `[` for Mistral's
+        // `[TOOL_CALLS]`, `<` for the rest.
+        let lead = if self.mistral_opener { b'[' } else { b'<' };
+        if !self.stanza_start_tail.is_empty() || c == lead {
             if self.stanza_start_tail.len() < STANZA_START_TAIL_CAP {
                 self.stanza_start_tail.push(c);
             }
@@ -2294,8 +2372,8 @@ impl<S: RenderSink> StreamRenderer<S> {
                 return;
             }
             // The mismatching byte may itself start a new marker: flush all
-            // but the trailing '<' and keep matching from there.
-            if self.stanza_start_tail.len() > 1 && self.stanza_start_tail.last() == Some(&b'<') {
+            // but the trailing lead byte and keep matching from there.
+            if self.stanza_start_tail.len() > 1 && self.stanza_start_tail.last() == Some(&lead) {
                 self.post_think_gap = false;
                 let held = std::mem::take(&mut self.stanza_start_tail);
                 for &b in &held[..held.len() - 1] {
@@ -2305,7 +2383,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                         return;
                     }
                 }
-                self.stanza_start_tail.push(b'<');
+                self.stanza_start_tail.push(lead);
                 return;
             }
             self.flush_start_tail();
@@ -4410,5 +4488,65 @@ mod qwen_dialect_tests {
             "{:?}",
             sr.sink.visible
         );
+    }
+
+    #[test]
+    fn mistral_call_mid_line_is_a_tool_call() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Mistral);
+        sr.push("Let me look.[TOOL_CALLS]read_file[ARGS]{\"path\":\"a\"}");
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        assert_eq!(done.calls.len(), 1);
+        assert_eq!(done.calls[0].name, "read_file");
+        assert_eq!(done.calls[0].arg_value("path"), Some("a"));
+        assert!(sr.sink().visible.starts_with("Let me look."));
+        assert!(!sr.sink().visible.contains("[TOOL_CALLS]"));
+    }
+
+    #[test]
+    fn two_mistral_calls_byte_at_a_time() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Mistral);
+        let text = "[TOOL_CALLS]a[ARGS]{\"x\":1}[TOOL_CALLS]b[ARGS]{\"y\":\"z\"}";
+        for i in 0..text.len() {
+            sr.push(&text[i..=i]);
+        }
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        let names: Vec<_> = done.calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+    }
+
+    #[test]
+    fn mistral_syntax_ignores_qwen_xml() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Mistral);
+        sr.push("<tool_call>x</tool_call>");
+        sr.finish();
+        let done = sr.finished();
+        assert!(done.calls.is_empty());
+        assert!(sr.sink().visible.contains("<tool_call>"));
+    }
+
+    #[test]
+    fn mistral_think_is_reasoning() {
+        #[derive(Default)]
+        struct Both {
+            text: String,
+            think: String,
+        }
+        impl RenderSink for Both {
+            fn visible_text(&mut self, t: &str) {
+                self.text.push_str(t);
+            }
+            fn think_text(&mut self, t: &str) {
+                self.think.push_str(t);
+            }
+        }
+        let mut sr = StreamRenderer::with_syntax(Both::default(), ToolSyntax::Mistral);
+        sr.push("<think>r</think>ok");
+        sr.finish();
+        assert_eq!(sr.sink().think, "r");
+        assert_eq!(sr.sink().text.trim(), "ok");
     }
 }

@@ -12,6 +12,8 @@ pub enum ToolSyntax {
     Flint,
     /// Inkling 2's native tool message, which plank's Inkling engine streams as Flint's text stanza.
     Inkling,
+    /// `NemoChonk`'s `[TOOL_CALLS]NAME[ARGS]{json}`.
+    Mistral,
 }
 
 impl ToolSyntax {
@@ -25,6 +27,8 @@ impl ToolSyntax {
     pub fn for_model_name(name: &str) -> Self {
         if name.starts_with("Inkling") {
             Self::Inkling
+        } else if name.starts_with("NemoChonk") {
+            Self::Mistral
         } else if name.starts_with("Flint") {
             Self::Flint
         } else if name.starts_with("Gemma 4") {
@@ -43,6 +47,7 @@ impl ToolSyntax {
             Self::Gemma => "gemma",
             Self::Flint => "flint",
             Self::Inkling => "inkling",
+            Self::Mistral => "mistral",
         }
     }
 
@@ -55,6 +60,7 @@ impl ToolSyntax {
             "gemma" => Self::Gemma,
             "flint" => Self::Flint,
             "inkling" => Self::Inkling,
+            "mistral" => Self::Mistral,
             _ => return None,
         })
     }
@@ -81,6 +87,7 @@ mod tests {
             ToolSyntax::Inkling
         );
         assert!(!ToolSyntax::Inkling.is_xml_tool_call());
+        assert!(!ToolSyntax::Mistral.is_xml_tool_call());
     }
 
     #[test]
@@ -131,10 +138,25 @@ mod tests {
             ToolSyntax::Gemma,
             ToolSyntax::Flint,
             ToolSyntax::Inkling,
+            ToolSyntax::Mistral,
         ] {
             assert_eq!(ToolSyntax::from_id(s.id()), Some(s));
         }
         assert_eq!(ToolSyntax::from_id("dsml"), None);
         assert_eq!(ToolSyntax::from_id("dsml41"), None);
+    }
+
+    #[test]
+    fn for_model_name_picks_mistral_for_nemochonk() {
+        assert_eq!(
+            ToolSyntax::for_model_name("NemoChonk Nano 95B A7B"),
+            ToolSyntax::Mistral
+        );
+    }
+
+    #[test]
+    fn mistral_id_round_trips() {
+        assert_eq!(ToolSyntax::Mistral.id(), "mistral");
+        assert_eq!(ToolSyntax::from_id("mistral"), Some(ToolSyntax::Mistral));
     }
 }

@@ -52,6 +52,8 @@ impl From<trace_stream::syntax::ToolSyntax> for ModelFamily {
             trace_stream::syntax::ToolSyntax::Gemma => Self::Gemma,
             trace_stream::syntax::ToolSyntax::Flint => Self::Flint,
             trace_stream::syntax::ToolSyntax::Inkling => Self::Inkling,
+            // todo(nemochonk): a family of its own once the engine is wired.
+            trace_stream::syntax::ToolSyntax::Mistral => Self::Unknown,
         }
     }
 }

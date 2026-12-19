@@ -651,7 +651,8 @@ fn build_tools_prompt_parts_with_wasm(
             wasm_tools,
             gpu_suspend,
         ),
-        ToolSyntax::Flint => build_flint_tools_prompt_parts(
+        // todo(nemochonk): Task 5 replaces this with the Mistral builder.
+        ToolSyntax::Flint | ToolSyntax::Mistral => build_flint_tools_prompt_parts(
             profile_prompt_source(),
             mcp_servers,
             wasm_tools,
@@ -1712,7 +1713,8 @@ fn append_gpu_suspend_note(out: &mut String, syntax: ToolSyntax) {
     out.push_str(match syntax {
         ToolSyntax::Qwen => GPU_SUSPEND_EXAMPLE_QWEN,
         ToolSyntax::Gemma => GPU_SUSPEND_EXAMPLE_GEMMA,
-        ToolSyntax::Flint => GPU_SUSPEND_EXAMPLE_FLINT,
+        // todo(nemochonk): Task 5 gives Mistral its own example.
+        ToolSyntax::Flint | ToolSyntax::Mistral => GPU_SUSPEND_EXAMPLE_FLINT,
         // Deliberate: Inkling's native tool format is translated to and from
         // Flint's stanza at the family boundary, but its prompt shows its own.
         ToolSyntax::Inkling => GPU_SUSPEND_EXAMPLE_INKLING,
@@ -2317,7 +2319,8 @@ pub fn build_short_system_prompt_reminder(
     let mut out = String::from("\n\n[System prompt reminder follows.]\n");
     out.push_str(match syntax {
         ToolSyntax::Qwen => qwen_syntax_reminder(),
-        ToolSyntax::Flint => flint_syntax_reminder(),
+        // todo(nemochonk): Task 5 gives Mistral its own reminder.
+        ToolSyntax::Flint | ToolSyntax::Mistral => flint_syntax_reminder(),
         // Deliberate: its own reminder; the model never sees Flint's stanza.
         ToolSyntax::Inkling => inkling_syntax_reminder(),
         ToolSyntax::Gemma => gemma_syntax_reminder(),
