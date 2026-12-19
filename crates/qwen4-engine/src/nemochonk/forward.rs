@@ -153,7 +153,10 @@ fn trunk(
 /// after earlier blocks (or this block's mixer, when its FFN fails) have
 /// advanced their state while `st.pos` has not moved, so `st` is then
 /// inconsistent and the caller must restore it from a snapshot (a clone taken
-/// before the call) rather than retry on it.
+/// before the call) rather than retry on it. With `want_logits`, a failed
+/// read of the head weights comes after every block ran and `st.pos` moved:
+/// the state is fully advanced but no logits came back, so `st.pos` cannot
+/// tell a partial step from a whole one.
 pub fn step(
     m: &Model,
     pool: &Pool,

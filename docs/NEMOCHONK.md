@@ -85,7 +85,7 @@ hidden state and `output` maps it to logits.
 ## MXFP4 and the other weight types
 
 Despite the file's name, only the routed expert tensors are MXFP4:
-`ffn_up_exps` and `ffn_down_exps`, which hold most of the bytes. Every dense
+`ffn_up_exps` and `ffn_down_exps`. Every dense
 projection (attention, GDN, the shared expert, the latent down and up
 projections, the dense FFNs, the indexer's key and query) and the embedding
 and `output` tables are Q8_0. The hyper-connection mixes (`hc_attn_mix`,
@@ -198,8 +198,9 @@ from llama.cpp with `-ngl 0` (its CPU path, so the oracle is not itself a
 GPU result), or both.
 
 The `layer_sums` triage path (`forward::layer_sums` against
-`layer_sums.json`) has never been used to find a real divergence, so it is
-unproven as a debugging tool.
+`layer_sums.json`) is unproven. The parity test prints it only when a prompt
+fails, and every prompt has passed, so it has not yet located a divergence
+and its per-block sums have not been shown to line up with llama.cpp's.
 
 The whole file ends up resident: every tensor read with `pread` stays in
 memory, about 50 GiB after one full pass. Plan 2 should map the file
