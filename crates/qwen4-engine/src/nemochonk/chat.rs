@@ -10,8 +10,8 @@
 //! messages emits its tool calls and `</s>` once, after the last, and a run of
 //! tool results is emitted once, after the last.
 
+use crate::tokenizer::Vocab;
 use serde_json::Value;
-use std::fmt::Write as _;
 
 /// The `reasoning_effort` setting of `[MODEL_SETTINGS]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +86,36 @@ fn role(m: &Message) -> Role {
     }
 }
 
+/// One piece of rendered output: a control token, spelled as the template
+/// writes it, or plain text.
+#[derive(Debug, PartialEq, Eq)]
+enum Seg {
+    Control(&'static str),
+    Text(String),
+}
+
+/// Collects the render walk as segments; adjacent text is merged, so the
+/// tokenizer sees every text run whole, as llama.cpp does.
+#[derive(Default)]
+struct Sink(Vec<Seg>);
+
+impl Sink {
+    fn control(&mut self, name: &'static str) {
+        self.0.push(Seg::Control(name));
+    }
+
+    fn text(&mut self, s: &str) {
+        if s.is_empty() {
+            return;
+        }
+        if let Some(Seg::Text(t)) = self.0.last_mut() {
+            t.push_str(s);
+        } else {
+            self.0.push(Seg::Text(s.to_string()));
+        }
+    }
+}
+
 /// Jinja's `tojson` as minja writes it: `", "` and `": "` separators, keys in
 /// insertion order, non-ASCII left as is.
 fn tojson(v: &Value, out: &mut String) {
@@ -116,11 +146,12 @@ fn tojson(v: &Value, out: &mut String) {
     }
 }
 
-fn tools_block(tools: &[Tool], out: &mut String) {
-    out.push_str("[AVAILABLE_TOOLS][");
+fn tools_block(tools: &[Tool], out: &mut Sink) {
+    out.control("[AVAILABLE_TOOLS]");
+    let mut json = String::from("[");
     for (i, t) in tools.iter().enumerate() {
         if i > 0 {
-            out.push_str(", ");
+            json.push_str(", ");
         }
         // `fn.parameters or {}`
         let params = match &t.parameters {
@@ -134,19 +165,21 @@ fn tools_block(tools: &[Tool], out: &mut String) {
         let mut f = serde_json::Map::new();
         f.insert("type".into(), Value::String("function".into()));
         f.insert("function".into(), Value::Object(spec));
-        tojson(&Value::Object(f), out);
+        tojson(&Value::Object(f), &mut json);
     }
-    out.push_str("][/AVAILABLE_TOOLS]");
+    json.push(']');
+    out.text(&json);
+    out.control("[/AVAILABLE_TOOLS]");
 }
 
 /// The template's `content` macro for a string message: a non-empty text is
 /// preceded by a blank line when an earlier message of the run already wrote text.
-fn content(text: &str, wrote_text: &mut bool, out: &mut String) {
+fn content(text: &str, wrote_text: &mut bool, out: &mut Sink) {
     if !text.is_empty() {
         if *wrote_text {
-            out.push_str("\n\n");
+            out.text("\n\n");
         }
-        out.push_str(text);
+        out.text(text);
         *wrote_text = true;
     }
 }
@@ -170,6 +203,45 @@ pub fn render(
     _add_generation_prompt: bool,
 ) -> String {
     let mut out = String::new();
+    for seg in segments(messages, tools, effort).0 {
+        match seg {
+            Seg::Control(c) => out.push_str(c),
+            Seg::Text(t) => out.push_str(&t),
+        }
+    }
+    out
+}
+
+/// The same conversation as [`render`], as token ids (BOS first): control
+/// tokens are emitted by id, and every piece of message, tool and JSON text is
+/// tokenized as plain text, so message content can never become a control
+/// token. Ids are `i32`, as the vocab's.
+///
+/// # Panics
+/// If `vocab` is not a `NemoChonk` vocab (a control token is missing).
+#[must_use]
+pub fn render_tokens(
+    vocab: &Vocab,
+    messages: &[Message],
+    tools: &[Tool],
+    effort: Effort,
+) -> Vec<i32> {
+    let mut ids = vec![vocab.bos];
+    for seg in segments(messages, tools, effort).0 {
+        match seg {
+            Seg::Control(c) => ids.push(
+                vocab
+                    .nemochonk_special(c)
+                    .unwrap_or_else(|| panic!("NemoChonk vocab lacks {c}")),
+            ),
+            Seg::Text(t) => ids.extend(vocab.tokenize_text(&t)),
+        }
+    }
+    ids
+}
+
+fn segments(messages: &[Message], tools: &[Tool], effort: Effort) -> Sink {
+    let mut out = Sink::default();
     let mut first_user = true;
     let mut wrote_text = false;
     let mut results: Vec<&str> = Vec::new();
@@ -182,9 +254,9 @@ pub fn render(
         }
         match m {
             Message::System(text) => {
-                out.push_str("[SYSTEM_PROMPT]");
+                out.control("[SYSTEM_PROMPT]");
                 content(text, &mut wrote_text, &mut out);
-                out.push_str("[/SYSTEM_PROMPT]");
+                out.control("[/SYSTEM_PROMPT]");
             }
             Message::User(text) => {
                 if first_user {
@@ -192,18 +264,16 @@ pub fn render(
                     if !tools.is_empty() {
                         tools_block(tools, &mut out);
                     }
-                    let _ = write!(
-                        out,
-                        "[MODEL_SETTINGS]{{\"reasoning_effort\": \"{}\"}}[/MODEL_SETTINGS]",
-                        effort.name()
-                    );
+                    out.control("[MODEL_SETTINGS]");
+                    out.text(&format!("{{\"reasoning_effort\": \"{}\"}}", effort.name()));
+                    out.control("[/MODEL_SETTINGS]");
                 }
                 if first {
-                    out.push_str("[INST]");
+                    out.control("[INST]");
                 }
                 content(text, &mut wrote_text, &mut out);
                 if last {
-                    out.push_str("[/INST]");
+                    out.control("[/INST]");
                 }
             }
             Message::Assistant {
@@ -212,9 +282,9 @@ pub fn render(
                 ..
             } => {
                 if !reasoning.is_empty() {
-                    out.push_str("[THINK]");
-                    out.push_str(reasoning);
-                    out.push_str("[/THINK]");
+                    out.control("[THINK]");
+                    out.text(reasoning);
+                    out.control("[/THINK]");
                     wrote_text = false;
                 }
                 content(text, &mut wrote_text, &mut out);
@@ -225,10 +295,10 @@ pub fn render(
                     for a in &messages[start..=i] {
                         if let Message::Assistant { calls, .. } = a {
                             for c in calls {
-                                out.push_str("[TOOL_CALLS]");
-                                out.push_str(&c.name);
-                                out.push_str("[ARGS]");
-                                out.push_str(if c.arguments.is_empty() {
+                                out.control("[TOOL_CALLS]");
+                                out.text(&c.name);
+                                out.control("[ARGS]");
+                                out.text(if c.arguments.is_empty() {
                                     "{}"
                                 } else {
                                     &c.arguments
@@ -236,17 +306,17 @@ pub fn render(
                             }
                         }
                     }
-                    out.push_str("</s>");
+                    out.control("</s>");
                 }
             }
             Message::ToolResult(text) => {
                 results.push(text);
                 if last {
                     for t in results.drain(..) {
-                        out.push_str("[TOOL_RESULTS]");
+                        out.control("[TOOL_RESULTS]");
                         let mut fresh = false;
                         content(t, &mut fresh, &mut out);
-                        out.push_str("[/TOOL_RESULTS]");
+                        out.control("[/TOOL_RESULTS]");
                     }
                 }
             }
