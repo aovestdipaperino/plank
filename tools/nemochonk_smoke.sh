@@ -2,7 +2,8 @@
 # Copyright (c) 2026 Enzo Lombardi
 # SPDX-License-Identifier: MIT
 #
-# End-to-end smoke test of plank on a NemoChonk GGUF (CPU engine): a plain
+# End-to-end smoke test of plank on a NemoChonk GGUF (Metal on macOS, the
+# CPU elsewhere; each run's "model ready" line names the device): a plain
 # answer (the cold first launch), a second launch that must restore the
 # system-prompt checkpoint instead of prefilling it, a prompt that should make
 # the model call a tool, and a `fix` run that must edit calc.py so its sub
@@ -18,8 +19,10 @@
 # Every launch also lists the KV blobs it left (the system-prompt checkpoint
 # and the session payload, with their sizes) before the session blob is
 # deleted.
-# The CPU engine prefills at about 2 tokens per second, so the cold first
-# launch alone can take half an hour; the whole script one to two hours.
+# On Metal the engine prefills at about 130 tokens per second, so the whole
+# script takes a few minutes; the CPU engine prefills at about 2, where the
+# cold first launch alone can take half an hour and the script one to two
+# hours.
 # NEMOCHONK_SMOKE_CTX overrides the window (default 8192).
 set -eu
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
