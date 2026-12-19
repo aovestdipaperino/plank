@@ -13,6 +13,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use super::config::{Config, Ffn, Mixer};
@@ -35,12 +36,35 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    fn cols(&self) -> usize {
+    /// Values per row (`dims[0]`).
+    #[must_use]
+    pub fn cols(&self) -> usize {
         to_usize(self.dims[0])
     }
 
-    fn rows(&self) -> usize {
+    /// Rows: the product of every dimension after the first (all experts'
+    /// rows for a 3-D tensor).
+    #[must_use]
+    pub fn rows(&self) -> usize {
         to_usize(self.dims[1..].iter().product())
+    }
+
+    /// Values in the whole tensor.
+    #[must_use]
+    pub fn n_elems(&self) -> usize {
+        to_usize(self.dims.iter().product())
+    }
+
+    /// The shard file holding the tensor.
+    #[must_use]
+    pub const fn shard(&self) -> usize {
+        self.shard
+    }
+
+    /// The tensor's absolute byte offset in its shard file.
+    #[must_use]
+    pub const fn file_offset(&self) -> u64 {
+        self.offset
     }
 
     /// The tensor's size in bytes.
@@ -157,6 +181,8 @@ pub struct Model {
     output_norm: Tensor,
     head_read: Tensor,
     layers: Vec<Layer>,
+    /// Bytes held by the lazy caches (`data` and `values` of every tensor).
+    resident: AtomicU64,
 }
 
 /// Which types a role accepts.
@@ -400,6 +426,7 @@ impl Model {
             layers,
             files,
             cfg,
+            resident: AtomicU64::new(0),
         })
     }
 
@@ -432,6 +459,114 @@ impl Model {
         &self.head_read
     }
 
+    /// `token_embd`; read it a row at a time ([`Self::embedding`],
+    /// [`EmbdRows`]), never whole.
+    #[must_use]
+    pub fn token_embd(&self) -> &Tensor {
+        &self.token_embd
+    }
+
+    /// Every tensor the forward pass reads apart from `token_embd`, in file
+    /// binding order: block by block, then `output_norm`, `hc_head_read` and
+    /// `output`. What a backend that holds the model resident uploads.
+    #[must_use]
+    pub fn trunk_tensors(&self) -> Vec<&Tensor> {
+        let mut out = Vec::new();
+        for l in &self.layers {
+            out.extend([&l.attn_read.read, &l.attn_read.norm]);
+            out.extend([&l.attn_write.mix, &l.attn_write.write]);
+            match &l.mixer {
+                MixerW::Gdn(g) => out.extend([
+                    &g.wq, &g.wk, &g.wv, &g.wg, &g.wo, &g.conv, &g.alpha, &g.beta, &g.a, &g.dt_b,
+                    &g.norm,
+                ]),
+                MixerW::Attn(a) => out.extend([
+                    &a.wq,
+                    &a.wk,
+                    &a.wv,
+                    &a.wo,
+                    &a.idx_k,
+                    &a.idx_k_norm,
+                    &a.idx_k_norm_b,
+                    &a.idx_q_norm,
+                    &a.idx_q_norm_b,
+                    &a.idx_q_b,
+                    &a.idx_proj,
+                ]),
+            }
+            if let Some(r) = &l.ffn_read {
+                out.extend([&r.read, &r.norm]);
+            }
+            if let Some(w) = &l.ffn_write {
+                out.extend([&w.mix, &w.write]);
+            }
+            match &l.ffn {
+                FfnW::None => {}
+                FfnW::Dense(d) => out.extend([&d.up, &d.down]),
+                FfnW::Moe(m) => {
+                    out.extend([
+                        &m.read.read,
+                        &m.read.norm,
+                        &m.gate,
+                        &m.bias,
+                        &m.latent_down,
+                        &m.latent_up,
+                        &m.routed_norm,
+                        &m.up_exps,
+                        &m.down_exps,
+                        &m.up_sh,
+                        &m.down_sh,
+                    ]);
+                }
+            }
+        }
+        out.extend([&self.output_norm, &self.head_read, &self.output]);
+        out
+    }
+
+    /// Reads `buf.len()` bytes of `t` from byte `off` within the tensor,
+    /// straight from the file: never through, and never into, the lazy
+    /// caches.
+    ///
+    /// # Errors
+    /// `Error::Format` if the range is outside the tensor; `Error::Io` when
+    /// the read fails.
+    pub fn read_tensor_at(&self, t: &Tensor, buf: &mut [u8], off: u64) -> Result<()> {
+        if off.saturating_add(buf.len() as u64) > t.bytes {
+            return Err(Error::Format(format!(
+                "read of {} bytes at {off} is outside tensor {} ({} bytes)",
+                buf.len(),
+                t.name,
+                t.bytes
+            )));
+        }
+        pread_exact(&self.files[t.shard], buf, t.offset + off)?;
+        Ok(())
+    }
+
+    /// Bytes the lazy caches ([`Self::rows`], [`Self::expert`],
+    /// [`Self::f32s`]) hold now; 0 until one of them first reads a tensor.
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
+        self.resident.load(Ordering::Relaxed)
+    }
+
+    /// A row reader for `token_embd` with its own handle on the file, so it
+    /// outlives no borrow of `self`.
+    ///
+    /// # Errors
+    /// `Error::Io` when the file handle cannot be duplicated.
+    pub fn embd_rows(&self) -> Result<EmbdRows> {
+        let t = &self.token_embd;
+        Ok(EmbdRows {
+            file: self.files[t.shard].try_clone()?,
+            offset: t.offset,
+            ty: t.ty,
+            cols: t.cols(),
+            n_vocab: t.dims[1],
+        })
+    }
+
     fn resident(&self, t: &Tensor) -> Result<Arc<[u8]>> {
         if let Some(d) = t.data.get() {
             return Ok(Arc::clone(d));
@@ -439,7 +574,11 @@ impl Model {
         let mut buf = vec![0u8; to_usize(t.bytes)];
         pread_exact(&self.files[t.shard], &mut buf, t.offset)?;
         let d: Arc<[u8]> = buf.into();
-        Ok(Arc::clone(t.data.get_or_init(|| d)))
+        let held = t.data.get_or_init(|| Arc::clone(&d));
+        if Arc::ptr_eq(held, &d) {
+            self.resident.fetch_add(t.bytes, Ordering::Relaxed);
+        }
+        Ok(Arc::clone(held))
     }
 
     /// The whole of a tensor as rows, resident after first use.
@@ -501,7 +640,12 @@ impl Model {
             _ => bf16::dequant_row(&raw, &mut vals),
         }
         let vals: Arc<[f32]> = vals.into();
-        Ok(Arc::clone(t.values.get_or_init(|| vals)))
+        let held = t.values.get_or_init(|| Arc::clone(&vals));
+        if Arc::ptr_eq(held, &vals) {
+            self.resident
+                .fetch_add(4 * vals.len() as u64, Ordering::Relaxed);
+        }
+        Ok(Arc::clone(held))
     }
 
     /// Token `token`'s embedding row, read by `pread`; never resident.
@@ -511,25 +655,84 @@ impl Model {
     /// read fails.
     pub fn embedding(&self, token: u32, out: &mut [f32]) -> Result<()> {
         let t = &self.token_embd;
-        let tok = u64::from(token);
-        if tok >= t.dims[1] {
-            return Err(Error::Format(format!(
-                "token {token} is outside the vocabulary"
-            )));
-        }
-        let rb = t.ty.row_bytes(t.cols());
-        let mut buf = vec![0u8; rb];
-        pread_exact(&self.files[t.shard], &mut buf, t.offset + tok * rb as u64)?;
-        let dst = &mut out[..t.cols()];
-        match t.ty {
-            // `bind` with `Kind::Dense` admits only these four types (the
-            // shipped file's table is Q8_0), so MXFP4 cannot reach here.
-            WType::Q8_0 => q8_0::dequant_row(&buf, dst),
-            WType::F16 => f16::dequant_row(&buf, dst),
-            WType::Bf16 => bf16::dequant_row(&buf, dst),
-            _ => qf32::dequant_row(&buf, dst),
-        }
-        Ok(())
+        embedding_row(
+            &self.files[t.shard],
+            t.offset,
+            t.ty,
+            t.cols(),
+            t.dims[1],
+            token,
+            out,
+        )
+    }
+}
+
+/// Token `token`'s row of a `[cols, n_vocab]` table at `offset` in `file`,
+/// dequantised into `out[..cols]`.
+fn embedding_row(
+    file: &File,
+    offset: u64,
+    ty: WType,
+    cols: usize,
+    n_vocab: u64,
+    token: u32,
+    out: &mut [f32],
+) -> Result<()> {
+    let tok = u64::from(token);
+    if tok >= n_vocab {
+        return Err(Error::Format(format!(
+            "token {token} is outside the vocabulary"
+        )));
+    }
+    let rb = ty.row_bytes(cols);
+    let mut buf = vec![0u8; rb];
+    pread_exact(file, &mut buf, offset + tok * rb as u64)?;
+    let dst = &mut out[..cols];
+    match ty {
+        // `bind` with `Kind::Dense` admits only these four types (the
+        // shipped file's table is Q8_0), so MXFP4 cannot reach here.
+        WType::Q8_0 => q8_0::dequant_row(&buf, dst),
+        WType::F16 => f16::dequant_row(&buf, dst),
+        WType::Bf16 => bf16::dequant_row(&buf, dst),
+        _ => qf32::dequant_row(&buf, dst),
+    }
+    Ok(())
+}
+
+/// `token_embd` read one row per token from its own file handle
+/// ([`Model::embd_rows`]): what a backend that keeps the table host-side
+/// holds instead of the 855 MB tensor.
+#[derive(Debug)]
+pub struct EmbdRows {
+    file: File,
+    offset: u64,
+    ty: WType,
+    cols: usize,
+    n_vocab: u64,
+}
+
+impl EmbdRows {
+    /// `n_embd`.
+    #[must_use]
+    pub const fn cols(&self) -> usize {
+        self.cols
+    }
+
+    /// Token `token`'s embedding into `out[..cols]`, as [`Model::embedding`].
+    ///
+    /// # Errors
+    /// `Error::Format` for a token past the vocabulary; `Error::Io` when the
+    /// read fails.
+    pub fn row(&self, token: u32, out: &mut [f32]) -> Result<()> {
+        embedding_row(
+            &self.file,
+            self.offset,
+            self.ty,
+            self.cols,
+            self.n_vocab,
+            token,
+            out,
+        )
     }
 }
 
@@ -588,6 +791,7 @@ mod tests {
             output_norm: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
             head_read: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
             layers: Vec::new(),
+            resident: AtomicU64::new(0),
         };
         let e1 = model.expert(&t, 1).expect("expert 1");
         std::fs::remove_file(&path).ok();
@@ -596,6 +800,60 @@ mod tests {
         let first = u8::try_from(3 * row + 1).expect("small");
         assert_eq!(e1.data[e1.start], first);
         assert_eq!(e1.data[e1.start + row], first + 17);
+    }
+
+    /// `resident_bytes` is 0 at open and through `read_tensor_at` and
+    /// `trunk_tensors`, then counts each lazy cache fill exactly once.
+    #[test]
+    fn resident_bytes_counts_the_lazy_caches() {
+        let dims = super::super::toy::ToyDims::metal();
+        let path =
+            std::env::temp_dir().join(format!("nemochonk_resident_{}.gguf", std::process::id()));
+        super::super::toy::write_with(&path, &dims).expect("write toy");
+        let m = Model::open(&path).expect("open");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(m.resident_bytes(), 0);
+        let all = m.trunk_tensors();
+        assert!(all.iter().all(|t| t.name != "token_embd.weight"));
+        assert_eq!(all.last().map(|t| t.name.as_str()), Some("output.weight"));
+        let mut head = vec![0u8; 34];
+        m.read_tensor_at(m.output(), &mut head, 0).expect("read");
+        let e = m
+            .read_tensor_at(m.output(), &mut head, m.output().byte_len() - 1)
+            .expect_err("past the end");
+        assert!(e.to_string().contains("output.weight"), "{e}");
+        assert_eq!(m.resident_bytes(), 0);
+        m.rows(m.output()).expect("rows");
+        m.rows(m.output()).expect("rows again");
+        assert_eq!(m.resident_bytes(), m.output().byte_len());
+        let norm = m.output_norm();
+        m.f32s(norm).expect("f32s");
+        let n = norm.n_elems() as u64;
+        assert_eq!(
+            m.resident_bytes(),
+            m.output().byte_len() + norm.byte_len() + 4 * n
+        );
+    }
+
+    /// The METAL toy keeps the hyper-connection mixes and `indexer.proj` in
+    /// BF16 as shipped, and the CPU reads them.
+    #[test]
+    fn the_metal_toy_has_the_shipped_bf16_tensors() {
+        let dims = super::super::toy::ToyDims::metal();
+        let path = std::env::temp_dir().join(format!("nemochonk_bf16_{}.gguf", std::process::id()));
+        super::super::toy::write_with(&path, &dims).expect("write toy");
+        let m = Model::open(&path).expect("open");
+        std::fs::remove_file(&path).ok();
+        let l = m.layer(2);
+        let MixerW::Attn(a) = &l.mixer else {
+            panic!("block 2 is attention")
+        };
+        assert_eq!(a.idx_proj.ty, WType::Bf16);
+        assert_eq!(l.attn_write.mix.ty, WType::Bf16);
+        assert_eq!(l.ffn_write.as_ref().expect("ffn").mix.ty, WType::Bf16);
+        assert_eq!(l.attn_write.write.ty, WType::F32);
+        let mix = m.f32s(&l.attn_write.mix).expect("f32s");
+        assert!(mix.iter().all(|v| v.is_finite()) && (mix[0] - 1.0).abs() < 0.1);
     }
 
     #[test]

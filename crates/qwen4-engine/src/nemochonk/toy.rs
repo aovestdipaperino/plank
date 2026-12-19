@@ -18,7 +18,8 @@
 //!
 //! [`ToyShape::METAL`] ([`ToyDims::metal`]) is the same model at widths the
 //! reused Metal kernels can run: every row a multiple of 32, attention
-//! `head_dim` 256, six blocks, and the projections in `Q8_0` as shipped.
+//! `head_dim` 256, six blocks, the projections in `Q8_0` and the
+//! hyper-connection mixes and `indexer.proj` in BF16, as shipped.
 //!
 //! Values come from a seeded LCG: projections uniform in a small range,
 //! norms near 1, `ssm_a` negative, hyper-connection mixes near the identity,
@@ -47,8 +48,21 @@ pub enum DenseInit {
     F32,
     /// `Q8_0`, uniform in `±1/sqrt(fan_in)` (the embedding in `±1`), as the
     /// shipped file's projections, so the Metal backend's `Q8_0` paths run.
-    /// The router (`ffn_gate_inp`) and `indexer.proj` stay F32 either way.
+    /// The router (`ffn_gate_inp`) stays F32 either way; `indexer.proj`
+    /// follows [`SmallInit`].
     Q8_0,
+}
+
+/// How the toy stores the small tensors the shipped file keeps as BF16
+/// (`hc_attn_mix`, `hc_ffn_mix`, `indexer.proj`; every other small tensor
+/// ships as F32).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmallInit {
+    /// F32, as the Plan 2 toy.
+    F32,
+    /// BF16, as shipped: the same seeded values rounded to BF16, so the
+    /// Metal loader's BF16-to-f32 conversion runs.
+    Bf16,
 }
 
 /// The toy's widths and block layout. The GDN head shape (`GDN_DK`,
@@ -76,6 +90,7 @@ pub struct ToyShape {
     /// One `(mixer, ffn)` per block, in order.
     pub blocks: &'static [(Mixer, ToyFfn)],
     pub dense: DenseInit,
+    pub small: SmallInit,
 }
 
 impl ToyShape {
@@ -101,6 +116,7 @@ impl ToyShape {
             (Mixer::Gdn, ToyFfn::Moe),
         ],
         dense: DenseInit::F32,
+        small: SmallInit::F32,
     };
 
     /// A toy the reused Metal kernels can run: every row width a multiple of
@@ -109,7 +125,8 @@ impl ToyShape {
     /// projections as shipped, a vocabulary padded to 320, 16 experts with 4
     /// used, and six blocks: GDN with each FFN kind (dense, none, `MoE`), and
     /// two non-adjacent attention blocks with a `MoE`, as every shipped
-    /// attention block has.
+    /// attention block has. The hyper-connection mixes and `indexer.proj`
+    /// are BF16, as shipped.
     pub const METAL: Self = Self {
         n_embd: 256,
         n_vocab: 320,
@@ -132,6 +149,7 @@ impl ToyShape {
             (Mixer::Gdn, ToyFfn::Dense),
         ],
         dense: DenseInit::Q8_0,
+        small: SmallInit::Bf16,
     };
 
     /// `block_count`.
@@ -246,6 +264,7 @@ const T_ARRAY: u32 = 9;
 /// ggml tensor types.
 const GGML_F32: u32 = 0;
 const GGML_Q8_0: u32 = 8;
+const GGML_BF16: u32 = 30;
 const GGML_MXFP4: u32 = 39;
 const ALIGN: usize = 32;
 
@@ -513,6 +532,21 @@ impl Gen<'_> {
         self.w.tensor(name, dims, GGML_F32, &bytes);
     }
 
+    /// A small tensor the shipped file keeps as BF16: F32 or BF16 as
+    /// [`SmallInit`] says. BF16 rounds each value to nearest even.
+    fn small(&mut self, name: &str, dims: &[usize], mut f: impl FnMut(&mut Lcg) -> f32) {
+        match self.shape.small {
+            SmallInit::F32 => self.f32(name, dims, f),
+            SmallInit::Bf16 => {
+                let n: usize = dims.iter().product();
+                let bytes: Vec<u8> = (0..n)
+                    .flat_map(|_| bf16_bits(f(self.rng)).to_le_bytes())
+                    .collect();
+                self.w.tensor(name, dims, GGML_BF16, &bytes);
+            }
+        }
+    }
+
     /// A `Q8_0` tensor uniform in about `±scale`: per 34-byte block of 32
     /// values, the f16 scale `scale / 127` and 32 seeded codes in `-127..=127`.
     fn q8_0(&mut self, name: &str, dims: &[usize], scale: f32) {
@@ -584,7 +618,7 @@ impl Gen<'_> {
     fn hc_write(&mut self, il: usize, mix: &str, write: &str) {
         let s = ToyDims::N_STREAM;
         let mut i = 0;
-        self.f32(&format!("blk.{il}.{mix}.weight"), &[s, s], |r| {
+        self.small(&format!("blk.{il}.{mix}.weight"), &[s, s], |r| {
             let diag = if i % (s + 1) == 0 { 1.0 } else { 0.0 };
             i += 1;
             diag + r.uniform(0.05)
@@ -632,7 +666,7 @@ impl Gen<'_> {
         self.norm(&t("indexer.q_norm.weight"), &[e]);
         self.bias(&t("indexer.q_norm.bias"), &[e]);
         self.proj(&t("indexer.attn_q_b.weight"), &[e, id * ih]);
-        self.proj_f32(&t("indexer.proj.weight"), &[e, ih]);
+        self.small(&t("indexer.proj.weight"), &[e, ih], |r| r.uniform(0.25));
     }
 
     fn moe(&mut self, il: usize) {
@@ -650,6 +684,13 @@ impl Gen<'_> {
         self.proj(&t("ffn_up_shexp.weight"), &[e, w]);
         self.proj(&t("ffn_down_shexp.weight"), &[w, e]);
     }
+}
+
+/// `v` as BF16 bits, rounded to nearest even (the toy's values are finite).
+fn bf16_bits(v: f32) -> u16 {
+    let b = v.to_bits();
+    let rounded = b + 0x7fff + ((b >> 16) & 1);
+    u16::try_from(rounded >> 16).expect("16 bits")
 }
 
 fn tensors(writer: &mut Writer, rng: &mut Lcg, shape: &ToyShape) {

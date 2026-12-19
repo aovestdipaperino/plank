@@ -10,6 +10,7 @@
 //! This is the one module of the crate with `unsafe` code: Objective-C
 //! message sends to Metal and raw access to shared-storage buffer contents.
 
+pub mod nemochonk;
 pub mod ops;
 pub mod profile;
 pub mod qwen4;
