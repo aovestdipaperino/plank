@@ -1171,6 +1171,30 @@ The family's design notes are in `docs/NEMOCHONK.md`; these are the traps.
   integer dot products. The f32 reference sits within 0.0008 to 0.1 of Metal,
   so it is checked against the Metal oracle, and a gap that grows with length
   is not by itself evidence of a bug. `tests/nemochonk_logits_parity.rs`.
+- **Consecutive user sections render as two `[INST]` pairs, not one joined
+  message.** The template joins consecutive user messages with `"\n\n"`
+  inside a single `[INST]`; plank's sections do not, so a turn interrupted
+  before the model wrote anything (no assistant section recorded) is followed
+  by a second `[INST]...[/INST]` pair. The prompt differs from the template's
+  but stays valid, and keeping each user section its own span is what lets the
+  adapter reuse the cache. `crates/native-engine/src/nemochonkengine.rs`
+  (module comment, "Documented deviations").
+- **`--nothink` is a closed `[THINK][/THINK]`, not a banned `[THINK]`.** The
+  template's lowest effort (`low`) still reasons, and with `[THINK]` merely
+  banned the real model opened its reply with `[TOOL_CALLS]` and wrote its
+  reasoning as prose. Under `ThinkMode::Off` the generation prefix is an empty
+  closed think block and `[THINK]` stays banned; the block is recorded with
+  the reply's ids but is not part of its text, and `render_section` restores
+  it on a rebuild. `nothink_opening` in `nemochonkengine.rs`.
+- **CPU prefill is the cost of a NemoChonk launch.** On the 128 GiB Mac the
+  CPU prefills at about 1.45 tokens per second at plank's 5,400-token system
+  prompt (about 2 on short prompts; attention and the indexer grow with
+  depth), so the first launch spent 1 h 02 min before answering, on a machine
+  the smoke script marked NOT QUIET (read it as an upper bound). The
+  system-prompt checkpoint makes the next launch 28 s wall. Decode held 1.7 to
+  2.0 tokens per second, with a peak resident size of 51.7 GiB.
+  `docs/NEMOCHONK.md` ("End-to-end in plank (CPU)"),
+  `tools/nemochonk_smoke.sh`.
 
 ## Part 2 — Environment & tooling
 

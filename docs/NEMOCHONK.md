@@ -10,9 +10,48 @@ not fit. The reference implementation is llama.cpp at commit 50e24fd
 `crates/qwen4-engine/src/nemochonk/` cites the function it follows, the way
 the Qwen4 code cites `ds4.c`.
 
-This document describes the CPU reference that exists today. It is the
-foundation for a Metal engine and for wiring the family into plank, neither of
-which is done yet.
+This document describes the CPU reference and how plank runs it. The family
+is wired into plank on the CPU only; a Metal engine is a later plan.
+
+## Running it in plank
+
+NemoChonk is the `nemochonk` cargo feature, on by default, and it runs through
+`NemoFamily` in `crates/native-engine/src/nemochonkengine.rs`. Point plank at
+the GGUF with `plank -m <path>`: the file's own architecture routes it to the
+native engine, and a build without the feature refuses the file by name
+("this plank was built without NemoChonk support"). The model is not in the
+engine menu yet (the shipped `engines.json` has no entry; the catalog entry
+exists only in a test fixture), so it is never downloaded for you, and Metal is
+a later plan. The family declares no Metal kernels (`SUPPORTS_METAL` is
+false), so plank opens it on the CPU even on macOS, and an explicit `--metal`
+is refused.
+
+The reasoning flags map onto the template's three efforts: `--nothink` and
+`--think-low` are `low`, `--think` is `high`, and `--think-max` is `max`.
+`--nothink` goes further, because the template's lowest effort still reasons:
+every reply opens with a closed `[THINK][/THINK]` block and `[THINK]` is
+banned, so the model answers directly. Changing the level rewrites
+`[MODEL_SETTINGS]` near the start of the prompt, which invalidates the live
+session.
+
+The model writes tool calls in the Mistral stanza
+`[TOOL_CALLS]name[ARGS]{json}`, read by `crates/trace-stream/src/mistral.rs`.
+Plank's tools block sits between the `NEMOCHONK_TOOLS_OPEN` and
+`NEMOCHONK_TOOLS_CLOSE` fence lines (`crates/engine-api/src/native.rs`) and
+becomes the template's `[AVAILABLE_TOOLS]`. Every section's text, plank's own
+prose included, is tokenized as plain text, so no message, tool result or tool
+description can become a control id. Consecutive user messages (a turn
+interrupted before the model wrote anything) render as two `[INST]` pairs
+rather than one joined message, a deviation from the template that costs
+nothing but a different prompt; the rest are listed in the module comment of
+`nemochonkengine.rs`.
+
+Transcripts use the `.nemochonk.kv` extension. The session keeps recurrent
+checkpoints so truncation is exact: a budget of 3 GiB, at most 96, about 30
+MiB each. The measured speeds and footprint (about 1.45 to 2 tokens per second
+of prefill, 1.7 to 2.0 of decode, a first launch of over an hour that
+prefills the system prompt once, a warm relaunch of 28 seconds through the
+checkpoint) are in "End-to-end in plank (CPU)" below.
 
 ## Block layout
 
@@ -210,11 +249,10 @@ any crate.
 These are the gaps the CPU reference leaves on purpose, each with the plan
 that has to close it.
 
-Plan 3 must render with `chat::render_tokens` and never wire the flat-string
-`render` into plank: the flat path turns every control spelling in a user
-message or tool result into its control id, which is what lets content close
-a turn. That injection is fixed in `render_tokens`, but only if it is the
-function used.
+Plank renders through the section functions that agree with
+`chat::render_tokens` and never uses the flat-string `render`: the flat path
+turns every control spelling in a user message or tool result into its control
+id, which is what lets content close a turn. Keep it that way.
 
 Tool results are rendered in call order with no call ids, because the
 renderer's types carry none; the caller has to supply them in the order the
