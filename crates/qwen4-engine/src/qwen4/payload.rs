@@ -9,9 +9,9 @@
 //! session's own order (`GdnState`), which need not match the C GPU's.
 //!
 //! ```text
-//! header   13 x u32   (`header`)
+//! header   13 x u32   (`header`; `header_for` another family's `Shape`)
 //! tokens   rows x u32
-//! logits   n_vocab x f32
+//! logits   n_vocab x f32   (the shape's n_vocab)
 //! body     `body_bytes(rows)`
 //! trailer  TRAILER_MAGIC, TRAILER_VERSION (2), span count, span lengths (u32),
 //!          variant byte length (u32), variant UTF-8 bytes
@@ -66,12 +66,56 @@ const BLOCK_KEY_BYTES: usize = 128 * 2;
 /// The PLE history (3 x 3 x 8192 f32).
 const PLE_HIST_BYTES: usize = 9 * 8192 * 4;
 
+/// The model-shape words of the header (6 and 8 to 12): what a restore
+/// requires to match before it reads anything else. A session gets its
+/// shape from its stepper (`Stepper::payload_shape`); `n_vocab` also sizes
+/// the logits section and bounds every token id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+    pub hc_dim: u32,
+    pub n_layer: u32,
+    pub head_dim: u32,
+    pub idx_head_dim: u32,
+    pub n_vocab: u32,
+    /// The family tag in header word 12.
+    pub tag: u32,
+}
+
+impl Shape {
+    /// The Qwen4 A3B shape: what every Qwen4 snapshot has always carried.
+    pub const QWEN4: Self = Self {
+        hc_dim: HC_DIM,
+        n_layer: N_LAYER,
+        head_dim: HEAD_DIM,
+        idx_head_dim: IDX_HEAD_DIM,
+        n_vocab: N_VOCAB,
+        tag: PAYLOAD_TAG,
+    };
+
+    /// `n_vocab` as a length.
+    #[must_use]
+    pub fn vocab_len(&self) -> usize {
+        self.n_vocab as usize
+    }
+}
+
 /// Header words in the C's order (`qwen4_session_save_payload`): MAGIC,
 /// VERSION, `ctx_size`, `prefill_cap`, `ctx_cap`, `ctx_cap`, `hc_dim`
 /// (8192), rows, `n_layer` (41), `head_dim` (256), `idx_head_dim` (128),
-/// `n_vocab` (248320), [`PAYLOAD_TAG`].
+/// `n_vocab` (248320), [`PAYLOAD_TAG`]: [`header_for`] with [`Shape::QWEN4`].
 #[must_use]
 pub fn header(ctx: u32, prefill_cap: u32, rows: u32) -> [u32; PAYLOAD_HEADER_WORDS] {
+    header_for(&Shape::QWEN4, ctx, prefill_cap, rows)
+}
+
+/// The header for a model of `shape`, in the same word order as [`header`].
+#[must_use]
+pub fn header_for(
+    shape: &Shape,
+    ctx: u32,
+    prefill_cap: u32,
+    rows: u32,
+) -> [u32; PAYLOAD_HEADER_WORDS] {
     [
         PAYLOAD_MAGIC,
         PAYLOAD_VERSION,
@@ -79,13 +123,13 @@ pub fn header(ctx: u32, prefill_cap: u32, rows: u32) -> [u32; PAYLOAD_HEADER_WOR
         prefill_cap,
         ctx,
         ctx,
-        HC_DIM,
+        shape.hc_dim,
         rows,
-        N_LAYER,
-        HEAD_DIM,
-        IDX_HEAD_DIM,
-        N_VOCAB,
-        PAYLOAD_TAG,
+        shape.n_layer,
+        shape.head_dim,
+        shape.idx_head_dim,
+        shape.n_vocab,
+        shape.tag,
     ]
 }
 
