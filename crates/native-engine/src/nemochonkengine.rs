@@ -424,37 +424,6 @@ pub fn parse_tools(lines: &[&str]) -> Vec<Tool> {
     tools
 }
 
-/// Jinja's `tojson` as the template's renderer writes it: `", "` and `": "`
-/// separators, keys in insertion order, non-ASCII as is. A copy of the
-/// private one in `qwen4_engine::nemochonk::chat`, for call arguments.
-fn tojson(v: &Json, out: &mut String) {
-    match v {
-        Json::Array(a) => {
-            out.push('[');
-            for (i, x) in a.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                tojson(x, out);
-            }
-            out.push(']');
-        }
-        Json::Object(o) => {
-            out.push('{');
-            for (i, (k, x)) in o.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&Json::String(k.clone()).to_string());
-                out.push_str(": ");
-                tojson(x, out);
-            }
-            out.push('}');
-        }
-        other => out.push_str(&other.to_string()),
-    }
-}
-
 /// A parsed call's arguments as the JSON text the template writes: a string
 /// argument as a string, any other parsed as JSON (a string when it does not
 /// parse), in their written order.
@@ -469,7 +438,7 @@ fn arguments_of(call: &trace_stream::call::ToolCall) -> String {
         map.insert(a.name.clone(), v);
     }
     let mut out = String::new();
-    tojson(&Json::Object(map), &mut out);
+    chat::tojson(&Json::Object(map), &mut out);
     out
 }
 

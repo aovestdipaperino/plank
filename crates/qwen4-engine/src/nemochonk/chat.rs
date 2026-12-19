@@ -117,8 +117,9 @@ impl Sink {
 }
 
 /// Jinja's `tojson` as minja writes it: `", "` and `": "` separators, keys in
-/// insertion order, non-ASCII left as is.
-fn tojson(v: &Value, out: &mut String) {
+/// insertion order, non-ASCII left as is. Public so a front end that rebuilds
+/// a call's arguments from text writes them as the template does.
+pub fn tojson(v: &Value, out: &mut String) {
     match v {
         Value::Array(a) => {
             out.push('[');
