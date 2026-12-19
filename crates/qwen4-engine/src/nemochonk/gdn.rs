@@ -13,8 +13,7 @@
 //! kept.
 //!
 //! `build_gdp` also clamps `g` to `[ssm.decay_min, 0]` when the header sets
-//! a negative `ssm.decay_min`; the Nano checkpoint has no such key, so no
-//! clamp is applied here.
+//! a negative `ssm.decay_min` (`Config::decay_min`); [`mix`] does the same.
 
 use super::config::Config;
 use super::model::{GdnW, Model};
@@ -123,7 +122,11 @@ pub fn mix(cfg: &Config, st: &mut GdnState, proj: &Proj, wts: &MixW) -> Vec<f32>
     for head in 0..heads {
         let state = &mut st.s[head * dk * dk..(head + 1) * dk * dk];
         // Sub-step 0 alone decays: `g` is padded with zeros at the end.
-        let decay = (softplus(proj.alpha[head] + wts.dt_b[head]) * wts.a[head]).exp();
+        let mut g = softplus(proj.alpha[head] + wts.dt_b[head]) * wts.a[head];
+        if cfg.decay_min < 0.0 {
+            g = g.clamp(cfg.decay_min, 0.0);
+        }
+        let decay = g.exp();
         for cell in state.iter_mut() {
             *cell *= decay;
         }
@@ -281,6 +284,7 @@ mod tests {
             expert_scale: 1.0,
             latent: 4,
             relu_clamp: 16.0,
+            decay_min: 0.0,
             mixers: vec![Mixer::Gdn],
             ffns: vec![Ffn::None],
         }
@@ -478,6 +482,41 @@ mod tests {
                 *cell = decayed[row] + key[row] * delta;
             }
         }
+        close(&st.s, &want, 1e-6);
+    }
+
+    #[test]
+    fn decay_min_clamps_a_strongly_negative_log_decay() {
+        // g = softplus(5 + 1) * -3 ~ -18.0, clamped to -0.5, so decay = e^-0.5.
+        let mut cfg = toy(1, 4, 4, 3);
+        cfg.decay_min = -0.5;
+        let channels = cfg.gdn_channels();
+        let qkv = vals(channels, 0.53);
+        let beta_raw = [-200.0f32; 3];
+        let (alpha, dt_b, decay_a) = ([5.0f32], [1.0f32], [-3.0f32]);
+        let (gate, norm) = (vals(4, 0.9), vals(4, 1.7));
+        let conv = one_tap(channels, 3);
+        let mut st = GdnState::new(&cfg);
+        st.s = vals(16, 0.31);
+        let s0 = st.s.clone();
+        let _ = mix(
+            &cfg,
+            &mut st,
+            &Proj {
+                qkv: &qkv,
+                beta: &beta_raw,
+                alpha: &alpha,
+                gate: &gate,
+            },
+            &MixW {
+                conv: &conv,
+                a: &decay_a,
+                dt_b: &dt_b,
+                norm: &norm,
+            },
+        );
+        // beta ~ 0 leaves S = decay * S0; decay = e^-0.5 = 0.60653066.
+        let want: Vec<f32> = s0.iter().map(|x| 0.606_530_66 * x).collect();
         close(&st.s, &want, 1e-6);
     }
 

@@ -48,6 +48,9 @@ pub struct Config {
     pub expert_scale: f32,
     pub latent: usize,
     pub relu_clamp: f32,
+    /// `ssm.decay_min`: the GDN log-decay floor, applied only when negative
+    /// (`0.0` when the key is absent).
+    pub decay_min: f32,
     pub mixers: Vec<Mixer>,
     pub ffns: Vec<Ffn>,
 }
@@ -189,6 +192,13 @@ fn check_header(g: &Gguf, dims: [usize; 5]) -> Result<()> {
     if uint(g, "expert_gating_func")? != 2 {
         return Err(refuse("expert_gating_func must be sigmoid"));
     }
+    // llama.cpp reads this key as required and `build_moe_ffn` normalises the
+    // top-k weights only when it is true; `ffn::route` always normalises.
+    match g.value(&key("expert_weights_norm")) {
+        Some(Value::Bool(true)) => {}
+        Some(Value::Bool(false)) => return Err(refuse("expert_weights_norm must be true")),
+        _ => return Err(missing("expert_weights_norm")),
+    }
     if uint(g, "expert_shared_count")? != 1 {
         return Err(refuse("expert_shared_count must be 1"));
     }
@@ -289,6 +299,11 @@ impl Config {
             expert_scale: float(g, "expert_weights_scale")?,
             latent,
             relu_clamp: RELU_CLAMP,
+            decay_min: if g.value(&key("ssm.decay_min")).is_some() {
+                float(g, "ssm.decay_min")?
+            } else {
+                0.0
+            },
             mixers,
             ffns,
         };
@@ -347,6 +362,7 @@ pub(crate) mod tests {
             .kv_u32s(&format!("{a}.feed_forward_length"), &[8, 0, 0, 0])
             .kv_u32s(&format!("{a}.expert_feed_forward_length"), &[0, 16, 0, 16])
             .kv_u32(&format!("{a}.hyper_connection.count"), 3)
+            .kv_bool(&format!("{a}.expert_weights_norm"), true)
             .kv_u32(&format!("{a}.expert_gating_func"), 2)
             .kv_u32(&format!("{a}.expert_shared_count"), 1)
             .kv_string(&format!("{a}.router_bias_space"), "score")
@@ -412,6 +428,26 @@ pub(crate) mod tests {
         refused("expert_used_count", 5, "expert_used_count");
         refused("expert_used_count", 0, "expert_used_count");
         refused("moe_latent_size", 0, "moe_latent_size");
+    }
+
+    #[test]
+    fn decay_min_is_optional_and_read() {
+        let a = super::super::ARCH;
+        let c = Config::from_gguf(&parse(toy())).expect("config");
+        assert!(c.decay_min.abs() < f32::EPSILON);
+        let g = parse(toy().kv_f32(&format!("{a}.ssm.decay_min"), -2.5));
+        let c = Config::from_gguf(&g).expect("config");
+        assert!((c.decay_min + 2.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn unnormalised_expert_weights_are_refused() {
+        let a = super::super::ARCH;
+        let bad = toy().kv_bool(&format!("{a}.expert_weights_norm"), false);
+        match Config::from_gguf(&parse(bad)) {
+            Err(Error::Unsupported(m)) => assert!(m.contains("expert_weights_norm"), "{m}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
     }
 
     #[test]

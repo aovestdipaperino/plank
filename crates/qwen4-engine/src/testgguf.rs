@@ -74,6 +74,12 @@ impl Builder {
         self
     }
 
+    pub(crate) fn kv_bool(mut self, key: &str, v: bool) -> Self {
+        self.key(key, 7);
+        self.kvs.push(u8::from(v));
+        self
+    }
+
     pub(crate) fn kv_u32s(mut self, key: &str, vs: &[u32]) -> Self {
         self.key(key, 9);
         self.kvs.extend_from_slice(&4u32.to_le_bytes());
