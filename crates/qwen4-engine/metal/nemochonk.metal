@@ -375,3 +375,160 @@ kernel void kernel_nemo_kv_store(
     k_cache[at] = (half)k[i];
     v_cache[at] = (half)v[i];
 }
+
+/* ---- Lightning indexer ------------------------------------------------
+ * The scores reuse `kernel_glm_indexer_scores_tiled_f32` (dsv4_misc.metal)
+ * with scale 1, f32 keys and row groups of 1: score = sum_h max(q_h.k, 0) *
+ * w[h], -inf past the token's own position. The weights arrive scaled by
+ * kernel_nemo_idx_wscale, the same single f32 multiply as the CPU. */
+
+struct nemo_idx_wscale_args {
+    uint32_t n;
+    float    scale;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+/* In place: w[i] = w[i] * scale (`build_indexer_mask`'s ggml_scale). */
+[[host_name("kernel_nemo_idx_wscale")]]
+kernel void kernel_nemo_idx_wscale(
+        constant nemo_idx_wscale_args &args,
+        device float *w,
+        uint i [[thread_position_in_grid]]) {
+    if (i >= args.n) return;
+    w[i] = w[i] * args.scale;
+}
+
+struct nemo_idx_topk_args {
+    uint32_t n_rows;       /* score columns per token row (pos0 + n_tokens at most) */
+    uint32_t n_tokens;
+    uint32_t pos0;         /* position of token 0 */
+    uint32_t k;            /* positions kept once more are visible */
+    uint32_t sel_stride;   /* i32 entries per selection row */
+    uint32_t score_stride; /* floats between token rows of the scores */
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+/* An order-preserving u32 key: a larger score gives a larger key. The bits
+ * are tested, never isnan (fast math may fold it): a NaN becomes -inf, as
+ * `indexer::select` ranks it, and -0 becomes +0, which partial_cmp ties. */
+static inline uint nemo_idx_key(float f) {
+    uint b = as_type<uint>(f);
+    if ((b & 0x7fffffffu) > 0x7f800000u) b = 0xff800000u;
+    if (b == 0x80000000u) b = 0u;
+    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+}
+
+/* Exclusive prefix sum of v over the threadgroup (at most 32 simdgroups);
+ * the total in `total`. sums holds 65 uints; every thread must call it. */
+static inline uint nemo_idx_scan(uint v, threadgroup uint *sums, ushort nsg,
+                                 ushort sg, ushort lane, thread uint &total) {
+    const uint pre = simd_prefix_exclusive_sum(v);
+    const uint tot = simd_sum(v);
+    if (lane == 0) sums[sg] = tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        const uint s = lane < nsg ? sums[lane] : 0u;
+        const uint sp = simd_prefix_exclusive_sum(s);
+        const uint st = simd_sum(s);
+        sums[32 + lane] = sp;
+        if (lane == 0) sums[64] = st;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    total = sums[64];
+    const uint r = sums[32 + sg] + pre;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
+
+/* Exact top-k of one token's scores, one threadgroup per token: the token
+ * at pos0 + tok sees n = min(pos0 + tok + 1, n_rows) positions. With n <= k
+ * it keeps all of them (0..n). Otherwise a radix select over nemo_idx_key,
+ * four 8-bit digits from the top, finds the k-th largest key T and how many
+ * keys equal to T are needed; a compaction in index order then writes every
+ * key > T and the first of the keys == T, so the row comes out ascending and
+ * a tie goes to the lower position (`indexer::select`). sel_n[tok] is the
+ * count written: min(n, k), never past sel_stride, and every position is
+ * below n, so at most the token's own. */
+[[host_name("kernel_nemo_idx_topk")]]
+kernel void kernel_nemo_idx_topk(
+        constant nemo_idx_topk_args &args,
+        device const float *scores,   /* [n_tokens][score_stride] */
+        device int         *sel,      /* [n_tokens][sel_stride] */
+        device uint        *sel_n,    /* [n_tokens] */
+        uint   tok  [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]],
+        ushort nth  [[threads_per_threadgroup]],
+        ushort sg   [[simdgroup_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]]) {
+    if (tok >= args.n_tokens) return;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint sums[65];
+    threadgroup uint state[2];
+    const ushort nsg = (nth + 31) / 32;
+    const uint n = min(args.pos0 + tok + 1u, args.n_rows);
+    const uint k = min(args.k, args.sel_stride);
+    device const float *row = scores + (uint64_t)tok * args.score_stride;
+    device int *out = sel + (uint64_t)tok * args.sel_stride;
+    if (n <= k) {
+        for (uint i = tid; i < n; i += nth) out[i] = (int)i;
+        if (tid == 0) sel_n[tok] = n;
+        return;
+    }
+    uint prefix = 0u;
+    uint mask = 0u;
+    uint rem = k;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint b = tid; b < 256u; b += nth) {
+            atomic_store_explicit(&hist[b], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < n; i += nth) {
+            const uint key = nemo_idx_key(row[i]);
+            if ((key & mask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(key >> shift) & 255u], 1u,
+                                          memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            /* The digit b holding the rem-th largest of the keys still in
+             * play: fewer than rem keys above it, at least rem from it up. */
+            uint above = 0u;
+            uint b = 255u;
+            for (;;) {
+                const uint c = atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (above + c >= rem || b == 0u) break;
+                above += c;
+                b--;
+            }
+            state[0] = prefix | (b << shift);
+            state[1] = rem - above;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix = state[0];
+        rem = state[1];
+        mask |= 255u << shift;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const uint thr = prefix;
+    const uint need_eq = rem;
+    uint base = 0u;
+    uint eq_base = 0u;
+    for (uint start = 0u; start < n && base < k; start += nth) {
+        const uint i = start + tid;
+        const uint key = i < n ? nemo_idx_key(row[i]) : 0u;
+        const uint gt = (i < n && key > thr) ? 1u : 0u;
+        const uint eq = (i < n && key == thr) ? 1u : 0u;
+        uint eq_tot;
+        const uint eq_pre = nemo_idx_scan(eq, sums, nsg, sg, lane, eq_tot);
+        const uint take = (gt != 0u || (eq != 0u && eq_base + eq_pre < need_eq)) ? 1u : 0u;
+        uint take_tot;
+        const uint at = nemo_idx_scan(take, sums, nsg, sg, lane, take_tot);
+        if (take != 0u) out[base + at] = (int)i;
+        base += take_tot;
+        eq_base += eq_tot;
+    }
+    if (tid == 0) sel_n[tok] = base;
+}

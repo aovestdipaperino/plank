@@ -79,7 +79,20 @@ pub fn select(cfg: &Config, q: &[f32], keys: &[f32], weights: &[f32], top_k: usi
     if n_kv <= top_k {
         return (0..n_kv).collect();
     }
-    let mut s = scores(q, keys, weights, cfg.idx_heads, cfg.idx_dim);
+    select_scores(scores(q, keys, weights, cfg.idx_heads, cfg.idx_dim), top_k)
+}
+
+/// The ranking half of [`select`], over scores already computed: every
+/// position when there are at most `top_k`, else the `top_k` best,
+/// ascending, the lower position winning a tie and a NaN ranking as `-inf`.
+/// The Metal top-k (`metal::nemochonk::indexer`) is checked against this
+/// on the very same score bits.
+#[must_use]
+pub fn select_scores(mut s: Vec<f32>, top_k: usize) -> Vec<usize> {
+    let n_kv = s.len();
+    if n_kv <= top_k {
+        return (0..n_kv).collect();
+    }
     for v in &mut s {
         if v.is_nan() {
             *v = f32::NEG_INFINITY;

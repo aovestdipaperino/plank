@@ -13,10 +13,12 @@
 //! - [`norm`]: `LayerNorm`, L2 and RMS row norms.
 //! - [`cache`]: the attention blocks' f16 K/V and f32 indexer-key caches.
 //! - [`attn`]: `NoPE` multi-query attention over that cache.
+//! - [`indexer`]: the lightning indexer's keys, scores and exact top-k.
 
 pub mod attn;
 pub mod cache;
 pub mod gdn;
 pub mod hc;
+pub mod indexer;
 pub mod norm;
 pub mod weights;

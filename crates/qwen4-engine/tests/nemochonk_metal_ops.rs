@@ -19,7 +19,7 @@ use qwen4_engine::Error;
 use qwen4_engine::metal::nemochonk::gdn as mgdn;
 use qwen4_engine::metal::nemochonk::hc::{self, HcShape};
 use qwen4_engine::metal::nemochonk::norm::{self, RmsShape, Rows};
-use qwen4_engine::metal::{Args, Context, Grid, is_paravirtual};
+use qwen4_engine::metal::{Args, Batch, Context, Grid, is_paravirtual};
 use qwen4_engine::nemochonk::config::{Config, Ffn, Mixer};
 use qwen4_engine::nemochonk::gdn as cgdn;
 use qwen4_engine::nemochonk::model::Model;
@@ -53,6 +53,19 @@ fn gpu_gate(ctx: &Context, ok: bool, what: impl FnOnce() -> String) {
     let msg = what();
     assert!(is_paravirtual(ctx), "{msg}");
     eprintln!("paravirtual GPU, not gated: {msg}");
+}
+
+/// Runs `f` in a batch of its own and ends the batch before returning its
+/// result, so an assert on that result never panics with an encoder open
+/// (Metal then aborts, hiding which check failed).
+fn in_batch(
+    ctx: &Context,
+    f: impl FnOnce(&mut Batch<'_>) -> qwen4_engine::Result<()>,
+) -> qwen4_engine::Result<()> {
+    let mut batch = ctx.batch().unwrap();
+    let r = f(&mut batch);
+    batch.finish().unwrap();
+    r
 }
 
 #[test]
@@ -729,27 +742,23 @@ fn nemo_gdn_refuses_bad_shapes_and_overlap() {
         alpha: v(70_100, heads),
         gate: v(70_200, heads * dv),
     };
-    let mut batch = ctx.batch().unwrap();
     // out on top of qkv.
-    assert!(mgdn::mix(&mut batch, &cfg, &w, &st, &proj, v(60_000, heads * dv), 1).is_err());
+    let r = in_batch(&ctx, |b| {
+        mgdn::mix(b, &cfg, &w, &st, &proj, v(60_000, heads * dv), 1)
+    });
+    assert!(r.is_err(), "out on qkv: {r:?}");
     // dk other than 128.
     let mut bad = cfg.clone();
     bad.gdn_dk = 64;
-    assert!(mgdn::mix(&mut batch, &bad, &w, &st, &proj, v(80_000, heads * dv), 1).is_err());
+    let r = in_batch(&ctx, |b| {
+        mgdn::mix(b, &bad, &w, &st, &proj, v(80_000, heads * dv), 1)
+    });
+    assert!(r.is_err(), "dk 64: {r:?}");
     // A qkv view too short for two tokens.
-    assert!(
-        mgdn::mix(
-            &mut batch,
-            &cfg,
-            &w,
-            &st,
-            &proj,
-            v(80_000, 2 * heads * dv),
-            2
-        )
-        .is_err()
-    );
-    batch.finish().unwrap();
+    let r = in_batch(&ctx, |b| {
+        mgdn::mix(b, &cfg, &w, &st, &proj, v(80_000, 2 * heads * dv), 2)
+    });
+    assert!(r.is_err(), "short qkv: {r:?}");
 }
 
 /// The checks a view alone fails: `qkv` short with everything else sized,
@@ -778,7 +787,6 @@ fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
         alpha: v(70_100, heads),
         gate: v(70_200, heads * dv),
     };
-    let mut batch = ctx.batch().unwrap();
     // Only qkv short: every other view holds two tokens.
     let two = mgdn::Proj {
         qkv: v(60_000, chans),
@@ -786,20 +794,18 @@ fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
         alpha: v(70_100, 2 * heads),
         gate: v(70_200, 2 * heads * dv),
     };
-    let refused = |r: qwen4_engine::Result<()>, what: &str| match r {
-        Err(Error::Format(m)) => assert!(m.contains(what), "{m}"),
-        other => panic!("expected a {what} refusal, got {other:?}"),
-    };
+    // Each refusal in its own batch, ended before the assert: a panic with
+    // an encoder open aborts in Metal and hides which check failed.
+    let refused =
+        |f: &dyn Fn(&mut Batch<'_>) -> qwen4_engine::Result<()>, what: &str| match in_batch(
+            &ctx,
+            |b| f(b),
+        ) {
+            Err(Error::Format(m)) => assert!(m.contains(what), "{m}"),
+            other => panic!("expected a {what} refusal, got {other:?}"),
+        };
     refused(
-        mgdn::mix(
-            &mut batch,
-            &cfg,
-            &w,
-            &st,
-            &two,
-            v(80_000, 2 * heads * dv),
-            2,
-        ),
+        &|b| mgdn::mix(b, &cfg, &w, &st, &two, v(80_000, 2 * heads * dv), 2),
         "qkv",
     );
     // A qkv view off the 16-byte grid.
@@ -808,7 +814,7 @@ fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
         ..proj
     };
     refused(
-        mgdn::mix(&mut batch, &cfg, &w, &st, &skew, v(80_000, heads * dv), 1),
+        &|b| mgdn::mix(b, &cfg, &w, &st, &skew, v(80_000, heads * dv), 1),
         "aligned",
     );
     // A state view off the grid.
@@ -817,15 +823,7 @@ fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
         ..st
     };
     refused(
-        mgdn::mix(
-            &mut batch,
-            &cfg,
-            &w,
-            &st_skew,
-            &proj,
-            v(80_000, heads * dv),
-            1,
-        ),
+        &|b| mgdn::mix(b, &cfg, &w, &st_skew, &proj, v(80_000, heads * dv), 1),
         "aligned",
     );
     // Two views written in place on top of each other.
@@ -834,7 +832,7 @@ fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
         ..proj
     };
     refused(
-        mgdn::mix(&mut batch, &cfg, &w, &st, &clash, v(80_000, heads * dv), 1),
+        &|b| mgdn::mix(b, &cfg, &w, &st, &clash, v(80_000, heads * dv), 1),
         "beta overlaps alpha",
     );
     let clash = mgdn::State {
@@ -842,18 +840,9 @@ fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
         ..st
     };
     refused(
-        mgdn::mix(
-            &mut batch,
-            &cfg,
-            &w,
-            &clash,
-            &proj,
-            v(80_000, heads * dv),
-            1,
-        ),
+        &|b| mgdn::mix(b, &cfg, &w, &clash, &proj, v(80_000, heads * dv), 1),
         "qkv overlaps conv state",
     );
-    batch.finish().unwrap();
 }
 
 // --- attention ---------------------------------------------------------------
@@ -1322,19 +1311,22 @@ fn nemo_attn_refuses_bad_shapes_and_overlap() {
     let scratch = mattn::Scratch::new(&ctx, &cfg, 4).unwrap();
     let big = ctx.buffer(1 << 20).unwrap();
     let v = |first: usize, n: usize| big.all().f32s(first, n);
-    let mut batch = ctx.batch().unwrap();
-    let attend = |b: &mut _, cfg: &Config, out, pos0, t| {
-        mattn::attend(b, cfg, &scratch, &cache, v(0, 4 * qd), None, out, pos0, t)
+    // Each refusal in its own batch (`in_batch`).
+    let attend = |cfg: &Config, out, pos0, t| {
+        in_batch(&ctx, |b| {
+            mattn::attend(b, cfg, &scratch, &cache, v(0, 4 * qd), None, out, pos0, t)
+        })
     };
-    // out on top of q.
-    assert!(attend(&mut batch, &cfg, v(qd, qd), 0, 1).is_err());
-    // Past the cache, past the scratch.
-    assert!(attend(&mut batch, &cfg, v(5 * qd, 2 * qd), 7, 2).is_err());
-    assert!(attend(&mut batch, &cfg, v(5 * qd, 5 * qd), 0, 5).is_err());
+    let refused = |r: qwen4_engine::Result<()>, what: &str| {
+        assert!(r.is_err(), "{what}: {r:?}");
+    };
+    refused(attend(&cfg, v(qd, qd), 0, 1), "out on q");
+    refused(attend(&cfg, v(5 * qd, 2 * qd), 7, 2), "past the cache");
+    refused(attend(&cfg, v(5 * qd, 5 * qd), 0, 5), "past the scratch");
     // A head_dim or a head count the kernels do not hold.
     let mut bad = cfg.clone();
     bad.head_dim = 128;
-    assert!(attend(&mut batch, &bad, v(5 * qd, qd), 0, 1).is_err());
+    refused(attend(&bad, v(5 * qd, qd), 0, 1), "head_dim 128");
     let mut bad = cfg.clone();
     bad.n_head = 17;
     assert!(mattn::Scratch::new(&ctx, &bad, 1).is_err());
@@ -1344,21 +1336,624 @@ fn nemo_attn_refuses_bad_shapes_and_overlap() {
         n: v(10 * qd + 16, 2),
         stride: 8,
     };
-    assert!(
-        mattn::attend(
-            &mut batch,
-            &cfg,
-            &scratch,
-            &cache,
-            v(0, 2 * qd),
-            Some(&sel),
-            v(5 * qd, 2 * qd),
-            0,
-            2
-        )
-        .is_err()
+    refused(
+        in_batch(&ctx, |b| {
+            mattn::attend(
+                b,
+                &cfg,
+                &scratch,
+                &cache,
+                v(0, 2 * qd),
+                Some(&sel),
+                v(5 * qd, 2 * qd),
+                0,
+                2,
+            )
+        }),
+        "short selection",
     );
     // K rows past the cache.
-    assert!(mattn::store_kv(&mut batch, &cache, v(0, 512), v(512, 512), 7, 2).is_err());
-    batch.finish().unwrap();
+    refused(
+        in_batch(&ctx, |b| {
+            mattn::store_kv(b, &cache, v(0, 512), v(512, 512), 7, 2)
+        }),
+        "store past the cache",
+    );
+}
+
+// --- lightning indexer -------------------------------------------------------
+
+/// The real model's indexer widths (4 heads of 128) with `top_k`.
+fn idx_cfg(heads: usize, top_k: usize) -> Config {
+    Config {
+        idx_heads: heads,
+        idx_dim: 128,
+        idx_top_k: top_k,
+        mixers: vec![Mixer::Attn],
+        ..gdn_cfg(1, 0.0)
+    }
+}
+
+/// Values on a grid of `1/den` in `[lo, hi]`, so dot products and their
+/// weighted sums are exact in f32 whatever the summation order: the GPU's
+/// scores are then the CPU's bit for bit.
+fn grid_vec(seed: u64, n: usize, lo: f32, hi: f32, den: f32) -> Vec<f32> {
+    rand_vec(seed, n, lo * den, hi * den + 1.0)
+        .into_iter()
+        .map(|v| v.floor().min(hi * den) / den)
+        .collect()
+}
+
+/// The selection rows and counts as the GPU wrote them, checked against the
+/// attention contract.
+fn read_sel(
+    sel_b: &qwen4_engine::metal::Buffer,
+    n_b: &qwen4_engine::metal::Buffer,
+    t: usize,
+    stride: usize,
+    pos0: usize,
+    cap: usize,
+) -> Result<Vec<Vec<usize>>, String> {
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    let rows = sel_b.read_i32(0, t * stride);
+    let n: Vec<u32> = n_b
+        .read_i32(0, t)
+        .into_iter()
+        .map(|c| u32::try_from(c).unwrap_or(u32::MAX))
+        .collect();
+    midx::check_sel(&rows, &n, stride, pos0, cap).map_err(|e| e.to_string())?;
+    Ok((0..t)
+        .map(|tok| {
+            rows[tok * stride..tok * stride + n[tok] as usize]
+                .iter()
+                .map(|&p| usize::try_from(p).unwrap())
+                .collect()
+        })
+        .collect())
+}
+
+#[test]
+fn nemo_idx_store_keys_matches_the_cpu_layer_norm() {
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    let Some(ctx) = ctx() else { return };
+    let cfg = idx_cfg(4, 2048);
+    let (cap, pos0, t, d) = (16, 3, 5, 128);
+    let cache = AttnCache::new(&ctx, cap, 256, d).unwrap();
+    cache.idx_k.write_f32(0, &vec![f32::NAN; cap * d]);
+    let ik = rand_vec(600, t * d, -3.0, 5.0);
+    let nw = rand_vec(601, d, 0.5, 1.5);
+    let nb = rand_vec(602, d, -0.5, 0.5);
+    let (ikb, nwb, nbb) = (
+        ctx.buffer_f32(&ik).unwrap(),
+        ctx.buffer_f32(&nw).unwrap(),
+        ctx.buffer_f32(&nb).unwrap(),
+    );
+    let r = in_batch(&ctx, |b| {
+        midx::store_keys(b, &cfg, &cache, ikb.all(), nwb.all(), nbb.all(), pos0, t)
+    });
+    r.expect("store_keys");
+    let got = cache.idx_k.read_f32(0, cap * d);
+    let mut want = vec![0f32; t * d];
+    for (o, x) in want.chunks_exact_mut(d).zip(ik.chunks_exact(d)) {
+        ops::layer_norm(o, x, &nw, &nb, cfg.ln_eps);
+    }
+    let res = close("idx_k rows", &got[pos0 * d..(pos0 + t) * d], &want);
+    gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+    let untouched = got[..pos0 * d]
+        .iter()
+        .chain(&got[(pos0 + t) * d..])
+        .all(|v| v.is_nan());
+    assert!(
+        untouched,
+        "store_keys wrote outside rows {pos0}..{}",
+        pos0 + t
+    );
+    // Rows past the cap, a width the kernel does not hold.
+    let r = in_batch(&ctx, |b| {
+        midx::store_keys(b, &cfg, &cache, ikb.all(), nwb.all(), nbb.all(), 12, t)
+    });
+    assert!(r.is_err(), "past the cap: {r:?}");
+    let narrow = AttnCache::new(&ctx, cap, 256, 64).unwrap();
+    let r = in_batch(&ctx, |b| {
+        midx::store_keys(b, &cfg, &narrow, ikb.all(), nwb.all(), nbb.all(), 0, 1)
+    });
+    assert!(r.is_err(), "idx_dim 64: {r:?}");
+}
+
+#[test]
+fn nemo_idx_weight_scale_is_the_cpus_bit_for_bit() {
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    use qwen4_engine::nemochonk::indexer as cidx;
+    let Some(ctx) = ctx() else { return };
+    let cfg = idx_cfg(4, 2048);
+    let t = 7;
+    let w = rand_vec(610, t * 4, -3.0, 3.0);
+    let wb = ctx.buffer_f32(&w).unwrap();
+    in_batch(&ctx, |b| midx::scale_weights(b, &cfg, wb.all(), t)).expect("scale");
+    let s = cidx::weight_scale(&cfg);
+    let got = wb.read_f32(0, t * 4);
+    let bad = got
+        .iter()
+        .zip(&w)
+        .position(|(g, x)| g.to_bits() != (x * s).to_bits());
+    gpu_gate(&ctx, bad.is_none(), || {
+        format!("weight scale: first miss at {bad:?}")
+    });
+}
+
+/// The scores kernel against `indexer::scores` on random data at the real
+/// widths, decode and prefill, at 1e-4 of the scale; every key past a
+/// token's own position must score `-inf`.
+#[test]
+fn nemo_idx_scores_match_the_cpu() {
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    use qwen4_engine::nemochonk::indexer as cidx;
+    let Some(ctx) = ctx() else { return };
+    let cfg = idx_cfg(4, 2048);
+    let (h, d) = (cfg.idx_heads, cfg.idx_dim);
+    let mut misses = Vec::new();
+    for (ci, (pos0, t)) in [(0, 1), (300, 1), (0, 37), (1000, 13), (4999, 1)]
+        .into_iter()
+        .enumerate()
+    {
+        let seed = 620 + 10 * ci as u64;
+        let n_rows = pos0 + t;
+        let keys = rand_vec(seed, n_rows * d, -2.0, 2.0);
+        let q = rand_vec(seed + 1, t * h * d, -1.0, 1.0);
+        let w: Vec<f32> = rand_vec(seed + 2, t * h, -1.0, 1.0)
+            .into_iter()
+            .map(|x| x * cidx::weight_scale(&cfg))
+            .collect();
+        let cache = AttnCache::new(&ctx, n_rows + 5, 256, d).unwrap();
+        cache.idx_k.write_f32(0, &keys);
+        let (qb, wb) = (ctx.buffer_f32(&q).unwrap(), ctx.buffer_f32(&w).unwrap());
+        let out = ctx.buffer(t * n_rows * 4).unwrap();
+        out.write_f32(0, &vec![f32::NAN; t * n_rows]);
+        in_batch(&ctx, |b| {
+            midx::scores(b, &cfg, &cache, qb.all(), wb.all(), out.all(), pos0, t)
+        })
+        .expect("scores");
+        let got = out.read_f32(0, t * n_rows);
+        for tok in 0..t {
+            let vis = pos0 + tok + 1;
+            let want = cidx::scores(
+                &q[tok * h * d..(tok + 1) * h * d],
+                &keys[..vis * d],
+                &w[tok * h..(tok + 1) * h],
+                h,
+                d,
+            );
+            let row = &got[tok * n_rows..(tok + 1) * n_rows];
+            if let Err(e) = close_tol(
+                &format!("scores pos0 {pos0} t {t} tok {tok}"),
+                &row[..vis],
+                &want,
+                1e-4,
+            ) {
+                misses.push(e);
+            }
+            if let Some(j) = row[vis..].iter().position(|v| *v != f32::NEG_INFINITY) {
+                misses.push(format!(
+                    "tok {tok}: key {} past the position not -inf",
+                    vis + j
+                ));
+            }
+        }
+    }
+    gpu_gate(&ctx, misses.is_empty(), || misses.join("\n"));
+}
+
+/// Runs `kernel_nemo_idx_topk` (through `midx::top_k`) on `scores`
+/// (`[t][n_rows]`, written as given) and returns each row's selection.
+fn topk_gpu(
+    ctx: &Context,
+    scores: &[f32],
+    n_rows: usize,
+    pos0: usize,
+    t: usize,
+    k: usize,
+) -> Result<Vec<Vec<usize>>, String> {
+    use qwen4_engine::metal::nemochonk::attn::Sel;
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    let sb = ctx.buffer_f32(scores).unwrap();
+    let sel_b = ctx.buffer(t * k * 4).unwrap();
+    sel_b.write_i32(0, &vec![-7; t * k]);
+    let n_b = ctx.buffer(t * 4).unwrap();
+    n_b.write_i32(0, &vec![-1; t]);
+    let sel = Sel {
+        tokens: sel_b.all(),
+        n: n_b.all(),
+        stride: k,
+    };
+    in_batch(ctx, |b| {
+        midx::top_k(b, sb.all(), &sel, n_rows, n_rows, pos0, t, k)
+    })
+    .map_err(|e| e.to_string())?;
+    read_sel(&sel_b, &n_b, t, k, pos0, n_rows)
+}
+
+/// Each row of `scores` against `indexer::select_scores` over the same
+/// bits; `Err` names the first row that differs.
+fn topk_case(
+    ctx: &Context,
+    what: &str,
+    scores: &[f32],
+    n_rows: usize,
+    pos0: usize,
+    t: usize,
+    k: usize,
+) -> Result<(), String> {
+    use qwen4_engine::nemochonk::indexer as cidx;
+    let got = topk_gpu(ctx, scores, n_rows, pos0, t, k).map_err(|e| format!("{what}: {e}"))?;
+    for (tok, g) in got.iter().enumerate() {
+        let vis = pos0 + tok + 1;
+        let want = cidx::select_scores(scores[tok * n_rows..tok * n_rows + vis].to_vec(), k);
+        if *g != want {
+            let first = g.iter().zip(&want).position(|(a, b)| a != b);
+            return Err(format!(
+                "{what} tok {tok}: {} kept vs {} on the CPU, first difference at {first:?}",
+                g.len(),
+                want.len()
+            ));
+        }
+    }
+    eprintln!("{what}: {t} rows match");
+    Ok(())
+}
+
+/// CPU scores from random data at the real widths; with `inject`, ties put
+/// across the cut (positions below the cut set to the k-th best value) and
+/// NaNs (one with the sign bit set) injected.
+fn tied_scores(seed: u64, n_kv: usize, k: usize, inject: bool) -> Vec<f32> {
+    use qwen4_engine::nemochonk::indexer as cidx;
+    let cfg = idx_cfg(4, k);
+    let (heads, dim) = (cfg.idx_heads, cfg.idx_dim);
+    let keys = rand_vec(seed, n_kv * dim, -2.0, 2.0);
+    let query = rand_vec(seed + 1, heads * dim, -1.0, 1.0);
+    let wts: Vec<f32> = rand_vec(seed + 2, heads, -1.0, 1.0)
+        .into_iter()
+        .map(|x| x * cidx::weight_scale(&cfg))
+        .collect();
+    let mut s = cidx::scores(&query, &keys, &wts, heads, dim);
+    if !inject {
+        return s;
+    }
+    let keep = cidx::select_scores(s.clone(), k);
+    let kth = keep.iter().map(|&p| s[p]).fold(f32::INFINITY, f32::min);
+    // Ties: the first six positions not kept, and the last two kept, all
+    // equal to the k-th best: some of them must make the cut, the lower
+    // first.
+    let dropped: Vec<usize> = (0..n_kv)
+        .filter(|p| keep.binary_search(p).is_err())
+        .collect();
+    for &p in dropped.iter().take(6).chain(keep.iter().rev().take(2)) {
+        s[p] = kth;
+    }
+    s[dropped[dropped.len() / 2]] = f32::NAN;
+    s[keep[keep.len() / 3]] = f32::from_bits(0xffc0_0000); // a negative NaN
+    s
+}
+
+/// The top-k against `indexer::select_scores` on the same bits: `n_kv`
+/// 2,049 and 5,000 with k 2048 (with injected ties and NaNs), a prefill
+/// block straddling the threshold, and small toy rows of zeros of both
+/// signs, NaNs and infinities.
+#[test]
+fn nemo_idx_topk_matches_the_cpu_ranking() {
+    let Some(ctx) = ctx() else { return };
+    let mut misses = Vec::new();
+    let mut run = |r: Result<(), String>| {
+        if let Err(e) = r {
+            misses.push(e);
+        }
+    };
+    for (seed, n) in [(700u64, 2049usize), (710, 5000)] {
+        let s = tied_scores(seed, n, 2048, true);
+        run(topk_case(
+            &ctx,
+            &format!("n_kv {n}, ties and NaN"),
+            &s,
+            n,
+            n - 1,
+            1,
+            2048,
+        ));
+        let plain = tied_scores(seed + 5, n, 2048, false);
+        run(topk_case(
+            &ctx,
+            &format!("n_kv {n}"),
+            &plain,
+            n,
+            n - 1,
+            1,
+            2048,
+        ));
+    }
+    // A prefill block of 6 tokens at 2045..: rows 2045..=2047 keep all,
+    // the rest select 2048 of their visible keys; every row a different
+    // score row.
+    let (pos0, t, n_rows) = (2045, 6, 2051);
+    let mut s = Vec::new();
+    for tok in 0..t {
+        s.extend(tied_scores(720 + tok as u64, n_rows, 2048, tok % 2 == 0));
+    }
+    run(topk_case(
+        &ctx,
+        "prefill across the threshold",
+        &s,
+        n_rows,
+        pos0,
+        t,
+        2048,
+    ));
+    // Zeros of both signs tied at the cut, NaNs, infinities.
+    let z = -0.0f32;
+    let toy = [
+        0.0,
+        z,
+        1.0,
+        f32::NAN,
+        z,
+        0.0,
+        f32::NEG_INFINITY,
+        2.0,
+        z,
+        f32::INFINITY,
+        0.0,
+        -1.0,
+        f32::from_bits(0xffc0_0000),
+        z,
+        0.5,
+        0.0,
+    ];
+    for k in 1..=16 {
+        run(topk_case(
+            &ctx,
+            &format!("signed zeros k {k}"),
+            &toy,
+            16,
+            15,
+            1,
+            k,
+        ));
+    }
+    // Every score NaN: the lowest positions.
+    let nan = vec![f32::NAN; 300];
+    run(topk_case(&ctx, "all NaN", &nan, 300, 299, 1, 64));
+    gpu_gate(&ctx, misses.is_empty(), || misses.join("\n"));
+}
+
+/// The tie rule, mutation style: 3,000 equal scores and a few larger ones
+/// near the end. The lower-index rule and the higher-index rule pick
+/// different sets, so this fails if the kernel broke ties the other way.
+#[test]
+fn nemo_idx_topk_ties_go_to_the_lower_position() {
+    use qwen4_engine::nemochonk::indexer as cidx;
+    let Some(ctx) = ctx() else { return };
+    let (n, k) = (3000, 2048);
+    let mut s = vec![0.25f32; n];
+    for p in [2990, 2995, 2999] {
+        s[p] = 1.0;
+    }
+    let want = cidx::select_scores(s.clone(), k);
+    let lower: Vec<usize> = (0..k - 3).chain([2990, 2995, 2999]).collect();
+    assert_eq!(want, lower, "the CPU keeps the lowest tied positions");
+    let higher: Vec<usize> = (n - k..n).collect();
+    assert_ne!(lower, higher, "the case must tell the two rules apart");
+    let got = topk_gpu(&ctx, &s, n, n - 1, 1, k).expect("top_k");
+    gpu_gate(&ctx, got[0] == lower, || {
+        format!(
+            "ties: kept {} positions, first {:?}, last {:?}",
+            got[0].len(),
+            got[0].first(),
+            got[0].last()
+        )
+    });
+}
+
+/// One end-to-end indexer case: keys stored in the cache, `select` (scores
+/// and top-k, tile by tile) for `t` tokens at `pos0`, against
+/// `indexer::select` per token. Grid data makes the GPU scores the CPU's
+/// bit for bit, with many exact ties at the cut.
+fn idx_select_case(
+    ctx: &Context,
+    seed: u64,
+    cfg: &Config,
+    pos0: usize,
+    t: usize,
+    tile: usize,
+) -> Result<(), String> {
+    use qwen4_engine::metal::nemochonk::attn::Sel;
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    use qwen4_engine::nemochonk::indexer as cidx;
+    let (heads, dim, top_k) = (cfg.idx_heads, cfg.idx_dim, cfg.idx_top_k);
+    let n_kv = pos0 + t;
+    let cap = n_kv + 7;
+    let keys = grid_vec(seed, n_kv * dim, -2.0, 2.0, 8.0);
+    let query = grid_vec(seed + 1, t * heads * dim, -1.0, 1.0, 8.0);
+    let wts = grid_vec(seed + 2, t * heads, -1.0, 1.0, 16.0);
+    let cache = AttnCache::new(ctx, cap, 256, dim).unwrap();
+    cache.idx_k.write_f32(0, &keys);
+    let scratch = midx::Scratch::new(ctx, cap, tile).unwrap();
+    let (qb, wb) = (
+        ctx.buffer_f32(&query).unwrap(),
+        ctx.buffer_f32(&wts).unwrap(),
+    );
+    let sel_b = ctx.buffer(t * top_k * 4).unwrap();
+    sel_b.write_i32(0, &vec![-7; t * top_k]);
+    let n_b = ctx.buffer(t * 4).unwrap();
+    n_b.write_i32(0, &vec![-1; t]);
+    let sel = Sel {
+        tokens: sel_b.all(),
+        n: n_b.all(),
+        stride: top_k,
+    };
+    let mut active = false;
+    in_batch(ctx, |b| {
+        active = midx::select(b, cfg, &scratch, &cache, qb.all(), wb.all(), &sel, pos0, t)?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let what = format!("select pos0 {pos0} t {t} top_k {top_k} tile {tile}");
+    if active != midx::active(cfg, pos0, t) || active != (n_kv > top_k) {
+        return Err(format!("{what}: active {active}"));
+    }
+    if !active {
+        let untouched = n_b.read_i32(0, t).iter().all(|&c| c == -1);
+        return if untouched {
+            eprintln!("{what}: inactive, nothing dispatched");
+            Ok(())
+        } else {
+            Err(format!("{what}: inactive but wrote counts"))
+        };
+    }
+    let got = read_sel(&sel_b, &n_b, t, top_k, pos0, cap).map_err(|e| format!("{what}: {e}"))?;
+    let mut tied = 0;
+    for (tok, g) in got.iter().enumerate() {
+        let vis = pos0 + tok + 1;
+        let (qt, wt) = (
+            &query[tok * heads * dim..(tok + 1) * heads * dim],
+            &wts[tok * heads..(tok + 1) * heads],
+        );
+        let want = cidx::select(cfg, qt, &keys[..vis * dim], wt, top_k);
+        if *g != want {
+            let first = g.iter().zip(&want).position(|(a, b)| a != b);
+            return Err(format!(
+                "{what} tok {tok}: {} kept vs {}, first difference at {first:?}",
+                g.len(),
+                want.len()
+            ));
+        }
+        if vis > top_k {
+            let s = cidx::scores(qt, &keys[..vis * dim], wt, heads, dim);
+            let kth = want.iter().map(|&p| s[p]).fold(f32::INFINITY, f32::min);
+            tied = tied.max(s.iter().filter(|&&v| v.to_bits() == kth.to_bits()).count());
+        }
+    }
+    eprintln!("{what}: {t} rows match (most scores tied at the cut: {tied})");
+    Ok(())
+}
+
+/// `select` end to end against `indexer::select` at the real widths and
+/// k 2048: `n_kv` 2,049 and 5,000 in decode, and a 40-token prefill that
+/// straddles the threshold, tiled by 16 tokens.
+#[test]
+fn nemo_idx_select_matches_the_cpu() {
+    let Some(ctx) = ctx() else { return };
+    let cfg = idx_cfg(4, 2048);
+    let mut misses = Vec::new();
+    for (seed, pos0, t, tile) in [
+        (800u64, 2048, 1, 8),
+        (810, 4999, 1, 8),
+        (820, 2030, 40, 16),
+        (830, 0, 2048, 64),
+    ] {
+        if let Err(e) = idx_select_case(&ctx, seed, &cfg, pos0, t, tile) {
+            misses.push(e);
+        }
+    }
+    gpu_gate(&ctx, misses.is_empty(), || misses.join("\n"));
+}
+
+/// The activation threshold on a toy `top_k` of 4 (one head): four cached
+/// positions stay dense, a fifth drops exactly one, and a call straddling
+/// it lists every position for the early tokens.
+#[test]
+fn nemo_idx_select_switches_on_past_top_k() {
+    let Some(ctx) = ctx() else { return };
+    let cfg = idx_cfg(1, 4);
+    let mut misses = Vec::new();
+    for (seed, pos0, t, tile) in [
+        (900u64, 0, 4, 4),
+        (910, 3, 1, 4),
+        (920, 4, 1, 4),
+        (930, 2, 5, 2),
+        (940, 0, 9, 3),
+    ] {
+        if let Err(e) = idx_select_case(&ctx, seed, &cfg, pos0, t, tile) {
+            misses.push(e);
+        }
+    }
+    gpu_gate(&ctx, misses.is_empty(), || misses.join("\n"));
+}
+
+#[test]
+fn nemo_idx_refuses_bad_shapes_and_overlap() {
+    use qwen4_engine::metal::nemochonk::attn::Sel;
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    use qwen4_engine::metal::nemochonk::indexer as midx;
+    let Some(ctx) = ctx() else { return };
+    let cfg = idx_cfg(4, 8);
+    let cache = AttnCache::new(&ctx, 16, 256, 128).unwrap();
+    let scratch = midx::Scratch::new(&ctx, 16, 4).unwrap();
+    let big = ctx.buffer(1 << 20).unwrap();
+    let v = |first: usize, n: usize| big.all().f32s(first, n);
+    let sel = Sel {
+        tokens: v(100_000, 2 * 8),
+        n: v(100_100, 2),
+        stride: 8,
+    };
+    let refused = |r: qwen4_engine::Result<()>, what: &str| match r {
+        Err(Error::Format(m)) => assert!(m.contains(what), "{what}: {m}"),
+        other => panic!("expected a {what} refusal, got {other:?}"),
+    };
+    let select = |cfg: &Config, sel: &Sel<'_>, pos0, t| {
+        in_batch(&ctx, |b| {
+            midx::select(
+                b,
+                cfg,
+                &scratch,
+                &cache,
+                v(0, 2 * 512),
+                v(2000, 8),
+                sel,
+                pos0,
+                t,
+            )
+            .map(|_| ())
+        })
+    };
+    // A stride below top_k.
+    let narrow = Sel { stride: 4, ..sel };
+    refused(select(&cfg, &narrow, 10, 1), "stride");
+    // Past the scratch's cap.
+    refused(select(&cfg, &sel, 15, 2), "past the scratch");
+    // A key width the scores kernel does not hold.
+    let mut bad = cfg.clone();
+    bad.idx_dim = 64;
+    refused(select(&bad, &sel, 10, 1), "unsupported shape");
+    // Scores on top of q.
+    refused(
+        in_batch(&ctx, |b| {
+            midx::scores(b, &cfg, &cache, v(0, 512), v(2000, 4), v(0, 11), 10, 1)
+        }),
+        "out overlaps q",
+    );
+    // A top-k k past its stride, rows past the cap, the selection on the
+    // scores.
+    refused(
+        in_batch(&ctx, |b| {
+            midx::top_k(b, v(50_000, 11), &sel, 11, 16, 10, 1, 9)
+        }),
+        "k 9",
+    );
+    refused(
+        in_batch(&ctx, |b| {
+            midx::top_k(b, v(50_000, 40), &sel, 20, 16, 10, 1, 8)
+        }),
+        "cap 16",
+    );
+    let on_scores = Sel {
+        tokens: v(50_000, 8),
+        ..sel
+    };
+    refused(
+        in_batch(&ctx, |b| {
+            midx::top_k(b, v(50_000, 11), &on_scores, 11, 16, 10, 1, 8)
+        }),
+        "overlaps the scores",
+    );
 }

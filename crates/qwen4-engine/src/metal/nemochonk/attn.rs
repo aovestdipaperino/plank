@@ -285,6 +285,10 @@ fn check_views(
 ///
 /// The cache must already hold rows `0..pos0 + t` ([`store_kv`]).
 ///
+/// Must not run on a batch whose barriers are deferred (`Batch::overlap` on
+/// a concurrent batch): every head chunk and token reuses the scratch's
+/// split partials, which race unless each dispatch follows the last.
+///
 /// # Errors
 /// An unsupported shape, a view too small, `out` overlapping an input, or a
 /// failed dispatch. Nothing is dispatched for `t == 0`.
