@@ -162,12 +162,19 @@ The test is ignored by default because it is long:
 cargo test -p qwen4-engine --release --test nemochonk_logits_parity -- --ignored --nocapture
 ```
 
-The known limits are these. It is CPU only; Metal is the next plan. Contexts
-are limited to 2048 positions, because the lightning indexer is not computed
-yet: while the cache holds at most `indexer_top_k` positions the indexer
-returns no mask, so the engine appends the indexer keys and, past that length,
-`forward` returns `Error::Unsupported` instead of guessing. There is no MTP
-use, and the family is not yet wired into plank (Plan 3).
+The known limits are these. It is CPU only; Metal is the next plan. While
+the cache holds at most `indexer_top_k` (2048) positions the indexer returns
+no mask and every position is attended. Past that, the lightning indexer
+(`indexer.rs`) scores each cached key as the sum over its heads of
+`max(q_h . k, 0)` times the head's weight (`idx_proj(x)` scaled by
+`1/sqrt(dim*heads)`), keeps the 2048 best (on a tie, the lower position, as
+llama.cpp's Metal top-k does) and attention runs over those alone. The
+sequence is limited only by the header's `context_length`: one more token
+than that and `forward` returns `Error::Unsupported`. The indexer keys stay
+f32 here, while llama.cpp stores them at the KV cache type (F16 by default),
+so a near tie at the cut can select differently. Long contexts past 2048 have
+no parity test yet. There is no MTP use, and the family is not yet wired into
+plank (Plan 3).
 
 ## Known limits and hand-offs
 

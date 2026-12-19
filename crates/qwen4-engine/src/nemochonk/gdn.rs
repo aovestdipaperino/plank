@@ -278,6 +278,7 @@ mod tests {
             n_embd: 8,
             n_layer: 1,
             n_vocab: 4,
+            n_ctx: 64,
             n_head: 1,
             head_dim: 4,
             n_stream: 1,

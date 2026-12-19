@@ -3,7 +3,7 @@
 
 //! `NemoChonk` (Mistral 5) inference: the CPU reference forward pass
 //! (`forward`), its header and tensor binding (`config`, `model`), the
-//! mixers (`gdn`, `attn`), the feed-forward halves (`ffn`), the
+//! mixers (`gdn`, `attn`, with the lightning `indexer`), the feed-forward halves (`ffn`), the
 //! hyper-connection and norm ops (`ops`), and the native chat renderer
 //! (`chat`). See `docs/NEMOCHONK.md`.
 
@@ -16,5 +16,6 @@ pub mod config;
 pub mod ffn;
 pub mod forward;
 pub mod gdn;
+pub mod indexer;
 pub mod model;
 pub mod ops;

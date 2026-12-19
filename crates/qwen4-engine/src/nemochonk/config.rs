@@ -29,6 +29,9 @@ pub struct Config {
     pub n_embd: usize,
     pub n_layer: usize,
     pub n_vocab: usize,
+    /// `context_length` (llama.cpp `n_ctx_train`): the longest sequence the
+    /// forward pass accepts.
+    pub n_ctx: usize,
     pub n_head: usize,
     pub head_dim: usize,
     /// Hyper-connection streams (`hyper_connection.count`).
@@ -281,6 +284,7 @@ impl Config {
             n_embd,
             n_layer,
             n_vocab: uint(g, "vocab_size")?,
+            n_ctx: uint(g, "context_length")?,
             n_head,
             head_dim,
             n_stream,
@@ -342,6 +346,7 @@ pub(crate) mod tests {
             .kv_u32(&format!("{a}.block_count"), 4)
             .kv_u32(&format!("{a}.embedding_length"), 64)
             .kv_u32(&format!("{a}.vocab_size"), 32)
+            .kv_u32(&format!("{a}.context_length"), 4096)
             .kv_u32(&format!("{a}.attention.head_count"), 2)
             .kv_i32s(&format!("{a}.attention.head_count_kv"), &[0, 1, 0, 0])
             .kv_u32(&format!("{a}.attention.key_length"), 16)
@@ -383,6 +388,7 @@ pub(crate) mod tests {
         assert_eq!((c.gdn_dv, c.householder), (64, 3));
         assert_eq!(c.gdn_channels(), 2 * (128 + 3 * 192));
         assert!((c.expert_scale - 2.5).abs() < f32::EPSILON);
+        assert_eq!(c.n_ctx, 4096);
     }
 
     #[test]

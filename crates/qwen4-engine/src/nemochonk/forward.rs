@@ -147,9 +147,9 @@ fn trunk(
 /// Runs one token; returns the logits (`n_vocab`) when `want_logits`.
 ///
 /// # Errors
-/// `Error::Unsupported` past `idx_top_k` positions, and a token outside the
-/// vocabulary: both are refused before any block runs, so the state is
-/// untouched. Any other error, such as a weight that cannot be read, can come
+/// `Error::Unsupported` past the header's `context_length` (`cfg.n_ctx`)
+/// positions, and a token outside the vocabulary: both are refused before
+/// any block runs, so the state is untouched. Any other error, such as a weight that cannot be read, can come
 /// after earlier blocks (or this block's mixer, when its FFN fails) have
 /// advanced their state while `st.pos` has not moved, so `st` is then
 /// inconsistent and the caller must restore it from a snapshot (a clone taken
