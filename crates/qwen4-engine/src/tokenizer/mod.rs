@@ -6,6 +6,7 @@
 
 pub mod bpe;
 pub mod pretok_qwen;
+pub mod pretok_tekken;
 pub mod qwen_chat;
 pub mod qwen_unicode;
 
