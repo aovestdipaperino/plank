@@ -211,43 +211,46 @@ const HC_CASES: [HcShape; 3] = [
 #[test]
 fn nemo_hc_read_matches_the_cpu() {
     let Some(ctx) = ctx() else { return };
-    for (ci, sh) in HC_CASES.into_iter().enumerate() {
-        let seed = 100 + ci as u64;
-        let (e, s, t) = (sh.n_embd, sh.n_stream, sh.n_tokens);
-        let streams = rand_vec(seed, t * e * s, -4.0, 4.0);
-        let read = rand_vec(seed + 10, s, -1.5, 1.5);
-        let normw = rand_vec(seed + 20, e, 0.5, 1.5);
-        let eps = 1e-5;
-        let mut want = vec![0f32; t * e];
-        for (tok, o) in want.chunks_exact_mut(e).enumerate() {
-            ops::hc_read(
-                o,
-                &streams[tok * e * s..(tok + 1) * e * s],
-                &read,
-                &normw,
+    // The second pass uses tiny streams so eps (1e-4) dominates the mean
+    // square and a misplaced eps shows.
+    for (pass, amp, eps) in [(0u64, 4.0f32, 1e-5f32), (1, 1e-3, 1e-4)] {
+        for (ci, sh) in HC_CASES.into_iter().enumerate() {
+            let seed = 100 + ci as u64 + 50 * pass;
+            let (e, s, t) = (sh.n_embd, sh.n_stream, sh.n_tokens);
+            let streams = rand_vec(seed, t * e * s, -amp, amp);
+            let read = rand_vec(seed + 10, s, -1.5, 1.5);
+            let normw = rand_vec(seed + 20, e, 0.5, 1.5);
+            let mut want = vec![0f32; t * e];
+            for (tok, o) in want.chunks_exact_mut(e).enumerate() {
+                ops::hc_read(
+                    o,
+                    &streams[tok * e * s..(tok + 1) * e * s],
+                    &read,
+                    &normw,
+                    eps,
+                );
+            }
+            let b_st = ctx.buffer_f32(&streams).unwrap();
+            let b_r = ctx.buffer_f32(&read).unwrap();
+            let b_n = ctx.buffer_f32(&normw).unwrap();
+            let b_o = ctx.buffer(t * e * 4).unwrap();
+            b_o.write_f32(0, &vec![f32::NAN; t * e]);
+            let mut batch = ctx.batch().unwrap();
+            hc::hc_read(
+                &mut batch,
+                sh,
+                b_st.all(),
+                b_r.all(),
+                b_n.all(),
+                b_o.all(),
                 eps,
-            );
+            )
+            .expect("hc_read");
+            batch.finish().unwrap();
+            let got = b_o.read_f32(0, t * e);
+            let res = close(&format!("hc_read {sh:?} eps {eps}"), &got, &want);
+            gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
         }
-        let b_st = ctx.buffer_f32(&streams).unwrap();
-        let b_r = ctx.buffer_f32(&read).unwrap();
-        let b_n = ctx.buffer_f32(&normw).unwrap();
-        let b_o = ctx.buffer(t * e * 4).unwrap();
-        b_o.write_f32(0, &vec![f32::NAN; t * e]);
-        let mut batch = ctx.batch().unwrap();
-        hc::hc_read(
-            &mut batch,
-            sh,
-            b_st.all(),
-            b_r.all(),
-            b_n.all(),
-            b_o.all(),
-            eps,
-        )
-        .expect("hc_read");
-        batch.finish().unwrap();
-        let got = b_o.read_f32(0, t * e);
-        let res = close(&format!("hc_read {sh:?}"), &got, &want);
-        gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
     }
 }
 
@@ -293,14 +296,35 @@ fn nemo_layer_norm_matches_the_cpu() {
         let (n, rows) = (sh.n, sh.rows);
         // An offset mean, so the centring matters.
         let x = rand_vec(seed, n * rows, 1.0, 7.0);
+        layer_norm_case(&ctx, sh, seed, &x, 1e-6);
+    }
+    for (ci, sh) in cases.into_iter().enumerate() {
+        let seed = 320 + ci as u64;
+        let (n, rows) = (sh.n, sh.rows);
+        // Centred input (mean near zero).
+        let x = rand_vec(seed, n * rows, -3.0, 3.0);
+        layer_norm_case(&ctx, sh, seed, &x, 1e-6);
+        // Near-constant rows: multiples of 2^-10 around 0.125 (sums exact), a
+        // spread of about 1e-3, so eps (1e-4) dominates the variance and a
+        // misplaced eps shows.
+        let x: Vec<f32> = rand_vec(seed + 5, n * rows, -2.0, 2.0)
+            .into_iter()
+            .map(|v| 0.125 + v.floor() / 1024.0)
+            .collect();
+        layer_norm_case(&ctx, sh, seed + 5, &x, 1e-4);
+    }
+}
+
+fn layer_norm_case(ctx: &Context, sh: Rows, seed: u64, x: &[f32], eps: f32) {
+    {
+        let (n, rows) = (sh.n, sh.rows);
         let weight = rand_vec(seed + 10, n, 0.5, 1.5);
         let bias = rand_vec(seed + 20, n, -0.5, 0.5);
-        let eps = 1e-6;
         let mut want = vec![0f32; n * rows];
         for (o, xr) in want.chunks_exact_mut(n).zip(x.chunks_exact(n)) {
             ops::layer_norm(o, xr, &weight, &bias, eps);
         }
-        let b_x = ctx.buffer_f32(&x).unwrap();
+        let b_x = ctx.buffer_f32(x).unwrap();
         let b_w = ctx.buffer_f32(&weight).unwrap();
         let b_b = ctx.buffer_f32(&bias).unwrap();
         let b_o = ctx.buffer(n * rows * 4).unwrap();
@@ -318,8 +342,8 @@ fn nemo_layer_norm_matches_the_cpu() {
         .expect("layer_norm");
         batch.finish().unwrap();
         let got = b_o.read_f32(0, n * rows);
-        let res = close(&format!("layer_norm {sh:?}"), &got, &want);
-        gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+        let res = close(&format!("layer_norm {sh:?} eps {eps}"), &got, &want);
+        gpu_gate(ctx, res.is_ok(), || format!("{res:?}"));
     }
 }
 
@@ -407,4 +431,41 @@ fn nemo_rms_norm_matches_the_cpu() {
         let res = close(&format!("rms_norm {sh:?}"), &got, &want);
         gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
     }
+}
+
+#[test]
+fn nemo_rms_norm_refuses_aliasing() {
+    let Some(ctx) = ctx() else { return };
+    let sh = RmsShape {
+        n: 256,
+        groups: 1,
+        tokens: 2,
+    };
+    let b = ctx.buffer_f32(&rand_vec(900, 512, -1.0, 1.0)).unwrap();
+    let g = ctx.buffer_f32(&rand_vec(901, 256, 0.5, 1.5)).unwrap();
+    let mut batch = ctx.batch().unwrap();
+    let r = norm::rms_norm(&mut batch, sh, b.all(), g.all(), b.all(), 1e-5);
+    assert!(matches!(r, Err(Error::Format(_))), "same view: {r:?}");
+    // Partially overlapping sub-views of one buffer.
+    let r = norm::rms_norm(
+        &mut batch,
+        sh,
+        b.all().f32s(0, 512),
+        g.all(),
+        b.all().f32s(0, 512),
+        1e-5,
+    );
+    assert!(r.is_err());
+    // Disjoint halves of one buffer are fine.
+    let sh1 = RmsShape { tokens: 1, ..sh };
+    norm::rms_norm(
+        &mut batch,
+        sh1,
+        b.all().f32s(0, 256),
+        g.all(),
+        b.all().f32s(256, 256),
+        1e-5,
+    )
+    .expect("disjoint halves");
+    batch.finish().unwrap();
 }

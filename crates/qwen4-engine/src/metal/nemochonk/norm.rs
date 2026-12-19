@@ -137,7 +137,7 @@ pub struct RmsShape {
 /// [`crate::qwen4::ops::rms`] per row, run by Qwen4's
 /// `kernel_qwen4_hc_norm_f32` with `n_hc = groups`, `n_tokens = tokens` and
 /// no inject rows: its arguments and formula match exactly. `x` and `out`
-/// must not overlap: its eight threadgroups per row each re-read the whole
+/// must not overlap (refused with an error): its eight threadgroups per row each re-read the whole
 /// row for the sum while the others write.
 ///
 /// # Errors
@@ -157,6 +157,11 @@ pub fn rms_norm(
     need(&x, total, "x")?;
     need(&g, sh.groups * sh.n, "g")?;
     need(&out, total, "out")?;
+    if x.overlaps(&out) {
+        return Err(Error::Format(
+            "nemo rms_norm: x and out overlap (not in place)".into(),
+        ));
+    }
     if sh.tokens == 0 {
         return Ok(());
     }

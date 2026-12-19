@@ -789,6 +789,17 @@ impl<'a> View<'a> {
         }
     }
 
+    /// Whether this view and `other` share at least one byte of the same
+    /// buffer.
+    #[must_use]
+    pub fn overlaps(&self, other: &View<'_>) -> bool {
+        std::ptr::eq(self.buf, other.buf)
+            && self.bytes > 0
+            && other.bytes > 0
+            && self.off < other.off + other.bytes
+            && other.off < self.off + self.bytes
+    }
+
     /// Whether it holds at least `n` f32 values.
     #[must_use]
     pub fn holds_f32(&self, n: usize) -> bool {
