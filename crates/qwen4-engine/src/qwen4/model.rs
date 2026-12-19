@@ -1623,7 +1623,7 @@ fn bind_ngram(g: &Gguf, shard_base: usize, cfg: &Config) -> Result<TensorRef> {
 /// `pread` on Unix, `seek_read` on Windows (which does move the handle's
 /// position, harmless here because every read on the model file is
 /// positional).
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
