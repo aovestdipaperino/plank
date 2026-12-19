@@ -129,6 +129,7 @@ fn pad_to(out: &mut Vec<u8>, align: usize) {
 
 /// A GGUF v3 writer: metadata, tensor infos, then the 32-aligned data.
 #[derive(Default)]
+// Not `testgguf::Builder`: that module is `#[cfg(test)]` and private, and this toy must be public for other crates' tests.
 struct Writer {
     kvs: Vec<u8>,
     n_kv: u64,
@@ -265,8 +266,8 @@ fn header(w: &mut Writer, dims: &ToyDims) {
     w.i32s(&k("attention.head_count_kv"), &[0, 0, 1, 0]);
     w.u32(&k("attention.key_length"), u32_of(D::HEAD_DIM));
     w.u32(&k("attention.value_length"), u32_of(D::HEAD_DIM));
-    w.f32(&k("attention.layer_norm_rms_epsilon"), 1e-6);
-    w.f32(&k("attention.layer_norm_epsilon"), 1e-5);
+    w.f32(&k("attention.layer_norm_rms_epsilon"), 1e-5);
+    w.f32(&k("attention.layer_norm_epsilon"), 1e-6);
     w.u32(&k("attention.indexer.head_count"), u32_of(D::IDX_HEADS));
     w.u32(&k("attention.indexer.key_length"), u32_of(D::IDX_DIM));
     w.u32(&k("attention.indexer.top_k"), dims.idx_top_k);
@@ -278,7 +279,7 @@ fn header(w: &mut Writer, dims: &ToyDims) {
     w.u32(&k("expert_count"), u32_of(D::N_EXPERT));
     w.u32(&k("expert_used_count"), u32_of(D::N_EXPERT_USED));
     w.u32(&k("expert_shared_count"), 1);
-    w.f32(&k("expert_weights_scale"), 2.5);
+    w.f32(&k("expert_weights_scale"), 3.16);
     w.bool(&k("expert_weights_norm"), true);
     w.u32(&k("expert_gating_func"), 2);
     w.string(&k("router_bias_space"), "score");
@@ -588,9 +589,9 @@ mod tests {
         );
     }
 
-    /// The same weights with `top_k` 4 and 64: positions 1..=4 see every
-    /// cached key either way, so their logits are bit-identical; from the
-    /// fifth the indexer restricts attention to 4 of them, so they differ.
+    /// The same weights with `top_k` 4 and 64: positions 0..=3 see every
+    /// cached key either way, so their logits are bit-identical; from
+    /// position 4 the indexer restricts attention to 4 of them, so they differ.
     #[test]
     fn the_indexer_restricts_attention_past_top_k() {
         let small = TempToy::new("k4", &ToyDims::default());
