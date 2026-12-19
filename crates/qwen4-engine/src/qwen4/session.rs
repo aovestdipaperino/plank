@@ -2126,6 +2126,33 @@ pub(crate) mod tests {
         b[at..at + 4].copy_from_slice(&w.to_le_bytes());
     }
 
+    /// FNV-1a 64 of `b`: a dependency-free fingerprint for golden bytes.
+    fn fnv1a64(b: &[u8]) -> u64 {
+        b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| {
+            (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// Pins the bytes a Qwen4 session writes: header, tokens, logits (read
+    /// back, and zeroed after a greedy step) and trailer framing, as
+    /// recorded on the session code before the snapshot shape was made
+    /// generic, so any change to Qwen4's snapshot bytes fails here.
+    #[test]
+    fn qwen4_snapshot_bytes_are_pinned() {
+        let (_, blob) = snapshot_of_fed();
+        assert_eq!(blob.len(), 993_456);
+        assert_eq!(
+            &blob[44..52],
+            &[0x00, 0xca, 0x03, 0x00, 0x02, 0x38, 0x57, 0x51]
+        );
+        assert_eq!(fnv1a64(&blob), 0x868b_d0f2_70b3_9962);
+        let mut s = fed();
+        s.step_greedy(tok(18)).unwrap();
+        let kv = s.snapshot_kv().unwrap();
+        assert_eq!(kv.len(), 993_464);
+        assert_eq!(fnv1a64(&kv), 0xea0f_4726_ff64_b090);
+    }
+
     #[test]
     fn snapshot_needs_tokens_and_logits() {
         assert!(fake_session(64).snapshot().is_err(), "empty");
