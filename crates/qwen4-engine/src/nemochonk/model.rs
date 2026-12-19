@@ -177,6 +177,15 @@ fn type_name(t: u32) -> String {
     }
 }
 
+/// Values per quantisation block (1 for the float types).
+fn block_elems(t: WType) -> usize {
+    match t {
+        WType::F32 | WType::F16 | WType::Bf16 => 1,
+        WType::Q4K | WType::Q6K => 256,
+        WType::Q5_0 | WType::Q8_0 | WType::Iq4Nl | WType::Mxfp4 => 32,
+    }
+}
+
 fn bind(g: &Gguf, name: &str, dims: &[usize], kind: Kind) -> Result<Tensor> {
     let info = g
         .tensor(name)
@@ -203,6 +212,13 @@ fn bind(g: &Gguf, name: &str, dims: &[usize], kind: Kind) -> Result<Tensor> {
             type_name(info.ggml_type)
         )));
     };
+    let block = block_elems(ty);
+    if !want[0].is_multiple_of(block as u64) {
+        return Err(Error::Format(format!(
+            "tensor {name} has {} columns, not a multiple of the {block}-value blocks of {ty:?}",
+            want[0]
+        )));
+    }
     let rows: u64 = want[1..].iter().product();
     let bytes = ty.row_bytes(to_usize(want[0])) as u64 * rows;
     Ok(Tensor {
@@ -240,7 +256,7 @@ fn hc_write(g: &Gguf, il: usize, mix: &str, write: &str, c: &Config) -> Result<H
             g,
             &format!("blk.{il}.{mix}.weight"),
             &[c.n_stream, c.n_stream],
-            Kind::Dense,
+            Kind::Vector,
         )?,
         write: bind(
             g,
@@ -543,5 +559,53 @@ mod tests {
         assert!(e.to_string().contains('x'), "{e}");
         let e = bind(&g, "nope", &[8], Kind::Dense).expect_err("missing");
         assert!(e.to_string().contains("nope"), "{e}");
+    }
+
+    /// A 3-D MXFP4 tensor of 2 experts, each 3 rows of 32 values, bound from a
+    /// real (synthetic) file: `expert` must slice by whole experts.
+    #[test]
+    fn expert_slices_by_whole_experts() {
+        let header = Builder::new().tensor("e", &[32, 3, 2], 39, 0);
+        let probe = parse(Builder::new().tensor("e", &[32, 3, 2], 39, 0));
+        let mut bytes = header.build();
+        let start = usize::try_from(probe.data_start).expect("data start");
+        let row = WType::Mxfp4.row_bytes(32);
+        assert_eq!(row, 17);
+        bytes.resize(start, 0);
+        // Byte i of the data is i + 1: expert 1 starts at byte 3 * 17.
+        bytes.extend((0..2 * 3 * row).map(|i| u8::try_from(i + 1).expect("small")));
+        let g = Gguf::parse(std::io::Cursor::new(bytes.clone())).expect("parse");
+        let path =
+            std::env::temp_dir().join(format!("nemochonk_expert_{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).expect("write");
+        let t = bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind");
+        let model = Model {
+            files: vec![File::open(&path).expect("open")],
+            cfg: Config::from_gguf(&parse(super::super::config::tests::toy())).expect("cfg"),
+            token_embd: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
+            output: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
+            output_norm: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
+            head_read: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
+            layers: Vec::new(),
+        };
+        let e1 = model.expert(&t, 1).expect("expert 1");
+        std::fs::remove_file(&path).ok();
+        assert_eq!(e1.start, WType::Mxfp4.row_bytes(32) * 3);
+        assert_eq!((e1.rows, e1.cols), (3, 32));
+        let first = u8::try_from(3 * row + 1).expect("small");
+        assert_eq!(e1.data[e1.start], first);
+        assert_eq!(e1.data[e1.start + row], first + 17);
+    }
+
+    #[test]
+    fn block_quantised_rows_must_be_whole_blocks() {
+        let g = parse(
+            Builder::new()
+                .tensor("q", &[3, 3], 8, 0)
+                .tensor("m", &[3, 3], 1, 0),
+        );
+        let e = bind(&g, "q", &[3, 3], Kind::Dense).expect_err("partial block");
+        assert!(e.to_string().contains("multiple"), "{e}");
+        bind(&g, "m", &[3, 3], Kind::Vector).expect("f16 rows have no blocks");
     }
 }
