@@ -1,0 +1,212 @@
+[
+ {
+  "effort": "high",
+  "tools": [],
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a terse assistant."
+   },
+   {
+    "role": "user",
+    "content": "Say hi."
+   }
+  ]
+ },
+ {
+  "effort": "low",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read_file",
+     "description": "Read a file from disk.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "File path, e.g. src/main.rs"
+       },
+       "limit": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command: \"ls\" or caf\u00e9 \u65e5\u672c",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "List the files."
+   }
+  ]
+ },
+ {
+  "effort": "max",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a shell command.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "cmd": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "cmd"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be careful."
+   },
+   {
+    "role": "user",
+    "content": "How many files are here?"
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "I should count them with ls.",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": "{\"cmd\": \"ls | wc -l\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "42"
+   }
+  ]
+ },
+ {
+  "effort": "high",
+  "tools": [],
+  "messages": [
+   {
+    "role": "user",
+    "content": "First line."
+   },
+   {
+    "role": "user",
+    "content": "Second line."
+   }
+  ]
+ },
+ {
+  "effort": "high",
+  "tools": [],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Question one."
+   },
+   {
+    "role": "assistant",
+    "reasoning_content": "Thinking it over.",
+    "content": "Answer one."
+   },
+   {
+    "role": "user",
+    "content": "Question two."
+   },
+   {
+    "role": "assistant",
+    "content": "Answer two."
+   },
+   {
+    "role": "user",
+    "content": "Question three."
+   }
+  ]
+ },
+ {
+  "effort": "high",
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "a",
+     "description": "A",
+     "parameters": {
+      "type": "object",
+      "properties": {}
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Do two things."
+   },
+   {
+    "role": "assistant",
+    "content": "Calling both.",
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "a",
+       "arguments": "{\"x\": 1}"
+      }
+     },
+     {
+      "id": "c2",
+      "type": "function",
+      "function": {
+       "name": "a",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "r1"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c2",
+    "content": "r2"
+   }
+  ]
+ }
+]

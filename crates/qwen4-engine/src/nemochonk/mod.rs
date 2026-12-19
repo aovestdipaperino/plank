@@ -6,3 +6,5 @@
 
 /// The `general.architecture` value of a `NemoChonk` GGUF.
 pub const ARCH: &str = "nemochonk";
+
+pub mod chat;

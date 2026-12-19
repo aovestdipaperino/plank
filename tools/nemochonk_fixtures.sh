@@ -29,8 +29,50 @@ tokenizer() {
     } > "$OUT/tokenizer.json"
 }
 
+# /apply-template on a llama-server with the GGUF's own template. llama-server
+# reads the OpenAI `reasoning_effort` field and, when the template's reasoning
+# levels list it (server-common.cpp, "reasoning_effort"), passes it to the
+# template as the `reasoning_effort` variable; `chat_template_kwargs` would be
+# the fallback. Output is written to a temp file and moved into place only when
+# every case succeeded with a non-empty prompt.
+chat() {
+    local port=8091 cases="$OUT/chat-cases.json"
+    "$LLAMA/build/bin/llama-server" -m "$GGUF" --jinja --port $port -c 4096 -ngl 0 --no-webui >/dev/null 2>&1 &
+    pid=$!
+    tmp=$(mktemp)
+    # pid and tmp stay global: the EXIT trap runs after this function returns.
+    trap 'kill "$pid" 2>/dev/null || true; rm -f "$tmp"' EXIT
+    local up=0
+    for _ in $(seq 1 150); do
+        if curl -sf "http://127.0.0.1:$port/health" >/dev/null 2>&1; then up=1; break; fi
+        kill -0 "$pid" 2>/dev/null || { echo "llama-server exited" >&2; return 1; }
+        sleep 2
+    done
+    [[ $up == 1 ]] || { echo "llama-server did not come up" >&2; return 1; }
+    local n i
+    n=$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))))' "$cases")
+    echo '[' > "$tmp"
+    for ((i = 0; i < n; i++)); do
+        local body resp
+        body=$(python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1]))[int(sys.argv[2])]; d={"messages": c["messages"], "reasoning_effort": c["effort"]}
+if c["tools"]: d["tools"]=c["tools"]
+print(json.dumps(d))' "$cases" "$i")
+        resp=$(printf '%s' "$body" | curl -sf -H 'Content-Type: application/json' --data-binary @- "http://127.0.0.1:$port/apply-template")
+        [[ $i == 0 ]] || echo ',' >> "$tmp"
+        python3 -I -c 'import json,sys
+c=json.load(open(sys.argv[1]))[int(sys.argv[2])]
+p=json.loads(sys.argv[3])["prompt"]
+assert p, "empty prompt"
+print(json.dumps({"messages": c["messages"], "tools": c["tools"], "effort": c["effort"], "prompt": p}, ensure_ascii=False), end="")' "$cases" "$i" "$resp" >> "$tmp"
+    done
+    echo; echo ']' >> "$tmp"
+    chmod 644 "$tmp"
+    mv "$tmp" "$OUT/chat.json"
+}
+
 case ${1:-all} in
     tokenizer) tokenizer ;;
-    all) tokenizer ;;
+    chat) chat ;;
+    all) tokenizer; chat ;;
     *) echo "usage: $0 tokenizer|chat|logits|all" >&2; exit 2 ;;
 esac
