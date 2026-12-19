@@ -1195,6 +1195,17 @@ The family's design notes are in `docs/NEMOCHONK.md`; these are the traps.
   2.0 tokens per second, with a peak resident size of 51.7 GiB.
   `docs/NEMOCHONK.md` ("End-to-end in plank (CPU)"),
   `tools/nemochonk_smoke.sh`.
+- **Qwen4's decode attention tile holds at most 12 query heads per KV head.**
+  `qwen4_attn_decode_tile` (`kernel_qwen4_attn_decode_npt*`) gives each of
+  its `QWEN4_ATTN_NSG` = 4 simdgroups `QWEN4_ATTN_HPS` = 3 heads in
+  registers; with a larger group (NemoChonk: 16 query heads over one KV head)
+  `hps` comes out as 4, the loops stop at 3, and heads 3, 7, 11 and 15 are
+  never written, with no error. Qwen4 itself has group 8. `attn_mm` and
+  `attn_mm_nax` hold 16 (two 8-row tiles), and the merges are generic. The
+  NemoChonk Metal decode therefore dispatches the heads in chunks of at most
+  12, one token per dispatch (`head_chunks` in
+  `crates/qwen4-engine/src/metal/nemochonk/attn.rs`); a test that only runs
+  the toy's 2 heads cannot see this.
 
 ## Part 2 — Environment & tooling
 

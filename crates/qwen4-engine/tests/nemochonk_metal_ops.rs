@@ -1046,13 +1046,29 @@ fn attn_case(ctx: &Context, case: AttnCase) -> Result<(), String> {
     })
 }
 
-const ATTN_CASES: [AttnCase; 7] = [
+const ATTN_CASES: [AttnCase; 9] = [
     // Decode at position 1, dense: one split, written directly.
     AttnCase {
         seed: 501,
         n_head: 16,
         pos: 1,
         tail: 1,
+        sel: None,
+    },
+    // Position 1 attending itself only (one of two positions), stride 4.
+    AttnCase {
+        seed: 508,
+        n_head: 16,
+        pos: 1,
+        tail: 1,
+        sel: Some((1, 4)),
+    },
+    // A second dense attn_mm chunk at 300: the prefill below top_k.
+    AttnCase {
+        seed: 509,
+        n_head: 16,
+        pos: 300,
+        tail: 12,
         sel: None,
     },
     // Position 5 (a five-token per-token prefill), three of six positions.
@@ -1132,7 +1148,7 @@ fn nemo_attn_matches_the_cpu_with_the_tensor_api() {
         eprintln!("skipped: no M5 tensor API on this device, attn_mm_nax is not used");
         return;
     }
-    for case in [ATTN_CASES[2], ATTN_CASES[4]] {
+    for case in [ATTN_CASES[2], ATTN_CASES[4], ATTN_CASES[6]] {
         let r = attn_case(&ctx, case);
         gpu_gate(&ctx, r.is_ok(), || r.unwrap_err());
     }
