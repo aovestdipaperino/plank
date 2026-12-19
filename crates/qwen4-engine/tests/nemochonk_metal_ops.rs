@@ -16,9 +16,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use qwen4_engine::Error;
+use qwen4_engine::metal::nemochonk::gdn as mgdn;
 use qwen4_engine::metal::nemochonk::hc::{self, HcShape};
 use qwen4_engine::metal::nemochonk::norm::{self, RmsShape, Rows};
 use qwen4_engine::metal::{Args, Context, Grid, is_paravirtual};
+use qwen4_engine::nemochonk::config::{Config, Ffn, Mixer};
+use qwen4_engine::nemochonk::gdn as cgdn;
 use qwen4_engine::nemochonk::model::Model;
 use qwen4_engine::nemochonk::ops;
 use qwen4_engine::nemochonk::session::NemoCpuStepper;
@@ -160,6 +163,12 @@ fn rand_vec(seed: u64, n: usize, lo: f32, hi: f32) -> Vec<f32> {
 /// meaningful relative error of its own. Prints the measured ratio; returns
 /// the worst element's `(index, gpu, cpu)` on a miss.
 fn close(what: &str, gpu: &[f32], cpu: &[f32]) -> Result<(), String> {
+    close_tol(what, gpu, cpu, 1e-5)
+}
+
+/// [`close`] with the scale-relative bound `tol`:
+/// `max |gpu - cpu| <= tol * max |cpu|`.
+fn close_tol(what: &str, gpu: &[f32], cpu: &[f32], tol: f32) -> Result<(), String> {
     assert_eq!(gpu.len(), cpu.len());
     let scale = cpu.iter().fold(0f32, |m, v| m.max(v.abs()));
     let mut worst = (0usize, 0f32);
@@ -177,7 +186,7 @@ fn close(what: &str, gpu: &[f32], cpu: &[f32]) -> Result<(), String> {
         "{what}: max abs err {:.3e}, {rel:.3e} of max |cpu| {scale:.3}",
         worst.1
     );
-    if rel <= 1e-5 {
+    if rel <= tol {
         Ok(())
     } else {
         let i = worst.0;
@@ -467,5 +476,267 @@ fn nemo_rms_norm_refuses_aliasing() {
         1e-5,
     )
     .expect("disjoint halves");
+    batch.finish().unwrap();
+}
+
+/// The real model's GDN shape (`ssm.group_count` 24, `state_size` 128,
+/// `inner_size` 1536 so dv 64, conv 4, three Householder sub-steps).
+fn gdn_cfg(heads: usize, decay_min: f32) -> Config {
+    Config {
+        n_embd: 3072,
+        n_layer: 1,
+        n_vocab: 4,
+        n_ctx: 64,
+        n_head: 1,
+        head_dim: 128,
+        n_stream: 3,
+        rms_eps: 1e-5,
+        ln_eps: 1e-6,
+        idx_heads: 1,
+        idx_dim: 128,
+        idx_top_k: 4,
+        gdn_heads: heads,
+        gdn_dk: 128,
+        gdn_dv: 64,
+        gdn_conv: 4,
+        householder: 3,
+        n_expert: 1,
+        n_expert_used: 1,
+        expert_scale: 1.0,
+        latent: 4,
+        relu_clamp: 16.0,
+        decay_min,
+        mixers: vec![Mixer::Gdn],
+        ffns: vec![Ffn::None],
+    }
+}
+
+/// One GDN parity case: `t` tokens through the CPU `gdn::mix` one token at
+/// a time, and through Metal `gdn::mix` in calls of `splits` tokens.
+#[derive(Debug, Clone, Copy)]
+struct GdnCase {
+    seed: u64,
+    heads: usize,
+    t: usize,
+    splits: &'static [usize],
+    /// Amplitude of the v channels of `qkv` (small: the output's mean
+    /// square falls below `rms_eps`, so the scan's scale shows).
+    v_amp: f32,
+    /// `ssm_a` range (negative: a decay below 1).
+    a_lo: f32,
+    a_hi: f32,
+    decay_min: f32,
+    /// Start from a random state and conv history rather than zeros.
+    warm: bool,
+}
+
+/// Runs `case`; `Err` describes the first miss at the 1e-4 tolerance.
+fn gdn_case(ctx: &Context, case: GdnCase) -> Result<(), String> {
+    assert_eq!(case.splits.iter().sum::<usize>(), case.t);
+    let cfg = gdn_cfg(case.heads, case.decay_min);
+    let (nh, dk, dv, nr) = (cfg.gdn_heads, cfg.gdn_dk, cfg.gdn_dv, cfg.householder);
+    let (nc, taps, t) = (cfg.gdn_channels(), cfg.gdn_conv, case.t);
+    let seed = case.seed;
+    // q and k channels in [-2, 2), v channels in [-v_amp, v_amp).
+    let mut qkv = rand_vec(seed, t * nc, -2.0, 2.0);
+    let v_off = nh * dk * (1 + nr);
+    let vs = rand_vec(seed + 1, t * nc, -case.v_amp, case.v_amp);
+    for tok in 0..t {
+        qkv[tok * nc + v_off..(tok + 1) * nc]
+            .copy_from_slice(&vs[tok * nc + v_off..(tok + 1) * nc]);
+    }
+    let beta = rand_vec(seed + 2, t * nr * nh, -3.0, 3.0);
+    let alpha = rand_vec(seed + 3, t * nh, -2.0, 2.0);
+    let gate = rand_vec(seed + 4, t * nh * dv, -3.0, 3.0);
+    let conv_wt = rand_vec(seed + 5, nc * taps, -0.6, 0.6);
+    let ssm_a = rand_vec(seed + 6, nh, case.a_lo, case.a_hi);
+    let dt_b = rand_vec(seed + 7, nh, -1.0, 1.0);
+    let normw = rand_vec(seed + 8, nh * dv, 0.5, 1.5);
+    let mut cst = cgdn::GdnState::new(&cfg);
+    if case.warm {
+        cst.s = rand_vec(seed + 9, cst.s.len(), -0.2, 0.2);
+        cst.conv = rand_vec(seed + 10, cst.conv.len(), -2.0, 2.0);
+    }
+    let (s0, conv0) = (cst.s.clone(), cst.conv.clone());
+
+    let mut want = Vec::with_capacity(t * nh * dv);
+    for tok in 0..t {
+        want.extend(cgdn::mix(
+            &cfg,
+            &mut cst,
+            &cgdn::Proj {
+                qkv: &qkv[tok * nc..(tok + 1) * nc],
+                beta: &beta[tok * nr * nh..(tok + 1) * nr * nh],
+                alpha: &alpha[tok * nh..(tok + 1) * nh],
+                gate: &gate[tok * nh * dv..(tok + 1) * nh * dv],
+            },
+            &cgdn::MixW {
+                conv: &conv_wt,
+                a: &ssm_a,
+                dt_b: &dt_b,
+                norm: &normw,
+            },
+        ));
+    }
+
+    let buf = |v: &[f32]| ctx.buffer_f32(v).unwrap();
+    let (b_qkv, b_beta, b_alpha, b_gate) = (buf(&qkv), buf(&beta), buf(&alpha), buf(&gate));
+    let (b_cw, b_a, b_dt, b_n) = (buf(&conv_wt), buf(&ssm_a), buf(&dt_b), buf(&normw));
+    let (b_s, b_conv) = (buf(&s0), buf(&conv0));
+    let b_out = ctx.buffer(t * nh * dv * 4).unwrap();
+    b_out.write_f32(0, &vec![f32::NAN; t * nh * dv]);
+    let w = mgdn::MixW {
+        conv: b_cw.all(),
+        a: b_a.all(),
+        dt_b: b_dt.all(),
+        norm: b_n.all(),
+    };
+    let st = mgdn::State {
+        s: b_s.all(),
+        conv: b_conv.all(),
+    };
+    let mut batch = ctx.batch().unwrap();
+    let mut tok0 = 0;
+    for &n in case.splits {
+        let proj = mgdn::Proj {
+            qkv: b_qkv.all().f32s(tok0 * nc, n * nc),
+            beta: b_beta.all().f32s(tok0 * nr * nh, n * nr * nh),
+            alpha: b_alpha.all().f32s(tok0 * nh, n * nh),
+            gate: b_gate.all().f32s(tok0 * nh * dv, n * nh * dv),
+        };
+        let out = b_out.all().f32s(tok0 * nh * dv, n * nh * dv);
+        mgdn::mix(&mut batch, &cfg, &w, &st, &proj, out, n).expect("gdn mix");
+        tok0 += n;
+    }
+    batch.finish().unwrap();
+
+    let tag = format!("gdn {case:?}");
+    close_tol(
+        &format!("{tag} out"),
+        &b_out.read_f32(0, t * nh * dv),
+        &want,
+        1e-4,
+    )?;
+    close_tol(
+        &format!("{tag} state"),
+        &b_s.read_f32(0, cst.s.len()),
+        &cst.s,
+        1e-4,
+    )?;
+    // The history is the raw rows, copied: exact.
+    let got_conv = b_conv.read_f32(0, cst.conv.len());
+    if got_conv != cst.conv {
+        return Err(format!("{tag}: conv history differs"));
+    }
+    Ok(())
+}
+
+const GDN_BASE: GdnCase = GdnCase {
+    seed: 700,
+    heads: 24,
+    t: 1,
+    splits: &[1],
+    v_amp: 2.0,
+    a_lo: -3.0,
+    a_hi: -0.05,
+    decay_min: 0.0,
+    warm: false,
+};
+
+#[test]
+fn nemo_gdn_one_token_matches_the_cpu() {
+    let Some(ctx) = ctx() else { return };
+    let res = gdn_case(&ctx, GDN_BASE);
+    gpu_gate(&ctx, res.is_ok(), || res.unwrap_err());
+}
+
+#[test]
+fn nemo_gdn_seven_tokens_match_the_cpu_token_by_token() {
+    let Some(ctx) = ctx() else { return };
+    let seven = GdnCase { t: 7, ..GDN_BASE };
+    let cases = [
+        // Seven single-token calls (decode).
+        GdnCase {
+            splits: &[1; 7],
+            ..seven
+        },
+        // One seven-token scan (prefill).
+        GdnCase {
+            seed: 710,
+            splits: &[7],
+            ..seven
+        },
+        // 3 + 4 from a warm state and history: the carry between calls.
+        GdnCase {
+            seed: 720,
+            splits: &[3, 4],
+            warm: true,
+            ..seven
+        },
+        // A decay floor that clamps (g down to about -24, floored at -0.5).
+        GdnCase {
+            seed: 730,
+            splits: &[7],
+            a_lo: -8.0,
+            a_hi: -2.0,
+            decay_min: -0.5,
+            warm: true,
+            ..seven
+        },
+        // Tiny values: the mean square sits below rms_eps, so the output is
+        // nearly linear in the scan's 1/sqrt(128).
+        GdnCase {
+            seed: 740,
+            splits: &[2, 5],
+            v_amp: 1e-3,
+            ..seven
+        },
+        // Fewer heads, one odd split.
+        GdnCase {
+            seed: 750,
+            heads: 5,
+            splits: &[1, 6],
+            warm: true,
+            ..seven
+        },
+    ];
+    for case in cases {
+        let res = gdn_case(&ctx, case);
+        gpu_gate(&ctx, res.is_ok(), || res.unwrap_err());
+    }
+}
+
+#[test]
+fn nemo_gdn_refuses_bad_shapes_and_overlap() {
+    let Some(ctx) = ctx() else { return };
+    let cfg = gdn_cfg(2, 0.0);
+    let (h, dv, c) = (cfg.gdn_heads, cfg.gdn_dv, cfg.gdn_channels());
+    let big = ctx.buffer(1 << 20).unwrap();
+    let v = |first: usize, n: usize| big.all().f32s(first, n);
+    let w = mgdn::MixW {
+        conv: v(0, c * 4),
+        a: v(0, h),
+        dt_b: v(0, h),
+        norm: v(0, h * dv),
+    };
+    let st = mgdn::State {
+        s: v(20_000, h * dv * 128),
+        conv: v(40_000, 3 * c),
+    };
+    let proj = mgdn::Proj {
+        qkv: v(60_000, c),
+        beta: v(70_000, 3 * h),
+        alpha: v(70_100, h),
+        gate: v(70_200, h * dv),
+    };
+    let mut batch = ctx.batch().unwrap();
+    // out on top of qkv.
+    assert!(mgdn::mix(&mut batch, &cfg, &w, &st, &proj, v(60_000, h * dv), 1).is_err());
+    // dk other than 128.
+    let mut bad = cfg.clone();
+    bad.gdn_dk = 64;
+    assert!(mgdn::mix(&mut batch, &bad, &w, &st, &proj, v(80_000, h * dv), 1).is_err());
+    // A qkv view too short for two tokens.
+    assert!(mgdn::mix(&mut batch, &cfg, &w, &st, &proj, v(80_000, 2 * h * dv), 2).is_err());
     batch.finish().unwrap();
 }

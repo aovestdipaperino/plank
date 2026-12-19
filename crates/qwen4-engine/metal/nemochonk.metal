@@ -177,3 +177,174 @@ kernel void kernel_nemo_l2_norm(
     const float s = 1.0f / sqrt(nemo_tg_sum(ss, red, nth, sgitg, tiisg) + args.eps);
     for (uint i = tid; i < n; i += nth) xr[i] *= s;
 }
+
+/* --- gated delta net ----------------------------------------------------- */
+
+/* The Householder gated delta net of `nemochonk::gdn::mix`, after the conv
+ * (`kernel_qwen4_conv_stream`, whose state and weight layouts are the CPU's).
+ * Each token's conv output row (`channels` f32) holds q at 0 laid
+ * [head][dk], k at h*dk laid [step][head][dk] and v at h*dk*(1+r) laid
+ * [step][head][dv]. The state is [head][dv][dk]: row (h, j) is column j of
+ * the CPU's S, dk long. dk is fixed at NEMO_GDN_DK (`Config` refuses any
+ * other) so a simdgroup lane owns one float4 of a row. */
+
+#define NEMO_GDN_DK 128
+
+struct nemo_gdn_prep_args {
+    uint32_t n_tokens;
+    uint32_t n_head;
+    uint32_t steps;      /* Householder sub-steps r */
+    uint32_t channels;   /* conv row width */
+    float    decay_min;  /* clamp g to [decay_min, 0] when negative */
+    float    l2_eps;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+static inline float nemo_sigmoid(float x) {
+    if (x >= 0.0f) return 1.0f / (1.0f + exp(-x));
+    const float e = exp(x);
+    return e / (1.0f + e);
+}
+
+/* `qwen4::ops::softplus`: x above 20, else log(1 + e^x). */
+static inline float nemo_softplus(float x) {
+    return x > 20.0f ? x : log(1.0f + exp(x));
+}
+
+/* One simdgroup per (q/k row, token), grid ((1+r)*h, T):
+ *  - L2-normalises the dk-long q/k row in place
+ *    (x *= 1/sqrt(sum x^2 + l2_eps), `build_gdn_l2_norm`);
+ *  - for row < r*h, lane 0 turns beta[tok][row] ([step][head]) into its
+ *    sigmoid, in place;
+ *  - for row < h, lane 0 turns alpha[tok][row] into the per-token decay
+ *    exp(g), g = softplus(alpha + dt_b) * a, clamped to [decay_min, 0] when
+ *    decay_min < 0, in place. */
+[[host_name("kernel_nemo_gdn_prep")]]
+kernel void kernel_nemo_gdn_prep(
+        constant nemo_gdn_prep_args &args,
+        device float *qkv,          /* [T][channels] */
+        device float *beta,         /* [T][r*h] */
+        device float *alpha,        /* [T][h] */
+        device const float *a,      /* [h] */
+        device const float *dt_b,   /* [h] */
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint row = tgpig.x, tok = tgpig.y;
+    const uint H = args.n_head;
+    if (row >= (1 + args.steps) * H || tok >= args.n_tokens) return;
+    device float4 *x = (device float4 *)(qkv + (uint64_t)tok * args.channels
+                                         + (uint64_t)row * NEMO_GDN_DK) + tiisg;
+    const float4 v = *x;
+    const float ss = simd_sum(dot(v, v));
+    *x = v * (1.0f / sqrt(ss + args.l2_eps));
+    if (tiisg != 0) return;
+    if (row < args.steps * H) {
+        device float *b = beta + (uint64_t)tok * args.steps * H + row;
+        *b = nemo_sigmoid(*b);
+    }
+    if (row < H) {
+        device float *al = alpha + (uint64_t)tok * H + row;
+        float g = nemo_softplus(*al + dt_b[row]) * a[row];
+        if (args.decay_min < 0.0f) g = clamp(g, args.decay_min, 0.0f);
+        *al = exp(g);
+    }
+}
+
+struct nemo_gdn_scan_args {
+    uint32_t n_tokens;
+    uint32_t n_head;
+    uint32_t dv;         /* a multiple of 4 */
+    uint32_t steps;
+    uint32_t channels;
+    float    scale;      /* 1/sqrt(dk): the padded value width, FINDINGS.md */
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+/* The delta-rule scan. One simdgroup per (4 value columns, head), grid
+ * (dv/4, h), 32 threads: lane l holds dk elements [4l, 4l+4) of the four
+ * state rows (h, j0..j0+3) in registers for all T tokens. The columns are
+ * independent (each update reads only its own row, k, v_j and beta), so no
+ * threadgroup memory or barrier is needed; the row dots are simd_sums.
+ * Per token: rows *= decay; then r sub-steps of
+ *   delta_j = (v_j - row_j . k) * beta;  row_j += k * delta_j;
+ * then out[tok][h*dv + j] = scale * row_j . q (the last sub-step's read). */
+[[host_name("kernel_nemo_gdn_scan")]]
+kernel void kernel_nemo_gdn_scan(
+        constant nemo_gdn_scan_args &args,
+        device const float *qkv,     /* [T][channels], after prep */
+        device const float *beta,    /* [T][r*h], sigmoid */
+        device const float *decay,   /* [T][h], exp(g) */
+        device float *state,         /* [h][dv][dk] */
+        device float *out,           /* [T][h*dv] */
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint j0 = tgpig.x * 4, h = tgpig.y;
+    const uint H = args.n_head, DV = args.dv, R = args.steps;
+    if (j0 >= DV || h >= H) return;
+    const uint D = NEMO_GDN_DK;
+    const uint k_off = H * D, v_off = H * D * (1 + R);
+    device float *srow = state + ((uint64_t)h * DV + j0) * D + tiisg * 4;
+    float4 s[4];
+    for (uint c = 0; c < 4; c++) s[c] = *(device const float4 *)(srow + c * D);
+
+    for (uint tok = 0; tok < args.n_tokens; tok++) {
+        device const float *base = qkv + (uint64_t)tok * args.channels;
+        const float g = decay[(uint64_t)tok * H + h];
+        for (uint c = 0; c < 4; c++) s[c] *= g;
+        for (uint st = 0; st < R; st++) {
+            const uint sh = st * H + h;
+            const float4 k = *((device const float4 *)(base + k_off + sh * D) + tiisg);
+            const float4 v = *(device const float4 *)(base + v_off + sh * DV + j0);
+            const float b = beta[(uint64_t)tok * R * H + sh];
+            for (uint c = 0; c < 4; c++) {
+                const float u = simd_sum(dot(s[c], k));
+                s[c] += k * ((v[c] - u) * b);
+            }
+        }
+        const float4 q = *((device const float4 *)(base + h * D) + tiisg);
+        float o[4];
+        for (uint c = 0; c < 4; c++) o[c] = simd_sum(dot(s[c], q));
+        if (tiisg == 0) {
+            device float *op = out + (uint64_t)tok * H * DV + h * DV + j0;
+            for (uint c = 0; c < 4; c++) op[c] = args.scale * o[c];
+        }
+    }
+    for (uint c = 0; c < 4; c++) *(device float4 *)(srow + c * D) = s[c];
+}
+
+struct nemo_gdn_out_args {
+    uint32_t n_tokens;
+    uint32_t n_head;
+    uint32_t dv;
+    float    eps;        /* rms_eps */
+};
+
+/* The GDN output, in place, one simdgroup per (head, token):
+ * o *= silu(gate), then RMS over the head's dv lanes
+ * (o / sqrt(mean(o^2) + eps)) times norm[h*dv + j]. Silu, not Qwen4's
+ * sigmoid gate, and the gate comes before the norm, as on the CPU. Each
+ * lane reads its own lanes before the simd_sum, so in place is safe. */
+[[host_name("kernel_nemo_gdn_out")]]
+kernel void kernel_nemo_gdn_out(
+        constant nemo_gdn_out_args &args,
+        device float *o,             /* [T][h*dv], in place */
+        device const float *gate,    /* [T][h*dv] */
+        device const float *norm,    /* [h*dv] */
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint h = tgpig.x, tok = tgpig.y;
+    if (h >= args.n_head || tok >= args.n_tokens) return;
+    const uint DV = args.dv;
+    const uint64_t base = ((uint64_t)tok * args.n_head + h) * DV;
+    float ss = 0.0f;
+    for (uint i = tiisg; i < DV; i += 32) {
+        const float gt = gate[base + i];
+        const float v = o[base + i] * (gt * nemo_sigmoid(gt));
+        o[base + i] = v;
+        ss += v * v;
+    }
+    const float inv = 1.0f / sqrt(simd_sum(ss) / (float)DV + args.eps);
+    for (uint i = tiisg; i < DV; i += 32) o[base + i] = o[base + i] * inv * norm[h * DV + i];
+}

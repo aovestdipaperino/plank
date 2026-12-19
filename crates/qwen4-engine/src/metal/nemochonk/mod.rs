@@ -9,8 +9,10 @@
 //! - [`weights`]: every trunk tensor resident in its own shared buffer, read
 //!   from the file with `pread`, never through the CPU model's lazy caches.
 //! - [`hc`]: the static hyper-connection read and write.
+//! - [`gdn`]: the gated delta net after its input projections.
 //! - [`norm`]: `LayerNorm`, L2 and RMS row norms.
 
+pub mod gdn;
 pub mod hc;
 pub mod norm;
 pub mod weights;
