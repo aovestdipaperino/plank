@@ -719,6 +719,160 @@ fn nemo_gdn_seven_tokens_match_the_cpu_token_by_token() {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "GDN reference step helper")]
+fn run_gdn_ref_steps(
+    ctx: &Context,
+    cfg: &Config,
+    w: &mgdn::MixW<'_>,
+    s0: &[f32],
+    c0: &[f32],
+    qkv: &[f32],
+    beta: &[f32],
+    alpha: &[f32],
+    gate: &[f32],
+    t: usize,
+) -> (Vec<f32>, Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let (heads, dv, steps, chans) = (
+        cfg.gdn_heads,
+        cfg.gdn_dv,
+        cfg.householder,
+        cfg.gdn_channels(),
+    );
+    let ref_s = ctx.buffer_f32(s0).unwrap();
+    let ref_c = ctx.buffer_f32(c0).unwrap();
+    let mut ref_snaps_s = Vec::new();
+    let mut ref_snaps_c = Vec::new();
+    let mut ref_out = Vec::new();
+    for tok in 0..t {
+        let b_q = ctx
+            .buffer_f32(&qkv[tok * chans..(tok + 1) * chans])
+            .unwrap();
+        let b_b = ctx
+            .buffer_f32(&beta[tok * steps * heads..(tok + 1) * steps * heads])
+            .unwrap();
+        let b_al = ctx
+            .buffer_f32(&alpha[tok * heads..(tok + 1) * heads])
+            .unwrap();
+        let b_g = ctx
+            .buffer_f32(&gate[tok * heads * dv..(tok + 1) * heads * dv])
+            .unwrap();
+        let b_o = ctx.buffer(heads * dv * 4).unwrap();
+        in_batch(ctx, |b| {
+            mgdn::mix(
+                b,
+                cfg,
+                w,
+                &mgdn::State {
+                    s: ref_s.all(),
+                    conv: ref_c.all(),
+                },
+                &mgdn::Proj {
+                    qkv: b_q.all(),
+                    beta: b_b.all(),
+                    alpha: b_al.all(),
+                    gate: b_g.all(),
+                },
+                b_o.all(),
+                1,
+            )
+        })
+        .expect("ref step");
+        ref_out.extend(b_o.read_f32(0, heads * dv));
+        ref_snaps_s.push(ref_s.read_f32(0, s0.len()));
+        ref_snaps_c.push(ref_c.read_f32(0, c0.len()));
+    }
+    (ref_out, ref_snaps_s, ref_snaps_c)
+}
+
+/// `mgdn::mix_snap` over 4 tokens (`n_snaps = 3`) produces bit-exact output,
+/// final state, and per-token snapshots (`snap0..snap2`) matching 4 single
+/// `mgdn::mix` steps from the same initial state.
+#[test]
+fn nemo_gdn_mix_snap_matches_token_by_token() {
+    let Some(ctx) = ctx() else { return };
+    let cfg = gdn_cfg(4, 0.0);
+    let (heads, dv, dk, steps, chans) = (
+        cfg.gdn_heads,
+        cfg.gdn_dv,
+        cfg.gdn_dk,
+        cfg.householder,
+        cfg.gdn_channels(),
+    );
+    let t = 4usize;
+    let seed = 910u64;
+    let conv_w = rand_vec(seed, chans * cfg.gdn_conv, -0.4, 0.4);
+    let a_w = rand_vec(seed + 1, heads, -2.0, -0.2);
+    let dt_b = rand_vec(seed + 2, heads, -1.0, 1.0);
+    let norm_w = rand_vec(seed + 3, heads * dv, 0.5, 1.5);
+    let s0 = rand_vec(seed + 4, heads * dv * dk, -0.3, 0.3);
+    let c0 = rand_vec(seed + 5, (cfg.gdn_conv - 1) * chans, -0.5, 0.5);
+    let qkv = rand_vec(seed + 6, t * chans, -0.7, 0.7);
+    let beta = rand_vec(seed + 7, t * steps * heads, -1.5, 1.5);
+    let alpha = rand_vec(seed + 8, t * heads, -1.5, 1.5);
+    let gate = rand_vec(seed + 9, t * heads * dv, -1.0, 1.0);
+
+    let b_conv = ctx.buffer_f32(&conv_w).unwrap();
+    let b_a = ctx.buffer_f32(&a_w).unwrap();
+    let b_dt = ctx.buffer_f32(&dt_b).unwrap();
+    let b_norm = ctx.buffer_f32(&norm_w).unwrap();
+    let w = mgdn::MixW {
+        conv: b_conv.all(),
+        a: b_a.all(),
+        dt_b: b_dt.all(),
+        norm: b_norm.all(),
+    };
+
+    let (ref_out, ref_snaps_s, ref_snaps_c) =
+        run_gdn_ref_steps(&ctx, &cfg, &w, &s0, &c0, &qkv, &beta, &alpha, &gate, t);
+
+    let got_s = ctx.buffer_f32(&s0).unwrap();
+    let got_c = ctx.buffer_f32(&c0).unwrap();
+    let ss0 = ctx.buffer(s0.len() * 4).unwrap();
+    let ss1 = ctx.buffer(s0.len() * 4).unwrap();
+    let ss2 = ctx.buffer(s0.len() * 4).unwrap();
+    let sc0 = ctx.buffer(c0.len() * 4).unwrap();
+    let sc1 = ctx.buffer(c0.len() * 4).unwrap();
+    let sc2 = ctx.buffer(c0.len() * 4).unwrap();
+    let b_q = ctx.buffer_f32(&qkv).unwrap();
+    let b_b = ctx.buffer_f32(&beta).unwrap();
+    let b_al = ctx.buffer_f32(&alpha).unwrap();
+    let b_g = ctx.buffer_f32(&gate).unwrap();
+    let b_o = ctx.buffer(t * heads * dv * 4).unwrap();
+    in_batch(&ctx, |b| {
+        mgdn::mix_snap(
+            b,
+            &cfg,
+            &w,
+            &mgdn::State {
+                s: got_s.all(),
+                conv: got_c.all(),
+            },
+            &mgdn::Proj {
+                qkv: b_q.all(),
+                beta: b_b.all(),
+                alpha: b_al.all(),
+                gate: b_g.all(),
+            },
+            b_o.all(),
+            t,
+            &mgdn::Snap {
+                s: [ss0.all(), ss1.all(), ss2.all()],
+                conv: [sc0.all(), sc1.all(), sc2.all()],
+                n_snaps: 3,
+            },
+        )
+    })
+    .expect("mix_snap");
+
+    assert_eq!(b_o.read_f32(0, t * heads * dv), ref_out, "mix_snap out");
+    assert_eq!(got_s.read_f32(0, s0.len()), ref_snaps_s[3], "final s");
+    assert_eq!(got_c.read_f32(0, c0.len()), ref_snaps_c[3], "final conv");
+    for (idx, (sb, cb)) in [(ss0, sc0), (ss1, sc1), (ss2, sc2)].into_iter().enumerate() {
+        assert_eq!(sb.read_f32(0, s0.len()), ref_snaps_s[idx], "snap s[{idx}]");
+        assert_eq!(cb.read_f32(0, c0.len()), ref_snaps_c[idx], "snap c[{idx}]");
+    }
+}
+
 #[test]
 fn nemo_gdn_refuses_bad_shapes_and_overlap() {
     let Some(ctx) = ctx() else { return };
@@ -2312,4 +2466,99 @@ fn nemo_ffn_refuses_bad_shapes_and_overlap() {
         moe::route(b, lb.all(), lb.all(), b_o.all(), b_o.all(), 16, 4, 1.0, 1)
     }));
     assert!(m5.contains("overlap"), "{m5}");
+}
+
+/// Exercises every routed-expert dispatch path — single-token prefetched
+/// MXFP4 (`t = 1`), small-batch grouped MXFP4 (`t = 16`), tiled simdgroup
+/// (`TensorApi::Off`, `t = 37, 70`), and Metal 4 tensor-op NAX 32-token and
+/// 64-token + 32-token tail (`TensorApi::Auto`, `t = 37, 70, 140`) — on a
+/// 512-wide MXFP4 expert table (full 4-block unroll loop) against `ffn::moe`.
+#[test]
+fn nemo_moe_block_grouped_and_nax_match_the_cpu() {
+    use qwen4_engine::metal::nemochonk::moe;
+    use qwen4_engine::metal::nemochonk::weights::FfnRes;
+    use qwen4_engine::metal::{ContextOptions, TensorApi};
+    use qwen4_engine::nemochonk::ffn;
+    use qwen4_engine::nemochonk::model::FfnW;
+    use qwen4_engine::nemochonk::toy::{ToyFfn, ToyShape};
+
+    let dims = ToyDims {
+        shape: ToyShape {
+            n_expert: 8,
+            n_expert_used: 3,
+            latent: 128,
+            expert_width: 512,
+            blocks: &[(Mixer::Gdn, ToyFfn::Moe)],
+            ..ToyShape::METAL
+        },
+        ..ToyDims::metal()
+    };
+    let toy = TempToy::new("ffn_wide", &dims);
+    let model = Model::open(&toy.0).expect("open wide toy");
+    let cfg = model.config().clone();
+    let pool = Pool::new(2);
+    let n_embd = cfg.n_embd;
+    let FfnW::Moe(cw) = &model.layer(0).ffn else {
+        panic!("block 0 is a MoE")
+    };
+
+    // Precompute CPU reference for every batch size once.
+    let cases = [
+        (1usize, 2.0f32),
+        (16, 2.0),
+        (37, 2.0),
+        (70, 2.0),
+        (140, 2.0),
+    ];
+    let mut expected = Vec::new();
+    for (ci, &(t, amp)) in cases.iter().enumerate() {
+        let seed = 7600 + 10 * ci as u64;
+        let x = rand_vec(seed, t * n_embd, -amp, amp);
+        let routed = rand_vec(seed + 5, t * n_embd, -amp, amp);
+        let mut want = vec![0f32; t * n_embd];
+        for tok in 0..t {
+            let r = tok * n_embd..(tok + 1) * n_embd;
+            ffn::moe(
+                &model,
+                &pool,
+                cw,
+                &x[r.clone()],
+                &routed[r.clone()],
+                &mut want[r],
+            )
+            .unwrap();
+        }
+        expected.push((t, amp, x, routed, want));
+    }
+
+    for (label, tensor_api) in [("simd", TensorApi::Off), ("nax", TensorApi::Auto)] {
+        let ctx = match Context::with_options(ContextOptions { tensor_api }) {
+            Ok(c) => c,
+            Err(Error::Unsupported(e)) if e == "no Metal device" => return,
+            Err(e) => panic!("Metal context ({label}): {e}"),
+        };
+        let mw = qwen4_engine::metal::nemochonk::weights::load(&ctx, &model, 0).expect("load");
+        let FfnRes::Moe(gw) = &mw.layers[0].ffn else {
+            panic!("block 0 is a MoE")
+        };
+        let scratch = moe::Scratch::new(&ctx, &cfg, 140).expect("scratch");
+        for (t, amp, x, routed, want) in &expected {
+            let b_x = ctx.buffer_f32(x).unwrap();
+            let b_r = ctx.buffer_f32(routed).unwrap();
+            let b_o = ctx.buffer(*t * n_embd * 4).unwrap();
+            b_o.write_f32(0, &vec![f32::NAN; *t * n_embd]);
+            in_batch(&ctx, |b| {
+                moe::block(b, &cfg, &scratch, gw, b_x.all(), b_r.all(), b_o.all(), *t)
+            })
+            .expect("moe block");
+            let got = b_o.read_f32(0, *t * n_embd);
+            // Half-precision tiled accumulation (simdgroup half8x8 and NAX)
+            // rounds activations to f16 before the matmul, so tolerance is
+            // slightly wider than f32 GEMV at larger widths.
+            let tol = if *t > 32 { 2e-2 } else { 1e-3 };
+            let what = format!("wide moe {label} t {t} amp {amp}");
+            let res = close_tol(&what, &got, want, tol);
+            gpu_gate(&ctx, res.is_ok(), || format!("{res:?}"));
+        }
+    }
 }

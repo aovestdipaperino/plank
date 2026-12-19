@@ -128,9 +128,9 @@ use gemma_engine::Device;
 use gemma_engine::template::{Kind, split_tool_results};
 use qwen4_engine::gguf::{Gguf, Value};
 #[cfg(target_os = "macos")]
-use qwen4_engine::metal::Context;
-#[cfg(target_os = "macos")]
 use qwen4_engine::metal::nemochonk::stepper::NemoMetalStepper;
+#[cfg(target_os = "macos")]
+use qwen4_engine::metal::{Context, ContextOptions, TensorApi};
 use qwen4_engine::nemochonk::chat::{self, Effort, Tool, ToolCall};
 use qwen4_engine::nemochonk::config::{Config, Mixer};
 use qwen4_engine::nemochonk::model::Model;
@@ -157,10 +157,15 @@ pub const CPU_PREFILL_CHUNK: usize = 32;
 /// Bytes of KV one token takes on Metal: K and V of the attention blocks in
 /// f16, the indexer key in f32.
 pub const METAL_KV_BYTES_PER_TOKEN: u64 = 12_288;
-/// Tokens per Metal prefill forward: the graph's own chunk
-/// (`graph::DEFAULT_CHUNK`), about half a second at ~130 tokens a second,
-/// so an interrupt is polled that often and each forward is one GPU call.
-pub const METAL_PREFILL_CHUNK: usize = 64;
+/// Tokens per Metal prefill forward: matches `graph::DEFAULT_CHUNK` and
+/// Qwen4's `DEFAULT_PREFILL_CHUNK`, so expert-grouped GEMMs amortise all
+/// 512 experts across ~40 tokens/expert on a full chunk while polling
+/// interrupts roughly once per second.
+pub const METAL_PREFILL_CHUNK: usize = 2048;
+/// Tokens for the startup Metal pipeline warm-up: enough to compile both
+/// the tiled MoE/attention prefill path (> 32) and the single-token decode
+/// path without paying a full 2048-token prefill at launch.
+const METAL_WARMUP_TOKENS: usize = 64;
 
 /// Opens a reasoning block in the text form of a reply.
 pub const THINK_OPEN: &str = "<think>";
@@ -826,7 +831,21 @@ impl NemoModel {
     /// # Errors
     /// As [`Self::open`].
     pub fn open_on(path: &Path, cap: usize, metal: bool) -> Result<Arc<Self>, EngineError> {
-        let model = Arc::new(Model::open(path).map_err(|e| nemo_err(&e))?);
+        Self::open_with_mtp(path, None, cap, metal)
+    }
+
+    /// As [`Self::open_on`], optionally attaching a companion MTP GGUF
+    /// (`mtp-NemoChonk-*.gguf`) for speculative decoding on Metal.
+    ///
+    /// # Errors
+    /// As [`Self::open`], plus MTP sidecar validation errors.
+    pub fn open_with_mtp(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        cap: usize,
+        metal: bool,
+    ) -> Result<Arc<Self>, EngineError> {
+        let model = Arc::new(Model::open_with_mtp(path, mtp_path).map_err(|e| nemo_err(&e))?);
         let cfg = model.config();
         let ctx_cap = if cap == 0 {
             cfg.n_ctx
@@ -838,7 +857,15 @@ impl NemoModel {
             NemoBackend::Cpu { .. } => kv_bytes_per_token_of(cfg),
             #[cfg(target_os = "macos")]
             NemoBackend::Metal { .. } => {
-                qwen4_engine::metal::nemochonk::cache::KvCache::bytes_per_token(cfg)
+                let base = qwen4_engine::metal::nemochonk::cache::KvCache::bytes_per_token(cfg);
+                if model.has_mtp() {
+                    base + qwen4_engine::metal::nemochonk::cache::block_bytes_per_token(
+                        cfg.head_dim,
+                        cfg.idx_dim,
+                    )
+                } else {
+                    base
+                }
             }
         };
         Ok(Arc::new(Self {
@@ -851,7 +878,11 @@ impl NemoModel {
 
     #[cfg(target_os = "macos")]
     fn backend(metal: bool) -> NemoBackend {
-        let ctx = metal.then(Context::new);
+        let ctx = metal.then(|| {
+            Context::with_options(ContextOptions {
+                tensor_api: TensorApi::Auto,
+            })
+        });
         let gpu = match &ctx {
             Some(Ok(c)) => Ok(c.device_name()),
             Some(Err(e)) => Err(e.to_string()),
@@ -943,12 +974,18 @@ impl NemoModel {
 #[cfg(target_os = "macos")]
 fn warm_up(stepper: &mut NemoMetalStepper, n_vocab: usize) {
     let tok = u32::from(n_vocab > 1);
-    let n = METAL_PREFILL_CHUNK.min(stepper.cap().saturating_sub(1));
+    let n = METAL_WARMUP_TOKENS.min(stepper.cap().saturating_sub(1));
     if n > 0 {
         let t = std::time::Instant::now();
         let warm = stepper
             .forward(&vec![tok; n], false)
-            .and_then(|_| stepper.forward_greedy(tok));
+            .and_then(|_| stepper.forward_greedy(tok))
+            .and_then(|_| {
+                if stepper.supports_spec() && stepper.spec_verify_greedy(tok, 2)?.is_some() {
+                    stepper.spec_commit(1)?;
+                }
+                Ok(())
+            });
         kv_debug(|| {
             format!(
                 "nemochonk metal warm-up {:.2}s{}",
@@ -1070,6 +1107,55 @@ impl NativeSession for NemoSession {
         nemo_session_mut!(self, s => s.step(tok).map_err(|e| nemo_err(&e)))
     }
 
+    fn step_greedy(&mut self, tok: u32) -> Result<Option<u32>, EngineError> {
+        nemo_session_mut!(self, s => s.step_greedy(tok).map(Some).map_err(|e| nemo_err(&e)))
+    }
+
+    fn step_sample(
+        &mut self,
+        tok: u32,
+        sample: &mut dyn FnMut(&[f32]) -> u32,
+    ) -> Result<Option<u32>, EngineError> {
+        nemo_session_mut!(self, s => s.step_with(tok, sample).map(Some).map_err(|e| nemo_err(&e)))
+    }
+
+    fn supports_spec(&self) -> bool {
+        nemo_session!(self, s => s.supports_spec())
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        nemo_session_mut!(self, s => s.spec_verify_greedy(token, max_k).map_err(|e| nemo_err(&e)))
+    }
+
+    fn spec_verify_topk(
+        &mut self,
+        token: u32,
+        max_k: usize,
+        topk_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>, EngineError> {
+        nemo_session_mut!(self, s => s.spec_verify_topk(token, max_k, topk_k).map_err(|e| nemo_err(&e)))
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        nemo_session!(self, s => s.spec_verify_slot_logits(slot))
+    }
+
+    fn spec_verify_slot_sample(
+        &self,
+        slot: usize,
+        sample: &mut dyn FnMut(&[f32]) -> u32,
+    ) -> Option<u32> {
+        nemo_session!(self, s => s.spec_verify_slot_with(slot, sample))
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<(), EngineError> {
+        nemo_session_mut!(self, s => s.spec_commit(accepted).map_err(|e| nemo_err(&e)))
+    }
+
     fn snapshot(&self) -> Result<Vec<u8>, EngineError> {
         nemo_session!(self, s => s.snapshot_kv().map_err(|e| nemo_err(&e)))
     }
@@ -1130,6 +1216,60 @@ pub fn open(path: &Path, ctx: i32, backend: Option<Backend>) -> Result<NemoEngin
     NemoEngine::open(path, ctx, backend)
 }
 
+/// As [`open`], optionally loading a companion MTP GGUF (`mtp_path`) for
+/// multi-step speculative decoding on Metal.
+///
+/// # Errors
+/// As [`open`], plus MTP sidecar validation errors.
+pub fn open_with_mtp(
+    path: &Path,
+    mtp_path: Option<&Path>,
+    ctx: i32,
+    backend: Option<Backend>,
+) -> Result<NemoEngine, EngineError> {
+    NemoEngine::open_with(path, ctx, backend, |p, dev, cap| {
+        NemoFamily::open_with_mtp(p, mtp_path, dev, cap)
+    })
+}
+
+impl NemoFamily {
+    /// Opens a `NemoChonk` model and family state with an optional MTP sidecar.
+    ///
+    /// # Errors
+    /// As [`NativeFamily::open`], plus MTP sidecar validation errors.
+    pub fn open_with_mtp(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+    ) -> Result<(Arc<NemoModel>, Self), EngineError> {
+        let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
+        let vocab = Vocab::from_gguf(&g).map_err(|e| nemo_err(&e))?;
+        let ids = NemoIds::from_gguf(&g, &vocab)?;
+        let name = g
+            .str("general.name")
+            .filter(|n| n.starts_with("NemoChonk"))
+            .unwrap_or(MODEL_NAME)
+            .to_owned();
+        let model = NemoModel::open_with_mtp(path, mtp_path, cap, device.is_metal())?;
+        let prefill_chunk = if model.on_metal() {
+            METAL_PREFILL_CHUNK
+        } else {
+            CPU_PREFILL_CHUNK
+        };
+        Ok((
+            model,
+            Self {
+                vocab,
+                ids,
+                name,
+                effort: effort_of(ThinkMode::default()),
+                prefill_chunk,
+            },
+        ))
+    }
+}
+
 impl NativeFamily for NemoFamily {
     type Model = NemoModel;
     type Session = NemoSession;
@@ -1146,30 +1286,7 @@ impl NativeFamily for NemoFamily {
         device: &Device,
         cap: usize,
     ) -> Result<(Arc<Self::Model>, Self), EngineError> {
-        let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
-        let vocab = Vocab::from_gguf(&g).map_err(|e| nemo_err(&e))?;
-        let ids = NemoIds::from_gguf(&g, &vocab)?;
-        let name = g
-            .str("general.name")
-            .filter(|n| n.starts_with("NemoChonk"))
-            .unwrap_or(MODEL_NAME)
-            .to_owned();
-        let model = NemoModel::open_on(path, cap, device.is_metal())?;
-        let prefill_chunk = if model.on_metal() {
-            METAL_PREFILL_CHUNK
-        } else {
-            CPU_PREFILL_CHUNK
-        };
-        Ok((
-            model,
-            Self {
-                vocab,
-                ids,
-                name,
-                effort: effort_of(ThinkMode::default()),
-                prefill_chunk,
-            },
-        ))
+        Self::open_with_mtp(path, None, device, cap)
     }
 
     fn device_label(model: &Self::Model) -> Option<&'static str> {

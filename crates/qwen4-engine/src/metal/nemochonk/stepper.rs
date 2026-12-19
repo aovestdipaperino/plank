@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use super::graph::{DEFAULT_CHUNK, NemoGraph, Out};
+use super::graph::{DEFAULT_CHUNK, MtpCkpt, NemoGraph, Out};
 use crate::metal::{Buffer, Context};
 use crate::nemochonk::forward::{LayerState, State};
 use crate::nemochonk::model::Model;
@@ -36,12 +36,13 @@ use crate::{Error, Result};
 pub type HostImage = State;
 
 /// A recurrent checkpoint in GPU buffers: each GDN block's state and conv
-/// history (`None` on attention blocks), and the depth.
+/// history (`None` on attention blocks), the depth, and any MTP bookkeeping.
 #[derive(Debug)]
 pub struct NemoMetalCkpt {
     depth: usize,
     gdn_s: Vec<Option<Buffer>>,
     gdn_conv: Vec<Option<Buffer>>,
+    mtp: Option<MtpCkpt>,
 }
 
 /// The `NemoChonk` Metal backend.
@@ -149,15 +150,23 @@ impl NemoMetalStepper {
         st
     }
 
-    fn copy_set(&self, dst: &[Option<Buffer>], src: &[Option<Buffer>]) -> Result<()> {
-        let mut batch = self.ctx.batch()?;
-        for (d, s) in dst.iter().zip(src) {
-            if let (Some(d), Some(s)) = (d, s)
-                && let Err(e) = batch.copy(d.all(), s.all())
-            {
-                batch.finish().ok();
-                return Err(e);
+    fn copy_sets(
+        &self,
+        dst_s: &[Option<Buffer>],
+        src_s: &[Option<Buffer>],
+        dst_c: &[Option<Buffer>],
+        src_c: &[Option<Buffer>],
+    ) -> Result<()> {
+        let mut pairs = Vec::with_capacity(dst_s.len() + dst_c.len());
+        for (d, s) in dst_s.iter().zip(src_s).chain(dst_c.iter().zip(src_c)) {
+            if let (Some(d), Some(s)) = (d, s) {
+                pairs.push((d.all(), s.all()));
             }
+        }
+        let mut batch = self.ctx.batch()?;
+        if let Err(e) = batch.copy_many(&pairs) {
+            batch.finish().ok();
+            return Err(e);
         }
         batch.finish()
     }
@@ -228,12 +237,17 @@ impl Stepper for NemoMetalStepper {
     fn save_ckpt(&self) -> Result<NemoMetalCkpt> {
         let gdn_s = self.alloc_like(self.graph.gdn_states())?;
         let gdn_conv = self.alloc_like(self.graph.gdn_convs())?;
-        self.copy_set(&gdn_s, self.graph.gdn_states())?;
-        self.copy_set(&gdn_conv, self.graph.gdn_convs())?;
+        self.copy_sets(
+            &gdn_s,
+            self.graph.gdn_states(),
+            &gdn_conv,
+            self.graph.gdn_convs(),
+        )?;
         Ok(NemoMetalCkpt {
             depth: self.graph.pos(),
             gdn_s,
             gdn_conv,
+            mtp: self.graph.save_mtp_ckpt(),
         })
     }
 
@@ -252,9 +266,14 @@ impl Stepper for NemoMetalStepper {
                 "nemochonk: checkpoint of another model".into(),
             ));
         }
-        self.copy_set(self.graph.gdn_states(), &c.gdn_s)?;
-        self.copy_set(self.graph.gdn_convs(), &c.gdn_conv)?;
+        self.copy_sets(
+            self.graph.gdn_states(),
+            &c.gdn_s,
+            self.graph.gdn_convs(),
+            &c.gdn_conv,
+        )?;
         self.graph.set_pos(c.depth);
+        self.graph.restore_mtp_ckpt(c.mtp.as_ref());
         Ok(())
     }
 
@@ -304,6 +323,37 @@ impl Stepper for NemoMetalStepper {
             }
         }
         self.graph.set_pos(img.pos);
+        self.graph.reset_mtp_only();
+    }
+
+    fn supports_spec(&self) -> bool {
+        self.graph.has_mtp()
+    }
+
+    fn spec_verify_greedy(
+        &mut self,
+        token: u32,
+        max_k: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        self.graph.spec_verify(token, max_k)
+    }
+
+    fn spec_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
+        self.graph
+            .verify_slot_logits_slice(slot)
+            .map(<[f32]>::to_vec)
+    }
+
+    fn spec_verify_slot_with<R>(&self, slot: usize, f: impl FnOnce(&[f32]) -> R) -> Option<R> {
+        self.graph.verify_slot_logits_slice(slot).map(f)
+    }
+
+    fn spec_commit(&mut self, accepted: usize) -> Result<()> {
+        self.graph.spec_commit(accepted)
+    }
+
+    fn invalidate_spec(&mut self) {
+        self.graph.invalidate_spec();
     }
 
     fn payload_shape(&self) -> Shape {

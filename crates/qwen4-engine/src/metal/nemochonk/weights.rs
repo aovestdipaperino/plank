@@ -27,7 +27,8 @@ use std::sync::{Mutex, PoisonError};
 use crate::metal::qwen4::weights::Res;
 use crate::metal::{Buffer, Context};
 use crate::nemochonk::model::{
-    AttnW, EmbdRows, FfnW, GdnW, HcRead, HcWrite, Layer, MixerW, Model, MoeW, Tensor,
+    AttnW, EmbdRows, FfnW, GdnW, HcRead, HcWrite, Layer, MixerW, Model, MoeW, MtpLayer, MtpMoeW,
+    Tensor,
 };
 use crate::quant::{bf16, f16};
 use crate::qwen4::model::WType;
@@ -51,12 +52,19 @@ pub struct HcWriteRes {
     pub write: Buffer,
 }
 
+/// GDN `q`/`k`/`v` input projections: fused into one contiguous `[nq+nk+nv, E]`
+/// matrix at load time when all three share type and width (the shipped model
+/// and the Metal toy), so one `gemv` writes `qkv` directly with no `pack_cols`.
+#[derive(Debug)]
+pub enum QkvRes {
+    Fused(Res),
+    Split { wq: Res, wk: Res, wv: Res },
+}
+
 /// A gated delta net block ([`GdnW`]).
 #[derive(Debug)]
 pub struct GdnRes {
-    pub wq: Res,
-    pub wk: Res,
-    pub wv: Res,
+    pub qkv: QkvRes,
     pub wg: Res,
     pub wo: Res,
     /// `ssm_conv1d`, `[conv, channels]` f32.
@@ -133,6 +141,35 @@ pub struct LayerW {
     pub ffn: FfnRes,
 }
 
+/// The latent `MoE` half of the MTP block (no hyper-connections).
+#[derive(Debug)]
+pub struct MtpMoeRes {
+    pub pre_exp_norm: Option<Buffer>,
+    pub gate: Res,
+    pub bias: Buffer,
+    pub latent_down: Res,
+    pub latent_up: Res,
+    pub routed_norm: Buffer,
+    pub up_exps: Res,
+    pub down_exps: Res,
+    pub up_sh: Res,
+    pub down_sh: Res,
+}
+
+/// Resident MTP (`blk.{n_layer}.*` / `nextn.*`) block on Metal.
+#[derive(Debug)]
+pub struct MtpRes {
+    pub enorm: Buffer,
+    pub hnorm: Buffer,
+    pub eh_proj: Res,
+    pub shared_head_norm: Buffer,
+    pub attn_norm: Buffer,
+    pub attn: AttnRes,
+    pub ffn_norm: Buffer,
+    pub moe: MtpMoeRes,
+    pub expert_width: usize,
+}
+
 /// Every `NemoChonk` weight the Metal backend uses.
 #[derive(Debug)]
 pub struct NemoWeights {
@@ -142,6 +179,7 @@ pub struct NemoWeights {
     pub output_norm: Buffer,
     pub head_read: Buffer,
     pub layers: Vec<LayerW>,
+    pub mtp: Option<Box<MtpRes>>,
     bytes: u64,
 }
 
@@ -257,14 +295,19 @@ pub fn load(ctx: &Context, m: &Model, extra: u64) -> Result<NemoWeights> {
     let mut map = read_all(m, queue)?;
     let mut layers = Vec::with_capacity(m.config().n_layer);
     for il in 0..m.config().n_layer {
-        layers.push(take_layer(&mut map, m.layer(il))?);
+        layers.push(take_layer(ctx, &mut map, m.layer(il))?);
     }
+    let mtp = m
+        .mtp()
+        .map(|ml| take_mtp(&mut map, ml).map(Box::new))
+        .transpose()?;
     let w = NemoWeights {
         embd: m.embd_rows()?,
         output: take_res(&mut map, m.output())?,
         output_norm: take_buf(&mut map, m.output_norm())?,
         head_read: take_buf(&mut map, m.head_read())?,
         layers,
+        mtp,
         bytes: p.total,
     };
     debug_assert!(map.is_empty(), "unclaimed NemoChonk Metal buffers");
@@ -387,11 +430,38 @@ fn take_write(map: &mut HashMap<&str, Buffer>, w: &HcWrite) -> Result<HcWriteRes
     })
 }
 
-fn take_gdn(map: &mut HashMap<&str, Buffer>, g: &GdnW) -> Result<GdnRes> {
+fn take_gdn(ctx: &Context, map: &mut HashMap<&str, Buffer>, g: &GdnW) -> Result<GdnRes> {
+    let wq = take_res(map, &g.wq)?;
+    let wk = take_res(map, &g.wk)?;
+    let wv = take_res(map, &g.wv)?;
+    let qkv = if wq.ty == wk.ty && wk.ty == wv.ty && wq.cols == wk.cols && wk.cols == wv.cols {
+        let rb = wq.ty.row_bytes(wq.cols);
+        let q_bytes = wq.rows * rb;
+        let k_bytes = wk.rows * rb;
+        let v_bytes = wv.rows * rb;
+        let total = q_bytes + k_bytes + v_bytes;
+        if total <= ctx.max_buffer_len() {
+            let mut buf = ctx.buffer_lazy(total)?;
+            buf.slice_mut(0, q_bytes)
+                .copy_from_slice(&wq.buf.read_bytes(0, q_bytes));
+            buf.slice_mut(q_bytes, k_bytes)
+                .copy_from_slice(&wk.buf.read_bytes(0, k_bytes));
+            buf.slice_mut(q_bytes + k_bytes, v_bytes)
+                .copy_from_slice(&wv.buf.read_bytes(0, v_bytes));
+            QkvRes::Fused(Res {
+                buf,
+                ty: wq.ty,
+                cols: wq.cols,
+                rows: wq.rows + wk.rows + wv.rows,
+            })
+        } else {
+            QkvRes::Split { wq, wk, wv }
+        }
+    } else {
+        QkvRes::Split { wq, wk, wv }
+    };
     Ok(GdnRes {
-        wq: take_res(map, &g.wq)?,
-        wk: take_res(map, &g.wk)?,
-        wv: take_res(map, &g.wv)?,
+        qkv,
         wg: take_res(map, &g.wg)?,
         wo: take_res(map, &g.wo)?,
         conv: take_buf(map, &g.conv)?,
@@ -434,12 +504,45 @@ fn take_moe(map: &mut HashMap<&str, Buffer>, w: &MoeW) -> Result<MoeRes> {
     })
 }
 
-fn take_layer(map: &mut HashMap<&str, Buffer>, l: &Layer) -> Result<LayerW> {
+fn take_mtp_moe(map: &mut HashMap<&str, Buffer>, w: &MtpMoeW) -> Result<MtpMoeRes> {
+    Ok(MtpMoeRes {
+        pre_exp_norm: w
+            .pre_exp_norm
+            .as_ref()
+            .map(|t| take_buf(map, t))
+            .transpose()?,
+        gate: take_res(map, &w.gate)?,
+        bias: take_buf(map, &w.bias)?,
+        latent_down: take_res(map, &w.latent_down)?,
+        latent_up: take_res(map, &w.latent_up)?,
+        routed_norm: take_buf(map, &w.routed_norm)?,
+        up_exps: take_res(map, &w.up_exps)?,
+        down_exps: take_res(map, &w.down_exps)?,
+        up_sh: take_res(map, &w.up_sh)?,
+        down_sh: take_res(map, &w.down_sh)?,
+    })
+}
+
+fn take_mtp(map: &mut HashMap<&str, Buffer>, l: &MtpLayer) -> Result<MtpRes> {
+    Ok(MtpRes {
+        enorm: take_buf(map, &l.enorm)?,
+        hnorm: take_buf(map, &l.hnorm)?,
+        eh_proj: take_res(map, &l.eh_proj)?,
+        shared_head_norm: take_buf(map, &l.shared_head_norm)?,
+        attn_norm: take_buf(map, &l.attn_norm)?,
+        attn: take_attn(map, &l.attn)?,
+        ffn_norm: take_buf(map, &l.ffn_norm)?,
+        moe: take_mtp_moe(map, &l.moe)?,
+        expert_width: l.expert_width,
+    })
+}
+
+fn take_layer(ctx: &Context, map: &mut HashMap<&str, Buffer>, l: &Layer) -> Result<LayerW> {
     Ok(LayerW {
         attn_read: take_read(map, &l.attn_read)?,
         attn_write: take_write(map, &l.attn_write)?,
         mixer: match &l.mixer {
-            MixerW::Gdn(g) => MixerRes::Gdn(take_gdn(map, g)?),
+            MixerW::Gdn(g) => MixerRes::Gdn(take_gdn(ctx, map, g)?),
             MixerW::Attn(a) => MixerRes::Attn(take_attn(map, a)?),
         },
         ffn_read: l.ffn_read.as_ref().map(|r| take_read(map, r)).transpose()?,

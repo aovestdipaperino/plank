@@ -1134,8 +1134,25 @@ impl Batch<'_> {
     /// # Panics
     /// Never: the encoder is ended before it is dropped.
     pub fn copy(&mut self, dst: View<'_>, src: View<'_>) -> Result<()> {
-        if dst.bytes != src.bytes {
-            return Err(metal_err("copy", "size mismatch"));
+        self.copy_many(&[(dst, src)])
+    }
+
+    /// Copies every `(dst, src)` pair (equal sizes) in a single blit encoder,
+    /// ordered after everything encoded so far.
+    ///
+    /// # Errors
+    /// Mismatched sizes or no blit encoder.
+    ///
+    /// # Panics
+    /// Never: the encoder is ended before it is dropped.
+    pub fn copy_many(&mut self, pairs: &[(View<'_>, View<'_>)]) -> Result<()> {
+        for &(dst, src) in pairs {
+            if dst.bytes != src.bytes {
+                return Err(metal_err("copy", "size mismatch"));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(());
         }
         if let Some(enc) = self.enc.take() {
             enc.endEncoding();
@@ -1144,15 +1161,17 @@ impl Batch<'_> {
             .cb
             .blitCommandEncoder()
             .ok_or_else(|| metal_err("blit encoder", "none"))?;
-        // SAFETY: both ranges lie inside their live buffers.
-        unsafe {
-            blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                &src.buf.raw,
-                src.off,
-                &dst.buf.raw,
-                dst.off,
-                src.bytes,
-            );
+        for &(dst, src) in pairs {
+            // SAFETY: both ranges lie inside their live buffers.
+            unsafe {
+                blit.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &src.buf.raw,
+                    src.off,
+                    &dst.buf.raw,
+                    dst.off,
+                    src.bytes,
+                );
+            }
         }
         blit.endEncoding();
         Ok(())

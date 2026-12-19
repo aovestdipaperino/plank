@@ -824,7 +824,9 @@ pub struct Session<S: Stepper> {
     ckpts: Vec<S::Ckpt>,
     logits: Option<Vec<f32>>,
     last_replay: usize,
-    pending_spec: Option<[u32; 2]>,
+    /// Active uncommitted speculative verify step's tokens `[token, d_0, ...]`
+    /// (length `1 + K`), cleared on commit or any non-speculative step.
+    pending_spec: Option<Vec<u32>>,
     /// Fan-out slots forked at `tokens.len()` ([`Self::fork_slots`]); empty
     /// outside a fan-out. The session itself never moves while they live.
     slots: Vec<S>,
@@ -1400,14 +1402,18 @@ impl<S: Stepper> Session<S> {
         topk_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         self.pending_spec = None;
-        if !self.s.supports_spec() || max_k == 0 || self.tokens.len() + 2 > self.cfg.ctx {
+        let eff_k = max_k.min(self.cfg.ctx.saturating_sub(self.tokens.len() + 1));
+        if !self.s.supports_spec() || eff_k == 0 {
             return Ok(None);
         }
         let old = self.tokens.len();
-        match self.s.spec_verify_topk(token, max_k, topk_k) {
+        match self.s.spec_verify_topk(token, eff_k, topk_k) {
             Ok(Some((drafts, targets))) => {
-                if let Some(&draft) = drafts.first() {
-                    self.pending_spec = Some([token, draft]);
+                if !drafts.is_empty() {
+                    let mut pending = Vec::with_capacity(1 + drafts.len());
+                    pending.push(token);
+                    pending.extend_from_slice(&drafts);
+                    self.pending_spec = Some(pending);
                 }
                 Ok(Some((drafts, targets)))
             }

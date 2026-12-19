@@ -221,20 +221,52 @@ fn check_header(g: &Gguf, dims: [usize; 5]) -> Result<()> {
     Ok(())
 }
 
+fn pop_mtp_layer(
+    n_nextn: usize,
+    mixers: &mut Vec<Mixer>,
+    ffns: &mut Vec<Ffn>,
+) -> Result<Option<usize>> {
+    if n_nextn == 0 {
+        return Ok(None);
+    }
+    match (mixers.pop(), ffns.pop()) {
+        (Some(Mixer::Attn), Some(Ffn::Moe(w))) => Ok(Some(w)),
+        _ => Err(refuse("expected a NemoChonk MTP attention and MoE layer")),
+    }
+}
+
 impl Config {
-    /// Reads the configuration from `g`.
+    /// Reads the trunk configuration from `g`. If the file also carries a
+    /// `nextn_predict_layers = 1` MTP head, `n_layer` is the trunk block count
+    /// and [`Self::from_gguf_with_nextn`] also returns the MTP expert width.
     ///
     /// # Errors
     /// `Error::Format` for a missing key; `Error::Unsupported` for a
     /// configuration `llama.cpp` refuses too.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
-        let n_layer = uint(g, "block_count")?;
-        if n_layer == 0 || n_layer > MAX_LAYERS {
+        Self::from_gguf_with_nextn(g).map(|(c, _)| c)
+    }
+
+    /// Reads the trunk configuration from `g` together with the optional MTP
+    /// (`nextn_predict_layers == 1`) routed expert hidden width.
+    ///
+    /// # Errors
+    /// As [`Self::from_gguf`], plus refusals when `nextn_predict_layers > 1`
+    /// or the MTP layer is not an attention + `MoE` block.
+    pub fn from_gguf_with_nextn(g: &Gguf) -> Result<(Self, Option<usize>)> {
+        let n_layer_all = uint(g, "block_count")?;
+        let n_nextn = if g.value(&key("nextn_predict_layers")).is_some() {
+            uint(g, "nextn_predict_layers")?
+        } else {
+            0
+        };
+        if n_nextn > 1 || n_layer_all <= n_nextn || n_layer_all > MAX_LAYERS {
             return Err(refuse(&format!(
-                "{} must be in 1..={MAX_LAYERS}",
+                "{} ({n_layer_all}) and nextn_predict_layers ({n_nextn}) are invalid",
                 key("block_count")
             )));
         }
+        let n_layer = n_layer_all - n_nextn;
         let n_embd = uint(g, "embedding_length")?;
         if n_embd == 0 {
             return Err(refuse("embedding_length must be nonzero"));
@@ -248,7 +280,7 @@ impl Config {
         let idx_heads = uint(g, "attention.indexer.head_count")?;
         let idx_dim = uint(g, "attention.indexer.key_length")?;
         let idx_top_k = uint(g, "attention.indexer.top_k")?;
-        let heads = per_layer(g, "attention.head_count", n_layer)?;
+        let heads = per_layer(g, "attention.head_count", n_layer_all)?;
         let n_head = heads.iter().copied().max().unwrap_or(0);
         let head_dim = uint(g, "attention.key_length")?;
         if n_head == 0 || head_dim == 0 {
@@ -266,13 +298,13 @@ impl Config {
                 "attention.value_length must equal attention.key_length",
             ));
         }
-        let kv = per_layer(g, "attention.head_count_kv", n_layer)?;
-        let ff = per_layer(g, "feed_forward_length", n_layer)?;
-        let ffe = per_layer(g, "expert_feed_forward_length", n_layer)?;
+        let kv = per_layer(g, "attention.head_count_kv", n_layer_all)?;
+        let ff = per_layer(g, "feed_forward_length", n_layer_all)?;
+        let ffe = per_layer(g, "expert_feed_forward_length", n_layer_all)?;
         let n_expert = uint(g, "expert_count")?;
         let n_expert_used = uint(g, "expert_used_count")?;
         let latent = uint(g, "moe_latent_size")?;
-        let (mixers, ffns) = layers(
+        let (mut mixers, mut ffns) = layers(
             &heads,
             &kv,
             &ff,
@@ -280,6 +312,7 @@ impl Config {
             n_head,
             [n_expert, n_expert_used, latent],
         )?;
+        let mtp_width = pop_mtp_layer(n_nextn, &mut mixers, &mut ffns)?;
         let cfg = Self {
             n_embd,
             n_layer,
@@ -314,7 +347,7 @@ impl Config {
         if cfg.checked_gdn_channels().is_none() {
             return Err(refuse("GDN channel count overflows"));
         }
-        Ok(cfg)
+        Ok((cfg, mtp_width))
     }
 
     /// Channels through the GDN short convolution: `heads * (dk + r * (dk + dv))`.

@@ -55,8 +55,9 @@ struct nemo_hc_args {
 
 /* HC read of one token (one threadgroup):
  * out[d] = rms_norm(sum_s read[s] * streams[d*S + s]) * norm[d].
- * streams is [T][n_embd*S], out is [T][n_embd]. The mixed value is
- * recomputed in the second pass rather than stored. */
+ * streams is [T][n_embd*S], out is [T][n_embd]. Caches `read` in registers
+ * and keeps up to 8 mixed values per thread so `streams` is only read once
+ * whenever n_embd <= 8 * nth (3072 <= 4096 at nth = 512). */
 [[host_name("kernel_nemo_hc_read")]]
 kernel void kernel_nemo_hc_read(
         constant nemo_hc_args &args,
@@ -74,25 +75,54 @@ kernel void kernel_nemo_hc_read(
     const uint E = args.n_embd, S = args.n_stream;
     device const float *st = streams + (uint64_t)tok * E * S;
     device float *o = out + (uint64_t)tok * E;
+    float rv[NEMO_HC_MAX_STREAMS];
+    for (uint s = 0; s < S; s++) rv[s] = read[s];
+    if (E <= (uint)nth * 8u) {
+        float mv[8];
+        float ss = 0.0f;
+        uint k = 0;
+        if (S == 3u) {
+            const float r0 = rv[0], r1 = rv[1], r2 = rv[2];
+            for (uint d = tid; d < E; d += nth, k++) {
+                const uint idx = d * 3u;
+                const float m = fma(r2, st[idx + 2u], fma(r1, st[idx + 1u], r0 * st[idx]));
+                mv[k] = m;
+                ss = fma(m, m, ss);
+            }
+        } else {
+            for (uint d = tid; d < E; d += nth, k++) {
+                float m = 0.0f;
+                for (uint s = 0; s < S; s++) m = fma(rv[s], st[d * S + s], m);
+                mv[k] = m;
+                ss = fma(m, m, ss);
+            }
+        }
+        const float tot = nemo_tg_sum(ss, red, nth, sgitg, tiisg);
+        const float inv = 1.0f / sqrt(tot / (float)E + args.eps);
+        k = 0;
+        for (uint d = tid; d < E; d += nth, k++) {
+            o[d] = mv[k] * inv * norm[d];
+        }
+        return;
+    }
     float ss = 0.0f;
     for (uint d = tid; d < E; d += nth) {
         float m = 0.0f;
-        for (uint s = 0; s < S; s++) m += read[s] * st[d * S + s];
+        for (uint s = 0; s < S; s++) m += rv[s] * st[d * S + s];
         ss += m * m;
     }
     const float tot = nemo_tg_sum(ss, red, nth, sgitg, tiisg);
     const float inv = 1.0f / sqrt(tot / (float)E + args.eps);
     for (uint d = tid; d < E; d += nth) {
         float m = 0.0f;
-        for (uint s = 0; s < S; s++) m += read[s] * st[d * S + s];
+        for (uint s = 0; s < S; s++) m += rv[s] * st[d * S + s];
         o[d] = m * inv * norm[d];
     }
 }
 
 /* HC write, in place, one thread per (d, token):
  * streams[d*S+i] = sum_k mix[i*S+k] * streams[d*S+k] + write[i] * upd[d].
- * Each thread copies its S values before writing any of them, and no other
- * thread touches them. */
+ * Mix and write are staged once per threadgroup. */
 [[host_name("kernel_nemo_hc_write")]]
 kernel void kernel_nemo_hc_write(
         constant nemo_hc_args &args,
@@ -100,18 +130,34 @@ kernel void kernel_nemo_hc_write(
         device const float *mix,
         device const float *write,
         device const float *upd,
-        uint2 gid [[thread_position_in_grid]]) {
-    const uint d = gid.x, tok = gid.y;
+        uint2 gid [[thread_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort2 nth [[threads_per_threadgroup]]) {
     const uint E = args.n_embd, S = args.n_stream;
-    if (d >= E || tok >= args.n_tokens || S > NEMO_HC_MAX_STREAMS) return;
+    if (S > NEMO_HC_MAX_STREAMS) return;
+    threadgroup float t_mix[NEMO_HC_MAX_STREAMS * NEMO_HC_MAX_STREAMS];
+    threadgroup float t_write[NEMO_HC_MAX_STREAMS];
+    const uint n_tg = (uint)nth.x * (uint)nth.y;
+    for (uint i = tid; i < S * S; i += n_tg) t_mix[i] = mix[i];
+    for (uint i = tid; i < S; i += n_tg) t_write[i] = write[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d = gid.x, tok = gid.y;
+    if (d >= E || tok >= args.n_tokens) return;
     device float *row = streams + ((uint64_t)tok * E + d) * S;
     const float u = upd[(uint64_t)tok * E + d];
+    if (S == 3u) {
+        const float p0 = row[0], p1 = row[1], p2 = row[2];
+        row[0] = fma(t_mix[0], p0, fma(t_mix[1], p1, fma(t_mix[2], p2, t_write[0] * u)));
+        row[1] = fma(t_mix[3], p0, fma(t_mix[4], p1, fma(t_mix[5], p2, t_write[1] * u)));
+        row[2] = fma(t_mix[6], p0, fma(t_mix[7], p1, fma(t_mix[8], p2, t_write[2] * u)));
+        return;
+    }
     float prev[NEMO_HC_MAX_STREAMS];
     for (uint k = 0; k < S; k++) prev[k] = row[k];
     for (uint i = 0; i < S; i++) {
         float m = 0.0f;
-        for (uint k = 0; k < S; k++) m += mix[i * S + k] * prev[k];
-        row[i] = m + write[i] * u;
+        for (uint k = 0; k < S; k++) m += t_mix[i * S + k] * prev[k];
+        row[i] = m + t_write[i] * u;
     }
 }
 
@@ -258,18 +304,15 @@ struct nemo_gdn_scan_args {
     uint32_t steps;
     uint32_t channels;
     float    scale;      /* 1/sqrt(dk): the padded value width, FINDINGS.md */
-    uint32_t pad0;
+    uint32_t n_snaps;    /* 0 on normal forward; 1..=3 on speculative verify */
     uint32_t pad1;
 };
 
 /* The delta-rule scan. One simdgroup per (4 value columns, head), grid
  * (dv/4, h), 32 threads: lane l holds dk elements [4l, 4l+4) of the four
- * state rows (h, j0..j0+3) in registers for all T tokens. The columns are
- * independent (each update reads only its own row, k, v_j and beta), so no
- * threadgroup memory or barrier is needed; the row dots are simd_sums.
- * Per token: rows *= decay; then r sub-steps of
- *   delta_j = (v_j - row_j . k) * beta;  row_j += k * delta_j;
- * then out[tok][h*dv + j] = scale * row_j . q (the last sub-step's read). */
+ * state rows (h, j0..j0+3) in registers for all T tokens, reusing each k/q
+ * load across all four rows while pipelining the four dot + simd_sum chains
+ * (as kernel_qwen4_gdn_scan_r4). */
 [[host_name("kernel_nemo_gdn_scan")]]
 kernel void kernel_nemo_gdn_scan(
         constant nemo_gdn_scan_args &args,
@@ -280,38 +323,93 @@ kernel void kernel_nemo_gdn_scan(
         device float *out,           /* [T][h*dv] */
         uint2 tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]]) {
-    const uint j0 = tgpig.x * 4, h = tgpig.y;
+    const uint j0 = tgpig.x * 4u, h = tgpig.y;
     const uint H = args.n_head, DV = args.dv, R = args.steps;
     if (j0 >= DV || h >= H) return;
     const uint D = NEMO_GDN_DK;
-    const uint k_off = H * D, v_off = H * D * (1 + R);
-    device float *srow = state + ((uint64_t)h * DV + j0) * D + tiisg * 4;
+    const uint k_off = H * D, v_off = H * D * (1u + R);
+    device float *srow = state + ((uint64_t)h * DV + j0) * D + tiisg * 4u;
     float4 s[4];
-    for (uint c = 0; c < 4; c++) s[c] = *(device const float4 *)(srow + c * D);
+#pragma unroll
+    for (uint c = 0; c < 4u; c++) s[c] = *(device const float4 *)(srow + c * D);
 
-    for (uint tok = 0; tok < args.n_tokens; tok++) {
-        device const float *base = qkv + (uint64_t)tok * args.channels;
-        const float g = decay[(uint64_t)tok * H + h];
-        for (uint c = 0; c < 4; c++) s[c] *= g;
-        for (uint st = 0; st < R; st++) {
-            const uint sh = st * H + h;
-            const float4 k = *((device const float4 *)(base + k_off + sh * D) + tiisg);
-            const float4 v = *(device const float4 *)(base + v_off + sh * DV + j0);
-            const float b = beta[(uint64_t)tok * R * H + sh];
-            for (uint c = 0; c < 4; c++) {
-                const float u = simd_sum(dot(s[c], k));
-                s[c] += k * ((v[c] - u) * b);
+    if (R == 3u) {
+        const uint k0_off = k_off + h * D;
+        const uint k1_off = k_off + (H + h) * D;
+        const uint k2_off = k_off + (2u * H + h) * D;
+        const uint v0_off = v_off + h * DV + j0;
+        const uint v1_off = v_off + (H + h) * DV + j0;
+        const uint v2_off = v_off + (2u * H + h) * DV + j0;
+        for (uint tok = 0; tok < args.n_tokens; tok++) {
+            device const float *base = qkv + (uint64_t)tok * args.channels;
+            const uint64_t bbase = (uint64_t)tok * 3u * H + h;
+            const float g = decay[(uint64_t)tok * H + h];
+            const float4 k0 = *((device const float4 *)(base + k0_off) + tiisg);
+            const float4 v0 = *(device const float4 *)(base + v0_off);
+            const float b0 = beta[bbase];
+            float u[4];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) { s[c] *= g; u[c] = dot(s[c], k0); }
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) u[c] = simd_sum(u[c]);
+            const float4 k1 = *((device const float4 *)(base + k1_off) + tiisg);
+            const float4 v1 = *(device const float4 *)(base + v1_off);
+            const float b1 = beta[bbase + H];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) { s[c] += k0 * ((v0[c] - u[c]) * b0); u[c] = dot(s[c], k1); }
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) u[c] = simd_sum(u[c]);
+            const float4 k2 = *((device const float4 *)(base + k2_off) + tiisg);
+            const float4 v2 = *(device const float4 *)(base + v2_off);
+            const float b2 = beta[bbase + 2u * H];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) { s[c] += k1 * ((v1[c] - u[c]) * b1); u[c] = dot(s[c], k2); }
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) u[c] = simd_sum(u[c]);
+            const float4 q = *((device const float4 *)(base + h * D) + tiisg);
+            float o[4];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) { s[c] += k2 * ((v2[c] - u[c]) * b2); o[c] = dot(s[c], q); }
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) o[c] = simd_sum(o[c]);
+            if (tiisg == 0) {
+                *(device float4 *)(out + (uint64_t)tok * H * DV + h * DV + j0) =
+                    args.scale * float4(o[0], o[1], o[2], o[3]);
             }
         }
-        const float4 q = *((device const float4 *)(base + h * D) + tiisg);
-        float o[4];
-        for (uint c = 0; c < 4; c++) o[c] = simd_sum(dot(s[c], q));
-        if (tiisg == 0) {
-            device float *op = out + (uint64_t)tok * H * DV + h * DV + j0;
-            for (uint c = 0; c < 4; c++) op[c] = args.scale * o[c];
+    } else {
+        for (uint tok = 0; tok < args.n_tokens; tok++) {
+            device const float *base = qkv + (uint64_t)tok * args.channels;
+            const float g = decay[(uint64_t)tok * H + h];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) s[c] *= g;
+            for (uint st = 0; st < R; st++) {
+                const uint sh = st * H + h;
+                const float4 k = *((device const float4 *)(base + k_off + sh * D) + tiisg);
+                const float4 v = *(device const float4 *)(base + v_off + sh * DV + j0);
+                const float b = beta[(uint64_t)tok * R * H + sh];
+                float u[4];
+#pragma unroll
+                for (uint c = 0; c < 4u; c++) u[c] = dot(s[c], k);
+#pragma unroll
+                for (uint c = 0; c < 4u; c++) u[c] = simd_sum(u[c]);
+#pragma unroll
+                for (uint c = 0; c < 4u; c++) s[c] += k * ((v[c] - u[c]) * b);
+            }
+            const float4 q = *((device const float4 *)(base + h * D) + tiisg);
+            float o[4];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) o[c] = dot(s[c], q);
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) o[c] = simd_sum(o[c]);
+            if (tiisg == 0) {
+                *(device float4 *)(out + (uint64_t)tok * H * DV + h * DV + j0) =
+                    args.scale * float4(o[0], o[1], o[2], o[3]);
+            }
         }
     }
-    for (uint c = 0; c < 4; c++) *(device float4 *)(srow + c * D) = s[c];
+#pragma unroll
+    for (uint c = 0; c < 4u; c++) *(device float4 *)(srow + c * D) = s[c];
 }
 
 struct nemo_gdn_out_args {
@@ -619,23 +717,25 @@ kernel void kernel_nemo_router(
     }
 }
 
-/* relu_sq_clamped(x, limit). */
+/* relu_sq_clamped(x, limit). Non-positive and NaN inputs short-circuit to 0,
+ * matching Rust's `(limit * (x / limit).tanh()).max(0.0).powi(2)`. */
 static inline float nemo_relu2(float x, float limit) {
-    const float y = max(limit * precise::tanh(precise::divide(x, limit)), 0.0f);
+    if (!(x > 0.0f)) return 0.0f;
+    const float y = limit * precise::tanh(precise::divide(x, limit));
     return y * y;
 }
 
 struct nemo_moe_up_args {
     uint32_t n_tokens;
-    uint32_t n_slots;      /* experts per token */
-    uint32_t in_dim;       /* the latent width, a multiple of 32 */
-    uint32_t out_rows;     /* rows per expert */
-    uint32_t weight_type;  /* a qwen4_row_dot type: 39 for MXFP4 */
+    uint32_t n_slots;        /* experts per token */
+    uint32_t in_dim;         /* the latent width, a multiple of 32 */
+    uint32_t out_rows;       /* rows per expert */
+    uint32_t weight_type;    /* a qwen4_row_dot type: 39 for MXFP4 */
     uint32_t row_bytes;
     uint64_t expert_bytes;
-    float    limit;        /* relu_clamp */
-    uint32_t pad0;
-    uint32_t pad1;
+    float    limit;          /* relu_clamp */
+    uint32_t n_total_expert; /* experts in the table (grouped path) */
+    uint32_t list_cap;       /* entries per expert list (grouped path) */
     uint32_t pad2;
 };
 
@@ -643,8 +743,8 @@ struct nemo_moe_up_args {
 
 /* mid[t][s][r] = relu_sq_clamped(up_row . x[t]) for the expert in slot s of
  * token t; NEMO_MOE_UP_NR rows per simdgroup, one (slot, token) per grid
- * y/z. Every token reads its own experts' rows: the decode form, and a
- * correct (not weight-sharing) prefill form. */
+ * y/z. MXFP4 uses the 4-block prefetched inner loop (bit-exact with
+ * qwen4_row_dot); other types fall back to qwen4_row_dot. */
 [[host_name("kernel_nemo_moe_up_relu2")]]
 kernel void kernel_nemo_moe_up_relu2(
         constant nemo_moe_up_args &args,
@@ -664,12 +764,496 @@ kernel void kernel_nemo_moe_up_relu2(
         (uint64_t)(uint)selected[(uint64_t)tok * args.n_slots + slot] * args.expert_bytes;
     device const float *xt = x + (uint64_t)tok * args.in_dim;
     device float *m = mid + ((uint64_t)tok * args.n_slots + slot) * args.out_rows;
+    if (args.weight_type != 39u) {
+        for (uint r = row0; r < row0 + NEMO_MOE_UP_NR && r < args.out_rows; r++) {
+            const float v = qwen4_row_dot(up_base + ebase + (uint64_t)r * args.row_bytes, xt,
+                                          args.weight_type, args.in_dim, tiisg);
+            if (tiisg == 0) m[r] = nemo_relu2(v, args.limit);
+        }
+        return;
+    }
+    const uint ix = tiisg / 8u, it = tiisg % 8u;
+    const uint nb = args.in_dim / 32u;
     for (uint r = row0; r < row0 + NEMO_MOE_UP_NR && r < args.out_rows; r++) {
-        const float v = qwen4_row_dot(up_base + ebase + (uint64_t)r * args.row_bytes, xt,
-                                      args.weight_type, args.in_dim, tiisg);
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+        device const uchar *row = (device const uchar *)(up_base + ebase + (uint64_t)r * args.row_bytes);
+        float acc = 0.0f;
+        uint ib = ix;
+        for (; ib + 12u < nb; ib += 16u) {
+            device const uchar *b0 = row + (uint64_t)ib * 17u;
+            device const uchar *b1 = b0 + 4u * 17u, *b2 = b0 + 8u * 17u, *b3 = b0 + 12u * 17u;
+            device const float *y0 = xt + ib * 32u + it * 2u;
+            device const float *y1 = y0 + 128u, *y2 = y0 + 256u, *y3 = y0 + 384u;
+            const uchar e0 = b0[0], e1 = b1[0], e2 = b2[0], e3 = b3[0];
+            const uint p0 = b0[1 + it * 2u], q0 = b0[2 + it * 2u];
+            const uint p1 = b1[1 + it * 2u], q1 = b1[2 + it * 2u];
+            const uint p2 = b2[1 + it * 2u], q2 = b2[2 + it * 2u];
+            const uint p3 = b3[1 + it * 2u], q3 = b3[2 + it * 2u];
+            const float y0a = y0[0], y0b = y0[1], y0c = y0[16], y0d = y0[17];
+            const float y1a = y1[0], y1b = y1[1], y1c = y1[16], y1d = y1[17];
+            const float y2a = y2[0], y2b = y2[1], y2c = y2[16], y2d = y2[17];
+            const float y3a = y3[0], y3b = y3[1], y3c = y3[16], y3d = y3[17];
+            QWEN4_MXFP4_PF_ACC(e0, p0, q0, y0a, y0b, y0c, y0d);
+            QWEN4_MXFP4_PF_ACC(e1, p1, q1, y1a, y1b, y1c, y1d);
+            QWEN4_MXFP4_PF_ACC(e2, p2, q2, y2a, y2b, y2c, y2d);
+            QWEN4_MXFP4_PF_ACC(e3, p3, q3, y3a, y3b, y3c, y3d);
+        }
+        for (; ib < nb; ib += 4u) {
+            device const uchar *b0 = row + (uint64_t)ib * 17u;
+            device const float *y0 = xt + ib * 32u + it * 2u;
+            const uchar e0 = b0[0];
+            const uint p0 = b0[1 + it * 2u], q0 = b0[2 + it * 2u];
+            const float y0a = y0[0], y0b = y0[1], y0c = y0[16], y0d = y0[17];
+            QWEN4_MXFP4_PF_ACC(e0, p0, q0, y0a, y0b, y0c, y0d);
+        }
+        const float v = simd_sum(acc);
         if (tiisg == 0) m[r] = nemo_relu2(v, args.limit);
     }
 }
+
+/* One pass of the small-batch grouped MXFP4 up kernel over NJ pairs of one
+ * expert: mirrors qwen4_moe_down_mxfp4_pass, reading x[tok] and writing
+ * relu_sq_clamped(up . x[tok]) to mid[pair]. Bit-exact with
+ * kernel_nemo_moe_up_relu2. */
+template <uint NJ>
+static inline void nemo_moe_up_mxfp4_pass(
+        constant nemo_moe_up_args &args,
+        device const char *up_base, device const float *x, device float *mid,
+        device const int32_t *list, uint64_t ebase, uint row0, uint nb, uint ix, uint it, ushort tiisg) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+    uint pairs[NJ];
+    device const float *xs[NJ];
+#pragma unroll
+    for (uint j = 0; j < NJ; j++) {
+        pairs[j] = (uint)list[j];
+        xs[j] = x + (uint64_t)(pairs[j] / args.n_slots) * args.in_dim;
+    }
+    const bool two = row0 + 1u < args.out_rows;
+    device const uchar *rowa = (device const uchar *)(up_base + ebase + (uint64_t)row0 * args.row_bytes);
+    device const uchar *rowb = rowa + (two ? args.row_bytes : 0u);
+    float acca[NJ], accb[NJ];
+#pragma unroll
+    for (uint j = 0; j < NJ; j++) { acca[j] = 0.0f; accb[j] = 0.0f; }
+    uint ib = ix;
+    for (; ib + 12u < nb; ib += 16u) {
+        device const uchar *a0 = rowa + (uint64_t)ib * 17u;
+        device const uchar *a1 = a0 + 4u * 17u, *a2 = a0 + 8u * 17u, *a3 = a0 + 12u * 17u;
+        device const uchar *c0 = rowb + (uint64_t)ib * 17u;
+        device const uchar *c1 = c0 + 4u * 17u, *c2 = c0 + 8u * 17u, *c3 = c0 + 12u * 17u;
+        const uchar ea0 = a0[0], ea1 = a1[0], ea2 = a2[0], ea3 = a3[0];
+        const uint pa0 = a0[1 + it * 2u], qa0 = a0[2 + it * 2u];
+        const uint pa1 = a1[1 + it * 2u], qa1 = a1[2 + it * 2u];
+        const uint pa2 = a2[1 + it * 2u], qa2 = a2[2 + it * 2u];
+        const uint pa3 = a3[1 + it * 2u], qa3 = a3[2 + it * 2u];
+        const uchar eb0 = c0[0], eb1 = c1[0], eb2 = c2[0], eb3 = c3[0];
+        const uint pb0 = c0[1 + it * 2u], qb0 = c0[2 + it * 2u];
+        const uint pb1 = c1[1 + it * 2u], qb1 = c1[2 + it * 2u];
+        const uint pb2 = c2[1 + it * 2u], qb2 = c2[2 + it * 2u];
+        const uint pb3 = c3[1 + it * 2u], qb3 = c3[2 + it * 2u];
+#pragma unroll
+        for (uint j = 0; j < NJ; j++) {
+            device const float *y0 = xs[j] + ib * 32u + it * 2u;
+            device const float *y1 = y0 + 128u, *y2 = y0 + 256u, *y3 = y0 + 384u;
+            const float y0a = y0[0], y0b = y0[1], y0c = y0[16], y0d = y0[17];
+            const float y1a = y1[0], y1b = y1[1], y1c = y1[16], y1d = y1[17];
+            const float y2a = y2[0], y2b = y2[1], y2c = y2[16], y2d = y2[17];
+            const float y3a = y3[0], y3b = y3[1], y3c = y3[16], y3d = y3[17];
+            QWEN4_MXFP4_PF_ACC_TO(acca[j], ea0, pa0, qa0, y0a, y0b, y0c, y0d);
+            QWEN4_MXFP4_PF_ACC_TO(acca[j], ea1, pa1, qa1, y1a, y1b, y1c, y1d);
+            QWEN4_MXFP4_PF_ACC_TO(acca[j], ea2, pa2, qa2, y2a, y2b, y2c, y2d);
+            QWEN4_MXFP4_PF_ACC_TO(acca[j], ea3, pa3, qa3, y3a, y3b, y3c, y3d);
+            QWEN4_MXFP4_PF_ACC_TO(accb[j], eb0, pb0, qb0, y0a, y0b, y0c, y0d);
+            QWEN4_MXFP4_PF_ACC_TO(accb[j], eb1, pb1, qb1, y1a, y1b, y1c, y1d);
+            QWEN4_MXFP4_PF_ACC_TO(accb[j], eb2, pb2, qb2, y2a, y2b, y2c, y2d);
+            QWEN4_MXFP4_PF_ACC_TO(accb[j], eb3, pb3, qb3, y3a, y3b, y3c, y3d);
+        }
+    }
+    for (; ib < nb; ib += 4u) {
+        device const uchar *a0 = rowa + (uint64_t)ib * 17u;
+        device const uchar *c0 = rowb + (uint64_t)ib * 17u;
+        const uchar ea0 = a0[0], eb0 = c0[0];
+        const uint pa0 = a0[1 + it * 2u], qa0 = a0[2 + it * 2u];
+        const uint pb0 = c0[1 + it * 2u], qb0 = c0[2 + it * 2u];
+#pragma unroll
+        for (uint j = 0; j < NJ; j++) {
+            device const float *y0 = xs[j] + ib * 32u + it * 2u;
+            const float y0a = y0[0], y0b = y0[1], y0c = y0[16], y0d = y0[17];
+            QWEN4_MXFP4_PF_ACC_TO(acca[j], ea0, pa0, qa0, y0a, y0b, y0c, y0d);
+            QWEN4_MXFP4_PF_ACC_TO(accb[j], eb0, pb0, qb0, y0a, y0b, y0c, y0d);
+        }
+    }
+#pragma unroll
+    for (uint j = 0; j < NJ; j++) {
+        const float va = simd_sum(acca[j]);
+        const float vb = simd_sum(accb[j]);
+        if (tiisg == 0) {
+            mid[(uint64_t)pairs[j] * args.out_rows + row0] = nemo_relu2(va, args.limit);
+            if (two) mid[(uint64_t)pairs[j] * args.out_rows + row0 + 1u] = nemo_relu2(vb, args.limit);
+        }
+    }
+}
+
+/* Small-batch grouped MXFP4 up kernel, matching kernel_qwen4_moe_down_mxfp4_grouped. */
+[[host_name("kernel_nemo_moe_up_mxfp4_grouped")]]
+kernel void kernel_nemo_moe_up_mxfp4_grouped(
+        constant nemo_moe_up_args &args,
+        device const char    *up_base,
+        device const int32_t *selected,
+        device const float   *x,
+        device float         *mid,
+        device const int32_t *lists,
+        device const int32_t *counts,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint slot = tgpig.y, tok = tgpig.z;
+    const uint row0 = (tgpig.x * (ntg.x / 32u) + (uint)sgitg) * 2u;
+    if (row0 >= args.out_rows || slot >= args.n_slots || tok >= args.n_tokens) return;
+    const uint pair = tok * args.n_slots + slot;
+    const int32_t expert = selected[pair];
+    if (expert < 0 || (uint)expert >= args.n_total_expert) {
+        if (tiisg == 0) {
+            for (uint r = row0; r < row0 + 2u && r < args.out_rows; r++) {
+                mid[(uint64_t)pair * args.out_rows + r] = 0.0f;
+            }
+        }
+        return;
+    }
+    device const int32_t *list = lists + (uint64_t)(uint)expert * args.list_cap;
+    const uint count = min((uint)counts[expert], args.list_cap);
+    if (count == 0u || (uint)list[0] != pair) return;
+    const uint64_t ebase = (uint64_t)(uint)expert * args.expert_bytes;
+    const uint ix = tiisg / 8u, it = tiisg % 8u;
+    const uint nb = args.in_dim / 32u;
+    for (uint j0 = 0u; j0 < count; j0 += 4u) {
+        const uint nj = min(4u, count - j0);
+        switch (nj) {
+        case 1u: nemo_moe_up_mxfp4_pass<1>(args, up_base, x, mid, list + j0, ebase, row0, nb, ix, it, tiisg); break;
+        case 2u: nemo_moe_up_mxfp4_pass<2>(args, up_base, x, mid, list + j0, ebase, row0, nb, ix, it, tiisg); break;
+        case 3u: nemo_moe_up_mxfp4_pass<3>(args, up_base, x, mid, list + j0, ebase, row0, nb, ix, it, tiisg); break;
+        default: nemo_moe_up_mxfp4_pass<4>(args, up_base, x, mid, list + j0, ebase, row0, nb, ix, it, tiisg); break;
+        }
+    }
+}
+
+/* Per-expert (token, slot) lists from the router selection, up to
+ * NEMO_ROUTER_MAX_EXPERT experts. Mirrors kernel_qwen4_moe_build_lists. */
+[[host_name("kernel_nemo_moe_build_lists")]]
+kernel void kernel_nemo_moe_build_lists(
+        constant ds4_metal_args_qwen4_moe_mm &args,
+        device const int32_t *selected,   /* [T][n_slots] */
+        device int32_t       *lists,      /* [n_expert][list_cap]: t*n_slots + slot */
+        device int32_t       *counts,     /* [n_expert] */
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    threadgroup atomic_int cnt[NEMO_ROUTER_MAX_EXPERT];
+    const uint nth = ntg.x;
+    for (uint e = tid; e < args.n_expert; e += nth) atomic_store_explicit(&cnt[e], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint n_pairs = args.n_tokens * args.n_slots;
+    for (uint p = tid; p < n_pairs; p += nth) {
+        const uint e = (uint)selected[p];
+        if (e >= args.n_expert) continue;
+        const int slot = atomic_fetch_add_explicit(&cnt[e], 1, memory_order_relaxed);
+        if ((uint)slot < args.list_cap) lists[(uint64_t)e * args.list_cap + (uint)slot] = (int32_t)p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e < args.n_expert; e += nth) {
+        int c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
+        counts[e] = c < (int)args.list_cap ? c : (int)args.list_cap;
+    }
+}
+
+struct nemo_moe_mm_up_args {
+    uint32_t n_tokens;
+    uint32_t n_slots;
+    uint32_t n_out;
+    uint32_t in_dim;
+    uint32_t out_rows;
+    uint32_t weight_type;
+    uint32_t row_bytes;
+    uint32_t list_cap;
+    uint64_t expert_bytes;
+    uint32_t n_expert;
+    uint32_t tiles_per_launch;
+    uint32_t tail_base;
+    uint32_t expert_major;
+    float    limit;
+    uint32_t pad0;
+};
+
+static inline uint2 nemo_moe_mm_block(constant nemo_moe_mm_up_args &args, uint3 tgpig) {
+    if (!args.expert_major) return uint2(tgpig.x, tgpig.z);
+    const uint n_rb = (args.out_rows + 31u) / 32u;
+    return uint2(tgpig.x % n_rb, tgpig.x / n_rb);
+}
+
+/* Expert-grouped tiled simdgroup up projection with fused relu_sq_clamped.
+ * Requires in_dim to be a multiple of QWEN4_MM_KS (64). */
+template <uint NT>
+kernel void kernel_nemo_moe_mm_up(
+        constant nemo_moe_mm_up_args &args,
+        device const char    *up_base,
+        device const int32_t *lists,
+        device const int32_t *counts,
+        device const float   *x,          /* [T][in_dim] */
+        device float         *mid,        /* [T][n_out][out_rows] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint TT = QWEN4_MM_TOKS * NT;
+    const uint2 block = nemo_moe_mm_block(args, tgpig);
+    const uint rb = block.x, e = tgpig.y;
+    if (e >= args.n_expert) return;
+    const uint count = (uint)counts[e];
+    uint work_count = count, work_start = 0;
+    if (qwen4_moe_tail_base) {
+        const uint remainder = count % qwen4_moe_tail_base;
+        const uint tail_tt = remainder <= 8u ? 8u : remainder <= 16u ? 16u : remainder <= 32u ? 32u : 64u;
+        if (TT < qwen4_moe_tail_base) {
+            if (!remainder || tail_tt != TT) return;
+            work_start = count - remainder;
+            work_count = remainder;
+        } else if (remainder && tail_tt < TT) {
+            work_count = count - remainder;
+        }
+    }
+    threadgroup half Au[QWEN4_MM_ROWS * QWEN4_MM_KS];
+    threadgroup half Bs[QWEN4_MM_KS * TT];
+    threadgroup float Cs[4][64];
+    device const char *ubase = up_base + (uint64_t)e * args.expert_bytes;
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    const uint row0 = rb * QWEN4_MM_ROWS;
+    const uint nk = args.in_dim / QWEN4_MM_KS;
+    for (uint tile = block.y; tile * TT < work_count; tile += args.tiles_per_launch) {
+        const uint t0 = work_start + tile * TT;
+        const uint n_tile = min((uint)TT, work_count - tile * TT);
+        simdgroup_float8x8 Cu[NT];
+        for (uint nt = 0; nt < NT; nt++) Cu[nt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const uint my_tok = tid % TT;
+        const int my_pair = my_tok < n_tile ? list[t0 + my_tok] : -1;
+        const uint my_t = my_pair >= 0 ? (uint)my_pair / args.n_slots : 0;
+        for (uint kb = 0; kb < nk; kb++) {
+            {
+                const uint r = tid / 4, q = tid % 4;
+                threadgroup half *du = Au + r * QWEN4_MM_KS + q * 16;
+                if (row0 + r < args.out_rows) {
+                    device const char *urow = ubase + (uint64_t)(row0 + r) * args.row_bytes;
+                    const uint b = kb * 2 + (q >> 1), quarter0 = (q & 1) * 2;
+                    const uint type = qwen4_moe_weight_type ? qwen4_moe_weight_type : args.weight_type;
+                    qwen4_mm_stage16(urow, b, quarter0, type, du);
+                } else {
+                    for (uint i = 0; i < 16; i++) du[i] = 0.0h;
+                }
+            }
+            {
+                const uint tok = tid % TT, kq = tid / TT;
+                constexpr uint K_PER_THREAD = QWEN4_MM_KS * TT / 128;
+                device const float *xr = x + (uint64_t)my_t * args.in_dim + kb * QWEN4_MM_KS + kq * K_PER_THREAD;
+                for (uint j = 0; j < K_PER_THREAD; j += 4) {
+                    const float4 v = my_pair >= 0 ? *(device const float4 *)(xr + j) : float4(0.0f);
+                    Bs[(kq * K_PER_THREAD + j + 0) * TT + tok] = (half)v.x;
+                    Bs[(kq * K_PER_THREAD + j + 1) * TT + tok] = (half)v.y;
+                    Bs[(kq * K_PER_THREAD + j + 2) * TT + tok] = (half)v.z;
+                    Bs[(kq * K_PER_THREAD + j + 3) * TT + tok] = (half)v.w;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint sub = 0; sub < QWEN4_MM_KS / 8; sub++) {
+                simdgroup_half8x8 au, b;
+                simdgroup_load(au, Au + (sgitg * 8) * QWEN4_MM_KS + sub * 8, QWEN4_MM_KS, 0, false);
+                for (uint nt = 0; nt < NT; nt++) {
+                    simdgroup_load(b, Bs + sub * 8 * TT + nt * 8, TT, 0, false);
+                    simdgroup_multiply_accumulate(Cu[nt], au, b, Cu[nt]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (uint nt = 0; nt < NT; nt++) {
+            simdgroup_store(Cu[nt], Cs[sgitg], 8, 0, false);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = tid; idx < 4 * 64; idx += 128) {
+                const uint sg = idx / 64, el = idx % 64, r = el / 8, tok = nt * 8 + el % 8;
+                const uint row = row0 + sg * 8 + r;
+                if (tok >= n_tile || row >= args.out_rows) continue;
+                const int pair = list[t0 + tok];
+                const uint t = (uint)pair / args.n_slots, slot = (uint)pair % args.n_slots;
+                mid[((uint64_t)t * args.n_out + slot) * args.out_rows + row] = nemo_relu2(Cs[sg][el], args.limit);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+template [[host_name("kernel_nemo_moe_mm_up_nt1")]]
+kernel void kernel_nemo_moe_mm_up<1>(constant nemo_moe_mm_up_args &, device const char *, device const int32_t *, device const int32_t *, device const float *, device float *, uint3, ushort, ushort);
+
+template [[host_name("kernel_nemo_moe_mm_up_nt2")]]
+kernel void kernel_nemo_moe_mm_up<2>(constant nemo_moe_mm_up_args &, device const char *, device const int32_t *, device const int32_t *, device const float *, device float *, uint3, ushort, ushort);
+
+template [[host_name("kernel_nemo_moe_mm_up")]]
+kernel void kernel_nemo_moe_mm_up<4>(constant nemo_moe_mm_up_args &, device const char *, device const int32_t *, device const int32_t *, device const float *, device float *, uint3, ushort, ushort);
+
+template [[host_name("kernel_nemo_moe_mm_up_nt8")]]
+kernel void kernel_nemo_moe_mm_up<8>(constant nemo_moe_mm_up_args &, device const char *, device const int32_t *, device const int32_t *, device const float *, device float *, uint3, ushort, ushort);
+
+#ifdef DS4_METAL_HAS_TENSOR
+/* Compact 17-byte MXFP4 block prefetch (5 loads instead of 17 byte loads,
+ * and 17 bytes of registers instead of qwen4_raw16's 52 bytes). */
+struct nemo_mxfp4_raw {
+    uchar e;
+    packed_uchar4 q0, q1, q2, q3;
+};
+static inline nemo_mxfp4_raw nemo_load_mxfp4(device const char *row, uint b) {
+    device const uchar *blk = (device const uchar *)(row + (uint64_t)b * 17u);
+    nemo_mxfp4_raw r;
+    r.e = blk[0];
+    r.q0 = *(device const packed_uchar4 *)(blk + 1);
+    r.q1 = *(device const packed_uchar4 *)(blk + 5);
+    r.q2 = *(device const packed_uchar4 *)(blk + 9);
+    r.q3 = *(device const packed_uchar4 *)(blk + 13);
+    return r;
+}
+static inline void nemo_dequant_mxfp4(nemo_mxfp4_raw r, bool hi, threadgroup half *dst) {
+    const float d = ds4_metal_e8m0_to_f32(r.e);
+    const packed_uchar4 qs[4] = { r.q0, r.q1, r.q2, r.q3 };
+#pragma unroll
+    for (uint g = 0; g < 4u; g++) {
+        const uchar4 b = uchar4(qs[g]);
+        const uint4 idx = hi ? (uint4(b) >> 4) : (uint4(b) & 0xfu);
+        dst[g * 4u + 0u] = (half)(d * ds4_metal_mxfp4_values[idx.x]);
+        dst[g * 4u + 1u] = (half)(d * ds4_metal_mxfp4_values[idx.y]);
+        dst[g * 4u + 2u] = (half)(d * ds4_metal_mxfp4_values[idx.z]);
+        dst[g * 4u + 3u] = (half)(d * ds4_metal_mxfp4_values[idx.w]);
+    }
+}
+
+/* Expert-grouped up projection on Metal 4 tensor ops (M5+ Neural
+ * Accelerators): 64 expert rows x NR1 tokens per threadgroup, K in 32-wide
+ * steps. Applies nemo_relu2 on the cooperative tensor in registers and
+ * writes half `midh` directly for `kernel_qwen4_moe_mm_down_nax*` (relu²
+ * clamped at 16 lies in [0, 256], well inside half). Threadgroup memory:
+ * 8 KB for NR1 = 32, 16 KB for NR1 = 64. */
+template <int NR1>
+kernel void kernel_nemo_moe_mm_up_nax_t(
+        constant nemo_moe_mm_up_args &args,
+        device const char    *up_base,
+        device const int32_t *lists,
+        device const int32_t *counts,
+        device const half    *x,          /* [T][in_dim] */
+        device half          *midh,       /* [T][n_out][out_rows] */
+        threadgroup char     *shmem [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    constexpr int NR0 = 64, NK = 32;
+    constexpr int NB = NR1 * 4 / 128;
+    uint rb, tile0;
+    if (args.expert_major) {
+        const uint n_rb = (args.out_rows + NR0 - 1u) / NR0;
+        rb = tgpig.x % n_rb;
+        tile0 = tgpig.x / n_rb;
+    } else {
+        rb = tgpig.x;
+        tile0 = tgpig.z;
+    }
+    const uint e = tgpig.y;
+    if (e >= args.n_expert) return;
+    const uint count = (uint)counts[e];
+    uint work_count = count, work_start = 0;
+    if (qwen4_moe_tail_base) {
+        const uint remainder = count % qwen4_moe_tail_base;
+        const uint tail_tt = remainder <= 32u ? 32u : 64u;
+        if ((uint)NR1 < qwen4_moe_tail_base) {
+            if (!remainder || tail_tt != (uint)NR1) return;
+            work_start = count - remainder;
+            work_count = remainder;
+        } else if (remainder && tail_tt < (uint)NR1) {
+            work_count = count - remainder;
+        }
+    }
+    threadgroup half *Au = (threadgroup half *)shmem;           /* [64][32] = 4 KB */
+    threadgroup half *Bs = (threadgroup half *)(shmem + 4096);  /* [NR1][32] = NR1*64 B */
+    threadgroup float *Cs = (threadgroup float *)shmem;         /* [NR1][64] = NR1*256 B */
+    device const char *ubase = up_base + (uint64_t)e * args.expert_bytes;
+    device const int32_t *list = lists + (uint64_t)e * args.list_cap;
+    const uint row0 = rb * NR0;
+    const uint nk = args.in_dim / NK;
+    auto tA = tensor(Au, dextents<int32_t, 2>(NK, NR0));
+    auto tB = tensor(Bs, dextents<int32_t, 2>(NK, NR1));
+    matmul2d<matmul2d_descriptor(NR1, NR0, NK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate),
+             execution_simdgroups<4>> mm;
+    const uint ar = tid / 2u, aq = tid % 2u;
+    const bool hi = aq != 0u;
+    for (uint tile = tile0; tile * NR1 < work_count; tile += args.tiles_per_launch) {
+        const uint t0 = work_start + tile * NR1;
+        const uint n_tile = min((uint)NR1, work_count - tile * NR1);
+        auto cU = mm.template get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
+#pragma unroll
+        for (uint16_t i = 0; i < cU.get_capacity(); ++i) { if (cU.is_valid_element(i)) cU[i] = 0.0f; }
+        device const half *xr[NB];
+        threadgroup half *bdst[NB];
+#pragma unroll
+        for (int b = 0; b < NB; b++) {
+            const uint item = (uint)tid + (uint)b * 128u, tok = item / 4u, kq = item % 4u;
+            const int pair = tok < n_tile ? list[t0 + tok] : -1;
+            xr[b] = pair >= 0 ? x + (uint64_t)((uint)pair / args.n_slots) * args.in_dim + kq * 8u : (device const half *)0;
+            bdst[b] = Bs + tok * NK + kq * 8u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool a_row = row0 + ar < args.out_rows;
+        device const char *urow = ubase + (uint64_t)min(row0 + ar, args.out_rows - 1u) * args.row_bytes;
+        nemo_mxfp4_raw ru = nemo_load_mxfp4(urow, 0);
+        for (uint kb = 0; kb < nk; kb++) {
+            {
+                threadgroup half *du = Au + ar * NK + aq * 16u;
+                if (a_row) nemo_dequant_mxfp4(ru, hi, du);
+                else for (uint i = 0; i < 16; i++) du[i] = 0.0h;
+                if (kb + 1 < nk) ru = nemo_load_mxfp4(urow, kb + 1);
+            }
+#pragma unroll
+            for (int b = 0; b < NB; b++) {
+                qwen4_nax_stage8(bdst[b], xr[b] ? xr[b] + kb * NK : (device const half *)0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            {
+                auto mB = tB.slice(0, 0);
+                auto mA = tA.slice(0, 0);
+                mm.run(mB, mA, cU);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+#pragma unroll
+        for (uint16_t i = 0; i < cU.get_capacity(); ++i) {
+            if (cU.is_valid_element(i)) cU[i] = nemo_relu2(cU[i], args.limit);
+        }
+        {
+            auto tC = tensor(Cs, dextents<int32_t, 2>(NR0, NR1));
+            auto mC = tC.slice(0, 0);
+            cU.store(mC);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = sgitg; j < n_tile; j += 4u) {
+            const int pair = list[t0 + j];
+            const uint t = (uint)pair / args.n_slots, slot = (uint)pair % args.n_slots;
+            device half *outh = midh + ((uint64_t)t * args.n_out + slot) * args.out_rows + row0;
+            for (uint i = tiisg; i < NR0 && row0 + i < args.out_rows; i += 32u) {
+                outh[i] = (half)Cs[j * NR0 + i];
+            }
+        }
+    }
+}
+
+#define NEMO_NAX_UP_SIG constant nemo_moe_mm_up_args &, device const char *, device const int32_t *, device const int32_t *, device const half *, device half *, threadgroup char *, uint3, ushort, ushort, ushort
+template [[host_name("kernel_nemo_moe_mm_up_nax")]] kernel void kernel_nemo_moe_mm_up_nax_t<32>(NEMO_NAX_UP_SIG);
+template [[host_name("kernel_nemo_moe_mm_up_nax64")]] kernel void kernel_nemo_moe_mm_up_nax_t<64>(NEMO_NAX_UP_SIG);
+#undef NEMO_NAX_UP_SIG
+#endif
 
 struct nemo_ew_args {
     uint32_t n;
@@ -723,4 +1307,171 @@ kernel void kernel_nemo_pack_cols(
     const uint tok = gid.y;
     if (i >= args.n || tok >= args.n_tokens) return;
     dst[(uint64_t)tok * args.dst_stride + args.dst_off + i] = src[(uint64_t)tok * args.n + i];
+}
+
+/* --- MTP & speculative verify snapshots ---------------------------------- */
+
+struct nemo_conv_snap_args {
+    uint32_t n_tokens;
+    uint32_t n_channels;
+    uint32_t conv_kernel;
+    uint32_t n_snaps;      /* 1..=3: capture state after tok 0..n_snaps-1 */
+};
+
+/* Causal depthwise conv + silu (bit-exact with kernel_qwen4_conv_stream) that
+ * snapshots the conv history after tokens 0..n_snaps-1 into snap0..snap2 for
+ * O(1) speculative rollback. */
+[[host_name("kernel_nemo_conv_stream_snap")]]
+kernel void kernel_nemo_conv_stream_snap(
+        constant nemo_conv_snap_args &args,
+        device float       *x,
+        device float       *state,
+        device const float *weight,
+        device float       *snap0,
+        device float       *snap1,
+        device float       *snap2,
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]]) {
+    const uint c = tgpig.x * ntg.x + tid;
+    if (c >= args.n_channels) return;
+    const uint C = args.n_channels;
+    const uint K = args.conv_kernel;
+    float win[3];
+    for (uint t = 0; t + 1 < K; t++) win[t] = state[t * C + c];
+    float taps[4];
+    for (uint t = 0; t < K; t++) taps[t] = weight[c * K + t];
+    for (uint tok = 0; tok < args.n_tokens; tok++) {
+        const float raw = x[(uint64_t)tok * C + c];
+        float acc = taps[K - 1] * raw;
+        for (uint t = 0; t + 1 < K; t++) acc += taps[t] * win[t];
+        for (uint t = 0; t + 2 < K; t++) win[t] = win[t + 1];
+        win[K - 2] = raw;
+        x[(uint64_t)tok * C + c] = qwen4_silu(acc);
+        if (tok == 0u && args.n_snaps >= 1u) {
+            for (uint t = 0; t + 1 < K; t++) snap0[t * C + c] = win[t];
+        } else if (tok == 1u && args.n_snaps >= 2u) {
+            for (uint t = 0; t + 1 < K; t++) snap1[t * C + c] = win[t];
+        } else if (tok == 2u && args.n_snaps >= 3u) {
+            for (uint t = 0; t + 1 < K; t++) snap2[t * C + c] = win[t];
+        }
+    }
+    for (uint t = 0; t + 1 < K; t++) state[t * C + c] = win[t];
+}
+
+/* Delta-rule scan (bit-exact with kernel_nemo_gdn_scan) that snapshots the
+ * recurrent state after tokens 0..n_snaps-1 into snap0..snap2 for O(1)
+ * speculative rollback. */
+[[host_name("kernel_nemo_gdn_scan_snap")]]
+kernel void kernel_nemo_gdn_scan_snap(
+        constant nemo_gdn_scan_args &args,
+        device const float *qkv,
+        device const float *beta,
+        device const float *decay,
+        device float *state,
+        device float *out,
+        device float *snap0,
+        device float *snap1,
+        device float *snap2,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint j0 = tgpig.x * 4u, h = tgpig.y;
+    const uint H = args.n_head, DV = args.dv, R = args.steps;
+    if (j0 >= DV || h >= H) return;
+    const uint D = NEMO_GDN_DK;
+    const uint k_off = H * D, v_off = H * D * (1u + R);
+    const uint64_t soff = ((uint64_t)h * DV + j0) * D + tiisg * 4u;
+    device float *srow = state + soff;
+    float4 s[4];
+#pragma unroll
+    for (uint c = 0; c < 4u; c++) s[c] = *(device const float4 *)(srow + c * D);
+
+    for (uint tok = 0; tok < args.n_tokens; tok++) {
+        device const float *base = qkv + (uint64_t)tok * args.channels;
+        const float g = decay[(uint64_t)tok * H + h];
+#pragma unroll
+        for (uint c = 0; c < 4u; c++) s[c] *= g;
+        for (uint st = 0; st < R; st++) {
+            const uint sh = st * H + h;
+            const float4 k = *((device const float4 *)(base + k_off + sh * D) + tiisg);
+            const float4 v = *(device const float4 *)(base + v_off + sh * DV + j0);
+            const float b = beta[(uint64_t)tok * R * H + sh];
+            float u[4];
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) u[c] = dot(s[c], k);
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) u[c] = simd_sum(u[c]);
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) s[c] += k * ((v[c] - u[c]) * b);
+        }
+        const float4 q = *((device const float4 *)(base + h * D) + tiisg);
+        float o[4];
+#pragma unroll
+        for (uint c = 0; c < 4u; c++) o[c] = dot(s[c], q);
+#pragma unroll
+        for (uint c = 0; c < 4u; c++) o[c] = simd_sum(o[c]);
+        if (tiisg == 0) {
+            *(device float4 *)(out + (uint64_t)tok * H * DV + h * DV + j0) =
+                args.scale * float4(o[0], o[1], o[2], o[3]);
+        }
+        if (tok == 0u && args.n_snaps >= 1u) {
+            device float *p = snap0 + soff;
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) *(device float4 *)(p + c * D) = s[c];
+        } else if (tok == 1u && args.n_snaps >= 2u) {
+            device float *p = snap1 + soff;
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) *(device float4 *)(p + c * D) = s[c];
+        } else if (tok == 2u && args.n_snaps >= 3u) {
+            device float *p = snap2 + soff;
+#pragma unroll
+            for (uint c = 0; c < 4u; c++) *(device float4 *)(p + c * D) = s[c];
+        }
+    }
+#pragma unroll
+    for (uint c = 0; c < 4u; c++) *(device float4 *)(srow + c * D) = s[c];
+}
+
+struct nemo_mtp_prep_args {
+    uint32_t n_embd;
+    uint32_t n_tokens;
+    float    eps;
+    uint32_t pad0;
+};
+
+/* Prepares the MTP input concatenation `cat[tok] = [rms(e)*enorm | rms(h)*hnorm]`
+ * (`nemochonk.cpp:299-301`), one threadgroup per token. */
+[[host_name("kernel_nemo_mtp_prep")]]
+kernel void kernel_nemo_mtp_prep(
+        constant nemo_mtp_prep_args &args,
+        device const float *e,      /* [T][E] */
+        device const float *h,      /* [T][E] */
+        device const float *enorm,  /* [E] */
+        device const float *hnorm,  /* [E] */
+        device float       *cat,    /* [T][2*E] */
+        uint   tok   [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort nth   [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    if (tok >= args.n_tokens) return;
+    threadgroup float red[32];
+    const uint E = args.n_embd;
+    device const float *er = e + (uint64_t)tok * E;
+    device const float *hr = h + (uint64_t)tok * E;
+    device float *ce = cat + (uint64_t)tok * 2u * E;
+    device float *ch = ce + E;
+    float se = 0.0f, sh = 0.0f;
+    for (uint d = tid; d < E; d += nth) {
+        const float ev = er[d];
+        const float hv = hr[d];
+        se = fma(ev, ev, se);
+        sh = fma(hv, hv, sh);
+    }
+    const float ie = 1.0f / sqrt(nemo_tg_sum(se, red, nth, sgitg, tiisg) / (float)E + args.eps);
+    const float ih = 1.0f / sqrt(nemo_tg_sum(sh, red, nth, sgitg, tiisg) / (float)E + args.eps);
+    for (uint d = tid; d < E; d += nth) {
+        ce[d] = er[d] * ie * enorm[d];
+        ch[d] = hr[d] * ih * hnorm[d];
+    }
 }

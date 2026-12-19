@@ -248,9 +248,30 @@ pub fn write_with(path: &Path, dims: &ToyDims) -> Result<()> {
 #[must_use]
 pub fn bytes(dims: &ToyDims) -> Vec<u8> {
     let mut w = Writer::default();
-    header(&mut w, dims);
+    header(&mut w, dims, false);
     tokenizer(&mut w, dims.shape.n_vocab);
     tensors(&mut w, &mut Lcg(dims.seed), &dims.shape);
+    w.finish()
+}
+
+/// Writes a companion MTP sidecar GGUF matching `dims` (with `blk.{n_layer}.*`
+/// `nextn` attention + latent `MoE` tensors, plus duplicate `token_embd.weight`
+/// and `output.weight` just like the shipped sidecar) to `path`.
+///
+/// # Errors
+/// `Error::Io` when the file cannot be written.
+pub fn write_mtp_sidecar(path: &Path, dims: &ToyDims) -> Result<()> {
+    std::fs::write(path, mtp_sidecar_bytes(dims))?;
+    Ok(())
+}
+
+/// Companion MTP sidecar GGUF bytes matching `dims`.
+#[must_use]
+pub fn mtp_sidecar_bytes(dims: &ToyDims) -> Vec<u8> {
+    let mut w = Writer::default();
+    header(&mut w, dims, true);
+    let mut rng = Lcg(dims.seed ^ 0x517c_c1b7_2722_0a95);
+    mtp_tensors(&mut w, &mut rng, &dims.shape);
     w.finish()
 }
 
@@ -402,23 +423,32 @@ fn u32_of(v: usize) -> u32 {
     u32::try_from(v).expect("toy width fits u32")
 }
 
-fn header(w: &mut Writer, dims: &ToyDims) {
+fn header(w: &mut Writer, dims: &ToyDims, with_mtp: bool) {
     type D = ToyDims;
     let sh = &dims.shape;
     w.string("general.architecture", super::ARCH);
     w.string("general.name", "NemoChonk toy");
     w.u32("general.alignment", u32_of(ALIGN));
     let k = |s: &str| arch_key(s);
-    w.u32(&k("block_count"), u32_of(sh.n_layer()));
+    w.u32(
+        &k("block_count"),
+        u32_of(sh.n_layer() + usize::from(with_mtp)),
+    );
+    if with_mtp {
+        w.u32(&k("nextn_predict_layers"), 1);
+    }
     w.u32(&k("embedding_length"), u32_of(sh.n_embd));
     w.u32(&k("vocab_size"), u32_of(sh.n_vocab));
     w.u32(&k("context_length"), dims.n_ctx);
     w.u32(&k("attention.head_count"), u32_of(sh.n_head));
-    let kv: Vec<i32> = sh
+    let mut kv: Vec<i32> = sh
         .blocks
         .iter()
         .map(|(m, _)| i32::from(*m == Mixer::Attn))
         .collect();
+    if with_mtp {
+        kv.push(1);
+    }
     w.i32s(&k("attention.head_count_kv"), &kv);
     w.u32(&k("attention.key_length"), u32_of(sh.head_dim));
     w.u32(&k("attention.value_length"), u32_of(sh.head_dim));
@@ -440,20 +470,34 @@ fn header(w: &mut Writer, dims: &ToyDims) {
     w.u32(&k("expert_gating_func"), 2);
     w.string(&k("router_bias_space"), "score");
     w.u32(&k("moe_latent_size"), u32_of(sh.latent));
-    let width = |want: ToyFfn, v: usize| -> Vec<u32> {
-        sh.blocks
-            .iter()
-            .map(|(_, f)| if *f == want { u32_of(v) } else { 0 })
-            .collect()
-    };
-    w.u32s(
-        &k("feed_forward_length"),
-        &width(ToyFfn::Dense, sh.dense_width),
-    );
-    w.u32s(
-        &k("expert_feed_forward_length"),
-        &width(ToyFfn::Moe, sh.expert_width),
-    );
+    let mut dense_w: Vec<u32> = sh
+        .blocks
+        .iter()
+        .map(|(_, f)| {
+            if *f == ToyFfn::Dense {
+                u32_of(sh.dense_width)
+            } else {
+                0
+            }
+        })
+        .collect();
+    let mut moe_w: Vec<u32> = sh
+        .blocks
+        .iter()
+        .map(|(_, f)| {
+            if *f == ToyFfn::Moe {
+                u32_of(sh.expert_width)
+            } else {
+                0
+            }
+        })
+        .collect();
+    if with_mtp {
+        dense_w.push(0);
+        moe_w.push(u32_of(sh.expert_width));
+    }
+    w.u32s(&k("feed_forward_length"), &dense_w);
+    w.u32s(&k("expert_feed_forward_length"), &moe_w);
     w.u32(&k("hyper_connection.count"), u32_of(D::N_STREAM));
 }
 
@@ -727,6 +771,43 @@ fn tensors(writer: &mut Writer, rng: &mut Lcg, shape: &ToyShape) {
         1.0 / 3.0 + r.uniform(0.05)
     });
     g.proj("output.weight", &[e, v]);
+}
+
+fn mtp_tensors(writer: &mut Writer, rng: &mut Lcg, shape: &ToyShape) {
+    let mut out = Gen {
+        w: writer,
+        rng,
+        shape,
+    };
+    let (embd, vocab, lat, n_exp, width) = (
+        shape.n_embd,
+        shape.n_vocab,
+        shape.latent,
+        shape.n_expert,
+        shape.expert_width,
+    );
+    let il = shape.n_layer();
+    let key = |s: &str| format!("blk.{il}.{s}");
+    // Include duplicate token_embd & output matching the shipped MTP sidecar.
+    out.dense("token_embd.weight", &[embd, vocab], 1.0, 1.0);
+    out.proj("output.weight", &[embd, vocab]);
+    out.norm(&key("nextn.enorm.weight"), &[embd]);
+    out.norm(&key("nextn.hnorm.weight"), &[embd]);
+    out.proj(&key("nextn.eh_proj.weight"), &[2 * embd, embd]);
+    out.norm(&key("nextn.shared_head_norm.weight"), &[embd]);
+    out.norm(&key("attn_norm.weight"), &[embd]);
+    out.attn(il);
+    out.norm(&key("ffn_norm.weight"), &[embd]);
+    out.norm(&key("ffn_pre_exp_norm.weight"), &[embd]);
+    out.proj_f32(&key("ffn_gate_inp.weight"), &[embd, n_exp]);
+    out.bias(&key("exp_probs_b.bias"), &[n_exp]);
+    out.proj(&key("ffn_latent_down.weight"), &[embd, lat]);
+    out.proj(&key("ffn_latent_up.weight"), &[lat, embd]);
+    out.norm(&key("ffn_routed_norm.weight"), &[lat]);
+    out.mxfp4(&key("ffn_up_exps.weight"), &[lat, width, n_exp]);
+    out.mxfp4(&key("ffn_down_exps.weight"), &[width, lat, n_exp]);
+    out.proj(&key("ffn_up_shexp.weight"), &[embd, width]);
+    out.proj(&key("ffn_down_shexp.weight"), &[width, embd]);
 }
 
 #[cfg(test)]

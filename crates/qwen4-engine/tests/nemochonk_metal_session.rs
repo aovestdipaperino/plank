@@ -22,7 +22,7 @@ use qwen4_engine::Error;
 use qwen4_engine::metal::nemochonk::graph::Out;
 use qwen4_engine::metal::nemochonk::stepper::{self, NemoMetalStepper};
 use qwen4_engine::metal::qwen4::dense::gemv;
-use qwen4_engine::metal::{Context, is_paravirtual};
+use qwen4_engine::metal::{Context, ContextOptions, TensorApi, is_paravirtual};
 use qwen4_engine::nemochonk::model::{MixerW, Model};
 use qwen4_engine::nemochonk::session::NemoCpuStepper;
 use qwen4_engine::nemochonk::toy::{self, ToyDims};
@@ -461,7 +461,22 @@ fn secs_f64(n: usize) -> f64 {
 fn real_model_matches_llama_cpp_on_metal() {
     // cargo test -p qwen4-engine --release --features metal --test nemochonk_metal_session -- --ignored --nocapture --test-threads=1
     const CTX: usize = 4096;
-    let Some(ctx) = ctx() else { return };
+    let ctx = match Context::with_options(ContextOptions {
+        tensor_api: TensorApi::Auto,
+    }) {
+        Ok(c) => c,
+        Err(Error::Unsupported(e)) if e == "no Metal device" => {
+            eprintln!("skipping NemoChonk Metal real-model test: {e}");
+            return;
+        }
+        Err(e) => panic!("Metal context: {e}"),
+    };
+    eprintln!(
+        "device={} is_m5={} tensor_api={}",
+        ctx.device_name(),
+        ctx.is_m5(),
+        ctx.tensor_api()
+    );
     let Some(path) = nemochonk_common::gguf() else {
         return;
     };
@@ -551,4 +566,283 @@ fn real_model_matches_llama_cpp_on_metal() {
         let report = failures.join("\n");
         panic!("{report}");
     }
+}
+
+/// Runs `count` speculative greedy tokens starting from `first_tok`, returning
+/// `(tokens, steps, drafted, matched)`. When `check_slots` is true, asserts
+/// zero-copy `spec_verify_slot_with` argmax equals every reported target.
+fn spec_greedy_run(
+    session: &mut Session<NemoMetalStepper>,
+    first_tok: u32,
+    count: usize,
+    check_slots: bool,
+) -> (Vec<u32>, usize, usize, usize) {
+    let mut got = Vec::with_capacity(count);
+    let mut next_tok = first_tok;
+    let (mut steps, mut total_drafted, mut total_matched) = (0usize, 0usize, 0usize);
+    while got.len() < count {
+        got.push(next_tok);
+        let rem = count - got.len();
+        if rem == 0 {
+            break;
+        }
+        let (drafts, targets) = session
+            .spec_verify_greedy(next_tok, rem)
+            .expect("spec_verify")
+            .expect("spec supported");
+        assert!(!drafts.is_empty());
+        assert_eq!(targets.len(), drafts.len() + 1);
+        if check_slots {
+            for (slot, &target) in targets.iter().enumerate() {
+                let slot_argmax = session
+                    .spec_verify_slot_with(slot, argmax)
+                    .expect("slot logits");
+                assert_eq!(slot_argmax, target, "slot {slot} argmax");
+            }
+        }
+        let mut matched = 0usize;
+        let mut next_slot = drafts.len();
+        for (j, &d) in drafts.iter().enumerate() {
+            if got.len() >= count {
+                break;
+            }
+            if targets[j] == d {
+                got.push(d);
+                matched += 1;
+            } else {
+                next_slot = j;
+                break;
+            }
+        }
+        session.spec_commit(matched + 1).expect("spec_commit");
+        steps += 1;
+        total_drafted += drafts.len();
+        total_matched += matched;
+        next_tok = targets[next_slot];
+    }
+    (got, steps, total_drafted, total_matched)
+}
+
+fn bench_mtp_prefill_spans(session: &mut Session<NemoMetalStepper>) {
+    for span_len in [512usize, 2048] {
+        let len_u32 = u32::try_from(span_len).expect("span fits u32");
+        let span: Vec<u32> = (0..len_u32).map(|i| 1000 + (i * 7919) % 200_000).collect();
+        // SAFETY: test runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("PLANK_NEMO_MTP", "0") };
+        session.truncate(0).expect("reset");
+        let t0 = Instant::now();
+        session.prefill(&span, &never).expect("pp off");
+        let off_tps = secs_f64(span_len) / t0.elapsed().as_secs_f64();
+
+        // SAFETY: test runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("PLANK_NEMO_MTP", "1") };
+        session.truncate(0).expect("reset");
+        let t0 = Instant::now();
+        session.prefill(&span, &never).expect("pp on");
+        let on_tps = secs_f64(span_len) / t0.elapsed().as_secs_f64();
+        eprintln!("pp{span_len}: MTP=0 {off_tps:.1} t/s vs MTP=1 {on_tps:.1} t/s");
+    }
+}
+
+/// Real-model MTP speculative decoding test and benchmark: verifies 100% exact
+/// greedy token parity against non-speculative `step_greedy`, checks prefill
+/// overhead, and reports acceptance rate + wall-clock tok/s across `K = 1..=3`
+/// and `draft_rows`.
+#[test]
+#[ignore = "long: run with --release -- --ignored real_model_mtp --nocapture"]
+fn real_model_mtp_matches_greedy_and_benchmarks() {
+    // cargo test -p qwen4-engine --release --features metal --test nemochonk_metal_session -- --ignored real_model_mtp --nocapture --test-threads=1
+    const CTX: usize = 4096;
+    const GEN_TOKS: usize = 128;
+    let ctx = match Context::with_options(ContextOptions {
+        tensor_api: TensorApi::Auto,
+    }) {
+        Ok(c) => c,
+        Err(Error::Unsupported(e)) if e == "no Metal device" => {
+            eprintln!("skipping NemoChonk Metal MTP test: {e}");
+            return;
+        }
+        Err(e) => panic!("Metal context: {e}"),
+    };
+    let Some(path) = nemochonk_common::gguf() else {
+        return;
+    };
+    let mtp_path = path.with_file_name(format!(
+        "mtp-{}",
+        path.file_name().unwrap().to_str().unwrap()
+    ));
+    assert!(
+        mtp_path.exists(),
+        "expected companion MTP file at {}",
+        mtp_path.display()
+    );
+    let m = Model::open_with_mtp(&path, Some(&mtp_path)).expect("open_with_mtp");
+    assert!(m.has_mtp(), "model reports has_mtp");
+    let t0 = Instant::now();
+    let st = stepper::new(Arc::clone(&ctx), &m, CTX).expect("metal stepper with mtp");
+    eprintln!("loaded main+MTP in {:.1}s", t0.elapsed().as_secs_f64());
+    let mut session = Session::new(st, SessionConfig::new(CTX)).expect("session");
+    let prompt = fixture_cases().into_iter().next().expect("case").0;
+
+    let warm_logits = session
+        .prefill(&prompt, &never)
+        .expect("warmup prefill")
+        .expect("logits");
+    if let Some((drafts, _)) = session
+        .spec_verify_greedy(argmax(&warm_logits), 3)
+        .expect("warmup spec")
+    {
+        assert!(!drafts.is_empty());
+        session.spec_commit(1).expect("warmup commit");
+    }
+
+    // SAFETY: test runs single-threaded (`--test-threads=1`).
+    unsafe { std::env::set_var("PLANK_NEMO_MTP", "0") };
+    session.truncate(0).expect("reset");
+    let t_pre_off = Instant::now();
+    let base_logits = session
+        .prefill(&prompt, &never)
+        .expect("prefill off")
+        .expect("logits");
+    let pre_off_ms = t_pre_off.elapsed().as_secs_f64() * 1e3;
+    let mut baseline = Vec::with_capacity(GEN_TOKS);
+    let mut cur = argmax(&base_logits);
+    let t0 = Instant::now();
+    for _ in 0..GEN_TOKS {
+        baseline.push(cur);
+        cur = session.step_greedy(cur).expect("baseline step");
+    }
+    let base_secs = t0.elapsed().as_secs_f64();
+    let base_tps = secs_f64(GEN_TOKS) / base_secs;
+    eprintln!(
+        "baseline (MTP=0): prefill {} tok in {pre_off_ms:.1} ms ({:.1} t/s), decode {GEN_TOKS} tok in {base_secs:.2}s ({base_tps:.2} t/s)",
+        prompt.len(),
+        secs_f64(prompt.len()) / (pre_off_ms * 1e-3),
+    );
+
+    // SAFETY: test runs single-threaded (`--test-threads=1`).
+    unsafe { std::env::set_var("PLANK_NEMO_MTP", "1") };
+    for draft_rows in [262_144usize, 131_072, 65_536] {
+        // SAFETY: test runs single-threaded (`--test-threads=1`).
+        unsafe { std::env::set_var("PLANK_NEMO_MTP_DRAFT_ROWS", draft_rows.to_string()) };
+        for k in [3usize, 2, 1] {
+            // SAFETY: test runs single-threaded (`--test-threads=1`).
+            unsafe { std::env::set_var("PLANK_NEMO_MTP_K", k.to_string()) };
+            session.truncate(0).expect("reset");
+            let t_pre = Instant::now();
+            let pre_logits = session
+                .prefill(&prompt, &never)
+                .expect("prefill on")
+                .expect("logits");
+            let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
+            let t0 = Instant::now();
+            let (got, steps, total_drafted, total_matched) =
+                spec_greedy_run(&mut session, argmax(&pre_logits), GEN_TOKS, false);
+            let secs = t0.elapsed().as_secs_f64();
+            let tps = secs_f64(GEN_TOKS) / secs;
+            let step_ms = secs * 1e3 / secs_f64(steps.max(1));
+            let accept_pct = 100.0 * secs_f64(total_matched) / secs_f64(total_drafted.max(1));
+            let tok_per_step = secs_f64(total_matched + steps) / secs_f64(steps.max(1));
+            let speedup = tps / base_tps;
+            eprintln!(
+                "MTP K={k} rows={draft_rows:>6}: prefill {pre_ms:5.1} ms | {tps:6.2} t/s ({speedup:.2}x) | {step_ms:5.1} ms/step | accept {total_matched}/{total_drafted} ({accept_pct:.1}%) | {tok_per_step:.2} tok/step ({steps} steps)"
+            );
+            assert_eq!(
+                got, baseline,
+                "MTP greedy output diverged from baseline at K={k} rows={draft_rows}"
+            );
+        }
+    }
+
+    bench_mtp_prefill_spans(&mut session);
+    // SAFETY: test runs single-threaded (`--test-threads=1`).
+    unsafe {
+        std::env::remove_var("PLANK_NEMO_MTP");
+        std::env::remove_var("PLANK_NEMO_MTP_K");
+        std::env::remove_var("PLANK_NEMO_MTP_DRAFT_ROWS");
+    }
+}
+
+/// Fast synthetic end-to-end MTP test on the Metal toy: verifies
+/// `Model::open_with_mtp`, `Session::supports_spec`, exact greedy parity
+/// across `K = 1, 2, 3`, zero-copy `spec_verify_slot_with`, checkpoint
+/// truncation/replay, and snapshot restore with MTP loaded.
+#[test]
+fn metal_mtp_speculative_matches_greedy_and_checkpoints() {
+    let Some(ctx) = ctx() else { return };
+    let dims = ToyDims::metal();
+    let main_path = std::env::temp_dir().join(format!(
+        "nemochonk_metal_mtp_main_{}.gguf",
+        std::process::id()
+    ));
+    let mtp_path = std::env::temp_dir().join(format!(
+        "nemochonk_metal_mtp_side_{}.gguf",
+        std::process::id()
+    ));
+    toy::write_with(&main_path, &dims).expect("write main");
+    toy::write_mtp_sidecar(&mtp_path, &dims).expect("write mtp");
+    let model = Arc::new(Model::open_with_mtp(&main_path, Some(&mtp_path)).expect("open_with_mtp"));
+    std::fs::remove_file(&main_path).ok();
+    std::fs::remove_file(&mtp_path).ok();
+    assert!(model.has_mtp());
+
+    let prompt = tokens(12, 41);
+    let mut cfg = SessionConfig::new(64);
+    cfg.checkpoint_every = 8;
+
+    let ref_stepper = NemoMetalStepper::with_chunk(Arc::clone(&ctx), &model, 64, 32).expect("ref");
+    let mut ref_session = Session::new(ref_stepper, cfg).expect("ref_session");
+    let pre = ref_session
+        .prefill(&prompt, &never)
+        .expect("pre")
+        .expect("logits");
+    let mut want = Vec::with_capacity(20);
+    let mut cur = argmax(&pre);
+    for _ in 0..20 {
+        want.push(cur);
+        cur = ref_session.step_greedy(cur).expect("step");
+    }
+
+    let spec_stepper =
+        NemoMetalStepper::with_chunk(Arc::clone(&ctx), &model, 64, 32).expect("spec");
+    let mut spec_session = Session::new(spec_stepper, cfg).expect("spec_session");
+    assert!(spec_session.supports_spec());
+    for k in [1usize, 2, 3] {
+        // SAFETY: `--test-threads=1`.
+        unsafe { std::env::set_var("PLANK_NEMO_MTP_K", k.to_string()) };
+        spec_session.truncate(0).expect("reset");
+        let pre = spec_session
+            .prefill(&prompt, &never)
+            .expect("pre")
+            .expect("logits");
+        let (got, _, _, _) = spec_greedy_run(&mut spec_session, argmax(&pre), 20, true);
+        gpu_gate(&ctx, got == want, || {
+            format!("K={k} spec tokens {got:?} != greedy {want:?}")
+        });
+    }
+
+    spec_session
+        .truncate(prompt.len() + 6)
+        .expect("truncate mid");
+    let (tail, _, _, _) = spec_greedy_run(&mut spec_session, want[6], 14, false);
+    gpu_gate(&ctx, tail == want[6..], || {
+        format!("post-truncate spec {tail:?} != {:?}", &want[6..])
+    });
+
+    spec_session
+        .truncate(prompt.len())
+        .expect("trunc to prompt");
+    let snap = spec_session.snapshot_kv().expect("snap");
+    spec_session.truncate(0).expect("clear");
+    spec_session.restore(&snap).expect("restore");
+    let (drafts, targets) = spec_session
+        .spec_verify_greedy(want[0], 2)
+        .expect("sv after restore")
+        .expect("supported");
+    assert_eq!(targets[0], want[1]);
+    assert!(!drafts.is_empty());
+    spec_session.spec_commit(1).expect("commit after restore");
+
+    // SAFETY: `--test-threads=1`.
+    unsafe { std::env::remove_var("PLANK_NEMO_MTP_K") };
 }

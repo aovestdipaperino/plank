@@ -59,11 +59,32 @@ struct ScanArgs {
     steps: u32,
     channels: u32,
     scale: f32,
-    pad0: u32,
+    n_snaps: u32,
     pad1: u32,
 }
 const _: () = assert!(size_of::<ScanArgs>() == 32);
 pod!(ScanArgs);
+
+/// `nemo_conv_snap_args`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct ConvSnapArgs {
+    n_tokens: u32,
+    n_channels: u32,
+    conv_kernel: u32,
+    n_snaps: u32,
+}
+const _: () = assert!(size_of::<ConvSnapArgs>() == 16);
+pod!(ConvSnapArgs);
+
+/// Optional per-token GDN state and conv history snapshot destinations for
+/// speculative verify (`1..=3` snapshots, captured after tokens `0..n_snaps`).
+#[derive(Debug, Clone, Copy)]
+pub struct Snap<'a> {
+    pub s: [View<'a>; 3],
+    pub conv: [View<'a>; 3],
+    pub n_snaps: usize,
+}
 
 /// `nemo_gdn_out_args`.
 #[repr(C)]
@@ -250,6 +271,149 @@ pub fn mix(
     out: View<'_>,
     t: usize,
 ) -> Result<()> {
+    mix_impl(batch, cfg, w, st, proj, out, t, None)
+}
+
+/// As [`mix`], additionally capturing post-token GDN state and conv history
+/// snapshots after tokens `0..snap.n_snaps` for O(1) speculative rollback.
+///
+/// # Errors
+/// As [`mix`], or if `snap.n_snaps` exceeds 3.
+#[expect(clippy::too_many_arguments, reason = "mix with speculative snapshots")]
+pub fn mix_snap(
+    batch: &mut Batch<'_>,
+    cfg: &Config,
+    w: &MixW<'_>,
+    st: &State<'_>,
+    proj: &Proj<'_>,
+    out: View<'_>,
+    t: usize,
+    snap: &Snap<'_>,
+) -> Result<()> {
+    if snap.n_snaps == 0 {
+        return mix_impl(batch, cfg, w, st, proj, out, t, None);
+    }
+    if snap.n_snaps > 3 {
+        return Err(Error::Format(format!(
+            "nemo gdn mix_snap: n_snaps {} > 3",
+            snap.n_snaps
+        )));
+    }
+    mix_impl(batch, cfg, w, st, proj, out, t, Some(snap))
+}
+
+#[expect(clippy::too_many_arguments, reason = "conv dispatch helper")]
+fn dispatch_conv(
+    batch: &mut Batch<'_>,
+    w: &MixW<'_>,
+    st: &State<'_>,
+    proj: &Proj<'_>,
+    t32: u32,
+    channels: usize,
+    c32: u32,
+    taps: usize,
+    snap: Option<&Snap<'_>>,
+) -> Result<()> {
+    let grid = Grid::Groups([channels.div_ceil(256), 1, 1], [256, 1, 1]);
+    if let Some(sn) = snap {
+        let conv = ConvSnapArgs {
+            n_tokens: t32,
+            n_channels: c32,
+            conv_kernel: u32_of(taps, "conv")?,
+            n_snaps: u32_of(sn.n_snaps, "n_snaps")?,
+        };
+        batch.dispatch(
+            "kernel_nemo_conv_stream_snap",
+            0,
+            &Args::new()
+                .val(0, &conv)
+                .buf(1, proj.qkv)
+                .buf(2, st.conv)
+                .buf(3, w.conv)
+                .buf(4, sn.conv[0])
+                .buf(5, sn.conv[1])
+                .buf(6, sn.conv[2]),
+            grid,
+        )
+    } else {
+        let conv = ConvStreamArgs {
+            n_tokens: t32,
+            n_channels: c32,
+            conv_kernel: u32_of(taps, "conv")?,
+            apply_silu: 1,
+        };
+        batch.dispatch(
+            "kernel_qwen4_conv_stream",
+            0,
+            &Args::new()
+                .val(0, &conv)
+                .buf(1, proj.qkv)
+                .buf(2, st.conv)
+                .buf(3, w.conv),
+            grid,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "scan dispatch helper")]
+fn dispatch_scan(
+    batch: &mut Batch<'_>,
+    st: &State<'_>,
+    proj: &Proj<'_>,
+    out: View<'_>,
+    base: ScanArgs,
+    heads: usize,
+    dv: usize,
+    snap: Option<&Snap<'_>>,
+) -> Result<()> {
+    let grid = Grid::Groups([dv / 4, heads, 1], [32, 1, 1]);
+    if let Some(sn) = snap {
+        let scan = ScanArgs {
+            n_snaps: u32_of(sn.n_snaps, "n_snaps")?,
+            ..base
+        };
+        batch.dispatch(
+            "kernel_nemo_gdn_scan_snap",
+            0,
+            &Args::new()
+                .val(0, &scan)
+                .buf(1, proj.qkv)
+                .buf(2, proj.beta)
+                .buf(3, proj.alpha)
+                .buf(4, st.s)
+                .buf(5, out)
+                .buf(6, sn.s[0])
+                .buf(7, sn.s[1])
+                .buf(8, sn.s[2]),
+            grid,
+        )
+    } else {
+        batch.dispatch(
+            "kernel_nemo_gdn_scan",
+            0,
+            &Args::new()
+                .val(0, &base)
+                .buf(1, proj.qkv)
+                .buf(2, proj.beta)
+                .buf(3, proj.alpha)
+                .buf(4, st.s)
+                .buf(5, out),
+            grid,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared mix implementation")]
+fn mix_impl(
+    batch: &mut Batch<'_>,
+    cfg: &Config,
+    w: &MixW<'_>,
+    st: &State<'_>,
+    proj: &Proj<'_>,
+    out: View<'_>,
+    t: usize,
+    snap: Option<&Snap<'_>>,
+) -> Result<()> {
     check_cfg(cfg)?;
     check_views(cfg, w, st, proj, out, t)?;
     let (heads, dk, dv) = (cfg.gdn_heads, cfg.gdn_dk, cfg.gdn_dv);
@@ -265,22 +429,7 @@ pub fn mix(
     let c32 = u32_of(channels, "channels")?;
     let dv32 = u32_of(dv, "dv")?;
 
-    let conv = ConvStreamArgs {
-        n_tokens: t32,
-        n_channels: c32,
-        conv_kernel: u32_of(taps, "conv")?,
-        apply_silu: 1,
-    };
-    batch.dispatch(
-        "kernel_qwen4_conv_stream",
-        0,
-        &Args::new()
-            .val(0, &conv)
-            .buf(1, proj.qkv)
-            .buf(2, st.conv)
-            .buf(3, w.conv),
-        Grid::Groups([channels.div_ceil(256), 1, 1], [256, 1, 1]),
-    )?;
+    dispatch_conv(batch, w, st, proj, t32, channels, c32, taps, snap)?;
 
     let prep = PrepArgs {
         n_tokens: t32,
@@ -309,28 +458,17 @@ pub fn mix(
     // FINDINGS.md, "NemoChonk GDN output scale".
     let scale =
         1.0 / f32::from(u16::try_from(dk).map_err(|_| Error::Format("nemo gdn dk".into()))?).sqrt();
-    let scan = ScanArgs {
+    let scan_base = ScanArgs {
         n_tokens: t32,
         n_head: h32,
         dv: dv32,
         steps: r32,
         channels: c32,
         scale,
-        pad0: 0,
+        n_snaps: 0,
         pad1: 0,
     };
-    batch.dispatch(
-        "kernel_nemo_gdn_scan",
-        0,
-        &Args::new()
-            .val(0, &scan)
-            .buf(1, proj.qkv)
-            .buf(2, proj.beta)
-            .buf(3, proj.alpha)
-            .buf(4, st.s)
-            .buf(5, out),
-        Grid::Groups([dv / 4, heads, 1], [32, 1, 1]),
-    )?;
+    dispatch_scan(batch, st, proj, out, scan_base, heads, dv, snap)?;
 
     let fin = OutArgs {
         n_tokens: t32,

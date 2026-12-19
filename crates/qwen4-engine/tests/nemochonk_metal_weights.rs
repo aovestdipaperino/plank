@@ -73,17 +73,23 @@ fn loads_the_metal_toy_and_reads_back_three_tensors() {
     assert_eq!(w.layers.len(), m.config().n_layer);
     assert_eq!(w.bytes(), weights::plan(&m).total);
 
-    // Q8_0, byte for byte: block 0's GDN `attn_q`.
+    // Q8_0, byte for byte: block 0's fused GDN `wqkv` starts with `attn_q`.
     let MixerW::Gdn(gdn) = &m.layer(0).mixer else {
         panic!("block 0 is GDN")
     };
     let MixerRes::Gdn(gr) = &w.layers[0].mixer else {
         panic!("block 0 is GDN on Metal")
     };
-    assert_eq!((gdn.wq.ty, gr.wq.ty), (WType::Q8_0, WType::Q8_0));
-    assert_eq!((gr.wq.cols, gr.wq.rows), (gdn.wq.cols(), gdn.wq.rows()));
+    let qwen4_engine::metal::nemochonk::weights::QkvRes::Fused(wqkv) = &gr.qkv else {
+        panic!("matching Q8_0 GDN q/k/v fuse into one buffer")
+    };
+    assert_eq!((gdn.wq.ty, wqkv.ty), (WType::Q8_0, WType::Q8_0));
+    assert_eq!(
+        (wqkv.cols, wqkv.rows),
+        (gdn.wq.cols(), gdn.wq.rows() + gdn.wk.rows() + gdn.wv.rows())
+    );
     let want = file_bytes(&m, &gdn.wq);
-    assert_eq!(gr.wq.buf.read_bytes(0, want.len()), want);
+    assert_eq!(wqkv.buf.read_bytes(0, want.len()), want);
 
     // MXFP4 experts, byte for byte: block 2's `ffn_down_exps`.
     let FfnRes::Moe(moe) = &w.layers[2].ffn else {

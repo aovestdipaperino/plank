@@ -15,8 +15,9 @@ use crate::{Error, Result};
 /// (`NEMO_HC_MAX_STREAMS`).
 pub const MAX_STREAMS: usize = 8;
 
-/// Threads per `kernel_nemo_hc_read` threadgroup (one per token).
-const READ_THREADS: usize = 256;
+/// Threads per `kernel_nemo_hc_read` threadgroup (one per token): 512 keeps
+/// up to 4096 lanes in 8 registers/thread so `streams` is read only once.
+const READ_THREADS: usize = 512;
 
 /// Threads per `kernel_nemo_hc_write` threadgroup (one thread per lane).
 const WRITE_THREADS: usize = 256;

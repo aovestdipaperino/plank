@@ -33,29 +33,205 @@
 use std::sync::Arc;
 
 use super::attn::{self, Sel};
-use super::cache::{AttnCache, KvCache};
+use super::cache::{AttnCache, KvCache, block_bytes_per_token};
 use super::gdn::{self, MixW, Proj};
 use super::hc::{HcShape, hc_read, hc_write};
 use super::indexer;
 use super::moe;
-use super::norm::{self, Rows};
-use super::weights::{self, AttnRes, FfnRes, GdnRes, MixerRes, NemoWeights};
-use crate::metal::qwen4::dense::gemv;
+use super::norm::{self, RmsShape, Rows};
+use super::weights::{self, AttnRes, FfnRes, GdnRes, MixerRes, MtpRes, NemoWeights, QkvRes};
+use crate::metal::qwen4::args::ArgmaxArgs;
+use crate::metal::qwen4::dense::{gemv, gemv_rows, q8_pair};
 use crate::metal::{Args, Batch, Buffer, Context, Grid, View, pod};
 use crate::nemochonk::config::{Config, Ffn, Mixer};
 use crate::nemochonk::model::Model;
 use crate::nemochonk::session::ckpt_bytes;
-use crate::qwen4::session::{SessionConfig, argmax};
+use crate::qwen4::model::WType;
+use crate::qwen4::session::SessionConfig;
 use crate::{Error, Result};
 
 /// Tokens per forward call unless the caller picks another chunk.
-pub const DEFAULT_CHUNK: usize = 64;
+pub const DEFAULT_CHUNK: usize = 2048;
 /// Most tokens per call: `kernel_qwen4_conv_stream` indexes the qkv rows
 /// with a 32-bit `uint` (`t * gdn_channels`), which wraps past about 254K
 /// tokens on the shipped file; this keeps a call far below that.
 pub const MAX_CHUNK: usize = 4096;
-/// Tokens per indexer score tile ([`indexer::Scratch`]).
-const IDX_TILE: usize = 8;
+/// Tokens per indexer score tile ([`indexer::Scratch`]): 64 keeps all 8
+/// `SCORE_TOKENS=8` tiles concurrent in one dispatch and fills the GPU in
+/// `kernel_nemo_idx_topk` instead of 8 serial tiles.
+const IDX_TILE: usize = 64;
+/// Maximum speculative draft tokens per verify step (`kernel_nemo_gdn_scan_snap`
+/// captures up to 3 intermediate snapshots, so `T = 1 + K <= 4`).
+pub const MAX_SPEC_DRAFTS: usize = 3;
+/// Maximum tokens in a single verify batch (`1` committed + [`MAX_SPEC_DRAFTS`]).
+pub const MAX_VERIFY_TOKENS: usize = MAX_SPEC_DRAFTS + 1;
+/// Default number of speculative drafts per step (`PLANK_NEMO_MTP_K`).
+/// `K = 2` is the `MoE` bandwidth sweet spot on `NemoChonk` 95B-A7B (~2.37 tok/step
+/// vs `K = 3`'s steeper active-expert DRAM cost).
+pub const DEFAULT_MTP_K: usize = 2;
+/// Default number of leading `output.weight` rows evaluated during MTP
+/// drafting (`PLANK_NEMO_MTP_DRAFT_ROWS`; `0` or `>= n_vocab` evaluates all
+/// rows — Tekken places common tokens across the full 262k vocabulary).
+pub const DEFAULT_MTP_DRAFT_ROWS: usize = 0;
+/// Tile depth for MTP KV catch-up during long prefills.
+const MTP_PREFILL_TILE: usize = 256;
+
+fn mtp_enabled_from_env() -> bool {
+    std::env::var("PLANK_NEMO_MTP").map_or(true, |v| v != "0")
+}
+
+fn mtp_draft_k_from_env() -> usize {
+    std::env::var("PLANK_NEMO_MTP_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(DEFAULT_MTP_K, |k| k.clamp(1, MAX_SPEC_DRAFTS))
+}
+
+fn mtp_draft_rows_from_env(n_vocab: usize) -> usize {
+    match std::env::var("PLANK_NEMO_MTP_DRAFT_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(0) | None => n_vocab,
+        Some(r) => r.min(n_vocab).max(1),
+    }
+}
+
+/// `nemo_mtp_prep_args` (`metal/nemochonk.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct MtpPrepArgs {
+    n_embd: u32,
+    n_tokens: u32,
+    eps: f32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<MtpPrepArgs>() == 16);
+pod!(MtpPrepArgs);
+
+/// Host-side checkpoint of the MTP state (`NemoMetalCkpt`).
+#[derive(Debug, Clone)]
+pub struct MtpCkpt {
+    pub pos: usize,
+    pub pending_h: Vec<f32>,
+    pub catchup_toks: Vec<u32>,
+    pub catchup_h: Vec<f32>,
+}
+
+/// Device state and scratch for `blk.{n_layer}` MTP speculative decoding.
+/// Allocated only when `NemoWeights::mtp` is present.
+#[derive(Debug)]
+struct MtpGraphState {
+    kv: AttnCache,
+    pos: usize,
+    base_pos_after_tok: usize,
+    /// Per-slot GDN state snapshots captured during [`NemoGraph::forward_verify`].
+    snap_s: [Vec<Option<Buffer>>; MAX_SPEC_DRAFTS],
+    /// Per-slot GDN conv snapshots captured during [`NemoGraph::forward_verify`].
+    snap_conv: [Vec<Option<Buffer>>; MAX_SPEC_DRAFTS],
+    snap_pos0: usize,
+    snap_n: usize,
+    /// Last committed trunk post-`output_norm` hidden state `[n_embd]`.
+    pending_h: Buffer,
+    /// Deferred accepted tokens not yet written to `kv` (at most `MAX_SPEC_DRAFTS`).
+    catchup_toks: Vec<u32>,
+    /// Embeddings for `catchup_toks`, `[MAX_SPEC_DRAFTS][n_embd]`.
+    catchup_e: Buffer,
+    /// Paired trunk hidden states for `catchup_toks`, `[MAX_SPEC_DRAFTS][n_embd]`.
+    catchup_h: Buffer,
+    /// Draft tokens currently awaiting `spec_commit`.
+    pending_drafts: Vec<u32>,
+    /// Number of valid rows in `verify_heads` / `verify_logits` (0 when idle).
+    verify_slots: usize,
+    /// Trunk post-`output_norm` hidden states for the active verify batch `[MAX_VERIFY_TOKENS][n_embd]`.
+    verify_heads: Buffer,
+    /// Logits for the active verify batch `[MAX_VERIFY_TOKENS][n_vocab]`.
+    verify_logits: Buffer,
+    /// Argmax token ids for the active verify batch `[MAX_VERIFY_TOKENS]` i32.
+    verify_argmax_idx: Buffer,
+    /// Embeddings buffer for prefill MTP catch-up / single-step draft `[chunk][n_embd]`.
+    e: Buffer,
+    /// Concatenated `[rms(e)*enorm | rms(h)*hnorm]` `[tile][2*n_embd]`.
+    cat: Buffer,
+    /// `eh_proj` output `[tile][n_embd]`.
+    x: Buffer,
+    /// Post-attention residual `[n_embd]` (T=1 draft step).
+    res: Buffer,
+    /// Post-`shared_head_norm` MTP hidden state `[n_embd]` (chained across multi-step drafts).
+    h_out: Buffer,
+    /// Tile depth for prefill KV catch-up (`<= chunk`).
+    tile: usize,
+}
+
+impl MtpGraphState {
+    fn new(ctx: &Context, c: &Config, cap: usize, chunk: usize) -> Result<Self> {
+        let kv = AttnCache::new(ctx, cap, c.head_dim, c.idx_dim)?;
+        let s_bytes = (c.gdn_heads * c.gdn_dv * c.gdn_dk * 4).max(16);
+        let c_bytes = (c.gdn_conv.saturating_sub(1) * c.gdn_channels() * 4).max(16);
+        let alloc_snaps = |bytes: usize| -> Result<[Vec<Option<Buffer>>; MAX_SPEC_DRAFTS]> {
+            let mut arr: Vec<Vec<Option<Buffer>>> = Vec::with_capacity(MAX_SPEC_DRAFTS);
+            for _ in 0..MAX_SPEC_DRAFTS {
+                let mut v = Vec::with_capacity(c.n_layer);
+                for m in &c.mixers {
+                    match m {
+                        Mixer::Gdn => v.push(Some(ctx.buffer_lazy(bytes)?)),
+                        Mixer::Attn => v.push(None),
+                    }
+                }
+                arr.push(v);
+            }
+            arr.try_into()
+                .map_err(|_| Error::Format("nemo mtp: snap array shape".into()))
+        };
+        let snap_s = alloc_snaps(s_bytes)?;
+        let snap_conv = alloc_snaps(c_bytes)?;
+        let e = c.n_embd;
+        let tile = MTP_PREFILL_TILE.min(chunk).max(MAX_VERIFY_TOKENS);
+        let pending_h = ctx.buffer((e * 4).max(16))?;
+        pending_h.zero();
+        Ok(Self {
+            kv,
+            pos: 0,
+            base_pos_after_tok: 0,
+            snap_s,
+            snap_conv,
+            snap_pos0: 0,
+            snap_n: 0,
+            pending_h,
+            catchup_toks: Vec::with_capacity(MAX_SPEC_DRAFTS),
+            catchup_e: ctx.buffer_lazy((MAX_SPEC_DRAFTS * e * 4).max(16))?,
+            catchup_h: ctx.buffer_lazy((MAX_SPEC_DRAFTS * e * 4).max(16))?,
+            pending_drafts: Vec::with_capacity(MAX_SPEC_DRAFTS),
+            verify_slots: 0,
+            verify_heads: ctx.buffer_lazy((MAX_VERIFY_TOKENS * e * 4).max(16))?,
+            verify_logits: ctx.buffer_lazy((MAX_VERIFY_TOKENS * c.n_vocab * 4).max(16))?,
+            verify_argmax_idx: ctx.buffer_lazy(MAX_VERIFY_TOKENS * 4)?,
+            e: ctx.buffer_lazy((chunk * e * 4).max(16))?,
+            cat: ctx.buffer_lazy((tile * 2 * e * 4).max(16))?,
+            x: ctx.buffer_lazy((tile * e * 4).max(16))?,
+            res: ctx.buffer_lazy((e * 4).max(16))?,
+            h_out: ctx.buffer_lazy((e * 4).max(16))?,
+            tile,
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pos = 0;
+        self.base_pos_after_tok = 0;
+        self.snap_pos0 = 0;
+        self.snap_n = 0;
+        self.pending_h.zero();
+        self.catchup_toks.clear();
+        self.pending_drafts.clear();
+        self.verify_slots = 0;
+    }
+
+    fn invalidate(&mut self) {
+        self.snap_n = 0;
+        self.verify_slots = 0;
+        self.pending_drafts.clear();
+    }
+}
 
 /// What a forward call reads back.
 #[derive(Debug)]
@@ -125,7 +301,7 @@ struct Scratch {
     xn: Buffer,
     // GDN
     qkv: Buffer,
-    packed: Buffer,
+    packed: Option<Buffer>,
     beta: Buffer,
     alpha: Buffer,
     gate: Buffer,
@@ -143,13 +319,17 @@ struct Scratch {
     // head
     head: Buffer,
     logits: Buffer,
+    argmax_tmp: Buffer,
+    argmax_idx: Buffer,
     attn: attn::Scratch,
     idx: indexer::Scratch,
     moe: moe::Scratch,
 }
 
-/// f32 counts of every [`Scratch`] buffer, in declaration order.
-fn scratch_floats(c: &Config, chunk: usize) -> [usize; 22] {
+/// f32 counts of every [`Scratch`] buffer, in declaration order (excluding
+/// optional `packed`, which is only allocated if a GDN block's `q`/`k`/`v`
+/// tensors did not fuse).
+fn scratch_floats(c: &Config, chunk: usize) -> [usize; 21] {
     let e = c.n_embd;
     let gh = c.gdn_heads;
     let r = c.householder;
@@ -159,7 +339,6 @@ fn scratch_floats(c: &Config, chunk: usize) -> [usize; 22] {
         chunk * e,
         chunk * e,
         chunk * e,
-        chunk * c.gdn_channels(),
         chunk * c.gdn_channels(),
         chunk * gh * r,
         chunk * gh,
@@ -180,9 +359,14 @@ fn scratch_floats(c: &Config, chunk: usize) -> [usize; 22] {
 }
 
 impl Scratch {
-    fn new(ctx: &Context, c: &Config, cap: usize, chunk: usize) -> Result<Self> {
+    fn new(ctx: &Context, c: &Config, cap: usize, chunk: usize, need_packed: bool) -> Result<Self> {
         let n = scratch_floats(c, chunk);
         let f = |i: usize| ctx.buffer_lazy(n[i].max(4) * 4);
+        let packed = if need_packed {
+            Some(ctx.buffer_lazy((chunk * c.gdn_channels()).max(4) * 4)?)
+        } else {
+            None
+        };
         Ok(Self {
             streams: f(0)?,
             cur: f(1)?,
@@ -190,22 +374,24 @@ impl Scratch {
             upd: f(3)?,
             xn: f(4)?,
             qkv: f(5)?,
-            packed: f(6)?,
-            beta: f(7)?,
-            alpha: f(8)?,
-            gate: f(9)?,
-            mixed: f(10)?,
-            aq: f(11)?,
-            ak: f(12)?,
-            av: f(13)?,
-            aik: f(14)?,
-            iq: f(15)?,
-            iw: f(16)?,
-            att: f(17)?,
-            sel_tok: f(18)?,
-            sel_n: f(19)?,
-            head: f(20)?,
-            logits: f(21)?,
+            packed,
+            beta: f(6)?,
+            alpha: f(7)?,
+            gate: f(8)?,
+            mixed: f(9)?,
+            aq: f(10)?,
+            ak: f(11)?,
+            av: f(12)?,
+            aik: f(13)?,
+            iq: f(14)?,
+            iw: f(15)?,
+            att: f(16)?,
+            sel_tok: f(17)?,
+            sel_n: f(18)?,
+            head: f(19)?,
+            logits: f(20)?,
+            argmax_tmp: ctx.buffer_lazy(c.n_vocab.div_ceil(4096).max(1) * 8)?,
+            argmax_idx: ctx.buffer_lazy(16)?,
             attn: attn::Scratch::new(ctx, c, chunk)?,
             idx: indexer::Scratch::new(ctx, cap, IDX_TILE.min(chunk))?,
             moe: moe::Scratch::new(ctx, c, chunk)?,
@@ -230,6 +416,20 @@ pub fn extra_bytes(c: &Config, cap: usize, chunk: usize) -> u64 {
 /// The working-set check of [`weights::load`] adds it.
 #[must_use]
 pub fn extra_bytes_for(c: &Config, cap: usize, chunk: usize, checkpoints: usize) -> u64 {
+    extra_bytes_for_mtp(c, cap, chunk, checkpoints, false)
+}
+
+/// As [`extra_bytes_for`], additionally counting the MTP `AttnCache`,
+/// speculative GDN rollback snapshots, and verify/catch-up scratch when
+/// `has_mtp` is true.
+#[must_use]
+pub fn extra_bytes_for_mtp(
+    c: &Config,
+    cap: usize,
+    chunk: usize,
+    checkpoints: usize,
+    has_mtp: bool,
+) -> u64 {
     let kv = KvCache::bytes_per_token(c) * cap;
     let state = ckpt_bytes(c) * (2 + checkpoints);
     let own: usize = scratch_floats(c, chunk).iter().sum::<usize>() * 4;
@@ -242,14 +442,45 @@ pub fn extra_bytes_for(c: &Config, cap: usize, chunk: usize, checkpoints: usize)
         })
         .max()
         .unwrap_or(0);
+    let moe_width = c
+        .ffns
+        .iter()
+        .map(|f| match f {
+            Ffn::Moe(w) => *w,
+            Ffn::None | Ffn::Dense(_) => 0,
+        })
+        .max()
+        .unwrap_or(0);
     let k = c.n_expert_used;
-    let moe = chunk
-        * (c.n_expert + 2 * k + 3 * c.latent + k * widest + k * c.latent + widest + 2 * c.n_embd)
-        * 4;
-    // Gate plus split partials (at most 64 splits of `head_dim + 2`).
-    let attn = chunk * c.n_head * c.head_dim * 4 + chunk * c.n_head * 64 * (c.head_dim + 2) * 4;
-    let idx = IDX_TILE * cap * 4;
-    (kv + state + own + moe + attn + idx) as u64
+    let moe = (chunk
+        * (2 * c.n_expert
+            + 2 * k
+            + 3 * c.latent
+            + k * moe_width
+            + k * c.latent
+            + widest
+            + 2 * c.n_embd)
+        + c.n_expert)
+        * 4
+        // NAX f16 `mid_half` handoff (`[chunk][k][moe_width]` f16).
+        + chunk * k * moe_width * 2;
+    // Constant gate plus one token's split partials (at most 64 splits of
+    // `head_dim + 2`).
+    let attn = chunk * c.n_head * c.head_dim * 4 + c.n_head * 64 * (c.head_dim + 2) * 4;
+    let idx = IDX_TILE.min(chunk) * cap * 4;
+    let mtp = if has_mtp {
+        let tile = MTP_PREFILL_TILE.min(chunk).max(MAX_VERIFY_TOKENS);
+        block_bytes_per_token(c.head_dim, c.idx_dim) * cap
+            + MAX_SPEC_DRAFTS * ckpt_bytes(c)
+            + (chunk * c.n_embd
+                + tile * 3 * c.n_embd
+                + (2 * MAX_SPEC_DRAFTS + 3 + MAX_VERIFY_TOKENS) * c.n_embd
+                + MAX_VERIFY_TOKENS * c.n_vocab)
+                * 4
+    } else {
+        0
+    };
+    (kv + state + own + moe + attn + idx + mtp) as u64
 }
 
 /// The `NemoChonk` model resident on Metal, with its KV cache, recurrent
@@ -265,6 +496,7 @@ pub struct NemoGraph {
     /// Per block: the GDN conv history `[conv-1][channels]`.
     gdn_conv: Vec<Option<Buffer>>,
     s: Scratch,
+    mtp: Option<MtpGraphState>,
     pos: usize,
     cap: usize,
     chunk: usize,
@@ -298,7 +530,8 @@ impl NemoGraph {
         let cfg = model.config().clone();
         let cap = cap.min(cfg.n_ctx);
         Self::check_shape(cap, chunk)?;
-        let extra = extra_bytes_for(&cfg, cap, chunk, checkpoints);
+        let chunk = chunk.min(cap);
+        let extra = extra_bytes_for_mtp(&cfg, cap, chunk, checkpoints, model.has_mtp());
         let w = weights::load(&ctx, model, extra)?;
         Self::new(ctx, w, cfg, cap, chunk)
     }
@@ -325,6 +558,7 @@ impl NemoGraph {
     ) -> Result<Self> {
         let cap = cap.min(cfg.n_ctx);
         Self::check_shape(cap, chunk)?;
+        let chunk = chunk.min(cap);
         if w.layers.len() != cfg.n_layer {
             return Err(Error::Format("nemo graph: weights of another model".into()));
         }
@@ -349,7 +583,15 @@ impl NemoGraph {
                 }
             }
         }
-        let s = Scratch::new(&ctx, &cfg, cap, chunk)?;
+        let need_packed = w.layers.iter().any(
+            |l| matches!(l.mixer, MixerRes::Gdn(ref g) if matches!(g.qkv, QkvRes::Split { .. })),
+        );
+        let s = Scratch::new(&ctx, &cfg, cap, chunk, need_packed)?;
+        let mtp = if w.mtp.is_some() {
+            Some(MtpGraphState::new(&ctx, &cfg, cap, chunk)?)
+        } else {
+            None
+        };
         Ok(Self {
             ctx,
             cfg,
@@ -358,6 +600,7 @@ impl NemoGraph {
             gdn_s,
             gdn_conv,
             s,
+            mtp,
             pos: 0,
             cap,
             chunk,
@@ -434,7 +677,81 @@ impl NemoGraph {
         for b in self.gdn_s.iter().chain(&self.gdn_conv).flatten() {
             b.zero();
         }
+        if let Some(mtp) = &mut self.mtp {
+            mtp.reset();
+        }
         self.pos = 0;
+    }
+
+    /// Resets only the MTP state (used when installing a trunk snapshot that
+    /// carries no MTP KV cache).
+    pub fn reset_mtp_only(&mut self) {
+        if let Some(mtp) = &mut self.mtp {
+            mtp.reset();
+        }
+    }
+
+    /// Saves the host-side MTP bookkeeping alongside a recurrent checkpoint.
+    #[must_use]
+    pub fn save_mtp_ckpt(&self) -> Option<MtpCkpt> {
+        let mtp = self.mtp.as_ref()?;
+        let e = self.cfg.n_embd;
+        let m = mtp.catchup_toks.len();
+        Some(MtpCkpt {
+            pos: mtp.pos,
+            pending_h: mtp.pending_h.read_f32(0, e),
+            catchup_toks: mtp.catchup_toks.clone(),
+            catchup_h: if m > 0 {
+                mtp.catchup_h.read_f32(0, m * e)
+            } else {
+                Vec::new()
+            },
+        })
+    }
+
+    /// Restores MTP bookkeeping from a checkpoint saved by [`Self::save_mtp_ckpt`].
+    pub fn restore_mtp_ckpt(&mut self, ckpt: Option<&MtpCkpt>) {
+        let Some(mtp) = &mut self.mtp else {
+            return;
+        };
+        mtp.invalidate();
+        if let Some(c) = ckpt {
+            mtp.pos = c.pos;
+            mtp.base_pos_after_tok = c.pos;
+            mtp.pending_h.write_f32(0, &c.pending_h);
+            mtp.catchup_toks.clone_from(&c.catchup_toks);
+            if !c.catchup_h.is_empty() {
+                mtp.catchup_h.write_f32(0, &c.catchup_h);
+            }
+        } else {
+            mtp.reset();
+        }
+    }
+
+    /// Whether MTP speculative decoding is loaded and enabled.
+    #[must_use]
+    pub fn has_mtp(&self) -> bool {
+        self.mtp.is_some() && mtp_enabled_from_env()
+    }
+
+    /// Drops any uncommitted speculative verify state.
+    pub fn invalidate_spec(&mut self) {
+        if let Some(mtp) = &mut self.mtp {
+            mtp.invalidate();
+        }
+    }
+
+    /// Zero-copy slice of the full `n_vocab` logits for verify `slot`
+    /// (`0..verify_slots`) from an uncommitted [`Self::spec_verify`] or
+    /// [`Self::forward_verify`].
+    #[must_use]
+    pub fn verify_slot_logits_slice(&self, slot: usize) -> Option<&[f32]> {
+        let mtp = self.mtp.as_ref()?;
+        if slot >= mtp.verify_slots {
+            return None;
+        }
+        let nv = self.cfg.n_vocab;
+        Some(mtp.verify_logits.as_f32_slice(slot * nv, nv))
     }
 
     /// Runs `toks` (`1..=chunk()` of them) at `pos()`.
@@ -464,6 +781,55 @@ impl NemoGraph {
         self.run(toks, Out::None, Some(sums))
     }
 
+    fn stage_run_embeddings(&self, toks: &[u32], run_mtp: bool) -> Result<usize> {
+        let t = toks.len();
+        let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
+        let mut x = vec![0f32; e];
+        let mut raw = vec![0u8; self.w.embd.row_bytes()];
+        let mut streams = vec![0f32; t * e * ns];
+        let mut embds = if run_mtp {
+            vec![0f32; t * e]
+        } else {
+            Vec::new()
+        };
+        for (tok, &id) in toks.iter().enumerate() {
+            if id as usize >= self.cfg.n_vocab {
+                return Err(Error::Format(format!(
+                    "nemochonk: token {id} past the {} vocabulary",
+                    self.cfg.n_vocab
+                )));
+            }
+            self.w.embd.row_with_scratch(id, &mut raw, &mut x)?;
+            if run_mtp {
+                embds[tok * e..(tok + 1) * e].copy_from_slice(&x);
+            }
+            let row = &mut streams[tok * e * ns..(tok + 1) * e * ns];
+            for (d, &v) in x.iter().enumerate() {
+                row[d * ns..(d + 1) * ns].fill(v);
+            }
+        }
+        self.s.streams.write_f32(0, &streams);
+        if !run_mtp {
+            return Ok(0);
+        }
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::Format("nemo graph: missing MTP state".into()))?;
+        mtp.e.write_f32(0, &embds);
+        let m = mtp.catchup_toks.len();
+        if m > 0 {
+            let mut ce = vec![0f32; m * e];
+            for (i, &id) in mtp.catchup_toks.iter().enumerate() {
+                self.w
+                    .embd
+                    .row_with_scratch(id, &mut raw, &mut ce[i * e..(i + 1) * e])?;
+            }
+            mtp.catchup_e.write_f32(0, &ce);
+        }
+        Ok(m)
+    }
+
     fn run(&mut self, toks: &[u32], out: Out<'_>, mut sums: Option<&mut [f64]>) -> Result<()> {
         let t = toks.len();
         if t == 0 || t > self.chunk {
@@ -485,29 +851,24 @@ impl NemoGraph {
             return Err(Error::Format("nemo graph: logits row too short".into()));
         }
         let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
+        let run_mtp = self.has_mtp() && sums.is_none();
         // Embeddings first: a bad token is refused before anything runs.
-        let mut x = vec![0f32; e];
-        let mut streams = vec![0f32; t * e * ns];
-        for (tok, &id) in toks.iter().enumerate() {
-            if id as usize >= self.cfg.n_vocab {
-                return Err(Error::Format(format!(
-                    "nemochonk: token {id} past the {} vocabulary",
-                    self.cfg.n_vocab
-                )));
-            }
-            self.w.embd.row(id, &mut x)?;
-            let row = &mut streams[tok * e * ns..(tok + 1) * e * ns];
-            for (d, &v) in x.iter().enumerate() {
-                row[d * ns..(d + 1) * ns].fill(v);
-            }
-        }
-        self.s.streams.write_f32(0, &streams);
+        let catchup_n = self.stage_run_embeddings(toks, run_mtp)?;
 
         let pos0 = self.pos;
         let ctx = Arc::clone(&self.ctx);
+        let flush_at = if sums.is_some() {
+            0
+        } else if t > 2 && self.cfg.n_layer > 8 {
+            8
+        } else if self.cfg.n_layer > 2 {
+            2
+        } else {
+            0
+        };
         let mut batch = ctx.batch()?;
         for il in 0..self.cfg.n_layer {
-            if let Err(err) = self.encode_block(&mut batch, il, pos0, t) {
+            if let Err(err) = self.encode_block(&mut batch, il, pos0, t, None) {
                 // End the encoder before the error leaves: a batch dropped
                 // with an open encoder aborts the process.
                 batch.finish().ok();
@@ -523,20 +884,296 @@ impl NemoGraph {
                     .map(|&v| f64::from(v))
                     .sum::<f64>();
                 batch = ctx.batch()?;
+            } else if flush_at != 0 && il + 1 == flush_at {
+                batch.flush()?;
             }
         }
         let head = !matches!(out, Out::None);
-        if head && let Err(err) = self.encode_head(&mut batch, t) {
+        let do_argmax = matches!(out, Out::Argmax(_));
+        let new_mtp_pos = if run_mtp {
+            match self.encode_head_and_mtp_catchup(&mut batch, t, catchup_n, head, do_argmax) {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    batch.finish().ok();
+                    return Err(err);
+                }
+            }
+        } else {
+            if head && let Err(err) = self.encode_head(&mut batch, t, do_argmax) {
+                batch.finish().ok();
+                return Err(err);
+            }
+            None
+        };
+        batch.finish()?;
+        self.pos += t;
+        if let (Some(mtp), Some(p)) = (&mut self.mtp, new_mtp_pos) {
+            mtp.pos = p;
+            mtp.base_pos_after_tok = p;
+            mtp.catchup_toks.clear();
+            mtp.invalidate();
+        }
+        match out {
+            Out::None | Out::LastInPlace => {}
+            Out::Last(row) => row[..self.cfg.n_vocab].copy_from_slice(self.logits()),
+            Out::Argmax(id) => {
+                let raw = self.s.argmax_idx.read_i32(0, 1)[0];
+                *id = u32::try_from(raw)
+                    .map_err(|_| Error::Format(format!("nemo graph: argmax returned {raw}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `toks` (`2..=MAX_VERIFY_TOKENS`) through the trunk, capturing GDN
+    /// state snapshots after tokens `0..toks.len() - 1` for O(1) rollback via
+    /// [`Self::swap_restore_snap`], and computing logits + argmax for every
+    /// token row in one `output.weight` projection.
+    ///
+    /// # Errors
+    /// Missing MTP state, invalid token count/ids, insufficient room, or a
+    /// Metal failure.
+    pub fn forward_verify(&mut self, toks: &[u32]) -> Result<Vec<u32>> {
+        let t = toks.len();
+        if !(2..=MAX_VERIFY_TOKENS).contains(&t) {
+            return Err(Error::Format(format!(
+                "nemo graph: forward_verify expects 2..={MAX_VERIFY_TOKENS} tokens (got {t})"
+            )));
+        }
+        if self.mtp.is_none() {
+            return Err(Error::Unsupported(
+                "nemo graph: forward_verify requires MTP state".into(),
+            ));
+        }
+        if self.pos + t > self.cap {
+            return Err(Error::Format(format!(
+                "nemochonk metal: {} tokens past the {} the graph holds",
+                self.pos + t,
+                self.cap
+            )));
+        }
+        let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
+        let mut x = vec![0f32; e];
+        let mut raw = vec![0u8; self.w.embd.row_bytes()];
+        let mut streams = vec![0f32; t * e * ns];
+        for (tok, &id) in toks.iter().enumerate() {
+            if id as usize >= self.cfg.n_vocab {
+                return Err(Error::Format(format!(
+                    "nemochonk: token {id} past the {} vocabulary",
+                    self.cfg.n_vocab
+                )));
+            }
+            self.w.embd.row_with_scratch(id, &mut raw, &mut x)?;
+            let row = &mut streams[tok * e * ns..(tok + 1) * e * ns];
+            for (d, &v) in x.iter().enumerate() {
+                row[d * ns..(d + 1) * ns].fill(v);
+            }
+        }
+        self.s.streams.write_f32(0, &streams);
+
+        let pos0 = self.pos;
+        let n_snaps = t - 1;
+        let ctx = Arc::clone(&self.ctx);
+        let flush_at = if self.cfg.n_layer > 2 { 2 } else { 0 };
+        let mut batch = ctx.batch()?;
+        for il in 0..self.cfg.n_layer {
+            if let Err(err) = self.encode_block(&mut batch, il, pos0, t, Some(n_snaps)) {
+                batch.finish().ok();
+                return Err(err);
+            }
+            if flush_at != 0 && il + 1 == flush_at {
+                batch.flush()?;
+            }
+        }
+        if let Err(err) = self.encode_verify_head(&mut batch, t) {
             batch.finish().ok();
             return Err(err);
         }
         batch.finish()?;
-        self.pos += t;
-        match out {
-            Out::None | Out::LastInPlace => {}
-            Out::Last(row) => row[..self.cfg.n_vocab].copy_from_slice(self.logits()),
-            Out::Argmax(id) => *id = argmax(self.logits()),
+
+        self.pos = pos0 + t;
+        let mtp = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| Error::Unsupported("nemo graph: missing MTP state".into()))?;
+        mtp.snap_pos0 = pos0;
+        mtp.snap_n = n_snaps;
+        mtp.verify_slots = t;
+        let raw_idx = mtp.verify_argmax_idx.read_i32(0, t);
+        let mut targets = Vec::with_capacity(t);
+        for v in raw_idx {
+            targets.push(
+                u32::try_from(v)
+                    .map_err(|_| Error::Format(format!("nemo verify argmax returned {v}")))?,
+            );
         }
+        Ok(targets)
+    }
+
+    /// O(1) rollback of the trunk GDN states and position after
+    /// [`Self::forward_verify`], keeping `accepted` (`1..=verify_slots`) tokens.
+    ///
+    /// # Errors
+    /// No active verify snapshots or `accepted` outside `1..=verify_slots`.
+    pub fn swap_restore_snap(&mut self, accepted: usize) -> Result<()> {
+        let mtp = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| Error::Unsupported("nemo graph: no MTP state".into()))?;
+        let t = mtp.verify_slots;
+        if t < 2 || accepted == 0 || accepted > t {
+            return Err(Error::Format(format!(
+                "nemo graph: invalid swap_restore_snap accepted={accepted} (verify_slots={t})"
+            )));
+        }
+        if accepted <= mtp.snap_n {
+            let idx = accepted - 1;
+            std::mem::swap(&mut self.gdn_s, &mut mtp.snap_s[idx]);
+            std::mem::swap(&mut self.gdn_conv, &mut mtp.snap_conv[idx]);
+            self.pos = mtp.snap_pos0 + accepted;
+        }
+        mtp.snap_n = 0;
+        Ok(())
+    }
+
+    /// Drafts `1..=k` speculative tokens with `blk.{n_layer}` and verifies
+    /// `[tok, d_0, ..., d_{k-1}]` in one trunk pass, returning
+    /// `Ok(Some((drafts, targets)))` or `Ok(None)` when speculation cannot run.
+    ///
+    /// # Errors
+    /// Invalid `tok` or a Metal failure.
+    pub fn spec_verify(&mut self, tok: u32, max_k: usize) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        if !self.has_mtp() || max_k == 0 || self.pos + 2 > self.cap {
+            return Ok(None);
+        }
+        if tok as usize >= self.cfg.n_vocab {
+            return Err(Error::Format(format!(
+                "nemochonk: token {tok} past the {} vocabulary",
+                self.cfg.n_vocab
+            )));
+        }
+        let k = max_k
+            .min(mtp_draft_k_from_env())
+            .min(MAX_SPEC_DRAFTS)
+            .min(self.cap - self.pos - 1);
+        if k == 0 {
+            return Ok(None);
+        }
+        let (e, draft_rows) = (self.cfg.n_embd, mtp_draft_rows_from_env(self.cfg.n_vocab));
+        let (mtp_pos0, catchup_toks) = {
+            let mtp = self
+                .mtp
+                .as_ref()
+                .ok_or_else(|| Error::Unsupported("nemo graph: missing MTP state".into()))?;
+            (mtp.pos, mtp.catchup_toks.clone())
+        };
+        let catchup_n = catchup_toks.len();
+        if mtp_pos0 + catchup_n + k > self.cap {
+            return Ok(None);
+        }
+
+        // Load embeddings for any deferred catch-up tokens plus `tok`.
+        let mut raw = vec![0u8; self.w.embd.row_bytes()];
+        let mut emb = vec![0f32; e];
+        if catchup_n > 0 {
+            let mut ce = vec![0f32; catchup_n * e];
+            for (i, id) in catchup_toks.into_iter().enumerate() {
+                self.w
+                    .embd
+                    .row_with_scratch(id, &mut raw, &mut ce[i * e..(i + 1) * e])?;
+            }
+            if let Some(mtp) = &self.mtp {
+                mtp.catchup_e.write_f32(0, &ce);
+            }
+        }
+        self.w.embd.row_with_scratch(tok, &mut raw, &mut emb)?;
+        if let Some(mtp) = &self.mtp {
+            mtp.e.write_f32(0, &emb);
+        }
+
+        let mut drafts = Vec::with_capacity(k);
+        let ctx = Arc::clone(&self.ctx);
+        // Step 0: flush deferred catch-up KV + draft d_0 from (pending_h, tok).
+        {
+            let mut batch = ctx.batch()?;
+            let res = self.encode_mtp_draft_step0(&mut batch, mtp_pos0, catchup_n, draft_rows);
+            if let Err(err) = res {
+                batch.finish().ok();
+                return Err(err);
+            }
+            batch.finish()?;
+        }
+        let mut cur_mtp_pos = mtp_pos0 + catchup_n + 1;
+        let base_pos_after_tok = cur_mtp_pos;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.pos = cur_mtp_pos;
+            mtp.base_pos_after_tok = base_pos_after_tok;
+            mtp.catchup_toks.clear();
+        }
+        let d0 = u32::try_from(self.s.argmax_idx.read_i32(0, 1)[0])
+            .map_err(|_| Error::Format("nemo mtp: bad d0 argmax".into()))?;
+        drafts.push(d0);
+
+        // Steps 1..k: chain MTP's own h_out with embd(d_{step-1}).
+        let mut prev = d0;
+        for _step in 1..k {
+            self.w.embd.row_with_scratch(prev, &mut raw, &mut emb)?;
+            if let Some(mtp) = &self.mtp {
+                mtp.e.write_f32(0, &emb);
+            }
+            let mut batch = ctx.batch()?;
+            if let Err(err) = self.encode_mtp_draft_chain(&mut batch, cur_mtp_pos, draft_rows) {
+                batch.finish().ok();
+                return Err(err);
+            }
+            batch.finish()?;
+            cur_mtp_pos += 1;
+            if let Some(mtp) = &mut self.mtp {
+                mtp.pos = cur_mtp_pos;
+            }
+            let di = u32::try_from(self.s.argmax_idx.read_i32(0, 1)[0])
+                .map_err(|_| Error::Format("nemo mtp: bad chain argmax".into()))?;
+            drafts.push(di);
+            prev = di;
+        }
+
+        // Verify [tok, d_0, ..., d_{k-1}] in one trunk pass.
+        let mut verify_toks = Vec::with_capacity(k + 1);
+        verify_toks.push(tok);
+        verify_toks.extend_from_slice(&drafts);
+        let targets = self.forward_verify(&verify_toks)?;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.pending_drafts.clone_from(&drafts);
+        }
+        Ok(Some((drafts, targets)))
+    }
+
+    /// Commits `accepted` tokens (`1..=verify_slots`) from the active
+    /// [`Self::spec_verify`] step: O(1) trunk GDN rollback plus zero-GPU-work
+    /// deferred MTP catch-up bookkeeping.
+    ///
+    /// # Errors
+    /// No active verify or `accepted` out of range.
+    pub fn spec_commit(&mut self, accepted: usize) -> Result<()> {
+        self.swap_restore_snap(accepted)?;
+        let e = self.cfg.n_embd;
+        let mtp = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| Error::Unsupported("nemo graph: missing MTP state".into()))?;
+        mtp.pos = mtp.base_pos_after_tok;
+        let heads = mtp.verify_heads.as_f32_slice(0, accepted * e);
+        mtp.catchup_toks.clear();
+        if accepted >= 2 {
+            let n_catch = accepted - 1;
+            mtp.catchup_toks
+                .extend_from_slice(&mtp.pending_drafts[..n_catch]);
+            mtp.catchup_h.write_f32(0, &heads[..n_catch * e]);
+        }
+        mtp.pending_h
+            .write_f32(0, &heads[(accepted - 1) * e..accepted * e]);
+        mtp.pending_drafts.clear();
+        mtp.verify_slots = 0;
         Ok(())
     }
 
@@ -548,7 +1185,14 @@ impl NemoGraph {
         }
     }
 
-    fn encode_block(&self, batch: &mut Batch<'_>, il: usize, pos0: usize, t: usize) -> Result<()> {
+    fn encode_block(
+        &self,
+        batch: &mut Batch<'_>,
+        il: usize,
+        pos0: usize,
+        t: usize,
+        n_snaps: Option<usize>,
+    ) -> Result<()> {
         let cfg = &self.cfg;
         let n_embd = cfg.n_embd;
         let sh = self.hc(t);
@@ -578,7 +1222,7 @@ impl NemoGraph {
             )?;
         }
         match &lw.mixer {
-            MixerRes::Gdn(gw) => self.encode_gdn(batch, il, gw, cur, upd, t)?,
+            MixerRes::Gdn(gw) => self.encode_gdn(batch, il, gw, cur, upd, t, n_snaps)?,
             MixerRes::Attn(aw) => self.encode_attn(batch, il, aw, cur, upd, pos0, t)?,
         }
         hc_write(
@@ -613,6 +1257,7 @@ impl NemoGraph {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one GDN block's views and snap")]
     fn encode_gdn(
         &self,
         batch: &mut Batch<'_>,
@@ -621,56 +1266,97 @@ impl NemoGraph {
         cur: View<'_>,
         upd: View<'_>,
         t: usize,
+        n_snaps: Option<usize>,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let (heads, dk, dv, steps) = (cfg.gdn_heads, cfg.gdn_dk, cfg.gdn_dv, cfg.householder);
         let ch = cfg.gdn_channels();
         let (nq, nk, nv) = (heads * dk, steps * heads * dk, steps * heads * dv);
         let qkv = self.s.qkv.f32s(0, t * ch);
-        if t == 1 {
-            gemv(batch, qkv.f32s(0, nq), &gw.wq, cur, 1)?;
-            gemv(batch, qkv.f32s(nq, nk), &gw.wk, cur, 1)?;
-            gemv(batch, qkv.f32s(nq + nk, nv), &gw.wv, cur, 1)?;
-        } else {
-            let pq = self.s.packed.f32s(0, t * nq);
-            let pk = self.s.packed.f32s(t * nq, t * nk);
-            let pv = self.s.packed.f32s(t * (nq + nk), t * nv);
-            gemv(batch, pq, &gw.wq, cur, t)?;
-            gemv(batch, pk, &gw.wk, cur, t)?;
-            gemv(batch, pv, &gw.wv, cur, t)?;
-            pack_cols(batch, pq, qkv, t, nq, ch, 0)?;
-            pack_cols(batch, pk, qkv, t, nk, ch, nq)?;
-            pack_cols(batch, pv, qkv, t, nv, ch, nq + nk)?;
-        }
         let beta = self.s.beta.f32s(0, t * steps * heads);
         let alpha = self.s.alpha.f32s(0, t * heads);
         let gate = self.s.gate.f32s(0, t * heads * dv);
         let mixed = self.s.mixed.f32s(0, t * heads * dv);
-        gemv(batch, beta, &gw.beta, cur, t)?;
-        gemv(batch, alpha, &gw.alpha, cur, t)?;
-        gemv(batch, gate, &gw.wg, cur, t)?;
+        match &gw.qkv {
+            QkvRes::Fused(wqkv) => {
+                if t == 1 && wqkv.ty == WType::Q8_0 && gw.wg.ty == WType::Q8_0 {
+                    q8_pair(batch, qkv, gate, wqkv, &gw.wg, cur)?;
+                } else {
+                    gemv(batch, qkv, wqkv, cur, t)?;
+                    gemv(batch, gate, &gw.wg, cur, t)?;
+                }
+            }
+            QkvRes::Split { wq, wk, wv } => {
+                if t == 1 {
+                    gemv(batch, qkv.f32s(0, nq), wq, cur, 1)?;
+                    gemv(batch, qkv.f32s(nq, nk), wk, cur, 1)?;
+                    gemv(batch, qkv.f32s(nq + nk, nv), wv, cur, 1)?;
+                } else {
+                    let packed = self.s.packed.as_ref().ok_or_else(|| {
+                        Error::Format("nemo graph: split GDN qkv without packed scratch".into())
+                    })?;
+                    let pq = packed.f32s(0, t * nq);
+                    let pk = packed.f32s(t * nq, t * nk);
+                    let pv = packed.f32s(t * (nq + nk), t * nv);
+                    gemv(batch, pq, wq, cur, t)?;
+                    gemv(batch, pk, wk, cur, t)?;
+                    gemv(batch, pv, wv, cur, t)?;
+                    pack_cols(batch, pq, qkv, t, nq, ch, 0)?;
+                    pack_cols(batch, pk, qkv, t, nk, ch, nq)?;
+                    pack_cols(batch, pv, qkv, t, nv, ch, nq + nk)?;
+                }
+                gemv(batch, gate, &gw.wg, cur, t)?;
+            }
+        }
+        if t == 1 && gw.beta.ty == WType::Q8_0 && gw.alpha.ty == WType::Q8_0 {
+            q8_pair(batch, beta, alpha, &gw.beta, &gw.alpha, cur)?;
+        } else {
+            gemv(batch, beta, &gw.beta, cur, t)?;
+            gemv(batch, alpha, &gw.alpha, cur, t)?;
+        }
         let (Some(st), Some(conv)) = (&self.gdn_s[il], &self.gdn_conv[il]) else {
             return Err(Error::Format(format!(
                 "nemo graph: block {il} has no GDN state"
             )));
         };
-        gdn::mix(
-            batch,
-            cfg,
-            &MixW::of(gw),
-            &gdn::State {
-                s: st.all(),
-                conv: conv.all(),
-            },
-            &Proj {
-                qkv,
-                beta,
-                alpha,
-                gate,
-            },
-            mixed,
-            t,
-        )?;
+        let state = gdn::State {
+            s: st.all(),
+            conv: conv.all(),
+        };
+        let proj = Proj {
+            qkv,
+            beta,
+            alpha,
+            gate,
+        };
+        if let Some(ns) = n_snaps {
+            let mtp = self
+                .mtp
+                .as_ref()
+                .ok_or_else(|| Error::Format("nemo graph: snap without MTP state".into()))?;
+            let ss = |slot: usize| -> Result<View<'_>> {
+                mtp.snap_s[slot][il]
+                    .as_ref()
+                    .map(Buffer::all)
+                    .ok_or_else(|| Error::Format(format!("nemo graph: block {il} has no snap_s")))
+            };
+            let sc = |slot: usize| -> Result<View<'_>> {
+                mtp.snap_conv[slot][il]
+                    .as_ref()
+                    .map(Buffer::all)
+                    .ok_or_else(|| {
+                        Error::Format(format!("nemo graph: block {il} has no snap_conv"))
+                    })
+            };
+            let snap = gdn::Snap {
+                s: [ss(0)?, ss(1)?, ss(2)?],
+                conv: [sc(0)?, sc(1)?, sc(2)?],
+                n_snaps: ns,
+            };
+            gdn::mix_snap(batch, cfg, &MixW::of(gw), &state, &proj, mixed, t, &snap)?;
+        } else {
+            gdn::mix(batch, cfg, &MixW::of(gw), &state, &proj, mixed, t)?;
+        }
         gemv(batch, upd, &gw.wo, mixed, t)
     }
 
@@ -685,21 +1371,45 @@ impl NemoGraph {
         pos0: usize,
         t: usize,
     ) -> Result<()> {
-        let cfg = &self.cfg;
-        let (hd, nh, idim, ih) = (cfg.head_dim, cfg.n_head, cfg.idx_dim, cfg.idx_heads);
         let cache: &AttnCache = self
             .kv
             .layer(il)
             .ok_or_else(|| Error::Format(format!("nemo graph: block {il} has no KV cache")))?;
+        self.encode_attn_on(batch, aw, cache, cur, upd, pos0, t)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "one attention sublayer")]
+    fn encode_attn_on(
+        &self,
+        batch: &mut Batch<'_>,
+        aw: &AttnRes,
+        cache: &AttnCache,
+        cur: View<'_>,
+        upd: View<'_>,
+        pos0: usize,
+        t: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let (hd, nh, idim, ih) = (cfg.head_dim, cfg.n_head, cfg.idx_dim, cfg.idx_heads);
         let q_rows = self.s.aq.f32s(0, t * nh * hd);
         let k_rows = self.s.ak.f32s(0, t * hd);
         let v_rows = self.s.av.f32s(0, t * hd);
         let ik = self.s.aik.f32s(0, t * idim);
         let att = self.s.att.f32s(0, t * nh * hd);
-        gemv(batch, q_rows, &aw.wq, cur, t)?;
-        gemv(batch, k_rows, &aw.wk, cur, t)?;
-        gemv(batch, v_rows, &aw.wv, cur, t)?;
-        gemv(batch, ik, &aw.idx_k, cur, t)?;
+        if t == 1
+            && aw.wq.ty == WType::Q8_0
+            && aw.wk.ty == WType::Q8_0
+            && aw.wv.ty == WType::Q8_0
+            && aw.idx_k.ty == WType::Q8_0
+        {
+            q8_pair(batch, q_rows, k_rows, &aw.wq, &aw.wk, cur)?;
+            q8_pair(batch, v_rows, ik, &aw.wv, &aw.idx_k, cur)?;
+        } else {
+            gemv(batch, q_rows, &aw.wq, cur, t)?;
+            gemv(batch, k_rows, &aw.wk, cur, t)?;
+            gemv(batch, v_rows, &aw.wv, cur, t)?;
+            gemv(batch, ik, &aw.idx_k, cur, t)?;
+        }
         attn::store_kv(batch, cache, k_rows, v_rows, pos0, t)?;
         indexer::store_keys(
             batch,
@@ -753,7 +1463,45 @@ impl NemoGraph {
         gemv(batch, upd, &aw.wo, att, t)
     }
 
-    fn encode_head(&self, batch: &mut Batch<'_>, t: usize) -> Result<()> {
+    fn encode_argmax(
+        &self,
+        batch: &mut Batch<'_>,
+        logits: View<'_>,
+        idx_out: View<'_>,
+        n: usize,
+    ) -> Result<()> {
+        let chunks = n.div_ceil(4096);
+        let a1 = ArgmaxArgs {
+            n: u32_of(n, "argmax n")?,
+            finish: 0,
+        };
+        batch.dispatch(
+            "kernel_qwen4_argmax",
+            0,
+            &Args::new()
+                .val(0, &a1)
+                .buf(1, logits)
+                .buf(2, self.s.argmax_tmp.all())
+                .buf(3, idx_out),
+            Grid::Groups([chunks, 1, 1], [256, 1, 1]),
+        )?;
+        let a2 = ArgmaxArgs {
+            n: u32_of(chunks, "argmax chunks")?,
+            finish: 1,
+        };
+        batch.dispatch(
+            "kernel_qwen4_argmax",
+            0,
+            &Args::new()
+                .val(0, &a2)
+                .buf(1, logits)
+                .buf(2, self.s.argmax_tmp.all())
+                .buf(3, idx_out),
+            Grid::Groups([1, 1, 1], [256, 1, 1]),
+        )
+    }
+
+    fn encode_head(&self, batch: &mut Batch<'_>, t: usize, do_argmax: bool) -> Result<()> {
         let cfg = &self.cfg;
         let width = cfg.n_embd * cfg.n_stream;
         let last = self.s.streams.f32s((t - 1) * width, width);
@@ -767,12 +1515,314 @@ impl NemoGraph {
             head,
             cfg.rms_eps,
         )?;
-        gemv(
+        let logits = self.s.logits.f32s(0, cfg.n_vocab);
+        gemv(batch, logits, &self.w.output, head, 1)?;
+        if do_argmax {
+            self.encode_argmax(batch, logits, self.s.argmax_idx.view(0, 4), cfg.n_vocab)?;
+        }
+        Ok(())
+    }
+
+    fn encode_verify_head(&self, batch: &mut Batch<'_>, t: usize) -> Result<()> {
+        let cfg = &self.cfg;
+        let mtp = self.mtp.as_ref().expect("checked");
+        let streams = self.s.streams.f32s(0, t * cfg.n_embd * cfg.n_stream);
+        let heads = mtp.verify_heads.f32s(0, t * cfg.n_embd);
+        hc_read(
             batch,
-            self.s.logits.f32s(0, cfg.n_vocab),
-            &self.w.output,
-            head,
-            1,
+            self.hc(t),
+            streams,
+            self.w.head_read.all(),
+            self.w.output_norm.all(),
+            heads,
+            cfg.rms_eps,
+        )?;
+        let logits = mtp.verify_logits.f32s(0, t * cfg.n_vocab);
+        gemv(batch, logits, &self.w.output, heads, t)?;
+        for j in 0..t {
+            self.encode_argmax(
+                batch,
+                mtp.verify_logits.f32s(j * cfg.n_vocab, cfg.n_vocab),
+                mtp.verify_argmax_idx.view(j * 4, 4),
+                cfg.n_vocab,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn encode_mtp_prep(
+        &self,
+        batch: &mut Batch<'_>,
+        mtp_w: &MtpRes,
+        e_view: View<'_>,
+        h_view: View<'_>,
+        cat: View<'_>,
+        n: usize,
+    ) -> Result<()> {
+        let args = MtpPrepArgs {
+            n_embd: u32_of(self.cfg.n_embd, "n_embd")?,
+            n_tokens: u32_of(n, "n_tokens")?,
+            eps: self.cfg.rms_eps,
+            pad0: 0,
+        };
+        batch.dispatch(
+            "kernel_nemo_mtp_prep",
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, e_view)
+                .buf(2, h_view)
+                .buf(3, mtp_w.enorm.all())
+                .buf(4, mtp_w.hnorm.all())
+                .buf(5, cat),
+            Grid::Groups([n, 1, 1], [256, 1, 1]),
         )
+    }
+
+    /// Populates `mtp.kv` (K/V + indexer keys) for `n` `(e, h)` pairs at
+    /// `pos0` without running attention query/attend or `MoE`. Uses `self.s.upd`
+    /// (never `self.s.cur`) so `h_view` may safely live in `self.s.cur`.
+    #[expect(clippy::too_many_arguments, reason = "one MTP KV catch-up tile")]
+    fn encode_mtp_kv_only(
+        &self,
+        batch: &mut Batch<'_>,
+        mtp_w: &MtpRes,
+        mtp: &MtpGraphState,
+        e_view: View<'_>,
+        h_view: View<'_>,
+        pos0: usize,
+        n: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let (e, hd, idim) = (cfg.n_embd, cfg.head_dim, cfg.idx_dim);
+        let cat = mtp.cat.f32s(0, n * 2 * e);
+        let x = mtp.x.f32s(0, n * e);
+        let attn_in = self.s.upd.f32s(0, n * e);
+        self.encode_mtp_prep(batch, mtp_w, e_view, h_view, cat, n)?;
+        gemv(batch, x, &mtp_w.eh_proj, cat, n)?;
+        norm::rms_norm(
+            batch,
+            RmsShape {
+                n: e,
+                groups: 1,
+                tokens: n,
+            },
+            x,
+            mtp_w.attn_norm.all(),
+            attn_in,
+            cfg.rms_eps,
+        )?;
+        let aw = &mtp_w.attn;
+        let k_rows = self.s.ak.f32s(0, n * hd);
+        let v_rows = self.s.av.f32s(0, n * hd);
+        let ik = self.s.aik.f32s(0, n * idim);
+        if n == 1 && aw.wk.ty == WType::Q8_0 && aw.wv.ty == WType::Q8_0 {
+            q8_pair(batch, k_rows, v_rows, &aw.wk, &aw.wv, attn_in)?;
+            gemv(batch, ik, &aw.idx_k, attn_in, 1)?;
+        } else {
+            gemv(batch, k_rows, &aw.wk, attn_in, n)?;
+            gemv(batch, v_rows, &aw.wv, attn_in, n)?;
+            gemv(batch, ik, &aw.idx_k, attn_in, n)?;
+        }
+        attn::store_kv(batch, &mtp.kv, k_rows, v_rows, pos0, n)?;
+        indexer::store_keys(
+            batch,
+            cfg,
+            &mtp.kv,
+            ik,
+            aw.idx_k_norm.all(),
+            aw.idx_k_norm_b.all(),
+            pos0,
+            n,
+        )
+    }
+
+    /// Runs the trunk output head (on all `t` tokens into `self.s.cur`), the
+    /// optional final-token logits + argmax, and the MTP KV catch-up for any
+    /// deferred `catchup_n` tokens plus the `t` current tokens, updating
+    /// `mtp.pending_h` on GPU at the end of the batch.
+    fn encode_head_and_mtp_catchup(
+        &self,
+        batch: &mut Batch<'_>,
+        t: usize,
+        catchup_n: usize,
+        head: bool,
+        do_argmax: bool,
+    ) -> Result<usize> {
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let mtp_w = self.w.mtp.as_deref().expect("checked");
+        let mtp = self.mtp.as_ref().expect("checked");
+        let streams = self.s.streams.f32s(0, t * e * cfg.n_stream);
+        let heads = self.s.cur.f32s(0, t * e);
+        hc_read(
+            batch,
+            self.hc(t),
+            streams,
+            self.w.head_read.all(),
+            self.w.output_norm.all(),
+            heads,
+            cfg.rms_eps,
+        )?;
+        if head {
+            let last_head = self.s.cur.f32s((t - 1) * e, e);
+            let logits = self.s.logits.f32s(0, cfg.n_vocab);
+            gemv(batch, logits, &self.w.output, last_head, 1)?;
+            if do_argmax {
+                self.encode_argmax(batch, logits, self.s.argmax_idx.view(0, 4), cfg.n_vocab)?;
+            }
+        }
+        let mut mtp_pos = mtp.pos;
+        if mtp_pos + catchup_n + t <= self.cap {
+            if catchup_n > 0 {
+                self.encode_mtp_kv_only(
+                    batch,
+                    mtp_w,
+                    mtp,
+                    mtp.catchup_e.f32s(0, catchup_n * e),
+                    mtp.catchup_h.f32s(0, catchup_n * e),
+                    mtp_pos,
+                    catchup_n,
+                )?;
+                mtp_pos += catchup_n;
+            }
+            // Token 0 pairs with the prior `pending_h`.
+            self.encode_mtp_kv_only(
+                batch,
+                mtp_w,
+                mtp,
+                mtp.e.f32s(0, e),
+                mtp.pending_h.f32s(0, e),
+                mtp_pos,
+                1,
+            )?;
+            mtp_pos += 1;
+            // Tokens 1..t pair contiguously with trunk heads 0..t-1 in `self.s.cur`.
+            let mut off = 1usize;
+            while off < t {
+                let n = (t - off).min(mtp.tile);
+                self.encode_mtp_kv_only(
+                    batch,
+                    mtp_w,
+                    mtp,
+                    mtp.e.f32s(off * e, n * e),
+                    self.s.cur.f32s((off - 1) * e, n * e),
+                    mtp_pos,
+                    n,
+                )?;
+                mtp_pos += n;
+                off += n;
+            }
+        }
+        batch.copy(mtp.pending_h.f32s(0, e), self.s.cur.f32s((t - 1) * e, e))?;
+        Ok(mtp_pos)
+    }
+
+    fn encode_mtp_draft_step0(
+        &self,
+        batch: &mut Batch<'_>,
+        mtp_pos0: usize,
+        catchup_n: usize,
+        draft_rows: usize,
+    ) -> Result<()> {
+        let e = self.cfg.n_embd;
+        let mtp_w = self.w.mtp.as_deref().expect("checked");
+        let mtp = self.mtp.as_ref().expect("checked");
+        if catchup_n > 0 {
+            self.encode_mtp_kv_only(
+                batch,
+                mtp_w,
+                mtp,
+                mtp.catchup_e.f32s(0, catchup_n * e),
+                mtp.catchup_h.f32s(0, catchup_n * e),
+                mtp_pos0,
+                catchup_n,
+            )?;
+        }
+        self.encode_mtp_step(
+            batch,
+            mtp_w,
+            mtp,
+            mtp.e.f32s(0, e),
+            mtp.pending_h.f32s(0, e),
+            mtp_pos0 + catchup_n,
+            draft_rows,
+        )
+    }
+
+    fn encode_mtp_draft_chain(
+        &self,
+        batch: &mut Batch<'_>,
+        mtp_pos: usize,
+        draft_rows: usize,
+    ) -> Result<()> {
+        let e = self.cfg.n_embd;
+        let mtp_w = self.w.mtp.as_deref().expect("checked");
+        let mtp = self.mtp.as_ref().expect("checked");
+        self.encode_mtp_step(
+            batch,
+            mtp_w,
+            mtp,
+            mtp.e.f32s(0, e),
+            mtp.h_out.f32s(0, e),
+            mtp_pos,
+            draft_rows,
+        )
+    }
+
+    /// Full single-token `blk.{n_layer}` MTP step (`nemochonk.cpp:299-308`):
+    /// writes `mtp.h_out` and `self.s.argmax_idx[0]` over `draft_rows` of
+    /// `output.weight`.
+    #[expect(clippy::too_many_arguments, reason = "one MTP single-token draft step")]
+    fn encode_mtp_step(
+        &self,
+        batch: &mut Batch<'_>,
+        mtp_w: &MtpRes,
+        mtp: &MtpGraphState,
+        e_view: View<'_>,
+        h_view: View<'_>,
+        pos0: usize,
+        draft_rows: usize,
+    ) -> Result<()> {
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let rms1 = RmsShape {
+            n: e,
+            groups: 1,
+            tokens: 1,
+        };
+        let cat = mtp.cat.f32s(0, 2 * e);
+        let x = mtp.x.f32s(0, e);
+        let cur = self.s.cur.f32s(0, e);
+        let upd = self.s.upd.f32s(0, e);
+        let res = mtp.res.f32s(0, e);
+        let h_out = mtp.h_out.f32s(0, e);
+
+        self.encode_mtp_prep(batch, mtp_w, e_view, h_view, cat, 1)?;
+        gemv(batch, x, &mtp_w.eh_proj, cat, 1)?;
+        norm::rms_norm(batch, rms1, x, mtp_w.attn_norm.all(), cur, cfg.rms_eps)?;
+        self.encode_attn_on(batch, &mtp_w.attn, &mtp.kv, cur, upd, pos0, 1)?;
+        moe::add(batch, x, upd, res, e)?;
+        norm::rms_norm(batch, rms1, res, mtp_w.ffn_norm.all(), cur, cfg.rms_eps)?;
+        let routed = if let Some(pre) = &mtp_w.moe.pre_exp_norm {
+            let r = self.s.routed.f32s(0, e);
+            norm::rms_norm(batch, rms1, x, pre.all(), r, cfg.rms_eps)?;
+            r
+        } else {
+            cur
+        };
+        moe::block_mtp(batch, cfg, &self.s.moe, &mtp_w.moe, cur, routed, upd, 1)?;
+        moe::add(batch, res, upd, cur, e)?;
+        norm::rms_norm(
+            batch,
+            rms1,
+            cur,
+            mtp_w.shared_head_norm.all(),
+            h_out,
+            cfg.rms_eps,
+        )?;
+        let logits = self.s.logits.f32s(0, draft_rows);
+        gemv_rows(batch, logits, &self.w.output, h_out, 1, draft_rows)?;
+        self.encode_argmax(batch, logits, self.s.argmax_idx.view(0, 4), draft_rows)
     }
 }

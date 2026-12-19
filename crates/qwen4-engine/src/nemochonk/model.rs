@@ -160,6 +160,38 @@ pub enum FfnW {
     Moe(Box<MoeW>),
 }
 
+/// The latent `MoE` half of the MTP (`nextn`) block: identical to [`MoeW`]
+/// except there are no hyper-connection read weights and `ffn_pre_exp_norm`
+/// is optional (`nemochonk.cpp:174,305`).
+#[derive(Debug)]
+pub struct MtpMoeW {
+    pub pre_exp_norm: Option<Tensor>,
+    pub gate: Tensor,
+    pub bias: Tensor,
+    pub latent_down: Tensor,
+    pub latent_up: Tensor,
+    pub routed_norm: Tensor,
+    pub up_exps: Tensor,
+    pub down_exps: Tensor,
+    pub up_sh: Tensor,
+    pub down_sh: Tensor,
+}
+
+/// The single-stream Multi-Token Prediction (`blk.{n_layer}.*` / `nextn.*`)
+/// block from an MTP sidecar or merged GGUF (`nemochonk.cpp:106-184,283-308`).
+#[derive(Debug)]
+pub struct MtpLayer {
+    pub enorm: Tensor,
+    pub hnorm: Tensor,
+    pub eh_proj: Tensor,
+    pub shared_head_norm: Tensor,
+    pub attn_norm: Tensor,
+    pub attn: AttnW,
+    pub ffn_norm: Tensor,
+    pub moe: MtpMoeW,
+    pub expert_width: usize,
+}
+
 /// One trunk block.
 #[derive(Debug)]
 pub struct Layer {
@@ -181,6 +213,7 @@ pub struct Model {
     output_norm: Tensor,
     head_read: Tensor,
     layers: Vec<Layer>,
+    mtp: Option<Box<MtpLayer>>,
     /// Bytes held by the lazy caches (`data` and `values` of every tensor).
     resident: AtomicU64,
 }
@@ -317,8 +350,16 @@ fn bind_gdn(g: &Gguf, il: usize, c: &Config) -> Result<GdnW> {
     })
 }
 
-fn bind_attn(g: &Gguf, il: usize, c: &Config) -> Result<AttnW> {
-    let t = |n: &str, dims: &[usize], k: Kind| bind(g, &format!("blk.{il}.{n}"), dims, k);
+fn bind_at(g: &Gguf, shard_base: usize, name: &str, dims: &[usize], kind: Kind) -> Result<Tensor> {
+    let mut t = bind(g, name, dims, kind)?;
+    t.shard += shard_base;
+    Ok(t)
+}
+
+fn bind_attn_at(g: &Gguf, shard_base: usize, il: usize, c: &Config) -> Result<AttnW> {
+    let t = |n: &str, dims: &[usize], k: Kind| {
+        bind_at(g, shard_base, &format!("blk.{il}.{n}"), dims, k)
+    };
     let (e, hd) = (c.n_embd, c.head_dim);
     let (ih, id) = (c.idx_heads, c.idx_dim);
     Ok(AttnW {
@@ -334,6 +375,71 @@ fn bind_attn(g: &Gguf, il: usize, c: &Config) -> Result<AttnW> {
         idx_q_b: t("indexer.attn_q_b.weight", &[e, id * ih], Kind::Dense)?,
         idx_proj: t("indexer.proj.weight", &[e, ih], Kind::Dense)?,
     })
+}
+
+fn bind_mtp_layer(
+    g: &Gguf,
+    shard_base: usize,
+    il: usize,
+    c: &Config,
+    width: usize,
+) -> Result<MtpLayer> {
+    let t = |n: &str, dims: &[usize], k: Kind| {
+        bind_at(g, shard_base, &format!("blk.{il}.{n}"), dims, k)
+    };
+    let (emb, lat, n_exp) = (c.n_embd, c.latent, c.n_expert);
+    let pre_exp_name = format!("blk.{il}.ffn_pre_exp_norm.weight");
+    let pre_exp_norm = g
+        .tensor(&pre_exp_name)
+        .is_some()
+        .then(|| bind_at(g, shard_base, &pre_exp_name, &[emb], Kind::Vector))
+        .transpose()?;
+    Ok(MtpLayer {
+        enorm: t("nextn.enorm.weight", &[emb], Kind::Vector)?,
+        hnorm: t("nextn.hnorm.weight", &[emb], Kind::Vector)?,
+        eh_proj: t("nextn.eh_proj.weight", &[2 * emb, emb], Kind::Dense)?,
+        shared_head_norm: t("nextn.shared_head_norm.weight", &[emb], Kind::Vector)?,
+        attn_norm: t("attn_norm.weight", &[emb], Kind::Vector)?,
+        attn: bind_attn_at(g, shard_base, il, c)?,
+        ffn_norm: t("ffn_norm.weight", &[emb], Kind::Vector)?,
+        moe: MtpMoeW {
+            pre_exp_norm,
+            gate: t("ffn_gate_inp.weight", &[emb, n_exp], Kind::Dense)?,
+            bias: t("exp_probs_b.bias", &[n_exp], Kind::Vector)?,
+            latent_down: t("ffn_latent_down.weight", &[emb, lat], Kind::Dense)?,
+            latent_up: t("ffn_latent_up.weight", &[lat, emb], Kind::Dense)?,
+            routed_norm: t("ffn_routed_norm.weight", &[lat], Kind::Vector)?,
+            up_exps: t("ffn_up_exps.weight", &[lat, width, n_exp], Kind::Expert)?,
+            down_exps: t("ffn_down_exps.weight", &[width, lat, n_exp], Kind::Expert)?,
+            up_sh: t("ffn_up_shexp.weight", &[emb, width], Kind::Dense)?,
+            down_sh: t("ffn_down_shexp.weight", &[width, emb], Kind::Dense)?,
+        },
+        expert_width: width,
+    })
+}
+
+fn check_mtp_compat(trunk: &Config, side: &Config) -> Result<()> {
+    let ok = trunk.n_layer == side.n_layer
+        && trunk.n_embd == side.n_embd
+        && trunk.n_vocab == side.n_vocab
+        && trunk.n_head == side.n_head
+        && trunk.head_dim == side.head_dim
+        && trunk.idx_heads == side.idx_heads
+        && trunk.idx_dim == side.idx_dim
+        && trunk.n_expert == side.n_expert
+        && trunk.n_expert_used == side.n_expert_used
+        && trunk.latent == side.latent;
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Format(
+            "nemochonk mtp sidecar dimensions do not match the trunk model".into(),
+        ))
+    }
+}
+
+fn bind_attn(g: &Gguf, il: usize, c: &Config) -> Result<AttnW> {
+    bind_attn_at(g, 0, il, c)
 }
 
 fn bind_moe(g: &Gguf, il: usize, c: &Config, width: usize) -> Result<MoeW> {
@@ -400,34 +506,80 @@ impl Model {
     /// type (naming the tensor), `Error::Unsupported` for a configuration
     /// `llama.cpp` refuses too.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_mtp(path, None)
+    }
+
+    /// Opens the checkpoint at `path` and optionally binds a Multi-Token
+    /// Prediction (`nextn`) companion GGUF at `mtp_path` when the main file
+    /// carries no in-file MTP block.
+    ///
+    /// # Errors
+    /// As [`Self::open`], plus MTP sidecar read or compatibility failures.
+    pub fn open_with_mtp(path: &Path, mtp_path: Option<&Path>) -> Result<Self> {
         let (g, shard_paths) = Gguf::open_all(path)?;
-        let files = shard_paths
+        let mut files = shard_paths
             .iter()
             .map(File::open)
             .collect::<std::io::Result<Vec<_>>>()?;
-        Self::bind_all(&g, files)
-    }
-
-    fn bind_all(g: &Gguf, files: Vec<File>) -> Result<Self> {
-        let cfg = Config::from_gguf(g)?;
+        let (cfg, in_file_mtp) = Config::from_gguf_with_nextn(&g)?;
         let layers = (0..cfg.n_layer)
-            .map(|il| bind_layer(g, il, &cfg))
+            .map(|il| bind_layer(&g, il, &cfg))
             .collect::<Result<Vec<_>>>()?;
+        let mtp = if let Some(width) = in_file_mtp
+            && g.tensor(&format!("blk.{}.nextn.eh_proj.weight", cfg.n_layer))
+                .is_some()
+        {
+            Some(Box::new(bind_mtp_layer(&g, 0, cfg.n_layer, &cfg, width)?))
+        } else if let Some(mp) = mtp_path {
+            let (mg, mshards) = Gguf::open_all(mp)?;
+            let (mcfg, Some(width)) = Config::from_gguf_with_nextn(&mg)? else {
+                return Err(Error::Format(
+                    "nemochonk mtp sidecar has no nextn_predict_layers = 1 head".into(),
+                ));
+            };
+            check_mtp_compat(&cfg, &mcfg)?;
+            let shard_base = files.len();
+            for sp in &mshards {
+                files.push(File::open(sp)?);
+            }
+            Some(Box::new(bind_mtp_layer(
+                &mg,
+                shard_base,
+                cfg.n_layer,
+                &cfg,
+                width,
+            )?))
+        } else {
+            None
+        };
         Ok(Self {
             token_embd: bind(
-                g,
+                &g,
                 "token_embd.weight",
                 &[cfg.n_embd, cfg.n_vocab],
                 Kind::Dense,
             )?,
-            output: bind(g, "output.weight", &[cfg.n_embd, cfg.n_vocab], Kind::Dense)?,
-            output_norm: bind(g, "output_norm.weight", &[cfg.n_embd], Kind::Vector)?,
-            head_read: bind(g, "hc_head_read.weight", &[cfg.n_stream], Kind::Vector)?,
+            output: bind(&g, "output.weight", &[cfg.n_embd, cfg.n_vocab], Kind::Dense)?,
+            output_norm: bind(&g, "output_norm.weight", &[cfg.n_embd], Kind::Vector)?,
+            head_read: bind(&g, "hc_head_read.weight", &[cfg.n_stream], Kind::Vector)?,
             layers,
+            mtp,
             files,
             cfg,
             resident: AtomicU64::new(0),
         })
+    }
+
+    /// The bound MTP (`nextn`) block, if loaded.
+    #[must_use]
+    pub fn mtp(&self) -> Option<&MtpLayer> {
+        self.mtp.as_deref()
+    }
+
+    /// Whether an MTP block is bound on this model.
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     #[must_use]
@@ -519,6 +671,43 @@ impl Model {
                     ]);
                 }
             }
+        }
+        if let Some(mtp) = &self.mtp {
+            let a = &mtp.attn;
+            let m = &mtp.moe;
+            out.extend([
+                &mtp.enorm,
+                &mtp.hnorm,
+                &mtp.eh_proj,
+                &mtp.shared_head_norm,
+                &mtp.attn_norm,
+                &a.wq,
+                &a.wk,
+                &a.wv,
+                &a.wo,
+                &a.idx_k,
+                &a.idx_k_norm,
+                &a.idx_k_norm_b,
+                &a.idx_q_norm,
+                &a.idx_q_norm_b,
+                &a.idx_q_b,
+                &a.idx_proj,
+                &mtp.ffn_norm,
+            ]);
+            if let Some(pre) = &m.pre_exp_norm {
+                out.push(pre);
+            }
+            out.extend([
+                &m.gate,
+                &m.bias,
+                &m.latent_down,
+                &m.latent_up,
+                &m.routed_norm,
+                &m.up_exps,
+                &m.down_exps,
+                &m.up_sh,
+                &m.down_sh,
+            ]);
         }
         out.extend([&self.output_norm, &self.head_read, &self.output]);
         out
@@ -668,6 +857,41 @@ impl Model {
 }
 
 /// Token `token`'s row of a `[cols, n_vocab]` table at `offset` in `file`,
+/// dequantised into `out[..cols]`, using caller-provided `raw` scratch of at
+/// least `ty.row_bytes(cols)` bytes.
+#[expect(clippy::too_many_arguments, reason = "internal embedding row reader")]
+fn embedding_row_into(
+    file: &File,
+    offset: u64,
+    ty: WType,
+    cols: usize,
+    n_vocab: u64,
+    token: u32,
+    raw: &mut [u8],
+    out: &mut [f32],
+) -> Result<()> {
+    let tok = u64::from(token);
+    if tok >= n_vocab {
+        return Err(Error::Format(format!(
+            "token {token} is outside the vocabulary"
+        )));
+    }
+    let rb = ty.row_bytes(cols);
+    let buf = &mut raw[..rb];
+    pread_exact(file, buf, offset + tok * rb as u64)?;
+    let dst = &mut out[..cols];
+    match ty {
+        // `bind` with `Kind::Dense` admits only these four types (the
+        // shipped file's table is Q8_0), so MXFP4 cannot reach here.
+        WType::Q8_0 => q8_0::dequant_row(buf, dst),
+        WType::F16 => f16::dequant_row(buf, dst),
+        WType::Bf16 => bf16::dequant_row(buf, dst),
+        _ => qf32::dequant_row(buf, dst),
+    }
+    Ok(())
+}
+
+/// Token `token`'s row of a `[cols, n_vocab]` table at `offset` in `file`,
 /// dequantised into `out[..cols]`.
 fn embedding_row(
     file: &File,
@@ -678,25 +902,8 @@ fn embedding_row(
     token: u32,
     out: &mut [f32],
 ) -> Result<()> {
-    let tok = u64::from(token);
-    if tok >= n_vocab {
-        return Err(Error::Format(format!(
-            "token {token} is outside the vocabulary"
-        )));
-    }
-    let rb = ty.row_bytes(cols);
-    let mut buf = vec![0u8; rb];
-    pread_exact(file, &mut buf, offset + tok * rb as u64)?;
-    let dst = &mut out[..cols];
-    match ty {
-        // `bind` with `Kind::Dense` admits only these four types (the
-        // shipped file's table is Q8_0), so MXFP4 cannot reach here.
-        WType::Q8_0 => q8_0::dequant_row(&buf, dst),
-        WType::F16 => f16::dequant_row(&buf, dst),
-        WType::Bf16 => bf16::dequant_row(&buf, dst),
-        _ => qf32::dequant_row(&buf, dst),
-    }
-    Ok(())
+    let mut raw = vec![0u8; ty.row_bytes(cols)];
+    embedding_row_into(file, offset, ty, cols, n_vocab, token, &mut raw, out)
 }
 
 /// `token_embd` read one row per token from its own file handle
@@ -718,6 +925,12 @@ impl EmbdRows {
         self.cols
     }
 
+    /// Encoded byte length of one row, for [`Self::row_with_scratch`].
+    #[must_use]
+    pub fn row_bytes(&self) -> usize {
+        self.ty.row_bytes(self.cols)
+    }
+
     /// Token `token`'s embedding into `out[..cols]`, as [`Model::embedding`].
     ///
     /// # Errors
@@ -731,6 +944,24 @@ impl EmbdRows {
             self.cols,
             self.n_vocab,
             token,
+            out,
+        )
+    }
+
+    /// Like [`Self::row`], reusing a caller-supplied `raw` scratch buffer of
+    /// at least [`Self::row_bytes`] bytes to avoid per-token heap allocation.
+    ///
+    /// # Errors
+    /// As [`Self::row`].
+    pub fn row_with_scratch(&self, token: u32, raw: &mut [u8], out: &mut [f32]) -> Result<()> {
+        embedding_row_into(
+            &self.file,
+            self.offset,
+            self.ty,
+            self.cols,
+            self.n_vocab,
+            token,
+            raw,
             out,
         )
     }
@@ -791,6 +1022,7 @@ mod tests {
             output_norm: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
             head_read: bind(&g, "e", &[32, 3, 2], Kind::Expert).expect("bind"),
             layers: Vec::new(),
+            mtp: None,
             resident: AtomicU64::new(0),
         };
         let e1 = model.expert(&t, 1).expect("expert 1");

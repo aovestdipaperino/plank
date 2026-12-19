@@ -1762,18 +1762,9 @@ fn route_native_with(
         #[cfg(not(feature = "inkling"))]
         plank::gguf::ModelFamily::Inkling => Some(Err(INKLING_NOT_BUILT.to_string())),
         // NemoChonk runs on Metal on macOS (the CPU under `--cpu`, off macOS
-        // or on a paravirtual GPU) and has no companion: the selection's
-        // `mtp` is dropped so the generic opener never fetches one.
+        // or on a paravirtual GPU) with an optional MTP speculative companion.
         #[cfg(feature = "nemochonk")]
-        plank::gguf::ModelFamily::NemoChonk => {
-            let sel = plank::engines::Selection {
-                mtp: None,
-                ..sel.clone()
-            };
-            Some(make_native_engine::<plank::nemochonkengine::NemoFamily>(
-                cfg, &sel, model,
-            ))
-        }
+        plank::gguf::ModelFamily::NemoChonk => Some(make_nemochonk_engine(cfg, sel, model)),
         #[cfg(not(feature = "nemochonk"))]
         plank::gguf::ModelFamily::NemoChonk => Some(Err(NEMOCHONK_NOT_BUILT.to_string())),
         #[cfg(feature = "qwen4")]
@@ -1782,6 +1773,76 @@ fn route_native_with(
         plank::gguf::ModelFamily::Qwen => Some(Err(QWEN4_NOT_BUILT.to_string())),
         _ => None,
     }
+}
+
+/// Loads a `NemoChonk` model on [`plank::nemochonkengine::NemoEngine`],
+/// resolving an optional MTP sidecar from the catalog, `PLANK_NEMOCHONK_MTP_PATH`,
+/// or a sibling `mtp-<file_name>` file alongside `model`.
+///
+/// # Errors
+/// As [`make_native_engine`].
+#[cfg(feature = "nemochonk")]
+fn make_nemochonk_engine(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: std::path::PathBuf,
+) -> Result<LocalEngine, String> {
+    plank::download::check_manifest_at_startup(sel);
+    plank::downloader::spawn_watcher();
+    plank::download::ensure_model(sel)?;
+    if cfg.generation.mtp
+        && let Some(ref mtp_path) = sel.mtp
+        && let Err(e) = plank::download::ensure_role(sel, "mtp", mtp_path)
+    {
+        eprintln!("plank: mtp companion unavailable ({e}); continuing without MTP");
+    }
+    let mtp_path: Option<std::path::PathBuf> = if cfg.generation.mtp {
+        sel.mtp
+            .as_ref()
+            .filter(|p| p.exists())
+            .cloned()
+            .or_else(|| {
+                std::env::var_os("PLANK_NEMOCHONK_MTP_PATH")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists())
+            })
+            .or_else(|| {
+                let fname = model.file_name()?.to_str()?;
+                let candidate = model.with_file_name(format!("mtp-{fname}"));
+                candidate.exists().then_some(candidate)
+            })
+    } else {
+        None
+    };
+    eprintln!("plank: loading model {}...", model.display());
+    let ctx = if cfg.ctx_size_explicit {
+        cfg.generation.ctx_size
+    } else {
+        0
+    };
+    let backend = cfg.backend;
+    let engine = plank::nemochonkengine::open_with_mtp(&model, mtp_path.as_deref(), ctx, backend)
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "plank: model ready: {} ({})",
+        engine.model_name(),
+        engine.device_name()
+    );
+    if ctx == 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let kv_gb = engine.kv_bytes_at_ctx() as f64 / f64::from(1u32 << 30);
+        eprintln!(
+            "plank: context {} tokens ({kv_gb:.1} GB of KV, sized to this machine's RAM up to the model's window; -c to change)",
+            engine.ctx_size()
+        );
+    }
+    let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
+        plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
+        plank::nemochonkengine::open_with_mtp(&model, mtp_path.as_deref(), ctx, backend)
+            .map(|e| Box::new(e) as Box<dyn Engine>)
+            .map_err(|e| e.to_string())
+    });
+    Ok((Box::new(engine), Some(reopen)))
 }
 
 /// Loads a Qwen4 model on [`plank::qwen4engine::Qwen4Engine`], wiring
