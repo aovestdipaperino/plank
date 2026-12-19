@@ -61,7 +61,9 @@ fn print_layer_sums(m: &qwen4_engine::nemochonk::model::Model, pool: &Pool) {
 }
 
 #[test]
+#[ignore = "long: run with --release -- --ignored --nocapture"]
 fn next_token_distribution_matches_llama_cpp() {
+    // cargo test -p qwen4-engine --release --test nemochonk_logits_parity -- --ignored --nocapture
     let Some(path) = nemochonk_common::gguf() else {
         return;
     };
@@ -94,7 +96,7 @@ fn next_token_distribution_matches_llama_cpp() {
             let want = pair[1].as_f64().expect("logprob");
             let got = f64::from(logits[id]) - lse;
             worst = worst.max((got - want).abs());
-            if (got - want).abs() >= 0.15 {
+            if got.is_nan() || (got - want).abs() >= 0.15 {
                 failures.push(format!(
                     "{} tokens: token {id}: logprob {got} vs llama.cpp {want}",
                     tokens.len()
@@ -112,7 +114,9 @@ fn next_token_distribution_matches_llama_cpp() {
         }
     }
     if !failures.is_empty() {
+        let report = failures.join("\n");
+        eprintln!("{report}");
         print_layer_sums(&m, &pool);
-        panic!("{}", failures.join("\n"));
+        panic!("{report}");
     }
 }

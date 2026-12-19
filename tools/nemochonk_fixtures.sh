@@ -47,7 +47,7 @@ start_server() {
     "$LLAMA/build/bin/llama-server" -m "$GGUF" --port $PORT -c 4096 --no-webui "$@" >"${SERVER_LOG:-/dev/null}" 2>&1 &
     pid=$!
     tmp=$(mktemp)
-    trap 'kill "$pid" 2>/dev/null || true; rm -f "$tmp"' EXIT
+    trap 'kill "${pid:-}" 2>/dev/null || true; rm -f "$tmp"' EXIT
     local up=0
     for _ in $(seq 1 150); do
         if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then up=1; break; fi
@@ -58,8 +58,9 @@ start_server() {
 }
 
 stop_server() {
-    kill "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
+    kill "${pid:-}" 2>/dev/null || true
+    wait "${pid:-}" 2>/dev/null || true
+    pid=""
 }
 
 chat() {
