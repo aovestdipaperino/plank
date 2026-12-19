@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Enzo Lombardi
 // SPDX-License-Identifier: MIT
 
-//! The Qwen4 tokenizer: byte-level BPE behind the `qwen35` pre-tokenizer, plus
-//! special-token handling and chat framing (`qwen_chat`).
+//! The tokenizer for both vocabulary families: byte-level BPE behind the
+//! `qwen35` pre-tokenizer (Qwen4) or the `tekken-num3` one (`NemoChonk`), plus
+//! special-token handling. Chat framing here (`qwen_chat`) is Qwen4 only;
+//! `NemoChonk` renders its chat in `crate::nemochonk::chat`.
 
 pub mod bpe;
 pub mod pretok_qwen;
@@ -72,13 +74,23 @@ impl Vocab {
     ///
     /// # Errors
     /// [`Error::Format`] if the token or merge table is missing,
-    /// [`Error::Unsupported`] for non-`qwen4exp` architectures,
-    /// [`Error::MissingToken`] if a required chat marker is absent.
+    /// [`Error::Unsupported`] for an architecture other than `qwen4exp` or
+    /// `nemochonk`, or a `NemoChonk` file whose `tokenizer.ggml.pre` is not
+    /// `tekken-num3`, [`Error::MissingToken`] if a required chat marker is
+    /// absent.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.str("general.architecture").unwrap_or("<missing>");
         let family = if arch == crate::qwen4::ARCH {
             Family::Qwen4
         } else if arch == crate::nemochonk::ARCH {
+            // `pretok_tekken` implements this one pre-tokenizer; another
+            // would split text differently without failing.
+            let pre = g.str("tokenizer.ggml.pre").unwrap_or("<missing>");
+            if pre != "tekken-num3" {
+                return Err(Error::Unsupported(format!(
+                    "nemochonk tokenizer.ggml.pre {pre} (only tekken-num3)"
+                )));
+            }
             Family::NemoChonk
         } else {
             return Err(Error::Unsupported(format!(
@@ -435,15 +447,36 @@ impl Think {
 }
 
 impl Vocab {
+    /// Qwen4-only chat framing must not run on another family.
+    fn debug_assert_qwen(&self, what: &str) {
+        debug_assert!(
+            self.family == Family::Qwen4,
+            "{what} is Qwen4 chat framing; NemoChonk renders with nemochonk::chat"
+        );
+    }
+
     /// `ds4_chat_begin`: no-op for Qwen4, which has no BOS token.
-    pub fn chat_begin(&self, _out: &mut Vec<i32>) {}
+    ///
+    /// # Panics
+    /// In a debug build, on a `NemoChonk` vocabulary: this is Qwen4 framing
+    /// (`<|im_start|>`, `<|im_end|>`, which are `-1` there); render a
+    /// `NemoChonk` chat with `crate::nemochonk::chat`.
+    pub fn chat_begin(&self, _out: &mut Vec<i32>) {
+        self.debug_assert_qwen("chat_begin");
+    }
 
     /// `ds4_chat_append_think_prefix` (`chat_push_think_prefix`): in
     /// [`ChatFormat::C`], only `Max` renders [`MAX_EFFORT_PREFIX`]. With
     /// [`ChatFormat::Template`], Qwen4 renders the template's effort-only
     /// system turn here instead, for every mode, so a chat built in that
     /// format must call this right after [`Vocab::chat_begin`].
+    ///
+    /// # Panics
+    /// In a debug build, on a `NemoChonk` vocabulary: this is Qwen4 framing
+    /// (`<|im_start|>`, `<|im_end|>`, which are `-1` there); render a
+    /// `NemoChonk` chat with `crate::nemochonk::chat`.
     pub fn append_think_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        self.debug_assert_qwen("append_think_prefix");
         if self.qwen_template() {
             self.template_effort_turn(out, think);
             return;
@@ -455,7 +488,13 @@ impl Vocab {
 
     /// `ds4_chat_append_message` (see [`qwen_chat`]). Role and content stop at
     /// the first NUL.
+    ///
+    /// # Panics
+    /// In a debug build, on a `NemoChonk` vocabulary: this is Qwen4 framing
+    /// (`<|im_start|>`, `<|im_end|>`, which are `-1` there); render a
+    /// `NemoChonk` chat with `crate::nemochonk::chat`.
     pub fn append_message(&self, out: &mut Vec<i32>, role: &str, content: &str) {
+        self.debug_assert_qwen("append_message");
         let content = cstr(content.as_bytes());
         let role = cstr(role.as_bytes());
         if self.qwen_template() {
@@ -486,7 +525,13 @@ impl Vocab {
     }
 
     /// `ds4_chat_append_assistant_prefix` (see [`qwen_chat`]).
+    ///
+    /// # Panics
+    /// In a debug build, on a `NemoChonk` vocabulary: this is Qwen4 framing
+    /// (`<|im_start|>`, `<|im_end|>`, which are `-1` there); render a
+    /// `NemoChonk` chat with `crate::nemochonk::chat`.
     pub fn append_assistant_prefix(&self, out: &mut Vec<i32>, think: Think) {
+        self.debug_assert_qwen("append_assistant_prefix");
         if self.qwen_template() {
             self.template_assistant_prefix(out, think);
         } else {
@@ -519,9 +564,15 @@ impl Vocab {
     /// `encode_chat_prompt` (see [`qwen_chat`]).
     ///
     /// # Errors
-    /// Never fails for a `Vocab` built by [`Vocab::from_parts`]; kept as
-    /// `Result` to mirror the C signature.
+    /// [`Error::Unsupported`] on a `NemoChonk` vocabulary, whose chat is
+    /// rendered by `crate::nemochonk::chat`; never fails on Qwen4.
     pub fn encode_chat_prompt(&self, system: &str, prompt: &str, think: Think) -> Result<Vec<i32>> {
+        if self.family != Family::Qwen4 {
+            return Err(Error::Unsupported(
+                "encode_chat_prompt is Qwen4 chat framing; NemoChonk renders with nemochonk::chat"
+                    .into(),
+            ));
+        }
         if self.qwen_template() {
             Ok(self.template_encode_chat_prompt(system.as_bytes(), prompt.as_bytes(), think))
         } else {
@@ -663,6 +714,57 @@ mod tests {
         let v = Vocab::from_gguf(&g).unwrap();
         assert_eq!(v.family(), Family::Qwen4);
         assert_eq!(v.eos(), 1);
+    }
+
+    /// A `NemoChonk` header with the given `tokenizer.ggml.pre` (none when
+    /// `None`) and the minimal control-token table.
+    fn nemochonk_gguf(pre: Option<&str>) -> Vec<u8> {
+        let mut toks = vec!["<s>", "</s>"];
+        toks.extend(NEMOCHONK_CONTROL);
+        toks.push("a");
+        let mut b = Builder::new().kv_string("general.architecture", crate::nemochonk::ARCH);
+        if let Some(pre) = pre {
+            b = b.kv_string("tokenizer.ggml.pre", pre);
+        }
+        b.kv_strings("tokenizer.ggml.tokens", &toks)
+            .kv_strings("tokenizer.ggml.merges", &[])
+            .build()
+    }
+
+    #[test]
+    fn from_gguf_reads_a_nemochonk_vocab_only_with_tekken_num3() {
+        let bytes = nemochonk_gguf(Some("tekken-num3"));
+        let v = Vocab::from_gguf(&Gguf::parse(&bytes[..]).unwrap()).unwrap();
+        assert_eq!(v.family(), Family::NemoChonk);
+        assert_eq!((v.bos, v.eos), (0, 1));
+        for pre in [Some("tekken"), None] {
+            let bytes = nemochonk_gguf(pre);
+            let err = Vocab::from_gguf(&Gguf::parse(&bytes[..]).unwrap()).unwrap_err();
+            let want = pre.unwrap_or("<missing>");
+            assert!(
+                matches!(&err, crate::Error::Unsupported(m) if m.contains(want)),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_chat_framing_is_refused_on_nemochonk() {
+        let bytes = nemochonk_gguf(Some("tekken-num3"));
+        let v = Vocab::from_gguf(&Gguf::parse(&bytes[..]).unwrap()).unwrap();
+        assert!(matches!(
+            v.encode_chat_prompt("", "hi", Think::None),
+            Err(crate::Error::Unsupported(_))
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Qwen4 chat framing")]
+    fn qwen_append_message_panics_on_nemochonk_in_debug() {
+        let bytes = nemochonk_gguf(Some("tekken-num3"));
+        let v = Vocab::from_gguf(&Gguf::parse(&bytes[..]).unwrap()).unwrap();
+        v.append_message(&mut Vec::new(), "user", "hi");
     }
 
     #[test]
