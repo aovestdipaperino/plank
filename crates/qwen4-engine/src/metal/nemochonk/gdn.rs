@@ -162,7 +162,9 @@ fn check_cfg(cfg: &Config) -> Result<()> {
     }
 }
 
-/// Every view large enough for `t` tokens, and `out` clear of the rest.
+/// Every view large enough for `t` tokens, the float4-read views 16-byte
+/// aligned, `out` clear of the rest, and the views written in place clear of
+/// each other.
 fn check_views(
     cfg: &Config,
     w: &MixW<'_>,
@@ -186,6 +188,15 @@ fn check_views(
     need(&proj.alpha, t * heads, "alpha")?;
     need(&proj.gate, t * heads * dv, "gate")?;
     need(&out, t * heads * dv, "out")?;
+    // The float4 loads of the prep and scan kernels.
+    for (name, v) in [("qkv", proj.qkv), ("state", st.s), ("conv state", st.conv)] {
+        if v.off % 16 != 0 {
+            return Err(Error::Format(format!(
+                "nemo gdn {name}: byte offset {} is not 16-byte aligned",
+                v.off
+            )));
+        }
+    }
     for (name, v) in [
         ("qkv", proj.qkv),
         ("beta", proj.beta),
@@ -198,6 +209,21 @@ fn check_views(
             return Err(Error::Format(format!("nemo gdn: out overlaps {name}")));
         }
     }
+    // The views written in place must not share a byte either.
+    let written = [
+        ("qkv", proj.qkv),
+        ("conv state", st.conv),
+        ("beta", proj.beta),
+        ("alpha", proj.alpha),
+        ("state", st.s),
+    ];
+    for (i, (a, va)) in written.iter().enumerate() {
+        for (b, vb) in &written[i + 1..] {
+            if va.overlaps(vb) {
+                return Err(Error::Format(format!("nemo gdn: {a} overlaps {b}")));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -208,11 +234,13 @@ fn check_views(
 /// `t` calls of one token.
 ///
 /// `qkv`, `beta` and `alpha` are overwritten (see [`Proj`]); `out` must not
-/// overlap any input or the state.
+/// overlap any input or the state, the views written in place (`qkv`, the
+/// conv state, `beta`, `alpha`, the state) must not overlap each other, and
+/// `qkv` and both state views must start 16-byte aligned.
 ///
 /// # Errors
-/// A shape the kernels do not support, a view too small, overlapping
-/// views, or a failed dispatch. Nothing is dispatched for `t == 0`.
+/// A shape the kernels do not support, a view too small or misaligned,
+/// overlapping views, or a failed dispatch. Nothing is dispatched for `t == 0`.
 pub fn mix(
     batch: &mut Batch<'_>,
     cfg: &Config,

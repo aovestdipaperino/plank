@@ -348,3 +348,30 @@ kernel void kernel_nemo_gdn_out(
     const float inv = 1.0f / sqrt(simd_sum(ss) / (float)DV + args.eps);
     for (uint i = tiisg; i < DV; i += 32) o[base + i] = o[base + i] * inv * norm[h * DV + i];
 }
+
+/* --- attention ---------------------------------------------------------- */
+
+struct nemo_kv_store_args {
+    uint32_t n_tokens;
+    uint32_t dim;          /* row width: head_dim (one KV head) */
+    uint32_t pos0;         /* first cache row written */
+    uint32_t pad0;
+};
+
+/* Appends t rows of K and V to the f16 caches: k_cache[pos0 + tok][d] =
+ * (half)k[tok][d], the same for v. One thread per element; the conversion
+ * rounds to nearest even, as `quant::f16::from_f32`. */
+[[host_name("kernel_nemo_kv_store")]]
+kernel void kernel_nemo_kv_store(
+        constant nemo_kv_store_args &args,
+        device const float *k,        /* [T][dim] */
+        device const float *v,        /* [T][dim] */
+        device half        *k_cache,  /* [cap][dim] */
+        device half        *v_cache,  /* [cap][dim] */
+        uint i [[thread_position_in_grid]]) {
+    const uint n = args.n_tokens * args.dim;
+    if (i >= n) return;
+    const uint64_t at = (uint64_t)args.pos0 * args.dim + i;
+    k_cache[at] = (half)k[i];
+    v_cache[at] = (half)v[i];
+}

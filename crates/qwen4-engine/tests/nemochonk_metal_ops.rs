@@ -710,33 +710,639 @@ fn nemo_gdn_seven_tokens_match_the_cpu_token_by_token() {
 fn nemo_gdn_refuses_bad_shapes_and_overlap() {
     let Some(ctx) = ctx() else { return };
     let cfg = gdn_cfg(2, 0.0);
-    let (h, dv, c) = (cfg.gdn_heads, cfg.gdn_dv, cfg.gdn_channels());
+    let (heads, dv, chans) = (cfg.gdn_heads, cfg.gdn_dv, cfg.gdn_channels());
     let big = ctx.buffer(1 << 20).unwrap();
     let v = |first: usize, n: usize| big.all().f32s(first, n);
     let w = mgdn::MixW {
-        conv: v(0, c * 4),
-        a: v(0, h),
-        dt_b: v(0, h),
-        norm: v(0, h * dv),
+        conv: v(0, chans * 4),
+        a: v(0, heads),
+        dt_b: v(0, heads),
+        norm: v(0, heads * dv),
     };
     let st = mgdn::State {
-        s: v(20_000, h * dv * 128),
-        conv: v(40_000, 3 * c),
+        s: v(20_000, heads * dv * 128),
+        conv: v(40_000, 3 * chans),
     };
     let proj = mgdn::Proj {
-        qkv: v(60_000, c),
-        beta: v(70_000, 3 * h),
-        alpha: v(70_100, h),
-        gate: v(70_200, h * dv),
+        qkv: v(60_000, chans),
+        beta: v(70_000, 3 * heads),
+        alpha: v(70_100, heads),
+        gate: v(70_200, heads * dv),
     };
     let mut batch = ctx.batch().unwrap();
     // out on top of qkv.
-    assert!(mgdn::mix(&mut batch, &cfg, &w, &st, &proj, v(60_000, h * dv), 1).is_err());
+    assert!(mgdn::mix(&mut batch, &cfg, &w, &st, &proj, v(60_000, heads * dv), 1).is_err());
     // dk other than 128.
     let mut bad = cfg.clone();
     bad.gdn_dk = 64;
-    assert!(mgdn::mix(&mut batch, &bad, &w, &st, &proj, v(80_000, h * dv), 1).is_err());
+    assert!(mgdn::mix(&mut batch, &bad, &w, &st, &proj, v(80_000, heads * dv), 1).is_err());
     // A qkv view too short for two tokens.
-    assert!(mgdn::mix(&mut batch, &cfg, &w, &st, &proj, v(80_000, 2 * h * dv), 2).is_err());
+    assert!(
+        mgdn::mix(
+            &mut batch,
+            &cfg,
+            &w,
+            &st,
+            &proj,
+            v(80_000, 2 * heads * dv),
+            2
+        )
+        .is_err()
+    );
+    batch.finish().unwrap();
+}
+
+/// The checks a view alone fails: `qkv` short with everything else sized,
+/// `qkv` or the state off the 16-byte grid, and two views written in place
+/// sharing bytes. Each refusal names its view.
+#[test]
+fn nemo_gdn_refuses_a_short_misaligned_or_shared_view() {
+    let Some(ctx) = ctx() else { return };
+    let cfg = gdn_cfg(2, 0.0);
+    let (heads, dv, chans) = (cfg.gdn_heads, cfg.gdn_dv, cfg.gdn_channels());
+    let big = ctx.buffer(1 << 20).unwrap();
+    let v = |first: usize, n: usize| big.all().f32s(first, n);
+    let w = mgdn::MixW {
+        conv: v(0, chans * 4),
+        a: v(0, heads),
+        dt_b: v(0, heads),
+        norm: v(0, heads * dv),
+    };
+    let st = mgdn::State {
+        s: v(20_000, heads * dv * 128),
+        conv: v(40_000, 3 * chans),
+    };
+    let proj = mgdn::Proj {
+        qkv: v(60_000, chans),
+        beta: v(70_000, 3 * heads),
+        alpha: v(70_100, heads),
+        gate: v(70_200, heads * dv),
+    };
+    let mut batch = ctx.batch().unwrap();
+    // Only qkv short: every other view holds two tokens.
+    let two = mgdn::Proj {
+        qkv: v(60_000, chans),
+        beta: v(70_000, 2 * 3 * heads),
+        alpha: v(70_100, 2 * heads),
+        gate: v(70_200, 2 * heads * dv),
+    };
+    let refused = |r: qwen4_engine::Result<()>, what: &str| match r {
+        Err(Error::Format(m)) => assert!(m.contains(what), "{m}"),
+        other => panic!("expected a {what} refusal, got {other:?}"),
+    };
+    refused(
+        mgdn::mix(
+            &mut batch,
+            &cfg,
+            &w,
+            &st,
+            &two,
+            v(80_000, 2 * heads * dv),
+            2,
+        ),
+        "qkv",
+    );
+    // A qkv view off the 16-byte grid.
+    let skew = mgdn::Proj {
+        qkv: v(60_001, chans),
+        ..proj
+    };
+    refused(
+        mgdn::mix(&mut batch, &cfg, &w, &st, &skew, v(80_000, heads * dv), 1),
+        "aligned",
+    );
+    // A state view off the grid.
+    let st_skew = mgdn::State {
+        s: v(20_002, heads * dv * 128),
+        ..st
+    };
+    refused(
+        mgdn::mix(
+            &mut batch,
+            &cfg,
+            &w,
+            &st_skew,
+            &proj,
+            v(80_000, heads * dv),
+            1,
+        ),
+        "aligned",
+    );
+    // Two views written in place on top of each other.
+    let clash = mgdn::Proj {
+        alpha: v(70_000, heads),
+        ..proj
+    };
+    refused(
+        mgdn::mix(&mut batch, &cfg, &w, &st, &clash, v(80_000, heads * dv), 1),
+        "beta overlaps alpha",
+    );
+    let clash = mgdn::State {
+        conv: v(60_000, 3 * chans),
+        ..st
+    };
+    refused(
+        mgdn::mix(
+            &mut batch,
+            &cfg,
+            &w,
+            &clash,
+            &proj,
+            v(80_000, heads * dv),
+            1,
+        ),
+        "qkv overlaps conv state",
+    );
+    batch.finish().unwrap();
+}
+
+// --- attention ---------------------------------------------------------------
+
+/// The real model's attention shape (16 query heads of 256 over one KV head)
+/// with `n_head` heads.
+fn attn_cfg(n_head: usize) -> Config {
+    Config {
+        n_head,
+        head_dim: 256,
+        mixers: vec![Mixer::Attn],
+        ..gdn_cfg(1, 0.0)
+    }
+}
+
+/// A non-contiguous, unsorted selection for the token at position `p`: a
+/// pseudo-random subset of `0..p` (at most `max - 1` of them), then `p`, in
+/// reverse order.
+fn sel_for(p: usize, max: usize) -> Vec<usize> {
+    let mut s: Vec<usize> = (0..p)
+        .filter(|i| (i * 7 + p * 3) % 5 < 2)
+        .take(max - 1)
+        .collect();
+    s.push(p);
+    s.reverse();
+    s
+}
+
+/// One attention parity case: `pos` tokens through one causal call (the
+/// prefill), then `tail` tokens at `pos..` attending every position (`sel`
+/// `None`) or a [`sel_for`] selection of at most `sel.0` positions in rows of
+/// stride `sel.1`.
+#[derive(Debug, Clone, Copy)]
+struct AttnCase {
+    seed: u64,
+    n_head: usize,
+    pos: usize,
+    tail: usize,
+    sel: Option<(usize, usize)>,
+}
+
+/// The tail's selections, and their rows (stride `case.sel.1`, garbage, a
+/// valid but wrong position, past each count) and counts as the kernels
+/// read them.
+fn attn_sels(case: AttnCase) -> (Vec<Vec<usize>>, Vec<i32>, Vec<i32>) {
+    let sels: Vec<Vec<usize>> = (case.pos..case.pos + case.tail)
+        .map(|p| case.sel.map_or_else(Vec::new, |(max, _)| sel_for(p, max)))
+        .collect();
+    let stride = case.sel.map_or(1, |s| s.1);
+    let mut rows = vec![0i32; case.tail * stride];
+    let mut counts = vec![0i32; case.tail];
+    for (i, s) in sels.iter().enumerate() {
+        assert!(s.len() <= stride);
+        for (j, slot) in rows[i * stride..(i + 1) * stride].iter_mut().enumerate() {
+            *slot = i32::try_from(*s.get(j).unwrap_or(&0)).unwrap();
+        }
+        counts[i] = i32::try_from(s.len()).unwrap();
+    }
+    (sels, rows, counts)
+}
+
+/// The CPU over `k`/`v` for every token of `case`: causal for the prefill
+/// rows, the case's selection (or every position) for the tail.
+fn attn_cpu(case: AttnCase, sels: &[Vec<usize>], q: &[f32], k: &[f32], v: &[f32]) -> Vec<f32> {
+    use qwen4_engine::nemochonk::attn as cattn;
+    let (heads, hd) = (case.n_head, 256);
+    let qd = heads * hd;
+    let mut want = Vec::with_capacity((case.pos + case.tail) * qd);
+    for p in 0..case.pos + case.tail {
+        let qp = &q[p * qd..(p + 1) * qd];
+        let (kp, vp) = (&k[..(p + 1) * hd], &v[..(p + 1) * hd]);
+        want.extend(match p.checked_sub(case.pos) {
+            Some(i) if case.sel.is_some() => cattn::attend_kept(qp, kp, vp, heads, hd, &sels[i]),
+            _ => cattn::attend(qp, kp, vp, heads, hd),
+        });
+    }
+    want
+}
+
+/// `got` against the CPU, the prefill rows at `tol(pos)` and the tail at
+/// `tol(tail)` of the scale.
+fn attn_compare(
+    what: &str,
+    case: AttnCase,
+    got: &[f32],
+    want: &[f32],
+    tol: impl Fn(usize) -> f32,
+) -> Result<(), String> {
+    let split = case.pos * case.n_head * 256;
+    if case.pos > 0 {
+        close_tol(
+            &format!("{what} prefill"),
+            &got[..split],
+            &want[..split],
+            tol(case.pos),
+        )?;
+    }
+    close_tol(
+        &format!("{what} tail"),
+        &got[split..],
+        &want[split..],
+        tol(case.tail),
+    )
+}
+
+/// Runs `case` on `ctx`; `Err` describes the first miss. The cache must
+/// hold the f16 rounding of K/V bit for bit; the output is checked against
+/// the f32 CPU at 2e-3 of the scale (the f16 K/V's rounding), and against
+/// the CPU over the f16-rounded K/V, which isolates the kernels, at 1e-4
+/// for the decode tile (f32 queries and weights) and 2e-3 for `attn_mm`
+/// (more than 8 tokens in one call), which rounds queries and softmax
+/// weights to half.
+fn attn_case(ctx: &Context, case: AttnCase) -> Result<(), String> {
+    use qwen4_engine::metal::nemochonk::attn as mattn;
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    use qwen4_engine::quant::f16;
+
+    let cfg = attn_cfg(case.n_head);
+    let hd = cfg.head_dim;
+    let qd = cfg.n_head * hd;
+    let total = case.pos + case.tail;
+    let q = rand_vec(case.seed, total * qd, -4.0, 4.0);
+    let k = rand_vec(case.seed + 1, total * hd, -2.0, 2.0);
+    let v = rand_vec(case.seed + 2, total * hd, -1.0, 1.0);
+
+    let cache = AttnCache::new(ctx, total + 3, hd, cfg.idx_dim).unwrap();
+    let scratch = mattn::Scratch::new(ctx, &cfg, 512).unwrap();
+    let qb = ctx.buffer_f32(&q).unwrap();
+    let kb = ctx.buffer_f32(&k).unwrap();
+    let vb = ctx.buffer_f32(&v).unwrap();
+    let ob = ctx.buffer(total * qd * 4).unwrap();
+    ob.write_f32(0, &vec![f32::NAN; total * qd]);
+    let (sels, rows, counts) = attn_sels(case);
+    let sel_b = ctx.buffer(rows.len() * 4).unwrap();
+    sel_b.write_i32(0, &rows);
+    let n_b = ctx.buffer(counts.len() * 4).unwrap();
+    n_b.write_i32(0, &counts);
+    let sel = mattn::Sel {
+        tokens: sel_b.all(),
+        n: n_b.all(),
+        stride: case.sel.map_or(1, |s| s.1),
+    };
+
+    let mut batch = ctx.batch().unwrap();
+    for (p0, t, s) in [
+        (0, case.pos, None),
+        (case.pos, case.tail, case.sel.map(|_| &sel)),
+    ] {
+        if t == 0 {
+            continue;
+        }
+        mattn::step(
+            &mut batch,
+            &cfg,
+            &scratch,
+            &cache,
+            qb.f32s(p0 * qd, t * qd),
+            kb.f32s(p0 * hd, t * hd),
+            vb.f32s(p0 * hd, t * hd),
+            s,
+            ob.f32s(p0 * qd, t * qd),
+            p0,
+            t,
+        )
+        .map_err(|e| format!("step at {p0}: {e}"))?;
+    }
+    batch.finish().map_err(|e| e.to_string())?;
+
+    for (name, buf, src) in [("k", &cache.k, &k), ("v", &cache.v, &v)] {
+        let raw = buf.read_bytes(0, total * hd * 2);
+        let bad = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(src.iter())
+            .position(|(c, x)| u16::from_le_bytes(*c) != f16::from_f32(*x));
+        if let Some(i) = bad {
+            return Err(format!("{name} cache row {} col {}", i / hd, i % hd));
+        }
+    }
+
+    let got = ob.read_f32(0, total * qd);
+    let what = format!("{case:?}");
+    let want = attn_cpu(case, &sels, &q, &k, &v);
+    attn_compare(&what, case, &got, &want, |_| 2e-3)?;
+    let round = |x: &[f32]| x.iter().map(|y| f16::round_trip(*y)).collect::<Vec<_>>();
+    let want = attn_cpu(case, &sels, &q, &round(&k), &round(&v));
+    attn_compare(&format!("{what}, f16 K/V"), case, &got, &want, |t| {
+        if t > 8 { 2e-3 } else { 1e-4 }
+    })
+}
+
+const ATTN_CASES: [AttnCase; 7] = [
+    // Decode at position 1, dense: one split, written directly.
+    AttnCase {
+        seed: 501,
+        n_head: 16,
+        pos: 1,
+        tail: 1,
+        sel: None,
+    },
+    // Position 5 (a five-token per-token prefill), three of six positions.
+    AttnCase {
+        seed: 502,
+        n_head: 16,
+        pos: 5,
+        tail: 1,
+        sel: Some((3, 8)),
+    },
+    // Position 300 after a 300-token attn_mm prefill, dense: ten splits and
+    // the merge.
+    AttnCase {
+        seed: 503,
+        n_head: 16,
+        pos: 300,
+        tail: 1,
+        sel: None,
+    },
+    // Position 300, 64 of 301 positions in rows of 80: three splits.
+    AttnCase {
+        seed: 504,
+        n_head: 16,
+        pos: 300,
+        tail: 1,
+        sel: Some((64, 80)),
+    },
+    // Twelve tokens at 300 through attn_mm with a selection per token.
+    AttnCase {
+        seed: 505,
+        n_head: 16,
+        pos: 300,
+        tail: 12,
+        sel: Some((40, 48)),
+    },
+    // Three tokens at 5, per-token dispatches, selection.
+    AttnCase {
+        seed: 506,
+        n_head: 16,
+        pos: 5,
+        tail: 3,
+        sel: Some((4, 4)),
+    },
+    // The toy's two heads, one chunk.
+    AttnCase {
+        seed: 507,
+        n_head: 2,
+        pos: 40,
+        tail: 2,
+        sel: None,
+    },
+];
+
+#[test]
+fn nemo_attn_matches_the_cpu() {
+    let Some(ctx) = ctx() else { return };
+    for case in ATTN_CASES {
+        let r = attn_case(&ctx, case);
+        gpu_gate(&ctx, r.is_ok(), || r.unwrap_err());
+    }
+}
+
+/// The same cases with the Metal 4 tensor API on where the device has it
+/// (`Context::new` leaves it off), so the prefill and the selected tail run
+/// `kernel_qwen4_attn_mm_nax` rather than the plain `attn_mm`.
+#[test]
+fn nemo_attn_matches_the_cpu_with_the_tensor_api() {
+    use qwen4_engine::metal::{ContextOptions, TensorApi};
+    if ctx().is_none() {
+        return;
+    }
+    let ctx = Context::with_options(ContextOptions {
+        tensor_api: TensorApi::Auto,
+    })
+    .expect("a context with the automatic tensor API");
+    if !(ctx.tensor_api() && ctx.is_m5()) {
+        eprintln!("skipped: no M5 tensor API on this device, attn_mm_nax is not used");
+        return;
+    }
+    for case in [ATTN_CASES[2], ATTN_CASES[4]] {
+        let r = attn_case(&ctx, case);
+        gpu_gate(&ctx, r.is_ok(), || r.unwrap_err());
+    }
+}
+
+/// With one attended position every path reduces to `v * 1 * gate`, so the
+/// output's bits are the f16 V row's exactly when `qwen4_sigmoid(GATE_OPEN)`
+/// is exactly `1.0f`: the direct write (one split), the merge (two splits)
+/// and `attn_mm` (ten tokens), all over 16 heads; `attn_mm_nax` too where
+/// the device has the M5 tensor API.
+#[test]
+fn nemo_attn_open_gate_is_bitwise_one() {
+    use qwen4_engine::metal::{ContextOptions, TensorApi};
+    let Some(ctx) = ctx() else { return };
+    open_gate_case(&ctx);
+    let nax = Context::with_options(ContextOptions {
+        tensor_api: TensorApi::Auto,
+    })
+    .expect("a context with the automatic tensor API");
+    if nax.tensor_api() && nax.is_m5() {
+        open_gate_case(&nax);
+    }
+}
+
+fn open_gate_case(ctx: &Context) {
+    use qwen4_engine::metal::nemochonk::attn as mattn;
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    use qwen4_engine::quant::f16;
+
+    let cfg = attn_cfg(16);
+    let hd = cfg.head_dim;
+    let qd = cfg.n_head * hd;
+    let toks = 10;
+    let v = rand_vec(603, toks * hd, -1.0, 1.0);
+    let cache = AttnCache::new(ctx, toks, hd, cfg.idx_dim).unwrap();
+    let scratch = mattn::Scratch::new(ctx, &cfg, toks).unwrap();
+    let qb = ctx
+        .buffer_f32(&rand_vec(601, toks * qd, -4.0, 4.0))
+        .unwrap();
+    let kb = ctx
+        .buffer_f32(&rand_vec(602, toks * hd, -2.0, 2.0))
+        .unwrap();
+    let vb = ctx.buffer_f32(&v).unwrap();
+    // Every token attends position 0 only; rows of 64 give two splits.
+    let stride = 64;
+    let sel_b = ctx.buffer(toks * stride * 4).unwrap();
+    sel_b.write_i32(0, &vec![0; toks * stride]);
+    let n_b = ctx.buffer(toks * 4).unwrap();
+    n_b.write_i32(0, &vec![1; toks]);
+    let sel = mattn::Sel {
+        tokens: sel_b.all(),
+        n: n_b.all(),
+        stride,
+    };
+    let direct = ctx.buffer(qd * 4).unwrap();
+    let merged = ctx.buffer(qd * 4).unwrap();
+    let mm = ctx.buffer(toks * qd * 4).unwrap();
+    let mut batch = ctx.batch().unwrap();
+    mattn::store_kv(&mut batch, &cache, kb.all(), vb.all(), 0, toks).unwrap();
+    // Position 0 alone, dense: one key, one split.
+    mattn::attend(
+        &mut batch,
+        &cfg,
+        &scratch,
+        &cache,
+        qb.f32s(0, qd),
+        None,
+        direct.all(),
+        0,
+        1,
+    )
+    .unwrap();
+    let one = mattn::Sel {
+        tokens: sel_b.f32s(0, stride),
+        n: n_b.f32s(0, 1),
+        stride,
+    };
+    mattn::attend(
+        &mut batch,
+        &cfg,
+        &scratch,
+        &cache,
+        qb.f32s(0, qd),
+        Some(&one),
+        merged.all(),
+        0,
+        1,
+    )
+    .unwrap();
+    mattn::attend(
+        &mut batch,
+        &cfg,
+        &scratch,
+        &cache,
+        qb.all(),
+        Some(&sel),
+        mm.all(),
+        0,
+        toks,
+    )
+    .unwrap();
+    batch.finish().unwrap();
+
+    assert!(
+        scratch
+            .gate()
+            .read_f32(toks * qd)
+            .iter()
+            .all(|g| g.to_bits() == mattn::GATE_OPEN.to_bits())
+    );
+    let v0: Vec<u32> = v[..hd]
+        .iter()
+        .map(|x| f16::round_trip(*x).to_bits())
+        .collect();
+    for (what, got) in [
+        ("direct", direct.read_f32(0, qd)),
+        ("merged", merged.read_f32(0, qd)),
+        ("attn_mm", mm.read_f32(0, toks * qd)),
+    ] {
+        rows_are_bitwise(ctx, what, &got, &v0);
+    }
+}
+
+/// Every `row.len()`-wide row of `got` equals `row` bit for bit.
+fn rows_are_bitwise(ctx: &Context, what: &str, got: &[f32], row: &[u32]) {
+    let bad = got
+        .iter()
+        .enumerate()
+        .position(|(i, g)| g.to_bits() != row[i % row.len()]);
+    gpu_gate(ctx, bad.is_none(), || {
+        let i = bad.unwrap();
+        format!(
+            "{what}: element {i} is {} not {}",
+            got[i],
+            f32::from_bits(row[i % row.len()])
+        )
+    });
+}
+
+#[test]
+fn nemo_attn_cache_is_12288_bytes_per_token_on_the_real_layout() {
+    use qwen4_engine::metal::nemochonk::cache::{AttnCache, KvCache};
+    let mut cfg = attn_cfg(16);
+    cfg.mixers = (0..40)
+        .map(|i| {
+            if [3, 7, 12, 17, 22, 27, 32, 36].contains(&i) {
+                Mixer::Attn
+            } else {
+                Mixer::Gdn
+            }
+        })
+        .collect();
+    assert_eq!(KvCache::bytes_per_token(&cfg), 12_288);
+    let Some(ctx) = ctx() else { return };
+    let kv = KvCache::new(&ctx, &cfg, 64).unwrap();
+    assert!(kv.layer(0).is_none() && kv.layer(40).is_none());
+    let c: &AttnCache = kv.layer(3).expect("block 3 is attention");
+    assert_eq!((c.cap(), c.head_dim(), c.idx_dim()), (64, 256, 128));
+    assert_eq!(c.k.len(), 64 * 256 * 2);
+    assert_eq!(c.idx_k.len(), 64 * 128 * 4);
+}
+
+#[test]
+fn nemo_attn_refuses_bad_shapes_and_overlap() {
+    use qwen4_engine::metal::nemochonk::attn as mattn;
+    use qwen4_engine::metal::nemochonk::cache::AttnCache;
+    let Some(ctx) = ctx() else { return };
+    let cfg = attn_cfg(16);
+    let qd = 16 * 256;
+    let cache = AttnCache::new(&ctx, 8, 256, 128).unwrap();
+    let scratch = mattn::Scratch::new(&ctx, &cfg, 4).unwrap();
+    let big = ctx.buffer(1 << 20).unwrap();
+    let v = |first: usize, n: usize| big.all().f32s(first, n);
+    let mut batch = ctx.batch().unwrap();
+    let attend = |b: &mut _, cfg: &Config, out, pos0, t| {
+        mattn::attend(b, cfg, &scratch, &cache, v(0, 4 * qd), None, out, pos0, t)
+    };
+    // out on top of q.
+    assert!(attend(&mut batch, &cfg, v(qd, qd), 0, 1).is_err());
+    // Past the cache, past the scratch.
+    assert!(attend(&mut batch, &cfg, v(5 * qd, 2 * qd), 7, 2).is_err());
+    assert!(attend(&mut batch, &cfg, v(5 * qd, 5 * qd), 0, 5).is_err());
+    // A head_dim or a head count the kernels do not hold.
+    let mut bad = cfg.clone();
+    bad.head_dim = 128;
+    assert!(attend(&mut batch, &bad, v(5 * qd, qd), 0, 1).is_err());
+    let mut bad = cfg.clone();
+    bad.n_head = 17;
+    assert!(mattn::Scratch::new(&ctx, &bad, 1).is_err());
+    // A selection too short for two tokens.
+    let sel = mattn::Sel {
+        tokens: v(10 * qd, 8),
+        n: v(10 * qd + 16, 2),
+        stride: 8,
+    };
+    assert!(
+        mattn::attend(
+            &mut batch,
+            &cfg,
+            &scratch,
+            &cache,
+            v(0, 2 * qd),
+            Some(&sel),
+            v(5 * qd, 2 * qd),
+            0,
+            2
+        )
+        .is_err()
+    );
+    // K rows past the cache.
+    assert!(mattn::store_kv(&mut batch, &cache, v(0, 512), v(512, 512), 7, 2).is_err());
     batch.finish().unwrap();
 }

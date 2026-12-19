@@ -11,7 +11,11 @@
 //! - [`hc`]: the static hyper-connection read and write.
 //! - [`gdn`]: the gated delta net after its input projections.
 //! - [`norm`]: `LayerNorm`, L2 and RMS row norms.
+//! - [`cache`]: the attention blocks' f16 K/V and f32 indexer-key caches.
+//! - [`attn`]: `NoPE` multi-query attention over that cache.
 
+pub mod attn;
+pub mod cache;
 pub mod gdn;
 pub mod hc;
 pub mod norm;
