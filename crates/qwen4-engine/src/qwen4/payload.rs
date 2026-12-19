@@ -338,6 +338,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn qwen4_shape_is_the_old_snapshot_constants() {
+        assert_eq!(
+            Shape::QWEN4,
+            Shape {
+                hc_dim: 8192,
+                n_layer: 41,
+                head_dim: 256,
+                idx_head_dim: 128,
+                n_vocab: 248_320,
+                tag: 0x5157_3802,
+            }
+        );
+    }
+
+    #[test]
     fn body_bytes_term_by_term() {
         let gdn = 30 * ((32 * 128 * 128) * 4 + (3 * 8192) * 4);
         let fixed = 4 + gdn + 9 * 8192 * 4 + 8 * 4 + 4;
