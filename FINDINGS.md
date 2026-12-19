@@ -1132,6 +1132,30 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   call-shape block it sat in, and was deleted afterwards. No prompt plank
   builds carries it now.
 
+- **NemoChonk MXFP4 scale is half the E8M0 value, paired with a doubled
+  codebook.** llama.cpp scales an MXFP4 block with
+  `ggml_e8m0_to_fp32_half(e)`, which is `2^(e-128)` (a denormal for `e < 2`),
+  half of the plain E8M0 value `2^(e-127)`, and pairs it with `kvalues_mxfp4`
+  holding doubled E2M1 values (0, 1, 2, 3, 4, 6, 8, 12 and their negatives), so
+  scale times code equals the OCP value. Using the plain E8M0 with the doubled
+  table doubles every weight, and the model degrades without failing loudly.
+  `src/quant/mxfp4.rs` (`e8m0_half`, `KVALUES`).
+- **NemoChonk hyper-connection write: `mix`'s `ne0` is the summed index.**
+  `ggml_mul_mat(mix, streams)` sums over `mix`'s `ne0`, so
+  `new[i] = sum_k mix[i*S + k] * old[k]`, not `mix[k*S + i]`. The transposed
+  reading is plausible, runs, and gives wrong logits. `ops::hc_write`.
+- **NemoChonk GDN output scale is `1/sqrt(128)`, the padded key dimension, not
+  the value dimension.** llama.cpp zero-pads `v` to `dk` (128; the value
+  dimension is 64) and the gated delta net op scales by `1/sqrt(S_v)` of the
+  padded tensor, so the scale is `1/sqrt(128)`. Using `1/sqrt(64)` from the
+  head shapes is off by `sqrt(2)` in every GDN block. `nemochonk/gdn.rs`.
+- **MTP draft 3 is a net loss on llama.cpp for NemoChonk Nano.** On
+  llama.cpp 50e24fd, Metal, quiet machine: about 38 tokens per second decode
+  without MTP against 26 to 28 with `--spec-draft-n-max 3` (38% acceptance).
+  Draft 1 roughly breaks even (35 to 40, 68% acceptance). Measured with
+  `bench/nemochonk-baseline.sh spec`; the native engine skips MTP until the
+  acceptance rate improves.
+
 ## Part 2 — Environment & tooling
 
 - **libgit2 reports 0 insertions for untracked files.** `DiffStats::insertions`
