@@ -1164,6 +1164,13 @@ The family's design notes are in `docs/NEMOCHONK.md`; these are the traps.
   (`bench/nemochonk-baseline.sh bench`, with about 1,000 tokens per second
   pp512 prefill): that is a different harness, and its tg128 figure is the
   bar for the native Metal engine.
+- **llama.cpp's CPU and Metal backends disagree on NemoChonk by more than the
+  f32 reference differs from Metal.** With `-ngl 0` against `-ngl 999`, the
+  two backends differ by 0.20, 0.07 and 0.24 nats (top-10 logprob) on the
+  Plan 1 prompts, because the CPU path quantises activations to q8 for the
+  integer dot products. The f32 reference sits within 0.0008 to 0.1 of Metal,
+  so it is checked against the Metal oracle, and a gap that grows with length
+  is not by itself evidence of a bug. `tests/nemochonk_logits_parity.rs`.
 
 ## Part 2 — Environment & tooling
 

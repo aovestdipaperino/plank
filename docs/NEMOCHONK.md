@@ -162,47 +162,68 @@ The test is ignored by default because it is long:
 cargo test -p qwen4-engine --release --test nemochonk_logits_parity -- --ignored --nocapture
 ```
 
-The known limits are these. It is CPU only; Metal is the next plan. While
-the cache holds at most `indexer_top_k` (2048) positions the indexer returns
-no mask and every position is attended. Past that, the lightning indexer
-(`indexer.rs`) scores each cached key as the sum over its heads of
-`max(q_h . k, 0)` times the head's weight (`idx_proj(x)` scaled by
-`1/sqrt(dim*heads)`), keeps the 2048 best (on a tie, the lower position, as
-llama.cpp's Metal top-k does) and attention runs over those alone. The
-sequence is limited only by the header's `context_length`: one more token
-than that and `forward` returns `Error::Unsupported`. The indexer keys stay
-f32 here, while llama.cpp stores them at the KV cache type (F16 by default),
-so a near tie at the cut can select differently. Long contexts past 2048 have
-no parity test yet. There is no MTP use, and the family is not yet wired into
-plank (Plan 3).
+The remaining limits are in the section below.
+
+The long-context case is a 3,000-token prompt (BOS plus source text) run
+through the session in 512-token spans, which leaves about 950 positions with
+the indexer active. It has the same argmax as llama.cpp on Metal and a
+largest top-10 |delta logprob| of 0.0994 against the 0.15 tolerance; the three
+earlier cases are unchanged (0.0008, 0.0015, 0.0912). On the CPU that case
+runs at about 2.4 tokens per second, roughly 21 minutes, with a peak near 54
+GB.
+
+## The lightning indexer
+
+Once the cache holds more than `indexer_top_k` (2048) positions, each query
+attends only to the `top_k` positions with the best score
+`sum_h relu(q_h . k) * w_h`, where `w = idx_proj(x) / sqrt(dim * heads)`,
+`q = idx_q_b(LayerNorm(x))`, and the keys are LayerNorm'd and cached per
+position (`indexer.rs`, called from `attn.rs`). A tie at the cut keeps the
+lower position, as llama.cpp's Metal top-k does. The keys stay f32 here while
+llama.cpp stores them at F16; no divergence has been observed. At or below
+2048 positions every position is attended. The context length now comes from
+`nemochonk.context_length` and the old 2,048 cap is gone; one token past the
+header's value returns `Error::Unsupported`.
+
+## Session, snapshots and chat tokens
+
+`nemochonk::session::NemoCpuStepper` implements `qwen4::session::Stepper`, so
+`Session<NemoCpuStepper>` gives exact truncation by checkpoint and replay, and
+snapshots. The snapshot body has its own layout with a magic and a version.
+The session's payload shape (including the vocabulary of 262,144 and its own
+header tag) comes from the stepper through `Stepper::payload_shape`; Qwen4's
+bytes are unchanged and pinned. There is no fan-out (`fork` is unsupported),
+no speculative decoding and no steering.
+
+`chat::render_tokens` renders a conversation straight to `Vec<i32>` (the
+vocabulary id type): control tokens enter by id and every text piece is
+tokenized as plain text, so message or tool content can never become a
+control token. The flat-string `chat::render` stays for the parity tests
+only.
+
+`nemochonk::toy` (public but doc-hidden) writes a deterministic NemoChonk
+GGUF of a few hundred KB with a real-id tokenizer, for model-free tests in
+any crate.
 
 ## Known limits and hand-offs
 
 These are the gaps the CPU reference leaves on purpose, each with the plan
 that has to close it.
 
-Control tokens can be injected through content. `nemochonk::chat` renders a
-conversation to one flat string, and `tokenize_rendered_chat` turns every
-control spelling it finds in that string (`[INST]`, `</s>`, `[TOOL_CALLS]`
-and the rest) into its control id, including spellings that came from a
-user message or a tool result. That is what llama.cpp does with the same
-template, which is why the chat fixtures agree, but it means a file or a web
-page the agent reads can close the turn and open a new one. Plan 3 must
-render to segments or straight to tokens, with content tokenized as plain
-text, and must not wire the flat-string path into plank.
+Plan 3 must render with `chat::render_tokens` and never wire the flat-string
+`render` into plank: the flat path turns every control spelling in a user
+message or tool result into its control id, which is what lets content close
+a turn. That injection is fixed in `render_tokens`, but only if it is the
+function used.
 
 Tool results are rendered in call order with no call ids, because the
 renderer's types carry none; the caller has to supply them in the order the
 calls were made. The template's assistant `prefix` continuation is not
 supported either.
 
-Long-context parity is measured only up to 300 tokens. Over the three
-prompts the worst top-10 logprob error grows from 0.0008 nats at 6 tokens to
-0.091 at 300, still inside the 0.15 tolerance, but nothing says where the
-curve goes at 2,000. Before Plan 2 uses the CPU pass as the oracle for the
-Metal engine, it should add a case of about 2,000 tokens, a fixture recorded
-from llama.cpp with `-ngl 0` (its CPU path, so the oracle is not itself a
-GPU result), or both.
+Still true: the engine is CPU only, uses no MTP, is not yet in plank, renders
+tool results in call order with no call ids, and supports no `prefix`
+continuation.
 
 The `layer_sums` triage path (`forward::layer_sums` against
 `layer_sums.json`) is unproven. The parity test prints it only when a prompt
