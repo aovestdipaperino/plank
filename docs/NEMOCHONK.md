@@ -221,7 +221,7 @@ renderer's types carry none; the caller has to supply them in the order the
 calls were made. The template's assistant `prefix` continuation is not
 supported either.
 
-Still true: the engine is CPU only, uses no MTP, is not yet in plank, renders
+Still true: the engine is CPU only, uses no MTP, renders
 tool results in call order with no call ids, and supports no `prefix`
 continuation.
 
@@ -234,6 +234,43 @@ The whole file ends up resident: every tensor read with `pread` stays in
 memory, about 50 GiB after one full pass. Plan 2 should map the file
 instead, so the weights live in the page cache and the engine does not own a
 second copy.
+
+## End-to-end in plank (CPU)
+
+`tools/nemochonk_smoke.sh <model.gguf> [label]` drives the release plank
+headless (`--ui console -p`, `-c 8192`, `--no-sandbox`) in a scratch HOME, in
+four launches: a one-word `answer`, a second one-word launch (`again`) that
+must restore the system-prompt checkpoint, a `tool` run that has to read
+`notes.txt`, and a `fix` run that has to repair a `calc.py` whose `sub` adds.
+Every reply is grepped for raw control tokens (`[INST]`, `[TOOL_CALLS]`,
+`[THINK]`, `</s>` and the rest), and any hit fails the script. Logs land in
+`${NEMOCHONK_LOGS:-~/.cache/nemochonk-logs}/smoke-<label>/`.
+
+The first full run, on 2026-12-19 on the 128 GiB Mac, passed all four. The
+script marked it NOT QUIET (one-minute load 20.8 at the start), so read the
+timings as upper bounds. The cold `answer` launch spent 1 h 02 min, almost
+all of it prefilling plank's 5,400-token system prompt with its tools block,
+about 1.45 tokens per second, slower than the 2 per second measured on short
+prompts because attention and the indexer grow with depth. It answered
+"Paris" after a short `<think>` block. The `again` launch never printed
+"Updating system prompt cache": it restored the 143 MB checkpoint, prefilled
+only the 13 new tokens and answered "Rome" in 28 s wall, model load included.
+
+The `tool` launch took 4 min 14 s. The model called `read` on `notes.txt`,
+then answered with "smoke line two" in a second pass whose prompt continued
+the first exactly (5,455 tokens, 5,431 reused). The `fix` launch took 8 min
+27 s: it read `calc.py`, edited `a + b` to `a - b`, ran a `python3 -c` check of
+`sub(10, 3)` and `sub(3, 10)`, and reported the fix, four agent passes each
+reusing the whole previous prefix. In both launches the last two generate
+lines are the after-turn memory pass, which then rewinds the session with
+`sync_to_prefix` to the turn's end, keeping every token.
+
+Decode held between 1.7 and 2.0 tokens per second at depths of 5,400 to
+6,000. Peak resident size was 51.7 GiB (55.6 GB) on the cold launch and about
+51 GiB on the others, with a peak footprint of 54.1 GiB. No reply leaked a
+control token: `[THINK]` reached the console as `<think>`, and nothing else
+of the chat format showed. The kv debug log's `mtp true` is the requested
+option echoed by the shared adapter; this family runs no MTP.
 
 ## Baseline numbers
 
