@@ -613,6 +613,87 @@ mod tests {
         assert_eq!(bits(&l), want[23]);
     }
 
+    /// `step_greedy` answers the straight run's argmax, leaves no logits
+    /// for `snapshot()`, and `snapshot_kv()` restores the same state.
+    #[test]
+    fn greedy_steps_follow_the_argmax_rule() {
+        let toy = TempToy::new("greedy");
+        let toks = tokens(12);
+        let mut s = session(&toy, cfg(512, 8));
+        s.prefill(&toks[..8], &never).unwrap();
+        let mut straight_run = toy.stepper();
+        straight_run.forward(&toks[..8], false).unwrap();
+        for &t in &toks[8..] {
+            let want = argmax(&straight_run.forward(&[t], true).unwrap().unwrap());
+            assert_eq!(s.step_greedy(t).unwrap(), want);
+        }
+        assert!(s.snapshot().is_err(), "a greedy step reads no logits back");
+        let blob = s.snapshot_kv().unwrap();
+        let mut r = session(&toy, cfg(512, 8));
+        r.restore(&blob).unwrap();
+        assert_eq!(r.stepper().state(), straight_run.state());
+    }
+
+    /// A span that fails part way (its third token is outside the
+    /// vocabulary, after two advanced the state) leaves the session as it
+    /// was, through the checkpoint, and it continues exactly.
+    #[test]
+    fn a_failed_span_rolls_back_through_the_checkpoint() {
+        let toy = TempToy::new("rollback");
+        let toks = tokens(16);
+        let want = straight(&toy, &toks);
+        let mut s = session(&toy, cfg(512, 8));
+        s.prefill(&toks[..6], &never).unwrap();
+        let before = (
+            s.tokens().to_vec(),
+            s.spans().to_vec(),
+            s.stepper().state().clone(),
+        );
+        let bad_vocab = u32::try_from(ToyDims::N_VOCAB).unwrap();
+        let span = [toks[6], toks[7], bad_vocab];
+        assert!(s.prefill(&span, &never).is_err());
+        let after = (
+            s.tokens().to_vec(),
+            s.spans().to_vec(),
+            s.stepper().state().clone(),
+        );
+        assert_eq!(before, after);
+        let l = s.prefill(&toks[6..], &never).unwrap().unwrap();
+        assert_eq!(bits(&l), want[15]);
+    }
+
+    /// `restore_ckpt` cuts each cache by the depth, so rows a failed step
+    /// appended without moving `pos` are dropped too.
+    #[test]
+    fn restore_ckpt_cuts_caches_grown_past_pos() {
+        let toy = TempToy::new("grown");
+        let toks = tokens(8);
+        let mut s = toy.stepper();
+        s.forward(&toks[..5], false).unwrap();
+        let c = s.save_ckpt().unwrap();
+        let clean = s.state().clone();
+        let (hd, idx) = (ToyDims::HEAD_DIM, ToyDims::IDX_DIM);
+        for l in &mut s.st.layers {
+            match l {
+                LayerState::Attn(a) => {
+                    a.k.extend(std::iter::repeat_n(1.0, hd));
+                    a.v.extend(std::iter::repeat_n(1.0, hd));
+                    a.idx_k.extend(std::iter::repeat_n(1.0, idx));
+                }
+                LayerState::Gdn(g) => g.s[0] += 1.0,
+            }
+        }
+        s.restore_ckpt(&c).unwrap();
+        assert_eq!(s.state(), &clean);
+        s.forward(&toks[5..6], false).unwrap();
+        assert!(s.restore_ckpt(&c).is_ok(), "an older checkpoint");
+        let deeper = NemoCkpt {
+            depth: 6,
+            gdn: c.gdn.clone(),
+        };
+        assert!(s.restore_ckpt(&deeper).is_err(), "past the state");
+    }
+
     /// The Qwen4 fake's blob and this family's are refused by each other.
     #[test]
     fn neither_family_restores_the_other() {

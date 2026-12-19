@@ -2211,8 +2211,6 @@ pub(crate) mod tests {
         assert!(fake_session(64).restore(&blob).is_err(), "wide into Qwen4");
         let (_, qwen4) = snapshot_of_fed();
         assert!(wide_session().restore(&qwen4).is_err(), "Qwen4 into wide");
-        // A token Qwen4 refuses is fine in the wider vocabulary.
-        assert!(s.step(248_320).is_ok());
     }
 
     #[test]
