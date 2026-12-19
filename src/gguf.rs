@@ -22,6 +22,8 @@ pub enum ModelFamily {
     Flint,
     /// Inkling 2 (`inkling2`, `inkling2_loop`), run on the native Rust engine.
     Inkling,
+    /// `NemoChonk` (`nemochonk`, Mistral 5), run on the native Rust engine.
+    NemoChonk,
     /// Unrecognized or unreadable GGUF architecture (explicitly refused at open).
     Unknown,
 }
@@ -35,6 +37,7 @@ impl ModelFamily {
             Self::Gemma => "gemma",
             Self::Flint => "flint",
             Self::Inkling => "inkling",
+            Self::NemoChonk => "nemochonk",
             Self::Unknown => "unknown",
         }
     }
@@ -52,8 +55,7 @@ impl From<trace_stream::syntax::ToolSyntax> for ModelFamily {
             trace_stream::syntax::ToolSyntax::Gemma => Self::Gemma,
             trace_stream::syntax::ToolSyntax::Flint => Self::Flint,
             trace_stream::syntax::ToolSyntax::Inkling => Self::Inkling,
-            // todo(nemochonk): a family of its own once the engine is wired.
-            trace_stream::syntax::ToolSyntax::Mistral => Self::Unknown,
+            trace_stream::syntax::ToolSyntax::Mistral => Self::NemoChonk,
         }
     }
 }
@@ -72,6 +74,9 @@ pub const INKLING_ARCH_LOOP: &str = "inkling2_loop";
 
 /// The `general.architecture` value of an Inkling 2 GGUF in the plain spelling.
 pub const INKLING_ARCH: &str = "inkling2";
+
+/// The `general.architecture` value of a `NemoChonk` GGUF.
+pub const ARCH_NEMOCHONK: &str = "nemochonk";
 
 /// Refuses to allocate for a declared length beyond this. The file may be
 /// truncated or not a GGUF at all, and a bogus 64-bit length would otherwise
@@ -92,6 +97,7 @@ pub fn family_of(path: &Path) -> ModelFamily {
         Some(GEMMA4_ARCH) => ModelFamily::Gemma,
         Some(FLINT_ARCH) => ModelFamily::Flint,
         Some(INKLING_ARCH_LOOP | INKLING_ARCH) => ModelFamily::Inkling,
+        Some(ARCH_NEMOCHONK) => ModelFamily::NemoChonk,
         _ => ModelFamily::Unknown,
     }
 }
@@ -651,6 +657,21 @@ mod tests {
         }
         assert_eq!(ModelFamily::from(ToolSyntax::Inkling), ModelFamily::Inkling);
         assert_eq!(ModelFamily::Inkling.as_str(), "inkling");
+    }
+
+    #[test]
+    fn gguf_family_of_reads_nemochonk_arch() {
+        use trace_stream::syntax::ToolSyntax;
+        let p = Gguf::default()
+            .str_val("general.architecture", ARCH_NEMOCHONK)
+            .write("nemochonk-arch");
+        assert_eq!(family_of(&p), ModelFamily::NemoChonk);
+        let _ = std::fs::remove_file(p);
+        assert_eq!(
+            ModelFamily::from(ToolSyntax::Mistral),
+            ModelFamily::NemoChonk
+        );
+        assert_eq!(ModelFamily::NemoChonk.as_str(), "nemochonk");
     }
 
     /// A probe is run on whatever path the user passed, so it has to survive

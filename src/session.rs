@@ -92,6 +92,8 @@ const GEMMA_FILE_EXT: &str = ".gemma.kv";
 const FLINT_FILE_EXT: &str = ".flint.kv";
 /// Transcript extension for an Inkling session.
 const INKLING_FILE_EXT: &str = ".inkling.kv";
+/// Transcript extension for a `NemoChonk` session.
+const NEMOCHONK_EXT: &str = ".nemochonk.kv";
 /// Common `.kv` suffix shared by every transcript extension.
 const LEGACY_FILE_EXT: &str = ".kv";
 
@@ -102,6 +104,7 @@ const FAMILY_TAG_QWEN: u8 = 1;
 const FAMILY_TAG_GEMMA: u8 = 3;
 const FAMILY_TAG_FLINT: u8 = 4;
 const FAMILY_TAG_INKLING: u8 = 5;
+const FAMILY_TAG_NEMOCHONK: u8 = 6;
 
 /// The [`FAMILY_TAG`] value stored for `family`.
 fn family_tag(family: crate::gguf::ModelFamily) -> u8 {
@@ -110,6 +113,7 @@ fn family_tag(family: crate::gguf::ModelFamily) -> u8 {
         crate::gguf::ModelFamily::Gemma => FAMILY_TAG_GEMMA,
         crate::gguf::ModelFamily::Flint => FAMILY_TAG_FLINT,
         crate::gguf::ModelFamily::Inkling => FAMILY_TAG_INKLING,
+        crate::gguf::ModelFamily::NemoChonk => FAMILY_TAG_NEMOCHONK,
     }
 }
 
@@ -119,6 +123,7 @@ fn family_from_tag(tag: u8) -> crate::gguf::ModelFamily {
         FAMILY_TAG_GEMMA => crate::gguf::ModelFamily::Gemma,
         FAMILY_TAG_FLINT => crate::gguf::ModelFamily::Flint,
         FAMILY_TAG_INKLING => crate::gguf::ModelFamily::Inkling,
+        FAMILY_TAG_NEMOCHONK => crate::gguf::ModelFamily::NemoChonk,
         _ => crate::gguf::ModelFamily::Qwen,
     }
 }
@@ -149,6 +154,7 @@ pub fn family_ext(family: crate::gguf::ModelFamily) -> &'static str {
         crate::gguf::ModelFamily::Gemma => GEMMA_FILE_EXT,
         crate::gguf::ModelFamily::Flint => FLINT_FILE_EXT,
         crate::gguf::ModelFamily::Inkling => INKLING_FILE_EXT,
+        crate::gguf::ModelFamily::NemoChonk => NEMOCHONK_EXT,
     }
 }
 /// Extension of the engine KV payload written beside a transcript.
@@ -3858,6 +3864,26 @@ hello\n";
         assert!(!store.reclaim_expired("no-such-session"));
     }
 
+    #[test]
+    fn nemochonk_family_round_trips_its_tag_and_ext() {
+        use crate::gguf::ModelFamily;
+        assert_eq!(
+            family_from_tag(family_tag(ModelFamily::NemoChonk)),
+            ModelFamily::NemoChonk
+        );
+        assert_eq!(family_tag(ModelFamily::NemoChonk), 6);
+        assert_eq!(family_ext(ModelFamily::NemoChonk), ".nemochonk.kv");
+        for f in [
+            ModelFamily::Qwen,
+            ModelFamily::Gemma,
+            ModelFamily::Flint,
+            ModelFamily::Inkling,
+        ] {
+            assert_ne!(family_tag(f), family_tag(ModelFamily::NemoChonk));
+            assert_ne!(family_ext(f), family_ext(ModelFamily::NemoChonk));
+        }
+    }
+
     /// The families share one directory and are told apart by the extension,
     /// so the two must never produce the same name for one id.
     #[test]
@@ -3872,6 +3898,7 @@ hello\n";
             ModelFamily::Gemma,
             ModelFamily::Flint,
             ModelFamily::Inkling,
+            ModelFamily::NemoChonk,
         ] {
             assert!(family_ext(f).ends_with(LEGACY_FILE_EXT));
         }
