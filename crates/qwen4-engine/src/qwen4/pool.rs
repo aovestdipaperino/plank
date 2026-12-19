@@ -286,7 +286,7 @@ mod tests {
                     b[1] &= 0x3F;
                 }
             }
-            WType::F32 => {}
+            WType::F32 | WType::Mxfp4 => {}
         }
         WeightRows {
             data: data.into(),
