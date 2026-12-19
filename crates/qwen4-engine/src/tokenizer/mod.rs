@@ -15,11 +15,32 @@ use crate::gguf::Gguf;
 use bpe::Bpe;
 pub use qwen_chat::ChatFormat;
 
-/// Checkpoint vocabulary family: Qwen4 (`qwen4exp`, `ChatML` without a BOS).
+/// Checkpoint vocabulary family: Qwen4 (`qwen4exp`, `ChatML` without a BOS)
+/// or `NemoChonk` (Mistral 5, tekken pre-tokenizer, `[INST]` control tokens).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     Qwen4,
+    NemoChonk,
 }
+
+/// The `NemoChonk` control tokens `tokenize_rendered_chat` turns into their
+/// single ids, longest spelling first where one is a prefix of another.
+const NEMOCHONK_CONTROL: [&str; 14] = [
+    "[AVAILABLE_TOOLS]",
+    "[/AVAILABLE_TOOLS]",
+    "[SYSTEM_PROMPT]",
+    "[/SYSTEM_PROMPT]",
+    "[MODEL_SETTINGS]",
+    "[/MODEL_SETTINGS]",
+    "[TOOL_RESULTS]",
+    "[/TOOL_RESULTS]",
+    "[TOOL_CALLS]",
+    "[INST]",
+    "[/INST]",
+    "[ARGS]",
+    "[THINK]",
+    "[/THINK]",
+];
 
 /// Token strings, merge ranks and the ids of the chat markers.
 #[derive(Debug)]
@@ -28,7 +49,11 @@ pub struct Vocab {
     bpe: Bpe,
     family: Family,
     chat_format: ChatFormat,
+    /// Beginning of sequence: `<s>` for `NemoChonk`, `-1` for Qwen4 (none).
+    pub bos: i32,
     pub eos: i32,
+    /// `NemoChonk`'s control spellings and ids, in match order (empty for Qwen4).
+    nemochonk_specials: Vec<(&'static str, i32)>,
     pub think_start: i32,
     pub think_end: i32,
     pub im_start: i32,
@@ -51,18 +76,22 @@ impl Vocab {
     /// [`Error::MissingToken`] if a required chat marker is absent.
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch = g.str("general.architecture").unwrap_or("<missing>");
-        if arch != crate::qwen4::ARCH {
+        let family = if arch == crate::qwen4::ARCH {
+            Family::Qwen4
+        } else if arch == crate::nemochonk::ARCH {
+            Family::NemoChonk
+        } else {
             return Err(Error::Unsupported(format!(
                 "tokenizer for architecture {arch}"
             )));
-        }
+        };
         let tokens = g
             .strings("tokenizer.ggml.tokens")
             .ok_or_else(|| Error::Format("tokenizer token table is missing".into()))?;
         let merges = g
             .strings("tokenizer.ggml.merges")
             .ok_or_else(|| Error::Format("tokenizer merge table is missing".into()))?;
-        Self::from_parts(tokens.to_vec(), merges, Family::Qwen4)
+        Self::from_parts(tokens.to_vec(), merges, family)
     }
 
     /// Builds a vocabulary from its tables.
@@ -70,9 +99,56 @@ impl Vocab {
     /// # Errors
     /// [`Error::MissingToken`] if a required chat marker is absent.
     pub fn from_parts(tokens: Vec<Vec<u8>>, merges: &[Vec<u8>], family: Family) -> Result<Self> {
-        let Family::Qwen4 = family;
         let bpe = Bpe::new(&tokens, merges);
-        Self::qwen_from_parts(tokens, bpe)
+        match family {
+            Family::Qwen4 => Self::qwen_from_parts(tokens, bpe),
+            Family::NemoChonk => Self::nemochonk_from_parts(tokens, bpe),
+        }
+    }
+
+    /// The `NemoChonk` branch: `<s>` / `</s>` and the `[INST]`-style control
+    /// tokens (llama.cpp `tekken-num3`); the Qwen-only markers are `-1`.
+    fn nemochonk_from_parts(tokens: Vec<Vec<u8>>, bpe: Bpe) -> Result<Self> {
+        let need = |text: &str| {
+            bpe.lookup(text.as_bytes())
+                .ok_or_else(|| Error::MissingToken(text.into()))
+        };
+        let bos = need("<s>")?;
+        let eos = need("</s>")?;
+        let mut nemochonk_specials = vec![("<s>", bos), ("</s>", eos)];
+        for text in NEMOCHONK_CONTROL {
+            nemochonk_specials.push((text, need(text)?));
+        }
+        let think_start = need("[THINK]")?;
+        let think_end = need("[/THINK]")?;
+        Ok(Self {
+            tokens,
+            bpe,
+            family: Family::NemoChonk,
+            chat_format: ChatFormat::C,
+            bos,
+            eos,
+            nemochonk_specials,
+            think_start,
+            think_end,
+            im_start: -1,
+            im_end: -1,
+            endoftext: -1,
+            tool_call_start: -1,
+            tool_call_end: -1,
+            tool_response_start: -1,
+            tool_response_end: -1,
+        })
+    }
+
+    /// The id of a `NemoChonk` control spelling (`[INST]`, `<s>`, ...), `None`
+    /// for anything else or on another family.
+    #[must_use]
+    pub fn nemochonk_special(&self, text: &str) -> Option<i32> {
+        self.nemochonk_specials
+            .iter()
+            .find(|(t, _)| *t == text)
+            .map(|&(_, id)| id)
     }
 
     /// The Qwen4 branch of `vocab_load`: `ChatML` without a BOS, `<|im_end|>`
@@ -98,7 +174,9 @@ impl Vocab {
             bpe,
             family: Family::Qwen4,
             chat_format: ChatFormat::C,
+            bos: -1,
             eos: im_end,
+            nemochonk_specials: Vec::new(),
             think_start,
             think_end,
             im_start,
@@ -179,8 +257,23 @@ impl Vocab {
     /// `bpe_tokenize_text`: the Qwen pre-tokenizer, then BPE per piece.
     /// Not special-token aware: `<tool_response>` here is ordinary text.
     fn tokenize_bytes(&self, text: &[u8], out: &mut Vec<i32>) {
-        for piece in pretok_qwen::split(text) {
-            self.bpe.emit_piece(piece, out);
+        match self.family {
+            Family::Qwen4 => {
+                for piece in pretok_qwen::split(text) {
+                    self.bpe.emit_piece(piece, out);
+                }
+            }
+            Family::NemoChonk => {
+                // llama.cpp's `ignore_merges`: a piece that is a token whole
+                // skips the merge loop.
+                for piece in pretok_tekken::split(text) {
+                    if let Some(id) = self.bpe.lookup(&self.bpe.encode_bytes(piece)) {
+                        out.push(id);
+                    } else {
+                        self.bpe.emit_piece(piece, out);
+                    }
+                }
+            }
         }
     }
 
@@ -201,6 +294,13 @@ impl Vocab {
     }
 
     fn special_at(&self, p: &[u8]) -> Option<(i32, usize)> {
+        if self.family == Family::NemoChonk {
+            return self
+                .nemochonk_specials
+                .iter()
+                .find(|(text, _)| p.starts_with(text.as_bytes()))
+                .map(|&(text, id)| (id, text.len()));
+        }
         self.specials()
             .into_iter()
             .filter(|&(_, id)| id >= 0)

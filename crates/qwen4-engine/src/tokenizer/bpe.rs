@@ -83,6 +83,21 @@ impl Bpe {
         self.token_to_id.get(text).copied()
     }
 
+    /// The GPT-2 byte-to-character spelling of `raw`: how a whole piece
+    /// appears as a vocabulary entry.
+    #[must_use]
+    pub fn encode_bytes(&self, raw: &[u8]) -> Vec<u8> {
+        raw.iter()
+            .flat_map(|&b| {
+                let mut buf = [0u8; 4];
+                self.byte_char[usize::from(b)]
+                    .encode_utf8(&mut buf)
+                    .as_bytes()
+                    .to_vec()
+            })
+            .collect()
+    }
+
     /// Applies BPE to one pre-tokenized piece and appends the token ids.
     pub fn emit_piece(&self, raw: &[u8], out: &mut Vec<i32>) {
         let mut sym: Vec<Vec<u8>> = raw
