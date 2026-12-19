@@ -1206,6 +1206,19 @@ The family's design notes are in `docs/NEMOCHONK.md`; these are the traps.
   12, one token per dispatch (`head_chunks` in
   `crates/qwen4-engine/src/metal/nemochonk/attn.rs`); a test that only runs
   the toy's 2 heads cannot see this.
+- **The Metal library is built with fast math, so a kernel must spot NaN by
+  its bits.** `isnan(x)` or `x != x` may be folded away. `kernel_nemo_idx_topk`
+  (like `kernel_qwen4_topk`) tests `(bits & 0x7fffffff) > 0x7f800000`. Its
+  order-preserving u32 key must also fold `-0.0` into `+0.0`: the CPU's
+  `partial_cmp` ties them, and a raw sign flip would rank `+0` above `-0`.
+  Mutation tests in `nemochonk_metal_ops` fail if either line goes. The
+  vendored indexer scores kernel is `kernel_glm_indexer_scores_tiled_f32`
+  (`metal/dsv4_misc.metal`); there is no `kernel_dsv4_indexer_scores_tiled_f32`.
+  Run with scale 1, f32 keys and row groups of 1, it is NemoChonk's
+  `sum_h max(q_h.k, 0) * w[h]` with causal `-inf`. That holds for finite
+  inputs only: its `max(dot, 0)` under fast math need not clamp a NaN dot as
+  Rust's `f32::max` does.
+  `crates/qwen4-engine/src/metal/nemochonk/indexer.rs`.
 
 ## Part 2 — Environment & tooling
 
