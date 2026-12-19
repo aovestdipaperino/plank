@@ -1273,7 +1273,7 @@ mod tests {
         let c = parse(COMPILED_IN, Layer::Published, &mut w).unwrap();
         assert_eq!(
             c.names(),
-            "flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen4, qwen4fast"
+            "flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, nemochonk-nano, qwen4, qwen4fast"
         );
     }
 
@@ -1525,7 +1525,7 @@ mod tests {
         let e = resolve_in(&r, &c, Choice::Spec("nope")).unwrap_err();
         assert_eq!(
             e,
-            "no engine or file named `nope`; known engines: flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen4, qwen4fast"
+            "no engine or file named `nope`; known engines: flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, nemochonk-nano, qwen4, qwen4fast"
         );
     }
 
@@ -1536,7 +1536,7 @@ mod tests {
         assert!(resolve_in(&r, &c, Choice::Named("qwen4")).is_ok());
         assert_eq!(
             resolve_in(&r, &c, Choice::Named("x.gguf")).unwrap_err(),
-            "unknown engine `x.gguf`; known engines: flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, qwen4, qwen4fast"
+            "unknown engine `x.gguf`; known engines: flint, gemma4-12b, gemma4-e4b, inkling2, inkling2-fast, nemochonk-nano, qwen4, qwen4fast"
         );
     }
 
@@ -1751,6 +1751,35 @@ mod tests {
         );
         let c = parse(SHIPPED, Layer::Published, &mut Vec::new()).unwrap();
         assert!(c.engines.contains_key("gemma4-e4b"));
+    }
+
+    /// The test catalog lists `NemoChonk` pinned to one Hub commit, with the
+    /// family hint that routes it to the native engine before it is downloaded.
+    #[test]
+    fn the_test_catalog_lists_nemochonk_pinned_to_a_commit() {
+        let raw: serde_json::Value = serde_json::from_str(COMPILED_IN).unwrap();
+        let e = &raw["engines"]["nemochonk-nano"];
+        assert_eq!(e["family"], "nemochonk");
+        assert_eq!(e["kvBytesPerToken"], 20_480);
+        assert_eq!(e["residentBytes"], 52_527_002_016_u64);
+        assert_eq!(e["main"]["bytes"], 53_382_640_032_u64);
+        assert!(
+            e["main"]["url"]
+                .as_str()
+                .unwrap()
+                .contains("/resolve/48991d10")
+        );
+        let c = parse(COMPILED_IN, Layer::Published, &mut Vec::new()).unwrap();
+        assert!(c.engines.contains_key("nemochonk-nano"));
+    }
+
+    /// `NemoChonk` reaches the shipped catalog with Metal (Plan 4); until then
+    /// the shipped catalog stays at version 2 and does not list it.
+    #[test]
+    fn the_shipped_catalog_does_not_yet_list_nemochonk_and_stays_at_version_2() {
+        let raw: serde_json::Value = serde_json::from_str(SHIPPED).unwrap();
+        assert_eq!(raw["version"], 2);
+        assert!(raw["engines"].get("nemochonk-nano").is_none());
     }
 
     /// The shipped Qwen4 engines default, carry their family hint, and fetch

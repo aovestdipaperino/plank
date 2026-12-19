@@ -104,6 +104,20 @@
         "bytes": 402278560,
         "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773"
       }
+    },
+    "nemochonk-nano": {
+      "version": 1,
+      "released": "2026-12-19",
+      "notes": "Mistral 5 Nano 95B-A7B (NemoChonk preview), MXFP4. CPU only in this build.",
+      "family": "nemochonk",
+      "kvBytesPerToken": 20480,
+      "residentBytes": 52527002016,
+      "main": {
+        "name": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "url": "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/48991d10ec5bf9742ac5f36964b3109b393728db/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+        "bytes": 53382640032,
+        "sha256": "6df4f05d9a7baabed209a5b935de5c5fe4770665915a1c1b07f1fa04f617da7b"
+      }
     }
   }
 }
