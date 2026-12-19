@@ -11,19 +11,22 @@
 //! [`NativeFamily`] impl, is a thin layer over these functions;
 //! [`NemoModel`] and [`NemoSession`] put the CPU reference
 //! ([`NemoCpuStepper`] under Qwen4's [`Session`]) behind [`NativeSession`],
-//! and [`open`] gives the [`NemoEngine`], on the CPU only for now: `--metal`
-//! is refused until the Metal backend is wired.
+//! and [`open`] gives the [`NemoEngine`], on the CPU only for now: the
+//! family declares no Metal kernels (`SUPPORTS_METAL`), so with no device
+//! chosen it opens on the CPU and `--metal` is refused until the Metal
+//! backend is wired.
 //!
 //! # Session
 //!
 //! Truncation is exact: the session restores the newest recurrent checkpoint
 //! at or below the cut (each GDN block's state and conv window; the attention
 //! caches are just cut) and replays the recorded spans from there, which
-//! gives the state of a fresh run bit for bit. A checkpoint is about 32 MiB
-//! on the shipped model, so the session keeps as many as
-//! [`CKPT_BUDGET_BYTES`] (512 MiB) holds, at most 16, one at the end of every
+//! gives the state of a fresh run bit for bit. A checkpoint is about 30 MiB
+//! on the shipped model (measured), so the session keeps as many as
+//! [`CKPT_BUDGET_BYTES`] (3 GiB) holds, at most 96, one at the end of every
 //! prefill chunk and one every 64 tokens of a reply; eviction keeps them
-//! spread over the session. Snapshots are the session's payload with this
+//! spread over the session. A restored snapshot holds one checkpoint, at its
+//! own depth, so a cut below it replays from zero. Snapshots are the session's payload with this
 //! family's own tag, which a Qwen4 session refuses, and the other way round.
 //!
 //! # Rendering
@@ -92,6 +95,24 @@
 //!
 //! An empty reply text renders to no ids at all; the next section's `</s>`
 //! still closes the turn.
+//!
+//! # `--nothink`
+//!
+//! The template has no "reasoning off": its lowest effort still reasons, and
+//! with `[THINK]` merely banned the real model opened its reply with
+//! `[TOOL_CALLS]` and wrote its reasoning as prose. So under
+//! [`ThinkMode::Off`] the generation prefix is an empty, closed
+//! `[THINK][/THINK]` ([`nothink_opening`]), after which the model answers
+//! directly, and `[THINK]` stays banned. The block is recorded with the
+//! reply's ids but is not part of its text (nothing is streamed for it);
+//! [`render_section`] puts it back before a non-empty reply that does not
+//! already open with `<think>`, so a rebuild from text reproduces the
+//! recorded span. A pass interrupted before its first token records no
+//! reply, so the session then holds the two prefix ids past the transcript;
+//! the next pass cuts them, as it cuts any unrecorded tail. The agent's
+//! closed-think recovery (a pass `Off` while the session reasons) is not
+//! this path: the session's mode decides the prefix (empty there), and the
+//! recovery's own `<think></think>` text renders its block.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -169,8 +190,10 @@ fn to_u32(ids: Vec<i32>) -> Vec<u32> {
 }
 
 /// The template's `reasoning_effort` for plank's reasoning level. The
-/// template knows `low`, `high` and `max`: `Off` and `Low` are `low` (with
-/// `[THINK]` banned under `Off`, [`NemoIds::banned_when_nothink`]),
+/// template knows `low`, `high` and `max`: `Off` and `Low` are `low` (under
+/// `Off` every reply also opens with a closed `[THINK][/THINK]`,
+/// [`nothink_opening`], and `[THINK]` is banned,
+/// [`NemoIds::banned_when_nothink`]),
 /// `Medium` and an explicit level (which only `DeepSeek` V4.1 understands)
 /// are `high`, `Max` is `max`.
 #[must_use]
@@ -184,10 +207,13 @@ pub fn effort_of(mode: ThinkMode) -> Effort {
 
 /// Whether going from `prev` to `now` changes the rendered prompt: the
 /// effort sits in `[MODEL_SETTINGS]`, near the start, so a change there
-/// invalidates the session; `Off` and `Low` render the same.
+/// invalidates the session. `Off` and `Low` share the effort but not the
+/// replies: under `Off` each opens with a closed `[THINK][/THINK]`
+/// ([`render_section`]), so that change re-renders too.
 #[must_use]
 pub fn think_changed(prev: ThinkMode, now: ThinkMode) -> bool {
-    effort_of(prev) != effort_of(now)
+    let off = |m| matches!(m, ThinkMode::Off);
+    effort_of(prev) != effort_of(now) || off(prev) != off(now)
 }
 
 /// The control ids the family needs, read from the vocabulary.
@@ -591,6 +617,48 @@ pub fn render_with(
     to_u32(out)
 }
 
+/// What a new reply opens with: with reasoning off (`think` false) an
+/// empty, closed `[THINK][/THINK]` block, so the model starts on its answer
+/// (with `[THINK]` merely banned it opened with `[TOOL_CALLS]` and wrote
+/// its reasoning as prose); nothing with reasoning on, or for a resumed
+/// reply (`last` an assistant section), which already opened.
+#[must_use]
+pub fn nothink_opening(ids: &NemoIds, last: Option<Kind>, think: bool) -> Vec<u32> {
+    if think || last == Some(Kind::Assistant) {
+        Vec::new()
+    } else {
+        vec![ids.think, ids.think_end]
+    }
+}
+
+/// One section as the family renders it: [`render_with`], plus, for a
+/// reply recorded under `--nothink`, the closed block
+/// [`nothink_opening`] put before it, which its text does not spell. A
+/// rebuild from text so reproduces the ids the reply was recorded with.
+/// An assistant section never starts with `</s>` (only a section after a
+/// reply does), so the block goes first. Not for an empty reply (none is
+/// recorded) nor a text that already opens with `<think>`: the
+/// closed-think recovery's reply, or one written while reasoning was on,
+/// which renders its own block.
+#[must_use]
+pub fn render_section(
+    vocab: &Vocab,
+    ids: &NemoIds,
+    kind: Kind,
+    text: &str,
+    prev: Option<Kind>,
+    effort: Effort,
+    think: bool,
+) -> Vec<u32> {
+    let body = render_with(vocab, kind, text, prev, effort, 0);
+    if kind != Kind::Assistant || text.is_empty() || text.starts_with(THINK_OPEN) {
+        return body;
+    }
+    let mut out = nothink_opening(ids, prev, think);
+    out.extend(body);
+    out
+}
+
 /// Bytes of KV a `ctx`-token session takes on the CPU reference: the
 /// attention caches for `ctx` positions plus the fixed recurrent state.
 #[must_use]
@@ -600,19 +668,29 @@ pub const fn kv_bytes_at_ctx(ctx: u64) -> u64 {
 }
 
 /// What a session's recurrent checkpoints may hold in all. A checkpoint is
-/// every GDN block's state and conv window (`Stepper::ckpt_bytes`, about
-/// 32 MiB on the shipped model), so the budget keeps 16 of them there; the
-/// session briefly holds one more before it evicts.
-pub const CKPT_BUDGET_BYTES: usize = 512 << 20;
+/// every GDN block's state and conv window (`Stepper::ckpt_bytes`, 30 MiB
+/// measured on the shipped model), so the budget keeps [`MAX_CKPTS`] (96,
+/// 2.8 GiB) of them there; the session briefly holds one more before it
+/// evicts.
+///
+/// Why this many: on the CPU a cut replays at about 2 tokens a second, and
+/// eviction spreads the checkpoints evenly over the session, so a cut deep
+/// in a session replays up to about depth / count tokens. With 16 a cut
+/// 16K tokens in could replay ~1K tokens (8 minutes); with 96 it is ~170
+/// (under 2 minutes), for under 3 GiB next to the ~50 GiB the weights
+/// already take.
+pub const CKPT_BUDGET_BYTES: usize = 3 << 30;
 /// Most checkpoints a session keeps, however small each is (the toy's are a
 /// few kilobytes).
-const MAX_CKPTS: usize = 16;
+const MAX_CKPTS: usize = 96;
 /// Tokens a reply runs between checkpoints. Every prefill chunk already ends
 /// on one; inside a long reply this bounds what a cut replays, which at a
 /// few tokens a second on the CPU is what a truncation costs.
 const CKPT_EVERY: usize = 64;
 
-/// The refusal for `--metal` until the Metal backend is wired.
+/// The refusal for a Metal device handed straight to [`NemoFamily`]'s open
+/// until the Metal backend is wired (`--metal` itself is refused earlier,
+/// by the shared device order).
 pub const METAL_REFUSAL: &str = "NemoChonk runs on the CPU in this build; Metal is not wired yet";
 
 fn nemo_err(e: &qwen4_engine::Error) -> EngineError {
@@ -840,25 +918,19 @@ impl NemoFamily {
 }
 
 /// `NemoChonk` behind [`engine_api::engine::Engine`]: one model, one live
-/// session, and the token transcript its KV was built from. Open it with
-/// [`open`], which keeps it off Metal.
+/// session, and the token transcript its KV was built from. Its family
+/// declares no Metal or CUDA kernels, so [`NativeEngine::open`] (and so the
+/// root's generic opener) puts it on the CPU with no device chosen and
+/// refuses `--metal` and `--cuda`.
 pub type NemoEngine = NativeEngine<NemoFamily>;
 
-/// Opens the `NemoChonk` GGUF at `path` with a `ctx`-token window (`<= 0`:
-/// sized from RAM). `NemoChonk` runs on the CPU: `--metal` is refused until
-/// the Metal backend is wired, and with no choice the CPU is used rather
-/// than the shared Metal-first order.
+/// [`NemoEngine::open`]: the `NemoChonk` GGUF at `path` with a `ctx`-token
+/// window (`<= 0`: sized from RAM), on the CPU.
 ///
 /// # Errors
 /// `--metal`, `--cuda`, or anything [`NativeEngine::open`] refuses.
 pub fn open(path: &Path, ctx: i32, backend: Option<Backend>) -> Result<NemoEngine, EngineError> {
-    match backend {
-        Some(Backend::Metal) => Err(EngineError::new(METAL_REFUSAL)),
-        Some(Backend::Cuda) => Err(EngineError::new(
-            "NemoChonk has no CUDA kernels; run it with --cpu",
-        )),
-        Some(Backend::Cpu) | None => NemoEngine::open(path, ctx, Some(Backend::Cpu)),
-    }
+    NemoEngine::open(path, ctx, backend)
 }
 
 impl NativeFamily for NemoFamily {
@@ -867,9 +939,12 @@ impl NativeFamily for NemoFamily {
     type Translator = NemoTranslator;
     const LABEL: &'static str = "nemo";
     const SUPPORTS_CUDA: bool = false;
+    /// Not until the Metal backend is wired: the shared device order then
+    /// skips Metal, and `--metal` is refused before the file is touched.
+    const SUPPORTS_METAL: bool = false;
 
-    /// Refuses a Metal device, so the shared open's Metal-first default
-    /// cannot run a CPU session labelled Metal: [`open`] asks for the CPU.
+    /// Refuses a Metal device all the same, for a caller that hands one in
+    /// directly: a CPU session must never be labelled Metal.
     fn open(
         path: &Path,
         device: &Device,
@@ -945,15 +1020,17 @@ impl NativeFamily for NemoFamily {
         kind: Kind,
         text: &str,
         prev: Option<Kind>,
-        _think: bool,
-        trusted_len: usize,
+        think: bool,
+        _trusted_len: usize,
     ) -> Vec<u32> {
-        render_with(&self.vocab, kind, text, prev, self.effort, trusted_len)
+        render_section(&self.vocab, &self.ids, kind, text, prev, self.effort, think)
     }
 
-    /// Nothing: the reply starts right after `[/INST]` or `[/TOOL_RESULTS]`.
-    fn generation_prefix(&self, _last: Option<Kind>, _think: bool) -> Vec<u32> {
-        Vec::new()
+    /// The reply starts right after `[/INST]` or `[/TOOL_RESULTS]`; under
+    /// `--nothink` it starts with a closed `[THINK][/THINK]`
+    /// ([`nothink_opening`]).
+    fn generation_prefix(&self, last: Option<Kind>, think: bool) -> Vec<u32> {
+        nothink_opening(&self.ids, last, think)
     }
 
     fn closed_think_reply(&self) -> Option<(String, Vec<u32>)> {
@@ -1033,21 +1110,24 @@ mod tests {
 
     #[test]
     fn checkpoints_stay_within_the_budget() {
-        let real = session_config(4096, 32 << 20);
-        assert_eq!(real.checkpoints, 16);
-        assert_eq!(real.checkpoint_every, 64);
-        assert!(real.checkpoints * (32 << 20) <= CKPT_BUDGET_BYTES);
+        // 30 MiB measured on the shipped model; 32 MiB is the bound
+        for ckpt in [30 << 20, 32 << 20] {
+            let real = session_config(4096, ckpt);
+            assert_eq!(real.checkpoints, 96);
+            assert_eq!(real.checkpoint_every, 64);
+            assert!(real.checkpoints * ckpt <= CKPT_BUDGET_BYTES);
+        }
         assert_eq!(
-            session_config(4096, 1 << 30).checkpoints,
+            session_config(4096, 4 << 30).checkpoints,
             2,
             "never below two"
         );
         assert_eq!(
             session_config(4096, 4096).checkpoints,
-            16,
-            "never above sixteen"
+            MAX_CKPTS,
+            "never above the cap"
         );
-        assert_eq!(session_config(4096, 0).checkpoints, 16);
+        assert_eq!(session_config(4096, 0).checkpoints, MAX_CKPTS);
     }
 
     #[test]
@@ -1298,6 +1378,78 @@ mod tests {
     }
 
     #[test]
+    fn nothink_opens_new_replies_with_a_closed_block() {
+        let (_, ids) = toy();
+        let closed = vec![ids.think, ids.think_end];
+        for last in [None, Some(Kind::User), Some(Kind::ToolResult)] {
+            assert_eq!(nothink_opening(&ids, last, false), closed, "{last:?}");
+            assert!(nothink_opening(&ids, last, true).is_empty(), "{last:?}");
+        }
+        // a resumed reply already opened
+        assert!(nothink_opening(&ids, Some(Kind::Assistant), false).is_empty());
+    }
+
+    #[test]
+    fn a_nothink_reply_renders_back_to_the_prefix_and_its_ids() {
+        let (v, ids) = toy();
+        let sampled = [
+            plain(&v, "Paris, caffè ☕."),
+            vec![ids.tool_calls],
+            plain(&v, "f"),
+            vec![ids.args],
+            plain(&v, "{}"),
+        ]
+        .concat();
+        let mut tr = NemoTranslator::default();
+        let text = run(&v, &ids, &mut tr, &sampled);
+        let section = |text: &str, prev, think| {
+            render_section(&v, &ids, Kind::Assistant, text, prev, Effort::Low, think)
+        };
+        // recorded as the generation prefix followed by the sampled ids
+        let recorded = [
+            nothink_opening(&ids, Some(Kind::User), false),
+            sampled.clone(),
+        ]
+        .concat();
+        assert_eq!(section(&text, Some(Kind::User), false), recorded);
+        // with reasoning on, or after another reply span, no block
+        assert_eq!(section(&text, Some(Kind::User), true), sampled);
+        assert_eq!(section(&text, Some(Kind::Assistant), false), sampled);
+        // an empty reply is never recorded and renders to nothing
+        assert!(section("", Some(Kind::User), false).is_empty());
+        // a reply that opens its own block (the closed-think recovery's, or
+        // one written while reasoning was on) gets no second one
+        let (rtext, rids) = ids.closed_think_reply();
+        let recovery = format!("{rtext}{text}");
+        assert_eq!(
+            section(&recovery, Some(Kind::User), false),
+            [rids, sampled].concat()
+        );
+        assert_eq!(
+            section("<think>r</think>a", Some(Kind::User), false)
+                .iter()
+                .filter(|&&i| i == ids.think)
+                .count(),
+            1
+        );
+        // other sections are render_with's
+        for kind in [Kind::User, Kind::ToolResult] {
+            assert_eq!(
+                render_section(
+                    &v,
+                    &ids,
+                    kind,
+                    "x",
+                    Some(Kind::Assistant),
+                    Effort::Low,
+                    false
+                ),
+                render_with(&v, kind, "x", Some(Kind::Assistant), Effort::Low, 0)
+            );
+        }
+    }
+
+    #[test]
     fn every_template_control_but_think_and_calls_stops() {
         let (v, ids) = toy();
         for name in STOP_CONTROLS {
@@ -1335,7 +1487,9 @@ mod tests {
     fn effort_change_invalidates() {
         assert!(think_changed(ThinkMode::Low, ThinkMode::Max));
         assert!(think_changed(ThinkMode::Medium, ThinkMode::Low));
-        assert!(!think_changed(ThinkMode::Off, ThinkMode::Low));
+        assert!(think_changed(ThinkMode::Off, ThinkMode::Low));
+        assert!(think_changed(ThinkMode::Low, ThinkMode::Off));
+        assert!(!think_changed(ThinkMode::Off, ThinkMode::Off));
         assert!(!think_changed(ThinkMode::Medium, ThinkMode::Level(40)));
         assert_eq!(effort_of(ThinkMode::Off), Effort::Low);
         assert_eq!(effort_of(ThinkMode::Medium), Effort::High);

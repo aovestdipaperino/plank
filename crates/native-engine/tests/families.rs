@@ -28,7 +28,7 @@ mod nemochonk {
     use engine_api::Backend;
     use engine_api::engine::{Engine, EngineEvent, GenerationOptions, Prompt, ThinkMode};
     use native_engine::nativeengine::NativeSession;
-    use native_engine::nemochonkengine::{self, METAL_REFUSAL, NemoEngine};
+    use native_engine::nemochonkengine::{self, NemoEngine};
     use qwen4_engine::nemochonk::toy::{self, ToyDims};
     use qwen4_engine::qwen4::payload::{self, Shape};
 
@@ -136,7 +136,7 @@ mod nemochonk {
         );
         assert!(
             e.session.last_replay() <= 64,
-            "a cut replays at most one checkpoint interval, not the prompt ({})",
+            "the cut restored a nearby checkpoint rather than replaying the prompt ({})",
             e.session.last_replay()
         );
     }
@@ -190,20 +190,31 @@ mod nemochonk {
         assert!(probe.common > 0 && !probe.rebuilds_from_zero(), "{probe:?}");
     }
 
+    /// The family declares no Metal kernels: the generic opener (the root's
+    /// `make_native_engine`, the GPU-yield reopen) puts it on the CPU with no
+    /// device chosen, and `--metal`/`--cuda` are refused naming `--cpu`.
     #[test]
     fn nemochonk_refuses_metal_until_plan4() {
         let toy = Toy::new("metal");
-        let err = nemochonkengine::open(toy.path(), 512, Some(Backend::Metal))
-            .expect_err("metal refused");
-        assert_eq!(err.to_string(), METAL_REFUSAL);
-        assert!(nemochonkengine::open(toy.path(), 512, Some(Backend::Cuda)).is_err());
-        let cpu = nemochonkengine::open(toy.path(), 512, Some(Backend::Cpu)).expect("cpu");
+        let err =
+            NemoEngine::open(toy.path(), 512, Some(Backend::Metal)).expect_err("metal refused");
+        assert_eq!(
+            err.to_string(),
+            "nemo has no Metal kernels yet; run it with --cpu"
+        );
+        let err = NemoEngine::open(toy.path(), 512, Some(Backend::Cuda)).expect_err("cuda");
+        assert_eq!(
+            err.to_string(),
+            "nemo has no CUDA kernels yet; run it with --cpu"
+        );
+        let cpu = NemoEngine::open(toy.path(), 512, Some(Backend::Cpu)).expect("cpu");
         assert!(cpu.is_local());
-        // the shared Metal-first default never reaches a Metal path
-        if cfg!(target_os = "macos") {
-            let err = NemoEngine::open(toy.path(), 512, None).expect_err("metal device");
-            assert_eq!(err.to_string(), METAL_REFUSAL);
-        }
+        assert_eq!(cpu.device_name(), "cpu");
+        // the shared default skips Metal on every platform
+        let auto = NemoEngine::open(toy.path(), 512, None).expect("default device");
+        assert_eq!(auto.device_name(), "cpu");
+        let alias = nemochonkengine::open(toy.path(), 512, None).expect("alias");
+        assert_eq!(alias.device_name(), "cpu");
     }
 
     #[test]
@@ -233,7 +244,8 @@ mod nemochonk {
 
     /// A pass interrupted right after its prefill writes nothing, so no
     /// reply is recorded; the next turn, with or without an empty assistant
-    /// section, reuses the prompt and keeps transcript and KV in step.
+    /// section, reuses the whole recorded prompt and keeps transcript and KV
+    /// in step.
     #[test]
     fn an_empty_reply_keeps_the_transcript_and_the_kv_consistent() {
         let toy = Toy::new("empty");
@@ -257,8 +269,18 @@ mod nemochonk {
                 .expect("generate");
             assert!(stats.interrupted);
             assert_eq!(stats.generated, 0);
-            let live = e.session.tokens().len();
-            assert_eq!(transcript_ids(&e), e.session.tokens());
+            // Under `--nothink` the generation prefix, a closed
+            // `[THINK][/THINK]`, was prefilled with the prompt, but an empty
+            // reply records nothing, so the session holds those two ids past
+            // the transcript; the next pass cuts them like any unrecorded
+            // tail.
+            let held = transcript_ids(&e);
+            let ids = e.family.ids();
+            assert_eq!(
+                e.session.tokens(),
+                &[held.clone(), vec![ids.think, ids.think_end]].concat()[..]
+            );
+            let live = held.len();
             let t2 = if empty_assistant {
                 format!("{T1}[assistant]\n\n[user]\nagain\n")
             } else {
@@ -281,6 +303,100 @@ mod nemochonk {
         }
     }
 
+    /// The agent's closed-think recovery: the session reasons, the pass runs
+    /// `Off`. The reply opens with the family's `<think></think>` (text and
+    /// ids), exactly one `[THINK]` (no `--nothink` prefix on top), and the
+    /// transcript stays the session's tokens.
+    #[test]
+    fn the_closed_think_recovery_opens_with_one_closed_block() {
+        let toy = Toy::new("recovery");
+        let mut e = nemochonkengine::open(toy.path(), 512, None).expect("open toy");
+        e.set_think_mode(ThinkMode::Medium);
+        let text = run(&mut e, T1, 6);
+        assert!(text.starts_with("<think></think>"), "{text:?}");
+        let ids = e.family.ids();
+        let span = last_span_ids(&e);
+        assert_eq!(&span[..2], &[ids.think, ids.think_end], "{span:?}");
+        assert_eq!(span.iter().filter(|&&i| i == ids.think).count(), 1);
+        assert_eq!(transcript_ids(&e), e.session.tokens());
+    }
+
+    /// A reply recorded under session-wide `--nothink` (prefix ids plus the
+    /// sampled ones, text without the block) renders back from its text
+    /// with the block in place, so a rebuild reuses the span. The toy's
+    /// random weights sample arbitrary bytes, whose text (with U+FFFD for a
+    /// broken sequence) need not tokenize back to them, so the reply ids are
+    /// compared exactly only when the text round-trips; the unit test
+    /// `a_nothink_reply_renders_back_to_the_prefix_and_its_ids` covers the
+    /// exact case on chosen ids.
+    #[test]
+    fn a_nothink_reply_rerenders_to_its_recorded_ids() {
+        let toy = Toy::new("rerender");
+        let mut a = toy.engine();
+        let reply = run(&mut a, T1, 6);
+        assert!(
+            !reply.is_empty() && !reply.starts_with("<think>"),
+            "{reply:?}"
+        );
+        let ids = a.family.ids();
+        let recorded = transcript_ids(&a);
+        assert_eq!(recorded, a.session.tokens());
+        let span = last_span_ids(&a);
+        assert_eq!(&span[..2], &[ids.think, ids.think_end]);
+        let prompt = &recorded[..recorded.len() - span.len()];
+        // a fresh engine renders the same conversation from text alone
+        let mut b = toy.engine();
+        b.reconcile(&format!("{T1}[assistant]\n{reply}\n"));
+        let rebuilt = transcript_ids(&b);
+        let text_ids: Vec<u32> = b
+            .family
+            .vocab()
+            .tokenize_text(&reply)
+            .into_iter()
+            .map(|t| u32::try_from(t).expect("id"))
+            .collect();
+        assert_eq!(
+            rebuilt,
+            [prompt, &[ids.think, ids.think_end][..], &text_ids].concat(),
+            "{reply:?}"
+        );
+        if text_ids == span[2..] {
+            assert_eq!(rebuilt, recorded, "{reply:?}");
+        }
+    }
+
+    /// A snapshot restored into a new engine holds one checkpoint, at its
+    /// own depth; a cut below it replays from zero and gives the state of a
+    /// fresh run, bit for bit.
+    #[test]
+    fn a_cut_below_a_restored_snapshot_is_exact() {
+        let toy = Toy::new("snapcut");
+        let mut a = toy.engine();
+        run(&mut a, T1, 8);
+        let toks = a.session.tokens().to_vec();
+        let kv = a.get_kv().expect("snapshot");
+        let mut b = toy.engine();
+        b.set_kv(&kv).expect("restore");
+        assert_eq!(b.session.tokens(), &toks[..]);
+        let k = toks.len() / 2;
+        assert_eq!(b.session.truncate(k), k);
+        assert_eq!(b.session.last_replay(), k, "replayed from zero");
+        let got = b.session.step(toks[k]).expect("step after cut");
+        let mut fresh = toy.engine();
+        fresh
+            .session
+            .prefill(&toks[..k], &|| false)
+            .expect("fresh prefill");
+        let want = fresh.session.step(toks[k]).expect("fresh step");
+        assert_finite(&want);
+        assert!(
+            got.iter()
+                .zip(&want)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "logits after a cut below the restored depth differ from a fresh run"
+        );
+    }
+
     /// `$NEMOCHONK_GGUF`, else the default install.
     fn real_gguf() -> Option<PathBuf> {
         let p = std::env::var_os("NEMOCHONK_GGUF")
@@ -294,23 +410,29 @@ mod nemochonk {
         p.exists().then_some(p)
     }
 
-    #[test]
-    #[ignore = "long: opens the 53 GB NemoChonk GGUF"]
-    fn nemochonk_real_says_paris() {
+    /// The ids of the transcript's last span.
+    fn last_span_ids(e: &NemoEngine) -> Vec<u32> {
+        let n = e.transcript.spans().last().map_or(0, |s| s.ntokens);
+        let ids = transcript_ids(e);
+        ids[ids.len() - n..].to_vec()
+    }
+
+    /// Opens the real model with the session at `session`, asks for the
+    /// capital of France in a pass at `pass`, and returns the engine and the
+    /// streamed text; `None` without the file.
+    fn real_paris(session: ThinkMode, pass: ThinkMode, n: i32) -> Option<(NemoEngine, String)> {
         let Some(path) = real_gguf() else {
             println!("skipped: no NemoChonk GGUF");
-            return;
+            return None;
         };
         let t = std::time::Instant::now();
         let mut e = nemochonkengine::open(&path, 2048, None).expect("open");
-        // Low effort with reasoning allowed: under `Off` `[THINK]` is banned
-        // and the model, which still wants to reason, opens with
-        // `[TOOL_CALLS]` and writes its reasoning as prose instead.
-        e.set_think_mode(ThinkMode::Low);
+        e.set_think_mode(session);
         println!(
-            "open: {:.1}s ({}); checkpoint {} MiB, {} kept",
+            "open: {:.1}s ({}, {}); checkpoint {} MiB, {} kept",
             t.elapsed().as_secs_f64(),
             e.model_name(),
+            e.device_name(),
             e.session.ckpt_bytes() >> 20,
             e.session.checkpoint_budget()
         );
@@ -323,8 +445,8 @@ mod nemochonk {
             .generate(
                 Prompt::Flat(flat),
                 &GenerationOptions {
-                    think_mode: ThinkMode::Low,
-                    ..opts(256)
+                    think_mode: pass,
+                    ..opts(n)
                 },
                 &|| false,
                 &|| true,
@@ -347,6 +469,36 @@ mod nemochonk {
             stats.tps,
             t.elapsed().as_secs_f64()
         );
+        Some((e, text))
+    }
+
+    /// Low effort with reasoning on: the model reasons briefly in
+    /// `[THINK]`, then answers.
+    #[test]
+    #[ignore = "long: opens the 53 GB NemoChonk GGUF"]
+    fn nemochonk_real_says_paris() {
+        let Some((_, text)) = real_paris(ThinkMode::Low, ThinkMode::Low, 256) else {
+            return;
+        };
         assert!(text.contains("Paris"), "{text:?}");
+    }
+
+    /// `--nothink`: the reply opens with a closed `[THINK][/THINK]` the
+    /// generation prefix supplies (not streamed, so the visible text has no
+    /// `<think>` at all), and the model answers directly: "Paris", no tool
+    /// call stanza and no reasoning block in the text. The recorded span
+    /// starts with the closed block.
+    #[test]
+    #[ignore = "long: opens the 53 GB NemoChonk GGUF"]
+    fn nemochonk_real_nothink_says_paris() {
+        let Some((e, text)) = real_paris(ThinkMode::Off, ThinkMode::Off, 64) else {
+            return;
+        };
+        assert!(text.contains("Paris"), "{text:?}");
+        assert!(!text.contains("[TOOL_CALLS]"), "{text:?}");
+        assert!(!text.contains("<think>"), "{text:?}");
+        let ids = e.family.ids();
+        assert_eq!(&last_span_ids(&e)[..2], &[ids.think, ids.think_end]);
+        assert_eq!(transcript_ids(&e), e.session.tokens());
     }
 }
