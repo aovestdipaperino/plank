@@ -44,11 +44,20 @@ pub enum Message {
     System(String),
     User(String),
     /// Reasoning (rendered as `[THINK]..[/THINK]` when non-empty), text, calls.
+    ///
+    /// An assistant run always closes with `</s>`: the template's
+    /// `message.prefix` (continue a partial assistant message, no `</s>`) is
+    /// not supported.
     Assistant {
         reasoning: String,
         content: String,
         calls: Vec<ToolCall>,
     },
+    /// A tool result, rendered in message order. The template reorders a run
+    /// of results by matching each `tool_call_id` to the preceding calls' ids
+    /// (calls' order, unmatched results last). These types carry no ids, so
+    /// callers must supply results in the order of the calls they answer
+    /// (plank's dispatcher does).
     ToolResult(String),
 }
 
@@ -146,14 +155,20 @@ fn content(text: &str, wrote_text: &mut bool, out: &mut String) {
 /// generation prompt (the model starts after `[/INST]` or `[/TOOL_RESULTS]`),
 /// so `add_generation_prompt` has no effect; it is kept for symmetry with
 /// other families.
+///
+/// Limits: tool results are rendered in message order, not reordered by
+/// `tool_call_id` as the template does (see [`Message::ToolResult`]; callers
+/// must supply them in the order of the calls they answer). An assistant run
+/// always closes with `</s>`; the template's `message.prefix` (continuing a
+/// partial assistant message without `</s>`) is not supported, so a
+/// conversation ending with an assistant message renders with `</s>`.
 #[must_use]
 pub fn render(
     messages: &[Message],
     tools: &[Tool],
     effort: Effort,
-    add_generation_prompt: bool,
+    _add_generation_prompt: bool,
 ) -> String {
-    let _ = add_generation_prompt;
     let mut out = String::new();
     let mut first_user = true;
     let mut wrote_text = false;
@@ -260,6 +275,88 @@ mod tests {
         assert_eq!(
             render(&m, &[], Effort::High, true),
             render(&m, &[], Effort::High, false)
+        );
+    }
+
+    const SETTINGS: &str = "[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]";
+
+    fn asst(reasoning: &str, content: &str, calls: &[(&str, &str)]) -> Message {
+        Message::Assistant {
+            reasoning: reasoning.into(),
+            content: content.into(),
+            calls: calls
+                .iter()
+                .map(|(n, a)| ToolCall {
+                    name: (*n).into(),
+                    arguments: (*a).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn consecutive_assistants_join_text_and_emit_calls_once() {
+        let m = [
+            Message::User("hi".into()),
+            asst("", "a", &[("f", "")]),
+            asst("", "b", &[("g", "{\"x\": 1}")]),
+        ];
+        assert_eq!(
+            render(&m, &[], Effort::High, true),
+            format!(
+                "{SETTINGS}[INST]hi[/INST]a\n\nb[TOOL_CALLS]f[ARGS]{{}}[TOOL_CALLS]g[ARGS]{{\"x\": 1}}</s>"
+            )
+        );
+    }
+
+    #[test]
+    fn assistant_with_reasoning_and_empty_content() {
+        let m = [Message::User("hi".into()), asst("r", "", &[])];
+        assert_eq!(
+            render(&m, &[], Effort::High, true),
+            format!("{SETTINGS}[INST]hi[/INST][THINK]r[/THINK]</s>")
+        );
+    }
+
+    #[test]
+    fn empty_system_content() {
+        let m = [Message::System(String::new()), Message::User("hi".into())];
+        assert_eq!(
+            render(&m, &[], Effort::High, true),
+            format!("[SYSTEM_PROMPT][/SYSTEM_PROMPT]{SETTINGS}[INST]hi[/INST]")
+        );
+    }
+
+    #[test]
+    fn two_system_messages_do_not_join() {
+        let m = [
+            Message::System("a".into()),
+            Message::System("b".into()),
+            Message::User("hi".into()),
+        ];
+        assert_eq!(
+            render(&m, &[], Effort::High, true),
+            format!(
+                "[SYSTEM_PROMPT]a[/SYSTEM_PROMPT][SYSTEM_PROMPT]b[/SYSTEM_PROMPT]{SETTINGS}[INST]hi[/INST]"
+            )
+        );
+    }
+
+    #[test]
+    fn conversation_ending_with_assistant_closes_with_eos() {
+        let m = [Message::User("hi".into()), asst("", "yo", &[])];
+        assert_eq!(
+            render(&m, &[], Effort::High, false),
+            format!("{SETTINGS}[INST]hi[/INST]yo</s>")
+        );
+    }
+
+    #[test]
+    fn consecutive_users_share_one_inst_pair() {
+        let m = [Message::User("a".into()), Message::User("b".into())];
+        assert_eq!(
+            render(&m, &[], Effort::High, true),
+            format!("{SETTINGS}[INST]a\n\nb[/INST]")
         );
     }
 

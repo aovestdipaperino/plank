@@ -64,7 +64,7 @@ fn effort(v: &Value) -> Effort {
 fn render_matches_the_gguf_template() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/nemochonk/chat.json")).expect("fixture");
-    assert!(cases.len() >= 4);
+    assert_eq!(cases.len(), 6, "fixture case count");
     for (i, c) in cases.iter().enumerate() {
         let prompt = c["prompt"].as_str().expect("prompt");
         assert!(!prompt.is_empty(), "case {i}");
