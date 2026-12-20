@@ -44,7 +44,15 @@ struct NaxMidHandoff {
 /// `t == 0` or `t > s.cap_tokens`, mismatched or unsupported expert weight
 /// types, or a Metal failure.
 pub fn step(batch: &mut Batch<'_>, scratch: &Scratch, w: &ResFfn, t: usize) -> Result<()> {
-    step_with_r(batch, scratch, w, scratch.r.all(), scratch.inj.all(), t)
+    step_impl(
+        batch,
+        scratch,
+        w,
+        scratch.r.all(),
+        scratch.inj.all(),
+        t,
+        false,
+    )
 }
 
 /// [`step`] targeting explicit residual and inject buffers `r` and `inj` (used
@@ -56,6 +64,49 @@ pub(crate) fn step_with_r(
     r: View<'_>,
     inj: View<'_>,
     t: usize,
+) -> Result<()> {
+    step_impl(batch, scratch, w, r, inj, t, true)
+}
+
+fn shared_expert_mid_dense(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResFfn,
+    t: usize,
+) -> Result<()> {
+    dense::gemv(
+        batch,
+        scratch.sh_gate.all(),
+        &w.gate_shexp,
+        scratch.mixed.all(),
+        t,
+    )?;
+    dense::gemv(
+        batch,
+        scratch.sh_up.all(),
+        &w.up_shexp,
+        scratch.mixed.all(),
+        t,
+    )?;
+    ops::swiglu(
+        batch,
+        scratch.sh_mid.all(),
+        scratch.sh_gate.all(),
+        scratch.sh_up.all(),
+        t * N_FF_EXP,
+        0.0,
+        1.0,
+    )
+}
+
+fn step_impl(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResFfn,
+    r: View<'_>,
+    inj: View<'_>,
+    t: usize,
+    allow_grouped: bool,
 ) -> Result<()> {
     if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
@@ -88,29 +139,7 @@ pub(crate) fn step_with_r(
     if t > 64 {
         moe_build_lists(batch, scratch, t)?;
         let handoff = moe_mm_mid(batch, scratch, w, t)?;
-        dense::gemv(
-            batch,
-            scratch.sh_gate.all(),
-            &w.gate_shexp,
-            scratch.mixed.all(),
-            t,
-        )?;
-        dense::gemv(
-            batch,
-            scratch.sh_up.all(),
-            &w.up_shexp,
-            scratch.mixed.all(),
-            t,
-        )?;
-        ops::swiglu(
-            batch,
-            scratch.sh_mid.all(),
-            scratch.sh_gate.all(),
-            scratch.sh_up.all(),
-            t * N_FF_EXP,
-            0.0,
-            1.0,
-        )?;
+        shared_expert_mid_dense(batch, scratch, w, t)?;
         moe_mm_down(batch, scratch, w, t, handoff.as_ref())?;
         dense::gemv(
             batch,
@@ -122,34 +151,17 @@ pub(crate) fn step_with_r(
         return moe_reduce(batch, scratch, r, inj, t, true);
     }
 
-    // ds4.c ~59807-59856: T in 9..=64 runs the shared expert as dense GEMMs
-    // and per-row routed experts without slot 8; T <= 8 keeps the shared
-    // expert as slot 8.
-    let shared_dense = t > 8;
+    // Small-batch grouped MoE (`T in 2..=8` with Q4_K gate/up experts):
+    // builds per-expert token lists so duplicate routed experts across tokens
+    // are read once (`kernel_qwen4_moe_mid_q4k_grouped`) and the shared expert
+    // runs as streaming dense matvecs (read once instead of T times).
+    let use_grouped = allow_grouped
+        && (2..=8).contains(&t)
+        && w.gate_exps.ty == WType::Q4K
+        && env_bool("PLANK_QWEN4_MOE_GROUPED").unwrap_or(true);
+    let shared_dense = t > 8 || use_grouped;
     if shared_dense {
-        dense::gemv(
-            batch,
-            scratch.sh_gate.all(),
-            &w.gate_shexp,
-            scratch.mixed.all(),
-            t,
-        )?;
-        dense::gemv(
-            batch,
-            scratch.sh_up.all(),
-            &w.up_shexp,
-            scratch.mixed.all(),
-            t,
-        )?;
-        ops::swiglu(
-            batch,
-            scratch.sh_mid.all(),
-            scratch.sh_gate.all(),
-            scratch.sh_up.all(),
-            t * N_FF_EXP,
-            0.0,
-            1.0,
-        )?;
+        shared_expert_mid_dense(batch, scratch, w, t)?;
         dense::gemv(
             batch,
             scratch.sh_out.all(),
@@ -158,7 +170,12 @@ pub(crate) fn step_with_r(
             t,
         )?;
     }
-    moe_mid(batch, scratch, w, t, !shared_dense)?;
+    if use_grouped {
+        moe_build_lists(batch, scratch, t)?;
+        moe_mid_q4k_grouped(batch, scratch, w, t)?;
+    } else {
+        moe_mid(batch, scratch, w, t, !shared_dense)?;
+    }
     moe_down(batch, scratch, w, t, !shared_dense)?;
     moe_reduce(batch, scratch, r, inj, t, shared_dense)
 }
@@ -257,7 +274,7 @@ fn moe_mid(
             // ds4_metal.m ~49652-49666: on M5 at T <= 2, nr = 1, nsg = 4
             // (kernel_qwen4_moe_mid_q4k_nr1); elsewhere nr = 2, nsg = 2
             // (kernel_qwen4_moe_mid_q4k).
-            let (kernel, nr, nsg) = if is_m5 && t <= 2 {
+            let (kernel, nr, nsg) = if is_m5 && t <= 3 {
                 ("kernel_qwen4_moe_mid_q4k_nr1", 1usize, 4usize)
             } else {
                 ("kernel_qwen4_moe_mid_q4k", 2usize, 2usize)
@@ -270,8 +287,8 @@ fn moe_mid(
                 Grid::Groups([N_FF_EXP.div_ceil(rows_per_tg), n_out, t], [32 * nsg, 1, 1]),
             )
         }
-        WType::Q8_0 => {
-            // ds4_metal.m ~48402-48449: on M5, Q8_0 specialises with
+        WType::Q6K | WType::Q8_0 => {
+            // ds4_metal.m ~48402-48449: on M5, Q8_0 / Q6_K specialises with
             // function constants 901..=904, nr = 1, nsg = 2; elsewhere
             // generic nr = 2, nsg = 4.
             if is_m5 {
@@ -303,6 +320,60 @@ fn moe_mid(
             "qwen4 moe_mid unsupported expert type {other:?}"
         ))),
     }
+}
+
+/// Grouped `Q4_K` mid projection (`kernel_qwen4_moe_mid_q4k_grouped`, `NR = 2`):
+/// each unique expert across the `t` tokens is read once per 4 token-slots that
+/// select it, writing identical outputs to [`moe_mid`].
+fn moe_mid_q4k_grouped(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResFfn,
+    t: usize,
+) -> Result<()> {
+    let weight_type = w.gate_exps.ty.ggml_type();
+    let row_bytes = w.gate_exps.ty.row_bytes(N_EMBD);
+    let expert_bytes = row_bytes as u64 * N_FF_EXP as u64;
+    let args = MoeArgs {
+        n_tokens: u32::try_from(t).map_err(|_| Error::Format("moe_mid_grouped n_tokens".into()))?,
+        n_slots: u32::try_from(N_EXPERT_USED)
+            .map_err(|_| Error::Format("moe_mid_grouped n_slots".into()))?,
+        in_dim: u32::try_from(N_EMBD)
+            .map_err(|_| Error::Format("moe_mid_grouped in_dim".into()))?,
+        out_rows: u32::try_from(N_FF_EXP)
+            .map_err(|_| Error::Format("moe_mid_grouped out_rows".into()))?,
+        weight_type,
+        row_bytes: u32::try_from(row_bytes)
+            .map_err(|_| Error::Format("moe_mid_grouped row_bytes".into()))?,
+        expert_bytes,
+        has_shared: 0,
+        shared_type: 0,
+        shared_row_bytes: 0,
+        n_total_expert: u32::try_from(N_EXPERT)
+            .map_err(|_| Error::Format("moe_mid_grouped n_total_expert".into()))?,
+        list_cap: u32::try_from(scratch.cap_tokens)
+            .map_err(|_| Error::Format("moe_mid_grouped list_cap".into()))?,
+        pad0: 0,
+    };
+    let (nr, nsg) = (2usize, 2usize);
+    let rows_per_tg = nr * nsg;
+    batch.dispatch(
+        "kernel_qwen4_moe_mid_q4k_grouped",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.gate_exps.buf.all())
+            .buf(2, w.up_exps.buf.all())
+            .buf(3, scratch.selected.all())
+            .buf(4, scratch.mixed.all())
+            .buf(5, scratch.mid.all())
+            .buf(6, scratch.moe_lists.all())
+            .buf(7, scratch.moe_counts.all()),
+        Grid::Groups(
+            [N_FF_EXP.div_ceil(rows_per_tg), N_EXPERT_USED, t],
+            [32 * nsg, 1, 1],
+        ),
+    )
 }
 
 /// `ds4_gpu_qwen4_moe_down_tensor` (`ds4_metal.m` ~49672).
@@ -362,8 +433,9 @@ fn moe_down(
         .buf(5, sh_down);
 
     match w.down_exps.ty {
-        WType::Q4K | WType::Q8_0 => {
-            let specialize = w.down_exps.ty == WType::Q8_0 && batch.context().is_m5();
+        WType::Q4K | WType::Q6K | WType::Q8_0 => {
+            let specialize =
+                matches!(w.down_exps.ty, WType::Q6K | WType::Q8_0) && batch.context().is_m5();
             if specialize {
                 let (nr, nsg) = (1usize, 2usize);
                 let rows_per_tg = nr * nsg;
@@ -452,7 +524,7 @@ fn moe_mm_tiles(n_tokens: usize, mid: bool, is_m5: bool) -> u32 {
 
 /// `qwen4_moe_mm_nt` (`ds4_metal.m` ~49845).
 fn moe_mm_nt(n_tokens: usize, weight_type: u32, env_name: &str, is_m5: bool) -> u32 {
-    let default_nt = if (weight_type == 12 || weight_type == 39) && n_tokens >= 4096 && is_m5 {
+    let default_nt = if matches!(weight_type, 12 | 14 | 39) && n_tokens >= 4096 && is_m5 {
         8
     } else {
         4
@@ -473,7 +545,7 @@ fn moe_mm_nax_level(weight_type: u32) -> i64 {
     {
         return parsed;
     }
-    if matches!(weight_type, 10 | 12 | 16 | 39) {
+    if matches!(weight_type, 10 | 12 | 14 | 16 | 39) {
         2
     } else {
         0
@@ -483,7 +555,7 @@ fn moe_mm_nax_level(weight_type: u32) -> i64 {
 /// `qwen4_moe_mm_nax` (`ds4_metal.m` ~49892): token tile width (32 or 64), or
 /// 0 for the simdgroup path.
 fn moe_mm_nax(tensor_api: bool, weight_type: u32) -> u32 {
-    if !tensor_api || !matches!(weight_type, 10 | 12 | 16 | 39) {
+    if !tensor_api || !matches!(weight_type, 10 | 12 | 14 | 16 | 39) {
         return 0;
     }
     let n = moe_mm_nax_level(weight_type);
@@ -513,7 +585,7 @@ fn moe_mm_tails(weight_type: u32, nt: u32, is_m5: bool) -> bool {
     }
     match env_bool("DS4_QWEN4_MOE_TAILS") {
         Some(v) => v,
-        None => matches!(weight_type, 12 | 39) && is_m5,
+        None => matches!(weight_type, 12 | 14 | 39) && is_m5,
     }
 }
 
@@ -597,7 +669,7 @@ fn moe_mm_mid(
     w: &ResFfn,
     t: usize,
 ) -> Result<Option<NaxMidHandoff>> {
-    if !matches!(w.gate_exps.ty, WType::Q4K | WType::Q8_0) {
+    if !matches!(w.gate_exps.ty, WType::Q4K | WType::Q6K | WType::Q8_0) {
         return Err(Error::Unsupported(format!(
             "qwen4 moe_mm_mid unsupported expert type {:?}",
             w.gate_exps.ty
@@ -817,7 +889,7 @@ fn moe_mm_down(
     t: usize,
     handoff: Option<&NaxMidHandoff>,
 ) -> Result<()> {
-    if !matches!(w.down_exps.ty, WType::Q4K | WType::Q8_0) {
+    if !matches!(w.down_exps.ty, WType::Q4K | WType::Q6K | WType::Q8_0) {
         return Err(Error::Unsupported(format!(
             "qwen4 moe_mm_down unsupported expert type {:?}",
             w.down_exps.ty

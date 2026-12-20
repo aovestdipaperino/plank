@@ -48,7 +48,8 @@ pub fn mix(
     }
     hc_norm(batch, scratch, w, r, t)?;
     dense::gemv(batch, scratch.lo.all(), &w.down, scratch.xn.all(), t)?;
-    if t > 8 {
+    let use_batched = t > 8 || (w.up.ty == WType::Q4K && t > 4);
+    if use_batched {
         hc_lo_act(batch, scratch, w, t)?;
         dense::gemv(batch, scratch.hc_u.all(), &w.up, scratch.hc_lo_act.all(), t)?;
         hc_mix_rows(batch, scratch, t)
@@ -104,9 +105,44 @@ fn hc_norm(
     )
 }
 
-/// `ds4_gpu_qwen4_hc_gate_mix_tensor` (`ds4_metal.m` ~48656) for T <= 2.
+/// `ds4_gpu_qwen4_hc_gate_mix_tensor` (`ds4_metal.m` ~48656) for small `t`.
 fn hc_gate_mix(b: &mut Batch<'_>, s: &Scratch, w: &ResHc, t: usize) -> Result<()> {
     let n_rank = w.down.rows;
+    if w.up.ty == WType::Q4K {
+        if !n_rank.is_multiple_of(256) || t == 0 || t > 4 {
+            return Err(Error::Format(format!(
+                "qwen4 hc_gate_mix_q4k bad rank={n_rank} t={t}"
+            )));
+        }
+        let kernel = match t {
+            1 => "kernel_qwen4_hc_gate_mix_q4k_t1",
+            2 => "kernel_qwen4_hc_gate_mix_q4k_t2",
+            3 => "kernel_qwen4_hc_gate_mix_q4k_t3",
+            4 => "kernel_qwen4_hc_gate_mix_q4k_t4",
+            _ => unreachable!(),
+        };
+        let nsg = 4usize;
+        let args = HcGateMixArgs {
+            n_tokens: u32::try_from(t).map_err(|_| Error::Format("hc_gate_mix n_tokens".into()))?,
+            n_embd: u32::try_from(N_EMBD)
+                .map_err(|_| Error::Format("hc_gate_mix n_embd".into()))?,
+            n_hc: u32::try_from(N_HC).map_err(|_| Error::Format("hc_gate_mix n_hc".into()))?,
+            n_rank: u32::try_from(n_rank)
+                .map_err(|_| Error::Format("hc_gate_mix n_rank".into()))?,
+        };
+        return b.dispatch(
+            kernel,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, s.xn.all())
+                .buf(2, s.lo.all())
+                .buf(3, w.up.buf.all())
+                .buf(4, s.mixed.all())
+                .tg_mem(n_rank * t * 4),
+            Grid::Groups([N_EMBD.div_ceil(nsg), 1, 1], [nsg * 32, 1, 1]),
+        );
+    }
     if !n_rank.is_multiple_of(4) || (w.up.ty == WType::Q8_0 && !n_rank.is_multiple_of(32)) {
         return Err(Error::Format(format!(
             "qwen4 hc_gate_mix bad rank {n_rank}"

@@ -2681,3 +2681,326 @@ fn directional_steering_project_matches_cpu() {
     }
     println!("directional_steering_project worst ratio: {worst_ratio:.6} (bound 1e-5)");
 }
+
+fn synthetic_q4k_matrix(seed: u64, cols: usize, rows: usize) -> Vec<u8> {
+    assert_eq!(cols % 256, 0);
+    let nb = cols / 256;
+    let mut state = seed;
+    let mut next_u8 = || -> u8 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    };
+    let mut out = vec![0u8; rows * nb * 144];
+    for r in 0..rows {
+        for b in 0..nb {
+            let blk = &mut out[(r * nb + b) * 144..(r * nb + b + 1) * 144];
+            let d = qwen4_engine::quant::f16::from_f32(0.005 + f32::from(next_u8()) * 1e-4);
+            let dmin = qwen4_engine::quant::f16::from_f32(0.004 + f32::from(next_u8()) * 1e-4);
+            blk[0..2].copy_from_slice(&d.to_le_bytes());
+            blk[2..4].copy_from_slice(&dmin.to_le_bytes());
+            for byte in &mut blk[4..144] {
+                *byte = next_u8();
+            }
+        }
+    }
+    out
+}
+
+fn synthetic_q6k_matrix(seed: u64, cols: usize, rows: usize) -> Vec<u8> {
+    assert_eq!(cols % 256, 0);
+    let nb = cols / 256;
+    let mut state = seed;
+    let mut next_u8 = || -> u8 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 56) as u8
+    };
+    let mut out = vec![0u8; rows * nb * 210];
+    for r in 0..rows {
+        for b in 0..nb {
+            let blk = &mut out[(r * nb + b) * 210..(r * nb + b + 1) * 210];
+            for byte in &mut blk[0..208] {
+                *byte = next_u8();
+            }
+            let d = qwen4_engine::quant::f16::from_f32(0.003 + f32::from(next_u8()) * 5e-5);
+            blk[208..210].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn q4k_and_q6k_dense_gemv_match_cpu_across_t() {
+    let Some(c) = ctx_nax().or_else(ctx) else {
+        return;
+    };
+    for &ty in &[WType::Q4K, WType::Q6K] {
+        for &(cols, rows, ts) in &[
+            (4096usize, 256usize, &[1usize, 2, 3, 4][..]),
+            (2048usize, 1024usize, &[1usize, 2, 3, 4, 6, 64][..]),
+        ] {
+            let raw = match ty {
+                WType::Q4K => synthetic_q4k_matrix(0x4B00 + rows as u64, cols, rows),
+                WType::Q6K => synthetic_q6k_matrix(0x6B00 + rows as u64, cols, rows),
+                _ => unreachable!(),
+            };
+            let rb = ty.row_bytes(cols);
+            let mut wbuf = c.buffer(raw.len()).expect("wbuf");
+            wbuf.slice_mut(0, raw.len()).copy_from_slice(&raw);
+            let w = qwen4_engine::metal::qwen4::weights::Res {
+                buf: wbuf,
+                ty,
+                cols,
+                rows,
+            };
+            for &t in ts {
+                let x = seeded(0x1000 + t as u64, t * cols, 1.0);
+                let xbuf = c.buffer(x.len() * 4).expect("xbuf");
+                xbuf.write_f32(0, &x);
+                let obuf = c.buffer(t * rows * 4).expect("obuf");
+                let mut batch = c.batch().expect("batch");
+                dense::gemv(&mut batch, obuf.all(), &w, xbuf.all(), t).expect("dense::gemv");
+                batch.finish().expect("finish");
+                let got = obuf.read_f32(0, t * rows);
+
+                let mut cpu = vec![0.0f32; t * rows];
+                for tok in 0..t {
+                    let xt = &x[tok * cols..(tok + 1) * cols];
+                    for r in 0..rows {
+                        let row = &raw[r * rb..(r + 1) * rb];
+                        cpu[tok * rows + r] = match ty {
+                            WType::Q4K => qwen4_engine::quant::q4_k::dot_f64(row, xt),
+                            WType::Q6K => qwen4_engine::quant::q6_k::dot_f64(row, xt),
+                            _ => unreachable!(),
+                        };
+                    }
+                }
+                let tol = if t > 16 { 3e-3 } else { 3e-5 };
+                check_close(&format!("{ty:?} {cols}x{rows} T={t}"), &got, &cpu, tol);
+            }
+        }
+    }
+}
+
+#[test]
+fn hc_mix_q4k_matches_cpu_across_t1_to_t4() {
+    let Some(c) = ctx() else {
+        return;
+    };
+    let n_embd = 2048usize;
+    let n_hc = 4usize;
+    let hc_dim = n_hc * n_embd;
+    let n_rank = 256usize;
+    let scratch = Scratch::new(&c, 4, 64).expect("scratch");
+
+    let norm_w = seeded(0xC001, hc_dim, 1.0);
+    let norm_buf = c.buffer(hc_dim * 4).expect("norm");
+    norm_buf.write_f32(0, &norm_w);
+
+    let down_raw = synthetic_q4k_matrix(0xC002, hc_dim, n_rank);
+    let mut down_buf = c.buffer(down_raw.len()).expect("down");
+    down_buf
+        .slice_mut(0, down_raw.len())
+        .copy_from_slice(&down_raw);
+
+    let up_raw = synthetic_q4k_matrix(0xC003, n_rank, hc_dim);
+    let mut up_buf = c.buffer(up_raw.len()).expect("up");
+    up_buf.slice_mut(0, up_raw.len()).copy_from_slice(&up_raw);
+
+    let rhc = qwen4_engine::metal::qwen4::weights::ResHc {
+        norm: qwen4_engine::metal::qwen4::weights::Res {
+            buf: norm_buf,
+            ty: WType::F32,
+            cols: hc_dim,
+            rows: 1,
+        },
+        down: qwen4_engine::metal::qwen4::weights::Res {
+            buf: down_buf,
+            ty: WType::Q4K,
+            cols: hc_dim,
+            rows: n_rank,
+        },
+        up: qwen4_engine::metal::qwen4::weights::Res {
+            buf: up_buf,
+            ty: WType::Q4K,
+            cols: n_rank,
+            rows: hc_dim,
+        },
+        inject: None,
+    };
+
+    let down_rb = WType::Q4K.row_bytes(hc_dim);
+    let up_rb = WType::Q4K.row_bytes(n_rank);
+    for t in 1..=4usize {
+        let r_in = seeded(0xC100 + t as u64, t * hc_dim, 1.0);
+        let r_buf = c.buffer(r_in.len() * 4).expect("r");
+        r_buf.write_f32(0, &r_in);
+
+        let mut batch = c.batch().expect("batch");
+        hc::mix(&mut batch, &scratch, &rhc, r_buf.all(), t).expect("hc::mix q4k");
+        batch.finish().expect("finish");
+        let got = scratch.mixed.read_f32(0, t * n_embd);
+
+        let mut cpu = vec![0.0f32; t * n_embd];
+        for tok in 0..t {
+            let rr = &r_in[tok * hc_dim..(tok + 1) * hc_dim];
+            let mut xn = vec![0.0f32; hc_dim];
+            for s in 0..n_hc {
+                let slice = &rr[s * n_embd..(s + 1) * n_embd];
+                let ss: f32 = slice.iter().map(|v| v * v).sum();
+                let inv = 1.0 / (ss / 2048.0_f32 + 1e-6).sqrt();
+                for d in 0..n_embd {
+                    xn[s * n_embd + d] = slice[d] * inv * norm_w[s * n_embd + d];
+                }
+            }
+            let mut act = vec![0.0f32; n_rank];
+            for k in 0..n_rank {
+                let lo = qwen4_engine::quant::q4_k::dot_f64(
+                    &down_raw[k * down_rb..(k + 1) * down_rb],
+                    &xn,
+                );
+                let x = lo / 4.0_f32;
+                act[k] = x / (1.0 + (-x).exp());
+            }
+            for d in 0..n_embd {
+                let mut sum = 0.0f32;
+                for s in 0..n_hc {
+                    let row = s * n_embd + d;
+                    let g = qwen4_engine::quant::q4_k::dot_f64(
+                        &up_raw[row * up_rb..(row + 1) * up_rb],
+                        &act,
+                    );
+                    let sig = 1.0 / (1.0 + (-g).exp());
+                    sum += sig * xn[row];
+                }
+                cpu[tok * n_embd + d] = sum / 4.0_f32;
+            }
+        }
+        check_close(&format!("hc::mix Q4K T={t}"), &got, &cpu, 3e-5);
+    }
+}
+
+fn synthetic_q6k_ffn(c: &Context) -> qwen4_engine::metal::qwen4::weights::ResFfn {
+    use qwen4_engine::metal::qwen4::weights::{Res, ResFfn};
+    let (n_embd, n_ff, n_exp) = (2048usize, 512usize, 256usize);
+    let make_f32 = |seed: u64, len: usize| {
+        let vals = seeded(seed, len, 0.25);
+        let buf = c.buffer(len * 4).expect("f32 buf");
+        buf.write_f32(0, &vals);
+        buf
+    };
+    let make_buf = |raw: &[u8]| {
+        let mut buf = c.buffer(raw.len()).expect("buf");
+        buf.slice_mut(0, raw.len()).copy_from_slice(raw);
+        buf
+    };
+    let make_bank = |pat: &[u8], exp_bytes: usize| {
+        let mut buf = c.buffer(n_exp * exp_bytes).expect("exp bank");
+        let dst = buf.slice_mut(0, n_exp * exp_bytes);
+        for e in 0..n_exp {
+            let p = e % 4;
+            dst[e * exp_bytes..(e + 1) * exp_bytes]
+                .copy_from_slice(&pat[p * exp_bytes..(p + 1) * exp_bytes]);
+        }
+        buf
+    };
+    let gate_eb = WType::Q4K.row_bytes(n_embd) * n_ff;
+    let down_eb = WType::Q6K.row_bytes(n_ff) * n_embd;
+    ResFfn {
+        router: Res {
+            buf: make_f32(0xD001, n_exp * n_embd),
+            ty: WType::F32,
+            cols: n_embd,
+            rows: n_exp,
+        },
+        shexp_gate_inp: Res {
+            buf: make_f32(0xD002, n_embd),
+            ty: WType::F32,
+            cols: n_embd,
+            rows: 1,
+        },
+        gate_shexp: Res {
+            buf: make_buf(&synthetic_q4k_matrix(0xD003, n_embd, n_ff)),
+            ty: WType::Q4K,
+            cols: n_embd,
+            rows: n_ff,
+        },
+        up_shexp: Res {
+            buf: make_buf(&synthetic_q4k_matrix(0xD004, n_embd, n_ff)),
+            ty: WType::Q4K,
+            cols: n_embd,
+            rows: n_ff,
+        },
+        down_shexp: Res {
+            buf: make_buf(&synthetic_q6k_matrix(0xD005, n_ff, n_embd)),
+            ty: WType::Q6K,
+            cols: n_ff,
+            rows: n_embd,
+        },
+        gate_exps: Res {
+            buf: make_bank(&synthetic_q4k_matrix(0xD010, n_embd, n_ff * 4), gate_eb),
+            ty: WType::Q4K,
+            cols: n_embd,
+            rows: n_exp * n_ff,
+        },
+        up_exps: Res {
+            buf: make_bank(&synthetic_q4k_matrix(0xD020, n_embd, n_ff * 4), gate_eb),
+            ty: WType::Q4K,
+            cols: n_embd,
+            rows: n_exp * n_ff,
+        },
+        down_exps: Res {
+            buf: make_bank(&synthetic_q6k_matrix(0xD030, n_ff, n_embd * 4), down_eb),
+            ty: WType::Q6K,
+            cols: n_ff,
+            rows: n_exp * n_embd,
+        },
+    }
+}
+
+#[test]
+fn q6k_routed_moe_down_matches_cpu_t1_and_nax() {
+    let Some(c) = ctx_nax().or_else(ctx) else {
+        return;
+    };
+    let (n_embd, n_hc) = (2048usize, 4usize);
+    let hc_dim = n_hc * n_embd;
+    let ffn = synthetic_q6k_ffn(&c);
+
+    // Compare T=1 (qwen4_row_dot Q6_K) against T=65 (Metal 4 NAX Q6_K) on the
+    // exact same token row 0: both must produce matching residuals within FP16
+    // operand tolerance.
+    let x_one = seeded(0xD100, n_embd, 0.5);
+    let r_one = seeded(0xD200, hc_dim, 0.5);
+    let inj_one = seeded(0xD300, n_hc * 8 * n_hc, 0.05);
+
+    let s1 = Scratch::new(&c, 1, 64).expect("s1");
+    s1.mixed.write_f32(0, &x_one);
+    s1.r.write_f32(0, &r_one);
+    s1.inj.write_f32(0, &inj_one);
+    let mut b1 = c.batch().expect("b1");
+    moe::step(&mut b1, &s1, &ffn, 1).expect("moe T=1 Q6K");
+    b1.finish().expect("f1");
+    let got_t1 = s1.r.read_f32(0, hc_dim);
+
+    let t_nax = 65usize;
+    let s65 = Scratch::new(&c, t_nax, 128).expect("s65");
+    let mut x_many = seeded(0xD400, t_nax * n_embd, 0.5);
+    x_many[..n_embd].copy_from_slice(&x_one);
+    let mut r_many = seeded(0xD500, t_nax * hc_dim, 0.5);
+    r_many[..hc_dim].copy_from_slice(&r_one);
+    let mut inj_many = seeded(0xD600, t_nax * inj_one.len(), 0.05);
+    inj_many[..inj_one.len()].copy_from_slice(&inj_one);
+    s65.mixed.write_f32(0, &x_many);
+    s65.r.write_f32(0, &r_many);
+    s65.inj.write_f32(0, &inj_many);
+    let mut b65 = c.batch().expect("b65");
+    moe::step(&mut b65, &s65, &ffn, t_nax).expect("moe T=65 Q6K NAX");
+    b65.finish().expect("f65");
+    let got_t65 = s65.r.read_f32(0, hc_dim);
+
+    check_close("Q6K MoE T=65 NAX vs T=1", &got_t65, &got_t1, 3e-3);
+}

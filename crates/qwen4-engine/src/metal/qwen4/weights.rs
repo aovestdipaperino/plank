@@ -162,29 +162,35 @@ fn metal_target_type(t: &TensorRef) -> WType {
     if t.name.ends_with("ple_conv1d.weight") && t.ty == WType::Bf16 {
         return WType::F32;
     }
-    // `hc_gate_mix` has an M5 prefetch kernel (`kernel_qwen4_hc_gate_mix*_f16_pf`)
-    // for F16 only; keeping `hc_*_up` as F16 hits it on all 80 mixes.
-    if (t.name.ends_with("hc_attn_up.weight")
+    // `hc_gate_mix` has a native Q4_K kernel (`kernel_qwen4_hc_gate_mix_q4k_t*`,
+    // 3.56x smaller than F16) and an M5 prefetch kernel for F16 (`*_f16_pf`);
+    // keep Q4_K native when K % 256 == 0, and keep F16 / convert other types to F16.
+    if t.name.ends_with("hc_attn_up.weight")
         || t.name.ends_with("hc_ffn_up.weight")
         || t.name.ends_with("output_hc_up.weight")
-        || t.name.ends_with("hc_head_up.weight"))
-        && t.ty != WType::F16
+        || t.name.ends_with("hc_head_up.weight")
     {
-        return WType::F16;
+        if t.ty == WType::Q4K && t.cols().is_multiple_of(256) {
+            return WType::Q4K;
+        }
+        if t.ty != WType::F16 {
+            return WType::F16;
+        }
     }
-    // Routed experts: Metal MoE kernels support Q4_K and Q8_0 natively;
-    // convert Q6_K routed experts (e.g. mixed Q4_K_M checkpoints) to Q8_0 once
-    // at load time so they hit the existing Q8_0 MoE kernels.
+    // Routed experts: Metal MoE kernels support Q4_K, Q6_K, and Q8_0 natively.
     if t.dims.len() == 3 {
-        return if t.ty == WType::Q6K {
-            WType::Q8_0
-        } else {
-            t.ty
-        };
+        return t.ty;
     }
-    // Dense projections (`dense::gemv` / `gdn_front` / `output`): Metal dense
-    // kernels take Q8_0/F16/F32/BF16, and Q8_0 halves DRAM traffic vs F16 and
-    // uses Metal 4 NAX on prefill.
+    // Dense projections (`dense::gemv` / `gdn_front` / `output`): keep native
+    // Q4_K and Q6_K when K is a multiple of 256 (all Qwen4/LeanQwen projections
+    // satisfy this); convert remaining BF16/Q5_0/unaligned tensors to Q8_0/F16.
+    if matches!(t.ty, WType::Q4K | WType::Q6K)
+        && t.cols().is_multiple_of(256)
+        && !t.name.ends_with("indexer.q_proj.weight")
+        && !t.name.ends_with("indexer.k_proj.weight")
+    {
+        return t.ty;
+    }
     if matches!(t.ty, WType::Bf16 | WType::Q4K | WType::Q6K | WType::Q5_0)
         && !t.name.ends_with("indexer.q_proj.weight")
         && !t.name.ends_with("indexer.k_proj.weight")

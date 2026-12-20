@@ -426,6 +426,113 @@ QWEN4_HC_MIX_PAIR_INSTANCE(f16, qwen4_w_f16)
 QWEN4_HC_MIX_PAIR_INSTANCE(f32, qwen4_w_f32)
 QWEN4_HC_MIX_PAIR_INSTANCE(q8, qwen4_w_q8)
 
+/* Native Q4_K hyper-connection gate/mix for NT = 1..4 tokens: activates lo
+ * once per threadgroup in shmem, and maps the 8 lanes of each HC stream onto
+ * the 8 32-element sub-groups of each 144-byte Q4_K super-block (3.56x less
+ * DRAM traffic than F16, reading w_up once across all NT tokens). */
+template <uint NT>
+kernel void kernel_qwen4_hc_gate_mix_q4k_nt(
+        constant ds4_metal_args_qwen4_hc_gate_mix & args,
+        device const float *xn,
+        device const float *lo,
+        device const char  *w_up,
+        device float       *mixed,
+        threadgroup float  *activated [[threadgroup(0)]],
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort3 ntg [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint E = args.n_embd, hc = args.n_hc, rank = args.n_rank;
+    const uint d = tgpig.x * (ntg.x / 32u) + sgitg;
+    const float inv_hc = 1.0f / (float)hc;
+    for (uint idx = tid; idx < NT * rank; idx += ntg.x) {
+        activated[idx] = qwen4_silu(lo[idx] * inv_hc);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d >= E) return;
+
+    const uint s = tiisg / 8u;
+    const uint group = tiisg & 7u;
+    const uint nb = rank / 256u;
+    const uint64_t row_bytes = (uint64_t)nb * 144u;
+    device const uchar *row = (device const uchar *)(w_up + (uint64_t)(s * E + d) * row_bytes);
+    const uint q_off = 16u + (group >> 1) * 32u;
+    const uint shift = (group & 1u) * 4u;
+
+    float acc[NT];
+    #pragma unroll
+    for (uint tk = 0; tk < NT; ++tk) acc[tk] = 0.0f;
+
+    for (uint ib = 0; ib < nb; ++ib) {
+        device const uchar *blk = row + (uint64_t)ib * 144u;
+        const float dd = (float)(*(device const half *)blk);
+        const float dmin = (float)(*(device const half *)(blk + 2));
+        device const uchar *sc = blk + 4;
+        uint scv, mnv;
+        if (group < 4u) {
+            scv = sc[group] & 63u;
+            mnv = sc[group + 4u] & 63u;
+        } else {
+            scv = (sc[group + 4u] & 0xFu) | ((sc[group - 4u] & 0xC0u) >> 2);
+            mnv = (sc[group + 4u] >> 4) | ((sc[group] & 0xC0u) >> 2);
+        }
+        const float ds = dd * (float)scv;
+        const float dm = dmin * (float)mnv;
+        device const uint4 *qv = (device const uint4 *)(blk + q_off);
+        const uint4 q0 = qv[0];
+        const uint4 q1 = qv[1];
+        const uint base_r = ib * 256u + group * 32u;
+
+        #pragma unroll
+        for (uint tk = 0; tk < NT; ++tk) {
+            threadgroup const float *act = activated + tk * rank + base_r;
+            float sum_q = 0.0f;
+            float sum_a = 0.0f;
+            #pragma unroll
+            for (uint w = 0; w < 4u; ++w) {
+                const uint v0 = q0[w];
+                const uint v1 = q1[w];
+                const float a0 = act[w * 4u + 0u], a1 = act[w * 4u + 1u];
+                const float a2 = act[w * 4u + 2u], a3 = act[w * 4u + 3u];
+                const float b0 = act[16u + w * 4u + 0u], b1 = act[16u + w * 4u + 1u];
+                const float b2 = act[16u + w * 4u + 2u], b3 = act[16u + w * 4u + 3u];
+                sum_a += (a0 + a1) + (a2 + a3) + (b0 + b1) + (b2 + b3);
+                sum_q += (float)((v0 >> (0u  + shift)) & 0xFu) * a0
+                       + (float)((v0 >> (8u  + shift)) & 0xFu) * a1
+                       + (float)((v0 >> (16u + shift)) & 0xFu) * a2
+                       + (float)((v0 >> (24u + shift)) & 0xFu) * a3
+                       + (float)((v1 >> (0u  + shift)) & 0xFu) * b0
+                       + (float)((v1 >> (8u  + shift)) & 0xFu) * b1
+                       + (float)((v1 >> (16u + shift)) & 0xFu) * b2
+                       + (float)((v1 >> (24u + shift)) & 0xFu) * b3;
+            }
+            acc[tk] += ds * sum_q - dm * sum_a;
+        }
+    }
+
+    #pragma unroll
+    for (uint tk = 0; tk < NT; ++tk) {
+        float a = acc[tk];
+        a += simd_shuffle_xor(a, 1);
+        a += simd_shuffle_xor(a, 2);
+        a += simd_shuffle_xor(a, 4);
+        float g = qwen4_sigmoid(a) * xn[(uint64_t)tk * E * hc + s * E + d];
+        g += simd_shuffle_xor(g, 8);
+        g += simd_shuffle_xor(g, 16);
+        if (tiisg == 0) mixed[(uint64_t)tk * E + d] = g * inv_hc;
+    }
+}
+
+#define QWEN4_HC_MIX_Q4K_INSTANCE(NT) \
+template [[host_name("kernel_qwen4_hc_gate_mix_q4k_t" #NT)]] \
+kernel void kernel_qwen4_hc_gate_mix_q4k_nt<NT>(constant ds4_metal_args_qwen4_hc_gate_mix &, device const float *, \
+        device const float *, device const char *, device float *, threadgroup float *, uint3, ushort, ushort3, ushort, ushort);
+QWEN4_HC_MIX_Q4K_INSTANCE(1)
+QWEN4_HC_MIX_Q4K_INSTANCE(2)
+QWEN4_HC_MIX_Q4K_INSTANCE(3)
+QWEN4_HC_MIX_Q4K_INSTANCE(4)
+
 struct ds4_metal_args_qwen4_hc_combine {
     uint32_t n_tokens;
     uint32_t n_embd;
@@ -2640,6 +2747,32 @@ static inline float qwen4_row_dot(device const char *row, device const float *x,
             device const float *y = x + ib * 256 + group * 32 + l;
             for (uint i = 0; i < 8; i++) acc += (ds * (float)((qs[i] >> shift) & 0xFu) - dm) * y[i];
         }
+    } else if (weight_type == 14) {
+        /* q6_K: 210-byte super-blocks of 256 (128B ql, 64B qh, 16 signed int8 scales, f16 d);
+         * lane owns 8 consecutive elements of every block: tiisg * 8 */
+        const uint nb = in_dim / 256;
+        const uint half_idx = tiisg / 16u;
+        const uint grp = (tiisg / 4u) & 3u;
+        const uint l = (tiisg & 3u) * 8u;
+        const uint sc_idx = tiisg / 2u;
+        const uint ql_off = half_idx * 64u + (grp & 1u) * 32u + l;
+        const uint ql_shift = (grp >> 1) * 4u;
+        const uint qh_off = 128u + half_idx * 32u + l;
+        const uint qh_shift = grp * 2u;
+        for (uint ib = 0; ib < nb; ib++) {
+            device const uchar *blk = (device const uchar *)(row + (uint64_t)ib * 210);
+            const float d = (float)(*(device const half *)(blk + 208));
+            const float ds = d * (float)(*(device const char *)(blk + 192 + sc_idx));
+            device const uchar *ql = blk + ql_off;
+            device const uchar *qh = blk + qh_off;
+            device const float *y = x + ib * 256 + tiisg * 8;
+            float part = 0.0f;
+            for (uint i = 0; i < 8; i++) {
+                const int q = (int)(((ql[i] >> ql_shift) & 0xFu) | (((qh[i] >> qh_shift) & 3u) << 4)) - 32;
+                part += (float)q * y[i];
+            }
+            acc += ds * part;
+        }
     } else if (weight_type == 10) {
         /* q2_K: 84-byte super-blocks of 256 (16 scale/min nibble pairs, 64 packed 2-bit bytes, d, dmin);
          * lane owns 8 consecutive elements: group = lane/2 (16 per block), l = (lane%2)*8 */
@@ -3446,6 +3579,22 @@ static inline void qwen4_mm_stage8(device const char *row, uint b, uint q, uint 
         for (uint i = 0; i < 8; i++) dst[i] = (D)(ds * (float)((qs[i] >> shift) & 0xFu) - dm);
         return;
     }
+    if (type == 14) {
+        const uint sb = b / 8u, b_in = b % 8u, half_idx = b_in / 4u, grp = b_in & 3u, l = q * 8u;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 210);
+        const uint sc_idx = b_in * 2u + (q >> 1);
+        const float d = (float)(*(device const half *)(blk + 208));
+        const float ds = d * (float)(*(device const char *)(blk + 192 + sc_idx));
+        device const uchar *ql = blk + half_idx * 64u + (grp & 1u) * 32u + l;
+        device const uchar *qh = blk + 128u + half_idx * 32u + l;
+        const uint ql_shift = (grp >> 1) * 4u;
+        const uint qh_shift = grp * 2u;
+        for (uint i = 0; i < 8; i++) {
+            const int v = (int)(((ql[i] >> ql_shift) & 0xFu) | (((qh[i] >> qh_shift) & 3u) << 4)) - 32;
+            dst[i] = (D)(ds * (float)v);
+        }
+        return;
+    }
     if (type == 10) {
         const uint sb = b / 8, group = (b % 8) * 2 + q / 2, l = (q % 2) * 8;
         device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 84);
@@ -3510,6 +3659,22 @@ static inline void qwen4_mm_stage16(device const char *row, uint b, uint q0, uin
         for (uint i = 0; i < 16; i++) dst[i] = (D)(ds * (float)((v[i >> 2] >> (8u * (i & 3u) + shift)) & 0xFu) - dm);
         return;
     }
+    if (type == 14) {
+        const uint sb = b / 8u, b_in = b % 8u, half_idx = b_in / 4u, grp = b_in & 3u, l0 = q0 * 8u;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 210);
+        const uint sc_idx = b_in * 2u + (q0 >> 1);
+        const float d = (float)(*(device const half *)(blk + 208));
+        const float ds = d * (float)(*(device const char *)(blk + 192 + sc_idx));
+        device const uchar *ql = blk + half_idx * 64u + (grp & 1u) * 32u + l0;
+        device const uchar *qh = blk + 128u + half_idx * 32u + l0;
+        const uint ql_shift = (grp >> 1) * 4u;
+        const uint qh_shift = grp * 2u;
+        for (uint i = 0; i < 16; i++) {
+            const int v = (int)(((ql[i] >> ql_shift) & 0xFu) | (((qh[i] >> qh_shift) & 3u) << 4)) - 32;
+            dst[i] = (D)(ds * (float)v);
+        }
+        return;
+    }
     if (type == 10) {
         const uint sb = b / 8, group = (b % 8) * 2 + q0 / 2;
         device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 84);
@@ -3532,7 +3697,7 @@ static inline void qwen4_mm_stage16(device const char *row, uint b, uint q0, uin
  * nibble and the 16 bit-plane bytes of its group pair; IQ2XXS keeps d, the
  * 32-bit grid indices and the sign/scale word of the block; MXFP4 keeps the
  * 17 block bytes. */
-struct qwen4_raw16 { uint4 h; uint4 q; uchar m[17]; };
+struct qwen4_raw16 { uint4 h; uint4 q; uint4 qh; uchar m[17]; };
 static inline qwen4_raw16 qwen4_load_raw16(device const char *row, uint b, uint q0, uint type) {
     qwen4_raw16 r;
     if (type == 12) {
@@ -3540,6 +3705,21 @@ static inline qwen4_raw16 qwen4_load_raw16(device const char *row, uint b, uint 
         device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 144);
         r.h = *(device const uint4 *)blk;
         r.q = *(device const uint4 *)(blk + 16 + (group >> 1) * 32 + q0 * 8);
+    } else if (type == 14) {
+        const uint sb = b / 8u, b_in = b % 8u, half_idx = b_in / 4u, grp = b_in & 3u, l0 = q0 * 8u;
+        device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 210);
+        const uint sc_idx = b_in * 2u + (q0 >> 1);
+        r.h.x = (uint)(*(device const ushort *)(blk + 208)) | ((uint)blk[192 + sc_idx] << 16);
+        device const ushort *ql = (device const ushort *)(blk + half_idx * 64u + (grp & 1u) * 32u + l0);
+        device const ushort *qh = (device const ushort *)(blk + 128u + half_idx * 32u + l0);
+        r.q.x = (uint)ql[0] | ((uint)ql[1] << 16);
+        r.q.y = (uint)ql[2] | ((uint)ql[3] << 16);
+        r.q.z = (uint)ql[4] | ((uint)ql[5] << 16);
+        r.q.w = (uint)ql[6] | ((uint)ql[7] << 16);
+        r.qh.x = (uint)qh[0] | ((uint)qh[1] << 16);
+        r.qh.y = (uint)qh[2] | ((uint)qh[3] << 16);
+        r.qh.z = (uint)qh[4] | ((uint)qh[5] << 16);
+        r.qh.w = (uint)qh[6] | ((uint)qh[7] << 16);
     } else if (type == 10) {
         const uint sb = b / 8, g = (b % 8) * 2 + q0 / 2;
         device const uchar *blk = (device const uchar *)(row + (uint64_t)sb * 84);
@@ -3577,6 +3757,20 @@ static inline void qwen4_dequant_raw16(qwen4_raw16 r, uint b, uint q0, uint type
         const float ds = d * (float)sN, dm = dmin * (float)mn;
         const uint shift = (group & 1u) * 4u;
         for (uint i = 0; i < 16; i++) dst[i] = (half)(ds * (float)((r.q[i >> 2] >> (8u * (i & 3u) + shift)) & 0xFu) - dm);
+        return;
+    }
+    if (type == 14) {
+        const uint grp = (b % 8u) & 3u;
+        const float d = (float)as_type<half>((ushort)(r.h.x & 0xFFFFu));
+        const float ds = d * (float)(int)(char)((r.h.x >> 16) & 0xFFu);
+        const uint ql_shift = (grp >> 1) * 4u;
+        const uint qh_shift = grp * 2u;
+        for (uint i = 0; i < 16; i++) {
+            const uint ql_b = (r.q[i >> 2] >> (8u * (i & 3u))) & 0xFFu;
+            const uint qh_b = (r.qh[i >> 2] >> (8u * (i & 3u))) & 0xFFu;
+            const int v = (int)(((ql_b >> ql_shift) & 0xFu) | (((qh_b >> qh_shift) & 3u) << 4)) - 32;
+            dst[i] = (half)(ds * (float)v);
+        }
         return;
     }
     if (type == 10) {

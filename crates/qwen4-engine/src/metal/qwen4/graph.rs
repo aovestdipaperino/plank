@@ -108,6 +108,15 @@ pub enum Out<'a> {
         k: usize,
         out: &'a mut [Vec<(u32, f32)>; 2],
     },
+    /// Speculative `T = 3` (`K = 2`) verify: full `N_VOCAB` output head and
+    /// GPU argmax on all three rows `[token, draft0, draft1]`.
+    VerifyThree(&'a mut [u32; 3]),
+    /// Speculative `T = 3` (`K = 2`) verify with fused GPU top-K on all three
+    /// rows in the same command buffer.
+    VerifyThreeTopK {
+        k: usize,
+        out: &'a mut [Vec<(u32, f32)>; 3],
+    },
 }
 
 /// One session's GPU state and the graph that advances it
@@ -137,7 +146,14 @@ pub struct Graph {
     snap_ple_prev: Vec<u32>,
     snap_pos: usize,
     snap_mrope_delta: i32,
-    snap_valid: bool,
+    snap2_lin_state: Vec<Option<Buffer>>,
+    snap2_lin_hist: Vec<Option<Buffer>>,
+    snap2_ple_hist: Option<Buffer>,
+    snap2_ple_prev: Vec<u32>,
+    snap2_pos: usize,
+    /// Number of active speculative verify rows (`0` = none, `2` = `VerifyTwo`
+    /// with `snap_*` valid, `3` = `VerifyThree` with `snap_*` and `snap2_*` valid).
+    snap_slots: usize,
     ple_hist: Buffer,
     ple_prev: Vec<u32>,
     pos3: Buffer,
@@ -208,36 +224,26 @@ impl Graph {
                 caches.push(Some(LayerCache::new(&ctx, ctx_cap)?));
             }
         }
+        let ple_eos = cfg.ple_eos;
+        let ple_prev_len = cfg.ple_ngram - 1;
         let ple_hist = ctx.buffer((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
-        let ple_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
+        let ple_prev = vec![ple_eos; ple_prev_len];
         let pos3 = ctx.buffer_lazy(ctx_cap * 16)?;
-        let (mtp_scratch, mtp_cache, snap_lin_state, snap_lin_hist, snap_ple_hist) =
-            if w.mtp.is_some() {
-                let mut s_state = Vec::with_capacity(n_trunk);
-                let mut s_hist = Vec::with_capacity(n_trunk);
-                for il in 0..n_trunk {
-                    if cfg.is_linear(il) {
-                        s_state.push(Some(
-                            ctx.buffer_lazy(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM * 4)?,
-                        ));
-                        s_hist.push(Some(ctx.buffer_lazy((LIN_CONV - 1) * LIN_CONV_DIM * 4)?));
-                    } else {
-                        s_state.push(None);
-                        s_hist.push(None);
-                    }
-                }
-                let s_ple = ctx.buffer_lazy((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
-                (
-                    Some(MtpScratch::new(&ctx)?),
-                    Some(LayerCache::new(&ctx, ctx_cap)?),
-                    s_state,
-                    s_hist,
-                    Some(s_ple),
-                )
-            } else {
-                (None, None, Vec::new(), Vec::new(), None)
-            };
-        let snap_ple_prev = vec![cfg.ple_eos; cfg.ple_ngram - 1];
+        let (mtp_scratch, mtp_cache, first_snap, second_snap) = if w.mtp.is_some() {
+            (
+                Some(MtpScratch::new(&ctx)?),
+                Some(LayerCache::new(&ctx, ctx_cap)?),
+                alloc_snap_buffers(&ctx, cfg)?,
+                alloc_snap_buffers(&ctx, cfg)?,
+            )
+        } else {
+            (
+                None,
+                None,
+                (Vec::new(), Vec::new(), None),
+                (Vec::new(), Vec::new(), None),
+            )
+        };
 
         Ok(Self {
             ctx,
@@ -255,13 +261,18 @@ impl Graph {
             mtp_pos: 0,
             profile_skip: Vec::new(),
             mtp_draft_rows_override: None,
-            snap_lin_state,
-            snap_lin_hist,
-            snap_ple_hist,
-            snap_ple_prev,
+            snap_lin_state: first_snap.0,
+            snap_lin_hist: first_snap.1,
+            snap_ple_hist: first_snap.2,
+            snap_ple_prev: vec![ple_eos; ple_prev_len],
             snap_pos: 0,
             snap_mrope_delta: 0,
-            snap_valid: false,
+            snap2_lin_state: second_snap.0,
+            snap2_lin_hist: second_snap.1,
+            snap2_ple_hist: second_snap.2,
+            snap2_ple_prev: vec![ple_eos; ple_prev_len],
+            snap2_pos: 0,
+            snap_slots: 0,
             ple_hist,
             ple_prev,
             pos3,
@@ -653,7 +664,7 @@ impl Graph {
         }
         for slot in slots.iter_mut() {
             slot.pos += 1;
-            slot.snap_valid = false;
+            slot.snap_slots = 0;
         }
         Ok(out)
     }
@@ -843,10 +854,12 @@ impl Graph {
             cache.zero_rows(0, self.mtp_pos);
         }
         self.mtp_pos = 0;
-        self.snap_valid = false;
+        self.snap_slots = 0;
         self.snap_pos = 0;
+        self.snap2_pos = 0;
         self.snap_mrope_delta = 0;
         self.snap_ple_prev.fill(self.m.config().ple_eos);
+        self.snap2_ple_prev.fill(self.m.config().ple_eos);
         self.pos = 0;
         self.mrope_delta = 0;
     }
@@ -996,7 +1009,7 @@ impl Graph {
         let t1 = (timing > 0).then(Instant::now);
 
         let mut batch = self.ctx.batch()?;
-        let r_alt = self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer, false)?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, t, prof_on, flush_layer, 0)?;
         self.encode_head(&mut batch, t, r_alt, &out)?;
 
         let t2 = (timing > 0).then(Instant::now);
@@ -1010,7 +1023,7 @@ impl Graph {
 
         self.read_out(t, out)?;
         self.pos += t;
-        self.snap_valid = false;
+        self.snap_slots = 0;
 
         if timing > 0
             && let (Some(t0), Some(t1), Some(t2), Some(t3)) = (t0, t1, t2, t3)
@@ -1064,13 +1077,13 @@ impl Graph {
         self.snap_mrope_delta = self.mrope_delta;
 
         let mut batch = self.ctx.batch()?;
-        let r_alt = self.encode_trunk(&mut batch, pos0, 2, false, flush_layer, true)?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, 2, false, flush_layer, 1)?;
         self.encode_head(&mut batch, 2, r_alt, &out)?;
         batch.finish()?;
 
         self.read_out(2, out)?;
         self.pos = pos0 + 2;
-        self.snap_valid = true;
+        self.snap_slots = 2;
         Ok(targets)
     }
 
@@ -1101,13 +1114,85 @@ impl Graph {
         self.snap_mrope_delta = self.mrope_delta;
 
         let mut batch = self.ctx.batch()?;
-        let r_alt = self.encode_trunk(&mut batch, pos0, 2, false, flush_layer, true)?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, 2, false, flush_layer, 1)?;
         self.encode_head(&mut batch, 2, r_alt, &out)?;
         batch.finish()?;
 
         self.read_out(2, out)?;
         self.pos = pos0 + 2;
-        self.snap_valid = true;
+        self.snap_slots = 2;
+        Ok(pairs)
+    }
+
+    /// Speculative `T = 3` (`K = 2`) verify forward on `[tok0, draft0, draft1]`:
+    /// captures row-0's recurrent state in `snap_*` (`pos0 + 1`) and row-1's
+    /// recurrent state in `snap2_*` (`pos0 + 2`), runs the output head and GPU
+    /// argmax on all three rows, and returns `[target_0, target_1, target_2]`.
+    ///
+    /// # Errors
+    /// As [`Self::forward_verify_two`], or if `cap_tokens < 3` / `pos + 3 > ctx_cap`.
+    pub fn forward_verify_three(&mut self, toks: [u32; 3]) -> Result<[u32; 3]> {
+        if self.snap_ple_hist.is_none() || self.snap2_ple_hist.is_none() {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::forward_verify_three: model has no MTP block".into(),
+            ));
+        }
+        let mut targets = [0u32; 3];
+        let out = Out::VerifyThree(&mut targets);
+        self.validate_forward(&toks, &out)?;
+
+        let pos0 = self.pos;
+        let flush_layer = default_flush_layer(self.w.layers.len(), 3);
+        self.stage_inputs_verify_three(toks)?;
+        self.snap_pos = pos0 + 1;
+        self.snap2_pos = pos0 + 2;
+        self.snap_mrope_delta = self.mrope_delta;
+
+        let mut batch = self.ctx.batch()?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, 3, false, flush_layer, 2)?;
+        self.encode_head(&mut batch, 3, r_alt, &out)?;
+        batch.finish()?;
+
+        self.read_out(3, out)?;
+        self.pos = pos0 + 3;
+        self.snap_slots = 3;
+        Ok(targets)
+    }
+
+    /// Speculative `T = 3` (`K = 2`) verify forward with fused GPU top-K on all
+    /// three rows in the same command buffer.
+    ///
+    /// # Errors
+    /// As [`Self::forward_verify_three`], or if `k` is outside `1..=TOPK_MAX_K`.
+    pub fn forward_verify_three_topk(
+        &mut self,
+        toks: [u32; 3],
+        k: usize,
+    ) -> Result<[Vec<(u32, f32)>; 3]> {
+        if self.snap_ple_hist.is_none() || self.snap2_ple_hist.is_none() {
+            return Err(Error::Unsupported(
+                "qwen4 Graph::forward_verify_three_topk: model has no MTP block".into(),
+            ));
+        }
+        let mut pairs: [Vec<(u32, f32)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        let out = Out::VerifyThreeTopK { k, out: &mut pairs };
+        self.validate_forward(&toks, &out)?;
+
+        let pos0 = self.pos;
+        let flush_layer = default_flush_layer(self.w.layers.len(), 3);
+        self.stage_inputs_verify_three(toks)?;
+        self.snap_pos = pos0 + 1;
+        self.snap2_pos = pos0 + 2;
+        self.snap_mrope_delta = self.mrope_delta;
+
+        let mut batch = self.ctx.batch()?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, 3, false, flush_layer, 2)?;
+        self.encode_head(&mut batch, 3, r_alt, &out)?;
+        batch.finish()?;
+
+        self.read_out(3, out)?;
+        self.pos = pos0 + 3;
+        self.snap_slots = 3;
         Ok(pairs)
     }
 
@@ -1118,42 +1203,41 @@ impl Graph {
         self.s.logits.as_f32_slice(0, N_VOCAB)
     }
 
-    /// Zero-copy borrow of verify row `slot` (`0` or `1`) retained in
-    /// `all_logits` by the most recent [`Self::forward_verify_two`].
+    /// Zero-copy borrow of verify row `slot` (`0..snap_slots`) retained in
+    /// `all_logits` by the most recent verify forward.
     #[must_use]
     pub fn verify_slot_logits_slice(&self, slot: usize) -> Option<&[f32]> {
-        if slot >= 2 || !self.snap_valid {
+        if slot >= self.snap_slots {
             return None;
         }
         let buf = self.all_logits.as_ref()?;
-        if buf.len() < 2 * N_VOCAB * 4 {
+        if buf.len() < self.snap_slots * N_VOCAB * 4 {
             return None;
         }
         Some(buf.as_f32_slice(slot * N_VOCAB, N_VOCAB))
     }
 
-    /// Reads back the `N_VOCAB` logits for verify row `slot` (`0` or `1`)
-    /// retained in `all_logits` by the most recent [`Self::forward_verify_two`].
+    /// Reads back the `N_VOCAB` logits for verify row `slot` retained in
+    /// `all_logits` by the most recent verify forward.
     #[must_use]
     pub fn read_verify_slot_logits(&self, slot: usize) -> Option<Vec<f32>> {
         self.verify_slot_logits_slice(slot).map(<[f32]>::to_vec)
     }
 
-    /// Runs `kernel_qwen4_topk` on verify row `slot` (`0` or `1`) retained in
-    /// `all_logits` by the most recent [`Self::forward_verify_two`], reading
-    /// back only `k` (`1..=64`) `(token_id, logit)` pairs instead of all 1 MB
-    /// of vocabulary logits.
+    /// Runs `kernel_qwen4_topk` on verify row `slot` retained in `all_logits`
+    /// by the most recent verify forward, reading back only `k` (`1..=64`)
+    /// `(token_id, logit)` pairs instead of all 1 MB of vocabulary logits.
     ///
     /// # Errors
     /// When `k` is out of range or the Metal dispatch fails.
     pub fn verify_slot_topk(&self, slot: usize, k: usize) -> Result<Option<Vec<(u32, f32)>>> {
-        if slot >= 2 || !self.snap_valid {
+        if slot >= self.snap_slots {
             return Ok(None);
         }
         let Some(buf) = self.all_logits.as_ref() else {
             return Ok(None);
         };
-        if buf.len() < 2 * N_VOCAB * 4 {
+        if buf.len() < self.snap_slots * N_VOCAB * 4 {
             return Ok(None);
         }
         let mut batch = self.ctx.batch()?;
@@ -1193,7 +1277,7 @@ impl Graph {
     /// # Errors
     /// If no verify snapshot is currently valid.
     pub fn swap_restore_snap(&mut self) -> Result<()> {
-        if !self.snap_valid {
+        if self.snap_slots < 2 {
             return Err(Error::Format(
                 "qwen4 Graph::swap_restore_snap: no valid verify snapshot".into(),
             ));
@@ -1214,7 +1298,38 @@ impl Graph {
         self.ple_prev.copy_from_slice(&self.snap_ple_prev);
         self.pos = self.snap_pos;
         self.mrope_delta = self.snap_mrope_delta;
-        self.snap_valid = false;
+        self.snap_slots = 0;
+        Ok(())
+    }
+
+    /// O(1) swap-rollback after 1-of-2 draft acceptance in [`Self::forward_verify_three`]:
+    /// restores the recurrent state captured after token 1 (`pos0 + 2`).
+    ///
+    /// # Errors
+    /// If no 3-row verify snapshot is currently valid.
+    pub fn swap_restore_snap2(&mut self) -> Result<()> {
+        if self.snap_slots < 3 {
+            return Err(Error::Format(
+                "qwen4 Graph::swap_restore_snap2: no valid 3-row verify snapshot".into(),
+            ));
+        }
+        for (live, snap) in self.lin_state.iter_mut().zip(&mut self.snap2_lin_state) {
+            if let (Some(a), Some(b)) = (live, snap) {
+                std::mem::swap(a, b);
+            }
+        }
+        for (live, snap) in self.lin_hist.iter_mut().zip(&mut self.snap2_lin_hist) {
+            if let (Some(a), Some(b)) = (live, snap) {
+                std::mem::swap(a, b);
+            }
+        }
+        if let Some(snap_ple) = &mut self.snap2_ple_hist {
+            std::mem::swap(&mut self.ple_hist, snap_ple);
+        }
+        self.ple_prev.copy_from_slice(&self.snap2_ple_prev);
+        self.pos = self.snap2_pos;
+        self.mrope_delta = self.snap_mrope_delta;
+        self.snap_slots = 0;
         Ok(())
     }
 
@@ -1261,6 +1376,134 @@ impl Graph {
         self.m.ngram_rows(&ids[..2 * heads], &mut ple_host)?;
         self.s.ple_emb.write_f32(0, &ple_host);
         Ok(())
+    }
+
+    fn stage_inputs_verify_three(&mut self, toks: [u32; 3]) -> Result<()> {
+        let cfg = self.m.config();
+        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
+        let mut r_host = vec![0.0f32; 3 * HC_DIM];
+        let mut pos3_host = [0i32; 12];
+        for (i, &tok) in toks.iter().enumerate() {
+            let base = i * HC_DIM;
+            self.m.embedding(tok, &mut r_host[base..base + N_EMBD])?;
+            for s in 1..cfg.n_hc {
+                r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
+            }
+            let p = text_pos3(
+                u32::try_from(self.pos + i).map_err(|_| Error::Format("pos fits u32".into()))?,
+            );
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&[
+                p[0].cast_signed(),
+                p[1].cast_signed(),
+                p[2].cast_signed(),
+                0,
+            ]);
+        }
+        self.s.r.write_f32(0, &r_host);
+        self.pos3.write_i32(self.pos * 4, &pos3_host);
+
+        let mut ids = [0u32; 96];
+        debug_assert!(3 * heads <= ids.len());
+        cpu_ple::step_rows(
+            &self.ple_hash,
+            toks[0],
+            &mut self.ple_prev,
+            &mut ids[..heads],
+        );
+        self.snap_ple_prev.copy_from_slice(&self.ple_prev);
+        cpu_ple::step_rows(
+            &self.ple_hash,
+            toks[1],
+            &mut self.ple_prev,
+            &mut ids[heads..2 * heads],
+        );
+        self.snap2_ple_prev.copy_from_slice(&self.ple_prev);
+        cpu_ple::step_rows(
+            &self.ple_hash,
+            toks[2],
+            &mut self.ple_prev,
+            &mut ids[2 * heads..3 * heads],
+        );
+        let mut ple_host = vec![0.0f32; 3 * N_EMBD];
+        self.m.ngram_rows(&ids[..3 * heads], &mut ple_host)?;
+        self.s.ple_emb.write_f32(0, &ple_host);
+        Ok(())
+    }
+
+    /// Runs `real_tokens` through layer 40 from `s.r[row..row + real_tokens.len()]`
+    /// to draft `d0`, and when `k >= 2` chains one speculative MTP step from
+    /// layer 40's own output stream `ms.r` using `d0` to draft `d1`.
+    ///
+    /// # Errors
+    /// As [`Self::mtp_steps`].
+    pub fn mtp_draft_chain(
+        &mut self,
+        row: usize,
+        real_tokens: &[u32],
+        idx: usize,
+        k: usize,
+    ) -> Result<Vec<u32>> {
+        let mut d0 = 0u32;
+        self.mtp_steps(row, real_tokens, idx, MtpOut::Argmax(&mut d0))?;
+        if k < 2 || idx + real_tokens.len() + 1 > self.ctx_cap {
+            return Ok(vec![d0]);
+        }
+        let idx2 = idx + real_tokens.len();
+        let src_row = real_tokens.len() - 1;
+        let head_rows = self.effective_mtp_draft_rows();
+        let Some(mtp_w) = self.w.mtp.as_ref() else {
+            return Ok(vec![d0]);
+        };
+        let Some(ms) = self.mtp_scratch.as_ref() else {
+            return Ok(vec![d0]);
+        };
+        let Some(mtp_cache) = self.mtp_cache.as_ref() else {
+            return Ok(vec![d0]);
+        };
+        if d0 as usize >= N_VOCAB {
+            return Err(Error::Format(format!(
+                "qwen4 MTP chained draft token {d0} outside vocabulary ({N_VOCAB})"
+            )));
+        }
+        let p =
+            text_pos3(u32::try_from(idx2).map_err(|_| Error::Format("mtp idx2 fits u32".into()))?);
+        self.pos3.write_i32(
+            idx2 * 4,
+            &[
+                p[0].cast_signed(),
+                p[1].cast_signed(),
+                p[2].cast_signed(),
+                0,
+            ],
+        );
+        let mut emb = vec![0.0f32; N_EMBD];
+        self.m.embedding(d0, &mut emb)?;
+        ms.e.write_f32(0, &emb);
+
+        let mut batch = self.ctx.batch()?;
+        mtp::encode_steps(
+            &mut batch,
+            &self.s,
+            ms,
+            mtp_w,
+            &self.w.output,
+            mtp_cache,
+            self.pos3.all(),
+            &self.rope,
+            &ms.r,
+            src_row,
+            1,
+            idx2,
+            head_rows,
+            true,
+        )?;
+        batch.finish()?;
+
+        let raw = self.s.argmax_idx.read_i32(0, 1)[0];
+        let d1 = u32::try_from(raw)
+            .map_err(|_| Error::Format(format!("qwen4 MTP chained argmax returned {raw}")))?;
+        self.mtp_pos = idx2 + 1;
+        Ok(vec![d0, d1])
     }
 
     /// Runs `next_tokens.len()` (`1..=3`) causal MTP predictor steps at `idx`
@@ -1436,6 +1679,17 @@ impl Graph {
                     self.all_logits = Some(self.ctx.buffer_lazy(need)?);
                 }
             }
+            Out::VerifyThree(_) | Out::VerifyThreeTopK { .. } => {
+                if t != 3 {
+                    return Err(Error::Unsupported(format!(
+                        "qwen4 Graph::forward Out::VerifyThree requires T == 3 (got {t})"
+                    )));
+                }
+                let need = 3 * N_VOCAB * 4;
+                if self.all_logits.as_ref().is_none_or(|b| b.len() < need) {
+                    self.all_logits = Some(self.ctx.buffer_lazy(need)?);
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -1487,65 +1741,54 @@ impl Graph {
                     t,
                 )
             }
-            Out::VerifyTwo(_) => {
-                hc::mix(batch, &self.s, &self.w.output_hc, r_buf.all(), 2)?;
-                let logits_buf = self
-                    .all_logits
-                    .as_ref()
-                    .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?;
-                dense::gemv(
-                    batch,
-                    logits_buf.all(),
-                    &self.w.output,
-                    self.s.mixed.all(),
-                    2,
-                )?;
-                moe::argmax_to(
-                    batch,
-                    &self.s,
-                    logits_buf.f32s(0, N_VOCAB),
-                    self.s.argmax_idx.view(0, 4),
-                    N_VOCAB,
-                )?;
-                moe::argmax_to(
-                    batch,
-                    &self.s,
-                    logits_buf.f32s(N_VOCAB, N_VOCAB),
-                    self.s.argmax_idx.view(4, 4),
-                    N_VOCAB,
-                )
-            }
-            Out::VerifyTwoTopK { k, .. } => {
-                hc::mix(batch, &self.s, &self.w.output_hc, r_buf.all(), 2)?;
-                let logits_buf = self
-                    .all_logits
-                    .as_ref()
-                    .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?;
-                dense::gemv(
-                    batch,
-                    logits_buf.all(),
-                    &self.w.output,
-                    self.s.mixed.all(),
-                    2,
-                )?;
+            Out::VerifyTwo(_) => self.encode_verify_head(batch, r_buf, 2, None),
+            Out::VerifyTwoTopK { k, .. } => self.encode_verify_head(batch, r_buf, 2, Some(*k)),
+            Out::VerifyThree(_) => self.encode_verify_head(batch, r_buf, 3, None),
+            Out::VerifyThreeTopK { k, .. } => self.encode_verify_head(batch, r_buf, 3, Some(*k)),
+        }
+    }
+
+    fn encode_verify_head<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        r_buf: &'a Buffer,
+        n_rows: usize,
+        topk_k: Option<usize>,
+    ) -> Result<()> {
+        hc::mix(batch, &self.s, &self.w.output_hc, r_buf.all(), n_rows)?;
+        let logits_buf = self
+            .all_logits
+            .as_ref()
+            .ok_or_else(|| Error::Format("missing all_logits buffer".into()))?;
+        dense::gemv(
+            batch,
+            logits_buf.all(),
+            &self.w.output,
+            self.s.mixed.all(),
+            n_rows,
+        )?;
+        for slot in 0..n_rows {
+            let row_logits = logits_buf.f32s(slot * N_VOCAB, N_VOCAB);
+            if let Some(k) = topk_k {
                 moe::topk_to(
                     batch,
                     &self.s,
-                    logits_buf.f32s(0, N_VOCAB),
-                    self.s.topk_out.view(0, *k * 8),
+                    row_logits,
+                    self.s.topk_out.view(slot * moe::TOPK_MAX_K * 8, k * 8),
                     N_VOCAB,
-                    *k,
+                    k,
                 )?;
-                moe::topk_to(
+            } else {
+                moe::argmax_to(
                     batch,
                     &self.s,
-                    logits_buf.f32s(N_VOCAB, N_VOCAB),
-                    self.s.topk_out.view(moe::TOPK_MAX_K * 8, *k * 8),
+                    row_logits,
+                    self.s.argmax_idx.view(slot * 4, 4),
                     N_VOCAB,
-                    *k,
-                )
+                )?;
             }
         }
+        Ok(())
     }
 
     fn read_out(&self, t: usize, out: Out<'_>) -> Result<()> {
@@ -1591,6 +1834,20 @@ impl Graph {
                 out[1] = self.read_topk_pairs_at(moe::TOPK_MAX_K, k);
                 Ok(())
             }
+            Out::VerifyThree(dst) => {
+                let raw = self.s.argmax_idx.read_i32(0, 3);
+                for (slot, &v) in dst.iter_mut().zip(&raw) {
+                    *slot = u32::try_from(v)
+                        .map_err(|_| Error::Format(format!("qwen4 verify argmax returned {v}")))?;
+                }
+                Ok(())
+            }
+            Out::VerifyThreeTopK { k, out } => {
+                for (slot, dst) in out.iter_mut().enumerate() {
+                    *dst = self.read_topk_pairs_at(slot * moe::TOPK_MAX_K, k);
+                }
+                Ok(())
+            }
         }
     }
 
@@ -1601,28 +1858,36 @@ impl Graph {
         t: usize,
         prof_on: bool,
         flush_layer: usize,
-        capture_snap: bool,
+        capture_snaps: usize,
     ) -> Result<bool> {
         let mut prof_last = prof_on.then(Instant::now);
-        // Never ping-pong R into hc_u when MTP is present so self.s.r always
-        // holds the trunk's final pre-mixer streams [0..T] for mtp_steps.
-        let fuse_decode = t == 1 && self.w.mtp.is_none() && decode_fusions_enabled();
+        // Only ping-pong R into hc_u when the final residual lands back in
+        // `self.s.r` (even number of F16-inject layers, or no MTP block).
+        let n_fusable = self
+            .w
+            .layers
+            .iter()
+            .filter(|l| l.hc_ffn.inject.as_ref().is_some_and(|w| w.ty == WType::F16))
+            .count();
+        let fuse_decode = t == 1
+            && (self.w.mtp.is_none() || n_fusable.is_multiple_of(2))
+            && decode_fusions_enabled();
         let mut r_alt = false;
         for (il, layer) in self.w.layers.iter().enumerate() {
             let cur_r = if r_alt { &self.s.hc_u } else { &self.s.r };
             if let Some(ple_w) = &layer.ple {
-                let snap_ple = if capture_snap {
-                    self.snap_ple_hist.as_ref().map(Buffer::all)
-                } else {
-                    None
-                };
-                ple::apply_r_snap(
+                let ple_snaps = snap_views(
+                    self.snap_ple_hist.as_ref(),
+                    self.snap2_ple_hist.as_ref(),
+                    capture_snaps,
+                );
+                ple::apply_r_snap2(
                     batch,
                     &self.s,
                     ple_w,
                     cur_r.all(),
                     self.ple_hist.all(),
-                    snap_ple,
+                    ple_snaps,
                     t,
                 )?;
             }
@@ -1637,36 +1902,7 @@ impl Graph {
                 self.prof_boundary(batch, &mut prof_last, Stage::HcAttn)?;
             }
 
-            let mixer_stage = match &layer.mixer {
-                ResMixer::Gdn(gw) => {
-                    let st = self.lin_state[il].as_ref().expect("GDN state");
-                    let hi = self.lin_hist[il].as_ref().expect("GDN hist");
-                    let (snap_st, snap_hi) = if capture_snap {
-                        (
-                            self.snap_lin_state[il].as_ref().map(Buffer::all),
-                            self.snap_lin_hist[il].as_ref().map(Buffer::all),
-                        )
-                    } else {
-                        (None, None)
-                    };
-                    gdn::step_snap(batch, &self.s, gw, st.all(), hi.all(), snap_st, snap_hi, t)?;
-                    Stage::Gdn
-                }
-                ResMixer::Attn(aw) => {
-                    let cache = self.caches[il].as_ref().expect("attention cache");
-                    attn::step(
-                        batch,
-                        &self.s,
-                        aw,
-                        cache,
-                        self.pos3.all(),
-                        &self.rope,
-                        pos0,
-                        t,
-                    )?;
-                    Stage::Attn
-                }
-            };
+            let mixer_stage = self.encode_mixer(batch, il, &layer.mixer, pos0, t, capture_snaps)?;
             self.encode_steering_if_active(batch, self.s.blk.all(), il, t, self.steer_attn_scale)?;
             if prof_on {
                 self.prof_boundary(batch, &mut prof_last, mixer_stage)?;
@@ -1701,6 +1937,58 @@ impl Graph {
             }
         }
         Ok(r_alt)
+    }
+
+    fn encode_mixer<'a>(
+        &'a self,
+        batch: &mut Batch<'a>,
+        il: usize,
+        mixer: &'a ResMixer,
+        pos0: usize,
+        t: usize,
+        capture_snaps: usize,
+    ) -> Result<Stage> {
+        match mixer {
+            ResMixer::Gdn(gw) => {
+                let st = self.lin_state[il].as_ref().expect("GDN state");
+                let hi = self.lin_hist[il].as_ref().expect("GDN hist");
+                let state_snaps = snap_views(
+                    self.snap_lin_state[il].as_ref(),
+                    self.snap2_lin_state[il].as_ref(),
+                    capture_snaps,
+                );
+                let hist_snaps = snap_views(
+                    self.snap_lin_hist[il].as_ref(),
+                    self.snap2_lin_hist[il].as_ref(),
+                    capture_snaps,
+                );
+                gdn::step_snap2(
+                    batch,
+                    &self.s,
+                    gw,
+                    st.all(),
+                    hi.all(),
+                    state_snaps,
+                    hist_snaps,
+                    t,
+                )?;
+                Ok(Stage::Gdn)
+            }
+            ResMixer::Attn(aw) => {
+                let cache = self.caches[il].as_ref().expect("attention cache");
+                attn::step(
+                    batch,
+                    &self.s,
+                    aw,
+                    cache,
+                    self.pos3.all(),
+                    &self.rope,
+                    pos0,
+                    t,
+                )?;
+                Ok(Stage::Attn)
+            }
+        }
     }
 
     fn encode_hc_ffn<'a>(
@@ -1824,8 +2112,44 @@ impl Graph {
     pub(crate) fn set_position(&mut self, pos: usize, mrope_delta: i32) {
         self.pos = pos;
         self.mrope_delta = mrope_delta;
-        self.snap_valid = false;
+        self.snap_slots = 0;
     }
+}
+
+type SnapBuffers = (Vec<Option<Buffer>>, Vec<Option<Buffer>>, Option<Buffer>);
+
+fn alloc_snap_buffers(ctx: &Context, cfg: &crate::qwen4::Config) -> Result<SnapBuffers> {
+    let n_trunk = cfg.n_trunk();
+    let mut states = Vec::with_capacity(n_trunk);
+    let mut hists = Vec::with_capacity(n_trunk);
+    for il in 0..n_trunk {
+        if cfg.is_linear(il) {
+            states.push(Some(
+                ctx.buffer_lazy(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM * 4)?,
+            ));
+            hists.push(Some(ctx.buffer_lazy((LIN_CONV - 1) * LIN_CONV_DIM * 4)?));
+        } else {
+            states.push(None);
+            hists.push(None);
+        }
+    }
+    let ple = ctx.buffer_lazy((PLE_CONV - 1) * PLE_NGRAM * HC_DIM * 4)?;
+    Ok((states, hists, Some(ple)))
+}
+
+fn snap_views<'a>(
+    first: Option<&'a Buffer>,
+    second: Option<&'a Buffer>,
+    capture_snaps: usize,
+) -> [Option<View<'a>>; 2] {
+    [
+        (capture_snaps >= 1)
+            .then(|| first.map(Buffer::all))
+            .flatten(),
+        (capture_snaps >= 2)
+            .then(|| second.map(Buffer::all))
+            .flatten(),
+    ]
 }
 
 fn elapsed_ns(end: Instant, start: Instant) -> u64 {

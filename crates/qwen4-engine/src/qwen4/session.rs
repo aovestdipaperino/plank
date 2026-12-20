@@ -816,7 +816,7 @@ pub struct Session<S: Stepper> {
     ckpts: Vec<S::Ckpt>,
     logits: Option<Vec<f32>>,
     last_replay: usize,
-    pending_spec: Option<[u32; 2]>,
+    pending_spec: Option<Vec<u32>>,
     /// Fan-out slots forked at `tokens.len()` ([`Self::fork_slots`]); empty
     /// outside a fan-out. The session itself never moves while they live.
     slots: Vec<S>,
@@ -1388,8 +1388,11 @@ impl<S: Stepper> Session<S> {
         let old = self.tokens.len();
         match self.s.spec_verify_topk(token, max_k, topk_k) {
             Ok(Some((drafts, targets))) => {
-                if let Some(&draft) = drafts.first() {
-                    self.pending_spec = Some([token, draft]);
+                if !drafts.is_empty() {
+                    let mut toks = Vec::with_capacity(1 + drafts.len());
+                    toks.push(token);
+                    toks.extend_from_slice(&drafts);
+                    self.pending_spec = Some(toks);
                 }
                 Ok(Some((drafts, targets)))
             }

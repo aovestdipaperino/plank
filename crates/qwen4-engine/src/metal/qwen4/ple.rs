@@ -54,6 +54,26 @@ pub(crate) fn apply_r_snap(
     snap_ple_hist: Option<View<'_>>,
     t: usize,
 ) -> Result<()> {
+    apply_r_snap2(
+        batch,
+        scratch,
+        weights,
+        residual,
+        ple_hist,
+        [snap_ple_hist, None],
+        t,
+    )
+}
+
+pub(crate) fn apply_r_snap2(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    weights: &ResPle,
+    residual: View<'_>,
+    ple_hist: View<'_>,
+    snaps: [Option<View<'_>>; 2],
+    t: usize,
+) -> Result<()> {
     if t == 0 || t > scratch.cap_tokens {
         return Err(Error::Unsupported(format!(
             "qwen4::ple::apply requires T in 1..={} (got {t})",
@@ -66,25 +86,18 @@ pub(crate) fn apply_r_snap(
             "qwen4 ple::apply: undersized ple_hist".into(),
         ));
     }
-    if let Some(snap) = snap_ple_hist
-        && !snap.holds_f32(hist_rows * HC_DIM)
-    {
-        return Err(Error::Format(
-            "qwen4 ple::apply: undersized snap_ple_hist".into(),
-        ));
+    for snap in snaps.into_iter().flatten() {
+        if !snap.holds_f32(hist_rows * HC_DIM) {
+            return Err(Error::Format(
+                "qwen4 ple::apply: undersized snap_ple_hist".into(),
+            ));
+        }
     }
     let weight_f16 = conv_weight_f16(weights)?;
     gate(batch, scratch, weights, residual, t)?;
     let t32 = u32::try_from(t).map_err(|_| Error::Format("ple n_tokens".into()))?;
     ple_conv(
-        batch,
-        scratch,
-        weights,
-        residual,
-        ple_hist,
-        snap_ple_hist,
-        t32,
-        weight_f16,
+        batch, scratch, weights, residual, ple_hist, snaps, t32, weight_f16,
     )
 }
 
@@ -200,7 +213,15 @@ pub(crate) fn conv_row(
     }
     let weight_f16 = conv_weight_f16(weights)?;
     dispatch_conv(
-        batch, weights, residual, gated, normed, ple_hist, None, 1, weight_f16,
+        batch,
+        weights,
+        residual,
+        gated,
+        normed,
+        ple_hist,
+        [None, None],
+        1,
+        weight_f16,
     )
 }
 
@@ -214,7 +235,7 @@ fn ple_conv(
     weights: &ResPle,
     residual: View<'_>,
     ple_hist: View<'_>,
-    snap_ple_hist: Option<View<'_>>,
+    snaps: [Option<View<'_>>; 2],
     t32: u32,
     weight_f16: u32,
 ) -> Result<()> {
@@ -225,7 +246,7 @@ fn ple_conv(
         scratch.ple_gated.all(),
         scratch.ple_normed.all(),
         ple_hist,
-        snap_ple_hist,
+        snaps,
         t32,
         weight_f16,
     )
@@ -242,7 +263,7 @@ fn dispatch_conv(
     gated: View<'_>,
     normed: View<'_>,
     ple_hist: View<'_>,
-    snap_ple_hist: Option<View<'_>>,
+    snaps: [Option<View<'_>>; 2],
     t32: u32,
     weight_f16: u32,
 ) -> Result<()> {
@@ -253,11 +274,12 @@ fn dispatch_conv(
             .map_err(|_| Error::Format("ple conv_kernel".into()))?,
         dilation: u32::try_from(PLE_NGRAM).map_err(|_| Error::Format("ple dilation".into()))?,
         weight_f16,
-        snap_tok: if snap_ple_hist.is_some() { 0 } else { u32::MAX },
-        snap2_tok: u32::MAX,
+        snap_tok: if snaps[0].is_some() { 0 } else { u32::MAX },
+        snap2_tok: if snaps[1].is_some() { 1 } else { u32::MAX },
         pad2: 0,
     };
-    let snap_view = snap_ple_hist.unwrap_or(ple_hist);
+    let first_snap = snaps[0].unwrap_or(ple_hist);
+    let second_snap = snaps[1].unwrap_or(ple_hist);
     batch.dispatch(
         "kernel_qwen4_ple_conv",
         0,
@@ -268,8 +290,8 @@ fn dispatch_conv(
             .buf(3, normed)
             .buf(4, ple_hist)
             .buf(5, weights.conv.buf.all())
-            .buf(6, snap_view)
-            .buf(7, ple_hist),
+            .buf(6, first_snap)
+            .buf(7, second_snap),
         Grid::Groups([HC_DIM.div_ceil(256), 1, 1], [256, 1, 1]),
     )
 }

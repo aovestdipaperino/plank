@@ -75,9 +75,9 @@ pub fn step(
     step_snap(batch, scratch, w, state, hist, None, None, t)
 }
 
-/// [`step`] with optional `snap_state` and `snap_hist` buffers that capture
-/// the GDN recurrent state and conv history right after token 0 (`snap_tok = 0`)
-/// for O(1) speculative rollback (`t <= 2`).
+/// [`step`] with optional `snap_state`/`snap_hist` (`tok == 0`) and
+/// `snap2_state`/`snap2_hist` (`tok == 1`) buffers for O(1) speculative
+/// rollback on 2-row (`K = 1`) or 3-row (`K = 2`) verify (`t <= 3`).
 #[expect(
     clippy::too_many_arguments,
     reason = "matches qwen4_graph_linear with optional snap buffers"
@@ -92,26 +92,54 @@ pub(crate) fn step_snap(
     snap_hist: Option<View<'_>>,
     t: usize,
 ) -> Result<()> {
-    if t > 2 {
-        if snap_state.is_some() || snap_hist.is_some() {
+    step_snap2(
+        batch,
+        scratch,
+        w,
+        state,
+        hist,
+        [snap_state, None],
+        [snap_hist, None],
+        t,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches qwen4_graph_linear with two optional snap slots"
+)]
+pub(crate) fn step_snap2(
+    batch: &mut Batch<'_>,
+    scratch: &Scratch,
+    w: &ResGdn,
+    state: View<'_>,
+    hist: View<'_>,
+    state_snaps: [Option<View<'_>>; 2],
+    hist_snaps: [Option<View<'_>>; 2],
+    t: usize,
+) -> Result<()> {
+    let any_snap =
+        state_snaps.iter().any(Option::is_some) || hist_snaps.iter().any(Option::is_some);
+    if t > 3 || (t > 2 && !any_snap) {
+        if any_snap {
             return Err(Error::Unsupported(format!(
-                "qwen4::gdn::step_snap requires T <= 2 (got {t})"
+                "qwen4::gdn::step_snap requires T <= 3 (got {t})"
             )));
         }
         return step_unfused(batch, scratch, w, state, hist, t);
     }
     let t32 = check_args(scratch, state, hist, t)?;
-    if let Some(s) = snap_state
-        && !s.holds_f32(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM)
-    {
-        return Err(Error::Format(
-            "qwen4 gdn: undersized snap_state view".into(),
-        ));
+    for s in state_snaps.into_iter().flatten() {
+        if !s.holds_f32(LIN_V_HEADS * LIN_HEAD_DIM * LIN_HEAD_DIM) {
+            return Err(Error::Format(
+                "qwen4 gdn: undersized snap_state view".into(),
+            ));
+        }
     }
-    if let Some(h) = snap_hist
-        && !h.holds_f32((LIN_CONV - 1) * LIN_CONV_DIM)
-    {
-        return Err(Error::Format("qwen4 gdn: undersized snap_hist view".into()));
+    for h in hist_snaps.into_iter().flatten() {
+        if !h.holds_f32((LIN_CONV - 1) * LIN_CONV_DIM) {
+            return Err(Error::Format("qwen4 gdn: undersized snap_hist view".into()));
+        }
     }
     if w.alpha.ty != w.beta.ty {
         return Err(Error::Format(
@@ -142,11 +170,11 @@ pub(crate) fn step_snap(
         scratch.mixed.all(),
         scratch.ga.all(),
         scratch.gb.all(),
-        snap_hist,
+        hist_snaps,
         t32,
     )?;
 
-    scan_out_proj(batch, scratch, w, state, snap_state, t, t32)
+    scan_out_proj(batch, scratch, w, state, state_snaps, t, t32)
 }
 
 /// Unfused GDN path (`DS4_QWEN4_NO_FUSE`, `ds4.c` ~59562): `alpha`/`beta`
@@ -207,7 +235,7 @@ pub fn step_unfused(
         Grid::Groups([LIN_K_HEADS, t, 1], [32, 1, 1]),
     )?;
 
-    scan_out_proj(batch, scratch, w, state, None, t, t32)
+    scan_out_proj(batch, scratch, w, state, [None, None], t, t32)
 }
 
 /// Shared tail of `qwen4_graph_linear`: `gdn_scan_r4` (`nsg = 1`), `gdn_out`,
@@ -217,7 +245,7 @@ fn scan_out_proj(
     scratch: &Scratch,
     w: &ResGdn,
     state: View<'_>,
-    snap_state: Option<View<'_>>,
+    state_snaps: [Option<View<'_>>; 2],
     t: usize,
     t32: u32,
 ) -> Result<()> {
@@ -228,7 +256,7 @@ fn scan_out_proj(
         scratch.gb.all(),
         state,
         scratch.lin_o.all(),
-        snap_state,
+        state_snaps,
         t,
         t32,
     )?;
@@ -253,7 +281,7 @@ fn dispatch_front(
     mixed: View<'_>,
     ga: View<'_>,
     gb: View<'_>,
-    snap_hist: Option<View<'_>>,
+    hist_snaps: [Option<View<'_>>; 2],
     t32: u32,
 ) -> Result<()> {
     let row_bytes = u32::try_from(w.alpha.ty.row_bytes(N_EMBD))
@@ -268,12 +296,13 @@ fn dispatch_front(
         weight_type: w.alpha.ty.ggml_type(),
         in_dim: u32::try_from(N_EMBD).map_err(|_| Error::Format("gdn in_dim".into()))?,
         row_bytes,
-        snap_tok: if snap_hist.is_some() { 0 } else { u32::MAX },
-        snap2_tok: u32::MAX,
+        snap_tok: if hist_snaps[0].is_some() { 0 } else { u32::MAX },
+        snap2_tok: if hist_snaps[1].is_some() { 1 } else { u32::MAX },
         pad1: 0,
         pad2: 0,
     };
-    let snap_hist_view = snap_hist.unwrap_or(hist);
+    let first_hist = hist_snaps[0].unwrap_or(hist);
+    let second_hist = hist_snaps[1].unwrap_or(hist);
     let nth = if batch.context().is_m5() { 1024 } else { 256 };
     batch.dispatch(
         "kernel_qwen4_gdn_front",
@@ -290,8 +319,8 @@ fn dispatch_front(
             .buf(8, w.dt_bias.buf.all())
             .buf(9, ga)
             .buf(10, gb)
-            .buf(11, snap_hist_view)
-            .buf(12, hist),
+            .buf(11, first_hist)
+            .buf(12, second_hist),
         Grid::Groups([LIN_K_HEADS, 1, 1], [nth, 1, 1]),
     )
 }
@@ -309,7 +338,7 @@ fn dispatch_scan(
     gb: View<'_>,
     state: View<'_>,
     lin_o: View<'_>,
-    snap_state: Option<View<'_>>,
+    state_snaps: [Option<View<'_>>; 2],
     t: usize,
     t32: u32,
 ) -> Result<()> {
@@ -318,12 +347,21 @@ fn dispatch_scan(
         n_k_head: u32::try_from(LIN_K_HEADS).map_err(|_| Error::Format("scan n_k_head".into()))?,
         n_v_head: u32::try_from(LIN_V_HEADS).map_err(|_| Error::Format("scan n_v_head".into()))?,
         head_dim: u32::try_from(LIN_HEAD_DIM).map_err(|_| Error::Format("scan head_dim".into()))?,
-        snap_tok: if snap_state.is_some() { 0 } else { u32::MAX },
-        snap2_tok: u32::MAX,
+        snap_tok: if state_snaps[0].is_some() {
+            0
+        } else {
+            u32::MAX
+        },
+        snap2_tok: if state_snaps[1].is_some() {
+            1
+        } else {
+            u32::MAX
+        },
         pad1: 0,
         pad2: 0,
     };
-    let snap_view = snap_state.unwrap_or(state);
+    let first_state = state_snaps[0].unwrap_or(state);
+    let second_state = state_snaps[1].unwrap_or(state);
     let scan_kargs = Args::new()
         .val(0, &scan_args)
         .buf(1, qkv)
@@ -331,9 +369,9 @@ fn dispatch_scan(
         .buf(3, gb)
         .buf(4, state)
         .buf(5, lin_o)
-        .buf(6, snap_view)
-        .buf(7, state);
-    if t <= 2 || t > 8 {
+        .buf(6, first_state)
+        .buf(7, second_state);
+    if t <= 3 || t > 8 {
         batch.dispatch(
             "kernel_qwen4_gdn_scan_r4",
             0,
@@ -403,8 +441,8 @@ pub(crate) fn front_scan_row(
             "qwen4 gdn::front_scan_row: undersized view".into(),
         ));
     }
-    dispatch_front(batch, w, qkv, hist, mixed, ga, gb, None, 1)?;
-    dispatch_scan(batch, qkv, ga, gb, state, lin_o, None, 1, 1)
+    dispatch_front(batch, w, qkv, hist, mixed, ga, gb, [None, None], 1)?;
+    dispatch_scan(batch, qkv, ga, gb, state, lin_o, [None, None], 1, 1)
 }
 
 /// The row-independent tail of a GDN layer for a batched fan-out step:

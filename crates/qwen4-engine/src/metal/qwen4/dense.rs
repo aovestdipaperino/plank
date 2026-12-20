@@ -61,6 +61,14 @@ const fn mv_ext_name(ty: WType, r1ptg: i16) -> Option<&'static str> {
         (WType::Q8_0, 3) => Some("kernel_mul_mv_ext_q8_0_f32_r1_3"),
         (WType::Q8_0, 4) => Some("kernel_mul_mv_ext_q8_0_f32_r1_4"),
         (WType::Q8_0, 5) => Some("kernel_mul_mv_ext_q8_0_f32_r1_5"),
+        (WType::Q4K, 2) => Some("kernel_mul_mv_ext_q4_K_f32_r1_2"),
+        (WType::Q4K, 3) => Some("kernel_mul_mv_ext_q4_K_f32_r1_3"),
+        (WType::Q4K, 4) => Some("kernel_mul_mv_ext_q4_K_f32_r1_4"),
+        (WType::Q4K, 5) => Some("kernel_mul_mv_ext_q4_K_f32_r1_5"),
+        (WType::Q6K, 2) => Some("kernel_mul_mv_ext_q6_K_f32_r1_2"),
+        (WType::Q6K, 3) => Some("kernel_mul_mv_ext_q6_K_f32_r1_3"),
+        (WType::Q6K, 4) => Some("kernel_mul_mv_ext_q6_K_f32_r1_4"),
+        (WType::Q6K, 5) => Some("kernel_mul_mv_ext_q6_K_f32_r1_5"),
         (WType::F16, 2) => Some("kernel_mul_mv_ext_f16_f32_r1_2"),
         (WType::F16, 3) => Some("kernel_mul_mv_ext_f16_f32_r1_3"),
         (WType::F16, 4) => Some("kernel_mul_mv_ext_f16_f32_r1_4"),
@@ -219,6 +227,98 @@ fn make_mm_args(in_dim: usize, out_dim: usize, n_tok: usize, row_bytes: u64) -> 
     })
 }
 
+/// Small-batch (`n_tok` in `2..=4`) streaming dense `Q4_K` / `Q6_K` matvec:
+/// reads each weight super-block once from DRAM and dots it against all `n_tok`
+/// input vectors from L1, avoiding `mul_mv_ext`'s ~220 GB/s cap on MTP verify.
+fn mul_mv_k_dense_nt(
+    b: &mut Batch<'_>,
+    out: View<'_>,
+    w: &Res,
+    x: View<'_>,
+    n_tok: usize,
+    out_rows: usize,
+) -> Result<()> {
+    let split_k = out_rows <= 512 && w.cols >= 2048;
+    let nr0: usize = if split_k || n_tok >= 3 { 1 } else { 2 };
+    let (kernel, elem_bytes) = match (w.ty, split_k, n_tok) {
+        (WType::Q4K, true, 2) => ("kernel_mul_mv_q4_K_dense_sk_t2_f32", 144u64),
+        (WType::Q4K, true, 3) => ("kernel_mul_mv_q4_K_dense_sk_t3_f32", 144u64),
+        (WType::Q4K, true, 4) => ("kernel_mul_mv_q4_K_dense_sk_t4_f32", 144u64),
+        (WType::Q4K, false, 2) => ("kernel_mul_mv_q4_K_dense_t2_f32", 144u64),
+        (WType::Q4K, false, 3) => ("kernel_mul_mv_q4_K_dense_t3_f32", 144u64),
+        (WType::Q4K, false, 4) => ("kernel_mul_mv_q4_K_dense_t4_f32", 144u64),
+        (WType::Q6K, true, 2) => ("kernel_mul_mv_q6_K_dense_sk_t2_f32", 210u64),
+        (WType::Q6K, true, 3) => ("kernel_mul_mv_q6_K_dense_sk_t3_f32", 210u64),
+        (WType::Q6K, true, 4) => ("kernel_mul_mv_q6_K_dense_sk_t4_f32", 210u64),
+        (WType::Q6K, false, 2) => ("kernel_mul_mv_q6_K_dense_t2_f32", 210u64),
+        (WType::Q6K, false, 3) => ("kernel_mul_mv_q6_K_dense_t3_f32", 210u64),
+        (WType::Q6K, false, 4) => ("kernel_mul_mv_q6_K_dense_t4_f32", 210u64),
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "qwen4 mul_mv_k_dense_nt unsupported ({:?}, n_tok={n_tok})",
+                w.ty
+            )));
+        }
+    };
+    let nsg: i16 = if split_k {
+        if w.ty == WType::Q4K && w.cols < 4096 {
+            2
+        } else {
+            4
+        }
+    } else if out_rows > 2048 {
+        4
+    } else if out_rows > 512 {
+        2
+    } else {
+        1
+    };
+    let nsg_u = usize::try_from(nsg).expect("positive");
+    let rows_per_tg = if split_k { nr0 } else { nsg_u * nr0 };
+    let shmem = if split_k { nr0 * n_tok * nsg_u * 4 } else { 4 };
+    let row_bytes = w.ty.row_bytes(w.cols) as u64;
+    let w_plane = row_bytes * out_rows as u64;
+    let x_row = (w.cols * 4) as u64;
+    let x_plane = x_row * n_tok as u64;
+    let ne00 = i32::try_from(w.cols).map_err(|_| Error::Format("mul_mv_k cols".into()))?;
+    let ne01 = i32::try_from(out_rows).map_err(|_| Error::Format("mul_mv_k rows".into()))?;
+    let ne11 = i32::try_from(n_tok).map_err(|_| Error::Format("mul_mv_k n_tok".into()))?;
+    let args = MulMvArgs {
+        ne00,
+        ne01,
+        ne02: 1,
+        pad0: 0,
+        nb00: elem_bytes,
+        nb01: row_bytes,
+        nb02: w_plane,
+        nb03: w_plane,
+        ne10: ne00,
+        ne11,
+        ne12: 1,
+        pad1: 0,
+        nb10: 4,
+        nb11: x_row,
+        nb12: x_plane,
+        nb13: x_plane,
+        ne0: ne01,
+        ne1: ne11,
+        nr0: i32::try_from(nr0).expect("small"),
+        r2: 1,
+        r3: 1,
+    };
+    b.dispatch(
+        kernel,
+        nsg,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, w.buf.all())
+            .buf(2, x)
+            .buf(3, out)
+            .tg_mem(shmem),
+        Grid::Groups([out_rows.div_ceil(rows_per_tg), 1, 1], [32, nsg_u, 1]),
+    )
+}
+
 /// `mul_mv_ext` dispatch (`ds4_metal.m` ~19436, ~21106, ~22011).
 fn mul_mv_ext(
     b: &mut Batch<'_>,
@@ -246,9 +346,11 @@ fn mul_mv_ext(
     let nsg_u = usize::try_from(nsg).map_err(|_| Error::Format("qwen4 mul_mv_ext nsg".into()))?;
     let elem_bytes = match w.ty {
         WType::Q8_0 => 34u64,
+        WType::Q4K => 144u64,
+        WType::Q6K => 210u64,
         WType::F16 => 2u64,
         WType::F32 => 4u64,
-        WType::Bf16 | WType::Q4K | WType::Q5_0 | WType::Q6K | WType::Iq4Nl => unreachable!(),
+        WType::Bf16 | WType::Q5_0 | WType::Iq4Nl => unreachable!(),
     };
     let row_bytes = w.ty.row_bytes(w.cols) as u64;
     let args = make_mv_ext_args(w.cols, out_rows, n_tok, elem_bytes, row_bytes)?;
@@ -432,11 +534,12 @@ fn batch_mm_q8(
     )
 }
 
-/// `ds4_gpu_matmul_q8_0_legacy_tensor` mm path (`ds4_metal.m` ~19483-19594):
-/// Metal 4 NAX direct-RHS tiles (128 / 64 / 32) with `split_nax_prefix` at
-/// `n_tok >= 192 && n_tok % 32 != 0`, falling back to `kernel_mul_mm_q8_0_f32`
-/// for the remainder or when NAX is unavailable / unaligned.
-fn mul_mm_q8_0(
+/// `ds4_gpu_matmul_q8_0_legacy_tensor` mm path (`ds4_metal.m` ~19483-19594),
+/// generalized across `Q8_0`, `Q4_K`, and `Q6_K`: Metal 4 NAX direct-RHS tiles
+/// (128 / 64 / 32) with `split_nax_prefix` at `n_tok >= 192 && n_tok % 32 != 0`,
+/// falling back to `kernel_mul_mm_<q>_f32` for the remainder or when NAX is
+/// unavailable / unaligned.
+fn mul_mm_quant(
     b: &mut Batch<'_>,
     out: View<'_>,
     w: &Res,
@@ -444,6 +547,34 @@ fn mul_mm_q8_0(
     n_tok: usize,
     out_rows: usize,
 ) -> Result<()> {
+    let (nax_32, nax_64, nax_128, mm_fn, k_align) = match w.ty {
+        WType::Q8_0 => (
+            "kernel_mul_mm_q8_0_f32_nax_direct_rhs",
+            "kernel_mul_mm_q8_0_f32_nax_direct_rhs_n64",
+            "kernel_mul_mm_q8_0_f32_nax_direct_rhs_n128",
+            "kernel_mul_mm_q8_0_f32",
+            64usize,
+        ),
+        WType::Q4K => (
+            "kernel_mul_mm_q4_K_f32_nax_direct_rhs",
+            "kernel_mul_mm_q4_K_f32_nax_direct_rhs_n64",
+            "kernel_mul_mm_q4_K_f32_nax_direct_rhs_n128",
+            "kernel_mul_mm_q4_K_f32",
+            256usize,
+        ),
+        WType::Q6K => (
+            "kernel_mul_mm_q6_K_f32_nax_direct_rhs",
+            "kernel_mul_mm_q6_K_f32_nax_direct_rhs_n64",
+            "kernel_mul_mm_q6_K_f32_nax_direct_rhs_n128",
+            "kernel_mul_mm_q6_K_f32",
+            256usize,
+        ),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "qwen4 mul_mm_quant unsupported weight type {other:?}"
+            )));
+        }
+    };
     let row_bytes = w.ty.row_bytes(w.cols) as u64;
     let split_nax_prefix = n_tok >= 192 && !n_tok.is_multiple_of(32);
     let nax_rows = if n_tok.is_multiple_of(32) {
@@ -457,15 +588,15 @@ fn mul_mm_q8_0(
     let mut tail_len = n_tok;
     if b.context().tensor_api()
         && nax_rows >= 32
-        && w.cols.is_multiple_of(64)
+        && w.cols.is_multiple_of(k_align)
         && out_rows.is_multiple_of(64)
     {
         let (tile_n, nax_fn) = if nax_rows.is_multiple_of(128) {
-            (128usize, "kernel_mul_mm_q8_0_f32_nax_direct_rhs_n128")
+            (128usize, nax_128)
         } else if nax_rows.is_multiple_of(64) {
-            (64usize, "kernel_mul_mm_q8_0_f32_nax_direct_rhs_n64")
+            (64usize, nax_64)
         } else {
-            (32usize, "kernel_mul_mm_q8_0_f32_nax_direct_rhs")
+            (32usize, nax_32)
         };
         let args = make_mm_args(w.cols, out_rows, nax_rows, row_bytes)?;
         b.dispatch(
@@ -492,7 +623,7 @@ fn mul_mm_q8_0(
     let x_sub = x.f32s(tail_start * w.cols, tail_len * w.cols);
     let out_sub = out.f32s(tail_start * out_rows, tail_len * out_rows);
     b.dispatch_fc(
-        "kernel_mul_mm_q8_0_f32",
+        mm_fn,
         &[
             (FC_MUL_MM, Fc::Bool(bc_inp)),
             (FC_MUL_MM + 1, Fc::Bool(bc_out)),
@@ -609,10 +740,21 @@ pub fn gemv_rows(
             }
             multi_gemv(b, x, n_tok, &[(out, w)])
         }
-        WType::Q4K | WType::Q5_0 | WType::Q6K | WType::Iq4Nl => Err(Error::Unsupported(format!(
+        WType::Q5_0 | WType::Iq4Nl => Err(Error::Unsupported(format!(
             "qwen4 dense gemv does not support {:?} weights",
             w.ty
         ))),
+        WType::Q4K | WType::Q6K => {
+            if n_tok == 1 {
+                ops::matmul(b, out, w.buf.all(), w.ty.ggml_type(), w.cols, out_rows, x)
+            } else if n_tok <= 4 && w.cols.is_multiple_of(256) {
+                mul_mv_k_dense_nt(b, out, w, x, n_tok, out_rows)
+            } else if n_tok <= 16 && w.cols.is_multiple_of(256) {
+                mul_mv_ext(b, out, w, x, n_tok, out_rows)
+            } else {
+                mul_mm_quant(b, out, w, x, n_tok, out_rows)
+            }
+        }
         WType::F32 => {
             if n_tok > 8 && w.cols.is_multiple_of(32) {
                 dense_mm(b, out, w, x, n_tok, out_rows)
@@ -657,7 +799,7 @@ pub fn gemv_rows(
             } else if n_tok <= 16 && w.cols.is_multiple_of(128) {
                 mul_mv_ext(b, out, w, x, n_tok, out_rows)
             } else {
-                mul_mm_q8_0(b, out, w, x, n_tok, out_rows)
+                mul_mm_quant(b, out, w, x, n_tok, out_rows)
             }
         }
     }

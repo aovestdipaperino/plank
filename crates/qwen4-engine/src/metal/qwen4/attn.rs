@@ -109,7 +109,7 @@ pub(crate) fn project(
     w: &ResAttn,
     t: usize,
 ) -> Result<()> {
-    if t <= 2 {
+    if t <= 3 {
         batch.overlap(|b| {
             dense::gemv(b, scratch.qg.all(), &w.q, scratch.mixed.all(), t)?;
             dense::multi_gemv(
@@ -339,7 +339,7 @@ fn attention_core(
     } else {
         sparse_pos.saturating_sub(pos0)
     };
-    let use_splits = t <= 2;
+    let use_splits = t <= 3;
     if n_dense > 0 {
         attn_decode(
             batch,
@@ -416,7 +416,7 @@ fn idx_score(
         pad1: 0,
     };
     let ctx = batch.context();
-    if n_tokens > 2 {
+    if n_tokens > 3 {
         let kernel = if ctx.tensor_api() && ctx.is_m5() {
             "kernel_qwen4_idx_score_mm_nax"
         } else {
@@ -482,7 +482,7 @@ fn idx_select(
         pad0: 0,
     };
     let grid = Grid::Groups([n_tokens, 1, 1], [1024, 1, 1]);
-    let pre = n_tokens <= 2 && batch.context().is_m5() && n_blocks > 8 * top_k;
+    let pre = n_tokens <= 3 && batch.context().is_m5() && n_blocks > 8 * top_k;
     if pre {
         batch.dispatch(
             "kernel_qwen4_idx_select_pre",

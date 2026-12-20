@@ -89,6 +89,15 @@ pub fn draft_rows_from_env() -> usize {
     resolve_draft_rows(raw, N_VOCAB)
 }
 
+/// Active speculative lookahead `K` (`1` or `2`), honoring `PLANK_QWEN4_MTP_K`.
+#[must_use]
+pub fn draft_k_from_env() -> usize {
+    std::env::var("PLANK_QWEN4_MTP_K")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(1, |k| k.clamp(1, 2))
+}
+
 /// `ds4_gpu_qwen4_mtp_stage_tensor` (`ds4_metal.m` ~50181): stages one token's
 /// `[1 + n_hc][2 * n_embd]` concat matrix for `eh_proj` from next-token
 /// embedding `e_row` (`[n_embd]`) and pre-mixer residual `r_row` (`[n_hc * n_embd]`).

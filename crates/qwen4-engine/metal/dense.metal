@@ -1955,6 +1955,13 @@ struct ds4_dense_block_q4_K {
     uchar qs[128];
 };
 
+struct ds4_dense_block_q6_K {
+    uchar  ql[128];
+    uchar  qh[64];
+    int8_t scales[16];
+    half   d;
+};
+
 static inline uchar2 ds4_dense_q4_K_scale_min(int j, int k, device const uchar *q) {
     return j < 4 ? uchar2{uchar(q[j + 0 + k] & 63), uchar(q[j + 4 + k] & 63)}
                  : uchar2{uchar((q[j + 4 + k] & 0x0f) | ((q[j - 4 + k] & 0xc0) >> 2)),
@@ -1992,6 +1999,25 @@ void dequantize_dense_q4_K(device const ds4_dense_block_q4_K *xb, short il, thre
     float4x4 reg_f;
     for (int i = 0; i < 16; ++i) {
         reg_f[i / 4][i % 4] = dl * (q[i] & mask) - ml;
+    }
+    reg = (type4x4)reg_f;
+}
+
+template <typename type4x4>
+void dequantize_dense_q6_K(device const ds4_dense_block_q6_K *xb, short il, thread type4x4 &reg) {
+    const uint half_idx = (uint)il / 8u;
+    const uint il128 = (uint)il & 7u;
+    const uint grp = il128 / 2u;
+    const uint l0 = (il128 & 1u) * 16u;
+    const float ds = (float)xb->d * (float)((int)xb->scales[il]);
+    device const uchar *ql = xb->ql + half_idx * 64u + (grp & 1u) * 32u + l0;
+    device const uchar *qh = xb->qh + half_idx * 32u + l0;
+    const uint ql_shift = (grp >> 1) * 4u;
+    const uint qh_shift = grp * 2u;
+    float4x4 reg_f;
+    for (int i = 0; i < 16; ++i) {
+        const int v = (int)(((ql[i] >> ql_shift) & 0xFu) | (((qh[i] >> qh_shift) & 3u) << 4)) - 32;
+        reg_f[i / 4][i % 4] = ds * (float)v;
     }
     reg = (type4x4)reg_f;
 }
@@ -2058,11 +2084,36 @@ void dequantize_dense_q4_0_t4(device const ds4_dense_block_q4_0 *xb, short il, t
 
 template <typename type4>
 void dequantize_dense_q4_K_t4(device const ds4_dense_block_q4_K *xb, short il, thread type4 &reg) {
-    float4x4 tmp;
-    dequantize_dense_q4_K(xb, il / 4, tmp);
-    const short row = il & 3;
-    for (int i = 0; i < 4; i++) {
-        reg[i] = tmp[row][i];
+    const short c16 = il / 4;
+    const short sub = (il & 3) * 4;
+    const short is = (c16 / 4) * 2;
+    device const uchar *q = xb->qs + (c16 / 4) * 32 + 16 * (c16 & 1) + sub;
+    const short c4 = c16 & 3;
+    const uchar2 sc = ds4_dense_q4_K_scale_min(is, c4 / 2, xb->scales);
+    const float d = c4 < 2 ? (float)xb->d : (float)xb->d * (1.0f / 16.0f);
+    const float dl = d * sc[0];
+    const float ml = (float)xb->dmin * sc[1];
+    const ushort mask = c4 < 2 ? 0x0F : 0xF0;
+    for (int i = 0; i < 4; ++i) {
+        reg[i] = dl * (q[i] & mask) - ml;
+    }
+}
+
+template <typename type4>
+void dequantize_dense_q6_K_t4(device const ds4_dense_block_q6_K *xb, short il, thread type4 &reg) {
+    const uint chunk16 = (uint)il / 4u;
+    const uint half_idx = chunk16 / 8u;
+    const uint il128 = chunk16 & 7u;
+    const uint grp = il128 / 2u;
+    const uint l0 = (il128 & 1u) * 16u + ((uint)il & 3u) * 4u;
+    const float ds = (float)xb->d * (float)((int)xb->scales[chunk16]);
+    device const uchar *ql = xb->ql + half_idx * 64u + (grp & 1u) * 32u + l0;
+    device const uchar *qh = xb->qh + half_idx * 32u + l0;
+    const uint ql_shift = (grp >> 1) * 4u;
+    const uint qh_shift = grp * 2u;
+    for (int i = 0; i < 4; ++i) {
+        const int v = (int)(((ql[i] >> ql_shift) & 0xFu) | (((qh[i] >> qh_shift) & 3u) << 4)) - 32;
+        reg[i] = ds * (float)v;
     }
 }
 
@@ -2365,6 +2416,12 @@ template [[host_name("kernel_mul_mv_ext_q4_K_f32_r1_3")]] kernel mul_mv_ext_q4_f
 template [[host_name("kernel_mul_mv_ext_q4_K_f32_r1_4")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<4, ds4_dense_block_q4_K, 256, dequantize_dense_q4_K_t4>;
 template [[host_name("kernel_mul_mv_ext_q4_K_f32_r1_5")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<5, ds4_dense_block_q4_K, 256, dequantize_dense_q4_K_t4>;
 
+template [[host_name("kernel_mul_mv_ext_q6_K_f32_r1_1")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<1, ds4_dense_block_q6_K, 256, dequantize_dense_q6_K_t4>;
+template [[host_name("kernel_mul_mv_ext_q6_K_f32_r1_2")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<2, ds4_dense_block_q6_K, 256, dequantize_dense_q6_K_t4>;
+template [[host_name("kernel_mul_mv_ext_q6_K_f32_r1_3")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<3, ds4_dense_block_q6_K, 256, dequantize_dense_q6_K_t4>;
+template [[host_name("kernel_mul_mv_ext_q6_K_f32_r1_4")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<4, ds4_dense_block_q6_K, 256, dequantize_dense_q6_K_t4>;
+template [[host_name("kernel_mul_mv_ext_q6_K_f32_r1_5")]] kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<5, ds4_dense_block_q6_K, 256, dequantize_dense_q6_K_t4>;
+
 template [[host_name("kernel_mul_mv_ext_q8_0_pair_swiglu_f32_r1_2")]] kernel mul_mv_ext_q8_0_pair_swiglu_f32_t kernel_mul_mv_ext_q8_0_pair_swiglu_f32_disp<2>;
 template [[host_name("kernel_mul_mv_ext_q8_0_pair_swiglu_f32_r1_3")]] kernel mul_mv_ext_q8_0_pair_swiglu_f32_t kernel_mul_mv_ext_q8_0_pair_swiglu_f32_disp<3>;
 template [[host_name("kernel_mul_mv_ext_q8_0_pair_swiglu_f32_r1_4")]] kernel mul_mv_ext_q8_0_pair_swiglu_f32_t kernel_mul_mv_ext_q8_0_pair_swiglu_f32_disp<4>;
@@ -2502,6 +2559,9 @@ template [[host_name("kernel_mul_mm_q4_0_f32_nax_direct_rhs_n128")]] kernel mul_
 template [[host_name("kernel_mul_mm_q4_K_f32_nax_direct_rhs")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<32, half, half4x4, ds4_dense_block_q4_K, 16, dequantize_dense_q4_K, float, float4x4, float>;
 template [[host_name("kernel_mul_mm_q4_K_f32_nax_direct_rhs_n64")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<64, half, half4x4, ds4_dense_block_q4_K, 16, dequantize_dense_q4_K, float, float4x4, float>;
 template [[host_name("kernel_mul_mm_q4_K_f32_nax_direct_rhs_n128")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<128, half, half4x4, ds4_dense_block_q4_K, 16, dequantize_dense_q4_K, float, float4x4, float>;
+template [[host_name("kernel_mul_mm_q6_K_f32_nax_direct_rhs")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<32, half, half4x4, ds4_dense_block_q6_K, 16, dequantize_dense_q6_K, float, float4x4, float>;
+template [[host_name("kernel_mul_mm_q6_K_f32_nax_direct_rhs_n64")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<64, half, half4x4, ds4_dense_block_q6_K, 16, dequantize_dense_q6_K, float, float4x4, float>;
+template [[host_name("kernel_mul_mm_q6_K_f32_nax_direct_rhs_n128")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<128, half, half4x4, ds4_dense_block_q6_K, 16, dequantize_dense_q6_K, float, float4x4, float>;
 
 template [[host_name("kernel_mul_mm_q8_0_f32_nax_direct_rhs")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<32, half, half4x4, block_q8_0, 2, dequantize_q8_0_pairs, float, float4x4, float>;
 template [[host_name("kernel_mul_mm_q8_0_f32_nax_direct_rhs_n64")]] kernel mul_mm_mpp_direct_rhs_t kernel_mul_mm_mpp_direct_rhs<64, half, half4x4, block_q8_0, 2, dequantize_q8_0_pairs, float, float4x4, float>;
@@ -2931,3 +2991,4 @@ template [[host_name("kernel_mul_mm_f16_f32")]]  kernel mul_mm_t kernel_mul_mm<h
 template [[host_name("kernel_mul_mm_q8_0_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_q8_0, 2, dequantize_q8_0, float, float4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm_q4_0_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, ds4_dense_block_q4_0, 2, dequantize_dense_q4_0, float, float4x4, float, float2x4>;
 template [[host_name("kernel_mul_mm_q4_K_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, ds4_dense_block_q4_K, 16, dequantize_dense_q4_K, float, float4x4, float, float2x4>;
+template [[host_name("kernel_mul_mm_q6_K_f32")]] kernel mul_mm_t kernel_mul_mm<half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, ds4_dense_block_q6_K, 16, dequantize_dense_q6_K, float, float4x4, float, float2x4>;
