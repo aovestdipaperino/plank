@@ -43,6 +43,15 @@ fn setting_the_family_changes_the_transcript_extension() {
     );
     assert_eq!(family_ext(ModelFamily::Inkling), ".inkling.kv");
 
+    set_family(ModelFamily::NemoChonk);
+    assert_eq!(family(), ModelFamily::NemoChonk);
+    let nemo = store.path_for_id("cheeky-bell");
+    assert!(
+        nemo.to_string_lossy().ends_with(".nemochonk.kv"),
+        "{nemo:?}"
+    );
+    assert_eq!(family_ext(ModelFamily::NemoChonk), ".nemochonk.kv");
+
     for pair in [
         (&qwen, &gemma),
         (&qwen, &flint),
@@ -50,6 +59,10 @@ fn setting_the_family_changes_the_transcript_extension() {
         (&gemma, &flint),
         (&gemma, &inkling),
         (&flint, &inkling),
+        (&qwen, &nemo),
+        (&gemma, &nemo),
+        (&flint, &nemo),
+        (&inkling, &nemo),
     ] {
         assert_ne!(pair.0, pair.1);
     }

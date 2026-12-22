@@ -30,6 +30,38 @@ pub const QWEN4_NGRAM_BYTES: u64 = 160_003_584 * 128 * 2;
 /// Fixed recurrent state bytes for Qwen4 (~63.1 MiB, rounded to 64 MiB).
 pub const QWEN4_RECURRENT_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Fixed recurrent state bytes for `NemoChonk` (the engine's own figure).
+#[cfg(feature = "nemochonk")]
+pub const NEMOCHONK_RECURRENT_BYTES: u64 = crate::nemochonkengine::RECURRENT_BYTES;
+/// What a `NemoChonk` CPU session's recurrent checkpoints may hold in all
+/// (the engine's own budget): resident memory on top of the weights and the KV.
+#[cfg(feature = "nemochonk")]
+pub const NEMOCHONK_CKPT_BYTES: u64 = crate::nemochonkengine::CKPT_BUDGET_BYTES as u64;
+/// The same for a Metal session, whose checkpoints are GPU buffers.
+#[cfg(feature = "nemochonk")]
+pub const NEMOCHONK_METAL_CKPT_BYTES: u64 = crate::nemochonkengine::METAL_CKPT_BUDGET_BYTES as u64;
+/// Bytes of KV one token takes on the CPU (f32), where the catalog's
+/// `kvBytesPerToken` is Metal's (f16 K/V).
+#[cfg(feature = "nemochonk")]
+pub const NEMOCHONK_CPU_KV_BYTES_PER_TOKEN: u64 = crate::nemochonkengine::KV_BYTES_PER_TOKEN;
+/// The share of RAM a `NemoChonk` Metal launch may count on as the GPU's
+/// working set (`recommendedMaxWorkingSetSize` is about 75% of RAM on a
+/// 64 GB Mac).
+pub const NEMOCHONK_METAL_WORKING_SET_PERCENT: u64 = 75;
+/// The same figures for a build without the engine, where the family is
+/// refused first (`unsupported_family`) and the rule is never reached.
+#[cfg(not(feature = "nemochonk"))]
+pub const NEMOCHONK_RECURRENT_BYTES: u64 = 32 << 20;
+/// See [`NEMOCHONK_RECURRENT_BYTES`].
+#[cfg(not(feature = "nemochonk"))]
+pub const NEMOCHONK_CKPT_BYTES: u64 = 3 << 30;
+/// See [`NEMOCHONK_RECURRENT_BYTES`].
+#[cfg(not(feature = "nemochonk"))]
+pub const NEMOCHONK_METAL_CKPT_BYTES: u64 = 2 << 30;
+/// See [`NEMOCHONK_RECURRENT_BYTES`].
+#[cfg(not(feature = "nemochonk"))]
+pub const NEMOCHONK_CPU_KV_BYTES_PER_TOKEN: u64 = 20_480;
+
 /// The engines this binary was built with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -46,6 +78,9 @@ pub struct BuildCaps {
     pub inkling: bool,
     /// The native Qwen4 engine (`feature = "qwen4"`).
     pub qwen4: bool,
+    /// The native `NemoChonk` engine (`feature = "nemochonk"`: Metal on
+    /// macOS, the CPU elsewhere).
+    pub nemochonk: bool,
 }
 
 impl BuildCaps {
@@ -57,6 +92,7 @@ impl BuildCaps {
             flint: cfg!(feature = "flint"),
             inkling: cfg!(all(feature = "inkling", target_os = "macos")),
             qwen4: cfg!(feature = "qwen4"),
+            nemochonk: cfg!(feature = "nemochonk"),
         }
     }
 }
@@ -428,6 +464,7 @@ fn unsupported_family(family: Option<&str>, caps: BuildCaps) -> Option<String> {
         Some("flint") => (caps.flint, "flint"),
         Some("inkling") => (caps.inkling, "inkling"),
         Some("qwen4") => (caps.qwen4, "qwen4"),
+        Some("nemochonk") => (caps.nemochonk, "nemochonk"),
         Some(other) => {
             return Some(format!(
                 "needs a newer plank (unknown engine family \"{other}\")"
@@ -511,6 +548,42 @@ fn ram_refusal(
                 .saturating_mul(100)
                 .div_ceil(crate::download::SSD_STREAMING_RAM_PERCENT)
         })
+    } else if family == Some("nemochonk") {
+        // Qwen4's rule: the token embedding is read a row at a time, never
+        // resident, so the entry's `residentBytes` (file minus `token_embd`)
+        // is what the weights hold, plus the minimum window's KV and the
+        // recurrent state; the session's checkpoints are resident too. On
+        // the CPU that sum (f32 KV, the CPU's checkpoint budget) must sit
+        // within 80% of RAM, as Qwen4's. On Metal (macOS, no `--cpu`) the KV
+        // is the catalog's f16 figure and the checkpoints Metal's budget,
+        // and the sum must sit within the GPU's working set, which the
+        // engine checks before it loads: `recommendedMaxWorkingSetSize` is
+        // about 75% of RAM on a 64 GB Mac (84% on this 128 GB one), so the
+        // rule takes 75%, and a 64 GB Mac, whose working set cannot hold
+        // the 49 GiB of weights, is dimmed rather than offered a 53 GB
+        // download its open then refuses.
+        entry.files.get("main").map(|f| {
+            let resident = raw_u64(entry, "residentBytes").unwrap_or(f.bytes);
+            let (kv, ckpts, percent) = if nemochonk_on_metal(m) {
+                (
+                    native_kv_reserve(entry),
+                    NEMOCHONK_METAL_CKPT_BYTES,
+                    NEMOCHONK_METAL_WORKING_SET_PERCENT,
+                )
+            } else {
+                (
+                    NEMOCHONK_CPU_KV_BYTES_PER_TOKEN.saturating_mul(NATIVE_MIN_CTX as u64),
+                    NEMOCHONK_CKPT_BYTES,
+                    crate::download::SSD_STREAMING_RAM_PERCENT,
+                )
+            };
+            resident
+                .saturating_add(kv)
+                .saturating_add(NEMOCHONK_RECURRENT_BYTES)
+                .saturating_add(ckpts)
+                .saturating_mul(100)
+                .div_ceil(percent)
+        })
     } else if native {
         entry.files.get("main").map(|f| {
             f.bytes.saturating_add(native_kv_reserve(entry))
@@ -533,6 +606,13 @@ fn ram_refusal(
         need_gb(need),
         have_gb(ram)
     ))
+}
+
+/// Whether a `NemoChonk` launch on `m` runs on Metal: on macOS unless
+/// `--cpu` was given (a Mac without a usable GPU falls back to the CPU at
+/// open, which the smaller Metal reserve then undercounts by about 1 GiB).
+fn nemochonk_on_metal(m: &Machine) -> bool {
+    cfg!(target_os = "macos") && m.backend != Some(crate::config::Backend::Cpu)
 }
 
 fn fit_of(
@@ -581,6 +661,8 @@ fn fit_of(
             .then(|| crate::gguf::family_of(&sel.main).as_str().to_owned())
     });
     let native = matches!(family.as_deref(), Some("gemma" | "flint" | "inkling"));
+    // NemoChonk has its own rule in `ram_refusal` (Qwen4's, by backend) and
+    // no buffer rule: its Metal weights are one buffer per tensor.
     if let Some(reason) = unsupported_family(family.as_deref(), m.caps) {
         return Fit::Disabled { reason };
     }
@@ -662,6 +744,7 @@ mod tests {
                 flint: true,
                 inkling: true,
                 qwen4: true,
+                nemochonk: true,
             },
             metal_max_buffer: None,
             backend: None,
@@ -814,6 +897,7 @@ mod tests {
             flint: true,
             inkling: false,
             qwen4: true,
+            nemochonk: true,
         };
         let reason = unsupported_family(Some("inkling"), caps).expect("refused");
         assert_eq!(reason, no_inkling_reason());
@@ -1152,6 +1236,7 @@ mod tests {
             flint: true,
             inkling: true,
             qwen4: true,
+            nemochonk: true,
         };
         assert_eq!(
             family_row("nova", all).fit,
@@ -1168,6 +1253,7 @@ mod tests {
             flint: true,
             inkling: true,
             qwen4: true,
+            nemochonk: true,
         };
         assert_eq!(
             family_row("gemma", no_gemma).fit,
@@ -1180,6 +1266,7 @@ mod tests {
             flint: false,
             inkling: false,
             qwen4: false,
+            nemochonk: false,
         };
         assert_eq!(
             family_row("flint", none_built).fit,
@@ -1450,6 +1537,7 @@ mod tests {
             flint: true,
             inkling: true,
             qwen4: false,
+            nemochonk: false,
         };
         let rows = evaluate(Path::new("/r"), &catalog(), &m, &none, None, &no_staged);
         assert_eq!(
@@ -1747,6 +1835,99 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn nemochonk_row(m: &Machine) -> EngineRow {
+        let cat = parse(
+            crate::engines::COMPILED_IN,
+            Layer::Published,
+            &mut Vec::new(),
+        )
+        .expect("parses");
+        let rows = evaluate(Path::new("/r"), &cat, m, &none, None, &no_staged);
+        row(&rows, "nemochonk-nano").clone()
+    }
+
+    /// The bytes a `NemoChonk` row needs on `m`'s backend, as the engine counts
+    /// them: 52.53 GB resident weights + 8K tokens of KV + the recurrent
+    /// state + the checkpoint budget, over the backend's share of RAM.
+    #[cfg(feature = "nemochonk")]
+    fn nemochonk_need(metal: bool) -> u64 {
+        let (kv, ckpts, percent) = if metal {
+            (
+                12_288,
+                NEMOCHONK_METAL_CKPT_BYTES,
+                NEMOCHONK_METAL_WORKING_SET_PERCENT,
+            )
+        } else {
+            (
+                20_480,
+                NEMOCHONK_CKPT_BYTES,
+                crate::download::SSD_STREAMING_RAM_PERCENT,
+            )
+        };
+        (52_527_002_016_u64 + kv * NATIVE_MIN_CTX as u64 + NEMOCHONK_RECURRENT_BYTES + ckpts) * 100
+            / percent
+    }
+
+    /// On a Mac it runs on Metal: weights, f16 KV, state and 2 GiB of
+    /// checkpoints within 75% of RAM (the GPU's working set), about 69 GB.
+    /// Elsewhere, and under `--cpu`, the CPU rule: f32 KV and the 3 GiB
+    /// checkpoint budget within 80%, about 66 GB.
+    #[cfg(feature = "nemochonk")]
+    #[test]
+    fn nemochonk_needs_about_69_gb_on_metal_and_66_on_the_cpu() {
+        let metal = cfg!(target_os = "macos");
+        for (backend, on_metal, gb) in [
+            (None, metal, if metal { 69 } else { 66 }),
+            (Some(crate::config::Backend::Cpu), false, 66),
+        ] {
+            let mut m = machine(None, Some(500));
+            m.backend = backend;
+            m.ram = Some(64 * GIB);
+            let Fit::Disabled { reason } = nemochonk_row(&m).fit else {
+                panic!("selectable at 64 GiB ({backend:?})");
+            };
+            assert_eq!(reason, format!("needs {gb} GB RAM (this machine: 64 GB)"));
+            m.ram = Some(128 * GIB);
+            assert!(nemochonk_row(&m).selectable());
+            // the exact boundary: no buffer rule, so only RAM decides
+            let need = nemochonk_need(on_metal);
+            m.ram = Some(need + 1);
+            assert!(nemochonk_row(&m).selectable(), "{backend:?}");
+            m.ram = Some(need - 1_000);
+            assert!(!nemochonk_row(&m).selectable(), "{backend:?}");
+        }
+    }
+
+    /// Its Metal weights are one buffer per tensor: a small buffer limit (or
+    /// none known) does not dim it.
+    #[cfg(feature = "nemochonk")]
+    #[test]
+    fn nemochonk_is_not_dimmed_for_a_small_metal_buffer() {
+        let mut m = machine(Some(128), Some(500));
+        m.metal_max_buffer = Some(1 << 30);
+        assert!(nemochonk_row(&m).selectable());
+        m.metal_max_buffer = None;
+        assert!(nemochonk_row(&m).selectable());
+    }
+
+    #[test]
+    fn an_unbuilt_nemochonk_reads_needs_a_newer_plank() {
+        let mut m = machine(Some(128), Some(500));
+        m.caps.nemochonk = false;
+        assert_eq!(
+            nemochonk_row(&m).fit,
+            Fit::Disabled {
+                reason: "built without nemochonk".into()
+            }
+        );
+        assert_eq!(
+            family_row_json(r#""family": "nemochonk2","#).fit,
+            Fit::Disabled {
+                reason: "needs a newer plank (unknown engine family \"nemochonk2\")".into()
+            }
+        );
     }
 
     #[test]

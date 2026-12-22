@@ -1132,6 +1132,94 @@ C ABI for `.ggd` deltas, not part of the ds4 engine, and
   call-shape block it sat in, and was deleted afterwards. No prompt plank
   builds carries it now.
 
+## NemoChonk (Mistral 5): the CPU reference
+
+The family's design notes are in `docs/NEMOCHONK.md`; these are the traps.
+
+- **NemoChonk MXFP4 scale is half the E8M0 value, paired with a doubled
+  codebook.** llama.cpp scales an MXFP4 block with
+  `ggml_e8m0_to_fp32_half(e)`, which is `2^(e-128)` (a denormal for `e < 2`),
+  half of the plain E8M0 value `2^(e-127)`, and pairs it with `kvalues_mxfp4`
+  holding doubled E2M1 values (0, 1, 2, 3, 4, 6, 8, 12 and their negatives), so
+  scale times code equals the OCP value. Using the plain E8M0 with the doubled
+  table doubles every weight, and the model degrades without failing loudly.
+  `src/quant/mxfp4.rs` (`e8m0_half`, `KVALUES`).
+- **NemoChonk hyper-connection write: `mix`'s `ne0` is the summed index.**
+  `ggml_mul_mat(mix, streams)` sums over `mix`'s `ne0`, so
+  `new[i] = sum_k mix[i*S + k] * old[k]`, not `mix[k*S + i]`. The transposed
+  reading is plausible, runs, and gives wrong logits. `ops::hc_write`.
+- **NemoChonk GDN output scale is `1/sqrt(128)`, the padded key dimension, not
+  the value dimension.** llama.cpp zero-pads `v` to `dk` (128; the value
+  dimension is 64) and the gated delta net op scales by `1/sqrt(S_v)` of the
+  padded tensor, so the scale is `1/sqrt(128)`. Using `1/sqrt(64)` from the
+  head shapes is off by `sqrt(2)` in every GDN block. `nemochonk/gdn.rs`.
+- **MTP draft 3 is a net loss on llama.cpp for NemoChonk Nano.** On
+  llama.cpp 50e24fd, Metal, quiet machine: about 38 tokens per second decode
+  without MTP against 26 to 28 with `--spec-draft-n-max 3` (38% acceptance).
+  Draft 1 roughly breaks even (35 to 40, 68% acceptance). Measured with
+  `bench/nemochonk-baseline.sh spec`, which reads `llama-server`'s decode-only
+  timings over 512-token completions; the native engine skips MTP until the
+  acceptance rate improves. These are not comparable with the 50 to 56
+  tokens per second decode from `llama-bench` tg128
+  (`bench/nemochonk-baseline.sh bench`, with about 1,000 tokens per second
+  pp512 prefill): that is a different harness, and its tg128 figure is the
+  bar for the native Metal engine.
+- **llama.cpp's CPU and Metal backends disagree on NemoChonk by more than the
+  f32 reference differs from Metal.** With `-ngl 0` against `-ngl 999`, the
+  two backends differ by 0.20, 0.07 and 0.24 nats (top-10 logprob) on the
+  Plan 1 prompts, because the CPU path quantises activations to q8 for the
+  integer dot products. The f32 reference sits within 0.0008 to 0.1 of Metal,
+  so it is checked against the Metal oracle, and a gap that grows with length
+  is not by itself evidence of a bug. `tests/nemochonk_logits_parity.rs`.
+- **Consecutive user sections render as two `[INST]` pairs, not one joined
+  message.** The template joins consecutive user messages with `"\n\n"`
+  inside a single `[INST]`; plank's sections do not, so a turn interrupted
+  before the model wrote anything (no assistant section recorded) is followed
+  by a second `[INST]...[/INST]` pair. The prompt differs from the template's
+  but stays valid, and keeping each user section its own span is what lets the
+  adapter reuse the cache. `crates/native-engine/src/nemochonkengine.rs`
+  (module comment, "Documented deviations").
+- **`--nothink` is a closed `[THINK][/THINK]`, not a banned `[THINK]`.** The
+  template's lowest effort (`low`) still reasons, and with `[THINK]` merely
+  banned the real model opened its reply with `[TOOL_CALLS]` and wrote its
+  reasoning as prose. Under `ThinkMode::Off` the generation prefix is an empty
+  closed think block and `[THINK]` stays banned; the block is recorded with
+  the reply's ids but is not part of its text, and `render_section` restores
+  it on a rebuild. `nothink_opening` in `nemochonkengine.rs`.
+- **CPU prefill is the cost of a NemoChonk launch.** On the 128 GiB Mac the
+  CPU prefills at about 1.45 tokens per second at plank's 5,400-token system
+  prompt (about 2 on short prompts; attention and the indexer grow with
+  depth), so the first launch spent 1 h 02 min before answering, on a machine
+  the smoke script marked NOT QUIET (read it as an upper bound). The
+  system-prompt checkpoint makes the next launch 28 s wall. Decode held 1.7 to
+  2.0 tokens per second, with a peak resident size of 51.7 GiB.
+  `docs/NEMOCHONK.md` ("End-to-end in plank (CPU)"),
+  `tools/nemochonk_smoke.sh`.
+- **Qwen4's decode attention tile holds at most 12 query heads per KV head.**
+  `qwen4_attn_decode_tile` (`kernel_qwen4_attn_decode_npt*`) gives each of
+  its `QWEN4_ATTN_NSG` = 4 simdgroups `QWEN4_ATTN_HPS` = 3 heads in
+  registers; with a larger group (NemoChonk: 16 query heads over one KV head)
+  `hps` comes out as 4, the loops stop at 3, and heads 3, 7, 11 and 15 are
+  never written, with no error. Qwen4 itself has group 8. `attn_mm` and
+  `attn_mm_nax` hold 16 (two 8-row tiles), and the merges are generic. The
+  NemoChonk Metal decode therefore dispatches the heads in chunks of at most
+  12, one token per dispatch (`head_chunks` in
+  `crates/qwen4-engine/src/metal/nemochonk/attn.rs`); a test that only runs
+  the toy's 2 heads cannot see this.
+- **The Metal library is built with fast math, so a kernel must spot NaN by
+  its bits.** `isnan(x)` or `x != x` may be folded away. `kernel_nemo_idx_topk`
+  (like `kernel_qwen4_topk`) tests `(bits & 0x7fffffff) > 0x7f800000`. Its
+  order-preserving u32 key must also fold `-0.0` into `+0.0`: the CPU's
+  `partial_cmp` ties them, and a raw sign flip would rank `+0` above `-0`.
+  Mutation tests in `nemochonk_metal_ops` fail if either line goes. The
+  vendored indexer scores kernel is `kernel_glm_indexer_scores_tiled_f32`
+  (`metal/dsv4_misc.metal`); there is no `kernel_dsv4_indexer_scores_tiled_f32`.
+  Run with scale 1, f32 keys and row groups of 1, it is NemoChonk's
+  `sum_h max(q_h.k, 0) * w[h]` with causal `-inf`. That holds for finite
+  inputs only: its `max(dot, 0)` under fast math need not clamp a NaN dot as
+  Rust's `f32::max` does.
+  `crates/qwen4-engine/src/metal/nemochonk/indexer.rs`.
+
 ## Part 2 — Environment & tooling
 
 - **libgit2 reports 0 insertions for untracked files.** `DiffStats::insertions`

@@ -35,3 +35,19 @@ fn an_inkling_file_is_refused_by_name_not_handed_to_the_c_engine() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_nemochonk_file_is_refused_naming_the_file() {
+    let dir = std::env::temp_dir().join(format!("lie-nemochonk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nemo-tiny.gguf");
+    std::fs::write(&path, header_with_arch("nemochonk")).unwrap();
+    assert_eq!(Family::of(&path), Family::Other);
+    let Err(e) = Model::open(&Options::new(&path)) else {
+        panic!("a NemoChonk file must not open here");
+    };
+    let msg = e.to_string();
+    assert!(msg.contains("nemo-tiny.gguf"), "{msg}");
+    assert!(msg.contains("no Gemma or Flint model"), "{msg}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

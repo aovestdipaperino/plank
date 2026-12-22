@@ -350,7 +350,7 @@ fn mul_mv_ext(
         WType::Q6K => 210u64,
         WType::F16 => 2u64,
         WType::F32 => 4u64,
-        WType::Bf16 | WType::Q5_0 | WType::Iq4Nl => unreachable!(),
+        WType::Bf16 | WType::Q5_0 | WType::Iq4Nl | WType::Mxfp4 => unreachable!(),
     };
     let row_bytes = w.ty.row_bytes(w.cols) as u64;
     let args = make_mv_ext_args(w.cols, out_rows, n_tok, elem_bytes, row_bytes)?;
@@ -740,7 +740,7 @@ pub fn gemv_rows(
             }
             multi_gemv(b, x, n_tok, &[(out, w)])
         }
-        WType::Q5_0 | WType::Iq4Nl => Err(Error::Unsupported(format!(
+        WType::Q5_0 | WType::Iq4Nl | WType::Mxfp4 => Err(Error::Unsupported(format!(
             "qwen4 dense gemv does not support {:?} weights",
             w.ty
         ))),

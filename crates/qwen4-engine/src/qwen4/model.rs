@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::error::{Error, Result};
 use crate::gguf::{Gguf, TensorInfo};
-use crate::quant::{bf16, f16, f32 as qf32, iq4_nl, q4_k, q5_0, q6_k, q8_0};
+use crate::quant::{bf16, f16, f32 as qf32, iq4_nl, mxfp4, q4_k, q5_0, q6_k, q8_0};
 use crate::qwen4::Config;
 
 /// The weight formats Qwen4 checkpoints use.
@@ -34,10 +34,11 @@ pub enum WType {
     Q4K,
     Q6K,
     Iq4Nl,
+    Mxfp4,
 }
 
 impl WType {
-    /// GGUF type ids 0, 1, 6, 8, 12, 14, 20 and 30; anything else is `None`.
+    /// GGUF type ids 0, 1, 6, 8, 12, 14, 20, 30 and 39 (`MXFP4`); anything else is `None`.
     #[must_use]
     pub fn from_ggml(t: u32) -> Option<Self> {
         match t {
@@ -49,6 +50,7 @@ impl WType {
             12 => Some(Self::Q4K),
             14 => Some(Self::Q6K),
             20 => Some(Self::Iq4Nl),
+            39 => Some(Self::Mxfp4),
             _ => None,
         }
     }
@@ -64,10 +66,11 @@ impl WType {
             Self::Q4K => q4_k::row_bytes(n),
             Self::Q6K => q6_k::row_bytes(n),
             Self::Iq4Nl => iq4_nl::row_bytes(n),
+            Self::Mxfp4 => mxfp4::row_bytes(n),
         }
     }
 
-    /// GGUF/GGML type id (`0` F32, `1` F16, `6` `Q5_0`, `8` `Q8_0`, `12` `Q4_K`, `14` `Q6_K`, `20` `IQ4_NL`, `30` BF16).
+    /// GGUF/GGML type id (`0` F32, `1` F16, `6` `Q5_0`, `8` `Q8_0`, `12` `Q4_K`, `14` `Q6_K`, `20` `IQ4_NL`, `30` BF16, `39` MXFP4).
     #[must_use]
     pub const fn ggml_type(self) -> u32 {
         match self {
@@ -79,6 +82,7 @@ impl WType {
             Self::Q6K => 14,
             Self::Iq4Nl => 20,
             Self::Bf16 => 30,
+            Self::Mxfp4 => 39,
         }
     }
 }
@@ -192,6 +196,7 @@ impl WeightRows {
             WType::Q4K => q4_k::dot_f64(row, x),
             WType::Q6K => q6_k::dot_f64(row, x),
             WType::Iq4Nl => iq4_nl::dot_f64(row, x),
+            WType::Mxfp4 => mxfp4::dot_f64(row, x),
         }
     }
 
@@ -207,6 +212,7 @@ impl WeightRows {
             WType::Q4K => q4_k::dequant_row(row, out),
             WType::Q6K => q6_k::dequant_row(row, out),
             WType::Iq4Nl => iq4_nl::dequant_row(row, out),
+            WType::Mxfp4 => mxfp4::dequant_row(row, out),
         }
     }
 }
@@ -889,6 +895,7 @@ impl Model {
             WType::Q4K => q4_k::dequant_row(&buf, dst),
             WType::Q5_0 => q5_0::dequant_row(&buf, dst),
             WType::Iq4Nl => iq4_nl::dequant_row(&buf, dst),
+            WType::Mxfp4 => mxfp4::dequant_row(&buf, dst),
             WType::F16 => f16::dequant_row(&buf, dst),
             WType::Bf16 => bf16::dequant_row(&buf, dst),
             WType::F32 => qf32::dequant_row(&buf, dst),
@@ -1616,7 +1623,7 @@ fn bind_ngram(g: &Gguf, shard_base: usize, cfg: &Config) -> Result<TensorRef> {
 /// `pread` on Unix, `seek_read` on Windows (which does move the handle's
 /// position, harmless here because every read on the model file is
 /// positional).
-fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn pread_exact(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -1652,7 +1659,10 @@ mod tests {
         assert_eq!(WType::from_ggml(12), Some(WType::Q4K));
         assert_eq!(WType::from_ggml(14), Some(WType::Q6K));
         assert_eq!(WType::from_ggml(20), Some(WType::Iq4Nl));
-        for t in [2, 10, 16, 39] {
+        assert_eq!(WType::from_ggml(39), Some(WType::Mxfp4));
+        assert_eq!(WType::Mxfp4.row_bytes(64), 34);
+        assert_eq!(WType::Mxfp4.ggml_type(), 39);
+        for t in [2, 10, 16] {
             assert_eq!(WType::from_ggml(t), None, "type {t}");
         }
         assert_eq!(WType::F32.row_bytes(8192), 32768);

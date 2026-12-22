@@ -21,15 +21,20 @@ pub mod inklingbudget;
 #[cfg(feature = "inkling")]
 pub mod inklingengine;
 /// A native-Rust model behind [`engine_api::engine::Engine`], generic over its
-/// family (Gemma, Flint and Inkling): the transcript reconcile, the KV and the
+/// family (Gemma, Flint, Inkling, Qwen4 and NemoChonk): the transcript reconcile, the KV and the
 /// warm walk.
 #[cfg(any(
     feature = "gemma",
     feature = "flint",
     feature = "inkling",
+    feature = "nemochonk",
     feature = "qwen4"
 ))]
 pub mod nativeengine;
+/// `NemoChonk` (Mistral 5): section rendering, reply translation, stops and
+/// effort over `qwen4-engine`'s `nemochonk` module.
+#[cfg(feature = "nemochonk")]
+pub mod nemochonkengine;
 #[cfg(feature = "qwen4")]
 pub mod qwen4engine;
 pub mod sys;

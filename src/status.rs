@@ -791,11 +791,12 @@ pub fn set_local_family(family: crate::gguf::ModelFamily) {
         crate::gguf::ModelFamily::Gemma => 2,
         crate::gguf::ModelFamily::Flint => 3,
         crate::gguf::ModelFamily::Inkling => 4,
+        crate::gguf::ModelFamily::NemoChonk => 5,
     };
     LOCAL_FAMILY_TAG.store(tag, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The family tag the origin label carries: `qwen`, `gemma`, `flint` or `inkling`.
+/// The family tag the origin label carries: `qwen`, `gemma`, `flint`, `inkling` or `nemo`.
 ///
 /// Short on purpose. It sits in the footer's tightest segment, and the point
 /// is to answer "which model is this" at a glance, not to name the release.
@@ -804,6 +805,7 @@ fn local_family_tag() -> &'static str {
         2 => "gemma",
         3 => "flint",
         4 => "inkling",
+        5 => "nemo",
         _ => "qwen",
     }
 }

@@ -945,6 +945,8 @@ fn selection_family(
         plank::gguf::ModelFamily::Flint
     } else if sel.family.as_deref() == Some("inkling") {
         plank::gguf::ModelFamily::Inkling
+    } else if sel.family.as_deref() == Some("nemochonk") {
+        plank::gguf::ModelFamily::NemoChonk
     } else if sel.family.as_deref() == Some("qwen4") {
         plank::gguf::ModelFamily::Qwen
     } else {
@@ -1638,26 +1640,28 @@ fn make_fake_engine(cfg: &AgentConfig) -> Box<dyn Engine> {
 /// the model to the C engine (or the echo stub).
 fn route_before_ds4(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     // The native families first, in both cfgs: none of the DeepSeek-sized
-    // gates below apply to Gemma, Flint, Inkling or Qwen4.
+    // gates below apply to Gemma, Flint, Inkling, NemoChonk or Qwen4.
     #[cfg(any(
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     ))]
     if let Some(native) = route_native(cfg) {
         return Some(native);
     }
-    // With no native engine built there is no `route_native`; an Inkling file
-    // must still never reach the C engine, which exits on a file it cannot
+    // With no native engine built there is no `route_native`; an Inkling or
+    // NemoChonk file must still never reach the C engine, which exits on a file it cannot
     // load.
     #[cfg(not(any(
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     )))]
-    if let Some(refusal) = refuse_unbuilt_inkling(cfg) {
+    if let Some(refusal) = refuse_unbuilt_native(cfg) {
         return Some(Err(refusal));
     }
     None
@@ -1674,8 +1678,8 @@ fn make_local_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 }
 
 /// The echo stub, when no engine claimed the model. A named model is refused
-/// rather than silently answered by the stub; a Gemma, Flint, Inkling or
-/// Qwen4 model never gets here (see `route_native`).
+/// rather than silently answered by the stub; a Gemma, Flint, Inkling,
+/// `NemoChonk` or Qwen4 model never gets here (see `route_native`).
 fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
     if let Some(model) = &cfg.model_spec {
         return Err(format!("-m {model}: no engine in this build can run it"));
@@ -1687,13 +1691,14 @@ fn make_echo_engine(cfg: &AgentConfig) -> Result<LocalEngine, String> {
 type LocalEngine = (Box<dyn Engine>, Option<plank::gpuyield::ReopenFn>);
 
 /// Opens the model on its native Rust engine when it is a Gemma, Flint,
-/// Inkling or Qwen4 model, `None` when it is none of them. Decided ahead of
+/// Inkling, `NemoChonk` or Qwen4 model, `None` when it is none of them. Decided ahead of
 /// every DeepSeek-sized gate in [`make_local_engine`] (the RAM floor and the
 /// single-instance model lock).
 #[cfg(any(
     feature = "gemma",
     feature = "flint",
     feature = "inkling",
+    feature = "nemochonk",
     feature = "qwen4"
 ))]
 fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
@@ -1716,6 +1721,7 @@ fn route_native(cfg: &AgentConfig) -> Option<Result<LocalEngine, String>> {
     feature = "gemma",
     feature = "flint",
     feature = "inkling",
+    feature = "nemochonk",
     feature = "qwen4"
 ))]
 fn route_native_with(
@@ -1755,12 +1761,88 @@ fn route_native_with(
         }
         #[cfg(not(feature = "inkling"))]
         plank::gguf::ModelFamily::Inkling => Some(Err(INKLING_NOT_BUILT.to_string())),
+        // NemoChonk runs on Metal on macOS (the CPU under `--cpu`, off macOS
+        // or on a paravirtual GPU) with an optional MTP speculative companion.
+        #[cfg(feature = "nemochonk")]
+        plank::gguf::ModelFamily::NemoChonk => Some(make_nemochonk_engine(cfg, sel, model)),
+        #[cfg(not(feature = "nemochonk"))]
+        plank::gguf::ModelFamily::NemoChonk => Some(Err(NEMOCHONK_NOT_BUILT.to_string())),
         #[cfg(feature = "qwen4")]
         plank::gguf::ModelFamily::Qwen => Some(make_qwen4_engine(cfg, sel, model)),
         #[cfg(not(feature = "qwen4"))]
         plank::gguf::ModelFamily::Qwen => Some(Err(QWEN4_NOT_BUILT.to_string())),
         _ => None,
     }
+}
+
+/// Loads a `NemoChonk` model on [`plank::nemochonkengine::NemoEngine`],
+/// resolving an optional MTP sidecar from the catalog, `PLANK_NEMOCHONK_MTP_PATH`,
+/// or a sibling `mtp-<file_name>` file alongside `model`.
+///
+/// # Errors
+/// As [`make_native_engine`].
+#[cfg(feature = "nemochonk")]
+fn make_nemochonk_engine(
+    cfg: &AgentConfig,
+    sel: &plank::engines::Selection,
+    model: std::path::PathBuf,
+) -> Result<LocalEngine, String> {
+    plank::download::check_manifest_at_startup(sel);
+    plank::downloader::spawn_watcher();
+    plank::download::ensure_model(sel)?;
+    if cfg.generation.mtp
+        && let Some(ref mtp_path) = sel.mtp
+        && let Err(e) = plank::download::ensure_role(sel, "mtp", mtp_path)
+    {
+        eprintln!("plank: mtp companion unavailable ({e}); continuing without MTP");
+    }
+    let mtp_path: Option<std::path::PathBuf> = if cfg.generation.mtp {
+        sel.mtp
+            .as_ref()
+            .filter(|p| p.exists())
+            .cloned()
+            .or_else(|| {
+                std::env::var_os("PLANK_NEMOCHONK_MTP_PATH")
+                    .map(std::path::PathBuf::from)
+                    .filter(|p| p.exists())
+            })
+            .or_else(|| {
+                let fname = model.file_name()?.to_str()?;
+                let candidate = model.with_file_name(format!("mtp-{fname}"));
+                candidate.exists().then_some(candidate)
+            })
+    } else {
+        None
+    };
+    eprintln!("plank: loading model {}...", model.display());
+    let ctx = if cfg.ctx_size_explicit {
+        cfg.generation.ctx_size
+    } else {
+        0
+    };
+    let backend = cfg.backend;
+    let engine = plank::nemochonkengine::open_with_mtp(&model, mtp_path.as_deref(), ctx, backend)
+        .map_err(|e| e.to_string())?;
+    eprintln!(
+        "plank: model ready: {} ({})",
+        engine.model_name(),
+        engine.device_name()
+    );
+    if ctx == 0 {
+        #[allow(clippy::cast_precision_loss)]
+        let kv_gb = engine.kv_bytes_at_ctx() as f64 / f64::from(1u32 << 30);
+        eprintln!(
+            "plank: context {} tokens ({kv_gb:.1} GB of KV, sized to this machine's RAM up to the model's window; -c to change)",
+            engine.ctx_size()
+        );
+    }
+    let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
+        plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
+        plank::nemochonkengine::open_with_mtp(&model, mtp_path.as_deref(), ctx, backend)
+            .map(|e| Box::new(e) as Box<dyn Engine>)
+            .map_err(|e| e.to_string())
+    });
+    Ok((Box::new(engine), Some(reopen)))
 }
 
 /// Loads a Qwen4 model on [`plank::qwen4engine::Qwen4Engine`], wiring
@@ -1856,7 +1938,12 @@ fn make_qwen4_engine(
 /// What a build without the `qwen4` feature says to a Qwen4 model.
 #[cfg(all(
     not(feature = "qwen4"),
-    any(feature = "gemma", feature = "flint", feature = "inkling")
+    any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "nemochonk"
+    )
 ))]
 const QWEN4_NOT_BUILT: &str = "this build has no Qwen4 engine; rebuild with the qwen4 feature";
 
@@ -2387,24 +2474,34 @@ fn inkling_refusal_before_load(
         .map(|why| format!("{}: {why}", model.display()))
 }
 
+/// What a build without the `nemochonk` feature says to a NemoChonk model.
+#[cfg(not(feature = "nemochonk"))]
+const NEMOCHONK_NOT_BUILT: &str =
+    "this plank was built without NemoChonk support (feature `nemochonk`)";
+
 /// What a build without the `inkling` feature says to an Inkling model.
 #[cfg(not(feature = "inkling"))]
 const INKLING_NOT_BUILT: &str =
     "this build has no Inkling engine; rebuild with the inkling feature";
 
-/// [`INKLING_NOT_BUILT`] when the selection is an Inkling model, on a build
-/// with no native engine at all (so no `route_native`).
+/// [`INKLING_NOT_BUILT`] or [`NEMOCHONK_NOT_BUILT`] when the selection is an
+/// Inkling or NemoChonk model, on a build with no native engine at all (so no
+/// `route_native`).
 #[cfg(not(any(
     feature = "gemma",
     feature = "flint",
     feature = "inkling",
+    feature = "nemochonk",
     feature = "qwen4"
 )))]
-fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
+fn refuse_unbuilt_native(cfg: &AgentConfig) -> Option<String> {
     let model = cfg.model_path.as_ref()?;
     let sel = cfg.selection.as_ref()?;
-    (selection_family(sel, model) == plank::gguf::ModelFamily::Inkling)
-        .then(|| INKLING_NOT_BUILT.to_string())
+    match selection_family(sel, model) {
+        plank::gguf::ModelFamily::Inkling => Some(INKLING_NOT_BUILT.to_string()),
+        plank::gguf::ModelFamily::NemoChonk => Some(NEMOCHONK_NOT_BUILT.to_string()),
+        _ => None,
+    }
 }
 
 /// Loads a model on the native Rust engine of family `F`
@@ -2412,7 +2509,7 @@ fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
 ///
 /// Downloads a missing managed main like the ds4 path does, but takes none of
 /// its DeepSeek-sized gates and no side artifacts: no native family (Gemma,
-/// Flint, Inkling) has an `mtp` or `vision` companion. The reopen factory only
+/// Flint, Inkling, `NemoChonk`) has an `mtp` or `vision` companion. The reopen factory only
 /// re-checks the file, since the native engine holds no process lock.
 ///
 /// # Errors
@@ -2423,7 +2520,7 @@ fn refuse_unbuilt_inkling(cfg: &AgentConfig) -> Option<String> {
     feature = "gemma",
     feature = "flint",
     all(feature = "inkling", target_os = "macos"),
-    feature = "qwen4"
+    feature = "nemochonk"
 ))]
 fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     cfg: &AgentConfig,
@@ -3242,6 +3339,103 @@ mod tests {
         }
     }
 
+    /// A catalog engine not downloaded yet routes by the `nemochonk` hint and
+    /// names `.nemochonk.kv` transcripts.
+    #[test]
+    fn the_catalog_hint_nemochonk_selects_the_family() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-nemochonk-hint-{}-absent.gguf",
+            std::process::id()
+        ));
+        let sel = inkling_test_selection(&absent, Some("nemochonk"));
+        let family = selection_family(&sel, &absent);
+        assert_eq!(family, plank::gguf::ModelFamily::NemoChonk);
+        assert_eq!(plank::session::family_ext(family), ".nemochonk.kv");
+    }
+
+    /// A header-only GGUF whose `general.architecture` is `nemochonk` is
+    /// classified native by the file, whatever the catalog hints, and
+    /// `route_native` takes it (here refused for `--metal` by family, before
+    /// anything is downloaded or opened).
+    #[cfg(feature = "nemochonk")]
+    #[test]
+    fn a_nemochonk_gguf_routes_native() {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("plank-nemochonk-arch-{}.gguf", std::process::id()));
+        let put = |kv: &mut Vec<u8>, s: &str| {
+            kv.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            kv.extend_from_slice(s.as_bytes());
+        };
+        let mut kv = Vec::new();
+        put(&mut kv, "general.architecture");
+        kv.extend_from_slice(&8u32.to_le_bytes());
+        put(&mut kv, "nemochonk");
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(b"GGUF").unwrap();
+        f.write_all(&3u32.to_le_bytes()).unwrap();
+        f.write_all(&0u64.to_le_bytes()).unwrap();
+        f.write_all(&1u64.to_le_bytes()).unwrap();
+        f.write_all(&kv).unwrap();
+        drop(f);
+        for hint in [None, Some("gemma")] {
+            let sel = inkling_test_selection(&path, hint);
+            assert_eq!(
+                selection_family(&sel, &path),
+                plank::gguf::ModelFamily::NemoChonk,
+                "{hint:?}"
+            );
+        }
+        // the native opener answers: `--cuda` is refused by family, and
+        // `--metal` reaches the family's own header check
+        let cfg = inkling_test_config(
+            inkling_test_selection(&path, None),
+            Some(plank::config::Backend::Cuda),
+        );
+        let cuda = route_native(&cfg);
+        let cfg = inkling_test_config(
+            inkling_test_selection(&path, None),
+            Some(plank::config::Backend::Metal),
+        );
+        let metal = route_native(&cfg);
+        let _ = std::fs::remove_file(&path);
+        let Some(Err(err)) = cuda else {
+            panic!("a NemoChonk file must route native and be refused for --cuda");
+        };
+        assert!(err.contains("nemo has no CUDA kernels"), "{err}");
+        let Some(Err(err)) = metal else {
+            panic!("a header-only NemoChonk file must route native and fail to open");
+        };
+        assert!(
+            err.starts_with("nemochonk:") || err.contains("Metal"),
+            "{err}"
+        );
+    }
+
+    /// A build without the feature refuses a NemoChonk model by name.
+    #[cfg(not(feature = "nemochonk"))]
+    #[test]
+    fn an_unbuilt_nemochonk_is_refused_with_its_message() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-nemochonk-unbuilt-{}-absent.gguf",
+            std::process::id()
+        ));
+        let cfg = inkling_test_config(inkling_test_selection(&absent, Some("nemochonk")), None);
+        #[cfg(any(
+            feature = "gemma",
+            feature = "flint",
+            feature = "inkling",
+            feature = "qwen4"
+        ))]
+        {
+            let Some(Err(err)) = route_native(&cfg) else {
+                panic!("an unbuilt NemoChonk model must be refused");
+            };
+            assert_eq!(err, NEMOCHONK_NOT_BUILT);
+        }
+        let _ = cfg;
+    }
+
     /// An Inkling selection never falls through to the C engine: it opens
     /// `InklingEngine` on macOS (here refused for `--cpu`, by name, before
     /// the download, which the injected loader proves is never reached), and
@@ -3251,6 +3445,7 @@ mod tests {
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     ))]
     #[test]
@@ -3293,6 +3488,7 @@ mod tests {
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     )))]
     #[test]
@@ -3303,11 +3499,32 @@ mod tests {
         ));
         let cfg = inkling_test_config(inkling_test_selection(&absent, Some("inkling")), None);
         assert_eq!(
-            refuse_unbuilt_inkling(&cfg).as_deref(),
+            refuse_unbuilt_native(&cfg).as_deref(),
             Some(INKLING_NOT_BUILT)
         );
         let ds4 = inkling_test_config(inkling_test_selection(&absent, None), None);
-        assert_eq!(refuse_unbuilt_inkling(&ds4), None);
+        assert_eq!(refuse_unbuilt_native(&ds4), None);
+    }
+
+    /// The same lean build refuses a NemoChonk model by name.
+    #[cfg(not(any(
+        feature = "gemma",
+        feature = "flint",
+        feature = "inkling",
+        feature = "nemochonk",
+        feature = "qwen4"
+    )))]
+    #[test]
+    fn a_build_without_native_engines_refuses_a_nemochonk_model() {
+        let absent = std::env::temp_dir().join(format!(
+            "plank-nemochonk-unbuilt-{}-absent.gguf",
+            std::process::id()
+        ));
+        let cfg = inkling_test_config(inkling_test_selection(&absent, Some("nemochonk")), None);
+        assert_eq!(
+            refuse_unbuilt_native(&cfg).as_deref(),
+            Some(NEMOCHONK_NOT_BUILT)
+        );
     }
 
     #[test]
@@ -3326,6 +3543,7 @@ mod tests {
         feature = "gemma",
         feature = "flint",
         feature = "inkling",
+        feature = "nemochonk",
         feature = "qwen4"
     ))]
     #[test]

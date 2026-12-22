@@ -26,6 +26,10 @@ inkling = [
     "dep:serde_json",
     "dep:inkling-fast-engine",
 ]
+# NemoChonk (Mistral 5) on `crates/qwen4-engine`'s nemochonk module (Metal on
+# macOS through `qwen4-engine/metal`, as Qwen4; CPU elsewhere). gemma-engine
+# is needed only for `Kind`/`parse_sections` in `gemma_engine::template`.
+nemochonk = ["dep:qwen4-engine", "qwen4-engine/metal", "dep:gemma-engine", "gemma-engine/candle", "dep:trace-stream", "dep:serde_json"]
 # Qwen4-35B-A3B on `crates/qwen4-engine` (Metal on macOS, CPU elsewhere).
 qwen4 = ["dep:qwen4-engine", "qwen4-engine/metal", "dep:gemma-engine", "gemma-engine/candle"]
 # candle's CUDA backend: the adapter's device order offers CUDA when on.

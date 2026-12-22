@@ -288,6 +288,7 @@ mod tests {
                 flint: true,
                 inkling: false,
                 qwen4: true,
+                nemochonk: true,
             },
             metal_max_buffer: Some(48 << 30),
             backend: None,

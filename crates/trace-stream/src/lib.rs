@@ -6,7 +6,7 @@
 //!
 //! The pipeline is three layers, each usable on its own:
 //!
-//! - [`call`], [`qwen`], [`gemma`], [`flint`] — shared tool-call types and
+//! - [`call`], [`qwen`], [`gemma`], [`flint`], [`mistral`] — shared tool-call types and
 //!   strict streaming parsers for the supported tool-call dialects.
 //! - [`viz`] — [`viz::StreamRenderer`], which splits a raw byte stream into
 //!   visible text, thinking text, tool banners and error banners, driving a
@@ -20,6 +20,7 @@ pub mod call;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod flint;
 pub mod gemma;
+pub mod mistral;
 pub mod qwen;
 pub mod render;
 pub mod sink;

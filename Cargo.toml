@@ -33,7 +33,7 @@ rust-version = "1.93"
 exclude = ["assets/*", "refs/obscura/*", "refs/edit/*", "*.gguf", "ds4flash.gguf", "spike/*", "guests/*"]
 
 [features]
-default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling", "qwen4"]
+default = ["use_obscura", "builtin_editor", "docparse", "images", "plugins", "gemma", "flint", "inkling", "nemochonk", "qwen4"]
 # Image pasting (pasted clipboard images, image file paths). This was off while
 # the model had no way to act on an image-file reference — the attachment named
 # a path and nothing could read it. The `ocr-mcp` MCP server closes that gap
@@ -84,6 +84,9 @@ flint = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-e
 # sampler and template kinds are gemma-engine's, and reads GGUF headers
 # through flint-engine.
 inkling = ["dep:flint-engine", "flint-engine/candle", "dep:gemma-engine", "gemma-engine/candle", "native-engine/inkling"]
+# NemoChonk (Mistral 5) in native Rust: the engine lands in `crates/native-engine`;
+# gemma-engine supplies the template kinds and sampler.
+nemochonk = ["dep:gemma-engine", "gemma-engine/candle", "native-engine/nemochonk"]
 # Qwen4-35B-A3B in native Rust (`crates/qwen4-engine`): the
 # `Qwen4Engine` behind `NativeEngine`, in `crates/native-engine`. On by
 # default: runs on Metal on macOS (`qwen4-engine/metal`, which compiles to

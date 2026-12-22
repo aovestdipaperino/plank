@@ -612,6 +612,7 @@ pub struct GateBias {
     pub gemma: i32,
     pub flint: i32,
     pub inkling: i32,
+    pub nemochonk: i32,
 }
 
 impl GateBias {
@@ -626,6 +627,7 @@ impl GateBias {
             crate::gguf::ModelFamily::Gemma => "gemma",
             crate::gguf::ModelFamily::Flint => "flint",
             crate::gguf::ModelFamily::Inkling => "inkling",
+            crate::gguf::ModelFamily::NemoChonk => "nemochonk",
         }
     }
 
@@ -637,6 +639,7 @@ impl GateBias {
             crate::gguf::ModelFamily::Gemma => self.gemma,
             crate::gguf::ModelFamily::Flint => self.flint,
             crate::gguf::ModelFamily::Inkling => self.inkling,
+            crate::gguf::ModelFamily::NemoChonk => self.nemochonk,
             crate::gguf::ModelFamily::Unknown => 0,
         }
     }
@@ -1022,6 +1025,7 @@ impl Settings {
             set("gemma", &mut self.memory.gate_bias.gemma);
             set("flint", &mut self.memory.gate_bias.flint);
             set("inkling", &mut self.memory.gate_bias.inkling);
+            set("nemochonk", &mut self.memory.gate_bias.nemochonk);
             self.note("memory.gateBias", origin);
         }
     }
@@ -1646,6 +1650,7 @@ impl Settings {
                         ("gemma".to_string(), inum(b.gemma)),
                         ("flint".to_string(), inum(b.flint)),
                         ("inkling".to_string(), inum(b.inkling)),
+                        ("nemochonk".to_string(), inum(b.nemochonk)),
                     ])
                 }),
             );
@@ -2924,9 +2929,22 @@ mod tests {
             crate::gguf::ModelFamily::Gemma,
             crate::gguf::ModelFamily::Flint,
             crate::gguf::ModelFamily::Inkling,
+            crate::gguf::ModelFamily::NemoChonk,
         ] {
             assert_eq!(s.memory.gate_threshold_percent(f), 60);
         }
+    }
+
+    #[test]
+    fn gate_bias_has_a_nemochonk_key() {
+        use crate::gguf::ModelFamily;
+        assert_eq!(GateBias::key(ModelFamily::NemoChonk), "nemochonk");
+        let mut s = Settings::default();
+        assert_eq!(s.memory.gate_bias.for_family(ModelFamily::NemoChonk), 0);
+        s.overlay(r#"{"memory":{"gateBias":{"nemochonk":4}}}"#);
+        assert_eq!(s.memory.gate_bias.nemochonk, 4);
+        assert_eq!(s.memory.gate_bias.for_family(ModelFamily::NemoChonk), 4);
+        assert_eq!(s.memory.gate_bias.for_family(ModelFamily::Inkling), 0);
     }
 
     #[test]

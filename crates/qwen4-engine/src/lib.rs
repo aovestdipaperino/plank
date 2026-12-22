@@ -17,6 +17,7 @@ pub mod gguf;
     reason = "Metal FFI: Objective-C calls and shared buffer contents"
 )]
 pub mod metal;
+pub mod nemochonk;
 pub mod quant;
 pub mod qwen4;
 pub mod tokenizer;

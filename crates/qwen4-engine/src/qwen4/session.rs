@@ -95,6 +95,14 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     fn read_body(&self, rows: usize, body: &[u8]) -> Result<Self::Image>;
     /// Installs a validated image; cannot fail on a well-formed image.
     fn install(&mut self, img: Self::Image);
+    /// The model shape the session's snapshot header carries and a restore
+    /// requires: its `n_vocab` sizes the logits section and bounds every
+    /// token id, its `tag` names the family. The default is Qwen4's
+    /// ([`payload::Shape::QWEN4`]), which every Qwen4 backend keeps; another
+    /// family must override it.
+    fn payload_shape(&self) -> payload::Shape {
+        payload::Shape::QWEN4
+    }
     /// Canonical steering variant string (empty when unsteered or inactive).
     fn steering_variant(&self) -> String {
         String::new()
@@ -816,6 +824,8 @@ pub struct Session<S: Stepper> {
     ckpts: Vec<S::Ckpt>,
     logits: Option<Vec<f32>>,
     last_replay: usize,
+    /// Active uncommitted speculative verify step's tokens `[token, d_0, ...]`
+    /// (length `1 + K`), cleared on commit or any non-speculative step.
     pending_spec: Option<Vec<u32>>,
     /// Fan-out slots forked at `tokens.len()` ([`Self::fork_slots`]); empty
     /// outside a fan-out. The session itself never moves while they live.
@@ -951,19 +961,27 @@ impl<S: Stepper> Session<S> {
 
     fn encode_snapshot(&self, logits: Option<&[f32]>) -> Result<Vec<u8>> {
         let rows = self.tokens.len();
-        let n_vocab = payload::N_VOCAB as usize;
+        let shape = self.s.payload_shape();
+        let n_vocab = shape.vocab_len();
         let mut out = Vec::with_capacity(
             (PAYLOAD_HEADER_WORDS + rows + n_vocab) * 4 + self.s.body_bytes(rows),
         );
         let ctx = u32::try_from(self.cfg.ctx).expect("context fits u32");
         // prefill_cap: plank has no fixed cap (the C writes s->prefill_cap).
-        for w in payload::header(ctx, 0, u32::try_from(rows).expect("rows fit u32")) {
+        let rows_word = u32::try_from(rows).expect("rows fit u32");
+        for w in payload::header_for(&shape, ctx, 0, rows_word) {
             payload::put_u32(&mut out, w);
         }
         for &t in &self.tokens {
             payload::put_u32(&mut out, t);
         }
         if let Some(l) = logits {
+            if l.len() != n_vocab {
+                return Err(Error::Format(format!(
+                    "qwen4 snapshot: {} logits for a vocabulary of {n_vocab}",
+                    l.len()
+                )));
+            }
             payload::put_f32s(&mut out, l);
         } else {
             out.resize(out.len() + n_vocab * 4, 0);
@@ -985,8 +1003,9 @@ impl<S: Stepper> Session<S> {
     /// ignored beyond `rows <= ctx`, as the C does.
     ///
     /// # Errors
-    /// Another magic, version, tag or shape; rows above `ctx`; a token at or
-    /// above 248,320; a body or trailer of the wrong length; spans that do
+    /// Another magic, version, tag or shape (the stepper's
+    /// [`Stepper::payload_shape`]); rows above `ctx`; a token at or above
+    /// the shape's `n_vocab` (248,320 for Qwen4); a body or trailer of the wrong length; spans that do
     /// not sum to rows.
     pub fn restore(&mut self, blob: &[u8]) -> Result<()> {
         let mut r = payload::Reader::new(blob);
@@ -994,7 +1013,8 @@ impl<S: Stepper> Session<S> {
         for w in &mut h {
             *w = r.u32()?;
         }
-        let want = payload::header(0, 0, h[7]);
+        let shape = self.s.payload_shape();
+        let want = payload::header_for(&shape, 0, 0, h[7]);
         if h[0] != PAYLOAD_MAGIC || h[1] != PAYLOAD_VERSION {
             return Err(Error::Format(
                 "qwen4 snapshot: not a session payload".into(),
@@ -1015,14 +1035,14 @@ impl<S: Stepper> Session<S> {
         let mut tokens = Vec::with_capacity(rows);
         for _ in 0..rows {
             let t = r.u32()?;
-            if t >= payload::N_VOCAB {
+            if t >= shape.n_vocab {
                 return Err(Error::Format(format!(
                     "qwen4 snapshot: token {t} outside the vocabulary"
                 )));
             }
             tokens.push(t);
         }
-        let logits = r.f32s(payload::N_VOCAB as usize)?;
+        let logits = r.f32s(shape.vocab_len())?;
         let body = r.bytes(self.s.body_bytes(rows))?;
         let trailer = payload::parse_trailer_v2(r.bytes(r.remaining())?)?;
         let expected_variant = self.s.steering_variant();
@@ -1382,17 +1402,18 @@ impl<S: Stepper> Session<S> {
         topk_k: usize,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         self.pending_spec = None;
-        if !self.s.supports_spec() || max_k == 0 || self.tokens.len() + 2 > self.cfg.ctx {
+        let eff_k = max_k.min(self.cfg.ctx.saturating_sub(self.tokens.len() + 1));
+        if !self.s.supports_spec() || eff_k == 0 {
             return Ok(None);
         }
         let old = self.tokens.len();
-        match self.s.spec_verify_topk(token, max_k, topk_k) {
+        match self.s.spec_verify_topk(token, eff_k, topk_k) {
             Ok(Some((drafts, targets))) => {
                 if !drafts.is_empty() {
-                    let mut toks = Vec::with_capacity(1 + drafts.len());
-                    toks.push(token);
-                    toks.extend_from_slice(&drafts);
-                    self.pending_spec = Some(toks);
+                    let mut pending = Vec::with_capacity(1 + drafts.len());
+                    pending.push(token);
+                    pending.extend_from_slice(&drafts);
+                    self.pending_spec = Some(pending);
                 }
                 Ok(Some((drafts, targets)))
             }
@@ -1702,6 +1723,8 @@ pub(crate) mod tests {
         fail_next: bool,
         /// Steering variant string reported by this fake stepper.
         pub variant: String,
+        /// The snapshot shape it reports; `None` keeps the trait default.
+        pub shape: Option<payload::Shape>,
     }
 
     impl FakeStepper {
@@ -1714,6 +1737,7 @@ pub(crate) mod tests {
                 fail_twice: false,
                 fail_next: false,
                 variant: String::new(),
+                shape: None,
             }
         }
 
@@ -1722,8 +1746,8 @@ pub(crate) mod tests {
         }
 
         #[expect(clippy::cast_precision_loss, reason = "a test signal")]
-        pub(crate) fn logits_of(h: u64) -> Vec<f32> {
-            let mut l = vec![0.0f32; payload::N_VOCAB as usize];
+        fn logits_n(h: u64, n_vocab: usize) -> Vec<f32> {
+            let mut l = vec![0.0f32; n_vocab];
             l[..4].fill(h as f32 / 18_446_744_073_709_551_616.0 * 100.0);
             l[usize::try_from(h % 4).expect("small")] += 1.0;
             l
@@ -1761,7 +1785,8 @@ pub(crate) mod tests {
                 self.h = Self::fold(self.h, t);
                 self.len += 1;
             }
-            Ok(want_logits.then(|| Self::logits_of(self.h)))
+            let n_vocab = self.payload_shape().vocab_len();
+            Ok(want_logits.then(|| Self::logits_n(self.h, n_vocab)))
         }
 
         fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
@@ -1812,6 +1837,10 @@ pub(crate) mod tests {
 
         fn steering_variant(&self) -> String {
             self.variant.clone()
+        }
+
+        fn payload_shape(&self) -> payload::Shape {
+            self.shape.unwrap_or(payload::Shape::QWEN4)
         }
     }
 
@@ -2127,6 +2156,67 @@ pub(crate) mod tests {
 
     fn set_word(b: &mut [u8], at: usize, w: u32) {
         b[at..at + 4].copy_from_slice(&w.to_le_bytes());
+    }
+
+    /// FNV-1a 64 of `b`: a dependency-free fingerprint for golden bytes.
+    fn fnv1a64(b: &[u8]) -> u64 {
+        b.iter().fold(0xcbf2_9ce4_8422_2325, |h, &x| {
+            (h ^ u64::from(x)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    /// Pins the bytes a Qwen4 session writes: header, tokens, logits (read
+    /// back, and zeroed after a greedy step) and trailer framing, as
+    /// recorded on the session code before the snapshot shape was made
+    /// generic, so any change to Qwen4's snapshot bytes fails here.
+    #[test]
+    fn qwen4_snapshot_bytes_are_pinned() {
+        let (_, blob) = snapshot_of_fed();
+        assert_eq!(blob.len(), 993_456);
+        assert_eq!(
+            &blob[44..52],
+            &[0x00, 0xca, 0x03, 0x00, 0x02, 0x38, 0x57, 0x51]
+        );
+        assert_eq!(fnv1a64(&blob), 0x868b_d0f2_70b3_9962);
+        let mut s = fed();
+        s.step_greedy(tok(18)).unwrap();
+        let kv = s.snapshot_kv().unwrap();
+        assert_eq!(kv.len(), 993_464);
+        assert_eq!(fnv1a64(&kv), 0xea0f_4726_ff64_b090);
+    }
+
+    /// The vocabulary bound and the logits length come from the stepper's
+    /// shape: a 262,144-token family snapshots and restores its top id,
+    /// refuses the next one, and neither shape restores the other's blob.
+    #[test]
+    fn the_stepper_shape_bounds_tokens_and_sizes_logits() {
+        let wide = payload::Shape {
+            n_vocab: 262_144,
+            tag: 0x0102_0304,
+            ..payload::Shape::QWEN4
+        };
+        let wide_session = || {
+            let mut f = FakeStepper::new(64);
+            f.shape = Some(wide);
+            Session::new(f, cfg4(64)).unwrap()
+        };
+        let mut s = wide_session();
+        s.prefill(&[1, 262_143], &never).unwrap();
+        let blob = s.snapshot().unwrap();
+        assert_eq!(blob[word(11)], 262_144u32.to_le_bytes());
+        assert_eq!(blob[word(12)], 0x0102_0304u32.to_le_bytes());
+        assert_eq!(blob.len(), (13 + 2 + 262_144) * 4 + 8 + 16 + 4);
+        let mut r = wide_session();
+        r.restore(&blob).unwrap();
+        assert_eq!(r.tokens(), [1, 262_143]);
+        assert_eq!(r.snapshot().unwrap(), blob);
+
+        let mut b = blob.clone();
+        set_word(&mut b, 13 * 4 + 4, 262_144);
+        assert!(wide_session().restore(&b).is_err(), "token 262,144");
+        assert!(fake_session(64).restore(&blob).is_err(), "wide into Qwen4");
+        let (_, qwen4) = snapshot_of_fed();
+        assert!(wide_session().restore(&qwen4).is_err(), "Qwen4 into wide");
     }
 
     #[test]
