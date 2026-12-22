@@ -35,7 +35,7 @@ use std::sync::Arc;
 use super::attn::{self, Sel};
 use super::cache::{AttnCache, KvCache, block_bytes_per_token};
 use super::gdn::{self, MixW, Proj};
-use super::hc::{HcShape, hc_read, hc_write};
+use super::hc::{HcShape, hc_read, hc_read_pair, hc_write, hc_write_read};
 use super::indexer;
 use super::moe;
 use super::norm::{self, RmsShape, Rows};
@@ -109,6 +109,32 @@ struct MtpPrepArgs {
 const _: () = assert!(size_of::<MtpPrepArgs>() == 16);
 pod!(MtpPrepArgs);
 
+/// `nemo_draft_q4_args` (`metal/nemochonk.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct DraftQ4Args {
+    in_dim: u32,
+    out_rows: u32,
+    row_bytes: u32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<DraftQ4Args>() == 16);
+pod!(DraftQ4Args);
+
+/// `nemo_embd_args` (`metal/nemochonk.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct EmbdArgs {
+    n_embd: u32,
+    n_stream: u32,
+    n_tokens: u32,
+    n_vocab: u32,
+    row_bytes: u32,
+    pad0: u32,
+}
+const _: () = assert!(size_of::<EmbdArgs>() == 24);
+pod!(EmbdArgs);
+
 /// Host-side checkpoint of the MTP state (`NemoMetalCkpt`).
 #[derive(Debug, Clone)]
 pub struct MtpCkpt {
@@ -149,6 +175,9 @@ struct MtpGraphState {
     verify_logits: Buffer,
     /// Argmax token ids for the active verify batch `[MAX_VERIFY_TOKENS]` i32.
     verify_argmax_idx: Buffer,
+    /// GPU-resident `[tok, d_0, ..., d_{K-1}]` token ids for single-batch
+    /// speculative draft + verify (`[MAX_VERIFY_TOKENS]` i32).
+    spec_toks: Buffer,
     /// Embeddings buffer for prefill MTP catch-up / single-step draft `[chunk][n_embd]`.
     e: Buffer,
     /// Concatenated `[rms(e)*enorm | rms(h)*hnorm]` `[tile][2*n_embd]`.
@@ -206,6 +235,7 @@ impl MtpGraphState {
             verify_heads: ctx.buffer_lazy((MAX_VERIFY_TOKENS * e * 4).max(16))?,
             verify_logits: ctx.buffer_lazy((MAX_VERIFY_TOKENS * c.n_vocab * 4).max(16))?,
             verify_argmax_idx: ctx.buffer_lazy(MAX_VERIFY_TOKENS * 4)?,
+            spec_toks: ctx.buffer_lazy(MAX_VERIFY_TOKENS * 4)?,
             e: ctx.buffer_lazy((chunk * e * 4).max(16))?,
             cat: ctx.buffer_lazy((tile * 2 * e * 4).max(16))?,
             x: ctx.buffer_lazy((tile * e * 4).max(16))?,
@@ -1059,7 +1089,7 @@ impl NemoGraph {
         if k == 0 {
             return Ok(None);
         }
-        let (e, draft_rows) = (self.cfg.n_embd, mtp_draft_rows_from_env(self.cfg.n_vocab));
+        let draft_rows = mtp_draft_rows_from_env(self.cfg.n_vocab);
         let (mtp_pos0, catchup_toks) = {
             let mtp = self
                 .mtp
@@ -1072,12 +1102,28 @@ impl NemoGraph {
             return Ok(None);
         }
 
-        // Load embeddings for any deferred catch-up tokens plus `tok`.
+        if self.w.embd_gpu.is_some() {
+            return self.spec_verify_fused(tok, k, mtp_pos0, &catchup_toks, draft_rows);
+        }
+        self.spec_verify_host(tok, k, mtp_pos0, &catchup_toks, draft_rows)
+    }
+
+    /// Fallback (non-Q8_0 or toy embeddings): host-side `pread` per draft.
+    fn spec_verify_host(
+        &mut self,
+        tok: u32,
+        k: usize,
+        mtp_pos0: usize,
+        catchup_toks: &[u32],
+        draft_rows: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        let e = self.cfg.n_embd;
+        let catchup_n = catchup_toks.len();
         let mut raw = vec![0u8; self.w.embd.row_bytes()];
         let mut emb = vec![0f32; e];
         if catchup_n > 0 {
             let mut ce = vec![0f32; catchup_n * e];
-            for (i, id) in catchup_toks.into_iter().enumerate() {
+            for (i, &id) in catchup_toks.iter().enumerate() {
                 self.w
                     .embd
                     .row_with_scratch(id, &mut raw, &mut ce[i * e..(i + 1) * e])?;
@@ -1093,10 +1139,15 @@ impl NemoGraph {
 
         let mut drafts = Vec::with_capacity(k);
         let ctx = Arc::clone(&self.ctx);
-        // Step 0: flush deferred catch-up KV + draft d_0 from (pending_h, tok).
         {
             let mut batch = ctx.batch()?;
-            let res = self.encode_mtp_draft_step0(&mut batch, mtp_pos0, catchup_n, draft_rows);
+            let res = self.encode_mtp_draft_step0(
+                &mut batch,
+                mtp_pos0,
+                catchup_n,
+                draft_rows,
+                self.s.argmax_idx.view(0, 4),
+            );
             if let Err(err) = res {
                 batch.finish().ok();
                 return Err(err);
@@ -1114,7 +1165,6 @@ impl NemoGraph {
             .map_err(|_| Error::Format("nemo mtp: bad d0 argmax".into()))?;
         drafts.push(d0);
 
-        // Steps 1..k: chain MTP's own h_out with embd(d_{step-1}).
         let mut prev = d0;
         for _step in 1..k {
             self.w.embd.row_with_scratch(prev, &mut raw, &mut emb)?;
@@ -1122,7 +1172,12 @@ impl NemoGraph {
                 mtp.e.write_f32(0, &emb);
             }
             let mut batch = ctx.batch()?;
-            if let Err(err) = self.encode_mtp_draft_chain(&mut batch, cur_mtp_pos, draft_rows) {
+            if let Err(err) = self.encode_mtp_draft_chain(
+                &mut batch,
+                cur_mtp_pos,
+                draft_rows,
+                self.s.argmax_idx.view(0, 4),
+            ) {
                 batch.finish().ok();
                 return Err(err);
             }
@@ -1137,7 +1192,6 @@ impl NemoGraph {
             prev = di;
         }
 
-        // Verify [tok, d_0, ..., d_{k-1}] in one trunk pass.
         let mut verify_toks = Vec::with_capacity(k + 1);
         verify_toks.push(tok);
         verify_toks.extend_from_slice(&drafts);
@@ -1145,6 +1199,119 @@ impl NemoGraph {
         if let Some(mtp) = &mut self.mtp {
             mtp.pending_drafts.clone_from(&drafts);
         }
+        Ok(Some((drafts, targets)))
+    }
+
+    /// Zero-host-sync single-batch speculative step: drafts `k` tokens on GPU
+    /// using `embd_gpu` and verifies `[tok, d_0, ..., d_{k-1}]` in the same
+    /// Metal command buffer (one `batch.finish()` total).
+    fn spec_verify_fused(
+        &mut self,
+        tok: u32,
+        k: usize,
+        mtp_pos0: usize,
+        catchup_toks: &[u32],
+        draft_rows: usize,
+    ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
+        let e = self.cfg.n_embd;
+        let catchup_n = catchup_toks.len();
+        if catchup_n > 0 {
+            let mut raw = vec![0u8; self.w.embd.row_bytes()];
+            let mut ce = vec![0f32; catchup_n * e];
+            for (i, &id) in catchup_toks.iter().enumerate() {
+                self.w
+                    .embd
+                    .row_with_scratch(id, &mut raw, &mut ce[i * e..(i + 1) * e])?;
+            }
+            if let Some(mtp) = &self.mtp {
+                mtp.catchup_e.write_f32(0, &ce);
+            }
+        }
+        let tok_i32 =
+            i32::try_from(tok).map_err(|_| Error::Format("nemo mtp: tok overflow".into()))?;
+        if let Some(mtp) = &mut self.mtp {
+            mtp.spec_toks
+                .slice_mut(0, 4)
+                .copy_from_slice(&tok_i32.to_le_bytes());
+        }
+
+        let t = k + 1;
+        let pos0 = self.pos;
+        let ctx = Arc::clone(&self.ctx);
+        let mut batch = ctx.batch()?;
+        let res = (|| -> Result<()> {
+            let mtp = self
+                .mtp
+                .as_ref()
+                .ok_or_else(|| Error::Unsupported("nemo graph: missing MTP state".into()))?;
+            self.encode_embd_lookup_q8(&mut batch, mtp.spec_toks.view(0, 4), mtp.e.f32s(0, e), 1)?;
+            self.encode_mtp_draft_step0(
+                &mut batch,
+                mtp_pos0,
+                catchup_n,
+                draft_rows,
+                mtp.spec_toks.view(4, 4),
+            )?;
+            for (cur_mtp_pos, step) in (mtp_pos0 + catchup_n + 1..).zip(1..k) {
+                self.encode_embd_lookup_q8(
+                    &mut batch,
+                    mtp.spec_toks.view(step * 4, 4),
+                    mtp.e.f32s(0, e),
+                    1,
+                )?;
+                self.encode_mtp_draft_chain(
+                    &mut batch,
+                    cur_mtp_pos,
+                    draft_rows,
+                    mtp.spec_toks.view((step + 1) * 4, 4),
+                )?;
+            }
+            self.encode_embd_to_streams_q8(&mut batch, mtp.spec_toks.view(0, t * 4), t)?;
+            let flush_at = if self.cfg.n_layer > 2 { 2 } else { 0 };
+            for il in 0..self.cfg.n_layer {
+                self.encode_block(&mut batch, il, pos0, t, Some(k))?;
+                if flush_at != 0 && il + 1 == flush_at {
+                    batch.flush()?;
+                }
+            }
+            self.encode_verify_head(&mut batch, t)
+        })();
+        if let Err(err) = res {
+            batch.finish().ok();
+            return Err(err);
+        }
+        batch.finish()?;
+
+        self.pos = pos0 + t;
+        let mtp = self
+            .mtp
+            .as_mut()
+            .ok_or_else(|| Error::Unsupported("nemo graph: missing MTP state".into()))?;
+        let base_pos_after_tok = mtp_pos0 + catchup_n + 1;
+        mtp.pos = base_pos_after_tok + (k - 1);
+        mtp.base_pos_after_tok = base_pos_after_tok;
+        mtp.catchup_toks.clear();
+        mtp.snap_pos0 = pos0;
+        mtp.snap_n = k;
+        mtp.verify_slots = t;
+
+        let raw_toks = mtp.spec_toks.read_i32(0, t);
+        let mut drafts = Vec::with_capacity(k);
+        for &v in &raw_toks[1..t] {
+            drafts.push(
+                u32::try_from(v)
+                    .map_err(|_| Error::Format(format!("nemo mtp: bad draft id {v}")))?,
+            );
+        }
+        let raw_targets = mtp.verify_argmax_idx.read_i32(0, t);
+        let mut targets = Vec::with_capacity(t);
+        for v in raw_targets {
+            targets.push(
+                u32::try_from(v)
+                    .map_err(|_| Error::Format(format!("nemo verify argmax returned {v}")))?,
+            );
+        }
+        mtp.pending_drafts.clone_from(&drafts);
         Ok(Some((drafts, targets)))
     }
 
@@ -1201,23 +1368,27 @@ impl NemoGraph {
         let routed = self.s.routed.f32s(0, t * n_embd);
         let upd = self.s.upd.f32s(0, t * n_embd);
         let lw = &self.w.layers[il];
-        hc_read(
-            batch,
-            sh,
-            streams,
-            lw.attn_read.read.all(),
-            lw.attn_read.norm.all(),
-            cur,
-            cfg.rms_eps,
-        )?;
         if let FfnRes::Moe(m) = &lw.ffn {
+            hc_read_pair(
+                batch,
+                sh,
+                streams,
+                lw.attn_read.read.all(),
+                lw.attn_read.norm.all(),
+                cur,
+                m.read.read.all(),
+                m.read.norm.all(),
+                routed,
+                cfg.rms_eps,
+            )?;
+        } else {
             hc_read(
                 batch,
                 sh,
                 streams,
-                m.read.read.all(),
-                m.read.norm.all(),
-                routed,
+                lw.attn_read.read.all(),
+                lw.attn_read.norm.all(),
+                cur,
                 cfg.rms_eps,
             )?;
         }
@@ -1225,19 +1396,14 @@ impl NemoGraph {
             MixerRes::Gdn(gw) => self.encode_gdn(batch, il, gw, cur, upd, t, n_snaps)?,
             MixerRes::Attn(aw) => self.encode_attn(batch, il, aw, cur, upd, pos0, t)?,
         }
-        hc_write(
-            batch,
-            sh,
-            streams,
-            lw.attn_write.mix.all(),
-            lw.attn_write.write.all(),
-            upd,
-        )?;
         if let (Some(rd), Some(wr)) = (&lw.ffn_read, &lw.ffn_write) {
-            hc_read(
+            hc_write_read(
                 batch,
                 sh,
                 streams,
+                lw.attn_write.mix.all(),
+                lw.attn_write.write.all(),
+                upd,
                 rd.read.all(),
                 rd.norm.all(),
                 cur,
@@ -1253,6 +1419,15 @@ impl NemoGraph {
                 }
             }
             hc_write(batch, sh, streams, wr.mix.all(), wr.write.all(), upd)?;
+        } else {
+            hc_write(
+                batch,
+                sh,
+                streams,
+                lw.attn_write.mix.all(),
+                lw.attn_write.write.all(),
+                upd,
+            )?;
         }
         Ok(())
     }
@@ -1718,12 +1893,80 @@ impl NemoGraph {
         Ok(mtp_pos)
     }
 
+    fn encode_embd_lookup_q8(
+        &self,
+        batch: &mut Batch<'_>,
+        tok_ids: View<'_>,
+        out_e: View<'_>,
+        n: usize,
+    ) -> Result<()> {
+        let embd_gpu = self
+            .w
+            .embd_gpu
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("nemo graph: missing embd_gpu".into()))?;
+        let args = EmbdArgs {
+            n_embd: u32_of(self.cfg.n_embd, "embd n_embd")?,
+            n_stream: u32_of(self.cfg.n_stream, "embd n_stream")?,
+            n_tokens: u32_of(n, "embd n_tokens")?,
+            n_vocab: u32_of(self.cfg.n_vocab, "embd n_vocab")?,
+            row_bytes: u32_of(self.w.embd.row_bytes(), "embd row_bytes")?,
+            pad0: 0,
+        };
+        batch.dispatch(
+            "kernel_nemo_embd_lookup_q8_0",
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, embd_gpu.all())
+                .buf(2, tok_ids)
+                .buf(3, out_e),
+            Grid::Groups([n, 1, 1], [256, 1, 1]),
+        )
+    }
+
+    fn encode_embd_to_streams_q8(
+        &self,
+        batch: &mut Batch<'_>,
+        tok_ids: View<'_>,
+        n: usize,
+    ) -> Result<()> {
+        let embd_gpu = self
+            .w
+            .embd_gpu
+            .as_ref()
+            .ok_or_else(|| Error::Unsupported("nemo graph: missing embd_gpu".into()))?;
+        let args = EmbdArgs {
+            n_embd: u32_of(self.cfg.n_embd, "embd n_embd")?,
+            n_stream: u32_of(self.cfg.n_stream, "embd n_stream")?,
+            n_tokens: u32_of(n, "embd n_tokens")?,
+            n_vocab: u32_of(self.cfg.n_vocab, "embd n_vocab")?,
+            row_bytes: u32_of(self.w.embd.row_bytes(), "embd row_bytes")?,
+            pad0: 0,
+        };
+        let streams = self
+            .s
+            .streams
+            .f32s(0, n * self.cfg.n_embd * self.cfg.n_stream);
+        batch.dispatch(
+            "kernel_nemo_embd_to_streams_q8_0",
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, embd_gpu.all())
+                .buf(2, tok_ids)
+                .buf(3, streams),
+            Grid::Groups([n, 1, 1], [256, 1, 1]),
+        )
+    }
+
     fn encode_mtp_draft_step0(
         &self,
         batch: &mut Batch<'_>,
         mtp_pos0: usize,
         catchup_n: usize,
         draft_rows: usize,
+        idx_out: View<'_>,
     ) -> Result<()> {
         let e = self.cfg.n_embd;
         let mtp_w = self.w.mtp.as_deref().expect("checked");
@@ -1747,6 +1990,7 @@ impl NemoGraph {
             mtp.pending_h.f32s(0, e),
             mtp_pos0 + catchup_n,
             draft_rows,
+            idx_out,
         )
     }
 
@@ -1755,6 +1999,7 @@ impl NemoGraph {
         batch: &mut Batch<'_>,
         mtp_pos: usize,
         draft_rows: usize,
+        idx_out: View<'_>,
     ) -> Result<()> {
         let e = self.cfg.n_embd;
         let mtp_w = self.w.mtp.as_deref().expect("checked");
@@ -1767,12 +2012,13 @@ impl NemoGraph {
             mtp.h_out.f32s(0, e),
             mtp_pos,
             draft_rows,
+            idx_out,
         )
     }
 
     /// Full single-token `blk.{n_layer}` MTP step (`nemochonk.cpp:299-308`):
-    /// writes `mtp.h_out` and `self.s.argmax_idx[0]` over `draft_rows` of
-    /// `output.weight`.
+    /// writes `mtp.h_out` and `idx_out` over `draft_rows` of `output.weight`
+    /// (using the quantized `Q4_0` draft head when present).
     #[expect(clippy::too_many_arguments, reason = "one MTP single-token draft step")]
     fn encode_mtp_step(
         &self,
@@ -1783,6 +2029,7 @@ impl NemoGraph {
         h_view: View<'_>,
         pos0: usize,
         draft_rows: usize,
+        idx_out: View<'_>,
     ) -> Result<()> {
         let cfg = &self.cfg;
         let e = cfg.n_embd;
@@ -1822,7 +2069,26 @@ impl NemoGraph {
             cfg.rms_eps,
         )?;
         let logits = self.s.logits.f32s(0, draft_rows);
-        gemv_rows(batch, logits, &self.w.output, h_out, 1, draft_rows)?;
-        self.encode_argmax(batch, logits, self.s.argmax_idx.view(0, 4), draft_rows)
+        if let Some(q4) = &self.w.output_draft_q4 {
+            let args = DraftQ4Args {
+                in_dim: u32_of(e, "draft q4 in_dim")?,
+                out_rows: u32_of(draft_rows, "draft q4 out_rows")?,
+                row_bytes: u32_of((e / 32) * 18, "draft q4 row_bytes")?,
+                pad0: 0,
+            };
+            batch.dispatch(
+                "kernel_nemo_draft_head_q4_0",
+                0,
+                &Args::new()
+                    .val(0, &args)
+                    .buf(1, q4.all())
+                    .buf(2, h_out)
+                    .buf(3, logits),
+                Grid::Groups([draft_rows.div_ceil(2), 1, 1], [32, 8, 1]),
+            )?;
+        } else {
+            gemv_rows(batch, logits, &self.w.output, h_out, 1, draft_rows)?;
+        }
+        self.encode_argmax(batch, logits, idx_out, draft_rows)
     }
 }

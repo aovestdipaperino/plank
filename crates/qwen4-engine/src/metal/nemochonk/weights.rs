@@ -175,7 +175,15 @@ pub struct MtpRes {
 pub struct NemoWeights {
     /// `token_embd`, host-side: one `pread` per token.
     pub embd: EmbdRows,
+    /// Optional GPU-resident `Q8_0` copy of `token_embd` (loaded when MTP is
+    /// present and RAM allows) for zero-host-sync GPU embedding lookup in
+    /// single-batch speculative draft + verify.
+    pub embd_gpu: Option<Buffer>,
     pub output: Res,
+    /// Optional `Q4_0` draft-only quantization of `output.weight` (1.89× less
+    /// DRAM traffic per MTP draft step; trunk verification always uses the
+    /// unmodified `output`).
+    pub output_draft_q4: Option<Buffer>,
     pub output_norm: Buffer,
     pub head_read: Buffer,
     pub layers: Vec<LayerW>,
@@ -301,17 +309,128 @@ pub fn load(ctx: &Context, m: &Model, extra: u64) -> Result<NemoWeights> {
         .mtp()
         .map(|ml| take_mtp(&mut map, ml).map(Box::new))
         .transpose()?;
+    let output = take_res(&mut map, m.output())?;
+    let mut total_bytes = p.total;
+    let embd_gpu = if mtp.is_some() {
+        load_embd_gpu(ctx, m, total_bytes.saturating_add(extra), ws)?
+    } else {
+        None
+    };
+    if let Some(ref b) = embd_gpu {
+        total_bytes = total_bytes.saturating_add(b.len() as u64);
+    }
+    let output_draft_q4 =
+        if mtp.is_some() && std::env::var("PLANK_NEMO_MTP_Q4_HEAD").map_or(true, |v| v != "0") {
+            build_draft_head_q4(ctx, &output, total_bytes.saturating_add(extra), ws)?
+        } else {
+            None
+        };
+    if let Some(ref b) = output_draft_q4 {
+        total_bytes = total_bytes.saturating_add(b.len() as u64);
+    }
     let w = NemoWeights {
         embd: m.embd_rows()?,
-        output: take_res(&mut map, m.output())?,
+        embd_gpu,
+        output,
+        output_draft_q4,
         output_norm: take_buf(&mut map, m.output_norm())?,
         head_read: take_buf(&mut map, m.head_read())?,
         layers,
         mtp,
-        bytes: p.total,
+        bytes: total_bytes,
     };
     debug_assert!(map.is_empty(), "unclaimed NemoChonk Metal buffers");
     Ok(w)
+}
+
+/// Loads `token_embd` as a GPU-resident `Q8_0` buffer when it fits within `ws`.
+fn load_embd_gpu(ctx: &Context, m: &Model, used: u64, ws: u64) -> Result<Option<Buffer>> {
+    let t = m.token_embd();
+    if t.ty != WType::Q8_0 || !t.cols().is_multiple_of(32) {
+        return Ok(None);
+    }
+    let bytes = t.byte_len();
+    if bytes > ctx.max_buffer_len() as u64 || used.saturating_add(bytes) > ws {
+        return Ok(None);
+    }
+    let len = usize::try_from(bytes)
+        .map_err(|_| Error::Unsupported("token_embd size overflow".into()))?;
+    let mut buf = ctx.buffer_lazy(len)?;
+    m.read_tensor_at(t, buf.slice_mut(0, len), 0)?;
+    Ok(Some(buf))
+}
+
+/// Quantizes `output` (`Q8_0`) to a `Q4_0` draft-only buffer in parallel across
+/// `READ_THREADS` when it fits within `ws`.
+fn build_draft_head_q4(ctx: &Context, output: &Res, used: u64, ws: u64) -> Result<Option<Buffer>> {
+    if output.ty != WType::Q8_0 || !output.cols.is_multiple_of(32) {
+        return Ok(None);
+    }
+    let blocks_per_row = output.cols / 32;
+    let q4_row_bytes = blocks_per_row * 18;
+    let total_bytes = (output.rows * q4_row_bytes) as u64;
+    if total_bytes > ctx.max_buffer_len() as u64 || used.saturating_add(total_bytes) > ws {
+        return Ok(None);
+    }
+    let len = usize::try_from(total_bytes)
+        .map_err(|_| Error::Unsupported("draft head q4 size overflow".into()))?;
+    let mut dst_buf = ctx.buffer_lazy(len)?;
+    let q8_row_bytes = blocks_per_row * 34;
+    let src_bytes = output.buf.read_bytes(0, output.rows * q8_row_bytes);
+    let dst_slice = dst_buf.slice_mut(0, len);
+    let rows_per_chunk = output.rows.div_ceil(READ_THREADS).max(1);
+    std::thread::scope(|s| {
+        for (ci, dst_chunk) in dst_slice
+            .chunks_mut(rows_per_chunk * q4_row_bytes)
+            .enumerate()
+        {
+            let r0 = ci * rows_per_chunk;
+            let n_rows = dst_chunk.len() / q4_row_bytes;
+            let src_chunk = &src_bytes[r0 * q8_row_bytes..(r0 + n_rows) * q8_row_bytes];
+            s.spawn(move || quantize_q8_0_to_q4_0(src_chunk, dst_chunk));
+        }
+    });
+    Ok(Some(dst_buf))
+}
+
+/// Converts contiguous 34-byte `Q8_0` blocks into 18-byte `Q4_0` blocks
+/// (low nibbles = elems `0..16`, high nibbles = elems `16..32`, offset 8).
+fn quantize_q8_0_to_q4_0(src: &[u8], dst: &mut [u8]) {
+    for (sb, db) in src
+        .as_chunks::<34>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<18>().0.iter_mut())
+    {
+        let d_q8 = f16::to_f32(u16::from_le_bytes([sb[0], sb[1]]));
+        let qs = &sb[2..34];
+        let mut amax = 0i32;
+        for &b in qs {
+            let v = i32::from(b.cast_signed()).abs();
+            if v > amax {
+                amax = v;
+            }
+        }
+        if amax == 0 || d_q8 == 0.0 {
+            db.fill(0);
+            continue;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "amax is in 1..=127")]
+        let amax_f = amax as f32;
+        let d_q4 = d_q8 * amax_f / 7.0;
+        let inv = 7.0 / amax_f;
+        db[0..2].copy_from_slice(&f16::from_f32(d_q4).to_le_bytes());
+        for j in 0..16 {
+            #[expect(clippy::cast_possible_truncation, reason = "clamped to 0..=15")]
+            #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=15")]
+            let lo = ((f32::from(qs[j].cast_signed()) * inv).round() as i32 + 8).clamp(0, 15) as u8;
+            #[expect(clippy::cast_possible_truncation, reason = "clamped to 0..=15")]
+            #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=15")]
+            let hi =
+                ((f32::from(qs[j + 16].cast_signed()) * inv).round() as i32 + 8).clamp(0, 15) as u8;
+            db[2 + j] = lo | (hi << 4);
+        }
+    }
 }
 
 impl NemoWeights {

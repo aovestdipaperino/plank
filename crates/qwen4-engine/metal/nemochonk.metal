@@ -1475,3 +1475,458 @@ kernel void kernel_nemo_mtp_prep(
         ch[d] = hr[d] * ih * hnorm[d];
     }
 }
+
+/* Fused pair of HC reads from the same `streams` buffer (used by every MoE
+ * block to read `attn_read -> cur` and `moe_read -> routed` in one pass). */
+[[host_name("kernel_nemo_hc_read_pair")]]
+kernel void kernel_nemo_hc_read_pair(
+        constant nemo_hc_args &args,
+        device const float *streams,
+        device const float *read0,
+        device const float *norm0,
+        device float *out0,
+        device const float *read1,
+        device const float *norm1,
+        device float *out1,
+        uint tok [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort nth [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    if (tok >= args.n_tokens) return;
+    threadgroup float red[32];
+    const uint E = args.n_embd, S = args.n_stream;
+    device const float *st = streams + (uint64_t)tok * E * S;
+    device float *o0 = out0 + (uint64_t)tok * E;
+    device float *o1 = out1 + (uint64_t)tok * E;
+    float r0v[NEMO_HC_MAX_STREAMS], r1v[NEMO_HC_MAX_STREAMS];
+    for (uint s = 0; s < S; s++) { r0v[s] = read0[s]; r1v[s] = read1[s]; }
+    if (E <= (uint)nth * 8u) {
+        float m0[8], m1[8];
+        float ss0 = 0.0f, ss1 = 0.0f;
+        uint k = 0;
+        if (S == 3u) {
+            for (uint d = tid; d < E; d += nth, k++) {
+                const uint idx = d * 3u;
+                const float s0 = st[idx], s1 = st[idx + 1u], s2 = st[idx + 2u];
+                const float v0 = fma(r0v[2], s2, fma(r0v[1], s1, r0v[0] * s0));
+                const float v1 = fma(r1v[2], s2, fma(r1v[1], s1, r1v[0] * s0));
+                m0[k] = v0; ss0 = fma(v0, v0, ss0);
+                m1[k] = v1; ss1 = fma(v1, v1, ss1);
+            }
+        } else {
+            for (uint d = tid; d < E; d += nth, k++) {
+                float v0 = 0.0f, v1 = 0.0f;
+                for (uint s = 0; s < S; s++) {
+                    const float sv = st[d * S + s];
+                    v0 = fma(r0v[s], sv, v0);
+                    v1 = fma(r1v[s], sv, v1);
+                }
+                m0[k] = v0; ss0 = fma(v0, v0, ss0);
+                m1[k] = v1; ss1 = fma(v1, v1, ss1);
+            }
+        }
+        const float inv0 = 1.0f / sqrt(nemo_tg_sum(ss0, red, nth, sgitg, tiisg) / (float)E + args.eps);
+        const float inv1 = 1.0f / sqrt(nemo_tg_sum(ss1, red, nth, sgitg, tiisg) / (float)E + args.eps);
+        k = 0;
+        for (uint d = tid; d < E; d += nth, k++) {
+            o0[d] = m0[k] * inv0 * norm0[d];
+            o1[d] = m1[k] * inv1 * norm1[d];
+        }
+        return;
+    }
+    float ss0 = 0.0f, ss1 = 0.0f;
+    for (uint d = tid; d < E; d += nth) {
+        float v0 = 0.0f, v1 = 0.0f;
+        for (uint s = 0; s < S; s++) {
+            const float sv = st[d * S + s];
+            v0 += r0v[s] * sv;
+            v1 += r1v[s] * sv;
+        }
+        ss0 += v0 * v0;
+        ss1 += v1 * v1;
+    }
+    const float inv0 = 1.0f / sqrt(nemo_tg_sum(ss0, red, nth, sgitg, tiisg) / (float)E + args.eps);
+    const float inv1 = 1.0f / sqrt(nemo_tg_sum(ss1, red, nth, sgitg, tiisg) / (float)E + args.eps);
+    for (uint d = tid; d < E; d += nth) {
+        float v0 = 0.0f, v1 = 0.0f;
+        for (uint s = 0; s < S; s++) {
+            const float sv = st[d * S + s];
+            v0 += r0v[s] * sv;
+            v1 += r1v[s] * sv;
+        }
+        o0[d] = v0 * inv0 * norm0[d];
+        o1[d] = v1 * inv1 * norm1[d];
+    }
+}
+
+/* Fused HC write (in-place update of `streams`) + HC read (`ffn_read -> out`)
+ * in one pass: eliminates a full `streams` DRAM/L2 round-trip on every FFN layer. */
+[[host_name("kernel_nemo_hc_write_read")]]
+kernel void kernel_nemo_hc_write_read(
+        constant nemo_hc_args &args,
+        device float *streams,
+        device const float *mix,
+        device const float *write,
+        device const float *upd,
+        device const float *read,
+        device const float *norm,
+        device float *out,
+        uint tok [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort nth [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    if (tok >= args.n_tokens) return;
+    threadgroup float red[32];
+    const uint E = args.n_embd, S = args.n_stream;
+    if (S > NEMO_HC_MAX_STREAMS) return;
+    device float *st = streams + (uint64_t)tok * E * S;
+    device const float *u_row = upd + (uint64_t)tok * E;
+    device float *o = out + (uint64_t)tok * E;
+
+    threadgroup float t_mix[NEMO_HC_MAX_STREAMS * NEMO_HC_MAX_STREAMS];
+    threadgroup float t_write[NEMO_HC_MAX_STREAMS];
+    for (uint i = tid; i < S * S; i += nth) t_mix[i] = mix[i];
+    for (uint i = tid; i < S; i += nth) t_write[i] = write[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float rv[NEMO_HC_MAX_STREAMS];
+    for (uint s = 0; s < S; s++) rv[s] = read[s];
+
+    if (E <= (uint)nth * 8u) {
+        float mv[8];
+        float ss = 0.0f;
+        uint k = 0;
+        if (S == 3u) {
+            const float r0 = rv[0], r1 = rv[1], r2 = rv[2];
+            for (uint d = tid; d < E; d += nth, k++) {
+                device float *row = st + d * 3u;
+                const float u = u_row[d];
+                const float p0 = row[0], p1 = row[1], p2 = row[2];
+                const float n0 = fma(t_mix[0], p0, fma(t_mix[1], p1, fma(t_mix[2], p2, t_write[0] * u)));
+                const float n1 = fma(t_mix[3], p0, fma(t_mix[4], p1, fma(t_mix[5], p2, t_write[1] * u)));
+                const float n2 = fma(t_mix[6], p0, fma(t_mix[7], p1, fma(t_mix[8], p2, t_write[2] * u)));
+                row[0] = n0; row[1] = n1; row[2] = n2;
+                const float m = fma(r2, n2, fma(r1, n1, r0 * n0));
+                mv[k] = m;
+                ss = fma(m, m, ss);
+            }
+        } else {
+            for (uint d = tid; d < E; d += nth, k++) {
+                device float *row = st + d * S;
+                const float u = u_row[d];
+                float prev[NEMO_HC_MAX_STREAMS];
+                for (uint s = 0; s < S; s++) prev[s] = row[s];
+                float m = 0.0f;
+                for (uint i = 0; i < S; i++) {
+                    float acc = 0.0f;
+                    for (uint j = 0; j < S; j++) acc += t_mix[i * S + j] * prev[j];
+                    const float nv = acc + t_write[i] * u;
+                    row[i] = nv;
+                    m = fma(rv[i], nv, m);
+                }
+                mv[k] = m;
+                ss = fma(m, m, ss);
+            }
+        }
+        const float inv = 1.0f / sqrt(nemo_tg_sum(ss, red, nth, sgitg, tiisg) / (float)E + args.eps);
+        k = 0;
+        for (uint d = tid; d < E; d += nth, k++) {
+            o[d] = mv[k] * inv * norm[d];
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (uint d = tid; d < E; d += nth) {
+        device float *row = st + d * S;
+        const float u = u_row[d];
+        float prev[NEMO_HC_MAX_STREAMS];
+        for (uint s = 0; s < S; s++) prev[s] = row[s];
+        float m = 0.0f;
+        for (uint i = 0; i < S; i++) {
+            float acc = 0.0f;
+            for (uint j = 0; j < S; j++) acc += t_mix[i * S + j] * prev[j];
+            const float nv = acc + t_write[i] * u;
+            row[i] = nv;
+            m += rv[i] * nv;
+        }
+        ss += m * m;
+    }
+    const float inv = 1.0f / sqrt(nemo_tg_sum(ss, red, nth, sgitg, tiisg) / (float)E + args.eps);
+    for (uint d = tid; d < E; d += nth) {
+        float m = 0.0f;
+        for (uint s = 0; s < S; s++) m += rv[s] * st[d * S + s];
+        o[d] = m * inv * norm[d];
+    }
+}
+
+/* Native 16-head MQA decode kernel for NemoChonk (4 simdgroups x 4 heads/sg,
+ * head_dim = 256 = 32 * 8, no gate/sigmoid): reads K/V cache once per token
+ * instead of twice (eliminating the 8+8 head chunk split) and batches all
+ * decode/verify tokens along grid.z. */
+[[host_name("kernel_nemo_attn_decode_16h")]]
+kernel void kernel_nemo_attn_decode_16h(
+        constant ds4_metal_args_qwen4_attn_decode &args,
+        device const float    *q,          /* [T][H*256] */
+        device const half     *k_cache,    /* [cap][256] */
+        device const half     *v_cache,    /* [cap][256] */
+        device const int32_t  *sel_tokens, /* [T][sel_stride] */
+        device const uint32_t *n_sel,      /* [T] */
+        device float          *out,        /* [T][H*256] */
+        device float          *part,       /* [T][n_splits][H][2+256] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint split = tgpig.x;
+    const uint tok   = tgpig.z;
+    if (split >= args.n_splits || tok >= args.n_tokens) return;
+    const uint H = args.n_head;
+    constexpr uint NPT = 8u;
+    constexpr uint D   = 256u;
+    constexpr uint NSG = 4u;
+    constexpr uint HPS = 4u;
+    const uint hps = (H + NSG - 1u) / NSG;
+    const uint g0 = (uint)sgitg * hps;
+    if (g0 >= H) return;
+    const uint ng = min(hps, H - g0);
+    const uint n = args.use_sel ? n_sel[tok] : args.pos0 + tok + 1u;
+    const uint k0 = split * args.keys_per_split;
+    const uint k1 = min(n, k0 + args.keys_per_split);
+    device const int32_t *sel = sel_tokens + (uint64_t)tok * args.sel_stride;
+
+    float qv[HPS][NPT];
+    float m[HPS], l[HPS], acc[HPS][NPT];
+#pragma unroll
+    for (uint g = 0; g < HPS; g++) {
+        const uint h = g0 + min(g, ng - 1u);
+        device const float *qh = q + ((uint64_t)tok * H + h) * D + tiisg * NPT;
+#pragma unroll
+        for (uint i = 0; i < NPT; i++) qv[g][i] = qh[i] * args.scale;
+        m[g] = -3.0e38f;
+        l[g] = 0.0f;
+#pragma unroll
+        for (uint i = 0; i < NPT; i++) acc[g][i] = 0.0f;
+    }
+    for (uint idx = k0; idx < k1; idx++) {
+        const uint p = args.use_sel ? (uint)sel[idx] : idx;
+        device const half *kr = k_cache + (uint64_t)p * D + tiisg * NPT;
+        device const half *vr = v_cache + (uint64_t)p * D + tiisg * NPT;
+        float kv[NPT], vv[NPT];
+#pragma unroll
+        for (uint i = 0; i < NPT; i++) { kv[i] = (float)kr[i]; vv[i] = (float)vr[i]; }
+#pragma unroll
+        for (uint g = 0; g < HPS; g++) {
+            if (g < ng) {
+                float s = 0.0f;
+#pragma unroll
+                for (uint i = 0; i < NPT; i++) s = fma(qv[g][i], kv[i], s);
+                s = simd_sum(s);
+                const float m_new = max(m[g], s);
+                const float corr = exp(m[g] - m_new);
+                const float w = exp(s - m_new);
+                l[g] = l[g] * corr + w;
+#pragma unroll
+                for (uint i = 0; i < NPT; i++) acc[g][i] = fma(acc[g][i], corr, w * vv[i]);
+                m[g] = m_new;
+            }
+        }
+    }
+#pragma unroll
+    for (uint g = 0; g < HPS; g++) {
+        if (g >= ng) break;
+        const uint h = g0 + g;
+        if (args.n_splits == 1u) {
+            device float *dst = out + ((uint64_t)tok * H + h) * D + tiisg * NPT;
+            const float inv = l[g] > 0.0f ? 1.0f / l[g] : 0.0f;
+#pragma unroll
+            for (uint i = 0; i < NPT; i++) dst[i] = acc[g][i] * inv;
+        } else {
+            device float *dst = part + (((uint64_t)tok * args.n_splits + split) * H + h) * (2u + D);
+            if (tiisg == 0) { dst[0] = m[g]; dst[1] = l[g]; }
+#pragma unroll
+            for (uint i = 0; i < NPT; i++) dst[2u + tiisg * NPT + i] = acc[g][i];
+        }
+    }
+}
+
+/* Split merge for `kernel_nemo_attn_decode_16h`: one threadgroup per (head, tok),
+ * 256 threads (1 per head_dim element), no gate/sigmoid. */
+[[host_name("kernel_nemo_attn_merge_16h")]]
+kernel void kernel_nemo_attn_merge_16h(
+        constant ds4_metal_args_qwen4_attn_decode &args,
+        device const float *part, /* [T][n_splits][H][2+256] */
+        device float       *out,  /* [T][H*256] */
+        uint3 tgpig [[threadgroup_position_in_grid]],
+        ushort tid  [[thread_index_in_threadgroup]]) {
+    const uint h   = tgpig.x;
+    const uint tok = tgpig.z;
+    const uint H   = args.n_head;
+    constexpr uint D = 256u;
+    if (h >= H || tok >= args.n_tokens || tid >= D) return;
+    const uint64_t base = ((uint64_t)tok * args.n_splits) * H * (2u + D);
+    const uint64_t stride = (uint64_t)H * (2u + D);
+    float m = -3.0e38f;
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (uint s = 0; s < args.n_splits; s++) {
+        device const float *p = part + base + (uint64_t)s * stride + (uint64_t)h * (2u + D);
+        const float ms = p[0];
+        const float ls = p[1];
+        if (ls <= 0.0f) continue;
+        const float m_new = max(m, ms);
+        const float c_old = exp(m - m_new);
+        const float c_new = exp(ms - m_new);
+        l = l * c_old + ls * c_new;
+        acc = acc * c_old + p[2u + tid] * c_new;
+        m = m_new;
+    }
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    out[((uint64_t)tok * H + h) * D + tid] = acc * inv;
+}
+
+/* --- MTP Q4_0 draft head & GPU Q8_0 embedding lookup --------------------- */
+
+struct nemo_draft_q4_args {
+    uint32_t in_dim;
+    uint32_t out_rows;
+    uint32_t row_bytes;
+    uint32_t pad0;
+};
+
+/* Single-token Q4_0 matvec for the MTP draft head (262,144 rows, 18 bytes per
+ * 32-element block, 1.89x less DRAM traffic than Q8_0). 8 simdgroups x 32
+ * lanes, NR0 = 2 rows per threadgroup, 4 lanes per 32-elem block (each lane
+ * handles 4 low nibbles + 4 high nibbles). */
+[[host_name("kernel_nemo_draft_head_q4_0")]]
+kernel void kernel_nemo_draft_head_q4_0(
+        constant nemo_draft_q4_args &args,
+        device const char  *src0,
+        device const float *src1,
+        device float       *dst,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint NSG = 8u;
+    constexpr uint NR0 = 2u;
+    const uint r0 = tgpig * NR0;
+    const uint n_rows = min(NR0, args.out_rows - r0);
+    if (n_rows == 0u) return;
+
+    const uint nb = args.in_dim / 32u;
+    const uint ix = tiisg >> 2;   /* 0..7 blocks per simdgroup */
+    const uint il = tiisg & 3u;   /* 0..3 quarter within block */
+    const uint ib0 = (uint)sgitg * 8u + ix;
+
+    device const ds4_dense_block_q4_0 *ax0 =
+        (device const ds4_dense_block_q4_0 *)(src0 + (uint64_t)r0 * args.row_bytes);
+    device const ds4_dense_block_q4_0 *ax1 =
+        (device const ds4_dense_block_q4_0 *)(src0 + (uint64_t)min(r0 + 1u, args.out_rows - 1u) * args.row_bytes);
+
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (uint ib = ib0; ib < nb; ib += NSG * 8u) {
+        const uint y_lo = ib * 32u + il * 4u;
+        const float4 yl = *(device const float4 *)(src1 + y_lo);
+        const float4 yh = *(device const float4 *)(src1 + y_lo + 16u);
+        {
+            device const ds4_dense_block_q4_0 *b = ax0 + ib;
+            device const uchar *q = b->qs + il * 4u;
+            const uchar q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+            const float4 wl = float4((float)(q0 & 0xFu) - 8.0f, (float)(q1 & 0xFu) - 8.0f,
+                                     (float)(q2 & 0xFu) - 8.0f, (float)(q3 & 0xFu) - 8.0f);
+            const float4 wh = float4((float)(q0 >> 4) - 8.0f,   (float)(q1 >> 4) - 8.0f,
+                                     (float)(q2 >> 4) - 8.0f,   (float)(q3 >> 4) - 8.0f);
+            sum0 = fma(dot(wl, yl) + dot(wh, yh), (float)b->d, sum0);
+        }
+        {
+            device const ds4_dense_block_q4_0 *b = ax1 + ib;
+            device const uchar *q = b->qs + il * 4u;
+            const uchar q0 = q[0], q1 = q[1], q2 = q[2], q3 = q[3];
+            const float4 wl = float4((float)(q0 & 0xFu) - 8.0f, (float)(q1 & 0xFu) - 8.0f,
+                                     (float)(q2 & 0xFu) - 8.0f, (float)(q3 & 0xFu) - 8.0f);
+            const float4 wh = float4((float)(q0 >> 4) - 8.0f,   (float)(q1 >> 4) - 8.0f,
+                                     (float)(q2 >> 4) - 8.0f,   (float)(q3 >> 4) - 8.0f);
+            sum1 = fma(dot(wl, yl) + dot(wh, yh), (float)b->d, sum1);
+        }
+    }
+
+    threadgroup float sh[NR0 * NSG];
+    const float s0 = simd_sum(sum0);
+    const float s1 = simd_sum(sum1);
+    if (tiisg == 0u) {
+        sh[sgitg] = s0;
+        sh[NSG + sgitg] = s1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0u && tiisg == 0u) {
+        float t0 = 0.0f, t1 = 0.0f;
+        for (uint sg = 0u; sg < NSG; sg++) {
+            t0 += sh[sg];
+            t1 += sh[NSG + sg];
+        }
+        dst[r0] = t0;
+        if (n_rows > 1u) dst[r0 + 1u] = t1;
+    }
+}
+
+struct nemo_embd_args {
+    uint32_t n_embd;
+    uint32_t n_stream;
+    uint32_t n_tokens;
+    uint32_t n_vocab;
+    uint32_t row_bytes;
+    uint32_t pad0;
+};
+
+/* GPU Q8_0 token embedding lookup: reads `tok_ids[tok]` on GPU and writes its
+ * dequantized f32 row to `out_e[tok * E ..]`. Eliminates host syncs between
+ * chained MTP draft steps. */
+[[host_name("kernel_nemo_embd_lookup_q8_0")]]
+kernel void kernel_nemo_embd_lookup_q8_0(
+        constant nemo_embd_args &args,
+        device const char    *embd_q8,
+        device const int32_t *tok_ids,
+        device float         *out_e,
+        uint   tok [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort nth [[threads_per_threadgroup]]) {
+    if (tok >= args.n_tokens) return;
+    const uint raw_id = (uint)max(tok_ids[tok], 0);
+    const uint id = min(raw_id, args.n_vocab - 1u);
+    device const block_q8_0 *row =
+        (device const block_q8_0 *)(embd_q8 + (uint64_t)id * args.row_bytes);
+    device float *dst = out_e + (uint64_t)tok * args.n_embd;
+    for (uint d = tid; d < args.n_embd; d += nth) {
+        const uint ib = d >> 5;
+        const uint iq = d & 31u;
+        dst[d] = (float)row[ib].d * (float)row[ib].qs[iq];
+    }
+}
+
+/* GPU Q8_0 token embedding lookup + broadcast into hyper-connection `streams`:
+ * reads `tok_ids[0..n_tokens]` on GPU and fills `streams[(tok*E + d)*S + s]`. */
+[[host_name("kernel_nemo_embd_to_streams_q8_0")]]
+kernel void kernel_nemo_embd_to_streams_q8_0(
+        constant nemo_embd_args &args,
+        device const char    *embd_q8,
+        device const int32_t *tok_ids,
+        device float         *streams,
+        uint   tok [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort nth [[threads_per_threadgroup]]) {
+    if (tok >= args.n_tokens) return;
+    const uint raw_id = (uint)max(tok_ids[tok], 0);
+    const uint id = min(raw_id, args.n_vocab - 1u);
+    const uint E = args.n_embd, S = args.n_stream;
+    device const block_q8_0 *row =
+        (device const block_q8_0 *)(embd_q8 + (uint64_t)id * args.row_bytes);
+    device float *st = streams + (uint64_t)tok * E * S;
+    for (uint d = tid; d < E; d += nth) {
+        const uint ib = d >> 5;
+        const uint iq = d & 31u;
+        const float v = (float)row[ib].d * (float)row[ib].qs[iq];
+        device float *out = st + (uint64_t)d * S;
+        for (uint s = 0u; s < S; s++) out[s] = v;
+    }
+}

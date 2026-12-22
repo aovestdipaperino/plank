@@ -305,6 +305,139 @@ fn nemo_hc_write_matches_the_cpu_in_place() {
 }
 
 #[test]
+fn nemo_hc_read_pair_matches_the_cpu() {
+    let Some(ctx) = ctx() else { return };
+    let eps = 1e-6f32;
+    for (ci, sh) in HC_CASES.into_iter().enumerate() {
+        let seed = 250 + ci as u64;
+        let (e, s, t) = (sh.n_embd, sh.n_stream, sh.n_tokens);
+        let streams = rand_vec(seed, t * e * s, -4.0, 4.0);
+        let read_a = rand_vec(seed + 1, s, -1.0, 1.0);
+        let norm_a = rand_vec(seed + 2, e, 0.5, 2.0);
+        let read_b = rand_vec(seed + 3, s, -1.0, 1.0);
+        let norm_b = rand_vec(seed + 4, e, 0.5, 2.0);
+        let mut want_a = vec![0.0f32; t * e];
+        let mut want_b = vec![0.0f32; t * e];
+        for tok in 0..t {
+            let st = &streams[tok * e * s..(tok + 1) * e * s];
+            ops::hc_read(
+                &mut want_a[tok * e..(tok + 1) * e],
+                st,
+                &read_a,
+                &norm_a,
+                eps,
+            );
+            ops::hc_read(
+                &mut want_b[tok * e..(tok + 1) * e],
+                st,
+                &read_b,
+                &norm_b,
+                eps,
+            );
+        }
+        let buf_st = ctx.buffer_f32(&streams).unwrap();
+        let buf_read_a = ctx.buffer_f32(&read_a).unwrap();
+        let buf_norm_a = ctx.buffer_f32(&norm_a).unwrap();
+        let buf_out_a = ctx.buffer(t * e * 4).unwrap();
+        let buf_read_b = ctx.buffer_f32(&read_b).unwrap();
+        let buf_norm_b = ctx.buffer_f32(&norm_b).unwrap();
+        let buf_out_b = ctx.buffer(t * e * 4).unwrap();
+        let mut batch = ctx.batch().unwrap();
+        hc::hc_read_pair(
+            &mut batch,
+            sh,
+            buf_st.all(),
+            buf_read_a.all(),
+            buf_norm_a.all(),
+            buf_out_a.all(),
+            buf_read_b.all(),
+            buf_norm_b.all(),
+            buf_out_b.all(),
+            eps,
+        )
+        .expect("hc_read_pair");
+        batch.finish().unwrap();
+        let res_a = close(
+            &format!("hc_read_pair[0] {sh:?}"),
+            &buf_out_a.read_f32(0, t * e),
+            &want_a,
+        );
+        let res_b = close(
+            &format!("hc_read_pair[1] {sh:?}"),
+            &buf_out_b.read_f32(0, t * e),
+            &want_b,
+        );
+        gpu_gate(&ctx, res_a.is_ok() && res_b.is_ok(), || {
+            format!("{res_a:?} / {res_b:?}")
+        });
+    }
+}
+
+#[test]
+fn nemo_hc_write_read_matches_the_cpu() {
+    let Some(ctx) = ctx() else { return };
+    let eps = 1e-6f32;
+    for (ci, sh) in HC_CASES.into_iter().enumerate() {
+        let seed = 270 + ci as u64;
+        let (e, s, t) = (sh.n_embd, sh.n_stream, sh.n_tokens);
+        let streams = rand_vec(seed, t * e * s, -4.0, 4.0);
+        let read_a = rand_vec(seed + 1, s, -1.0, 1.0);
+        let norm_a = rand_vec(seed + 2, e, 0.5, 2.0);
+        let mix = rand_vec(seed + 10, s * s, -1.0, 1.0);
+        let write = rand_vec(seed + 11, s, -1.0, 1.0);
+        let upd = rand_vec(seed + 12, t * e, -3.0, 3.0);
+        let mut want_st = streams.clone();
+        let mut want_out = vec![0.0f32; t * e];
+        for tok in 0..t {
+            let st = &mut want_st[tok * e * s..(tok + 1) * e * s];
+            ops::hc_write(st, &mix, &write, &upd[tok * e..(tok + 1) * e]);
+            ops::hc_read(
+                &mut want_out[tok * e..(tok + 1) * e],
+                st,
+                &read_a,
+                &norm_a,
+                eps,
+            );
+        }
+        let buf_st = ctx.buffer_f32(&streams).unwrap();
+        let buf_mix = ctx.buffer_f32(&mix).unwrap();
+        let buf_wr = ctx.buffer_f32(&write).unwrap();
+        let buf_upd = ctx.buffer_f32(&upd).unwrap();
+        let buf_read = ctx.buffer_f32(&read_a).unwrap();
+        let buf_norm = ctx.buffer_f32(&norm_a).unwrap();
+        let buf_out = ctx.buffer(t * e * 4).unwrap();
+        let mut batch = ctx.batch().unwrap();
+        hc::hc_write_read(
+            &mut batch,
+            sh,
+            buf_st.all(),
+            buf_mix.all(),
+            buf_wr.all(),
+            buf_upd.all(),
+            buf_read.all(),
+            buf_norm.all(),
+            buf_out.all(),
+            eps,
+        )
+        .expect("hc_write_read");
+        batch.finish().unwrap();
+        let res_st = close(
+            &format!("hc_write_read st {sh:?}"),
+            &buf_st.read_f32(0, t * e * s),
+            &want_st,
+        );
+        let res_out = close(
+            &format!("hc_write_read out {sh:?}"),
+            &buf_out.read_f32(0, t * e),
+            &want_out,
+        );
+        gpu_gate(&ctx, res_st.is_ok() && res_out.is_ok(), || {
+            format!("{res_st:?} / {res_out:?}")
+        });
+    }
+}
+
+#[test]
 fn nemo_layer_norm_matches_the_cpu() {
     let Some(ctx) = ctx() else { return };
     let cases = [

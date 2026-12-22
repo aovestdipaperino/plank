@@ -146,3 +146,94 @@ pub fn hc_write(
         Grid::Threads([sh.n_embd, sh.n_tokens, 1], [WRITE_THREADS, 1, 1]),
     )
 }
+
+/// Fused pair of [`hc_read`] calls from the same `streams` buffer: reads
+/// `streams` once and writes both `out0` (`read0`/`norm0`) and `out1`
+/// (`read1`/`norm1`).
+///
+/// # Errors
+/// A view too small for `sh`, a bad shape, or a failed dispatch.
+#[expect(clippy::too_many_arguments, reason = "two HC reads off one stream")]
+pub fn hc_read_pair(
+    batch: &mut Batch<'_>,
+    sh: HcShape,
+    streams: View<'_>,
+    read0: View<'_>,
+    norm0: View<'_>,
+    out0: View<'_>,
+    read1: View<'_>,
+    norm1: View<'_>,
+    out1: View<'_>,
+    eps: f32,
+) -> Result<()> {
+    let args = sh.args(eps)?;
+    need(&streams, sh.n_tokens * sh.n_embd * sh.n_stream, "streams")?;
+    need(&read0, sh.n_stream, "read0")?;
+    need(&norm0, sh.n_embd, "norm0")?;
+    need(&out0, sh.n_tokens * sh.n_embd, "out0")?;
+    need(&read1, sh.n_stream, "read1")?;
+    need(&norm1, sh.n_embd, "norm1")?;
+    need(&out1, sh.n_tokens * sh.n_embd, "out1")?;
+    if sh.n_tokens == 0 {
+        return Ok(());
+    }
+    batch.dispatch(
+        "kernel_nemo_hc_read_pair",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, streams)
+            .buf(2, read0)
+            .buf(3, norm0)
+            .buf(4, out0)
+            .buf(5, read1)
+            .buf(6, norm1)
+            .buf(7, out1),
+        Grid::Groups([sh.n_tokens, 1, 1], [READ_THREADS, 1, 1]),
+    )
+}
+
+/// Fused [`hc_write`] (in-place update of `streams`) + [`hc_read`] (`read` /
+/// `norm` -> `out`) in one pass over `streams`.
+///
+/// # Errors
+/// A view too small for `sh`, a bad shape, or a failed dispatch.
+#[expect(clippy::too_many_arguments, reason = "fused HC write + read")]
+pub fn hc_write_read(
+    batch: &mut Batch<'_>,
+    sh: HcShape,
+    streams: View<'_>,
+    mix: View<'_>,
+    write: View<'_>,
+    update: View<'_>,
+    read: View<'_>,
+    norm: View<'_>,
+    out: View<'_>,
+    eps: f32,
+) -> Result<()> {
+    let args = sh.args(eps)?;
+    need(&streams, sh.n_tokens * sh.n_embd * sh.n_stream, "streams")?;
+    need(&mix, sh.n_stream * sh.n_stream, "mix")?;
+    need(&write, sh.n_stream, "write")?;
+    need(&update, sh.n_tokens * sh.n_embd, "update")?;
+    need(&read, sh.n_stream, "read")?;
+    need(&norm, sh.n_embd, "norm")?;
+    need(&out, sh.n_tokens * sh.n_embd, "out")?;
+    if sh.n_tokens == 0 {
+        return Ok(());
+    }
+    batch.dispatch(
+        "kernel_nemo_hc_write_read",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, streams)
+            .buf(2, mix)
+            .buf(3, write)
+            .buf(4, update)
+            .buf(5, read)
+            .buf(6, norm)
+            .buf(7, out),
+        Grid::Groups([sh.n_tokens, 1, 1], [READ_THREADS, 1, 1]),
+    )
+}

@@ -3934,6 +3934,170 @@ template [[host_name("kernel_mul_mv_q6_K_dense_sk_t2_f32")]] kernel mul_mv_q6_K_
 template [[host_name("kernel_mul_mv_q6_K_dense_sk_t3_f32")]] kernel mul_mv_q6_K_dense_sk_t kernel_mul_mv_q6_K_dense_sk_f32<1, 3>;
 template [[host_name("kernel_mul_mv_q6_K_dense_sk_t4_f32")]] kernel mul_mv_q6_K_dense_sk_t kernel_mul_mv_q6_K_dense_sk_f32<1, 4>;
 
+// Streaming multi-token (NT = 2..4) dense Q8_0 matvec: reads each Q8_0 block
+// once from DRAM and dots it against all NT input vectors from L1, avoiding
+// mul_mv_ext's ~220 GB/s cap on MTP verify (T = 2..4).
+template<short NR0, short NT>
+kernel void kernel_mul_mv_q8_0_dense_nt_f32(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr short NW = N_SIMDWIDTH;
+    constexpr short NQ = 8;
+
+    const int nb = args.ne00 / QK8_0;
+    const int r0 = tgpig.x * NR0;
+    const int n_rows = min((int)NR0, args.ne01 - r0);
+    if (n_rows <= 0) return;
+
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int rr = min(r0 + (int)row, args.ne01 - 1);
+        ax[row] = (device const block_q8_0 *)(src0 + (uint64_t)rr * args.nb01);
+    }
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0 = sgitg * NQ + ix;
+
+    device const float * y_base = (device const float *)src1;
+    const uint64_t y_stride = args.nb11 / sizeof(float);
+
+    float sumf[NR0][NT];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+            sumf[row][tk] = 0.0f;
+        }
+    }
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        const uint64_t y_off = (uint64_t)ib * QK8_0 + (uint64_t)(il * NQ);
+        float4 y0[NT], y1[NT];
+        FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+            device const float * yb = y_base + (uint64_t)tk * y_stride + y_off;
+            y0[tk] = *(device const float4 *)(yb);
+            y1[tk] = *(device const float4 *)(yb + 4);
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t * qs = ax[row][ib].qs + il * NQ;
+            const float d = (float)ax[row][ib].d;
+            const float4 q0 = float4((float)qs[0], (float)qs[1], (float)qs[2], (float)qs[3]);
+            const float4 q1 = float4((float)qs[4], (float)qs[5], (float)qs[6], (float)qs[7]);
+            FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+                sumf[row][tk] = fma(dot(q0, y0[tk]) + dot(q1, y1[tk]), d, sumf[row][tk]);
+            }
+        }
+    }
+
+    threadgroup float * sh = (threadgroup float *)shmem;
+    for (int row = 0; row < n_rows; ++row) {
+        FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+            const float s = simd_sum(sumf[row][tk]);
+            if (tiisg == 0) sh[(row * NT + tk) * NSG + sgitg] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg == 0) {
+        device float * dst_f32 = (device float *)dst;
+        for (int row = 0; row < n_rows; ++row) {
+            FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+                float tot = 0.0f;
+                for (short sg = 0; sg < NSG; ++sg) tot += sh[(row * NT + tk) * NSG + sg];
+                dst_f32[(uint64_t)tk * args.ne0 + (uint64_t)(r0 + row)] = tot;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_q8_0_dense_nt_f32<2, 2>) mul_mv_q8_0_dense_nt_t;
+template [[host_name("kernel_mul_mv_q8_0_dense_t2_f32")]]    kernel mul_mv_q8_0_dense_nt_t kernel_mul_mv_q8_0_dense_nt_f32<2, 2>;
+template [[host_name("kernel_mul_mv_q8_0_dense_r1_t2_f32")]] kernel mul_mv_q8_0_dense_nt_t kernel_mul_mv_q8_0_dense_nt_f32<1, 2>;
+template [[host_name("kernel_mul_mv_q8_0_dense_t3_f32")]]    kernel mul_mv_q8_0_dense_nt_t kernel_mul_mv_q8_0_dense_nt_f32<2, 3>;
+template [[host_name("kernel_mul_mv_q8_0_dense_r1_t3_f32")]] kernel mul_mv_q8_0_dense_nt_t kernel_mul_mv_q8_0_dense_nt_f32<1, 3>;
+template [[host_name("kernel_mul_mv_q8_0_dense_t4_f32")]]    kernel mul_mv_q8_0_dense_nt_t kernel_mul_mv_q8_0_dense_nt_f32<2, 4>;
+template [[host_name("kernel_mul_mv_q8_0_dense_r1_t4_f32")]] kernel mul_mv_q8_0_dense_nt_t kernel_mul_mv_q8_0_dense_nt_f32<1, 4>;
+
+// Streaming multi-token (NT = 2..4) dense F32 matvec (e.g. NemoChonk F32 router
+// [3072, 512]): reads each float4 weight once across all NT tokens.
+template<short NR0, short NT>
+kernel void kernel_mul_mv_f32_dense_nt_f32(
+        constant ds4_metal_args_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    const int n4 = args.ne00 / 4;
+    const int r0 = tgpig.x * NR0;
+    const int n_rows = min((int)NR0, args.ne01 - r0);
+    if (n_rows <= 0) return;
+
+    device const float4 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int rr = min(r0 + (int)row, args.ne01 - 1);
+        ax[row] = (device const float4 *)(src0 + (uint64_t)rr * args.nb01);
+    }
+
+    device const float4 * y_base = (device const float4 *)src1;
+    const uint64_t y_stride = args.nb11 / sizeof(float4);
+    const int tid = (int)sgitg * N_SIMDWIDTH + (int)tiisg;
+    const int stride = (int)NSG * N_SIMDWIDTH;
+
+    float sumf[NR0][NT];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+            sumf[row][tk] = 0.0f;
+        }
+    }
+
+    for (int i = tid; i < n4; i += stride) {
+        float4 yv[NT];
+        FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+            yv[tk] = y_base[(uint64_t)tk * y_stride + (uint64_t)i];
+        }
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const float4 wv = ax[row][i];
+            FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+                sumf[row][tk] += dot(wv, yv[tk]);
+            }
+        }
+    }
+
+    threadgroup float * sh = (threadgroup float *)shmem;
+    for (int row = 0; row < n_rows; ++row) {
+        FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+            const float s = simd_sum(sumf[row][tk]);
+            if (tiisg == 0) sh[(row * NT + tk) * NSG + sgitg] = s;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg == 0) {
+        device float * dst_f32 = (device float *)dst;
+        for (int row = 0; row < n_rows; ++row) {
+            FOR_UNROLL (short tk = 0; tk < NT; ++tk) {
+                float tot = 0.0f;
+                for (short sg = 0; sg < NSG; ++sg) tot += sh[(row * NT + tk) * NSG + sg];
+                dst_f32[(uint64_t)tk * args.ne0 + (uint64_t)(r0 + row)] = tot;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_f32_dense_nt_f32<1, 2>) mul_mv_f32_dense_nt_t;
+template [[host_name("kernel_mul_mv_f32_dense_t2_f32")]] kernel mul_mv_f32_dense_nt_t kernel_mul_mv_f32_dense_nt_f32<1, 2>;
+template [[host_name("kernel_mul_mv_f32_dense_t3_f32")]] kernel mul_mv_f32_dense_nt_t kernel_mul_mv_f32_dense_nt_f32<1, 3>;
+template [[host_name("kernel_mul_mv_f32_dense_t4_f32")]] kernel mul_mv_f32_dense_nt_t kernel_mul_mv_f32_dense_nt_f32<1, 4>;
+
 // DS4 attention output low projection, specialized for the fixed block
 // diagonal mapping used by the model:
 //

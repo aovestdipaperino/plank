@@ -45,8 +45,9 @@ pub const GATE_OPEN: f32 = 1e30;
 /// Most query heads `attn_mm` holds per KV head (two 8-row tiles).
 const MAX_HEADS: usize = 16;
 
-/// Most query heads the decode tile holds per KV head
-/// (`QWEN4_ATTN_NSG * QWEN4_ATTN_HPS`).
+/// Most query heads the legacy decode tile holds per KV head
+/// (`QWEN4_ATTN_NSG * QWEN4_ATTN_HPS`, kept for unit tests).
+#[cfg(test)]
 const DECODE_MAX_HEADS: usize = 12;
 
 /// Simdgroups per threadgroup of the decode tile (`QWEN4_ATTN_NSG`).
@@ -90,6 +91,7 @@ fn check_cfg(cfg: &Config) -> Result<()> {
 
 /// The query-head chunks of the decode path: `(first head, heads)`, at most
 /// [`DECODE_MAX_HEADS`] each, as even as possible.
+#[cfg(test)]
 fn head_chunks(n_head: usize) -> Vec<(usize, usize)> {
     let n = n_head.div_ceil(DECODE_MAX_HEADS);
     let per = n_head.div_ceil(n);
@@ -121,14 +123,11 @@ impl Scratch {
             return Err(Error::Format("nemo attn Scratch: cap_tokens 0".into()));
         }
         let q_dim = cfg.n_head * cfg.head_dim;
-        let chunk = head_chunks(cfg.n_head)
-            .iter()
-            .map(|c| c.1)
-            .max()
-            .unwrap_or(1);
+        let decode_toks = cap_tokens.min(MM_MIN_TOKENS);
         Ok(Self {
             gate: ctx.buffer_f32(&vec![GATE_OPEN; cap_tokens * q_dim])?,
-            part: ctx.buffer(MAX_SPLITS * chunk * (2 + cfg.head_dim) * 4)?,
+            part: ctx
+                .buffer_lazy(decode_toks * MAX_SPLITS * cfg.n_head * (2 + cfg.head_dim) * 4)?,
             cap_tokens,
         })
     }
@@ -351,97 +350,57 @@ pub fn attend(
             Grid::Groups([1, t, 1], [128, 1, 1]),
         );
     }
-    for tok in 0..t {
-        let rows = sel.map(|s| {
-            (
-                s.tokens.sub(tok * stride * 4, stride * 4),
-                s.n.sub(tok * 4, 4),
-            )
-        });
-        let at = tok * h * d;
-        decode_token(
-            batch,
-            scratch,
-            cache,
-            &base,
-            q.f32s(at, h * d),
-            out.f32s(at, h * d),
-            rows,
-            pos0 + tok,
-        )?;
-    }
-    Ok(())
+    decode_batch(batch, scratch, cache, &base, q, sel, out, pos0, t)
 }
 
-/// One token at position `pos` through `kernel_qwen4_attn_decode_npt8`
-/// with key splits, its query heads in chunks the tile holds, and the merge
-/// when there is more than one split. `q` and `out` are the token's
-/// `[n_head][head_dim]` rows; `rows` its selection row and count.
-#[expect(clippy::too_many_arguments, reason = "one token of attend")]
-fn decode_token(
+/// Batched single-pass decode (`1 <= t <= MM_MIN_TOKENS`) over up to 16 query
+/// heads via `kernel_nemo_attn_decode_16h` (+ `kernel_nemo_attn_merge_16h`
+/// when `n_splits > 1`): reads K/V once per token with no gate/sigmoid.
+#[expect(clippy::too_many_arguments, reason = "batched attention decode")]
+fn decode_batch(
     batch: &mut Batch<'_>,
     scratch: &Scratch,
     cache: &AttnCache,
     base: &AttnDecodeArgs,
     q: View<'_>,
+    sel: Option<&Sel<'_>>,
     out: View<'_>,
-    rows: Option<(View<'_>, View<'_>)>,
-    pos: usize,
+    pos0: usize,
+    t: usize,
 ) -> Result<()> {
     let (h, d) = (base.n_head as usize, base.head_dim as usize);
-    let n_keys = if rows.is_some() {
-        base.sel_stride as usize
-    } else {
-        pos + 1
-    };
+    let n_keys = sel.map_or(pos0 + t, |s| s.stride);
     let n_splits = n_keys.div_ceil(SPLIT_KEYS).clamp(1, MAX_SPLITS);
     let keys_per_split = n_keys.div_ceil(n_splits);
-    let (sel_v, n_v) = rows.unwrap_or((q, q));
-    let wide = batch.context().is_m5();
+    let (sel_v, n_v) = sel.map_or((q, q), |s| (s.tokens, s.n));
     let part = scratch.part.all();
-    for (h0, hn) in head_chunks(h) {
-        let (q_c, g_c, o_c) = (
-            q.f32s(h0 * d, hn * d),
-            scratch.gate.all().f32s(h0 * d, hn * d),
-            out.f32s(h0 * d, hn * d),
-        );
-        let args = AttnDecodeArgs {
-            n_tokens: 1,
-            n_head: u32_of(hn, "chunk heads")?,
-            pos0: u32_of(pos, "pos")?,
-            n_splits: u32_of(n_splits, "splits")?,
-            keys_per_split: u32_of(keys_per_split, "keys per split")?,
-            ..*base
-        };
-        batch.dispatch(
-            "kernel_qwen4_attn_decode_npt8",
-            0,
-            &Args::new()
-                .val(0, &args)
-                .buf(1, q_c)
-                .buf(2, g_c)
-                .buf(3, cache.k.all())
-                .buf(4, cache.v.all())
-                .buf(5, sel_v)
-                .buf(6, n_v)
-                .buf(7, o_c)
-                .buf(8, if n_splits > 1 { part } else { o_c }),
-            Grid::Groups([n_splits, 1, 1], [32 * ATTN_NSG, 1, 1]),
-        )?;
-        if n_splits == 1 {
-            continue;
-        }
-        let merge = Args::new()
+    let args = AttnDecodeArgs {
+        n_tokens: u32_of(t, "tokens")?,
+        n_splits: u32_of(n_splits, "splits")?,
+        keys_per_split: u32_of(keys_per_split, "keys per split")?,
+        ..*base
+    };
+    batch.dispatch(
+        "kernel_nemo_attn_decode_16h",
+        0,
+        &Args::new()
             .val(0, &args)
-            .buf(1, part)
-            .buf(2, g_c)
-            .buf(3, o_c);
-        let (kernel, threads) = if wide {
-            ("kernel_qwen4_attn_merge_wide_npt8", d)
-        } else {
-            ("kernel_qwen4_attn_merge_npt8", 32)
-        };
-        batch.dispatch(kernel, 0, &merge, Grid::Groups([hn, 1, 1], [threads, 1, 1]))?;
+            .buf(1, q)
+            .buf(2, cache.k.all())
+            .buf(3, cache.v.all())
+            .buf(4, sel_v)
+            .buf(5, n_v)
+            .buf(6, out)
+            .buf(7, if n_splits > 1 { part } else { out }),
+        Grid::Groups([n_splits, 1, t], [32 * ATTN_NSG, 1, 1]),
+    )?;
+    if n_splits > 1 {
+        batch.dispatch(
+            "kernel_nemo_attn_merge_16h",
+            0,
+            &Args::new().val(0, &args).buf(1, part).buf(2, out),
+            Grid::Groups([h, 1, t], [d, 1, 1]),
+        )?;
     }
     Ok(())
 }
