@@ -118,7 +118,7 @@
 //! this path: the session's mode decides the prefix (empty there), and the
 //! recovery's own `<think></think>` text renders its block.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use engine_api::Backend;
@@ -137,6 +137,7 @@ use qwen4_engine::nemochonk::model::Model;
 use qwen4_engine::nemochonk::session::{NemoCpuStepper, ckpt_bytes};
 use qwen4_engine::qwen4::pool::Pool;
 use qwen4_engine::qwen4::session::{Session, SessionConfig, Stepper};
+use qwen4_engine::qwen4::steering::SteeringConfig;
 use qwen4_engine::tokenizer::Vocab;
 use serde_json::{Map, Value as Json};
 use trace_stream::mistral::MistralParser;
@@ -804,6 +805,26 @@ enum NemoBackend {
     Metal { ctx: Arc<Context> },
 }
 
+/// Directional steering parameters passed when opening a `NemoChonk` model.
+#[derive(Debug, Clone)]
+pub struct SteeringInit {
+    /// Raw `[n_layer, n_embd]` f32 vector file on disk.
+    pub file: PathBuf,
+    /// Post-mixer attention/GDN steering scale.
+    pub attn_scale: f32,
+    /// Post-FFN/`MoE` residual steering scale.
+    pub ffn_scale: f32,
+    /// When `true` (`--dir-steering-from user`), FFN steering is held at `0.0`
+    /// during Tier 1-3 warm so prompt checkpoints share keys with unsteered runs.
+    pub from_user: bool,
+}
+
+#[derive(Debug, Clone)]
+struct SteeringSpec {
+    config: SteeringConfig,
+    from_user: bool,
+}
+
 /// The opened `NemoChonk` weights and the backend every session shares.
 #[derive(Debug)]
 pub struct NemoModel {
@@ -813,6 +834,7 @@ pub struct NemoModel {
     /// `context_length`.
     ctx_cap: usize,
     kv_bytes_per_token: usize,
+    steering: Option<SteeringSpec>,
 }
 
 impl NemoModel {
@@ -845,8 +867,39 @@ impl NemoModel {
         cap: usize,
         metal: bool,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_options(path, mtp_path, cap, metal, None)
+    }
+
+    /// As [`Self::open_with_mtp`], also loading optional directional steering.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_mtp`], plus steering vector validation errors.
+    pub fn open_with_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        cap: usize,
+        metal: bool,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Arc<Self>, EngineError> {
         let model = Arc::new(Model::open_with_mtp(path, mtp_path).map_err(|e| nemo_err(&e))?);
         let cfg = model.config();
+        let steering_spec = match steering {
+            Some(init) => {
+                let sc = SteeringConfig::from_file(
+                    &init.file,
+                    cfg.n_layer,
+                    cfg.n_embd,
+                    init.attn_scale,
+                    init.ffn_scale,
+                )
+                .map_err(|e| nemo_err(&e))?;
+                Some(SteeringSpec {
+                    config: sc,
+                    from_user: init.from_user,
+                })
+            }
+            None => None,
+        };
         let ctx_cap = if cap == 0 {
             cfg.n_ctx
         } else {
@@ -873,6 +926,7 @@ impl NemoModel {
             backend,
             ctx_cap,
             kv_bytes_per_token,
+            steering: steering_spec,
         }))
     }
 
@@ -938,9 +992,17 @@ impl NemoModel {
     /// When the session cannot be set up.
     pub fn session(model: &Arc<Self>, ctx: usize) -> Result<NemoSession, EngineError> {
         let ctx = ctx.min(model.ctx_cap).max(1);
+        let mcfg = model.model.config();
+        let (n_layer, n_embd) = (mcfg.n_layer, mcfg.n_embd);
+        let initial_sc = model.steering.as_ref().map(|s| s.config.clone());
+        let steer_from_user = model.steering.as_ref().is_some_and(|s| s.from_user);
+        let steer_loaded = initial_sc.is_some();
+        let target_ffn = initial_sc.as_ref().map_or(0.0, SteeringConfig::ffn_scale);
+
         let inner = match &model.backend {
             NemoBackend::Cpu { pool } => {
-                let stepper = NemoCpuStepper::new(Arc::clone(&model.model), Arc::clone(pool), ctx);
+                let stepper = NemoCpuStepper::new(Arc::clone(&model.model), Arc::clone(pool), ctx)
+                    .with_steering(initial_sc);
                 let cfg = session_config(ctx, stepper.ckpt_bytes(), false);
                 NemoInner::Cpu(Box::new(
                     Session::new(stepper, cfg).map_err(|e| nemo_err(&e))?,
@@ -957,13 +1019,24 @@ impl NemoModel {
                     cfg.checkpoints,
                 )
                 .map_err(|e| nemo_err(&e))?;
+                if let Some(sc) = &initial_sc {
+                    stepper.set_steering(Some(sc)).map_err(|e| nemo_err(&e))?;
+                }
                 warm_up(&mut stepper, model.model.config().n_vocab);
                 NemoInner::Metal(Box::new(
                     Session::new(stepper, cfg).map_err(|e| nemo_err(&e))?,
                 ))
             }
         };
-        Ok(NemoSession { inner })
+        Ok(NemoSession {
+            inner,
+            n_layer,
+            n_embd,
+            steer_from_user,
+            steer_held: false,
+            steer_loaded,
+            target_ffn,
+        })
     }
 }
 
@@ -1009,11 +1082,17 @@ enum NemoInner {
 /// A live `NemoChonk` session behind [`NativeSession`]: Qwen4's
 /// [`Session`] over the Metal or the CPU stepper, whose truncation restores
 /// a recurrent checkpoint and replays the recorded spans (bit-identical to a
-/// fresh run on the CPU; to the pre-cut state on Metal). No fan-out,
-/// speculation or steering.
+/// fresh run on the CPU; to the pre-cut state on Metal). Supports MTP
+/// speculation (on Metal) and directional steering.
 #[derive(Debug)]
 pub struct NemoSession {
     inner: NemoInner,
+    n_layer: usize,
+    n_embd: usize,
+    steer_from_user: bool,
+    steer_held: bool,
+    steer_loaded: bool,
+    target_ffn: f32,
 }
 
 macro_rules! nemo_session {
@@ -1163,6 +1242,62 @@ impl NativeSession for NemoSession {
     fn restore(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
         nemo_session_mut!(self, s => s.restore(bytes).map_err(|e| nemo_err(&e)))
     }
+
+    fn supports_steering(&self) -> bool {
+        true
+    }
+
+    fn kv_variant(&self) -> String {
+        if self.steer_from_user {
+            String::new()
+        } else {
+            nemo_session!(self, s => s.steering_variant())
+        }
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.steer_loaded.then_some(self.target_ffn)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<(), EngineError> {
+        SteeringConfig::validate_scale(scale).map_err(|e| nemo_err(&e))?;
+        if !self.steer_loaded {
+            return Err(EngineError::new(
+                "this engine has no directional steering to set",
+            ));
+        }
+        let scale = if scale == 0.0 { 0.0 } else { scale };
+        if !self.steer_held {
+            nemo_session_mut!(self, s => s.set_steering_ffn(scale).map_err(|e| nemo_err(&e)))?;
+        }
+        self.target_ffn = scale;
+        Ok(())
+    }
+
+    fn set_steering_direction(&mut self, file: &Path, ffn: f32) -> Result<(), EngineError> {
+        let sc = SteeringConfig::from_file(file, self.n_layer, self.n_embd, 0.0, ffn)
+            .map_err(|e| nemo_err(&e))?;
+        let dirs: Arc<[f32]> = Arc::from(sc.dirs());
+        let digest = sc.digest().to_owned();
+        let ffn = if ffn == 0.0 { 0.0 } else { ffn };
+        let eff = if self.steer_held { 0.0 } else { ffn };
+        nemo_session_mut!(self, s => s
+            .set_steering_direction(dirs, digest, eff)
+            .map_err(|e| nemo_err(&e)))?;
+        self.steer_loaded = true;
+        self.target_ffn = ffn;
+        Ok(())
+    }
+
+    fn hold_steering(&mut self, hold: bool) {
+        if !self.steer_from_user || !self.steer_loaded || self.steer_held == hold {
+            return;
+        }
+        let eff = if hold { 0.0 } else { self.target_ffn };
+        if nemo_session_mut!(self, s => s.set_steering_ffn(eff)).is_ok() {
+            self.steer_held = hold;
+        }
+    }
 }
 
 /// `NemoChonk`'s part of [`NativeEngine`]: its vocabulary, control ids,
@@ -1227,8 +1362,22 @@ pub fn open_with_mtp(
     ctx: i32,
     backend: Option<Backend>,
 ) -> Result<NemoEngine, EngineError> {
+    open_with_options(path, mtp_path, ctx, backend, None)
+}
+
+/// As [`open_with_mtp`], also loading optional directional steering.
+///
+/// # Errors
+/// As [`open_with_mtp`], plus steering vector validation errors.
+pub fn open_with_options(
+    path: &Path,
+    mtp_path: Option<&Path>,
+    ctx: i32,
+    backend: Option<Backend>,
+    steering: Option<&SteeringInit>,
+) -> Result<NemoEngine, EngineError> {
     NemoEngine::open_with(path, ctx, backend, |p, dev, cap| {
-        NemoFamily::open_with_mtp(p, mtp_path, dev, cap)
+        NemoFamily::open_with_options(p, mtp_path, dev, cap, steering)
     })
 }
 
@@ -1243,6 +1392,20 @@ impl NemoFamily {
         device: &Device,
         cap: usize,
     ) -> Result<(Arc<NemoModel>, Self), EngineError> {
+        Self::open_with_options(path, mtp_path, device, cap, None)
+    }
+
+    /// As [`Self::open_with_mtp`], also loading optional directional steering.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_mtp`], plus steering vector validation errors.
+    pub fn open_with_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<(Arc<NemoModel>, Self), EngineError> {
         let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
         let vocab = Vocab::from_gguf(&g).map_err(|e| nemo_err(&e))?;
         let ids = NemoIds::from_gguf(&g, &vocab)?;
@@ -1251,7 +1414,7 @@ impl NemoFamily {
             .filter(|n| n.starts_with("NemoChonk"))
             .unwrap_or(MODEL_NAME)
             .to_owned();
-        let model = NemoModel::open_with_mtp(path, mtp_path, cap, device.is_metal())?;
+        let model = NemoModel::open_with_options(path, mtp_path, cap, device.is_metal(), steering)?;
         let prefill_chunk = if model.on_metal() {
             METAL_PREFILL_CHUNK
         } else {

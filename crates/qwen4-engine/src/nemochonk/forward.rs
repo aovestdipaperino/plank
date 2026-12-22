@@ -26,6 +26,34 @@ use super::model::{FfnW, HcRead, HcWrite, MixerW, Model};
 use super::ops::{hc_read, hc_write};
 use crate::error::Result;
 use crate::qwen4::pool::Pool;
+use crate::qwen4::steering::{SteeringConfig, project_rows};
+
+/// Projects each hyper-connection stream `s in 0..n_stream` of `streams`
+/// (`[n_embd][n_stream]`) in-place against `dir` (`[n_embd]`):
+/// `x -= scale * dot(x, dir) * dir`.
+pub fn steer_streams_in_place(
+    streams: &mut [f32],
+    n_embd: usize,
+    n_stream: usize,
+    dir: &[f32],
+    scale: f32,
+) {
+    if scale == 0.0 || n_embd == 0 || n_stream == 0 {
+        return;
+    }
+    debug_assert_eq!(streams.len(), n_embd * n_stream);
+    debug_assert_eq!(dir.len(), n_embd);
+    for s in 0..n_stream {
+        let mut dot = 0.0f32;
+        for (d, &w) in dir.iter().enumerate() {
+            dot += streams[d * n_stream + s] * w;
+        }
+        let coeff = scale * dot;
+        for (d, &w) in dir.iter().enumerate() {
+            streams[d * n_stream + s] -= coeff * w;
+        }
+    }
+}
 
 /// One block's recurrent state: the GDN state or the attention cache.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +112,7 @@ fn block(
     il: usize,
     ls: &mut LayerState,
     streams: &mut [f32],
+    steering: Option<&SteeringConfig>,
 ) -> Result<()> {
     let n_embd = m.config().n_embd;
     let layer = m.layer(il);
@@ -105,6 +134,11 @@ fn block(
         }
         _ => unreachable!("State::new follows the config's mixers"),
     }
+    if let Some(sc) = steering
+        && sc.attn_scale() != 0.0
+    {
+        project_rows(&mut upd, sc.layer_dir(il), sc.attn_scale());
+    }
     write(m, &layer.attn_write, streams, &upd)?;
     if let (Some(rd), Some(wr)) = (&layer.ffn_read, &layer.ffn_write) {
         read(m, rd, streams, &mut cur)?;
@@ -114,6 +148,17 @@ fn block(
             _ => unreachable!("a block with an FFN read has an FFN"),
         }
         write(m, wr, streams, &upd)?;
+    }
+    if let Some(sc) = steering
+        && sc.ffn_scale() != 0.0
+    {
+        steer_streams_in_place(
+            streams,
+            n_embd,
+            m.config().n_stream,
+            sc.layer_dir(il),
+            sc.ffn_scale(),
+        );
     }
     Ok(())
 }
@@ -126,6 +171,7 @@ fn trunk(
     st: &mut State,
     token: u32,
     mut sums: Option<&mut [f64]>,
+    steering: Option<&SteeringConfig>,
 ) -> Result<Vec<f32>> {
     let cfg = m.config();
     // Refuse before any block mutates its state.
@@ -135,7 +181,7 @@ fn trunk(
     m.embedding(token, &mut x)?;
     let mut streams: Vec<f32> = x.iter().flat_map(|&v| std::iter::repeat_n(v, ns)).collect();
     for (il, ls) in st.layers.iter_mut().enumerate() {
-        block(m, pool, il, ls, &mut streams)?;
+        block(m, pool, il, ls, &mut streams, steering)?;
         if let Some(s) = sums.as_deref_mut() {
             s[il] += streams.iter().map(|&v| f64::from(v)).sum::<f64>();
         }
@@ -164,7 +210,22 @@ pub fn step(
     token: u32,
     want_logits: bool,
 ) -> Result<Option<Vec<f32>>> {
-    let streams = trunk(m, pool, st, token, None)?;
+    step_with_steering(m, pool, st, token, want_logits, None)
+}
+
+/// As [`step`], applying optional directional steering at each block.
+///
+/// # Errors
+/// As [`step`].
+pub fn step_with_steering(
+    m: &Model,
+    pool: &Pool,
+    st: &mut State,
+    token: u32,
+    want_logits: bool,
+    steering: Option<&SteeringConfig>,
+) -> Result<Option<Vec<f32>>> {
+    let streams = trunk(m, pool, st, token, None, steering)?;
     if !want_logits {
         return Ok(None);
     }
@@ -192,7 +253,7 @@ pub fn layer_sums(m: &Model, pool: &Pool, tokens: &[u32]) -> Result<Vec<f64>> {
     let mut st = State::new(m.config());
     let mut sums = vec![0f64; m.config().n_layer];
     for &t in tokens {
-        trunk(m, pool, &mut st, t, Some(&mut sums))?;
+        trunk(m, pool, &mut st, t, Some(&mut sums), None)?;
     }
     Ok(sums)
 }

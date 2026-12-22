@@ -846,3 +846,70 @@ fn metal_mtp_speculative_matches_greedy_and_checkpoints() {
     // SAFETY: `--test-threads=1`.
     unsafe { std::env::remove_var("PLANK_NEMO_MTP_K") };
 }
+
+/// CPU and Metal agree on directional steering (both `attn_scale` and
+/// `ffn_scale`), and steering changes the logits compared to an unsteered run.
+#[test]
+fn steering_cpu_and_metal_agree() {
+    use qwen4_engine::qwen4::steering::SteeringConfig;
+
+    let Some(ctx) = ctx() else { return };
+    let toy = Toy::new("steering");
+    let cfg = toy.model.config();
+    let (nl, ne) = (cfg.n_layer, cfg.n_embd);
+
+    let mut dirs = vec![0.0f32; nl * ne];
+    for il in 0..nl {
+        let mut norm2 = 0.0f32;
+        for d in 0..ne {
+            #[expect(clippy::cast_precision_loss, reason = "small toy test indices")]
+            let v = (((il * 31 + d * 17) % 97) as f32 - 48.0) / 48.0;
+            dirs[il * ne + d] = v;
+            norm2 += v * v;
+        }
+        let inv = 1.0 / norm2.sqrt();
+        for d in 0..ne {
+            dirs[il * ne + d] *= inv;
+        }
+    }
+    let bytes: Vec<u8> = dirs.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let sc = SteeringConfig::from_bytes(&bytes, nl, ne, 0.25, 1.0).unwrap();
+
+    let toks = tokens(12, 71);
+    let mut base_cpu = toy.cpu();
+    let base_logits = base_cpu.forward(&toks, true).unwrap().unwrap();
+
+    let mut cpu = toy.cpu().with_steering(Some(sc.clone()));
+    let cpu_logits = cpu.forward(&toks, true).unwrap().unwrap();
+
+    let mut metal = toy.metal(&ctx, 64);
+    metal.set_steering(Some(&sc)).unwrap();
+    let metal_logits = metal.forward(&toks, true).unwrap().unwrap();
+
+    let diff_base = base_logits
+        .iter()
+        .zip(&cpu_logits)
+        .fold(0.0f32, |a, (x, y)| a.max((x - y).abs()));
+    assert!(
+        diff_base > 1e-3,
+        "steering must change logits (max diff {diff_base})"
+    );
+
+    let scale = cpu_logits.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let err = cpu_logits
+        .iter()
+        .zip(&metal_logits)
+        .fold(0.0f32, |a, (g, w)| a.max((g - w).abs()));
+    gpu_gate(&ctx, err <= 2e-3 * scale, || {
+        format!("steering cpu vs metal max err {err:.3e} / {scale:.3e}")
+    });
+    assert_eq!(cpu.steering_variant(), metal.steering_variant());
+    assert!(!metal.steering_variant().is_empty());
+
+    // Live ffn_scale update works on both backends.
+    cpu.set_steering_ffn(0.5).unwrap();
+    metal.set_steering_ffn(0.5).unwrap();
+    assert_eq!(cpu.steering_ffn(), Some(0.5));
+    assert_eq!(metal.steering_ffn(), Some(0.5));
+    assert_eq!(cpu.steering_variant(), metal.steering_variant());
+}

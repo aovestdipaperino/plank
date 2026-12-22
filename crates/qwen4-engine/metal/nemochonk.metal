@@ -1930,3 +1930,53 @@ kernel void kernel_nemo_embd_to_streams_q8_0(
         for (uint s = 0u; s < S; s++) out[s] = v;
     }
 }
+
+/* --- Directional steering over hyper-connection streams ------------------ */
+
+struct nemo_steer_streams_args {
+    uint32_t n_embd;
+    uint32_t n_stream;
+    uint32_t n_tokens;
+    uint32_t layer;
+    uint32_t n_threads;
+    float    scale;
+};
+
+/* Projects each hyper-connection stream `s` of `streams[tok][d][s]` in-place
+ * against `directions[layer][0..n_embd]`: `x -= scale * dot(x, dir) * dir`.
+ * One threadgroup per `(stream, token)` pair. */
+[[host_name("kernel_nemo_steer_streams")]]
+kernel void kernel_nemo_steer_streams(
+        constant nemo_steer_streams_args &args,
+        device float       *streams,
+        device const float *directions,
+        threadgroup float  *scratch [[threadgroup(0)]],
+        uint2  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const uint s   = tgpig.x;
+    const uint tok = tgpig.y;
+    const uint E   = args.n_embd;
+    const uint S   = args.n_stream;
+    if (s >= S || tok >= args.n_tokens || E == 0u) return;
+
+    device float *st = streams + (uint64_t)tok * E * S;
+    device const float *dir = directions + (uint64_t)args.layer * E;
+    const uint nth = args.n_threads;
+
+    float sum = 0.0f;
+    for (uint d = tid; d < E; d += nth) {
+        sum += st[(uint64_t)d * S + s] * dir[d];
+    }
+    scratch[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint step = nth >> 1; step > 0u; step >>= 1) {
+        if (tid < step) scratch[tid] += scratch[tid + step];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float coeff = args.scale * scratch[0];
+    for (uint d = tid; d < E; d += nth) {
+        st[(uint64_t)d * S + s] -= coeff * dir[d];
+    }
+}

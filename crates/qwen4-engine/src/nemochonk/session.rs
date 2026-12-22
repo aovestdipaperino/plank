@@ -49,6 +49,7 @@ use crate::error::{Error, Result};
 use crate::qwen4::payload::{self, Shape};
 use crate::qwen4::pool::Pool;
 use crate::qwen4::session::{Stepper, argmax};
+use crate::qwen4::steering::SteeringConfig;
 
 /// `"NCKB"` read as a little-endian u32: the body's own magic.
 pub const BODY_MAGIC: u32 = 0x424B_434E;
@@ -76,6 +77,7 @@ pub struct NemoCpuStepper {
     pool: Arc<Pool>,
     cap: usize,
     st: State,
+    steering: Option<SteeringConfig>,
 }
 
 /// `v` as a header word; a value past u32 (none is) saturates, which a
@@ -97,7 +99,15 @@ impl NemoCpuStepper {
             pool,
             cap,
             st,
+            steering: None,
         }
+    }
+
+    /// Attaches optional directional steering to this CPU stepper.
+    #[must_use]
+    pub fn with_steering(mut self, steering: Option<SteeringConfig>) -> Self {
+        self.steering = steering;
+        self
     }
 
     /// The session state, for diagnostics.
@@ -300,12 +310,13 @@ impl Stepper for NemoCpuStepper {
         let mut logits = None;
         for (i, &t) in toks.iter().enumerate() {
             let last = i + 1 == toks.len();
-            logits = forward::step(
+            logits = forward::step_with_steering(
                 &self.model,
                 &self.pool,
                 &mut self.st,
                 t,
                 last && want_logits,
+                self.steering.as_ref(),
             )?;
         }
         Ok(logits)
@@ -394,6 +405,32 @@ impl Stepper for NemoCpuStepper {
     /// See [`payload_shape`].
     fn payload_shape(&self) -> Shape {
         payload_shape(self.cfg())
+    }
+
+    fn steering_variant(&self) -> String {
+        self.steering
+            .as_ref()
+            .map_or_else(String::new, SteeringConfig::variant)
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.steering.as_ref().map(SteeringConfig::ffn_scale)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        let Some(sc) = &mut self.steering else {
+            return Err(Error::Format(
+                "nemochonk: no steering vector loaded to set ffn scale".into(),
+            ));
+        };
+        sc.set_ffn_scale(scale)
+    }
+
+    fn set_steering_direction(&mut self, dirs: Arc<[f32]>, digest: String, ffn: f32) -> Result<()> {
+        let cfg = self.cfg();
+        let sc = SteeringConfig::from_dirs(dirs, cfg.n_layer, cfg.n_embd, digest, 0.0, ffn)?;
+        self.steering = Some(sc);
+        Ok(())
     }
 }
 

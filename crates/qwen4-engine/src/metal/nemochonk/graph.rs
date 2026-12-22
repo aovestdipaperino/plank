@@ -40,7 +40,7 @@ use super::indexer;
 use super::moe;
 use super::norm::{self, RmsShape, Rows};
 use super::weights::{self, AttnRes, FfnRes, GdnRes, MixerRes, MtpRes, NemoWeights, QkvRes};
-use crate::metal::qwen4::args::ArgmaxArgs;
+use crate::metal::qwen4::args::{ArgmaxArgs, DirectionalSteeringProjectArgs};
 use crate::metal::qwen4::dense::{gemv, gemv_rows, q8_pair};
 use crate::metal::{Args, Batch, Buffer, Context, Grid, View, pod};
 use crate::nemochonk::config::{Config, Ffn, Mixer};
@@ -48,6 +48,7 @@ use crate::nemochonk::model::Model;
 use crate::nemochonk::session::ckpt_bytes;
 use crate::qwen4::model::WType;
 use crate::qwen4::session::SessionConfig;
+use crate::qwen4::steering::SteeringConfig;
 use crate::{Error, Result};
 
 /// Tokens per forward call unless the caller picks another chunk.
@@ -134,6 +135,23 @@ struct EmbdArgs {
 }
 const _: () = assert!(size_of::<EmbdArgs>() == 24);
 pod!(EmbdArgs);
+
+/// `nemo_steer_streams_args` (`metal/nemochonk.metal`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct SteerStreamsArgs {
+    n_embd: u32,
+    n_stream: u32,
+    n_tokens: u32,
+    layer: u32,
+    n_threads: u32,
+    scale: f32,
+}
+const _: () = assert!(size_of::<SteerStreamsArgs>() == 24);
+pod!(SteerStreamsArgs);
+
+const STEER_ROWS_KERNEL: &str = "kernel_dsv4_directional_steering_project_f32";
+const STEER_STREAMS_KERNEL: &str = "kernel_nemo_steer_streams";
 
 /// Host-side checkpoint of the MTP state (`NemoMetalCkpt`).
 #[derive(Debug, Clone)]
@@ -527,6 +545,7 @@ pub struct NemoGraph {
     gdn_conv: Vec<Option<Buffer>>,
     s: Scratch,
     mtp: Option<MtpGraphState>,
+    steering: Option<(SteeringConfig, Buffer)>,
     pos: usize,
     cap: usize,
     chunk: usize,
@@ -631,6 +650,7 @@ impl NemoGraph {
             gdn_conv,
             s,
             mtp,
+            steering: None,
             pos: 0,
             cap,
             chunk,
@@ -771,6 +791,66 @@ impl NemoGraph {
         }
     }
 
+    /// Active directional steering configuration, if any.
+    #[must_use]
+    pub fn steering(&self) -> Option<&SteeringConfig> {
+        self.steering.as_ref().map(|(sc, _)| sc)
+    }
+
+    /// Installs or clears directional steering on this graph.
+    ///
+    /// # Errors
+    /// If the steering matrix shape does not match `(n_layer, n_embd)` or
+    /// buffer allocation fails.
+    pub fn set_steering(&mut self, steering: Option<&SteeringConfig>) -> Result<()> {
+        let Some(sc) = steering else {
+            self.steering = None;
+            return Ok(());
+        };
+        let want = self.cfg.n_layer * self.cfg.n_embd;
+        if sc.dirs().len() != want {
+            return Err(Error::Format(format!(
+                "nemo steering: expected {want} floats ({} x {}), got {}",
+                self.cfg.n_layer,
+                self.cfg.n_embd,
+                sc.dirs().len()
+            )));
+        }
+        let buf = self.ctx.buffer(want * 4)?;
+        buf.write_f32(0, sc.dirs());
+        self.steering = Some((sc.clone(), buf));
+        Ok(())
+    }
+
+    /// Updates the live FFN steering scale without touching KV state.
+    ///
+    /// # Errors
+    /// If no steering vector is loaded or `scale` is out of range.
+    pub fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        let Some((sc, _)) = &mut self.steering else {
+            return Err(Error::Format(
+                "nemochonk: no steering vector loaded to set ffn scale".into(),
+            ));
+        };
+        sc.set_ffn_scale(scale)
+    }
+
+    /// Replaces the steering direction matrix and FFN scale live without
+    /// touching KV state.
+    ///
+    /// # Errors
+    /// If `dirs` shape or `ffn` is invalid, or buffer allocation fails.
+    pub fn set_steering_direction(
+        &mut self,
+        dirs: Arc<[f32]>,
+        digest: String,
+        ffn: f32,
+    ) -> Result<()> {
+        let sc =
+            SteeringConfig::from_dirs(dirs, self.cfg.n_layer, self.cfg.n_embd, digest, 0.0, ffn)?;
+        self.set_steering(Some(&sc))
+    }
+
     /// Zero-copy slice of the full `n_vocab` logits for verify `slot`
     /// (`0..verify_slots`) from an uncommitted [`Self::spec_verify`] or
     /// [`Self::forward_verify`].
@@ -809,6 +889,56 @@ impl NemoGraph {
             ));
         }
         self.run(toks, Out::None, Some(sums))
+    }
+
+    /// Runs `toks` (`1..=chunk()`) through every block and returns the last
+    /// token's mean across hyper-connection streams after each layer, shaped
+    /// `[n_layer, n_embd]` (for offline ablation / steering vector extraction).
+    ///
+    /// # Errors
+    /// As [`Self::forward`].
+    pub fn forward_layer_residuals(&mut self, toks: &[u32]) -> Result<Vec<f32>> {
+        let t = toks.len();
+        if t == 0 || t > self.chunk {
+            return Err(Error::Format(format!(
+                "nemo graph: {t} tokens per call (1..={})",
+                self.chunk
+            )));
+        }
+        if self.pos + t > self.cap {
+            return Err(Error::Format(format!(
+                "nemochonk metal: {} tokens past the {} the graph holds",
+                self.pos + t,
+                self.cap
+            )));
+        }
+        let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
+        self.stage_run_embeddings(toks, false)?;
+        let pos0 = self.pos;
+        let ctx = Arc::clone(&self.ctx);
+        let mut out = vec![0f32; self.cfg.n_layer * e];
+        #[expect(clippy::cast_precision_loss, reason = "n_stream is small (3)")]
+        let inv_ns = 1.0f32 / ns as f32;
+        let last_off = (t - 1) * e * ns;
+        for il in 0..self.cfg.n_layer {
+            let mut batch = ctx.batch()?;
+            if let Err(err) = self.encode_block(&mut batch, il, pos0, t, None) {
+                batch.finish().ok();
+                return Err(err);
+            }
+            batch.finish()?;
+            let slice = self.s.streams.as_f32_slice(last_off, e * ns);
+            let dst = &mut out[il * e..(il + 1) * e];
+            for (d, out_d) in dst.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                for s in 0..ns {
+                    sum += slice[d * ns + s];
+                }
+                *out_d = sum * inv_ns;
+            }
+        }
+        self.pos += t;
+        Ok(out)
     }
 
     fn stage_run_embeddings(&self, toks: &[u32], run_mtp: bool) -> Result<usize> {
@@ -1396,6 +1526,11 @@ impl NemoGraph {
             MixerRes::Gdn(gw) => self.encode_gdn(batch, il, gw, cur, upd, t, n_snaps)?,
             MixerRes::Attn(aw) => self.encode_attn(batch, il, aw, cur, upd, pos0, t)?,
         }
+        if let Some((sc, dirs)) = &self.steering
+            && sc.attn_scale() != 0.0
+        {
+            self.encode_steer_rows(batch, upd, dirs.all(), il, t, sc.attn_scale())?;
+        }
         if let (Some(rd), Some(wr)) = (&lw.ffn_read, &lw.ffn_write) {
             hc_write_read(
                 batch,
@@ -1429,7 +1564,90 @@ impl NemoGraph {
                 upd,
             )?;
         }
+        if let Some((sc, dirs)) = &self.steering
+            && sc.ffn_scale() != 0.0
+        {
+            self.encode_steer_streams(batch, streams, dirs.all(), il, t, sc.ffn_scale())?;
+        }
         Ok(())
+    }
+
+    fn encode_steer_rows(
+        &self,
+        batch: &mut Batch<'_>,
+        x: View<'_>,
+        dirs: View<'_>,
+        il: usize,
+        rows: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let width = self.cfg.n_embd;
+        let limit = batch
+            .context()
+            .max_threads(STEER_ROWS_KERNEL, &[])?
+            .min(256)
+            .min(width);
+        let mut nth = 256usize;
+        while nth > limit && nth > 1 {
+            nth >>= 1;
+        }
+        let args = DirectionalSteeringProjectArgs {
+            width: u32_of(width, "steering width")?,
+            rows: u32_of(rows, "steering rows")?,
+            layer: u32_of(il, "steering layer")?,
+            n_threads: u32_of(nth, "steering n_threads")?,
+            scale,
+        };
+        batch.dispatch(
+            STEER_ROWS_KERNEL,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, x)
+                .buf(2, dirs)
+                .tg_mem(nth * 4),
+            Grid::Groups([rows, 1, 1], [nth, 1, 1]),
+        )
+    }
+
+    fn encode_steer_streams(
+        &self,
+        batch: &mut Batch<'_>,
+        streams: View<'_>,
+        dirs: View<'_>,
+        il: usize,
+        t: usize,
+        scale: f32,
+    ) -> Result<()> {
+        let width = self.cfg.n_embd;
+        let ns = self.cfg.n_stream;
+        let limit = batch
+            .context()
+            .max_threads(STEER_STREAMS_KERNEL, &[])?
+            .min(256)
+            .min(width);
+        let mut nth = 256usize;
+        while nth > limit && nth > 1 {
+            nth >>= 1;
+        }
+        let args = SteerStreamsArgs {
+            n_embd: u32_of(width, "steering n_embd")?,
+            n_stream: u32_of(ns, "steering n_stream")?,
+            n_tokens: u32_of(t, "steering n_tokens")?,
+            layer: u32_of(il, "steering layer")?,
+            n_threads: u32_of(nth, "steering n_threads")?,
+            scale,
+        };
+        batch.dispatch(
+            STEER_STREAMS_KERNEL,
+            0,
+            &Args::new()
+                .val(0, &args)
+                .buf(1, streams)
+                .buf(2, dirs)
+                .tg_mem(nth * 4),
+            Grid::Groups([ns, t, 1], [nth, 1, 1]),
+        )
     }
 
     #[expect(clippy::too_many_arguments, reason = "one GDN block's views and snap")]

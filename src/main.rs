@@ -1821,13 +1821,38 @@ fn make_nemochonk_engine(
         0
     };
     let backend = cfg.backend;
-    let engine = plank::nemochonkengine::open_with_mtp(&model, mtp_path.as_deref(), ctx, backend)
-        .map_err(|e| e.to_string())?;
+    let steering =
+        cfg.engine
+            .dir_steering_file
+            .clone()
+            .map(|file| plank::nemochonkengine::SteeringInit {
+                file,
+                attn_scale: cfg.engine.dir_steering_attn,
+                ffn_scale: cfg.engine.dir_steering_ffn,
+                from_user: cfg.engine.dir_steering_from_user,
+            });
+    let engine = plank::nemochonkengine::open_with_options(
+        &model,
+        mtp_path.as_deref(),
+        ctx,
+        backend,
+        steering.as_ref(),
+    )
+    .map_err(|e| e.to_string())?;
     eprintln!(
         "plank: model ready: {} ({})",
         engine.model_name(),
         engine.device_name()
     );
+    if let (Some(name), Some(st)) = (cfg.engine.dir_steering.as_deref(), steering.as_ref())
+        && (st.attn_scale != 0.0 || st.ffn_scale != 0.0)
+    {
+        let from = if st.from_user { "user" } else { "all" };
+        eprintln!(
+            "plank: directional steering: {name} (ffn {}, attn {}, from {from})",
+            st.ffn_scale, st.attn_scale
+        );
+    }
     if ctx == 0 {
         #[allow(clippy::cast_precision_loss)]
         let kv_gb = engine.kv_bytes_at_ctx() as f64 / f64::from(1u32 << 30);
@@ -1838,9 +1863,15 @@ fn make_nemochonk_engine(
     }
     let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
         plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
-        plank::nemochonkengine::open_with_mtp(&model, mtp_path.as_deref(), ctx, backend)
-            .map(|e| Box::new(e) as Box<dyn Engine>)
-            .map_err(|e| e.to_string())
+        plank::nemochonkengine::open_with_options(
+            &model,
+            mtp_path.as_deref(),
+            ctx,
+            backend,
+            steering.as_ref(),
+        )
+        .map(|e| Box::new(e) as Box<dyn Engine>)
+        .map_err(|e| e.to_string())
     });
     Ok((Box::new(engine), Some(reopen)))
 }

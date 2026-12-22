@@ -29,6 +29,7 @@ use crate::nemochonk::session::{
 use crate::quant::f16;
 use crate::qwen4::payload::Shape;
 use crate::qwen4::session::Stepper;
+use crate::qwen4::steering::SteeringConfig;
 use crate::{Error, Result};
 
 /// A validated snapshot body, not yet installed: the CPU's [`State`], with
@@ -119,6 +120,14 @@ impl NemoMetalStepper {
     /// Mutable access to the graph, for diagnostics ([`NemoGraph::forward_sums`]).
     pub const fn graph_mut(&mut self) -> &mut NemoGraph {
         &mut self.graph
+    }
+
+    /// Installs or clears directional steering on this Metal stepper.
+    ///
+    /// # Errors
+    /// As [`NemoGraph::set_steering`].
+    pub fn set_steering(&mut self, steering: Option<&SteeringConfig>) -> Result<()> {
+        self.graph.set_steering(steering)
     }
 
     /// The GPU state at `len()` as the CPU's [`State`] (K/V widened to f32).
@@ -358,5 +367,23 @@ impl Stepper for NemoMetalStepper {
 
     fn payload_shape(&self) -> Shape {
         payload_shape(self.graph.config())
+    }
+
+    fn steering_variant(&self) -> String {
+        self.graph
+            .steering()
+            .map_or_else(String::new, SteeringConfig::variant)
+    }
+
+    fn steering_ffn(&self) -> Option<f32> {
+        self.graph.steering().map(SteeringConfig::ffn_scale)
+    }
+
+    fn set_steering_ffn(&mut self, scale: f32) -> Result<()> {
+        self.graph.set_steering_ffn(scale)
+    }
+
+    fn set_steering_direction(&mut self, dirs: Arc<[f32]>, digest: String, ffn: f32) -> Result<()> {
+        self.graph.set_steering_direction(dirs, digest, ffn)
     }
 }
