@@ -401,6 +401,10 @@ pub enum WorkerMode {
     MainTurn,
     QuietPass {
         idle_status: String,
+        /// Whether submitting a plain prompt interrupts this pass (true for a
+        /// standalone suggestion; false when memory extraction is running so
+        /// prompting more queues behind it instead of interrupting memory).
+        interrupt_on_prompt: bool,
     },
 }
 
@@ -504,9 +508,15 @@ mod btw_gate_tests {
 
 impl TurnShared {
     /// Marks the worker as running a quiet background pass with `idle_status`.
-    pub fn enter_quiet_pass(&self, idle_status: String) {
+    /// `interrupt_on_prompt` is true for a standalone suggestion pass and
+    /// false when memory extraction is running, so prompting more queues
+    /// behind memory rather than interrupting it.
+    pub fn enter_quiet_pass(&self, idle_status: String, interrupt_on_prompt: bool) {
         if let Ok(mut g) = self.mode.lock() {
-            *g = WorkerMode::QuietPass { idle_status };
+            *g = WorkerMode::QuietPass {
+                idle_status,
+                interrupt_on_prompt,
+            };
         }
     }
 
@@ -525,12 +535,27 @@ impl TurnShared {
             .is_ok_and(|g| matches!(*g, WorkerMode::QuietPass { .. }))
     }
 
+    /// True when submitting a plain prompt should interrupt the running quiet
+    /// pass (true for a standalone suggestion, false during memory extraction).
+    #[must_use]
+    pub fn interrupts_on_prompt(&self) -> bool {
+        self.mode.lock().is_ok_and(|g| {
+            matches!(
+                *g,
+                WorkerMode::QuietPass {
+                    interrupt_on_prompt: true,
+                    ..
+                }
+            )
+        })
+    }
+
     /// The idle footer string if a quiet background pass is running.
     #[must_use]
     pub fn quiet_idle_status(&self) -> Option<String> {
         self.mode.lock().ok().and_then(|g| match &*g {
             WorkerMode::MainTurn => None,
-            WorkerMode::QuietPass { idle_status } => Some(idle_status.clone()),
+            WorkerMode::QuietPass { idle_status, .. } => Some(idle_status.clone()),
         })
     }
 
@@ -996,5 +1021,27 @@ mod tests {
         assert!(!shared.has_queued());
         shared.push_queued("go".into());
         assert!(shared.has_queued());
+    }
+
+    #[test]
+    fn quiet_pass_interrupt_on_prompt_distinguishes_suggestion_from_memory() {
+        let shared = TurnShared::default();
+        assert!(!shared.is_quiet_pass());
+        assert!(!shared.interrupts_on_prompt());
+
+        // Standalone suggestion pass: a prompt interrupts it.
+        shared.enter_quiet_pass("idle".into(), true);
+        assert!(shared.is_quiet_pass());
+        assert!(shared.interrupts_on_prompt());
+
+        // Memory pass (alone or paired): a prompt queues behind it instead of
+        // interrupting memory.
+        shared.enter_quiet_pass("idle".into(), false);
+        assert!(shared.is_quiet_pass());
+        assert!(!shared.interrupts_on_prompt());
+
+        shared.leave_quiet_pass();
+        assert!(!shared.is_quiet_pass());
+        assert!(!shared.interrupts_on_prompt());
     }
 }

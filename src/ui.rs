@@ -16599,6 +16599,7 @@ impl Agent<'_> {
                                     arcade: &mut arcade,
                                     sub: &mut sub_pane,
                                 },
+                                true,
                                 |agent, _tx| {
                                     // Deliberately no `sub_sink` installed,
                                     // unlike the memory pass: a suggestion is
@@ -16618,6 +16619,16 @@ impl Agent<'_> {
                             &mut arcade,
                             &mut sub_pane,
                         )?,
+                        crate::suggest::IdleWork::SuggestionAndMemory => self
+                            .tui_suggestion_and_memory_pass(
+                                terminal,
+                                &mut log,
+                                &mut view,
+                                &mut input,
+                                &mut btw_panel,
+                                &mut arcade,
+                                &mut sub_pane,
+                            )?,
                     };
                     if idle_quit {
                         // Ctrl-D during the pass leaves through exactly the
@@ -18153,6 +18164,7 @@ impl Agent<'_> {
                 arcade,
                 sub,
             },
+            false,
             |agent, tx| {
                 // The memory pass publishes its footer status through
                 // `sub_sink`, which still points at the last turn's dead
@@ -18165,6 +18177,46 @@ impl Agent<'_> {
                 }
                 // Ctrl+B stopped it: the job is back on the queue, and must
                 // not restart at the very next idle moment.
+                if crate::memview::take_hold() {
+                    agent.extract_state.pause();
+                }
+            },
+        )
+    }
+
+    /// Runs a pending prompt suggestion and the oldest queued memory job
+    /// together in a single batched generation through [`Self::tui_quiet_pass`].
+    /// Both share the live conversation prefix and decode concurrently, so
+    /// the memory pass completes alongside the suggestion rather than
+    /// starting afterwards and getting interrupted when the user continues.
+    #[allow(clippy::too_many_arguments)]
+    fn tui_suggestion_and_memory_pass(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        log: &mut OutputLog,
+        view: &mut tui::OutputView,
+        input: &mut TuiInput,
+        btw: &mut BtwPanel,
+        arcade: &mut crate::arcade::Arcade,
+        sub: &mut tui::SubPane,
+    ) -> Result<bool, String> {
+        self.tui_quiet_pass(
+            terminal,
+            &mut TuiHandles {
+                log,
+                view,
+                input,
+                btw,
+                arcade,
+                sub,
+            },
+            false,
+            |agent, tx| {
+                agent.sub_sink = SubSinkTarget::Events(tx.clone());
+                agent.run_suggestion_and_memory();
+                if let Some(notice) = agent.pending_memory_notice.take() {
+                    let _ = tx.send(UiEvent::Dim(notice));
+                }
                 if crate::memview::take_hold() {
                     agent.extract_state.pause();
                 }
@@ -18188,6 +18240,7 @@ impl Agent<'_> {
         &mut self,
         terminal: &mut ratatui::DefaultTerminal,
         h: &mut TuiHandles<'_>,
+        interrupt_on_prompt: bool,
         body: impl FnOnce(&mut Self, &Sender<UiEvent>) + Send,
     ) -> Result<bool, String> {
         // A quiet pass is not a turn: a typed prompt interrupts it and runs at
@@ -18209,7 +18262,7 @@ impl Agent<'_> {
             .as_deref()
             .map_or(&local_shared, |r| r.shared.as_ref());
         let cols = terminal.size().map_or(80, |s| usize::from(s.width));
-        shared.enter_quiet_pass(self.idle_status_text(cols));
+        shared.enter_quiet_pass(self.idle_status_text(cols), interrupt_on_prompt);
         let live = LiveCommands::capture(self);
         self.publish_exit_snapshot();
         // Served, never `None`: a lend made during the pass is then answered
@@ -19768,7 +19821,11 @@ impl Agent<'_> {
         }
         // Ctrl+B on a running pass holds the queue until the next turn.
         let memory = self.memory_jobs_pending() && !self.extract_state.is_paused();
-        crate::suggest::idle_work(self.suggestion_pending, memory)
+        crate::suggest::idle_work(
+            self.suggestion_pending,
+            memory,
+            self.engine.supports_batch_fanout(),
+        )
     }
 
     /// Runs the oldest queued job: one sidechain generation against the live
@@ -19888,9 +19945,15 @@ impl Agent<'_> {
             self.memory_pass_interrupted(job, started.elapsed());
             return false;
         }
+        self.apply_memory_reply(usable, report.as_deref(), started.elapsed());
+        true
+    }
+
+    /// Parses and applies the verdict array from a completed memory pass,
+    /// updating `pending_memory_notice` and closing `memview`.
+    fn apply_memory_reply(&mut self, usable: bool, reply: Option<&str>, elapsed: Duration) {
         let verdicts = if usable {
-            report
-                .as_deref()
+            reply
                 .and_then(crate::memextract::extract_verdict_array)
                 .and_then(|json| {
                     crate::memory::parse_verdicts(
@@ -19915,7 +19978,7 @@ impl Agent<'_> {
             // Reported on every successful pass, changes or not: the
             // mark in the footer said notes were being taken, and this
             // is the one line that says the taking is over.
-            self.report_memory_changes(&notes, started.elapsed());
+            self.report_memory_changes(&notes, elapsed);
             crate::memview::finish(
                 self.pending_memory_notice
                     .clone()
@@ -19925,7 +19988,211 @@ impl Agent<'_> {
             crate::memview::finish("the reply held no usable verdicts; nothing was written");
             self.note_unusable_memory_reply();
         }
-        true
+    }
+
+    /// Runs a pending prompt suggestion and the oldest queued memory job
+    /// together in a single batched generation over the shared live transcript
+    /// prefix. Returns `(suggestion_stored, memory_completed)`.
+    ///
+    /// Falls back cleanly to the serial path when either half is ineligible
+    /// (cold KV, oversized memory span, no job) or when the engine declines
+    /// batching (for example, RAM budget exceeded).
+    fn run_suggestion_and_memory(&mut self) -> (bool, bool) {
+        if self.in_sidechain() || self.gpu_yield.is_pending() {
+            return (false, false);
+        }
+        self.suggestion_pending = false;
+        let base = render_transcript(&recovery_session(&self.session), &self.system);
+        let cold_kv = self
+            .engine
+            .kv_reuse_probe(&base, self.think)
+            .is_some_and(crate::engine::KvReuse::rebuilds_from_zero);
+        if !self.suggestion_allowed() || cold_kv {
+            return (false, self.process_memory_job());
+        }
+        let Some(job) = self.memory_jobs.pop_front() else {
+            return (self.run_suggestion_silent(), false);
+        };
+        let live_unchanged = self.session.transcript.len() == job.depth
+            && crate::memextract::transcript_tail_hash(&self.session.transcript) == job.tail_hash;
+        let task_text: String = if live_unchanged {
+            job.live_task.as_deref().unwrap_or(&job.task).to_owned()
+        } else {
+            job.task.clone()
+        };
+        let need = self
+            .engine
+            .count_tokens(&task_text)
+            .saturating_add(crate::memextract::REPLY_RESERVE_TOKENS);
+        let ctx = self.engine.ctx_size();
+        if self.last_ctx_used.saturating_add(need) > ctx {
+            if self.extract_state.note_oversized_span() {
+                self.pending_memory_notice = Some(format!(
+                    "memory: the extraction pass skipped a span that would not fit \
+                     the context ({} of {ctx} tokens in use, {need} more needed)",
+                    self.last_ctx_used
+                ));
+            }
+            return (self.run_suggestion_silent(), false);
+        }
+
+        let mut sugg_session = recovery_session(&self.session).into_owned();
+        sugg_session.push(Message::user(crate::suggest::prompt()));
+        let sugg_prompt = render_transcript(&sugg_session, &self.system);
+
+        let mut mem_session = recovery_session(&self.session).into_owned();
+        mem_session.push(Message::user(task_text.clone()));
+        let mem_prompt = render_transcript(&mem_session, &self.system);
+
+        self.run_parallel_idle_batch(job, &task_text, &sugg_prompt, &mem_prompt)
+    }
+
+    /// Executes the two-slot batched pass for prompt suggestion (slot 0,
+    /// capped at `suggestions.max_tokens`) and memory extraction (slot 1,
+    /// streamed into `memview` and reported in the footer), then folds both
+    /// outcomes back into the agent.
+    fn run_parallel_idle_batch(
+        &mut self,
+        job: crate::memextract::MemoryJob,
+        task_text: &str,
+        sugg_prompt: &str,
+        mem_prompt: &str,
+    ) -> (bool, bool) {
+        let depth = self.session.transcript.len();
+        let started = Instant::now();
+        let sugg_cap =
+            i32::try_from(crate::settings::active().suggestions.max_tokens).unwrap_or(160);
+        let opts = self.pass_opts();
+        let prompts = [sugg_prompt, mem_prompt];
+        let slot_opts = [
+            crate::engine::BatchSlotOpts {
+                max_tokens: Some(sugg_cap),
+                think_mode: Some(crate::engine::ThinkMode::Off),
+            },
+            crate::engine::BatchSlotOpts::default(),
+        ];
+
+        self.extract_state.begin_pass();
+        crate::memview::begin(task_text);
+        let mut mem_stream =
+            StreamRenderer::with_syntax(crate::memview::ViewSink, self.tool_syntax());
+        mem_stream.set_show_thinking(true);
+        if self.think != crate::engine::ThinkMode::Off && !self.engine.wants_structured() {
+            mem_stream.begin_in_think();
+        }
+        let status_ctx = self.pass_status_ctx();
+        let mut live = status_ctx.as_ref().map(|sc| {
+            let mut l = LiveStatus::new(
+                self.engine.count_tokens(mem_prompt),
+                started,
+                self.engine.ctx_size(),
+                sc.power_percent,
+                sc.think,
+                self.engine.model_name(),
+                sc.running_jobs,
+            );
+            l.memory_pass = sc.memory_pass;
+            l
+        });
+
+        let mut mem_streamed = false;
+        let local_pass = self.engine.is_local().then(crate::status::LocalPass::begin);
+        let batch_res = self.engine.generate_batch_capped(
+            &prompts,
+            &slot_opts,
+            &opts,
+            &crate::interrupt::pending,
+            &mut |slot, ev| {
+                if slot == 1 {
+                    if let EngineEvent::Text(t) = &ev {
+                        mem_streamed = true;
+                        mem_stream.push(t);
+                    }
+                    if let (Some(live), Some(sc)) = (live.as_mut(), status_ctx.as_ref())
+                        && let Some(status) =
+                            live.on_event(&ev, mem_stream.in_think(), false, false)
+                    {
+                        let _ = sc.tx.send(UiEvent::Status(status));
+                    }
+                } else if let EngineEvent::Prefill(_) = &ev
+                    && let (Some(live), Some(sc)) = (live.as_mut(), status_ctx.as_ref())
+                    && let Some(status) = live.on_event(&ev, false, false, false)
+                {
+                    let _ = sc.tx.send(UiEvent::Status(status));
+                }
+            },
+        );
+        drop(local_pass);
+        self.extract_state.end_pass();
+
+        let Some(mut results) = batch_res else {
+            mem_stream.finish();
+            crate::memview::finish("batched pass unavailable; deferred");
+            self.memory_jobs.push_front(job);
+            return (self.run_suggestion_silent(), false);
+        };
+        if results.len() < 2 {
+            mem_stream.finish();
+            crate::memview::finish("failed: incomplete batch result");
+            self.requeue_memory_job(job, false);
+            return (false, false);
+        }
+        let mem_res = results.remove(1);
+        let sugg_res = results.remove(0);
+
+        let sugg_stored = match sugg_res {
+            Ok((reply, stats)) if !stats.interrupted => {
+                self.absorb_suggestion_reply(&reply, depth, false)
+            }
+            _ => false,
+        };
+        let mem_ran =
+            self.finish_parallel_memory_slot(job, mem_res, mem_stream, mem_streamed, started);
+        (sugg_stored, mem_ran)
+    }
+
+    /// Finalizes the memory slot of a parallel idle batch, closing `memview`,
+    /// applying verdicts on success, or requeuing on error/interrupt.
+    fn finish_parallel_memory_slot(
+        &mut self,
+        job: crate::memextract::MemoryJob,
+        mem_res: Result<(String, crate::engine::GenerationStats), crate::engine::EngineError>,
+        mut mem_stream: StreamRenderer<crate::memview::ViewSink>,
+        mem_streamed: bool,
+        started: Instant,
+    ) -> bool {
+        match mem_res {
+            Err(e) => {
+                mem_stream.finish();
+                crate::memview::finish(format!("failed: {e}"));
+                self.requeue_memory_job(job, false);
+                false
+            }
+            Ok((reply, stats)) => {
+                if !mem_streamed {
+                    mem_stream.push(&reply);
+                }
+                mem_stream.finish();
+                if stats.interrupted || crate::interrupt::pending() {
+                    self.memory_pass_interrupted(job, started.elapsed());
+                    false
+                } else {
+                    let finished = mem_stream.finished();
+                    let usable = finished.calls.is_empty() && finished.error.is_none();
+                    self.apply_memory_reply(usable, Some(&reply), started.elapsed());
+                    true
+                }
+            }
+        }
+    }
+
+    /// Runs [`Self::generate_suggestion_inner`] with `sub_sink` silenced so
+    /// nothing about the suggestion leaks to the front end.
+    fn run_suggestion_silent(&mut self) -> bool {
+        let sink = std::mem::replace(&mut self.sub_sink, SubSinkTarget::Null);
+        let done = self.generate_suggestion_inner();
+        self.sub_sink = sink;
+        done
     }
 
     /// Generates one suggestion as a sidechain and stores it.
@@ -20005,6 +20272,11 @@ impl Agent<'_> {
         let mut opts = self.pass_opts();
         opts.n_predict =
             i32::try_from(crate::settings::active().suggestions.max_tokens).unwrap_or(40);
+        // Close thinking up front via the per-pass `ThinkMode::Off` prefix
+        // (`closed_think_for` on native engines: appends `<think></think>`
+        // without invalidating the KV cache) so the model does not spend its
+        // entire suggestion budget reasoning before emitting the one-line hint.
+        opts.think_mode = crate::engine::ThinkMode::Off;
         let (done, result) = self.run_sidechain_quietly(|agent| {
             agent
                 .generate_quiet_with(&prompt, Instant::now(), &opts)
@@ -20018,22 +20290,23 @@ impl Agent<'_> {
         self.end_subagent_fork(fork_at, "suggest", &text, done);
 
         let reply = result.unwrap_or_default();
+        self.absorb_suggestion_reply(&reply, depth, false)
+    }
 
+    /// Validates, sanitizes, and stores a raw suggestion reply generated
+    /// against `depth`. Returns whether a suggestion was stored.
+    fn absorb_suggestion_reply(&mut self, reply: &str, depth: usize, thinking: bool) -> bool {
         if std::env::var_os("PLANK_SUGGEST_DEBUG").is_some() {
             eprintln!("[suggest] raw={reply:?}");
         }
 
         // The budget ran out while the model was still reasoning, so what
         // came back is a thought, not a suggestion.
-        if crate::suggest::reasoning_unfinished(
-            &reply,
-            self.think != crate::engine::ThinkMode::Off,
-            self.engine.emits_think_tags(),
-        ) {
+        if crate::suggest::reasoning_unfinished(reply, thinking, self.engine.emits_think_tags()) {
             return false;
         }
 
-        match crate::suggest::sanitize(&reply) {
+        match crate::suggest::sanitize(reply) {
             Some(text) => {
                 self.suggestion = Some(crate::suggest::Suggestion { text, depth });
                 true
@@ -24369,11 +24642,13 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_pending(&line);
                             shared.push_queued(line);
-                            // During a quiet background pass the queued line
-                            // is also the signal to stop it: the pass goes
-                            // back on the queue and this line runs next
-                            // (`tui_quiet_pass`).
-                            if shared.is_quiet_pass() {
+                            // During a standalone suggestion pass, a submitted
+                            // prompt cuts it short right away. During a memory
+                            // pass (alone or paired with a suggestion), the
+                            // prompt stays queued and runs as soon as memory
+                            // finishes (`tui_quiet_pass`), so prompting more
+                            // does not interrupt memory.
+                            if shared.interrupts_on_prompt() {
                                 raise_worker_interrupt(shared);
                             }
                             view.follow_bottom();
@@ -29909,6 +30184,292 @@ mod tests {
         let agent = test_agent(&dir, ScriptedEngine::default(), &cfg);
 
         assert_eq!(agent.idle_work(), crate::suggest::IdleWork::Nothing);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Mock batch-capable engine for parallel suggestion + memory pass tests.
+    #[derive(Debug)]
+    struct ParallelIdleEngine {
+        replies: Vec<Result<(String, GenerationStats), EngineError>>,
+        serial_reply: String,
+        decline: bool,
+        recorded_prompts: std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+        recorded_caps: std::sync::Arc<std::sync::Mutex<Vec<Vec<crate::engine::BatchSlotOpts>>>>,
+    }
+
+    impl Engine for ParallelIdleEngine {
+        fn ctx_size(&self) -> i32 {
+            100_000
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn supports_batch_fanout(&self) -> bool {
+            true
+        }
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(EngineEvent),
+        ) -> Result<GenerationStats, EngineError> {
+            on_event(EngineEvent::Text(self.serial_reply.clone()));
+            Ok(GenerationStats::default())
+        }
+        fn generate_batch_capped(
+            &mut self,
+            prompts: &[&str],
+            slot_opts: &[crate::engine::BatchSlotOpts],
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(usize, EngineEvent),
+        ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+            self.recorded_prompts
+                .lock()
+                .unwrap()
+                .push(prompts.iter().map(|p| (*p).to_string()).collect());
+            self.recorded_caps.lock().unwrap().push(slot_opts.to_vec());
+            if self.decline {
+                return None;
+            }
+            let replies = std::mem::take(&mut self.replies);
+            for (slot, res) in replies.iter().enumerate() {
+                if let Ok((text, _)) = res {
+                    on_event(slot, EngineEvent::Text(text.clone()));
+                }
+            }
+            Some(replies)
+        }
+    }
+
+    #[test]
+    fn both_pending_on_a_batch_engine_schedule_parallel_idle_work() {
+        let _s = enable_suggestions_for_test();
+        let dir = scratch_dir("sugg-mem-idle-work");
+        let cfg = test_cfg();
+        let engine = ParallelIdleEngine {
+            replies: Vec::new(),
+            serial_reply: String::new(),
+            decline: false,
+            recorded_prompts: std::sync::Arc::default(),
+            recorded_caps: std::sync::Arc::default(),
+        };
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.suggestion_pending = true;
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "extract".to_string(),
+            live_task: None,
+            depth: 1,
+            tail_hash: 0,
+            attempts: 0,
+            resume: None,
+        });
+
+        assert_eq!(
+            agent.idle_work(),
+            crate::suggest::IdleWork::SuggestionAndMemory
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parallel_suggestion_and_memory_runs_in_one_batched_call() {
+        let _s = enable_suggestions_for_test();
+        let dir = scratch_dir("sugg-mem-parallel");
+        let cfg = test_cfg();
+        let recorded_prompts = std::sync::Arc::default();
+        let recorded_caps = std::sync::Arc::default();
+        let engine = ParallelIdleEngine {
+            replies: vec![
+                Ok((
+                    "</think>run the tests".to_string(),
+                    GenerationStats::default(),
+                )),
+                Ok((
+                    r#"</think>[{"verdict":"ADD","scope":"project","type":"project","text":"tests use cargo test --lib"}]"#
+                        .to_string(),
+                    GenerationStats::default(),
+                )),
+            ],
+            serial_reply: String::new(),
+            decline: false,
+            recorded_prompts: std::sync::Arc::clone(&recorded_prompts),
+            recorded_caps: std::sync::Arc::clone(&recorded_caps),
+        };
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.tool_ctx.memory_log_path = Some(dir.join("memory-log.jsonl"));
+        agent.session.push(Message::user("we added a parser"));
+        agent.session.push(Message::assistant("done"));
+        let depth_before = agent.session.transcript.len();
+        let tail_hash = crate::memextract::transcript_tail_hash(&agent.session.transcript);
+        agent.suggestion_pending = true;
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "full fallback task".to_string(),
+            live_task: Some("compact live memory task".to_string()),
+            depth: depth_before,
+            tail_hash,
+            attempts: 0,
+            resume: None,
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        agent.sub_sink = SubSinkTarget::Events(tx);
+        let (sugg_ok, mem_ok) = agent.run_suggestion_and_memory();
+
+        assert!(sugg_ok, "suggestion stored");
+        assert!(mem_ok, "memory pass completed");
+        assert!(!agent.suggestion_pending, "pending flag consumed");
+        assert!(!agent.memory_jobs_pending(), "memory job consumed");
+        assert_eq!(agent.current_suggestion(), Some("run the tests"));
+        assert_eq!(
+            agent.session.transcript.len(),
+            depth_before,
+            "live transcript untouched"
+        );
+        assert!(
+            agent.pending_memory_notice.is_some(),
+            "memory completion notice queued"
+        );
+
+        // One batched call with two prompts sharing the conversation prefix,
+        // and slot 0 capped at suggestions.max_tokens while slot 1 is uncapped.
+        let calls = recorded_prompts.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), 2);
+        assert!(calls[0][0].contains("we added a parser"));
+        assert!(calls[0][0].contains(crate::suggest::PROMPT));
+        assert!(calls[0][1].contains("we added a parser"));
+        assert!(calls[0][1].contains("compact live memory task"));
+        let caps = recorded_caps.lock().unwrap();
+        assert_eq!(
+            caps[0],
+            vec![
+                crate::engine::BatchSlotOpts {
+                    max_tokens: Some(
+                        i32::try_from(crate::settings::active().suggestions.max_tokens).unwrap()
+                    ),
+                    think_mode: Some(ThinkMode::Off),
+                },
+                crate::engine::BatchSlotOpts::default(),
+            ]
+        );
+
+        // Memory was persisted to project MEMORY.md.
+        let mem_file = std::fs::read_to_string(dir.join(".plank/MEMORY.md")).unwrap();
+        assert!(
+            mem_file.contains("tests use cargo test --lib"),
+            "{mem_file}"
+        );
+
+        // memview got the memory reply, never the suggestion text.
+        let view = crate::memview::render();
+        assert!(view.contains("tests use cargo test --lib"), "{view}");
+        assert!(!view.contains("run the tests"), "{view}");
+
+        // Front-end channel received only Status events (with memory_pass set),
+        // never visible text.
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            !events.is_empty(),
+            "footer status events emitted for the memory pass"
+        );
+        assert!(
+            events
+                .iter()
+                .all(|ev| matches!(ev, UiEvent::Status(s) if s.memory_pass.is_some())),
+            "only memory_pass Status events reach the front end: {events:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parallel_pass_falls_back_to_serial_when_batch_is_declined() {
+        let _s = enable_suggestions_for_test();
+        let dir = scratch_dir("sugg-mem-decline");
+        let cfg = test_cfg();
+        let engine = ParallelIdleEngine {
+            replies: Vec::new(),
+            serial_reply: "</think>check the diff".to_string(),
+            decline: true,
+            recorded_prompts: std::sync::Arc::default(),
+            recorded_caps: std::sync::Arc::default(),
+        };
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("hi"));
+        agent.session.push(Message::assistant("hello"));
+        agent.suggestion_pending = true;
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "extract".to_string(),
+            live_task: None,
+            depth: 2,
+            tail_hash: 0,
+            attempts: 0,
+            resume: None,
+        });
+
+        let (sugg_ok, mem_ok) = agent.run_suggestion_and_memory();
+        assert!(sugg_ok, "suggestion fell back to serial and succeeded");
+        assert!(!mem_ok, "memory deferred for next idle slot");
+        assert_eq!(agent.current_suggestion(), Some("check the diff"));
+        assert_eq!(agent.memory_jobs.len(), 1);
+        assert_eq!(
+            agent.memory_jobs.front().unwrap().attempts,
+            0,
+            "declined batch does not count as an engine fault"
+        );
+        assert!(!crate::memview::is_running());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn parallel_pass_requeues_memory_on_interrupt() {
+        let _s = enable_suggestions_for_test();
+        let dir = scratch_dir("sugg-mem-interrupt");
+        let cfg = test_cfg();
+        let engine = ParallelIdleEngine {
+            replies: vec![
+                Ok((
+                    "</think>run cargo test".to_string(),
+                    GenerationStats::default(),
+                )),
+                Ok((
+                    String::new(),
+                    GenerationStats {
+                        interrupted: true,
+                        ..GenerationStats::default()
+                    },
+                )),
+            ],
+            serial_reply: String::new(),
+            decline: false,
+            recorded_prompts: std::sync::Arc::default(),
+            recorded_caps: std::sync::Arc::default(),
+        };
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("hi"));
+        agent.session.push(Message::assistant("hello"));
+        agent.suggestion_pending = true;
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "extract".to_string(),
+            live_task: None,
+            depth: 2,
+            tail_hash: 0,
+            attempts: 0,
+            resume: None,
+        });
+
+        let (sugg_ok, mem_ok) = agent.run_suggestion_and_memory();
+        assert!(sugg_ok, "completed suggestion slot is kept");
+        assert!(!mem_ok, "interrupted memory slot did not complete");
+        assert_eq!(agent.memory_jobs.len(), 1, "memory job requeued");
+        assert_eq!(
+            agent.memory_jobs.front().unwrap().attempts,
+            0,
+            "interrupt is uncounted"
+        );
+        assert!(!crate::memview::is_running());
         std::fs::remove_dir_all(&dir).ok();
     }
 

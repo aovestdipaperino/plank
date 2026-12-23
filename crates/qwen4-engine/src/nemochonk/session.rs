@@ -432,6 +432,23 @@ impl Stepper for NemoCpuStepper {
         self.steering = Some(sc);
         Ok(())
     }
+
+    fn fork(&self, cap: usize) -> Result<Self> {
+        let cap = cap.min(self.cfg().n_ctx);
+        if cap < self.st.pos {
+            return Err(Error::Format(format!(
+                "nemochonk: fork cap {cap} is below current length {}",
+                self.st.pos
+            )));
+        }
+        Ok(Self {
+            model: Arc::clone(&self.model),
+            pool: Arc::clone(&self.pool),
+            cap,
+            st: self.st.clone(),
+            steering: self.steering.clone(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -774,5 +791,104 @@ mod tests {
         assert!(q.restore(&nblob).is_err(), "NemoChonk into Qwen4");
         assert!(n.restore(&qblob).is_err(), "Qwen4 into NemoChonk");
         assert_eq!(n.tokens(), &tokens(6)[..]);
+    }
+
+    /// Two fan-out slots forked from a shared prefix diverge independently
+    /// and match fresh single-slot runs, leaving the parent session untouched.
+    #[test]
+    fn fork_slots_match_fresh_runs_and_keep_parent_untouched() {
+        let toy = TempToy::new("fork_cpu");
+        let prefix = tokens(5);
+        let suf_a = [7u32, 8];
+        let suf_b = [9u32, 10, 11];
+        let mut s = session(&toy, cfg(512, 8));
+        s.prefill(&prefix, &never).unwrap();
+        let before = (s.tokens().to_vec(), s.stepper().state().clone());
+
+        s.fork_slots(2, 16).unwrap();
+        let mut ta = s.prefill_slot(0, &suf_a).unwrap();
+        let mut tb = s.prefill_slot(1, &suf_b).unwrap();
+        let mut got_a = vec![ta];
+        let mut got_b = vec![tb];
+        for _ in 0..2 {
+            let next = s.step_batch(&[(0, ta), (1, tb)]).unwrap();
+            ta = next[0];
+            tb = next[1];
+            got_a.push(ta);
+            got_b.push(tb);
+        }
+        s.drop_slots();
+        assert_eq!(s.tokens(), before.0.as_slice());
+        assert_eq!(s.stepper().state(), &before.1);
+
+        // Fresh single-slot runs must produce the exact same greedy tokens.
+        for (suf, got) in [(&suf_a[..], &got_a), (&suf_b[..], &got_b)] {
+            let mut fresh = session(&toy, cfg(512, 8));
+            let mut full = prefix.clone();
+            full.extend_from_slice(suf);
+            let mut t = argmax(&fresh.prefill(&full, &never).unwrap().unwrap());
+            let mut want = vec![t];
+            for _ in 0..2 {
+                t = fresh.step_greedy(t).unwrap();
+                want.push(t);
+            }
+            assert_eq!(got, &want);
+        }
+    }
+
+    /// On macOS with `metal`, `NemoMetalStepper::fork` copies GPU KV/GDN state
+    /// into independent slot graphs and matches fresh Metal runs.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    fn metal_fork_slots_match_fresh_runs() {
+        use crate::metal::Context;
+        use crate::metal::nemochonk::stepper::NemoMetalStepper;
+
+        let Ok(ctx) = Context::new() else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!(
+            "nemochonk_session_fork_metal_{}.gguf",
+            std::process::id()
+        ));
+        toy::write_with(&path, &ToyDims::metal()).expect("write metal toy");
+        let toy = TempToy(path);
+        let model = Model::open(&toy.0).unwrap();
+        let prefix = tokens(5);
+        let suf_a = [7u32, 8];
+        let suf_b = [9u32, 10, 11];
+        let st = NemoMetalStepper::with_chunk(Arc::clone(&ctx), &model, 64, 16).unwrap();
+        let mut s = Session::new(st, cfg(512, 8)).unwrap();
+        s.prefill(&prefix, &never).unwrap();
+        let before_toks = s.tokens().to_vec();
+
+        s.fork_slots(2, 16).unwrap();
+        let mut ta = s.prefill_slot(0, &suf_a).unwrap();
+        let mut tb = s.prefill_slot(1, &suf_b).unwrap();
+        let mut got_a = vec![ta];
+        let mut got_b = vec![tb];
+        for _ in 0..2 {
+            let next = s.step_batch(&[(0, ta), (1, tb)]).unwrap();
+            ta = next[0];
+            tb = next[1];
+            got_a.push(ta);
+            got_b.push(tb);
+        }
+        s.drop_slots();
+        assert_eq!(s.tokens(), before_toks.as_slice());
+
+        for (suf, got) in [(&suf_a[..], &got_a), (&suf_b[..], &got_b)] {
+            let st_fresh = NemoMetalStepper::with_chunk(Arc::clone(&ctx), &model, 64, 16).unwrap();
+            let mut fresh = Session::new(st_fresh, cfg(512, 8)).unwrap();
+            let mut full = prefix.clone();
+            full.extend_from_slice(suf);
+            let mut t = argmax(&fresh.prefill(&full, &never).unwrap().unwrap());
+            let mut want = vec![t];
+            for _ in 0..2 {
+                t = fresh.step_greedy(t).unwrap();
+                want.push(t);
+            }
+            assert_eq!(got, &want);
+        }
     }
 }

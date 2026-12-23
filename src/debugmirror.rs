@@ -69,7 +69,7 @@ mod tdc {
     use std::net::TcpStream;
 
     /// The console's well-known control port.
-    pub const CONTROL_PORT: u16 = 7878;
+    pub const CONTROL_PORT: u16 = 8086;
 
     /// The handshake version the crate speaks.
     const PROTOCOL_VERSION: u32 = 1;
@@ -212,8 +212,11 @@ pub fn enabled() -> bool {
 /// first window is `subagent-1`) and resets whenever the session changes.
 static NEXT_ORDINAL: AtomicUsize = AtomicUsize::new(1);
 
+/// The well-known `tdk` control port plank dials in production.
+const DEFAULT_CONTROL_PORT: u16 = 8086;
+
 // Overridable only by tests, so they can point `reconcile` at a console
-// listening on an ephemeral port instead of the real 7878. Never touched by
+// listening on an ephemeral port instead of the real 8086. Never touched by
 // production code.
 // Zero under `cfg(test)`: nothing listens on port 0, so no test can dial out
 // to a console the developer has running for real work. Without this, any test
@@ -221,7 +224,7 @@ static NEXT_ORDINAL: AtomicUsize = AtomicUsize::new(1);
 // `run_subagent_loop`) would open junk windows in that live console on every
 // `cargo test` run. Tests that *want* a connection point this at their own
 // `fake_console` listener.
-static CONTROL_PORT: AtomicU16 = AtomicU16::new(if cfg!(test) { 0 } else { tdc::CONTROL_PORT });
+static CONTROL_PORT: AtomicU16 = AtomicU16::new(if cfg!(test) { 0 } else { DEFAULT_CONTROL_PORT });
 
 /// The thread that installed a stand-in console via
 /// [`test_support::use_console`]. The suite runs tests in parallel while this
@@ -471,7 +474,7 @@ fn console_port() -> Option<u16> {
         return None;
     }
     let port = CONTROL_PORT.load(Ordering::Relaxed);
-    let marker_applies = port == tdc::CONTROL_PORT;
+    let marker_applies = port == DEFAULT_CONTROL_PORT;
     (!marker_applies || tdc::is_console_running()).then_some(port)
 }
 

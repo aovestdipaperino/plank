@@ -387,23 +387,23 @@ fn parse_bool_default(s: &str, default: bool) -> bool {
 /// as Flint.
 fn start_match_any(
     tail: &[u8],
+    syntax: ToolSyntax,
     gemma: bool,
-    flint: bool,
     mistral: bool,
     complete: &mut bool,
     matched: &mut Dialect,
 ) -> bool {
     *complete = false;
-    if mistral {
+    if mistral && tail.len() <= MISTRAL_START.len() && MISTRAL_START[..tail.len()] == *tail {
+        *complete = tail == MISTRAL_START;
+        *matched = Dialect::Mistral;
+        return true;
+    }
+    if syntax == ToolSyntax::Mistral {
         // `[TOOL_CALLS]` is this dialect's only opener; the others are text.
-        if tail.len() <= MISTRAL_START.len() && MISTRAL_START[..tail.len()] == *tail {
-            *complete = tail == MISTRAL_START;
-            *matched = Dialect::Mistral;
-            return true;
-        }
         return false;
     }
-    if flint {
+    if matches!(syntax, ToolSyntax::Flint | ToolSyntax::Inkling) {
         if tail.len() <= FLINT_START.len() && FLINT_START[..tail.len()] == *tail {
             *complete = tail == FLINT_START;
             *matched = Dialect::Flint;
@@ -837,13 +837,10 @@ pub struct StreamRenderer<S> {
     /// does not follow stanza adoption: a Qwen stream that spells the
     /// Gemma opener is quoting it, and must stream it as text.
     gemma_opener: bool,
-    /// Whether `<tool_call>` opens a Flint stanza rather than a Qwen one:
-    /// true only when built for Flint. The two dialects spell the opener
-    /// identically, so this decides which one a stream adopts, and it never
-    /// changes after construction.
-    flint_opener: bool,
-    /// Whether `[TOOL_CALLS]` is the only stanza opener: true only when built
-    /// for Mistral, and never changed after construction.
+    /// Whether the renderer recognizes Mistral's `[TOOL_CALLS]` opener: true
+    /// when built for Mistral (where it is the *only* opener), or when a
+    /// consumer that cannot know the dialect opts in
+    /// ([`StreamRenderer::set_mistral_opener`]).
     mistral_opener: bool,
     /// Whether a Qwen stanza that fails at the byte after `<tool_call>` (no
     /// `<function=`) is re-read as Flint: for a consumer that cannot know the
@@ -960,7 +957,6 @@ impl<S: RenderSink> StreamRenderer<S> {
             sink,
             syntax,
             gemma_opener: syntax == ToolSyntax::Gemma,
-            flint_opener: matches!(syntax, ToolSyntax::Flint | ToolSyntax::Inkling),
             mistral_opener: matches!(syntax, ToolSyntax::Mistral),
             flint_sniffing: false,
             parser: Parser::for_syntax(syntax),
@@ -1037,6 +1033,19 @@ impl<S: RenderSink> StreamRenderer<S> {
     /// Qwen model's stray `<tool_call>` text could parse as a Flint call.
     pub fn set_flint_sniffing(&mut self, on: bool) {
         self.flint_sniffing = on;
+    }
+
+    /// Sets whether Mistral's `[TOOL_CALLS]` opener starts a call (default:
+    /// only for a renderer built with [`ToolSyntax::Mistral`]).
+    ///
+    /// For a consumer that renders a stream without knowing which model
+    /// wrote it, such as a debug console: with this on, a Mistral stanza is
+    /// adopted at `[TOOL_CALLS]` alongside Qwen, Gemma and Flint stanzas.
+    /// The price is that a non-Mistral stream quoting `[TOOL_CALLS]` in
+    /// prose is read as a call. plank always knows the dialect and must
+    /// leave it alone.
+    pub fn set_mistral_opener(&mut self, on: bool) {
+        self.mistral_opener = on;
     }
 
     /// Sets whether tool-call visualization is shown (default true). Production
@@ -2193,15 +2202,29 @@ impl<S: RenderSink> StreamRenderer<S> {
     }
 
     /// Whether the held tail is a prefix of any accepted stanza opener.
+    ///
+    /// Mistral's `[TOOL_CALLS]` is never matched inside `<think>...</think>`:
+    /// `NemoChonk` always closes `[THINK]` before emitting a tool call, while
+    /// mentioning `[TOOL_CALLS]` in reasoning prose would otherwise trip the
+    /// parser and poison the pass before the real call after `</think>`.
     fn start_match(&self, complete: &mut bool, matched: &mut Dialect) -> bool {
         start_match_any(
             &self.stanza_start_tail,
+            self.syntax,
             self.gemma_opener,
-            self.flint_opener,
-            self.mistral_opener,
+            self.mistral_opener && !self.in_think,
             complete,
             matched,
         )
+    }
+
+    /// Whether `c` can begin an accepted stanza opener.
+    fn is_start_lead(&self, c: u8) -> bool {
+        if self.syntax == ToolSyntax::Mistral {
+            !self.in_think && c == b'['
+        } else {
+            c == b'<' || (self.mistral_opener && !self.in_think && c == b'[')
+        }
     }
 
     /// Adopts the dialect a completed stanza opener named.
@@ -2360,10 +2383,7 @@ impl<S: RenderSink> StreamRenderer<S> {
             return;
         }
 
-        // The byte every accepted opener begins with: `[` for Mistral's
-        // `[TOOL_CALLS]`, `<` for the rest.
-        let lead = if self.mistral_opener { b'[' } else { b'<' };
-        if !self.stanza_start_tail.is_empty() || c == lead {
+        if !self.stanza_start_tail.is_empty() || self.is_start_lead(c) {
             if self.stanza_start_tail.len() < STANZA_START_TAIL_CAP {
                 self.stanza_start_tail.push(c);
             }
@@ -2378,9 +2398,15 @@ impl<S: RenderSink> StreamRenderer<S> {
             }
             // The mismatching byte may itself start a new marker: flush all
             // but the trailing lead byte and keep matching from there.
-            if self.stanza_start_tail.len() > 1 && self.stanza_start_tail.last() == Some(&lead) {
+            if self.stanza_start_tail.len() > 1
+                && self
+                    .stanza_start_tail
+                    .last()
+                    .is_some_and(|&b| self.is_start_lead(b))
+            {
                 self.post_think_gap = false;
                 let held = std::mem::take(&mut self.stanza_start_tail);
+                let tail_lead = *held.last().expect("len > 1");
                 for &b in &held[..held.len() - 1] {
                     self.write_char(b);
                     self.note_pseudo_tool_byte(b);
@@ -2388,7 +2414,7 @@ impl<S: RenderSink> StreamRenderer<S> {
                         return;
                     }
                 }
-                self.stanza_start_tail.push(lead);
+                self.stanza_start_tail.push(tail_lead);
                 return;
             }
             self.flush_start_tail();
@@ -4147,6 +4173,83 @@ mod qwen_dialect_tests {
         assert_eq!(done.error, None, "{:?}", sr.sink().visible);
         let names: Vec<_> = done.calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["read", "bash"]);
+    }
+
+    /// A Qwen renderer leaves `[TOOL_CALLS]` as literal text unless opted in.
+    #[test]
+    fn a_qwen_renderer_streams_a_mistral_opener_as_text() {
+        let text = "see [TOOL_CALLS]read[ARGS]{\"path\":\"a.rs\"} here";
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Qwen);
+        sr.push(text);
+        sr.finish();
+        let done = sr.finished();
+        assert!(done.calls.is_empty(), "{:?}", done.calls);
+        assert_eq!(done.error, None);
+        assert_eq!(sr.sink().visible, text, "verbatim");
+    }
+
+    /// An untold renderer (the debug console) opts in to Mistral's opener and
+    /// adopts `[TOOL_CALLS]` alongside Qwen, Gemma and Flint, including when
+    /// one lead byte (`<` or `[`) immediately precedes the other opener.
+    #[test]
+    fn an_opted_in_untold_renderer_adopts_mistral_alongside_other_dialects() {
+        let mut sr = StreamRenderer::new(Cap::default());
+        sr.set_gemma_opener(true);
+        sr.set_flint_sniffing(true);
+        sr.set_mistral_opener(true);
+        sr.push("<[TOOL_CALLS]read[ARGS]{\"path\":\"a.rs\"}");
+        sr.push("\n[<tool_call>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>");
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        let names: Vec<_> = done.calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["read", "bash"]);
+        assert!(
+            !sr.sink().visible.contains("[TOOL_CALLS]") && !sr.sink().visible.contains("[ARGS]"),
+            "{:?}",
+            sr.sink().visible
+        );
+    }
+
+    /// Mentioning `[TOOL_CALLS]` inside `<think>...</think>` (e.g. reasoning
+    /// about tool syntax or an earlier error) must stay thinking text and must
+    /// not poison or dispatch a real Mistral call emitted after `</think>`.
+    #[test]
+    fn mistral_marker_inside_think_is_ignored_and_real_call_after_think_parses() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Mistral);
+        sr.push(
+            "<think>It shows [TOOL_CALLS]list... and `[TOOL_CALLS]bash[ARGS]{\"command\":\"pwd\"}` in prose.</think>\
+             [TOOL_CALLS]glob[ARGS]{\"pattern\": \"crates/**/Cargo.toml\", \"path\": \".\"}",
+        );
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        assert_eq!(done.calls.len(), 1, "{:?}", done.calls);
+        assert_eq!(done.calls[0].name, "glob");
+        assert_eq!(
+            done.calls[0].arg_value("pattern"),
+            Some("crates/**/Cargo.toml")
+        );
+    }
+
+    /// Empty double backticks (` `` `) inside a single-line `<think>` block
+    /// must not leave `ThinkCodeSpan` open until `</think>` and swallow the
+    /// closing tag and subsequent Mistral tool calls.
+    #[test]
+    fn empty_double_backticks_in_single_line_think_do_not_swallow_close_or_calls() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Mistral);
+        let filler = "x".repeat(80);
+        sr.push(format!(
+            "<think>It says review work described by `` empty {filler}</think>\
+             Mapping crates now.[TOOL_CALLS]list[ARGS]{{\"path\": \".\"}}"
+        ));
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        assert!(!done.ended_in_think, "real </think> must close thinking");
+        assert_eq!(done.calls.len(), 1, "{:?}", done.calls);
+        assert_eq!(done.calls[0].name, "list");
+        assert_eq!(done.calls[0].arg_value("path"), Some("."));
     }
 
     const FLINT_CALL: &str = "<tool_call>read<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value><arg_key>max_lines</arg_key><arg_value>20</arg_value></tool_call>";

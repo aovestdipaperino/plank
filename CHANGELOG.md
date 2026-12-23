@@ -8,7 +8,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- **The memory pass can be watched and stopped.** Clicking a footer `✍️`
+- **NemoChonk (Mistral 5) on Metal and CPU.** Native Rust engine for
+  `NemoChonk-Nano-95B-A7B-Preview` with multi-step MTP speculation, directional
+  steering, Mistral `[TOOL_CALLS]name[ARGS]{json}` tool parsing, and forked-slot
+  parallel sub-agent fan-out.
+
+- **Parallel `/btw` multiplexing on native engines.** Native engines now
+  implement `supports_aside`, `supports_forked_aside`, and
+  `supports_multiplexing` (`generate_multiplexed`), so `/btw` answers alongside
+  the live main turn instead of waiting for a turn boundary.
+
+- **Batched idle suggestion and memory extraction.** When both a prompt
+  suggestion and a queued memory pass are ready on a batch-capable engine, they
+  decode together over the shared live prefix (`generate_batch_capped` with
+  per-slot `BatchSlotOpts`).
+
+- **`--barebone` includes `edit` and `bash`.**
+
+- **The memory pass can be watched and stopped.**
+  Clicking a footer `✍️`
   opens a closable panel showing the extraction pass's conversation: its
   task, its reasoning, the verdict reply as it streams, and how it ended. The
   panel stays up across passes and turns until closed (Esc, `[■]`, a second
@@ -24,7 +42,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decoding alone speculates with MTP, memory is bounded with a fall-back to
   serial, and a sub-agent's GPU request can unload the model mid fan-out.
 
+### Changed
+
+- **`tdk` debug mirror port moved from `7878` to `8086`.**
+
 ### Fixed
+
+- **Mistral tool calls and single-line `<think>` blocks (`trace-stream` 0.2.0).**
+  `[TOOL_CALLS]` mentioned in reasoning prose inside `<think>` no longer trips
+  the Mistral parser, and `ThinkCodeSpan` caps open backtick spans at 64 bytes
+  so empty ` `` ` in a single-line `<think>` cannot swallow `</think>` and drop
+  subsequent tool calls.
 
 - **A force quit saves the session and prints the stats table.** The second
   Ctrl-C that force-quits a stuck turn used to exit with nothing saved and no

@@ -1298,6 +1298,50 @@ impl NativeSession for NemoSession {
             self.steer_held = hold;
         }
     }
+
+    /// Sub-agent fan-out and multiplexed `/btw` fork independent slot states
+    /// from the live session (`Session::fork_slots`). On by default;
+    /// `PLANK_NEMO_FANOUT=0` sends a fan-out back to serial sub-agents.
+    fn supports_batch_fanout(&self) -> bool {
+        std::env::var("PLANK_NEMO_FANOUT").map_or(true, |v| v != "0")
+    }
+
+    fn fork_slots(&mut self, n_slots: usize, suffix_cap: usize) -> Result<(), EngineError> {
+        nemo_session_mut!(self, s => s.fork_slots(n_slots, suffix_cap).map_err(|e| nemo_err(&e)))
+    }
+
+    fn prefill_slot(&mut self, slot_id: usize, toks: &[u32]) -> Result<u32, EngineError> {
+        nemo_session_mut!(self, s => s.prefill_slot(slot_id, toks).map_err(|e| nemo_err(&e)))
+    }
+
+    fn step_batch(&mut self, active: &[(usize, u32)]) -> Result<Vec<u32>, EngineError> {
+        nemo_session_mut!(self, s => s.step_batch(active).map_err(|e| nemo_err(&e)))
+    }
+
+    fn drop_slots(&mut self) {
+        nemo_session_mut!(self, s => s.drop_slots());
+    }
+
+    /// `NemoChonk` slot caches commit pages as written, so a slot sized to
+    /// the whole context costs only what it holds.
+    fn slots_persist(&self) -> bool {
+        true
+    }
+
+    /// A slot's GDN states and conv histories (~32 MiB on the Nano shape,
+    /// twice with its rollback marks) plus its 256-token prefill scratch:
+    /// 128 MiB, rounded up.
+    fn slot_overhead_bytes(&self) -> usize {
+        128 << 20
+    }
+
+    fn slot_truncate(&mut self, slot: usize, n: usize) -> Result<usize, EngineError> {
+        nemo_session_mut!(self, s => s.slot_truncate(slot, n).map_err(|e| nemo_err(&e)))
+    }
+
+    fn retain_slots(&mut self, order: &[usize]) -> Result<(), EngineError> {
+        nemo_session_mut!(self, s => s.retain_slots(order).map_err(|e| nemo_err(&e)))
+    }
 }
 
 /// `NemoChonk`'s part of [`NativeEngine`]: its vocabulary, control ids,

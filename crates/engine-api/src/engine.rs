@@ -331,6 +331,15 @@ pub const THINK_LOW_PREFIX: &str = concat!(
 /// `ds4_think_mode_for_context`).
 pub const THINK_MAX_MIN_CONTEXT: i32 = 393_216;
 
+/// Per-slot overrides for [`Engine::generate_batch_capped`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchSlotOpts {
+    /// Optional per-slot token cap; `None` uses the batch's shared `opts.n_predict`.
+    pub max_tokens: Option<i32>,
+    /// Optional per-slot think mode; `None` uses the batch's shared `opts.think_mode`.
+    pub think_mode: Option<ThinkMode>,
+}
+
 /// Sampling and length options for one generation pass.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone)]
@@ -1283,6 +1292,22 @@ pub trait Engine: Debug + Send {
         _on_event: &mut dyn FnMut(usize, EngineEvent),
     ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
         None
+    }
+
+    /// Like [`generate_batch`](Self::generate_batch), with optional per-slot
+    /// overrides (`slot_opts[i]`): a per-slot token cap (`max_tokens`) and/or
+    /// think mode (`think_mode`, e.g. `ThinkMode::Off` for a prompt suggestion
+    /// running alongside a thinking memory extraction pass). Engines that do
+    /// not override this fall back to [`generate_batch`](Self::generate_batch).
+    fn generate_batch_capped(
+        &mut self,
+        prompts: &[&str],
+        _slot_opts: &[BatchSlotOpts],
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(usize, EngineEvent),
+    ) -> Option<Vec<Result<(String, GenerationStats), EngineError>>> {
+        self.generate_batch(prompts, opts, interrupt, on_event)
     }
 
     /// Starts a fan-out the caller drives step by step: like

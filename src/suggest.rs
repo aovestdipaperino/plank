@@ -52,6 +52,10 @@ pub struct Suggestion {
 pub enum IdleWork {
     Suggestion,
     MemoryPass,
+    /// Both a suggestion and a queued memory job are ready, and the engine
+    /// can decode them together in a single batched pass over the shared
+    /// conversation prefix.
+    SuggestionAndMemory,
     Nothing,
 }
 
@@ -172,19 +176,24 @@ pub fn prompt() -> String {
 
 /// Which of the two background jobs the idle moment should run.
 ///
-/// A pending suggestion always wins. A suggestion that lands after the user
-/// starts typing is wasted, while a memory pass is explicitly allowed to
+/// When both are pending and the engine supports batched fan-out
+/// (`can_batch`), they run together in a single parallel generation over the
+/// shared live transcript prefix, so the memory pass finishes alongside the
+/// suggestion instead of waiting behind it and getting interrupted when the
+/// user keeps the conversation going.
+///
+/// Otherwise, a pending suggestion wins: a suggestion that lands after the
+/// user starts typing is wasted, while a memory pass is explicitly allowed to
 /// defer (`memory.minTurnSeconds`). The memory pass cannot be starved by
 /// this: a suggestion is queued once per turn and its flag is cleared when
 /// it runs, so a waiting memory job gets the very next idle moment.
 #[must_use]
-pub fn idle_work(suggestion_pending: bool, memory_pending: bool) -> IdleWork {
-    if suggestion_pending {
-        IdleWork::Suggestion
-    } else if memory_pending {
-        IdleWork::MemoryPass
-    } else {
-        IdleWork::Nothing
+pub fn idle_work(suggestion_pending: bool, memory_pending: bool, can_batch: bool) -> IdleWork {
+    match (suggestion_pending, memory_pending, can_batch) {
+        (true, true, true) => IdleWork::SuggestionAndMemory,
+        (true, _, _) => IdleWork::Suggestion,
+        (false, true, _) => IdleWork::MemoryPass,
+        (false, false, _) => IdleWork::Nothing,
     }
 }
 
@@ -358,22 +367,30 @@ mod tests {
     }
 
     #[test]
+    fn both_pending_on_a_batch_engine_run_in_parallel() {
+        assert_eq!(idle_work(true, true, true), IdleWork::SuggestionAndMemory);
+    }
+
+    #[test]
     fn a_pending_suggestion_takes_the_slot_ahead_of_a_memory_job() {
-        assert_eq!(idle_work(true, true), IdleWork::Suggestion);
+        assert_eq!(idle_work(true, true, false), IdleWork::Suggestion);
     }
 
     #[test]
     fn the_memory_pass_runs_when_no_suggestion_is_pending() {
-        assert_eq!(idle_work(false, true), IdleWork::MemoryPass);
+        assert_eq!(idle_work(false, true, false), IdleWork::MemoryPass);
+        assert_eq!(idle_work(false, true, true), IdleWork::MemoryPass);
     }
 
     #[test]
     fn a_suggestion_alone_takes_the_slot() {
-        assert_eq!(idle_work(true, false), IdleWork::Suggestion);
+        assert_eq!(idle_work(true, false, false), IdleWork::Suggestion);
+        assert_eq!(idle_work(true, false, true), IdleWork::Suggestion);
     }
 
     #[test]
     fn nothing_pending_means_nothing_runs() {
-        assert_eq!(idle_work(false, false), IdleWork::Nothing);
+        assert_eq!(idle_work(false, false, false), IdleWork::Nothing);
+        assert_eq!(idle_work(false, false, true), IdleWork::Nothing);
     }
 }

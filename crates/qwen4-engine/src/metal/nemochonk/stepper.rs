@@ -386,4 +386,16 @@ impl Stepper for NemoMetalStepper {
     fn set_steering_direction(&mut self, dirs: Arc<[f32]>, digest: String, ffn: f32) -> Result<()> {
         self.graph.set_steering_direction(dirs, digest, ffn)
     }
+
+    fn fork(&self, cap: usize) -> Result<Self> {
+        // Clamp slot prefill chunk to 256 tokens so a multi-slot fan-out does
+        // not multiply the parent's 2048-token prefill scratch.
+        const SLOT_CHUNK: usize = 256;
+        let chunk = self.graph.chunk().min(SLOT_CHUNK);
+        let graph = self.graph.fork_slot(cap, chunk)?;
+        Ok(Self {
+            graph,
+            ctx: Arc::clone(&self.ctx),
+        })
+    }
 }

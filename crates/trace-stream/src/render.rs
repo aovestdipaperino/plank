@@ -2226,12 +2226,21 @@ impl<W: Write> TokenRenderer<W> {
 /// Only single and double backtick spans count; a fence run (three or more)
 /// is left alone. A span never outlives its line, so an unmatched backtick
 /// cannot hold the thought open past the next newline.
+/// Maximum bytes an inline code span inside `<think>` can stay open before
+/// being treated as unmatched backticks. Keeps a stray `` ` `` or empty ` `` `
+/// in a single-line `<think>` block from swallowing the real `</think>`
+/// hundreds of bytes later, while still protecting genuine `` `</think>` ``
+/// quotes.
+const MAX_THINK_CODE_SPAN: usize = 64;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ThinkCodeSpan {
     /// Length of the backtick run being read, not yet settled.
     run: usize,
     /// Length of the run that opened the current span; 0 outside one.
     open: usize,
+    /// Bytes seen since `open` became non-zero.
+    span_len: usize,
 }
 
 impl ThinkCodeSpan {
@@ -2244,6 +2253,13 @@ impl ThinkCodeSpan {
         self.settle();
         if c == b'\n' {
             self.open = 0;
+            self.span_len = 0;
+        } else if self.open != 0 {
+            self.span_len += 1;
+            if self.span_len > MAX_THINK_CODE_SPAN {
+                self.open = 0;
+                self.span_len = 0;
+            }
         }
     }
 
@@ -2265,8 +2281,16 @@ impl ThinkCodeSpan {
         }
         if self.open == 0 {
             self.open = run;
+            self.span_len = 0;
         } else if self.open == run {
             self.open = 0;
+            self.span_len = 0;
+        } else {
+            self.span_len += run;
+            if self.span_len > MAX_THINK_CODE_SPAN {
+                self.open = 0;
+                self.span_len = 0;
+            }
         }
     }
 }

@@ -537,7 +537,7 @@ pub fn extra_bytes_for_mtp(
 pub struct NemoGraph {
     ctx: Arc<Context>,
     cfg: Config,
-    w: NemoWeights,
+    w: Arc<NemoWeights>,
     kv: KvCache,
     /// Per block: the GDN state `[h][dv][dk]` (`None` on attention blocks).
     gdn_s: Vec<Option<Buffer>>,
@@ -644,7 +644,7 @@ impl NemoGraph {
         Ok(Self {
             ctx,
             cfg,
-            w,
+            w: Arc::new(w),
             kv,
             gdn_s,
             gdn_conv,
@@ -652,6 +652,102 @@ impl NemoGraph {
             mtp,
             steering: None,
             pos: 0,
+            cap,
+            chunk,
+        })
+    }
+
+    /// Forks a fan-out slot graph on the same GPU weights holding a copy of
+    /// this graph's live state (`0..self.pos`), with room for `cap` tokens
+    /// and at most `chunk` tokens per forward call.
+    ///
+    /// # Errors
+    /// `cap` below `self.pos`, invalid shape, or a Metal allocation/copy error.
+    pub fn fork_slot(&self, cap: usize, chunk: usize) -> Result<Self> {
+        let cap = cap.min(self.cfg.n_ctx);
+        if cap < self.pos {
+            return Err(Error::Format(format!(
+                "nemo graph: fork cap {cap} is below current pos {}",
+                self.pos
+            )));
+        }
+        Self::check_shape(cap, chunk)?;
+        let chunk = chunk.min(cap);
+        let kv = KvCache::new(&self.ctx, &self.cfg, cap)?;
+        let mut gdn_s = Vec::with_capacity(self.cfg.n_layer);
+        let mut gdn_conv = Vec::with_capacity(self.cfg.n_layer);
+        for (s_opt, c_opt) in self.gdn_s.iter().zip(&self.gdn_conv) {
+            gdn_s.push(
+                s_opt
+                    .as_ref()
+                    .map(|b| self.ctx.buffer_lazy(b.len()))
+                    .transpose()?,
+            );
+            gdn_conv.push(
+                c_opt
+                    .as_ref()
+                    .map(|b| self.ctx.buffer_lazy(b.len()))
+                    .transpose()?,
+            );
+        }
+        let need_packed = self.w.layers.iter().any(
+            |l| matches!(l.mixer, MixerRes::Gdn(ref g) if matches!(g.qkv, QkvRes::Split { .. })),
+        );
+        let s = Scratch::new(&self.ctx, &self.cfg, cap, chunk, need_packed)?;
+        let steering = match &self.steering {
+            Some((sc, dirs)) => {
+                let buf = self.ctx.buffer_lazy(dirs.len())?;
+                Some((sc.clone(), buf))
+            }
+            None => None,
+        };
+
+        // Blit-copy GDN states, conv histories, live KV rows `[0..pos)` and
+        // any steering directions in one Metal command buffer.
+        let mut pairs = Vec::new();
+        for (d, src) in gdn_s
+            .iter()
+            .zip(&self.gdn_s)
+            .chain(gdn_conv.iter().zip(&self.gdn_conv))
+        {
+            if let (Some(d), Some(src)) = (d, src) {
+                pairs.push((d.all(), src.all()));
+            }
+        }
+        if self.pos > 0 {
+            let kv_bytes = self.pos * self.cfg.head_dim * 2;
+            let idx_bytes = self.pos * self.cfg.idx_dim * 4;
+            for il in 0..self.cfg.n_layer {
+                if let (Some(d), Some(src)) = (kv.layer(il), self.kv.layer(il)) {
+                    pairs.push((d.k.view(0, kv_bytes), src.k.view(0, kv_bytes)));
+                    pairs.push((d.v.view(0, kv_bytes), src.v.view(0, kv_bytes)));
+                    pairs.push((d.idx_k.view(0, idx_bytes), src.idx_k.view(0, idx_bytes)));
+                }
+            }
+        }
+        if let (Some((_, d)), Some((_, src))) = (&steering, &self.steering) {
+            pairs.push((d.all(), src.all()));
+        }
+        if !pairs.is_empty() {
+            let mut batch = self.ctx.batch()?;
+            if let Err(e) = batch.copy_many(&pairs) {
+                batch.finish().ok();
+                return Err(e);
+            }
+            batch.finish()?;
+        }
+
+        Ok(Self {
+            ctx: Arc::clone(&self.ctx),
+            cfg: self.cfg.clone(),
+            w: Arc::clone(&self.w),
+            kv,
+            gdn_s,
+            gdn_conv,
+            s,
+            mtp: None,
+            steering,
+            pos: self.pos,
             cap,
             chunk,
         })

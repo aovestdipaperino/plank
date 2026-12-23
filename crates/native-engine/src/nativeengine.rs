@@ -29,8 +29,8 @@ use engine_api::Backend;
 use engine_api::ds4tokens::{SectionKey, SpanRole, TokenTranscript, parse_sections};
 use engine_api::engine::kv_debug;
 use engine_api::engine::{
-    Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse, PrefillProgress,
-    Prompt, ThinkMode, Utf8Stream,
+    AsideStream, Engine, EngineError, EngineEvent, GenerationOptions, GenerationStats, KvReuse,
+    PrefillProgress, Prompt, ThinkMode, Utf8Stream,
 };
 use engine_api::kvcache::KVCache;
 
@@ -2229,6 +2229,242 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         self.session.set_steering_direction(file, ffn)
     }
 
+    fn supports_aside(&self) -> bool {
+        true
+    }
+
+    fn generate_aside(
+        &mut self,
+        prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        let saved_len = self.session.tokens().len();
+        let saved_transcript = self.transcript.clone();
+        let saved_kinds = self.kinds.clone();
+        // `fanout_open` renders each prompt from an empty transcript; probe the
+        // same way so we snapshot whenever `fanout_open` would truncate below
+        // `saved_len`.
+        let mut probe_tr = TokenTranscript::new();
+        let mut probe_kinds = Vec::new();
+        Render::new(&self.family, self.think, self.trusted_len).reconcile(
+            &mut probe_tr,
+            &mut probe_kinds,
+            prompt,
+        );
+        let probe_toks = probe_tr.tokens();
+        let extends = probe_toks.len() >= saved_len
+            && probe_toks[..saved_len]
+                .iter()
+                .zip(self.session.tokens())
+                .all(|(&a, &b)| u32::try_from(a).ok() == Some(b));
+        let snap = if extends { None } else { self.get_kv() };
+        let result = self.generate(Prompt::Flat(prompt), opts, interrupt, &|| false, on_event);
+        if let Some(kv) = snap {
+            let _ = self.set_kv(&kv);
+        } else {
+            let _ = self.session.truncate(saved_len);
+        }
+        self.transcript = saved_transcript;
+        self.kinds = saved_kinds;
+        result
+    }
+
+    fn supports_forked_aside(&self) -> bool {
+        self.session.supports_batch_fanout()
+    }
+
+    fn generate_aside_forked(
+        &mut self,
+        prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(EngineEvent),
+    ) -> Result<GenerationStats, EngineError> {
+        if !self.session.supports_batch_fanout() {
+            return Err(EngineError::unsupported());
+        }
+        let saved_len = self.session.tokens().len();
+        let saved_transcript = self.transcript.clone();
+        let saved_kinds = self.kinds.clone();
+        // `fanout_open` renders each prompt from an empty transcript; probe the
+        // same way so we snapshot whenever `fanout_open` would truncate below
+        // `saved_len`.
+        let mut probe_tr = TokenTranscript::new();
+        let mut probe_kinds = Vec::new();
+        Render::new(&self.family, self.think, self.trusted_len).reconcile(
+            &mut probe_tr,
+            &mut probe_kinds,
+            prompt,
+        );
+        let probe_toks = probe_tr.tokens();
+        let extends = probe_toks.len() >= saved_len
+            && probe_toks[..saved_len]
+                .iter()
+                .zip(self.session.tokens())
+                .all(|(&a, &b)| u32::try_from(a).ok() == Some(b));
+        let snap = if extends { None } else { self.get_kv() };
+        let mut run = match self.fanout_open(&[prompt], opts, interrupt, &mut |_, ev| {
+            on_event(ev);
+        }) {
+            Opened::Declined => {
+                if let Some(kv) = snap {
+                    let _ = self.set_kv(&kv);
+                }
+                self.transcript = saved_transcript;
+                self.kinds = saved_kinds;
+                return Err(EngineError::unsupported());
+            }
+            Opened::Done(mut results) => {
+                self.end_fanout();
+                self.session.drop_slots();
+                if let Some(kv) = snap {
+                    let _ = self.set_kv(&kv);
+                } else {
+                    let _ = self.session.truncate(saved_len);
+                }
+                self.transcript = saved_transcript;
+                self.kinds = saved_kinds;
+                return results
+                    .pop()
+                    .unwrap_or_else(|| Err(EngineError::new("empty aside")))
+                    .map(|(_, stats)| stats);
+            }
+            Opened::Run(run) => *run,
+        };
+        let mut step_err = None;
+        while !run.all_done() {
+            if interrupt() {
+                run.interrupted = true;
+                break;
+            }
+            if let Err(e) = self.fanout_advance(&mut run, &mut |_, ev| on_event(ev)) {
+                step_err = Some(e);
+                break;
+            }
+        }
+        run.interrupted = true;
+        let mut results = self.fanout_close(run);
+        if let Some(kv) = snap {
+            let _ = self.set_kv(&kv);
+        } else {
+            let _ = self.session.truncate(saved_len);
+        }
+        self.transcript = saved_transcript;
+        self.kinds = saved_kinds;
+        if let Some(e) = step_err {
+            return Err(e);
+        }
+        results
+            .pop()
+            .unwrap_or_else(|| Err(EngineError::new("empty aside")))
+            .map(|(_, stats)| stats)
+    }
+
+    fn supports_multiplexing(&self) -> bool {
+        self.session.supports_batch_fanout()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn generate_multiplexed(
+        &mut self,
+        main_prompt: &str,
+        aside_prompt: &str,
+        opts: &GenerationOptions,
+        interrupt: &dyn Fn() -> bool,
+        on_event: &mut dyn FnMut(AsideStream, EngineEvent),
+        on_stream_end: &mut dyn FnMut(AsideStream),
+    ) -> Result<(GenerationStats, GenerationStats), EngineError> {
+        if !self.session.supports_batch_fanout() {
+            return Err(EngineError::unsupported());
+        }
+        let stream_of = |slot: usize| {
+            if slot == 0 {
+                AsideStream::Main
+            } else {
+                AsideStream::Aside
+            }
+        };
+        let mut run = match self.fanout_open(
+            &[main_prompt, aside_prompt],
+            opts,
+            interrupt,
+            &mut |slot, ev| on_event(stream_of(slot), ev),
+        ) {
+            Opened::Declined => return Err(EngineError::unsupported()),
+            Opened::Done(results) => {
+                self.end_fanout();
+                self.session.drop_slots();
+                on_stream_end(AsideStream::Aside);
+                on_stream_end(AsideStream::Main);
+                let mut it = results.into_iter();
+                let main = it
+                    .next()
+                    .unwrap_or_else(|| Err(EngineError::new("missing main result")))?
+                    .1;
+                let aside = it
+                    .next()
+                    .unwrap_or_else(|| Err(EngineError::new("missing aside result")))?
+                    .1;
+                return Ok((main, aside));
+            }
+            Opened::Run(run) => *run,
+        };
+        let mut main_ended = run.done[0];
+        let mut aside_ended = run.done[1];
+        if aside_ended {
+            on_stream_end(AsideStream::Aside);
+        }
+        if main_ended {
+            on_stream_end(AsideStream::Main);
+        }
+        while !run.all_done() {
+            if interrupt() {
+                run.interrupted = true;
+                break;
+            }
+            if let Err(e) =
+                self.fanout_advance(&mut run, &mut |slot, ev| on_event(stream_of(slot), ev))
+            {
+                if !aside_ended {
+                    on_stream_end(AsideStream::Aside);
+                }
+                if !main_ended {
+                    on_stream_end(AsideStream::Main);
+                }
+                return Err(e);
+            }
+            if !aside_ended && run.done[1] {
+                aside_ended = true;
+                on_stream_end(AsideStream::Aside);
+            }
+            if !main_ended && run.done[0] {
+                main_ended = true;
+                on_stream_end(AsideStream::Main);
+            }
+        }
+        if !aside_ended {
+            on_stream_end(AsideStream::Aside);
+        }
+        if !main_ended {
+            on_stream_end(AsideStream::Main);
+        }
+        // Always drop the temporary 2-slot fork so the next normal pass starts
+        // clean with no leftover fanout tracking.
+        run.interrupted = true;
+        let mut results = self.fanout_close(run).into_iter();
+        let main = results
+            .next()
+            .unwrap_or_else(|| Err(EngineError::new("missing main result")))?
+            .1;
+        let aside = results
+            .next()
+            .unwrap_or_else(|| Err(EngineError::new("missing aside result")))?
+            .1;
+        Ok((main, aside))
+    }
+
     fn supports_batch_fanout(&self) -> bool {
         self.session.supports_batch_fanout()
     }
@@ -3587,5 +3823,102 @@ mod tests {
             );
         }
         assert!(e.fanout_step(&|| false, &mut |_, _| {}).is_err(), "ended");
+    }
+
+    #[test]
+    fn generate_multiplexed_streams_main_and_aside_concurrently_and_ends_aside_early() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Persist;
+        assert!(e.supports_aside());
+        assert!(e.supports_forked_aside());
+        assert!(e.supports_multiplexing());
+
+        let main_prompt = "[system]\nsys\n[user]\nhello\n[assistant]\npart";
+        let aside_prompt = "[system]\nsys\n[user]\nhello\n[assistant]\npart\n[user]\nbtw?\n";
+        // Main decodes 6 tokens, aside decodes 2 tokens: aside must finish and
+        // fire `on_stream_end(Aside)` before main finishes.
+        e.session.slot_scripts = ["abcdef", "xy"]
+            .iter()
+            .map(|r| r.bytes().map(u32::from).collect())
+            .collect();
+        let opts = GenerationOptions {
+            n_predict: 32,
+            temperature: 0.0,
+            ..GenerationOptions::default()
+        };
+        let main_out = std::cell::RefCell::new(String::new());
+        let mut aside_out = String::new();
+        let mut end_order: Vec<(AsideStream, usize)> = Vec::new();
+        let (main_stats, aside_stats) = e
+            .generate_multiplexed(
+                main_prompt,
+                aside_prompt,
+                &opts,
+                &|| false,
+                &mut |which, ev| {
+                    if let EngineEvent::Text(t) = ev {
+                        match which {
+                            AsideStream::Main => main_out.borrow_mut().push_str(&t),
+                            AsideStream::Aside => aside_out.push_str(&t),
+                        }
+                    }
+                },
+                &mut |which| {
+                    end_order.push((which, main_out.borrow().len()));
+                },
+            )
+            .expect("multiplexed");
+
+        let main_out = main_out.into_inner();
+        assert_eq!(main_out, "abcdef");
+        assert_eq!(aside_out, "xy");
+        assert_eq!(main_stats.generated, 6);
+        assert_eq!(aside_stats.generated, 2);
+        assert_eq!(end_order.len(), 2);
+        assert_eq!(end_order[0].0, AsideStream::Aside);
+        assert!(
+            end_order[0].1 < main_out.len(),
+            "aside ended before main finished: {end_order:?}"
+        );
+        assert_eq!(end_order[1].0, AsideStream::Main);
+        assert!(
+            e.fanout.is_none(),
+            "temporary multiplex slots are dropped afterwards"
+        );
+    }
+
+    #[test]
+    fn generate_aside_forked_leaves_live_session_untouched() {
+        let mut e = fake();
+        e.session.fanout = FakeFanout::Persist;
+        let base_prompt = "[system]\nsys\n[user]\nhello\n";
+        let opts = GenerationOptions {
+            n_predict: 4,
+            temperature: 0.0,
+            ..GenerationOptions::default()
+        };
+        e.session.script = "ok".bytes().map(u32::from).collect();
+        e.generate(
+            Prompt::Flat(base_prompt),
+            &opts,
+            &|| false,
+            &|| false,
+            &mut |_| {},
+        )
+        .expect("base turn");
+        let saved_tokens = e.session.tokens().to_vec();
+
+        let aside_prompt = "[system]\nsys\n[user]\nhello\n[assistant]\nok\n[user]\nbtw?\n";
+        e.session.slot_scripts = vec!["ans".bytes().map(u32::from).collect()];
+        let mut aside_out = String::new();
+        e.generate_aside_forked(aside_prompt, &opts, &|| false, &mut |ev| {
+            if let EngineEvent::Text(t) = ev {
+                aside_out.push_str(&t);
+            }
+        })
+        .expect("forked aside");
+
+        assert_eq!(aside_out, "ans");
+        assert_eq!(e.session.tokens(), saved_tokens.as_slice());
     }
 }
