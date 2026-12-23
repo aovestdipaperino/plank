@@ -654,8 +654,9 @@ pub fn active() -> Option<&'static ActiveProfile> {
 /// The entire system prompt of a `--barebone` run.
 pub const BAREBONE_PROMPT: &str = "You are a helpful coding agent.";
 
-/// The builtin tools a `--barebone` run offers: reading and writing files.
-pub const BAREBONE_TOOLS: [&str; 2] = ["read", "write"];
+/// The builtin tools a `--barebone` run offers: reading, writing, editing
+/// files, and running shell commands.
+pub const BAREBONE_TOOLS: [&str; 4] = ["read", "write", "edit", "bash"];
 
 /// Whether this run is `--barebone`; set once by [`install_barebone`].
 static BAREBONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -670,8 +671,8 @@ pub fn barebone() -> bool {
 
 /// Installs the `--barebone` run as an in-memory profile: the one-line prompt
 /// (plus the tool-protocol fragment a local model needs to call anything),
-/// `read` and `write` as the only builtins, and no folder context or
-/// `AGENTS.md`. Like any profile, the first install wins.
+/// `read`, `write`, `edit`, and `bash` as the only builtins, and no folder
+/// context or `AGENTS.md`. Like any profile, the first install wins.
 pub fn install_barebone() {
     BAREBONE.store(true, std::sync::atomic::Ordering::Relaxed);
     install(ActiveProfile {

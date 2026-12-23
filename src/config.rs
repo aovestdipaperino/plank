@@ -550,7 +550,7 @@ Options:
       --barebone           run as bare as possible: the system prompt is one
                            line (You are a helpful coding agent.), with no
                            skills, MCP servers, plugin agents or session-start
-                           context, and read and write the only tools
+                           context, and read, write, edit and bash the only tools
       --ui-remote[=PORT]   accept TUI remote control on 127.0.0.1:PORT
                            (omit PORT for an ephemeral one, printed to stderr)
   -sys, --system TEXT      override the system prompt
