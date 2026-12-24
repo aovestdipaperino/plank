@@ -890,5 +890,49 @@ mod tests {
             }
             assert_eq!(got, &want);
         }
+
+        // Five slots with staggered suffix lengths and a shrinking active set
+        // (slots 0..5, then 1,3,4, then 3 alone), verifying the batched Metal
+        // driver matches independent single-slot runs at every step.
+        let suffixes: [&[u32]; 5] = [&[7], &[8, 9], &[10, 11, 12], &[13, 14], &[15, 16, 17, 18]];
+        s.fork_slots(5, 24).unwrap();
+        let mut cur: Vec<u32> = suffixes
+            .iter()
+            .enumerate()
+            .map(|(i, suf)| s.prefill_slot(i, suf).unwrap())
+            .collect();
+        let mut traces: Vec<Vec<u32>> = cur.iter().map(|&t| vec![t]).collect();
+        // Step 1: all 5 slots active.
+        let all5: Vec<(usize, u32)> = cur.iter().copied().enumerate().collect();
+        let next5 = s.step_batch(&all5).unwrap();
+        for (i, t) in next5.into_iter().enumerate() {
+            cur[i] = t;
+            traces[i].push(t);
+        }
+        // Step 2: subset of 3 slots active (1, 3, 4).
+        let sub3 = [(1, cur[1]), (3, cur[3]), (4, cur[4])];
+        let next3 = s.step_batch(&sub3).unwrap();
+        for ((i, _), t) in sub3.iter().zip(next3) {
+            cur[*i] = t;
+            traces[*i].push(t);
+        }
+        // Step 3: lone slot 3 active.
+        let next1 = s.step_batch(&[(3, cur[3])]).unwrap();
+        traces[3].push(next1[0]);
+        s.drop_slots();
+
+        for (i, suf) in suffixes.iter().enumerate() {
+            let st_fresh = NemoMetalStepper::with_chunk(Arc::clone(&ctx), &model, 64, 16).unwrap();
+            let mut fresh = Session::new(st_fresh, cfg(512, 8)).unwrap();
+            let mut full = prefix.clone();
+            full.extend_from_slice(suf);
+            let mut t = argmax(&fresh.prefill(&full, &never).unwrap().unwrap());
+            let mut want = vec![t];
+            for _ in 1..traces[i].len() {
+                t = fresh.step_greedy(t).unwrap();
+                want.push(t);
+            }
+            assert_eq!(traces[i], want, "slot {i} diverged from single-slot Metal");
+        }
     }
 }

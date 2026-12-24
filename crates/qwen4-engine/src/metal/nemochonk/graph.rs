@@ -74,6 +74,8 @@ pub const DEFAULT_MTP_K: usize = 2;
 /// drafting (`PLANK_NEMO_MTP_DRAFT_ROWS`; `0` or `>= n_vocab` evaluates all
 /// rows — Tekken places common tokens across the full 262k vocabulary).
 pub const DEFAULT_MTP_DRAFT_ROWS: usize = 0;
+/// Most slots one [`NemoGraph::fanout_driver`] batches into a single GPU pass.
+pub const MAX_FANOUT_ROWS: usize = 32;
 /// Tile depth for MTP KV catch-up during long prefills.
 const MTP_PREFILL_TILE: usize = 256;
 
@@ -408,6 +410,17 @@ fn scratch_floats(c: &Config, chunk: usize) -> [usize; 21] {
 
 impl Scratch {
     fn new(ctx: &Context, c: &Config, cap: usize, chunk: usize, need_packed: bool) -> Result<Self> {
+        Self::new_with_head_rows(ctx, c, cap, chunk, 1, need_packed)
+    }
+
+    fn new_with_head_rows(
+        ctx: &Context,
+        c: &Config,
+        cap: usize,
+        chunk: usize,
+        head_rows: usize,
+        need_packed: bool,
+    ) -> Result<Self> {
         let n = scratch_floats(c, chunk);
         let f = |i: usize| ctx.buffer_lazy(n[i].max(4) * 4);
         let packed = if need_packed {
@@ -436,10 +449,10 @@ impl Scratch {
             att: f(16)?,
             sel_tok: f(17)?,
             sel_n: f(18)?,
-            head: f(19)?,
-            logits: f(20)?,
+            head: ctx.buffer_lazy((head_rows * c.n_embd).max(4) * 4)?,
+            logits: ctx.buffer_lazy((head_rows * c.n_vocab).max(4) * 4)?,
             argmax_tmp: ctx.buffer_lazy(c.n_vocab.div_ceil(4096).max(1) * 8)?,
-            argmax_idx: ctx.buffer_lazy(16)?,
+            argmax_idx: ctx.buffer_lazy((head_rows * 4).max(16))?,
             attn: attn::Scratch::new(ctx, c, chunk)?,
             idx: indexer::Scratch::new(ctx, cap, IDX_TILE.min(chunk))?,
             moe: moe::Scratch::new(ctx, c, chunk)?,
@@ -751,6 +764,421 @@ impl NemoGraph {
             cap,
             chunk,
         })
+    }
+
+    /// Allocates a lightweight fan-out driver sharing this graph's GPU weights
+    /// and steering, with scratch sized for `rows` concurrent slots
+    /// (`1..=MAX_FANOUT_ROWS`) and no per-slot KV/GDN state of its own.
+    ///
+    /// # Errors
+    /// `rows` outside `1..=MAX_FANOUT_ROWS`, or a Metal allocation/copy error.
+    pub fn fanout_driver(&self, rows: usize) -> Result<Self> {
+        if rows == 0 || rows > MAX_FANOUT_ROWS {
+            return Err(Error::Unsupported(format!(
+                "nemochonk fan-out of {rows} slots; at most {MAX_FANOUT_ROWS}"
+            )));
+        }
+        let need_packed = self.w.layers.iter().any(
+            |l| matches!(l.mixer, MixerRes::Gdn(ref g) if matches!(g.qkv, QkvRes::Split { .. })),
+        );
+        let s =
+            Scratch::new_with_head_rows(&self.ctx, &self.cfg, self.cap, rows, rows, need_packed)?;
+        let kv = KvCache::new(&self.ctx, &self.cfg, 1)?;
+        let steering = match &self.steering {
+            Some((sc, dirs)) => {
+                let buf = self.ctx.buffer_lazy(dirs.len())?;
+                let mut batch = self.ctx.batch()?;
+                if let Err(e) = batch.copy_many(&[(buf.all(), dirs.all())]) {
+                    batch.finish().ok();
+                    return Err(e);
+                }
+                batch.finish()?;
+                Some((sc.clone(), buf))
+            }
+            None => None,
+        };
+        Ok(Self {
+            ctx: Arc::clone(&self.ctx),
+            cfg: self.cfg.clone(),
+            w: Arc::clone(&self.w),
+            kv,
+            gdn_s: (0..self.cfg.n_layer).map(|_| None).collect(),
+            gdn_conv: (0..self.cfg.n_layer).map(|_| None).collect(),
+            s,
+            mtp: None,
+            steering,
+            pos: 0,
+            cap: self.cap,
+            chunk: rows,
+        })
+    }
+
+    /// Most concurrent slots this [`Self::fanout_driver`] accepts.
+    #[must_use]
+    pub const fn fanout_driver_rows(&self) -> usize {
+        self.chunk
+    }
+
+    /// Advances every slot in `slots` by its corresponding token in `toks` in
+    /// one batched Metal pass — reading all dense, `MoE` and output-head weights
+    /// once across all `t` slots while updating each slot's own GDN state and
+    /// KV/indexer cache. Returns each slot's next greedy token id.
+    ///
+    /// # Errors
+    /// Mismatched lengths, `t` outside `1..=fanout_driver_rows()`, a slot at
+    /// capacity, an out-of-range token id, or a Metal dispatch failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn forward_slots_greedy(
+        &mut self,
+        slots: &mut [&mut Self],
+        toks: &[u32],
+    ) -> Result<Vec<u32>> {
+        let t = slots.len();
+        if t == 0 || t != toks.len() || t > self.chunk {
+            return Err(Error::Format(format!(
+                "nemo fanout: {t} slots for {} toks (driver rows {})",
+                toks.len(),
+                self.chunk
+            )));
+        }
+        for (r, slot) in slots.iter().enumerate() {
+            if slot.pos >= slot.cap {
+                return Err(Error::Format(format!(
+                    "nemo fanout: slot {r} at pos {} reached cap {}",
+                    slot.pos, slot.cap
+                )));
+            }
+        }
+        self.stage_run_embeddings(toks, false)?;
+        let ctx = Arc::clone(&self.ctx);
+        let mut batch = ctx.batch()?;
+        let res = (|| -> Result<()> {
+            let flush_at = if self.cfg.n_layer > 2 { 2 } else { 0 };
+            for il in 0..self.cfg.n_layer {
+                self.encode_block_slots(&mut batch, il, slots)?;
+                if flush_at != 0 && il + 1 == flush_at {
+                    batch.flush()?;
+                }
+            }
+            self.encode_slots_head(&mut batch, t)
+        })();
+        if let Err(err) = res {
+            batch.finish().ok();
+            return Err(err);
+        }
+        batch.finish()?;
+
+        for slot in slots.iter_mut() {
+            slot.pos += 1;
+        }
+        let raw = self.s.argmax_idx.read_i32(0, t);
+        let mut out = Vec::with_capacity(t);
+        for v in raw {
+            out.push(
+                u32::try_from(v)
+                    .map_err(|_| Error::Format(format!("nemo fanout argmax returned {v}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    fn encode_block_slots(
+        &self,
+        batch: &mut Batch<'_>,
+        il: usize,
+        slots: &[&mut Self],
+    ) -> Result<()> {
+        let t = slots.len();
+        let cfg = &self.cfg;
+        let n_embd = cfg.n_embd;
+        let sh = self.hc(t);
+        let streams = self.s.streams.f32s(0, t * n_embd * cfg.n_stream);
+        let cur = self.s.cur.f32s(0, t * n_embd);
+        let routed = self.s.routed.f32s(0, t * n_embd);
+        let upd = self.s.upd.f32s(0, t * n_embd);
+        let lw = &self.w.layers[il];
+        if let FfnRes::Moe(m) = &lw.ffn {
+            hc_read_pair(
+                batch,
+                sh,
+                streams,
+                lw.attn_read.read.all(),
+                lw.attn_read.norm.all(),
+                cur,
+                m.read.read.all(),
+                m.read.norm.all(),
+                routed,
+                cfg.rms_eps,
+            )?;
+        } else {
+            hc_read(
+                batch,
+                sh,
+                streams,
+                lw.attn_read.read.all(),
+                lw.attn_read.norm.all(),
+                cur,
+                cfg.rms_eps,
+            )?;
+        }
+        match &lw.mixer {
+            MixerRes::Gdn(gw) => self.encode_gdn_slots(batch, il, gw, cur, upd, slots)?,
+            MixerRes::Attn(aw) => self.encode_attn_slots(batch, il, aw, cur, upd, slots)?,
+        }
+        if let Some((sc, dirs)) = &self.steering
+            && sc.attn_scale() != 0.0
+        {
+            self.encode_steer_rows(batch, upd, dirs.all(), il, t, sc.attn_scale())?;
+        }
+        if let (Some(rd), Some(wr)) = (&lw.ffn_read, &lw.ffn_write) {
+            hc_write_read(
+                batch,
+                sh,
+                streams,
+                lw.attn_write.mix.all(),
+                lw.attn_write.write.all(),
+                upd,
+                rd.read.all(),
+                rd.norm.all(),
+                cur,
+                cfg.rms_eps,
+            )?;
+            match &lw.ffn {
+                FfnRes::Moe(m) => moe::block(batch, cfg, &self.s.moe, m, cur, routed, upd, t)?,
+                FfnRes::Dense(d) => moe::dense(batch, cfg, &self.s.moe, d, cur, upd, t)?,
+                FfnRes::None => {
+                    return Err(Error::Format(format!(
+                        "nemo graph: block {il} reads for an FFN it does not have"
+                    )));
+                }
+            }
+            hc_write(batch, sh, streams, wr.mix.all(), wr.write.all(), upd)?;
+        } else {
+            hc_write(
+                batch,
+                sh,
+                streams,
+                lw.attn_write.mix.all(),
+                lw.attn_write.write.all(),
+                upd,
+            )?;
+        }
+        if let Some((sc, dirs)) = &self.steering
+            && sc.ffn_scale() != 0.0
+        {
+            self.encode_steer_streams(batch, streams, dirs.all(), il, t, sc.ffn_scale())?;
+        }
+        Ok(())
+    }
+
+    fn encode_gdn_slots(
+        &self,
+        batch: &mut Batch<'_>,
+        il: usize,
+        gw: &GdnRes,
+        cur: View<'_>,
+        upd: View<'_>,
+        slots: &[&mut Self],
+    ) -> Result<()> {
+        let t = slots.len();
+        let cfg = &self.cfg;
+        let (heads, dk, dv, steps) = (cfg.gdn_heads, cfg.gdn_dk, cfg.gdn_dv, cfg.householder);
+        let ch = cfg.gdn_channels();
+        let (nq, nk, nv) = (heads * dk, steps * heads * dk, steps * heads * dv);
+        let qkv = self.s.qkv.f32s(0, t * ch);
+        let beta = self.s.beta.f32s(0, t * steps * heads);
+        let alpha = self.s.alpha.f32s(0, t * heads);
+        let gate = self.s.gate.f32s(0, t * heads * dv);
+        let mixed = self.s.mixed.f32s(0, t * heads * dv);
+        match &gw.qkv {
+            QkvRes::Fused(wqkv) => {
+                gemv(batch, qkv, wqkv, cur, t)?;
+                gemv(batch, gate, &gw.wg, cur, t)?;
+            }
+            QkvRes::Split { wq, wk, wv } => {
+                if t == 1 {
+                    gemv(batch, qkv.f32s(0, nq), wq, cur, 1)?;
+                    gemv(batch, qkv.f32s(nq, nk), wk, cur, 1)?;
+                    gemv(batch, qkv.f32s(nq + nk, nv), wv, cur, 1)?;
+                } else {
+                    let packed = self.s.packed.as_ref().ok_or_else(|| {
+                        Error::Format("nemo graph: split GDN qkv without packed scratch".into())
+                    })?;
+                    let pq = packed.f32s(0, t * nq);
+                    let pk = packed.f32s(t * nq, t * nk);
+                    let pv = packed.f32s(t * (nq + nk), t * nv);
+                    gemv(batch, pq, wq, cur, t)?;
+                    gemv(batch, pk, wk, cur, t)?;
+                    gemv(batch, pv, wv, cur, t)?;
+                    pack_cols(batch, pq, qkv, t, nq, ch, 0)?;
+                    pack_cols(batch, pk, qkv, t, nk, ch, nq)?;
+                    pack_cols(batch, pv, qkv, t, nv, ch, nq + nk)?;
+                }
+                gemv(batch, gate, &gw.wg, cur, t)?;
+            }
+        }
+        gemv(batch, beta, &gw.beta, cur, t)?;
+        gemv(batch, alpha, &gw.alpha, cur, t)?;
+        let mix_w = MixW::of(gw);
+        let (beta_row, alpha_row, gate_row) = (steps * heads, heads, heads * dv);
+        for (r, slot) in slots.iter().enumerate() {
+            let (Some(st), Some(conv)) = (&slot.gdn_s[il], &slot.gdn_conv[il]) else {
+                return Err(Error::Format(format!(
+                    "nemo fanout: slot {r} block {il} has no GDN state"
+                )));
+            };
+            let state = gdn::State {
+                s: st.all(),
+                conv: conv.all(),
+            };
+            let proj = Proj {
+                qkv: self.s.qkv.f32s(r * ch, ch),
+                beta: self.s.beta.f32s(r * beta_row, beta_row),
+                alpha: self.s.alpha.f32s(r * alpha_row, alpha_row),
+                gate: self.s.gate.f32s(r * gate_row, gate_row),
+            };
+            gdn::mix(
+                batch,
+                cfg,
+                &mix_w,
+                &state,
+                &proj,
+                self.s.mixed.f32s(r * gate_row, gate_row),
+                1,
+            )?;
+        }
+        gemv(batch, upd, &gw.wo, mixed, t)
+    }
+
+    fn encode_attn_slots(
+        &self,
+        batch: &mut Batch<'_>,
+        il: usize,
+        aw: &AttnRes,
+        cur: View<'_>,
+        upd: View<'_>,
+        slots: &[&mut Self],
+    ) -> Result<()> {
+        let t = slots.len();
+        let cfg = &self.cfg;
+        let (hd, nh, idim, ih) = (cfg.head_dim, cfg.n_head, cfg.idx_dim, cfg.idx_heads);
+        let q_rows = self.s.aq.f32s(0, t * nh * hd);
+        let k_rows = self.s.ak.f32s(0, t * hd);
+        let v_rows = self.s.av.f32s(0, t * hd);
+        let ik_rows = self.s.aik.f32s(0, t * idim);
+        let att_rows = self.s.att.f32s(0, t * nh * hd);
+        gemv(batch, q_rows, &aw.wq, cur, t)?;
+        gemv(batch, k_rows, &aw.wk, cur, t)?;
+        gemv(batch, v_rows, &aw.wv, cur, t)?;
+        gemv(batch, ik_rows, &aw.idx_k, cur, t)?;
+
+        let any_indexed = slots.iter().any(|s| indexer::active(cfg, s.pos, 1));
+        if any_indexed {
+            let xn = self.s.xn.f32s(0, t * cfg.n_embd);
+            norm::layer_norm(
+                batch,
+                Rows {
+                    n: cfg.n_embd,
+                    rows: t,
+                },
+                cur,
+                aw.idx_q_norm.all(),
+                aw.idx_q_norm_b.all(),
+                xn,
+                cfg.ln_eps,
+            )?;
+            let iq = self.s.iq.f32s(0, t * ih * idim);
+            let iw = self.s.iw.f32s(0, t * ih);
+            gemv(batch, iq, &aw.idx_q_b, xn, t)?;
+            gemv(batch, iw, &aw.idx_proj, cur, t)?;
+            indexer::scale_weights(batch, cfg, iw, t)?;
+        }
+
+        let q_row_w = nh * hd;
+        let iq_row_w = ih * idim;
+        for (r, slot) in slots.iter().enumerate() {
+            let cache: &AttnCache = slot.kv.layer(il).ok_or_else(|| {
+                Error::Format(format!("nemo fanout: slot {r} block {il} has no KV cache"))
+            })?;
+            let pos0 = slot.pos;
+            attn::store_kv(
+                batch,
+                cache,
+                self.s.ak.f32s(r * hd, hd),
+                self.s.av.f32s(r * hd, hd),
+                pos0,
+                1,
+            )?;
+            indexer::store_keys(
+                batch,
+                cfg,
+                cache,
+                self.s.aik.f32s(r * idim, idim),
+                aw.idx_k_norm.all(),
+                aw.idx_k_norm_b.all(),
+                pos0,
+                1,
+            )?;
+            let sel = if indexer::active(cfg, pos0, 1) {
+                let sel = Sel {
+                    tokens: self.s.sel_tok.view(0, cfg.idx_top_k * 4),
+                    n: self.s.sel_n.view(0, 4),
+                    stride: cfg.idx_top_k,
+                };
+                indexer::select(
+                    batch,
+                    cfg,
+                    &self.s.idx,
+                    cache,
+                    self.s.iq.f32s(r * iq_row_w, iq_row_w),
+                    self.s.iw.f32s(r * ih, ih),
+                    &sel,
+                    pos0,
+                    1,
+                )?
+                .then_some(sel)
+            } else {
+                None
+            };
+            attn::attend(
+                batch,
+                cfg,
+                &self.s.attn,
+                cache,
+                self.s.aq.f32s(r * q_row_w, q_row_w),
+                sel.as_ref(),
+                self.s.att.f32s(r * q_row_w, q_row_w),
+                pos0,
+                1,
+            )?;
+        }
+        gemv(batch, upd, &aw.wo, att_rows, t)
+    }
+
+    fn encode_slots_head(&self, batch: &mut Batch<'_>, t: usize) -> Result<()> {
+        let cfg = &self.cfg;
+        let streams = self.s.streams.f32s(0, t * cfg.n_embd * cfg.n_stream);
+        let heads = self.s.head.f32s(0, t * cfg.n_embd);
+        hc_read(
+            batch,
+            self.hc(t),
+            streams,
+            self.w.head_read.all(),
+            self.w.output_norm.all(),
+            heads,
+            cfg.rms_eps,
+        )?;
+        let logits = self.s.logits.f32s(0, t * cfg.n_vocab);
+        gemv(batch, logits, &self.w.output, heads, t)?;
+        for j in 0..t {
+            self.encode_argmax(
+                batch,
+                self.s.logits.f32s(j * cfg.n_vocab, cfg.n_vocab),
+                self.s.argmax_idx.view(j * 4, 4),
+                cfg.n_vocab,
+            )?;
+        }
+        Ok(())
     }
 
     /// The model's configuration.

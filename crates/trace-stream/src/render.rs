@@ -2226,21 +2226,20 @@ impl<W: Write> TokenRenderer<W> {
 /// Only single and double backtick spans count; a fence run (three or more)
 /// is left alone. A span never outlives its line, so an unmatched backtick
 /// cannot hold the thought open past the next newline.
-/// Maximum bytes an inline code span inside `<think>` can stay open before
-/// being treated as unmatched backticks. Keeps a stray `` ` `` or empty ` `` `
-/// in a single-line `<think>` block from swallowing the real `</think>`
-/// hundreds of bytes later, while still protecting genuine `` `</think>` ``
-/// quotes.
-const MAX_THINK_CODE_SPAN: usize = 64;
-
+/// Tracks single-backtick inline code spans inside `<think>` so a quoted
+/// `` `</think>` `` stays thinking text.
+///
+/// Only single-backtick runs (`run == 1`) toggle the span: ` `` ` is almost
+/// always empty backticks (e.g. an empty `$ARGUMENTS` template) and ` ``` ` is
+/// a fence, neither of which should hold a single-line `<think>` open until
+/// the real `</think>`. Spans have no arbitrary byte cap (which would invert
+/// backtick parity after long inline commands), and reset at every newline.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ThinkCodeSpan {
     /// Length of the backtick run being read, not yet settled.
     run: usize,
-    /// Length of the run that opened the current span; 0 outside one.
-    open: usize,
-    /// Bytes seen since `open` became non-zero.
-    span_len: usize,
+    /// Whether we are currently inside a single-backtick inline code span.
+    open: bool,
 }
 
 impl ThinkCodeSpan {
@@ -2252,14 +2251,7 @@ impl ThinkCodeSpan {
         }
         self.settle();
         if c == b'\n' {
-            self.open = 0;
-            self.span_len = 0;
-        } else if self.open != 0 {
-            self.span_len += 1;
-            if self.span_len > MAX_THINK_CODE_SPAN {
-                self.open = 0;
-                self.span_len = 0;
-            }
+            self.open = false;
         }
     }
 
@@ -2267,7 +2259,7 @@ impl ThinkCodeSpan {
     pub(crate) fn quoted(self) -> bool {
         let mut s = self;
         s.settle();
-        s.open != 0
+        s.open
     }
 
     pub(crate) fn reset(&mut self) {
@@ -2276,21 +2268,8 @@ impl ThinkCodeSpan {
 
     fn settle(&mut self) {
         let run = std::mem::take(&mut self.run);
-        if run == 0 || run >= 3 {
-            return;
-        }
-        if self.open == 0 {
-            self.open = run;
-            self.span_len = 0;
-        } else if self.open == run {
-            self.open = 0;
-            self.span_len = 0;
-        } else {
-            self.span_len += run;
-            if self.span_len > MAX_THINK_CODE_SPAN {
-                self.open = 0;
-                self.span_len = 0;
-            }
+        if run == 1 {
+            self.open = !self.open;
         }
     }
 }

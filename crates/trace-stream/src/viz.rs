@@ -4252,6 +4252,27 @@ mod qwen_dialect_tests {
         assert_eq!(done.calls[0].arg_value("path"), Some("."));
     }
 
+    /// A long (>64-byte) backtick-quoted command followed by another backtick
+    /// span on the same single-line `<think>` must keep balanced backtick
+    /// parity so `</think>` still closes thinking and the following Mistral
+    /// tool call parses.
+    #[test]
+    fn long_backtick_command_in_single_line_think_preserves_parity() {
+        let mut sr = StreamRenderer::with_syntax(Cap::default(), ToolSyntax::Mistral);
+        let long_cmd = "gh api graphql -f query='query { user(login: \"aovestdipaperino\") { repositories(first: 100) { nodes { name url privacy } } } }'";
+        sr.push(format!(
+            "<think>Use `{long_cmd}`. GraphQL `privacy` perhaps enum. I'll run.</think>\
+             [TOOL_CALLS]bash[ARGS]{{\"command\": \"echo ok\"}}"
+        ));
+        sr.finish();
+        let done = sr.finished();
+        assert_eq!(done.error, None, "{:?}", sr.sink().visible);
+        assert!(!done.ended_in_think, "real </think> must close thinking");
+        assert_eq!(done.calls.len(), 1, "{:?}", done.calls);
+        assert_eq!(done.calls[0].name, "bash");
+        assert_eq!(done.calls[0].arg_value("command"), Some("echo ok"));
+    }
+
     const FLINT_CALL: &str = "<tool_call>read<arg_key>path</arg_key><arg_value>Cargo.toml</arg_value><arg_key>max_lines</arg_key><arg_value>20</arg_value></tool_call>";
 
     /// A renderer built for Flint reads `<tool_call>` as a Flint stanza: one

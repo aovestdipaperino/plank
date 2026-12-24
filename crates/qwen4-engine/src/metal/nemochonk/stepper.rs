@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use super::graph::{DEFAULT_CHUNK, MtpCkpt, NemoGraph, Out};
+use super::graph::{DEFAULT_CHUNK, MAX_FANOUT_ROWS, MtpCkpt, NemoGraph, Out};
 use crate::metal::{Buffer, Context};
 use crate::nemochonk::forward::{LayerState, State};
 use crate::nemochonk::model::Model;
@@ -51,6 +51,12 @@ pub struct NemoMetalCkpt {
 pub struct NemoMetalStepper {
     graph: NemoGraph,
     ctx: Arc<Context>,
+    /// Batched multi-slot decode driver while a fan-out is live.
+    fanout: Option<NemoGraph>,
+}
+
+fn batch_fanout_enabled() -> bool {
+    std::env::var("PLANK_NEMO_FANOUT_BATCH").map_or(true, |v| v != "0")
 }
 
 /// Loads `model` on Metal with room for `cap` positions (never more than the
@@ -91,7 +97,11 @@ impl NemoMetalStepper {
     /// As [`NemoGraph::open`].
     pub fn with_chunk(ctx: Arc<Context>, model: &Model, cap: usize, chunk: usize) -> Result<Self> {
         let graph = NemoGraph::open(Arc::clone(&ctx), model, cap, chunk)?;
-        Ok(Self { graph, ctx })
+        Ok(Self {
+            graph,
+            ctx,
+            fanout: None,
+        })
     }
 
     /// As [`Self::with_chunk`], for a session keeping `checkpoints`
@@ -108,7 +118,11 @@ impl NemoMetalStepper {
         checkpoints: usize,
     ) -> Result<Self> {
         let graph = NemoGraph::open_for(Arc::clone(&ctx), model, cap, chunk, checkpoints)?;
-        Ok(Self { graph, ctx })
+        Ok(Self {
+            graph,
+            ctx,
+            fanout: None,
+        })
     }
 
     /// The graph, for diagnostics and tests.
@@ -396,6 +410,62 @@ impl Stepper for NemoMetalStepper {
         Ok(Self {
             graph,
             ctx: Arc::clone(&self.ctx),
+            fanout: None,
         })
+    }
+
+    /// Allocates the batched multi-slot driver unless
+    /// `PLANK_NEMO_FANOUT_BATCH=0`, which keeps interleaved per-slot steps.
+    fn begin_fanout(&mut self, n: usize) -> Result<()> {
+        self.fanout = if batch_fanout_enabled() && n <= MAX_FANOUT_ROWS {
+            Some(self.graph.fanout_driver(n)?)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    fn end_fanout(&mut self) {
+        self.fanout = None;
+    }
+
+    /// One batched GPU pass over every active slot
+    /// ([`NemoGraph::forward_slots_greedy`]) when a driver is live, else the
+    /// slots one after another.
+    fn forward_greedy_slots(
+        &mut self,
+        slots: &mut [Self],
+        active: &[(usize, u32)],
+    ) -> Result<Vec<u32>> {
+        let Some(driver) = self
+            .fanout
+            .as_mut()
+            .filter(|d| active.len() <= d.fanout_driver_rows())
+        else {
+            let mut out = Vec::with_capacity(active.len());
+            for &(sid, tok) in active {
+                let slot = slots
+                    .get_mut(sid)
+                    .ok_or_else(|| Error::Format(format!("nemochonk: no fan-out slot {sid}")))?;
+                out.push(slot.forward_greedy(tok)?);
+            }
+            return Ok(out);
+        };
+        if active.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_index: Vec<Option<&mut NemoGraph>> =
+            slots.iter_mut().map(|s| Some(&mut s.graph)).collect();
+        let mut graphs: Vec<&mut NemoGraph> = Vec::with_capacity(active.len());
+        let mut toks: Vec<u32> = Vec::with_capacity(active.len());
+        for &(sid, tok) in active {
+            let g = by_index
+                .get_mut(sid)
+                .and_then(Option::take)
+                .ok_or_else(|| Error::Format(format!("nemochonk: no fan-out slot {sid}")))?;
+            graphs.push(g);
+            toks.push(tok);
+        }
+        driver.forward_slots_greedy(&mut graphs, &toks)
     }
 }

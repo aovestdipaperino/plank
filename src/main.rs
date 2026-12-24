@@ -1781,6 +1781,129 @@ fn route_native_with(
 ///
 /// # Errors
 /// As [`make_native_engine`].
+/// Animated stderr progress bar shown while a local or hosted model is loading.
+///
+/// Replaces the two-line `plank: loading model ...` / `plank: model ready: ...`
+/// pair with a single in-place bouncing progress bar on a TTY that resolves to
+/// a completed line with elapsed time, and falls back to a plain one-line ready
+/// message when stderr is not a terminal.
+struct ModelLoadBar {
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    started: std::time::Instant,
+    is_tty: bool,
+    finished: bool,
+}
+
+const LOAD_BAR_WIDTH: usize = 16;
+const LOAD_PILL_WIDTH: usize = 4;
+const LOAD_SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+fn render_load_frame(tick: usize, label: &str, elapsed_secs: f64) -> String {
+    let spin = LOAD_SPINNER[tick % LOAD_SPINNER.len()];
+    let travel = LOAD_BAR_WIDTH - LOAD_PILL_WIDTH;
+    let phase = tick % (travel * 2);
+    let pos = if phase <= travel {
+        phase
+    } else {
+        travel * 2 - phase
+    };
+    let mut bar = String::with_capacity(LOAD_BAR_WIDTH * 3);
+    for i in 0..LOAD_BAR_WIDTH {
+        if i >= pos && i < pos + LOAD_PILL_WIDTH {
+            bar.push('━');
+        } else {
+            bar.push('─');
+        }
+    }
+    format!(
+        "\r\x1b[2K  \x1b[32m{spin}\x1b[0m \x1b[2m[\x1b[0m\x1b[32m{bar}\x1b[0m\x1b[2m]\x1b[0m loading {label} \x1b[2m({elapsed_secs:.1}s)\x1b[0m"
+    )
+}
+
+fn render_load_done(model_name: &str, device: &str, elapsed_secs: f64) -> String {
+    let bar: String = std::iter::repeat_n('━', LOAD_BAR_WIDTH).collect();
+    format!(
+        "\r\x1b[2K  \x1b[32m✓\x1b[0m \x1b[2m[\x1b[0m\x1b[32m{bar}\x1b[0m\x1b[2m]\x1b[0m {model_name} \x1b[2m({device}) · {elapsed_secs:.1}s\x1b[0m\n"
+    )
+}
+
+impl ModelLoadBar {
+    fn start(model: &std::path::Path, detail: Option<&str>) -> Self {
+        use std::io::Write as _;
+        let name = model
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map_or_else(|| model.display().to_string(), str::to_owned);
+        let label = match detail {
+            Some(d) => format!("{name} ({d})"),
+            None => name,
+        };
+        let started = std::time::Instant::now();
+        let is_tty = !cfg!(test) && std::io::stderr().is_terminal();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let handle = if is_tty {
+            let done_bg = std::sync::Arc::clone(&done);
+            Some(std::thread::spawn(move || {
+                let mut tick = 0usize;
+                while !done_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    let line = render_load_frame(tick, &label, started.elapsed().as_secs_f64());
+                    let mut err = std::io::stderr().lock();
+                    let _ = err.write_all(line.as_bytes());
+                    let _ = err.flush();
+                    drop(err);
+                    tick = tick.wrapping_add(1);
+                    std::thread::sleep(std::time::Duration::from_millis(80));
+                }
+            }))
+        } else {
+            None
+        };
+        Self {
+            done,
+            handle,
+            started,
+            is_tty,
+            finished: false,
+        }
+    }
+
+    fn stop_thread(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+
+    fn finish(mut self, model_name: impl AsRef<str>, device: &str) {
+        use std::io::Write as _;
+        let model_name = model_name.as_ref();
+        self.finished = true;
+        self.stop_thread();
+        let elapsed = self.started.elapsed().as_secs_f64();
+        if self.is_tty {
+            let line = render_load_done(model_name, device, elapsed);
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(line.as_bytes());
+            let _ = err.flush();
+        } else {
+            eprintln!("plank: model ready: {model_name} ({device})");
+        }
+    }
+}
+
+impl Drop for ModelLoadBar {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+        self.stop_thread();
+        if !self.finished && self.is_tty {
+            let mut err = std::io::stderr().lock();
+            let _ = err.write_all(b"\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+}
+
 #[cfg(feature = "nemochonk")]
 fn make_nemochonk_engine(
     cfg: &AgentConfig,
@@ -1814,7 +1937,7 @@ fn make_nemochonk_engine(
     } else {
         None
     };
-    eprintln!("plank: loading model {}...", model.display());
+    let load_bar = ModelLoadBar::start(&model, None);
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size
     } else {
@@ -1839,11 +1962,7 @@ fn make_nemochonk_engine(
         steering.as_ref(),
     )
     .map_err(|e| e.to_string())?;
-    eprintln!(
-        "plank: model ready: {} ({})",
-        engine.model_name(),
-        engine.device_name()
-    );
+    load_bar.finish(engine.model_name(), engine.device_name());
     if let (Some(name), Some(st)) = (cfg.engine.dir_steering.as_deref(), steering.as_ref())
         && (st.attn_scale != 0.0 || st.ffn_scale != 0.0)
     {
@@ -1910,7 +2029,7 @@ fn make_qwen4_engine(
     } else {
         None
     };
-    eprintln!("plank: loading model {}...", model.display());
+    let load_bar = ModelLoadBar::start(&model, None);
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size
     } else {
@@ -1935,11 +2054,7 @@ fn make_qwen4_engine(
         steering.as_ref(),
     )
     .map_err(|e| e.to_string())?;
-    eprintln!(
-        "plank: model ready: {} ({})",
-        engine.model_name(),
-        engine.device_name()
-    );
+    load_bar.finish(engine.model_name(), engine.device_name());
     if let (Some(name), Some(st)) = (cfg.engine.dir_steering.as_deref(), steering.as_ref())
         && (st.attn_scale != 0.0 || st.ffn_scale != 0.0)
     {
@@ -2029,14 +2144,10 @@ fn spawn_engine_host(
         use std::os::unix::process::CommandExt as _;
         cmd.process_group(0);
     }
-    eprintln!(
-        "plank: loading model {} in an engine host (log: {})...",
-        sel.main.display(),
-        log_path.display()
-    );
+    let load_bar = ModelLoadBar::start(&sel.main, Some("engine host"));
     let engine = plank::pluginengine::PluginEngine::spawn_command(cmd, syntax.id())
         .map_err(|e| format!("engine host: {e} (see {})", log_path.display()))?;
-    eprintln!("plank: model ready: {} (engine host)", engine.model_name());
+    load_bar.finish(engine.model_name(), "engine host");
     Ok((Box::new(engine), None))
 }
 
@@ -2361,16 +2472,13 @@ fn start_plugin(
     // anything starts; each (re)spawn opens it again for its own stderr.
     plugin_command_in(&home, plugin, args.clone())
         .map_err(|e| format!("cannot open {}: {e}", log_path.display()))?;
-    eprintln!(
-        "plank: loading model {} in {} (log: {})...",
-        model.display(),
-        plugin.display(),
-        log_path.display()
-    );
+    let load_bar = ModelLoadBar::start(model, Some(family.name));
     let spawn = plugin_spawn_fn(family, home.clone(), plugin.to_path_buf(), args, check);
     let note: plank::pluginengine::CrashNote = Box::new(plank::enginenote::post);
-    plank::pluginengine::PluginEngine::with_respawn(spawn, syntax, note)
-        .map_err(|e| format!("{} plugin: {e} (see {})", family.name, log_path.display()))
+    let engine = plank::pluginengine::PluginEngine::with_respawn(spawn, syntax, note)
+        .map_err(|e| format!("{} plugin: {e} (see {})", family.name, log_path.display()))?;
+    load_bar.finish(engine.model_name(), &format!("{} plugin", family.name));
+    Ok(engine)
 }
 
 /// Installs and trusts the managed plugin `entry` under `home` when it
@@ -2426,11 +2534,6 @@ fn spawn_flint_plugin(
     plank::download::ensure_model(sel)?;
     let syntax = trace_stream::syntax::ToolSyntax::Flint;
     let engine = start_plugin(&FLINT, model, plugin, args, check, syntax.id())?;
-    eprintln!(
-        "plank: model ready: {} ({} plugin)",
-        engine.model_name(),
-        FLINT.name
-    );
     Ok((Box::new(engine), None))
 }
 
@@ -2568,7 +2671,7 @@ fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     {
         eprintln!("plank: mtp companion unavailable ({e}); continuing without MTP");
     }
-    eprintln!("plank: loading model {}...", model.display());
+    let load_bar = ModelLoadBar::start(&model, None);
     // With no explicit `-c`, the configured window is the DeepSeek default
     // (1,048,576 tokens) and says nothing about this model: `0` lets the
     // engine size it from the RAM (`nativeengine::default_ctx`), up to the
@@ -2580,11 +2683,7 @@ fn make_native_engine<F: plank::nativeengine::NativeFamily>(
     };
     let backend = cfg.backend;
     let engine = NativeEngine::<F>::open(&model, ctx, backend).map_err(|e| e.to_string())?;
-    eprintln!(
-        "plank: model ready: {} ({})",
-        engine.model_name(),
-        engine.device_name()
-    );
+    load_bar.finish(engine.model_name(), engine.device_name());
     if ctx == 0 {
         #[allow(clippy::cast_precision_loss)]
         let kv_gb = engine.kv_bytes_at_ctx() as f64 / f64::from(1u32 << 30);
