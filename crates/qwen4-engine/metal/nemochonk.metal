@@ -202,6 +202,38 @@ kernel void kernel_nemo_layer_norm(
     for (uint i = tid; i < n; i += nth) o[i] = (xr[i] - mean) * scale * w[i] + b[i];
 }
 
+/* Same as kernel_nemo_layer_norm, writing f16 rows directly into cache.idx_k
+ * when PLANK_NEMO_IDX_F16 is enabled (halves indexer key cache bandwidth). */
+[[host_name("kernel_nemo_layer_norm_f16")]]
+kernel void kernel_nemo_layer_norm_f16(
+        constant nemo_norm_args &args,
+        device const float *x,
+        device const float *w,
+        device const float *b,
+        device half *out,
+        uint row [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort nth [[threads_per_threadgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    if (row >= args.rows) return;
+    threadgroup float red[32];
+    const uint n = args.n;
+    device const float *xr = x + (uint64_t)row * n;
+    device half *o = out + (uint64_t)row * n;
+    float sum = 0.0f;
+    for (uint i = tid; i < n; i += nth) sum += xr[i];
+    const float mean = nemo_tg_sum(sum, red, nth, sgitg, tiisg) / (float)n;
+    float sq = 0.0f;
+    for (uint i = tid; i < n; i += nth) {
+        const float c = xr[i] - mean;
+        sq += c * c;
+    }
+    const float var = nemo_tg_sum(sq, red, nth, sgitg, tiisg) / (float)n;
+    const float scale = 1.0f / sqrt(var + args.eps);
+    for (uint i = tid; i < n; i += nth) o[i] = half((xr[i] - mean) * scale * w[i] + b[i]);
+}
+
 /* L2 norm in place (`build_gdn_l2_norm`), one threadgroup per row:
  * x *= 1 / sqrt(sum x^2 + eps). Every thread reads its own elements for the
  * sum before the barrier inside nemo_tg_sum, so the in-place write is safe. */

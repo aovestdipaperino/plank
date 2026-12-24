@@ -1204,6 +1204,49 @@ impl Batch<'_> {
         Ok(())
     }
 
+    /// Commits and waits for everything encoded so far, returning the summed
+    /// GPU time in nanoseconds, and opens a fresh command buffer on the same
+    /// queue. Used for per-stage kernel profiling (`PLANK_NEMO_TIMING=2`).
+    ///
+    /// # Errors
+    /// When a command buffer fails to allocate or complete.
+    pub fn sync_gpu_ns(&mut self) -> Result<u64> {
+        if let Some(enc) = self.enc.take() {
+            enc.endEncoding();
+        }
+        let next = self.ctx.queue.commandBuffer();
+        self.cb.commit();
+        let Some(cb) = next else {
+            self.cb.waitUntilCompleted();
+            for cb in &self.committed {
+                cb.waitUntilCompleted();
+            }
+            return Err(metal_err("command buffer", "none"));
+        };
+        let prev = std::mem::replace(&mut self.cb, cb);
+        self.committed.push(prev);
+        let mut ns = 0u64;
+        for cb in self.committed.drain(..) {
+            cb.waitUntilCompleted();
+            if cb.status() != MTLCommandBufferStatus::Completed {
+                return Err(metal_err(
+                    "command buffer",
+                    cb.error()
+                        .map_or_else(|| "failed".to_owned(), |e| e.to_string()),
+                ));
+            }
+            let gpu = cb.GPUEndTime() - cb.GPUStartTime();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a command buffer's GPU seconds as nanoseconds"
+            )]
+            let add = (gpu.max(0.0) * 1e9) as u64;
+            ns += add;
+        }
+        Ok(ns)
+    }
+
     /// Commits and waits for this buffer and every buffer [`Batch::flush`]
     /// committed before it.
     ///

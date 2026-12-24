@@ -164,7 +164,11 @@ impl NemoMetalStepper {
                     if let Some(cache) = self.graph.kv().layer(il) {
                         a.k = f16_row(&cache.k, 0, rows * c.head_dim);
                         a.v = f16_row(&cache.v, 0, rows * c.head_dim);
-                        a.idx_k = cache.idx_k.read_f32(0, rows * c.idx_dim);
+                        a.idx_k = if cache.idx_f16() {
+                            f16_row(&cache.idx_k, 0, rows * c.idx_dim)
+                        } else {
+                            cache.idx_k.read_f32(0, rows * c.idx_dim)
+                        };
                     }
                 }
             }
@@ -340,7 +344,11 @@ impl Stepper for NemoMetalStepper {
                     if let Some(cache) = g.kv().layer(il) {
                         put_f16(&cache.k, &a.k);
                         put_f16(&cache.v, &a.v);
-                        cache.idx_k.write_f32(0, &a.idx_k);
+                        if cache.idx_f16() {
+                            put_f16(&cache.idx_k, &a.idx_k);
+                        } else {
+                            cache.idx_k.write_f32(0, &a.idx_k);
+                        }
                     }
                 }
             }

@@ -229,19 +229,20 @@ pub fn store_keys(
             "nemo indexer store_keys: ik overlaps the cache".into(),
         ));
     }
-    let rows = cache.idx_k.all().sub(pos0 * IDX_DIM * 4, t * IDX_DIM * 4);
-    norm::layer_norm(
-        batch,
-        Rows {
-            n: IDX_DIM,
-            rows: t,
-        },
-        ik,
-        norm_w,
-        norm_b,
-        rows,
-        cfg.ln_eps,
-    )
+    let elem = cache.idx_elem_bytes();
+    let rows = cache
+        .idx_k
+        .all()
+        .sub(pos0 * IDX_DIM * elem, t * IDX_DIM * elem);
+    let sh = Rows {
+        n: IDX_DIM,
+        rows: t,
+    };
+    if cache.idx_f16() {
+        norm::layer_norm_f16(batch, sh, ik, norm_w, norm_b, rows, cfg.ln_eps)
+    } else {
+        norm::layer_norm(batch, sh, ik, norm_w, norm_b, rows, cfg.ln_eps)
+    }
 }
 
 /// In place, `w *= 1/sqrt(idx_dim * idx_heads)` on the `t` tokens'
@@ -317,7 +318,7 @@ pub fn scores(
         n_head: u32_of(heads, "heads")?,
         head_dim: u32_of(IDX_DIM, "dim")?,
         pos0: u32_of(pos0, "pos0")?,
-        cache_f16: 0,
+        cache_f16: u32::from(cache.idx_f16()),
         row_group_size: 1,
         pad0: 0,
         q_token_stride: u64_of(heads * IDX_DIM * 4),

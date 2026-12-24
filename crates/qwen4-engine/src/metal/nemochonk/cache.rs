@@ -25,6 +25,13 @@ pub const fn block_bytes_per_token(head_dim: usize, idx_dim: usize) -> usize {
     2 * head_dim * 2 + idx_dim * 4
 }
 
+/// Whether `AttnCache::idx_k` is stored in `f16` (`PLANK_NEMO_IDX_F16=1`)
+/// instead of `f32`, halving lightning-indexer key cache bandwidth and size.
+#[must_use]
+pub fn idx_f16_from_env() -> bool {
+    std::env::var("PLANK_NEMO_IDX_F16").is_ok_and(|v| v == "1")
+}
+
 /// One attention block's cache.
 #[derive(Debug)]
 pub struct AttnCache {
@@ -32,11 +39,12 @@ pub struct AttnCache {
     pub k: Buffer,
     /// f16 `[cap][head_dim]`.
     pub v: Buffer,
-    /// f32 `[cap][idx_dim]`.
+    /// f32 or f16 `[cap][idx_dim]` (see [`Self::idx_f16`]).
     pub idx_k: Buffer,
     cap: usize,
     head_dim: usize,
     idx_dim: usize,
+    idx_f16: bool,
 }
 
 impl AttnCache {
@@ -45,6 +53,20 @@ impl AttnCache {
     /// # Errors
     /// `cap == 0`, a zero width, or a failed allocation.
     pub fn new(ctx: &Context, cap: usize, head_dim: usize, idx_dim: usize) -> Result<Self> {
+        Self::with_idx_f16(ctx, cap, head_dim, idx_dim, idx_f16_from_env())
+    }
+
+    /// As [`Self::new`], with explicit `idx_f16` storage choice.
+    ///
+    /// # Errors
+    /// As [`Self::new`].
+    pub fn with_idx_f16(
+        ctx: &Context,
+        cap: usize,
+        head_dim: usize,
+        idx_dim: usize,
+        idx_f16: bool,
+    ) -> Result<Self> {
         if cap == 0 || head_dim == 0 || idx_dim == 0 {
             return Err(Error::Format(format!(
                 "nemo AttnCache: cap {cap} head_dim {head_dim} idx_dim {idx_dim}"
@@ -53,14 +75,28 @@ impl AttnCache {
         let kv = cap
             .checked_mul(head_dim * 2)
             .ok_or_else(|| Error::Format(format!("nemo AttnCache: cap {cap} overflows")))?;
+        let idx_elem = if idx_f16 { 2 } else { 4 };
         Ok(Self {
             k: ctx.buffer_lazy(kv)?,
             v: ctx.buffer_lazy(kv)?,
-            idx_k: ctx.buffer_lazy(cap * idx_dim * 4)?,
+            idx_k: ctx.buffer_lazy(cap * idx_dim * idx_elem)?,
             cap,
             head_dim,
             idx_dim,
+            idx_f16,
         })
+    }
+
+    /// Whether `idx_k` holds `f16` elements (`2` bytes) instead of `f32` (`4`).
+    #[must_use]
+    pub const fn idx_f16(&self) -> bool {
+        self.idx_f16
+    }
+
+    /// Bytes per `idx_k` element (`2` for f16, `4` for f32).
+    #[must_use]
+    pub const fn idx_elem_bytes(&self) -> usize {
+        if self.idx_f16 { 2 } else { 4 }
     }
 
     /// Positions the cache holds.

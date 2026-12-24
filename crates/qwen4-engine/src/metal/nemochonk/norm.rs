@@ -103,6 +103,46 @@ pub fn layer_norm(
     )
 }
 
+/// Same as [`layer_norm`], writing `f16` rows into `out` (`sh.n * sh.rows * 2` bytes).
+///
+/// # Errors
+/// As [`layer_norm`].
+pub fn layer_norm_f16(
+    batch: &mut Batch<'_>,
+    sh: Rows,
+    x: View<'_>,
+    w: View<'_>,
+    b: View<'_>,
+    out: View<'_>,
+    eps: f32,
+) -> Result<()> {
+    let args = sh.args(eps)?;
+    need(&x, sh.n * sh.rows, "x")?;
+    need(&w, sh.n, "w")?;
+    need(&b, sh.n, "b")?;
+    if out.bytes() < sh.n * sh.rows * 2 {
+        return Err(Error::Format(format!(
+            "nemo layer_norm_f16: out holds {} bytes, need {}",
+            out.bytes(),
+            sh.n * sh.rows * 2
+        )));
+    }
+    if sh.rows == 0 {
+        return Ok(());
+    }
+    batch.dispatch(
+        "kernel_nemo_layer_norm_f16",
+        0,
+        &Args::new()
+            .val(0, &args)
+            .buf(1, x)
+            .buf(2, w)
+            .buf(3, b)
+            .buf(4, out),
+        Grid::Groups([sh.rows, 1, 1], [ROW_THREADS, 1, 1]),
+    )
+}
+
 /// `kernel_nemo_l2_norm`, in place on each row of `x`:
 /// `x *= 1 / sqrt(sum x^2 + eps)` (`build_gdn_l2_norm`, eps `1e-6`).
 ///

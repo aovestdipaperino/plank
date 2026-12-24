@@ -30,7 +30,9 @@
 //! [`attn::attend`] and [`indexer::select`] reuse their scratch between
 //! dispatches.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use super::attn::{self, Sel};
 use super::cache::{AttnCache, KvCache, block_bytes_per_token};
@@ -97,6 +99,189 @@ fn mtp_draft_rows_from_env(n_vocab: usize) -> usize {
     {
         Some(0) | None => n_vocab,
         Some(r) => r.min(n_vocab).max(1),
+    }
+}
+
+/// Whether `NemoGraph::run` uses GPU-resident `Q8_0` embedding lookup
+/// (default on; `PLANK_NEMO_GPU_EMBD=0` falls back to host `pread` + scatter).
+fn gpu_embd_enabled() -> bool {
+    std::env::var("PLANK_NEMO_GPU_EMBD").map_or(true, |v| v != "0")
+}
+
+/// `PLANK_NEMO_TIMING` level: `0` off, `1` zero-sync per-op GPU/wall/MTP
+/// counters, `2` per-stage GPU kernel breakdown (inserts stage syncs).
+fn nemo_timing_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("PLANK_NEMO_TIMING")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(0, |n| u8::try_from(n.min(2)).unwrap_or(2))
+    })
+}
+
+fn elapsed_ns(start: Instant) -> u64 {
+    u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[derive(Debug, Default)]
+struct OpCounters {
+    calls: AtomicU64,
+    tokens: AtomicU64,
+    stage_ns: AtomicU64,
+    encode_ns: AtomicU64,
+    gpu_ns: AtomicU64,
+    wall_ns: AtomicU64,
+    read_ns: AtomicU64,
+}
+
+impl OpCounters {
+    fn record(&self, tokens: usize, stage: u64, encode: u64, gpu: u64, wall: u64, read: u64) {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.tokens.fetch_add(tokens as u64, Ordering::Relaxed);
+        self.stage_ns.fetch_add(stage, Ordering::Relaxed);
+        self.encode_ns.fetch_add(encode, Ordering::Relaxed);
+        self.gpu_ns.fetch_add(gpu, Ordering::Relaxed);
+        self.wall_ns.fetch_add(wall, Ordering::Relaxed);
+        self.read_ns.fetch_add(read, Ordering::Relaxed);
+    }
+
+    fn format_row(&self, name: &str) -> Option<String> {
+        let calls = self.calls.load(Ordering::Relaxed);
+        if calls == 0 {
+            return None;
+        }
+        let toks = self.tokens.load(Ordering::Relaxed);
+        #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+        let ms = |a: &AtomicU64| a.load(Ordering::Relaxed) as f64 / 1e6;
+        let (st, en, gp, wa, rd) = (
+            ms(&self.stage_ns),
+            ms(&self.encode_ns),
+            ms(&self.gpu_ns),
+            ms(&self.wall_ns),
+            ms(&self.read_ns),
+        );
+        #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+        let c = calls as f64;
+        #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+        let tps = if wa > 0.0 {
+            toks as f64 / (wa / 1000.0)
+        } else {
+            0.0
+        };
+        let overhead = (wa - gp).max(0.0);
+        Some(format!(
+            "{name:<12} calls={calls:>5} toks={toks:>7} wall={wa:>8.1}ms gpu={gp:>8.1}ms ({:.1}%) \
+             avg_gpu={:>6.2}ms stage={st:>6.1}ms enc={en:>6.1}ms sync={overhead:>6.1}ms read={rd:>5.1}ms eff={tps:>6.1} tok/s",
+            if wa > 0.0 { 100.0 * gp / wa } else { 0.0 },
+            gp / c,
+        ))
+    }
+}
+
+#[derive(Debug, Default)]
+struct StageCounters {
+    mtp_draft: AtomicU64,
+    hc: AtomicU64,
+    gdn_proj: AtomicU64,
+    gdn_mix: AtomicU64,
+    attn_proj: AtomicU64,
+    attn_core: AtomicU64,
+    moe: AtomicU64,
+    dense: AtomicU64,
+    head: AtomicU64,
+}
+
+#[derive(Debug, Default)]
+struct NemoProf {
+    prefill: OpCounters,
+    decode: OpCounters,
+    verify: OpCounters,
+    fanout: OpCounters,
+    mtp_commits: AtomicU64,
+    mtp_accepted: AtomicU64,
+    mtp_proposed: AtomicU64,
+    stages: StageCounters,
+}
+
+static NEMO_PROF: OnceLock<NemoProf> = OnceLock::new();
+
+fn prof() -> &'static NemoProf {
+    NEMO_PROF.get_or_init(NemoProf::default)
+}
+
+fn finish_stage(batch: &mut Batch<'_>, slot: &AtomicU64) -> Result<()> {
+    let ns = batch.sync_gpu_ns()?;
+    slot.fetch_add(ns, Ordering::Relaxed);
+    Ok(())
+}
+
+fn dump_nemo_prof() {
+    if nemo_timing_level() == 0 {
+        return;
+    }
+    let p = prof();
+    let mut lines = vec!["=== PLANK_NEMO_TIMING summary ===".to_owned()];
+    for (name, op) in [
+        ("prefill", &p.prefill),
+        ("decode", &p.decode),
+        ("spec_verify", &p.verify),
+        ("fanout", &p.fanout),
+    ] {
+        if let Some(row) = op.format_row(name) {
+            lines.push(row);
+        }
+    }
+    let commits = p.mtp_commits.load(Ordering::Relaxed);
+    if commits > 0 {
+        let acc = p.mtp_accepted.load(Ordering::Relaxed);
+        let prop = p.mtp_proposed.load(Ordering::Relaxed);
+        #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+        let avg_acc = acc as f64 / commits as f64;
+        #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+        let draft_accept_pct = if prop > 0 {
+            100.0 * acc.saturating_sub(commits) as f64 / prop as f64
+        } else {
+            0.0
+        };
+        lines.push(format!(
+            "mtp_accept   commits={commits} accepted_toks={acc} drafts_proposed={prop} avg_toks/step={avg_acc:.2} draft_accept={draft_accept_pct:.1}%"
+        ));
+    }
+    if nemo_timing_level() >= 2 {
+        let items = [
+            ("mtp_draft", p.stages.mtp_draft.load(Ordering::Relaxed)),
+            ("hc", p.stages.hc.load(Ordering::Relaxed)),
+            ("gdn_proj", p.stages.gdn_proj.load(Ordering::Relaxed)),
+            ("gdn_mix", p.stages.gdn_mix.load(Ordering::Relaxed)),
+            ("attn_proj", p.stages.attn_proj.load(Ordering::Relaxed)),
+            ("attn_core", p.stages.attn_core.load(Ordering::Relaxed)),
+            ("moe", p.stages.moe.load(Ordering::Relaxed)),
+            ("dense", p.stages.dense.load(Ordering::Relaxed)),
+            ("head", p.stages.head.load(Ordering::Relaxed)),
+        ];
+        let total: u64 = items.iter().map(|(_, v)| *v).sum();
+        if total > 0 {
+            lines.push("--- per-stage GPU time (PLANK_NEMO_TIMING=2) ---".to_owned());
+            for (name, ns) in items {
+                #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+                let ms = ns as f64 / 1e6;
+                #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+                let pct = 100.0 * ns as f64 / total as f64;
+                lines.push(format!("  {name:<10} {ms:>9.2} ms  ({pct:>5.1}%)"));
+            }
+            #[expect(clippy::cast_precision_loss, reason = "diagnostic timing report")]
+            let tot_ms = total as f64 / 1e6;
+            lines.push(format!("  {:<10} {tot_ms:>9.2} ms  (100.0%)", "TOTAL"));
+        }
+    }
+    let report = lines.join("\n") + "\n";
+    if let Ok(path) = std::env::var("PLANK_NEMO_TIMING_LOG")
+        && !path.is_empty()
+    {
+        let _ = std::fs::write(path, &report);
+    } else {
+        eprint!("{report}");
     }
 }
 
@@ -371,6 +556,7 @@ struct Scratch {
     logits: Buffer,
     argmax_tmp: Buffer,
     argmax_idx: Buffer,
+    tok_ids: Buffer,
     attn: attn::Scratch,
     idx: indexer::Scratch,
     moe: moe::Scratch,
@@ -453,6 +639,7 @@ impl Scratch {
             logits: ctx.buffer_lazy((head_rows * c.n_vocab).max(4) * 4)?,
             argmax_tmp: ctx.buffer_lazy(c.n_vocab.div_ceil(4096).max(1) * 8)?,
             argmax_idx: ctx.buffer_lazy((head_rows * 4).max(16))?,
+            tok_ids: ctx.buffer_lazy((chunk * 4).max(16))?,
             attn: attn::Scratch::new(ctx, c, chunk)?,
             idx: indexer::Scratch::new(ctx, cap, IDX_TILE.min(chunk))?,
             moe: moe::Scratch::new(ctx, c, chunk)?,
@@ -562,6 +749,15 @@ pub struct NemoGraph {
     pos: usize,
     cap: usize,
     chunk: usize,
+    is_primary: bool,
+}
+
+impl Drop for NemoGraph {
+    fn drop(&mut self) {
+        if self.is_primary {
+            dump_nemo_prof();
+        }
+    }
 }
 
 impl NemoGraph {
@@ -667,6 +863,7 @@ impl NemoGraph {
             pos: 0,
             cap,
             chunk,
+            is_primary: true,
         })
     }
 
@@ -729,9 +926,9 @@ impl NemoGraph {
         }
         if self.pos > 0 {
             let kv_bytes = self.pos * self.cfg.head_dim * 2;
-            let idx_bytes = self.pos * self.cfg.idx_dim * 4;
             for il in 0..self.cfg.n_layer {
                 if let (Some(d), Some(src)) = (kv.layer(il), self.kv.layer(il)) {
+                    let idx_bytes = self.pos * self.cfg.idx_dim * d.idx_elem_bytes();
                     pairs.push((d.k.view(0, kv_bytes), src.k.view(0, kv_bytes)));
                     pairs.push((d.v.view(0, kv_bytes), src.v.view(0, kv_bytes)));
                     pairs.push((d.idx_k.view(0, idx_bytes), src.idx_k.view(0, idx_bytes)));
@@ -763,6 +960,7 @@ impl NemoGraph {
             pos: self.pos,
             cap,
             chunk,
+            is_primary: false,
         })
     }
 
@@ -810,6 +1008,7 @@ impl NemoGraph {
             pos: 0,
             cap: self.cap,
             chunk: rows,
+            is_primary: false,
         })
     }
 
@@ -849,7 +1048,11 @@ impl NemoGraph {
                 )));
             }
         }
+        let timing = nemo_timing_level();
+        let t0 = (timing > 0).then(Instant::now);
         self.stage_run_embeddings(toks, false)?;
+        let stage_ns = t0.map_or(0, elapsed_ns);
+        let t_enc = (timing > 0).then(Instant::now);
         let ctx = Arc::clone(&self.ctx);
         let mut batch = ctx.batch()?;
         let res = (|| -> Result<()> {
@@ -866,7 +1069,14 @@ impl NemoGraph {
             batch.finish().ok();
             return Err(err);
         }
-        batch.finish()?;
+        let encode_ns = t_enc.map_or(0, elapsed_ns);
+        let gpu_ns = if timing > 0 {
+            batch.finish_gpu_ns()?
+        } else {
+            batch.finish()?;
+            0
+        };
+        let t_read = (timing > 0).then(Instant::now);
 
         for slot in slots.iter_mut() {
             slot.pos += 1;
@@ -878,6 +1088,13 @@ impl NemoGraph {
                 u32::try_from(v)
                     .map_err(|_| Error::Format(format!("nemo fanout argmax returned {v}")))?,
             );
+        }
+        if timing > 0 {
+            let read_ns = t_read.map_or(0, elapsed_ns);
+            let wall_ns = t0.map_or(0, elapsed_ns);
+            prof()
+                .fanout
+                .record(t, stage_ns, encode_ns, gpu_ns, wall_ns, read_ns);
         }
         Ok(out)
     }
@@ -1465,6 +1682,43 @@ impl NemoGraph {
         Ok(out)
     }
 
+    fn stage_gpu_token_ids(&self, toks: &[u32], run_mtp: bool) -> Result<usize> {
+        let mut ids = Vec::with_capacity(toks.len());
+        for &id in toks {
+            if id as usize >= self.cfg.n_vocab {
+                return Err(Error::Format(format!(
+                    "nemochonk: token {id} past the {} vocabulary",
+                    self.cfg.n_vocab
+                )));
+            }
+            ids.push(
+                i32::try_from(id)
+                    .map_err(|_| Error::Format(format!("nemochonk: token {id} overflows i32")))?,
+            );
+        }
+        self.s.tok_ids.write_i32(0, &ids);
+        if !run_mtp {
+            return Ok(0);
+        }
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::Format("nemo graph: missing MTP state".into()))?;
+        let m = mtp.catchup_toks.len();
+        if m > 0 {
+            let e = self.cfg.n_embd;
+            let mut raw = vec![0u8; self.w.embd.row_bytes()];
+            let mut ce = vec![0f32; m * e];
+            for (i, &id) in mtp.catchup_toks.iter().enumerate() {
+                self.w
+                    .embd
+                    .row_with_scratch(id, &mut raw, &mut ce[i * e..(i + 1) * e])?;
+            }
+            mtp.catchup_e.write_f32(0, &ce);
+        }
+        Ok(m)
+    }
+
     fn stage_run_embeddings(&self, toks: &[u32], run_mtp: bool) -> Result<usize> {
         let t = toks.len();
         let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
@@ -1514,6 +1768,7 @@ impl NemoGraph {
         Ok(m)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn run(&mut self, toks: &[u32], out: Out<'_>, mut sums: Option<&mut [f64]>) -> Result<()> {
         let t = toks.len();
         if t == 0 || t > self.chunk {
@@ -1536,12 +1791,24 @@ impl NemoGraph {
         }
         let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
         let run_mtp = self.has_mtp() && sums.is_none();
+        let timing = if sums.is_none() {
+            nemo_timing_level()
+        } else {
+            0
+        };
+        let t0 = (timing > 0).then(Instant::now);
+        let use_gpu_embd = gpu_embd_enabled() && self.w.embd_gpu.is_some();
         // Embeddings first: a bad token is refused before anything runs.
-        let catchup_n = self.stage_run_embeddings(toks, run_mtp)?;
+        let catchup_n = if use_gpu_embd {
+            self.stage_gpu_token_ids(toks, run_mtp)?
+        } else {
+            self.stage_run_embeddings(toks, run_mtp)?
+        };
+        let stage_ns = t0.map_or(0, elapsed_ns);
 
         let pos0 = self.pos;
         let ctx = Arc::clone(&self.ctx);
-        let flush_at = if sums.is_some() {
+        let flush_at = if sums.is_some() || timing >= 2 {
             0
         } else if t > 2 && self.cfg.n_layer > 8 {
             8
@@ -1550,7 +1817,30 @@ impl NemoGraph {
         } else {
             0
         };
+        let t_enc = (timing > 0).then(Instant::now);
         let mut batch = ctx.batch()?;
+        if use_gpu_embd {
+            let enc_res = (|| -> Result<()> {
+                self.encode_embd_to_streams_q8(&mut batch, self.s.tok_ids.view(0, t * 4), t)?;
+                if run_mtp {
+                    let mtp = self
+                        .mtp
+                        .as_ref()
+                        .ok_or_else(|| Error::Format("nemo graph: missing MTP state".into()))?;
+                    self.encode_embd_lookup_q8(
+                        &mut batch,
+                        self.s.tok_ids.view(0, t * 4),
+                        mtp.e.f32s(0, t * e),
+                        t,
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = enc_res {
+                batch.finish().ok();
+                return Err(err);
+            }
+        }
         for il in 0..self.cfg.n_layer {
             if let Err(err) = self.encode_block(&mut batch, il, pos0, t, None) {
                 // End the encoder before the error leaves: a batch dropped
@@ -1589,7 +1879,18 @@ impl NemoGraph {
             }
             None
         };
-        batch.finish()?;
+        let encode_ns = t_enc.map_or(0, elapsed_ns);
+        let gpu_ns = if timing >= 2 {
+            let ns = batch.finish_gpu_ns()?;
+            prof().stages.head.fetch_add(ns, Ordering::Relaxed);
+            ns
+        } else if timing == 1 {
+            batch.finish_gpu_ns()?
+        } else {
+            batch.finish()?;
+            0
+        };
+        let t_read = (timing > 0).then(Instant::now);
         self.pos += t;
         if let (Some(mtp), Some(p)) = (&mut self.mtp, new_mtp_pos) {
             mtp.pos = p;
@@ -1605,6 +1906,16 @@ impl NemoGraph {
                 *id = u32::try_from(raw)
                     .map_err(|_| Error::Format(format!("nemo graph: argmax returned {raw}")))?;
             }
+        }
+        if timing > 0 {
+            let read_ns = t_read.map_or(0, elapsed_ns);
+            let wall_ns = t0.map_or(0, elapsed_ns);
+            let op = if t > 1 {
+                &prof().prefill
+            } else {
+                &prof().decode
+            };
+            op.record(t, stage_ns, encode_ns, gpu_ns, wall_ns, read_ns);
         }
         Ok(())
     }
@@ -1859,6 +2170,7 @@ impl NemoGraph {
     /// Zero-host-sync single-batch speculative step: drafts `k` tokens on GPU
     /// using `embd_gpu` and verifies `[tok, d_0, ..., d_{k-1}]` in the same
     /// Metal command buffer (one `batch.finish()` total).
+    #[allow(clippy::too_many_lines)]
     fn spec_verify_fused(
         &mut self,
         tok: u32,
@@ -1889,6 +2201,8 @@ impl NemoGraph {
                 .copy_from_slice(&tok_i32.to_le_bytes());
         }
 
+        let timing = nemo_timing_level();
+        let t0 = (timing > 0).then(Instant::now);
         let t = k + 1;
         let pos0 = self.pos;
         let ctx = Arc::clone(&self.ctx);
@@ -1921,7 +2235,16 @@ impl NemoGraph {
                 )?;
             }
             self.encode_embd_to_streams_q8(&mut batch, mtp.spec_toks.view(0, t * 4), t)?;
-            let flush_at = if self.cfg.n_layer > 2 { 2 } else { 0 };
+            if timing >= 2 {
+                finish_stage(&mut batch, &prof().stages.mtp_draft)?;
+            }
+            let flush_at = if timing >= 2 {
+                0
+            } else if self.cfg.n_layer > 2 {
+                2
+            } else {
+                0
+            };
             for il in 0..self.cfg.n_layer {
                 self.encode_block(&mut batch, il, pos0, t, Some(k))?;
                 if flush_at != 0 && il + 1 == flush_at {
@@ -1934,7 +2257,18 @@ impl NemoGraph {
             batch.finish().ok();
             return Err(err);
         }
-        batch.finish()?;
+        let encode_ns = t0.map_or(0, elapsed_ns);
+        let gpu_ns = if timing >= 2 {
+            let ns = batch.finish_gpu_ns()?;
+            prof().stages.head.fetch_add(ns, Ordering::Relaxed);
+            ns
+        } else if timing == 1 {
+            batch.finish_gpu_ns()?
+        } else {
+            batch.finish()?;
+            0
+        };
+        let t_read = (timing > 0).then(Instant::now);
 
         self.pos = pos0 + t;
         let mtp = self
@@ -1966,6 +2300,13 @@ impl NemoGraph {
             );
         }
         mtp.pending_drafts.clone_from(&drafts);
+        if timing > 0 {
+            let read_ns = t_read.map_or(0, elapsed_ns);
+            let wall_ns = t0.map_or(0, elapsed_ns);
+            prof()
+                .verify
+                .record(t, 0, encode_ns, gpu_ns, wall_ns, read_ns);
+        }
         Ok(Some((drafts, targets)))
     }
 
@@ -1976,6 +2317,13 @@ impl NemoGraph {
     /// # Errors
     /// No active verify or `accepted` out of range.
     pub fn spec_commit(&mut self, accepted: usize) -> Result<()> {
+        if nemo_timing_level() > 0 {
+            let proposed = self.mtp.as_ref().map_or(0, |m| m.pending_drafts.len());
+            let p = prof();
+            p.mtp_commits.fetch_add(1, Ordering::Relaxed);
+            p.mtp_accepted.fetch_add(accepted as u64, Ordering::Relaxed);
+            p.mtp_proposed.fetch_add(proposed as u64, Ordering::Relaxed);
+        }
         self.swap_restore_snap(accepted)?;
         let e = self.cfg.n_embd;
         let mtp = self
@@ -2006,6 +2354,7 @@ impl NemoGraph {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn encode_block(
         &self,
         batch: &mut Batch<'_>,
@@ -2022,6 +2371,7 @@ impl NemoGraph {
         let routed = self.s.routed.f32s(0, t * n_embd);
         let upd = self.s.upd.f32s(0, t * n_embd);
         let lw = &self.w.layers[il];
+        let stage_prof = nemo_timing_level() >= 2;
         if let FfnRes::Moe(m) = &lw.ffn {
             hc_read_pair(
                 batch,
@@ -2046,6 +2396,9 @@ impl NemoGraph {
                 cfg.rms_eps,
             )?;
         }
+        if stage_prof {
+            finish_stage(batch, &prof().stages.hc)?;
+        }
         match &lw.mixer {
             MixerRes::Gdn(gw) => self.encode_gdn(batch, il, gw, cur, upd, t, n_snaps)?,
             MixerRes::Attn(aw) => self.encode_attn(batch, il, aw, cur, upd, pos0, t)?,
@@ -2068,9 +2421,22 @@ impl NemoGraph {
                 cur,
                 cfg.rms_eps,
             )?;
+            if stage_prof {
+                finish_stage(batch, &prof().stages.hc)?;
+            }
             match &lw.ffn {
-                FfnRes::Moe(m) => moe::block(batch, cfg, &self.s.moe, m, cur, routed, upd, t)?,
-                FfnRes::Dense(d) => moe::dense(batch, cfg, &self.s.moe, d, cur, upd, t)?,
+                FfnRes::Moe(m) => {
+                    moe::block(batch, cfg, &self.s.moe, m, cur, routed, upd, t)?;
+                    if stage_prof {
+                        finish_stage(batch, &prof().stages.moe)?;
+                    }
+                }
+                FfnRes::Dense(d) => {
+                    moe::dense(batch, cfg, &self.s.moe, d, cur, upd, t)?;
+                    if stage_prof {
+                        finish_stage(batch, &prof().stages.dense)?;
+                    }
+                }
                 FfnRes::None => {
                     return Err(Error::Format(format!(
                         "nemo graph: block {il} reads for an FFN it does not have"
@@ -2078,6 +2444,9 @@ impl NemoGraph {
                 }
             }
             hc_write(batch, sh, streams, wr.mix.all(), wr.write.all(), upd)?;
+            if stage_prof {
+                finish_stage(batch, &prof().stages.hc)?;
+            }
         } else {
             hc_write(
                 batch,
@@ -2087,6 +2456,9 @@ impl NemoGraph {
                 lw.attn_write.write.all(),
                 upd,
             )?;
+            if stage_prof {
+                finish_stage(batch, &prof().stages.hc)?;
+            }
         }
         if let Some((sc, dirs)) = &self.steering
             && sc.ffn_scale() != 0.0
@@ -2174,6 +2546,7 @@ impl NemoGraph {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     #[expect(clippy::too_many_arguments, reason = "one GDN block's views and snap")]
     fn encode_gdn(
         &self,
@@ -2231,6 +2604,10 @@ impl NemoGraph {
             gemv(batch, beta, &gw.beta, cur, t)?;
             gemv(batch, alpha, &gw.alpha, cur, t)?;
         }
+        let stage_prof = nemo_timing_level() >= 2;
+        if stage_prof {
+            finish_stage(batch, &prof().stages.gdn_proj)?;
+        }
         let (Some(st), Some(conv)) = (&self.gdn_s[il], &self.gdn_conv[il]) else {
             return Err(Error::Format(format!(
                 "nemo graph: block {il} has no GDN state"
@@ -2274,7 +2651,14 @@ impl NemoGraph {
         } else {
             gdn::mix(batch, cfg, &MixW::of(gw), &state, &proj, mixed, t)?;
         }
-        gemv(batch, upd, &gw.wo, mixed, t)
+        if stage_prof {
+            finish_stage(batch, &prof().stages.gdn_mix)?;
+        }
+        gemv(batch, upd, &gw.wo, mixed, t)?;
+        if stage_prof {
+            finish_stage(batch, &prof().stages.gdn_proj)?;
+        }
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments, reason = "one block's views and position")]
@@ -2327,6 +2711,10 @@ impl NemoGraph {
             gemv(batch, v_rows, &aw.wv, cur, t)?;
             gemv(batch, ik, &aw.idx_k, cur, t)?;
         }
+        let stage_prof = nemo_timing_level() >= 2;
+        if stage_prof {
+            finish_stage(batch, &prof().stages.attn_proj)?;
+        }
         attn::store_kv(batch, cache, k_rows, v_rows, pos0, t)?;
         indexer::store_keys(
             batch,
@@ -2377,7 +2765,14 @@ impl NemoGraph {
             pos0,
             t,
         )?;
-        gemv(batch, upd, &aw.wo, att, t)
+        if stage_prof {
+            finish_stage(batch, &prof().stages.attn_core)?;
+        }
+        gemv(batch, upd, &aw.wo, att, t)?;
+        if stage_prof {
+            finish_stage(batch, &prof().stages.attn_proj)?;
+        }
+        Ok(())
     }
 
     fn encode_argmax(
