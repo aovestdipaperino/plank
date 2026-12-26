@@ -484,8 +484,11 @@ impl Graph {
             for st in 1..cfg.n_hc {
                 r_host.copy_within(base..base + N_EMBD, base + st * N_EMBD);
             }
+            let logical = i64::try_from(slot.pos)
+                .map_err(|_| Error::Format("pos fits i64".into()))?
+                + i64::from(slot.mrope_delta);
             let p = text_pos3(
-                u32::try_from(slot.pos).map_err(|_| Error::Format("pos fits u32".into()))?,
+                u32::try_from(logical).map_err(|_| Error::Format("pos fits u32".into()))?,
             );
             let row = [
                 p[0].cast_signed(),
@@ -864,6 +867,19 @@ impl Graph {
         self.mrope_delta = 0;
     }
 
+    fn text_pos3_at(&self, pos: usize) -> Result<[i32; 4]> {
+        let logical = i64::try_from(pos).map_err(|_| Error::Format("pos fits i64".into()))?
+            + i64::from(self.mrope_delta);
+        let p =
+            text_pos3(u32::try_from(logical).map_err(|_| Error::Format("pos fits u32".into()))?);
+        Ok([
+            p[0].cast_signed(),
+            p[1].cast_signed(),
+            p[2].cast_signed(),
+            0,
+        ])
+    }
+
     /// `qwen4_graph_stage_inputs` (`ds4.c` ~59861): reads `token_embd` rows
     /// and tiles them to 4 streams in `s.r`, writes `text_pos3` at `pos..`,
     /// and gathers PLE n-gram rows in groups of 256 into `s.ple_emb`.
@@ -878,15 +894,7 @@ impl Graph {
             for s in 0..cfg.n_hc {
                 self.s.r.write_f32(s * N_EMBD, &emb);
             }
-            let p = text_pos3(
-                u32::try_from(self.pos).map_err(|_| Error::Format("pos fits u32".into()))?,
-            );
-            let pos3_row = [
-                p[0].cast_signed(),
-                p[1].cast_signed(),
-                p[2].cast_signed(),
-                0,
-            ];
+            let pos3_row = self.text_pos3_at(self.pos)?;
             self.pos3.write_i32(self.pos * 4, &pos3_row);
             let mut ids = [0u32; 32];
             debug_assert!(heads <= ids.len());
@@ -903,17 +911,77 @@ impl Graph {
             for s in 1..cfg.n_hc {
                 r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
             }
-            let p = text_pos3(
-                u32::try_from(self.pos + i).map_err(|_| Error::Format("pos fits u32".into()))?,
-            );
-            let p0 = p[0].cast_signed();
-            let p1 = p[1].cast_signed();
-            let p2 = p[2].cast_signed();
-            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&[p0, p1, p2, 0]);
+            let row = self.text_pos3_at(self.pos + i)?;
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&row);
         }
         self.s.r.write_f32(0, &r_host);
         self.pos3.write_i32(self.pos * 4, &pos3_host);
         self.stage_ple_rows(toks, heads)
+    }
+
+    /// Runs a chunk of visual embeddings (`embd.len() == pos3_rows.len() * N_EMBD`)
+    /// through the Metal trunk + optional head, using `ple_tok` for PLE n-grams.
+    ///
+    /// # Errors
+    /// Bad chunk size, context overflow, or Metal failure.
+    pub fn forward_vision_chunk(
+        &mut self,
+        embd: &[f32],
+        pos3_rows: &[[i32; 4]],
+        ple_tok: u32,
+        out: Out<'_>,
+    ) -> Result<()> {
+        let t = pos3_rows.len();
+        if t == 0 || t > self.cap_tokens() {
+            return Err(Error::Format(format!(
+                "qwen4 metal vision: chunk {t} outside 1..={}",
+                self.cap_tokens()
+            )));
+        }
+        if embd.len() != t * N_EMBD {
+            return Err(Error::Format(format!(
+                "qwen4 metal vision: embd len {} != {t}*{N_EMBD}",
+                embd.len()
+            )));
+        }
+        if self.pos + t > self.ctx_cap {
+            return Err(Error::Format(format!(
+                "qwen4 metal vision: {} + {t} exceeds ctx_cap {}",
+                self.pos, self.ctx_cap
+            )));
+        }
+        let cfg = self.m.config();
+        let heads = (cfg.ple_ngram - 1) * cfg.ple_heads_per_ngram;
+        let mut r_host = vec![0.0f32; t * HC_DIM];
+        let mut pos3_host = vec![0i32; t * 4];
+        for i in 0..t {
+            let base = i * HC_DIM;
+            r_host[base..base + N_EMBD].copy_from_slice(&embd[i * N_EMBD..(i + 1) * N_EMBD]);
+            for s in 1..cfg.n_hc {
+                r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
+            }
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&pos3_rows[i]);
+        }
+        self.s.r.write_f32(0, &r_host);
+        self.pos3.write_i32(self.pos * 4, &pos3_host);
+        let ple_toks = vec![ple_tok; t];
+        self.stage_ple_rows(&ple_toks, heads)?;
+
+        let pos0 = self.pos;
+        let flush_layer = default_flush_layer(self.w.layers.len(), t);
+        let mut batch = self.ctx.batch()?;
+        let r_alt = self.encode_trunk(&mut batch, pos0, t, false, flush_layer, 0)?;
+        self.encode_head(&mut batch, t, r_alt, &out)?;
+        batch.finish()?;
+        self.read_out(t, out)?;
+        self.pos += t;
+        self.snap_slots = 0;
+        Ok(())
+    }
+
+    /// Adjusts `mrope_delta` after a 2D vision span.
+    pub(crate) fn add_mrope_delta(&mut self, delta: i32) {
+        self.mrope_delta += delta;
     }
 
     fn stage_ple_rows(&mut self, toks: &[u32], heads: usize) -> Result<()> {
@@ -1344,15 +1412,8 @@ impl Graph {
             for s in 1..cfg.n_hc {
                 r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
             }
-            let p = text_pos3(
-                u32::try_from(self.pos + i).map_err(|_| Error::Format("pos fits u32".into()))?,
-            );
-            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&[
-                p[0].cast_signed(),
-                p[1].cast_signed(),
-                p[2].cast_signed(),
-                0,
-            ]);
+            let row = self.text_pos3_at(self.pos + i)?;
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&row);
         }
         self.s.r.write_f32(0, &r_host);
         self.pos3.write_i32(self.pos * 4, &pos3_host);
@@ -1389,15 +1450,8 @@ impl Graph {
             for s in 1..cfg.n_hc {
                 r_host.copy_within(base..base + N_EMBD, base + s * N_EMBD);
             }
-            let p = text_pos3(
-                u32::try_from(self.pos + i).map_err(|_| Error::Format("pos fits u32".into()))?,
-            );
-            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&[
-                p[0].cast_signed(),
-                p[1].cast_signed(),
-                p[2].cast_signed(),
-                0,
-            ]);
+            let row = self.text_pos3_at(self.pos + i)?;
+            pos3_host[i * 4..i * 4 + 4].copy_from_slice(&row);
         }
         self.s.r.write_f32(0, &r_host);
         self.pos3.write_i32(self.pos * 4, &pos3_host);

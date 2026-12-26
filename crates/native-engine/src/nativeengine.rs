@@ -209,6 +209,37 @@ pub trait NativeSession: Send + std::fmt::Debug + 'static {
         false
     }
 
+    /// Whether this session has a loaded vision encoder.
+    fn has_vision(&self) -> bool {
+        false
+    }
+
+    /// Encodes an image file (PNG/JPEG) into a [`VisionEmbedding`].
+    ///
+    /// # Errors
+    /// `EngineError::unsupported()` when no vision encoder is loaded, or a
+    /// decode/inference failure.
+    fn vision_encode_file(
+        &mut self,
+        _path: &str,
+    ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
+    /// Prefills one encoded visual embedding span into the session, returning
+    /// the last row's logits or `None` when interrupted.
+    ///
+    /// # Errors
+    /// `EngineError::unsupported()` when unsupported, or a backend failure.
+    fn prefill_vision(
+        &mut self,
+        _emb: &engine_api::engine::VisionEmbedding,
+        _placeholder_tok: u32,
+        _interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        Err(EngineError::unsupported())
+    }
+
     /// Activation-edit variant string for KV fingerprinting (empty when none).
     fn kv_variant(&self) -> String {
         String::new()
@@ -490,6 +521,28 @@ pub trait NativeFamily: Sized + Send + std::fmt::Debug + 'static {
         trusted_len: usize,
     ) -> Vec<u32>;
 
+    /// Placeholder token id stored in the token transcript for each visual
+    /// embedding position (e.g. `<|image_pad|>` on Qwen4, `[IMG]` on `NemoChonk`).
+    fn vision_placeholder_token(&self) -> Option<u32> {
+        None
+    }
+
+    /// Renders a section that carries one or more images (`image_token_counts`
+    /// gives each image's visual token count). Returns `(ids, image_offsets)`
+    /// where `image_offsets[k]` is the index in `ids` where image `k`'s
+    /// `image_token_counts[k]` placeholder tokens start.
+    fn render_with_images(
+        &self,
+        _kind: Kind,
+        _text: &str,
+        _prev: Option<Kind>,
+        _think: bool,
+        _trusted_len: usize,
+        _image_token_counts: &[usize],
+    ) -> Option<(Vec<u32>, Vec<usize>)> {
+        None
+    }
+
     /// The ids the reply starts with after `last`.
     fn generation_prefix(&self, last: Option<Kind>, think: bool) -> Vec<u32>;
 
@@ -597,6 +650,12 @@ pub struct NativeEngine<F: NativeFamily> {
     /// The decode state of a fan-out driven step by step
     /// ([`Engine::fanout_begin`]), between its begin and its end.
     pub(crate) run: RunCell,
+    /// Images attached to the current transcript via [`Engine::set_pending_images`],
+    /// keyed by the exact section string `"[user]\n{text}\n"`.
+    pub(crate) pending_images: Vec<(String, engine_api::engine::VisionImage)>,
+    /// Per-span visual embeddings, parallel to `kinds` / `transcript.spans()`.
+    /// Each entry is `(offset_within_span, VisionEmbedding)`.
+    pub(crate) span_images: Vec<Vec<(usize, engine_api::engine::VisionEmbedding)>>,
 }
 
 /// A live fan-out across `generate_batch` calls: the tokens the slots were
@@ -698,7 +757,7 @@ impl<T> FanoutRun<T> {
             } else {
                 0.0
             },
-            interrupted: self.interrupted,
+            interrupted: self.interrupted && !self.done[s],
             ..GenerationStats::default()
         };
         (std::mem::take(&mut self.texts[s]), stats)
@@ -1030,6 +1089,8 @@ impl<F: NativeFamily> NativeEngine<F> {
             prefill_logits: None,
             fanout: None,
             run: RunCell::default(),
+            pending_images: Vec::new(),
+            span_images: Vec::new(),
         })
     }
 
@@ -1590,11 +1651,97 @@ impl<F: NativeFamily> NativeEngine<F> {
 
     /// Reconciles the token transcript with the rendered transcript `flat`.
     pub fn reconcile(&mut self, flat: &str) {
-        Render::new(&self.family, self.think, self.trusted_len).reconcile(
-            &mut self.transcript,
-            &mut self.kinds,
-            flat,
-        );
+        if self.pending_images.is_empty() || !self.session.has_vision() {
+            Render::new(&self.family, self.think, self.trusted_len).reconcile(
+                &mut self.transcript,
+                &mut self.kinds,
+                flat,
+            );
+            self.span_images.resize_with(self.kinds.len(), Vec::new);
+            return;
+        }
+        let sections = parse_sections(flat);
+        let keys: Vec<SectionKey> = sections
+            .iter()
+            .filter_map(|(role, text)| {
+                SpanRole::from_tag(role).map(|role| SectionKey {
+                    role,
+                    text: text.clone(),
+                })
+            })
+            .collect();
+        // Match pending images to each section in order.
+        let mut per_section: Vec<Vec<engine_api::engine::VisionEmbedding>> =
+            vec![Vec::new(); sections.len()];
+        let mut used = vec![false; self.pending_images.len()];
+        for (si, (role, text)) in sections.iter().enumerate() {
+            if *role != "user" {
+                continue;
+            }
+            let key = format!("[user]\n{text}\n");
+            for (pi, (sec, img)) in self.pending_images.iter().enumerate() {
+                if !used[pi] && sec == &key {
+                    used[pi] = true;
+                    per_section[si].push(img.embedding.clone());
+                }
+            }
+        }
+        let mut keep = self.transcript.common_prefix(&keys);
+        // Also ensure kept spans carry the exact same image fingerprints.
+        for (i, want) in per_section.iter().enumerate().take(keep) {
+            let existing = self.span_images.get(i).map_or(&[][..], Vec::as_slice);
+            let same =
+                existing.len() == want.len() && existing.iter().zip(want).all(|((_, a), b)| a == b);
+            if !same {
+                keep = i;
+                break;
+            }
+        }
+        self.transcript.truncate_spans(keep);
+        self.kinds.truncate(keep);
+        self.span_images.truncate(keep);
+        let render = Render::new(&self.family, self.think, self.trusted_len);
+        for (si, (role, text)) in sections.iter().enumerate().skip(keep) {
+            let imgs = &per_section[si];
+            if imgs.is_empty() {
+                render.push(&mut self.transcript, &mut self.kinds, role, text);
+                self.span_images.push(Vec::new());
+                continue;
+            }
+            let prev = self.kinds.last().copied();
+            let kind = template::classify(role, text, prev);
+            let counts: Vec<usize> = imgs.iter().map(|e| e.token_count as usize).collect();
+            if let Some((rendered, offsets)) = self.family.render_with_images(
+                kind,
+                text,
+                prev,
+                render.think,
+                render.trusted_len,
+                &counts,
+            ) {
+                let mut ids = Vec::new();
+                let mut bos_shift = 0usize;
+                if self.kinds.is_empty()
+                    && let Some(bos) = self.family.bos()
+                {
+                    ids.push(bos);
+                    bos_shift = 1;
+                }
+                ids.extend(rendered);
+                self.transcript
+                    .push_span(role_of(kind), 0, text.to_owned(), &to_i32(&ids));
+                self.kinds.push(kind);
+                let entries = offsets
+                    .into_iter()
+                    .zip(imgs.iter().cloned())
+                    .map(|(off, emb)| (off + bos_shift, emb))
+                    .collect();
+                self.span_images.push(entries);
+            } else {
+                render.push(&mut self.transcript, &mut self.kinds, role, text);
+                self.span_images.push(Vec::new());
+            }
+        }
     }
 
     /// Drops every recorded token, for a change that alters the system turn.
@@ -1602,6 +1749,7 @@ impl<F: NativeFamily> NativeEngine<F> {
         self.session.truncate(0);
         self.transcript = TokenTranscript::new();
         self.kinds.clear();
+        self.span_images.clear();
         self.warm_pending = false;
         self.prefill_logits = None;
     }
@@ -1624,11 +1772,92 @@ impl<F: NativeFamily> NativeEngine<F> {
         let start = std::time::Instant::now();
         let mut total = count(total_abs);
         let mut last = None;
-        let mut done = 0;
-        while done < toks.len() {
-            let n = self.family.prefill_chunk(base + done).max(1);
-            let chunk = &toks[done..toks.len().min(done + n)];
-            done += chunk.len();
+
+        // Collect any visual embedding ranges falling inside [base, total_abs).
+        let mut vision_ranges: Vec<(usize, engine_api::engine::VisionEmbedding)> = Vec::new();
+        if let Some(_ph) = self.family.vision_placeholder_token()
+            && self.span_images.iter().any(|v| !v.is_empty())
+        {
+            let mut span_start = 0usize;
+            for (si, span) in self.transcript.spans().iter().enumerate() {
+                if let Some(imgs) = self.span_images.get(si) {
+                    for (rel_off, emb) in imgs {
+                        let abs = span_start + *rel_off;
+                        let len = emb.token_count as usize;
+                        if abs >= base && abs + len <= total_abs {
+                            vision_ranges.push((abs, emb.clone()));
+                        }
+                    }
+                }
+                span_start += span.ntokens;
+            }
+            vision_ranges.sort_by_key(|(abs, _)| *abs);
+        }
+
+        if vision_ranges.is_empty() {
+            let mut done = 0;
+            while done < toks.len() {
+                let n = self.family.prefill_chunk(base + done).max(1);
+                let chunk = &toks[done..toks.len().min(done + n)];
+                done += chunk.len();
+                match self.session.prefill(chunk, interrupt)? {
+                    Some(l) => last = Some(l),
+                    None => return Ok(None),
+                }
+                on_event(EngineEvent::Prefill(PrefillProgress::from_absolute(
+                    count(base),
+                    count(self.session.tokens().len()),
+                    &mut total,
+                    start.elapsed().as_secs_f64(),
+                )));
+            }
+            return Ok(last);
+        }
+
+        let placeholder_tok = self.family.vision_placeholder_token().unwrap_or(0);
+        let mut cursor = 0usize;
+        for (abs_start, emb) in vision_ranges {
+            let rel_start = abs_start - base;
+            // Prefill preceding text tokens in normal chunks.
+            while cursor < rel_start {
+                let n = self.family.prefill_chunk(base + cursor).max(1);
+                let end = rel_start.min(cursor + n);
+                let chunk = &toks[cursor..end];
+                cursor = end;
+                match self.session.prefill(chunk, interrupt)? {
+                    Some(_) => {}
+                    None => return Ok(None),
+                }
+                on_event(EngineEvent::Prefill(PrefillProgress::from_absolute(
+                    count(base),
+                    count(self.session.tokens().len()),
+                    &mut total,
+                    start.elapsed().as_secs_f64(),
+                )));
+            }
+            // Prefill the visual embedding span.
+            let vlen = emb.token_count as usize;
+            match self
+                .session
+                .prefill_vision(&emb, placeholder_tok, interrupt)?
+            {
+                Some(l) => last = Some(l),
+                None => return Ok(None),
+            }
+            cursor += vlen;
+            on_event(EngineEvent::Prefill(PrefillProgress::from_absolute(
+                count(base),
+                count(self.session.tokens().len()),
+                &mut total,
+                start.elapsed().as_secs_f64(),
+            )));
+        }
+        // Prefill any trailing text tokens after the last image.
+        while cursor < toks.len() {
+            let n = self.family.prefill_chunk(base + cursor).max(1);
+            let end = toks.len().min(cursor + n);
+            let chunk = &toks[cursor..end];
+            cursor = end;
             match self.session.prefill(chunk, interrupt)? {
                 Some(l) => last = Some(l),
                 None => return Ok(None),
@@ -1679,6 +1908,7 @@ impl<F: NativeFamily> NativeEngine<F> {
             self.transcript
                 .push_span(SpanRole::Assistant, 0, text, &ids);
             self.kinds.push(Kind::Assistant);
+            self.span_images.push(Vec::new());
         }
     }
 }
@@ -2193,10 +2423,12 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         }
         self.transcript = cache.transcript().clone();
         self.kinds.clear();
+        self.span_images.clear();
         for span in self.transcript.spans() {
             let kind =
                 template::classify(tag_of(span.role), &span.text, self.kinds.last().copied());
             self.kinds.push(kind);
+            self.span_images.push(Vec::new());
         }
         Ok(())
     }
@@ -2451,8 +2683,9 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
             on_stream_end(AsideStream::Main);
         }
         // Always drop the temporary 2-slot fork so the next normal pass starts
-        // clean with no leftover fanout tracking.
-        run.interrupted = true;
+        // clean with no leftover fanout tracking, without clobbering
+        // `run.interrupted` on completed streams.
+        self.end_fanout();
         let mut results = self.fanout_close(run).into_iter();
         let main = results
             .next()
@@ -2573,6 +2806,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
         self.session.hold_steering(true);
         self.transcript = TokenTranscript::new();
         self.kinds.clear();
+        self.span_images.clear();
         self.reconcile(&format!("[system]\n{system}\n"));
         self.warm_pending = true;
         Ok(())
@@ -2589,6 +2823,7 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
                 "user",
                 text.trim_end(),
             );
+            self.span_images.push(Vec::new());
         }
         Ok(())
     }
@@ -2617,6 +2852,21 @@ impl<F: NativeFamily> Engine for NativeEngine<F> {
 
     fn is_local(&self) -> bool {
         true
+    }
+
+    fn has_vision(&self) -> bool {
+        self.session.has_vision()
+    }
+
+    fn vision_encode_file(
+        &mut self,
+        path: &str,
+    ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+        self.session.vision_encode_file(path)
+    }
+
+    fn set_pending_images(&mut self, images: Vec<(String, engine_api::engine::VisionImage)>) {
+        self.pending_images = images;
     }
 }
 
@@ -3874,6 +4124,8 @@ mod tests {
         assert_eq!(aside_out, "xy");
         assert_eq!(main_stats.generated, 6);
         assert_eq!(aside_stats.generated, 2);
+        assert!(!main_stats.interrupted);
+        assert!(!aside_stats.interrupted);
         assert_eq!(end_order.len(), 2);
         assert_eq!(end_order[0].0, AsideStream::Aside);
         assert!(

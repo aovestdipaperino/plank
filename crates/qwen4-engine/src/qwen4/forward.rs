@@ -318,10 +318,52 @@ impl<'m> Forward<'m> {
         self.run(st, token, None, Some(streams), None, &mut NoHooks)
     }
 
+    /// Like [`Self::token_session`], but injects an external visual embedding
+    /// row (`n_embd` floats), an explicit 3D M-RoPE position `[t, y, x]`, and
+    /// `ple_tok` for the per-layer n-gram table.
+    ///
+    /// # Errors
+    /// `Error::Io` when a weight or n-gram row cannot be read; `Error::Format`
+    /// when `embd.len() != cfg.n_embd`.
+    pub fn vision_token_session(
+        &self,
+        st: &mut State,
+        embd: &[f32],
+        pos3: [u32; 3],
+        ple_tok: u32,
+        logits: Option<&mut [f32]>,
+    ) -> Result<()> {
+        self.run_embd(
+            st,
+            Some(embd),
+            Some(pos3),
+            ple_tok,
+            logits,
+            None,
+            None,
+            &mut NoHooks,
+        )
+    }
+
     /// The layer loop shared by the reference and the session.
     fn run<S: TokenState>(
         &self,
         st: &mut S,
+        token: u32,
+        logits: Option<&mut [f32]>,
+        streams: Option<&mut [f32]>,
+        r_pre: Option<&mut [f32]>,
+        hooks: &mut dyn Hooks,
+    ) -> Result<()> {
+        self.run_embd(st, None, None, token, logits, streams, r_pre, hooks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_embd<S: TokenState>(
+        &self,
+        st: &mut S,
+        ext_embd: Option<&[f32]>,
+        ext_pos3: Option<[u32; 3]>,
         token: u32,
         logits: Option<&mut [f32]>,
         mut streams: Option<&mut [f32]>,
@@ -332,15 +374,29 @@ impl<'m> Forward<'m> {
         let cfg = m.config();
         let (embd, hc_dim) = (cfg.n_embd, cfg.hc_dim());
         let mut res = vec![0.0f32; hc_dim];
-        m.embedding(token, &mut res[..embd])?;
+        if let Some(ext) = ext_embd {
+            if ext.len() != embd {
+                return Err(crate::Error::Format(format!(
+                    "qwen4 vision: expected {embd} floats, got {}",
+                    ext.len()
+                )));
+            }
+            res[..embd].copy_from_slice(ext);
+        } else {
+            m.embedding(token, &mut res[..embd])?;
+        }
         for s in 1..cfg.n_hc {
             res.copy_within(..embd, s * embd);
         }
-        // `(uint32_t)((int64_t)p + delta)`; text never moves below zero.
-        let pos = i64::try_from(st.len()).expect("position fits i64");
-        let text_pos =
-            u32::try_from(pos + i64::from(st.mrope_delta())).expect("text position fits u32");
-        st.push_pos3(text_pos3(text_pos));
+        if let Some(p3) = ext_pos3 {
+            st.push_pos3(p3);
+        } else {
+            // `(uint32_t)((int64_t)p + delta)`; text never moves below zero.
+            let pos = i64::try_from(st.len()).expect("position fits i64");
+            let text_pos =
+                u32::try_from(pos + i64::from(st.mrope_delta())).expect("text position fits u32");
+            st.push_pos3(text_pos3(text_pos));
+        }
 
         let mut mixed = vec![0.0f32; embd];
         let mut blk = vec![0.0f32; embd];

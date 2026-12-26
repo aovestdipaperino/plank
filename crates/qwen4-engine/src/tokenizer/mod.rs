@@ -163,6 +163,16 @@ impl Vocab {
             .map(|&(_, id)| id)
     }
 
+    /// Exact token id for `text` (checks both the BPE table and `NemoChonk`
+    /// control spellings).
+    #[must_use]
+    pub fn lookup_token(&self, text: &str) -> Option<u32> {
+        self.bpe
+            .lookup(text.as_bytes())
+            .or_else(|| self.nemochonk_special(text))
+            .and_then(|id| u32::try_from(id).ok())
+    }
+
     /// The Qwen4 branch of `vocab_load`: `ChatML` without a BOS, `<|im_end|>`
     /// as the end of sequence, required think markers, optional tool
     /// markers (`vocab_lookup` / `vocab_lookup_optional`).

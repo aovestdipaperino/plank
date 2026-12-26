@@ -18164,7 +18164,7 @@ impl Agent<'_> {
                 arcade,
                 sub,
             },
-            false,
+            true,
             |agent, tx| {
                 // The memory pass publishes its footer status through
                 // `sub_sink`, which still points at the last turn's dead
@@ -18172,9 +18172,6 @@ impl Agent<'_> {
                 // back, by `sub_sink_render_sink`'s `extract_state` check.
                 agent.sub_sink = SubSinkTarget::Events(tx.clone());
                 agent.process_memory_job();
-                if let Some(notice) = agent.pending_memory_notice.take() {
-                    let _ = tx.send(UiEvent::Dim(notice));
-                }
                 // Ctrl+B stopped it: the job is back on the queue, and must
                 // not restart at the very next idle moment.
                 if crate::memview::take_hold() {
@@ -18210,13 +18207,10 @@ impl Agent<'_> {
                 arcade,
                 sub,
             },
-            false,
+            true,
             |agent, tx| {
                 agent.sub_sink = SubSinkTarget::Events(tx.clone());
                 agent.run_suggestion_and_memory();
-                if let Some(notice) = agent.pending_memory_notice.take() {
-                    let _ = tx.send(UiEvent::Dim(notice));
-                }
                 if crate::memview::take_hold() {
                     agent.extract_state.pause();
                 }
@@ -18311,6 +18305,21 @@ impl Agent<'_> {
             return Ok(true);
         }
         let leftover = shared.take_queued();
+        // When a user prompt cuts short an idle memory pass on an engine that
+        // supports multiplexing, the requeued job is about to run in parallel
+        // with the incoming turn rather than waiting for the next idle moment:
+        // suppress the misleading "memory interrupted … retried at the next
+        // idle moment" notice, while still showing completion notices or real
+        // (Esc / Ctrl+B / non-multiplexing) interruptions.
+        let handoff_to_parallel = !leftover.is_empty()
+            && self.engine.supports_multiplexing()
+            && self.memory_jobs_pending()
+            && !self.extract_state.is_paused();
+        if let Some(notice) = self.pending_memory_notice.take()
+            && !(handoff_to_parallel && notice.starts_with("memory interrupted"))
+        {
+            h.log.push_dim(notice);
+        }
         if !leftover.is_empty() {
             self.absorb_leftover(&mut *h.log, leftover);
             self.tui_turn(terminal, h.log, h.view, h.input, h.btw, h.arcade, h.sub)?;
@@ -20692,6 +20701,54 @@ impl Agent<'_> {
         self.worker_generate_kind(tx, shared, prompt, turn_start, is_main, false)
     }
 
+    /// Pops the oldest queued memory job and builds its prompt for parallel
+    /// execution alongside an interactive main turn via
+    /// [`Engine::generate_multiplexed`]. Returns `None` when no job is eligible
+    /// (sidechain, GPU yield, Ctrl+B hold, empty queue, or oversized span).
+    ///
+    /// When the live session still starts with the exact transcript the job was
+    /// snapshotted from (`transcript[..job.depth]` matches `job.tail_hash`),
+    /// the memory prompt is rooted at that prefix with `job.live_task` so its
+    /// shared prefix with the main turn is the entire pre-turn conversation
+    /// already resident in the KV cache.
+    fn take_parallel_memory_job(
+        &mut self,
+        tx: &Sender<UiEvent>,
+    ) -> Option<(crate::memextract::MemoryJob, String, String)> {
+        if self.in_sidechain() || self.gpu_yield.is_pending() || self.extract_state.is_paused() {
+            return None;
+        }
+        let job = self.memory_jobs.pop_front()?;
+        let mut mem_session = recovery_session(&self.session).into_owned();
+        let prefix_matches = mem_session.transcript.len() >= job.depth
+            && crate::memextract::transcript_tail_hash(&mem_session.transcript[..job.depth])
+                == job.tail_hash;
+        let task_text = if prefix_matches {
+            mem_session.transcript.truncate(job.depth);
+            job.live_task.as_deref().unwrap_or(&job.task).to_owned()
+        } else {
+            job.task.clone()
+        };
+        let need = self
+            .engine
+            .count_tokens(&task_text)
+            .saturating_add(crate::memextract::REPLY_RESERVE_TOKENS);
+        let ctx = self.engine.ctx_size();
+        if self.last_ctx_used.saturating_add(need) > ctx {
+            if self.extract_state.note_oversized_span() {
+                let _ = tx.send(UiEvent::Dim(format!(
+                    "memory: the extraction pass skipped a span that would not fit \
+                     the context ({} of {ctx} tokens in use, {need} more needed)",
+                    self.last_ctx_used
+                )));
+            }
+            return None;
+        }
+        mem_session.push(Message::user(task_text.clone()));
+        let mem_prompt = render_transcript(&mem_session, &self.system);
+        Some((job, task_text, mem_prompt))
+    }
+
     /// As [`worker_generate`](Self::worker_generate), but `aside` selects
     /// [`Engine::generate_aside`] instead of `generate` so a mid-pass `/btw`
     /// answer snapshots and restores the frozen main-task KV around itself
@@ -20836,6 +20893,13 @@ impl Agent<'_> {
             None => crate::engine::Prompt::Flat(prompt),
         };
         self.sync_engine_images();
+        let parallel_mem = (!aside
+            && is_main
+            && self.pending_aside.is_none()
+            && !self.engine.wants_structured()
+            && self.engine.supports_multiplexing())
+        .then(|| self.take_parallel_memory_job(tx))
+        .flatten();
         let result = if aside {
             // The aside keeps the main KV intact itself — by forking it, or by
             // snapshot/restore — and forces greedy off internally, so no
@@ -20889,6 +20953,79 @@ impl Agent<'_> {
                     },
                 )
                 .map(|(main, _aside)| main)
+        } else if let Some((job, task_text, mem_prompt)) = parallel_mem {
+            // Piggyback the queued memory extraction onto this interactive pass
+            // in a parallel stream so the user never waits for memory to finish
+            // and memory never starves behind continued work.
+            let mem_started = Instant::now();
+            self.extract_state.begin_pass();
+            crate::memview::begin(&task_text);
+            let mut mem_renderer =
+                StreamRenderer::with_syntax(crate::memview::ViewSink, self.tool_syntax());
+            mem_renderer.set_show_thinking(true);
+            if self.think != crate::engine::ThinkMode::Off {
+                mem_renderer.begin_in_think();
+            }
+            let mem_stream = std::cell::RefCell::new(mem_renderer);
+            let mem_raw = std::cell::RefCell::new(String::new());
+            let mem_ended = std::cell::Cell::new(false);
+            let mux_res = self.engine.generate_multiplexed(
+                prompt,
+                &mem_prompt,
+                &pass_opts,
+                &interrupt,
+                &mut |which, ev| match which {
+                    crate::engine::AsideStream::Main => on_event(ev),
+                    crate::engine::AsideStream::Aside => {
+                        if let EngineEvent::Text(t) = ev {
+                            mem_raw.borrow_mut().push_str(&t);
+                            mem_stream.borrow_mut().push(&t);
+                        }
+                    }
+                },
+                &mut |which| {
+                    if which == crate::engine::AsideStream::Aside && !mem_ended.replace(true) {
+                        mem_stream.borrow_mut().finish();
+                    }
+                },
+            );
+            self.extract_state.end_pass();
+            if !mem_ended.get() {
+                mem_stream.borrow_mut().finish();
+            }
+            match mux_res {
+                Ok((main_stats, mem_stats)) => {
+                    if mem_stats.interrupted {
+                        self.memory_pass_interrupted(job, mem_started.elapsed());
+                    } else {
+                        let mem_stream = mem_stream.into_inner();
+                        let finished = mem_stream.finished();
+                        let usable = finished.calls.is_empty() && finished.error.is_none();
+                        let reply = mem_raw.into_inner();
+                        self.apply_memory_reply(usable, Some(&reply), mem_started.elapsed());
+                        if let Some(notice) = self.pending_memory_notice.take() {
+                            let _ = tx.send(UiEvent::Dim(notice));
+                        }
+                    }
+                    Ok(main_stats)
+                }
+                Err(e) if e.is_unsupported() => {
+                    crate::memview::finish("parallel pass unavailable; deferred");
+                    self.memory_jobs.push_front(job);
+                    self.engine.generate(
+                        engine_prompt,
+                        &pass_opts,
+                        &interrupt,
+                        &greedy_fn,
+                        &mut on_event,
+                    )
+                }
+                Err(e) => {
+                    crate::memview::finish(format!("failed: {e}"));
+                    self.requeue_memory_job(job, false);
+                    Err(e)
+                }
+            }
         } else {
             self.engine.generate(
                 engine_prompt,
@@ -24642,12 +24779,12 @@ fn busy_ui_loop(
                             input.history.add(&line);
                             log.push_pending(&line);
                             shared.push_queued(line);
-                            // During a standalone suggestion pass, a submitted
-                            // prompt cuts it short right away. During a memory
-                            // pass (alone or paired with a suggestion), the
-                            // prompt stays queued and runs as soon as memory
-                            // finishes (`tui_quiet_pass`), so prompting more
-                            // does not interrupt memory.
+                            // Any quiet background pass (suggestion, memory, or
+                            // suggestion+memory) yields immediately when the
+                            // user submits a prompt so the interactive turn
+                            // starts without waiting; a requeued memory job
+                            // piggybacks onto the turn in a parallel stream
+                            // when the engine supports multiplexing.
                             if shared.interrupts_on_prompt() {
                                 raise_worker_interrupt(shared);
                             }
@@ -30469,6 +30606,216 @@ mod tests {
             0,
             "interrupt is uncounted"
         );
+        assert!(!crate::memview::is_running());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[derive(Debug)]
+    struct MuxMemoryEngine {
+        main_reply: String,
+        mem_reply: String,
+        unsupported_mux: bool,
+        recorded: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    impl crate::engine::Engine for MuxMemoryEngine {
+        fn generate(
+            &mut self,
+            _prompt: crate::engine::Prompt<'_>,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            _greedy: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(crate::engine::EngineEvent),
+        ) -> Result<crate::engine::GenerationStats, crate::engine::EngineError> {
+            on_event(crate::engine::EngineEvent::Text(self.main_reply.clone()));
+            Ok(crate::engine::GenerationStats {
+                generated: 1,
+                ..Default::default()
+            })
+        }
+
+        fn supports_multiplexing(&self) -> bool {
+            true
+        }
+
+        fn generate_multiplexed(
+            &mut self,
+            main_prompt: &str,
+            aside_prompt: &str,
+            _opts: &crate::engine::GenerationOptions,
+            _interrupt: &dyn Fn() -> bool,
+            on_event: &mut dyn FnMut(crate::engine::AsideStream, crate::engine::EngineEvent),
+            on_stream_end: &mut dyn FnMut(crate::engine::AsideStream),
+        ) -> Result<
+            (
+                crate::engine::GenerationStats,
+                crate::engine::GenerationStats,
+            ),
+            crate::engine::EngineError,
+        > {
+            self.recorded
+                .lock()
+                .unwrap()
+                .push((main_prompt.to_owned(), aside_prompt.to_owned()));
+            if self.unsupported_mux {
+                return Err(crate::engine::EngineError::unsupported());
+            }
+            on_event(
+                crate::engine::AsideStream::Main,
+                crate::engine::EngineEvent::Text(self.main_reply.clone()),
+            );
+            on_event(
+                crate::engine::AsideStream::Aside,
+                crate::engine::EngineEvent::Text(self.mem_reply.clone()),
+            );
+            on_stream_end(crate::engine::AsideStream::Aside);
+            on_stream_end(crate::engine::AsideStream::Main);
+            let ok = crate::engine::GenerationStats {
+                generated: 1,
+                ..Default::default()
+            };
+            Ok((ok.clone(), ok))
+        }
+
+        fn warm_reset(&mut self, _system: &str) -> Result<(), crate::engine::EngineError> {
+            Ok(())
+        }
+        fn warm_append(&mut self, _text: Option<&str>) -> Result<(), crate::engine::EngineError> {
+            Ok(())
+        }
+        fn warm_sync(
+            &mut self,
+            _on_event: &mut dyn FnMut(crate::engine::EngineEvent),
+        ) -> Result<bool, crate::engine::EngineError> {
+            Ok(false)
+        }
+        fn get_kv(&mut self) -> Option<crate::kvcache::KVCache> {
+            None
+        }
+        fn set_kv(
+            &mut self,
+            _cache: &crate::kvcache::KVCache,
+        ) -> Result<(), crate::engine::EngineError> {
+            Ok(())
+        }
+        fn count_tokens(&self, text: &str) -> i32 {
+            i32::try_from(text.len() / 4).unwrap_or(0)
+        }
+        fn ctx_size(&self) -> i32 {
+            32_768
+        }
+        fn model_name(&self) -> String {
+            "mux-mem-test".to_owned()
+        }
+    }
+
+    #[test]
+    fn main_turn_runs_queued_memory_in_parallel_stream() {
+        let dir = scratch_dir("main-mux-mem");
+        let cfg = test_cfg();
+        let recorded = std::sync::Arc::default();
+        let engine = MuxMemoryEngine {
+            main_reply: "</think>continuing work".to_owned(),
+            mem_reply: r#"</think>[{"verdict":"ADD","scope":"project","type":"project","text":"parallel memory works"}]"#.to_owned(),
+            unsupported_mux: false,
+            recorded: std::sync::Arc::clone(&recorded),
+        };
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.tool_ctx.memory_log_path = Some(dir.join("memory-log.jsonl"));
+        agent.session.push(Message::user("first turn"));
+        agent.session.push(Message::assistant("first reply"));
+        let tail_hash = crate::memextract::transcript_tail_hash(&agent.session.transcript);
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "fallback self-contained task".to_owned(),
+            live_task: Some("compact live memory task".to_owned()),
+            depth: 2,
+            tail_hash,
+            attempts: 0,
+            resume: None,
+        });
+        // User submits the next prompt before memory finished.
+        agent.session.push(Message::user("continue working"));
+        let prompt = render_transcript(&agent.session, &agent.system);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shared = TurnShared::default();
+
+        let out = agent
+            .worker_generate(&tx, &shared, &prompt, Instant::now(), true)
+            .expect("main turn succeeds");
+
+        assert!(
+            out.assistant_text.contains("continuing work"),
+            "{}",
+            out.assistant_text
+        );
+        assert!(
+            !agent.memory_jobs_pending(),
+            "memory job completed alongside main turn"
+        );
+        let mem_file = std::fs::read_to_string(dir.join(".plank/MEMORY.md")).unwrap();
+        assert!(mem_file.contains("parallel memory works"), "{mem_file}");
+
+        let pairs = recorded.lock().unwrap();
+        assert_eq!(pairs.len(), 1);
+        assert!(pairs[0].0.contains("continue working"));
+        assert!(
+            pairs[0].1.contains("compact live memory task"),
+            "memory prompt reused live_task over matching prefix: {}",
+            pairs[0].1
+        );
+        assert!(
+            !pairs[0].1.contains("continue working"),
+            "memory prompt rooted at job.depth, not the new user turn"
+        );
+
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, UiEvent::Dim(s) if s.contains("memory"))),
+            "memory completion notice emitted: {events:?}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn main_turn_falls_back_and_requeues_memory_when_multiplex_unsupported() {
+        let dir = scratch_dir("main-mux-mem-fallback");
+        let cfg = test_cfg();
+        let engine = MuxMemoryEngine {
+            main_reply: "</think>fallback ok".to_owned(),
+            mem_reply: String::new(),
+            unsupported_mux: true,
+            recorded: std::sync::Arc::default(),
+        };
+        let mut agent = test_agent_boxed(&dir, Box::new(engine), &cfg);
+        agent.session.push(Message::user("hi"));
+        agent.session.push(Message::assistant("hello"));
+        let tail_hash = crate::memextract::transcript_tail_hash(&agent.session.transcript);
+        agent.memory_jobs.push_back(crate::memextract::MemoryJob {
+            task: "extract".to_owned(),
+            live_task: None,
+            depth: 2,
+            tail_hash,
+            attempts: 0,
+            resume: None,
+        });
+        agent.session.push(Message::user("next"));
+        let prompt = render_transcript(&agent.session, &agent.system);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let shared = TurnShared::default();
+
+        let out = agent
+            .worker_generate(&tx, &shared, &prompt, Instant::now(), true)
+            .expect("main turn falls back cleanly");
+
+        assert!(
+            out.assistant_text.contains("fallback ok"),
+            "{}",
+            out.assistant_text
+        );
+        assert_eq!(agent.memory_jobs.len(), 1, "memory job requeued");
+        assert_eq!(agent.memory_jobs.front().unwrap().attempts, 0);
         assert!(!crate::memview::is_running());
         std::fs::remove_dir_all(&dir).ok();
     }

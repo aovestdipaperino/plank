@@ -170,6 +170,65 @@ impl Stepper for MetalStepper {
         Ok(logits)
     }
 
+    fn forward_vision(
+        &mut self,
+        embd: &[f32],
+        n_tokens: usize,
+        grid_w: u32,
+        grid_h: u32,
+        placeholder_tok: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        self.pending_draft = None;
+        self.active_verify = None;
+        self.last_r_row = None;
+        let dim = self.g.model().config().n_embd;
+        if n_tokens == 0 || embd.len() != n_tokens * dim {
+            return Err(Error::Format(format!(
+                "qwen4 metal vision: bad embd len {} for {n_tokens}x{dim}",
+                embd.len()
+            )));
+        }
+        let start_pos =
+            i64::try_from(self.g.pos()).map_err(|_| Error::Format("pos fits i64".into()))?;
+        let pos0 = i32::try_from(start_pos + i64::from(self.g.mrope_delta()))
+            .map_err(|_| Error::Format("vision pos0 fits i32".into()))?;
+        let gx =
+            i32::try_from(grid_w.max(1)).map_err(|_| Error::Format("grid_w fits i32".into()))?;
+        let mut all_pos3 = Vec::with_capacity(n_tokens);
+        for i in 0..n_tokens {
+            let ii = i32::try_from(i).map_err(|_| Error::Format("i fits i32".into()))?;
+            all_pos3.push([pos0, pos0 + (ii / gx), pos0 + (ii % gx), 0]);
+        }
+        let chunk_cap = self.g.cap_tokens();
+        let mut logits = want_logits.then(|| vec![0.0f32; self.g.model().config().n_vocab]);
+        let mut off = 0usize;
+        while off < n_tokens {
+            let take = (n_tokens - off).min(chunk_cap);
+            let is_last = off + take == n_tokens;
+            let out = if is_last {
+                match logits.as_deref_mut() {
+                    Some(l) => Out::Last(l),
+                    None => Out::None,
+                }
+            } else {
+                Out::None
+            };
+            self.g.forward_vision_chunk(
+                &embd[off * dim..(off + take) * dim],
+                &all_pos3[off..off + take],
+                placeholder_tok,
+                out,
+            )?;
+            off += take;
+        }
+        let max_side = i64::from(grid_w.max(grid_h));
+        let delta = i32::try_from(max_side - i64::try_from(n_tokens).expect("n_tokens fits i64"))
+            .expect("mrope_delta fits i32");
+        self.g.add_mrope_delta(delta);
+        Ok(logits)
+    }
+
     fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
         self.pending_draft = None;
         self.active_verify = None;

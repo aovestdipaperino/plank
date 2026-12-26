@@ -322,6 +322,44 @@ impl Stepper for NemoCpuStepper {
         Ok(logits)
     }
 
+    fn forward_vision(
+        &mut self,
+        embd: &[f32],
+        n_tokens: usize,
+        _grid_w: u32,
+        _grid_h: u32,
+        _placeholder_tok: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        if self.st.pos + n_tokens > self.cap {
+            return Err(Error::Format(format!(
+                "nemochonk: {} tokens past the {} the state holds",
+                self.st.pos + n_tokens,
+                self.cap
+            )));
+        }
+        let dim = self.model.config().n_embd;
+        if n_tokens == 0 || embd.len() != n_tokens * dim {
+            return Err(Error::Format(format!(
+                "nemochonk cpu vision: bad embd len {} for {n_tokens}x{dim}",
+                embd.len()
+            )));
+        }
+        let mut logits = None;
+        for i in 0..n_tokens {
+            let last = i + 1 == n_tokens;
+            logits = forward::step_embd_with_steering(
+                &self.model,
+                &self.pool,
+                &mut self.st,
+                &embd[i * dim..(i + 1) * dim],
+                last && want_logits,
+                self.steering.as_ref(),
+            )?;
+        }
+        Ok(logits)
+    }
+
     fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
         let row = self.forward(&[tok], true)?.expect("logits were asked for");
         Ok(argmax(&row))

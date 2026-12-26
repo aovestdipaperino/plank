@@ -8,6 +8,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Native Rust vision support for LeanQwen (`qwen3vl_merger`) and NemoChonk (`pixtral`).**
+  Both models now load their `mmproj` vision projector (`engines.json` `"vision"` role),
+  encode PNG/JPEG images in pure safe Rust, and inject visual embeddings into CPU and
+  Metal prefill (with 3D M-RoPE on Qwen4 and `[IMG_BREAK]`/`[IMG_END]` on NemoChonk).
+  `TOOLS_PROMPT_QWEN` now advertises `view_image`.
+
+- **Parallel memory extraction alongside interactive main turns.** Queued memory
+  extraction jobs now run alongside incoming turns via `generate_multiplexed` when
+  supported, suppressing redundant idle-interruption notices.
+
+- **Localhost access in `visit_page`.** Enables `OBSCURA_ALLOW_PRIVATE_NETWORK=1` at
+  startup unless overridden in the environment so coding agents can inspect local dev
+  servers.
+
 - **NemoChonk (Mistral 5) on Metal and CPU.** Native Rust engine for
   `NemoChonk-Nano-95B-A7B-Preview` with multi-step MTP speculation, directional
   steering, Mistral `[TOOL_CALLS]name[ARGS]{json}` tool parsing, and forked-slot

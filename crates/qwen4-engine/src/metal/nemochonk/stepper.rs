@@ -250,6 +250,49 @@ impl Stepper for NemoMetalStepper {
         Ok(logits)
     }
 
+    fn forward_vision(
+        &mut self,
+        embd: &[f32],
+        n_tokens: usize,
+        _grid_w: u32,
+        _grid_h: u32,
+        _placeholder_tok: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        let (pos, cap) = (self.graph.pos(), self.graph.cap());
+        if pos + n_tokens > cap {
+            return Err(Error::Format(format!(
+                "nemochonk: {} tokens past the {cap} the state holds",
+                pos + n_tokens
+            )));
+        }
+        let dim = self.graph.config().n_embd;
+        let n_vocab = self.graph.config().n_vocab;
+        if n_tokens == 0 || embd.len() != n_tokens * dim {
+            return Err(Error::Format(format!(
+                "nemochonk metal vision: bad embd len {} for {n_tokens}x{dim}",
+                embd.len()
+            )));
+        }
+        let chunk = self.graph.chunk();
+        let mut logits = None;
+        let mut off = 0usize;
+        while off < n_tokens {
+            let take = (n_tokens - off).min(chunk);
+            let is_last = off + take == n_tokens;
+            let slice = &embd[off * dim..(off + take) * dim];
+            if want_logits && is_last {
+                let mut row = vec![0f32; n_vocab];
+                self.graph.forward_vision(slice, Out::Last(&mut row))?;
+                logits = Some(row);
+            } else {
+                self.graph.forward_vision(slice, Out::None)?;
+            }
+            off += take;
+        }
+        Ok(logits)
+    }
+
     fn forward_greedy(&mut self, tok: u32) -> Result<u32> {
         let mut next = 0u32;
         self.graph.forward(&[tok], Out::Argmax(&mut next))?;

@@ -14,6 +14,12 @@
         "url": "https://huggingface.co/headroomlabs/LeanQwen-35B-A3B-GGUF/resolve/ac887ef4e3ca7b025d3c6b527aa85628023d6ad1/LeanQwen-35B-A3B-Q4_K_M.gguf",
         "bytes": 36107027744,
         "sha256": "ff21b58a1aa1c375bbf9a564a4800023114d8d0b3728af99925a241ef9832ca4"
+      },
+      "vision": {
+        "name": "mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        "url": "https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/resolve/a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+        "bytes": 614194208,
+        "sha256": "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"
       }
     },
     "qwen4fast": {
@@ -175,6 +181,12 @@
         "url": "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/48991d10ec5bf9742ac5f36964b3109b393728db/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
         "bytes": 3530462432,
         "sha256": "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19"
+      },
+      "vision": {
+        "name": "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "url": "https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/48991d10ec5bf9742ac5f36964b3109b393728db/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+        "bytes": 1827190752,
+        "sha256": "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345"
       }
     }
   }

@@ -1768,9 +1768,75 @@ impl NemoGraph {
         Ok(m)
     }
 
+    /// Runs a chunk of external visual embeddings (`embd.len() == t * n_embd`)
+    /// through the Metal trunk (+ MTP if loaded) and optional head.
+    ///
+    /// # Errors
+    /// Bad chunk size, context overflow, or Metal failure.
+    pub fn forward_vision(&mut self, embd: &[f32], out: Out<'_>) -> Result<()> {
+        self.run_inner(None, Some(embd), out, None)
+    }
+
+    fn stage_ext_embeddings(&self, embd: &[f32], t: usize, run_mtp: bool) -> Result<usize> {
+        let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
+        let mut streams = vec![0f32; t * e * ns];
+        for tok in 0..t {
+            let x = &embd[tok * e..(tok + 1) * e];
+            let row = &mut streams[tok * e * ns..(tok + 1) * e * ns];
+            for (d, &v) in x.iter().enumerate() {
+                row[d * ns..(d + 1) * ns].fill(v);
+            }
+        }
+        self.s.streams.write_f32(0, &streams);
+        if !run_mtp {
+            return Ok(0);
+        }
+        let mtp = self
+            .mtp
+            .as_ref()
+            .ok_or_else(|| Error::Format("nemo graph: missing MTP state".into()))?;
+        mtp.e.write_f32(0, embd);
+        let m = mtp.catchup_toks.len();
+        if m > 0 {
+            let mut raw = vec![0u8; self.w.embd.row_bytes()];
+            let mut ce = vec![0f32; m * e];
+            for (i, &id) in mtp.catchup_toks.iter().enumerate() {
+                self.w
+                    .embd
+                    .row_with_scratch(id, &mut raw, &mut ce[i * e..(i + 1) * e])?;
+            }
+            mtp.catchup_e.write_f32(0, &ce);
+        }
+        Ok(m)
+    }
+
     #[allow(clippy::too_many_lines)]
-    fn run(&mut self, toks: &[u32], out: Out<'_>, mut sums: Option<&mut [f64]>) -> Result<()> {
-        let t = toks.len();
+    fn run(&mut self, toks: &[u32], out: Out<'_>, sums: Option<&mut [f64]>) -> Result<()> {
+        self.run_inner(Some(toks), None, out, sums)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_inner(
+        &mut self,
+        toks: Option<&[u32]>,
+        ext_embd: Option<&[f32]>,
+        out: Out<'_>,
+        mut sums: Option<&mut [f64]>,
+    ) -> Result<()> {
+        let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
+        let t = match (toks, ext_embd) {
+            (Some(ts), None) => ts.len(),
+            (None, Some(em)) => {
+                if !em.len().is_multiple_of(e) {
+                    return Err(Error::Format(format!(
+                        "nemo graph: vision embd len {} not multiple of {e}",
+                        em.len()
+                    )));
+                }
+                em.len() / e
+            }
+            _ => unreachable!(),
+        };
         if t == 0 || t > self.chunk {
             return Err(Error::Format(format!(
                 "nemo graph: {t} tokens per call (1..={})",
@@ -1789,7 +1855,6 @@ impl NemoGraph {
         {
             return Err(Error::Format("nemo graph: logits row too short".into()));
         }
-        let (e, ns) = (self.cfg.n_embd, self.cfg.n_stream);
         let run_mtp = self.has_mtp() && sums.is_none();
         let timing = if sums.is_none() {
             nemo_timing_level()
@@ -1797,12 +1862,14 @@ impl NemoGraph {
             0
         };
         let t0 = (timing > 0).then(Instant::now);
-        let use_gpu_embd = gpu_embd_enabled() && self.w.embd_gpu.is_some();
+        let use_gpu_embd = toks.is_some() && gpu_embd_enabled() && self.w.embd_gpu.is_some();
         // Embeddings first: a bad token is refused before anything runs.
-        let catchup_n = if use_gpu_embd {
-            self.stage_gpu_token_ids(toks, run_mtp)?
+        let catchup_n = if let Some(em) = ext_embd {
+            self.stage_ext_embeddings(em, t, run_mtp)?
+        } else if use_gpu_embd {
+            self.stage_gpu_token_ids(toks.unwrap(), run_mtp)?
         } else {
-            self.stage_run_embeddings(toks, run_mtp)?
+            self.stage_run_embeddings(toks.unwrap(), run_mtp)?
         };
         let stage_ns = t0.map_or(0, elapsed_ns);
 

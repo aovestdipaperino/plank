@@ -1190,10 +1190,26 @@ fn dispatch_before_startup(
     Ok(host_out)
 }
 
-fn main() -> ExitCode {
+/// Runs single-threaded process-environment setup before any threads start.
+///
+/// # Safety
+///
+/// Calls `std::env::set_var` via the helpers below; must run once at the top
+/// of `main` before plank spawns any threads.
+unsafe fn init_process_env() {
     plank::platform::ensure_home();
-    // SAFETY: first thing in `main`, before plank starts a thread.
+    // SAFETY: caller guarantees no other thread is running.
     unsafe { plank::doc::locate_pdfium() };
+    #[cfg(feature = "use_obscura")]
+    // SAFETY: caller guarantees no other thread is running.
+    unsafe {
+        plank::obscura_web::allow_local_network();
+    }
+}
+
+fn main() -> ExitCode {
+    // SAFETY: first thing in `main`, before plank starts a thread.
+    unsafe { init_process_env() };
     // The Windows sandbox's Low labels: a crashed plank's are removed now,
     // this one's when `main` returns (`lowil.rs`).
     #[cfg(windows)]
@@ -1937,6 +1953,13 @@ fn make_nemochonk_engine(
     } else {
         None
     };
+    if let Some(ref vp) = sel.vision
+        && let Err(e) = plank::download::ensure_role(sel, "vision", vp)
+    {
+        eprintln!("plank: vision encoder unavailable ({e}); continuing without vision");
+    }
+    let vision_path: Option<std::path::PathBuf> =
+        sel.vision.as_ref().filter(|p| p.exists()).cloned();
     let load_bar = ModelLoadBar::start(&model, None);
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size
@@ -1954,9 +1977,10 @@ fn make_nemochonk_engine(
                 ffn_scale: cfg.engine.dir_steering_ffn,
                 from_user: cfg.engine.dir_steering_from_user,
             });
-    let engine = plank::nemochonkengine::open_with_options(
+    let engine = plank::nemochonkengine::open_with_all_options(
         &model,
         mtp_path.as_deref(),
+        vision_path.as_deref(),
         ctx,
         backend,
         steering.as_ref(),
@@ -1982,9 +2006,10 @@ fn make_nemochonk_engine(
     }
     let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
         plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
-        plank::nemochonkengine::open_with_options(
+        plank::nemochonkengine::open_with_all_options(
             &model,
             mtp_path.as_deref(),
+            vision_path.as_deref(),
             ctx,
             backend,
             steering.as_ref(),
@@ -2029,6 +2054,13 @@ fn make_qwen4_engine(
     } else {
         None
     };
+    if let Some(ref vp) = sel.vision
+        && let Err(e) = plank::download::ensure_role(sel, "vision", vp)
+    {
+        eprintln!("plank: vision encoder unavailable ({e}); continuing without vision");
+    }
+    let vision_path: Option<std::path::PathBuf> =
+        sel.vision.as_ref().filter(|p| p.exists()).cloned();
     let load_bar = ModelLoadBar::start(&model, None);
     let ctx = if cfg.ctx_size_explicit {
         cfg.generation.ctx_size
@@ -2046,9 +2078,10 @@ fn make_qwen4_engine(
             ffn_scale: cfg.engine.dir_steering_ffn,
             from_user: cfg.engine.dir_steering_from_user,
         });
-    let engine = Qwen4Engine::open_with_options(
+    let engine = Qwen4Engine::open_with_all_options(
         &model,
         mtp_path.as_deref(),
+        vision_path.as_deref(),
         ctx,
         backend,
         steering.as_ref(),
@@ -2074,9 +2107,16 @@ fn make_qwen4_engine(
     }
     let reopen: plank::gpuyield::ReopenFn = Box::new(move || {
         plank::gpuyield::check_model_files(vec![("model", model.as_path())])?;
-        Qwen4Engine::open_with_options(&model, mtp_path.as_deref(), ctx, backend, steering.as_ref())
-            .map(|e| Box::new(e) as Box<dyn Engine>)
-            .map_err(|e| e.to_string())
+        Qwen4Engine::open_with_all_options(
+            &model,
+            mtp_path.as_deref(),
+            vision_path.as_deref(),
+            ctx,
+            backend,
+            steering.as_ref(),
+        )
+        .map(|e| Box::new(e) as Box<dyn Engine>)
+        .map_err(|e| e.to_string())
     });
     Ok((Box::new(engine), Some(reopen)))
 }

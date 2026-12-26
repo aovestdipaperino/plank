@@ -24,6 +24,7 @@ objc2-foundation = { version = "0.3", optional = true }
 # build that links this crate and did not already get the feature through
 # deno_core (see FINDINGS.md, "`serde_json`'s `preserve_order` is on").
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [lints]

@@ -35,6 +35,7 @@ use qwen4_engine::qwen4::{
     steering::SteeringConfig,
 };
 use qwen4_engine::tokenizer::{ChatFormat, Think, Vocab};
+use qwen4_engine::vision::qwen4::Qwen4Vision;
 
 use crate::nativeengine::{NativeFamily, NativeSession};
 use engine_api::engine::{EngineError, GenerationOptions, ThinkMode, Utf8Stream, kv_debug};
@@ -252,6 +253,7 @@ pub struct Qwen4Model {
     yarn_factor: Option<f64>,
     prefill_chunk: usize,
     steering: Option<SteeringSpec>,
+    vision: Option<Arc<Qwen4Vision>>,
 }
 
 #[derive(Debug)]
@@ -303,6 +305,22 @@ impl Qwen4Model {
         cap: usize,
         steering: Option<&SteeringInit>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_all_options(path, mtp_path, None, device, cap, steering)
+    }
+
+    /// Like [`Self::open_with_options`], also loading an optional Qwen4
+    /// `mmproj` vision encoder GGUF (`vision_path`).
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], plus vision projector load errors.
+    pub fn open_with_all_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        vision_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Arc<Self>, EngineError> {
         let model = Arc::new(Model::open_with_mtp(path, mtp_path).map_err(|e| qwen_err(&e))?);
         let resident_bytes: u64 = model.metal_resident().iter().map(|t| t.byte_len()).sum();
         if let Some(msg) = ram_refusal(crate::nativeengine::physical_memory(), resident_bytes) {
@@ -336,6 +354,10 @@ impl Qwen4Model {
 
         let use_metal = !cpu_forced() && device.is_metal();
         let (backend, prefill_chunk) = Self::init_backend(&model, ctx_cap, use_metal)?;
+        let vision = match vision_path {
+            Some(vp) => Some(Arc::new(Qwen4Vision::open(vp).map_err(|e| qwen_err(&e))?)),
+            None => None,
+        };
 
         Ok(Arc::new(Self {
             model,
@@ -344,6 +366,7 @@ impl Qwen4Model {
             yarn_factor,
             prefill_chunk,
             steering: steering_spec,
+            vision,
         }))
     }
 
@@ -475,6 +498,7 @@ impl Qwen4Model {
             steer_held: false,
             steer_loaded,
             target_ffn,
+            vision: model.vision.clone(),
         })
     }
 }
@@ -497,6 +521,7 @@ pub struct Qwen4Session {
     steer_held: bool,
     steer_loaded: bool,
     target_ffn: f32,
+    vision: Option<Arc<Qwen4Vision>>,
 }
 
 macro_rules! dispatch_session {
@@ -638,6 +663,53 @@ impl NativeSession for Qwen4Session {
 
     fn supports_steering(&self) -> bool {
         true
+    }
+
+    fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    fn vision_encode_file(
+        &mut self,
+        path: &str,
+    ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+        let Some(v) = &self.vision else {
+            return Err(EngineError::unsupported());
+        };
+        let out = v.encode_file(Path::new(path)).map_err(|e| qwen_err(&e))?;
+        Ok(engine_api::engine::VisionEmbedding {
+            data: out.data,
+            token_count: out.token_count,
+            layout: 0,
+            grid_width: out.grid_width,
+            grid_height: out.grid_height,
+            width: out.width,
+            height: out.height,
+            content_width: out.content_width,
+            content_height: out.content_height,
+            fingerprint: out.fingerprint,
+        })
+    }
+
+    fn prefill_vision(
+        &mut self,
+        emb: &engine_api::engine::VisionEmbedding,
+        placeholder_tok: u32,
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if interrupt() {
+            return Ok(None);
+        }
+        let data: Arc<[f32]> = Arc::from(emb.data.as_slice());
+        dispatch_session_mut!(self, s => s.prefill_vision(
+            data,
+            emb.token_count as usize,
+            emb.grid_width,
+            emb.grid_height,
+            placeholder_tok,
+            true,
+        ))
+        .map_err(|e| qwen_err(&e))
     }
 
     fn kv_variant(&self) -> String {
@@ -794,8 +866,24 @@ impl Qwen4Engine {
         backend: Option<engine_api::Backend>,
         steering: Option<&SteeringInit>,
     ) -> Result<Self, EngineError> {
+        Self::open_with_all_options(path, mtp_path, None, ctx, backend, steering)
+    }
+
+    /// Opens a Qwen4 GGUF with optional MTP sidecar, vision projector, and
+    /// directional steering.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], plus vision projector load errors.
+    pub fn open_with_all_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        vision_path: Option<&Path>,
+        ctx: i32,
+        backend: Option<engine_api::Backend>,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Self, EngineError> {
         Self::open_with(path, ctx, backend, |p, dev, cap| {
-            Qwen4Family::open_with_options(p, mtp_path, dev, cap, steering)
+            Qwen4Family::open_with_all_options(p, mtp_path, vision_path, dev, cap, steering)
         })
     }
 }
@@ -826,13 +914,30 @@ impl Qwen4Family {
         cap: usize,
         steering: Option<&SteeringInit>,
     ) -> Result<(Arc<Qwen4Model>, Self), EngineError> {
+        Self::open_with_all_options(path, mtp_path, None, device, cap, steering)
+    }
+
+    /// Opens a Qwen4 model and family state with optional MTP sidecar, vision
+    /// projector, and directional steering.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], plus vision projector load errors.
+    pub fn open_with_all_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        vision_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<(Arc<Qwen4Model>, Self), EngineError> {
         let (g, _) = Gguf::open_all(path).map_err(|e| qwen_err(&e))?;
         let chat_format = chat_format_from_env();
         let vocab = Vocab::from_gguf(&g)
             .map_err(|e| qwen_err(&e))?
             .with_chat_format(chat_format);
         let top_k = sampling_top_k(&g);
-        let model = Qwen4Model::open_with_options(path, mtp_path, device, cap, steering)?;
+        let model =
+            Qwen4Model::open_with_all_options(path, mtp_path, vision_path, device, cap, steering)?;
         let prefill_chunk = model.prefill_chunk();
         Ok((
             model,
@@ -946,6 +1051,45 @@ impl NativeFamily for Qwen4Family {
             Kind::Assistant => self.vocab.append_message(&mut out, "assistant", text),
         }
         to_u32(&out)
+    }
+
+    fn vision_placeholder_token(&self) -> Option<u32> {
+        self.vocab.lookup_token("<|image_pad|>")
+    }
+
+    fn render_with_images(
+        &self,
+        kind: Kind,
+        text: &str,
+        prev: Option<Kind>,
+        think: bool,
+        trusted_len: usize,
+        image_token_counts: &[usize],
+    ) -> Option<(Vec<u32>, Vec<usize>)> {
+        let vs = self.vocab.lookup_token("<|vision_start|>")?;
+        let pad = self.vocab.lookup_token("<|image_pad|>")?;
+        let ve = self.vocab.lookup_token("<|vision_end|>")?;
+        let im_end = self.vocab.lookup_token("<|im_end|>")?;
+        let base = self.render(kind, text, prev, think, trusted_len);
+        // Insert `<|vision_start|><|image_pad|>×N<|vision_end|>` right before
+        // the closing `<|im_end|>` (or `</tool_response><|im_end|>`).
+        let insert_at = base
+            .iter()
+            .rposition(|&t| t == im_end)
+            .unwrap_or(base.len());
+        let mut out = Vec::with_capacity(
+            base.len() + image_token_counts.iter().sum::<usize>() + image_token_counts.len() * 2,
+        );
+        out.extend_from_slice(&base[..insert_at]);
+        let mut offsets = Vec::with_capacity(image_token_counts.len());
+        for &n in image_token_counts {
+            out.push(vs);
+            offsets.push(out.len());
+            out.extend(std::iter::repeat_n(pad, n));
+            out.push(ve);
+        }
+        out.extend_from_slice(&base[insert_at..]);
+        Some((out, offsets))
     }
 
     fn generation_prefix(&self, _last: Option<Kind>, think: bool) -> Vec<u32> {

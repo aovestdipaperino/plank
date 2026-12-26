@@ -139,6 +139,7 @@ use qwen4_engine::qwen4::pool::Pool;
 use qwen4_engine::qwen4::session::{Session, SessionConfig, Stepper};
 use qwen4_engine::qwen4::steering::SteeringConfig;
 use qwen4_engine::tokenizer::Vocab;
+use qwen4_engine::vision::pixtral::PixtralVision;
 use serde_json::{Map, Value as Json};
 use trace_stream::mistral::MistralParser;
 
@@ -835,6 +836,7 @@ pub struct NemoModel {
     ctx_cap: usize,
     kv_bytes_per_token: usize,
     steering: Option<SteeringSpec>,
+    vision: Option<Arc<PixtralVision>>,
 }
 
 impl NemoModel {
@@ -881,6 +883,22 @@ impl NemoModel {
         metal: bool,
         steering: Option<&SteeringInit>,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::open_with_all_options(path, mtp_path, None, cap, metal, steering)
+    }
+
+    /// As [`Self::open_with_options`], also loading an optional Pixtral
+    /// `mmproj` vision encoder GGUF (`vision_path`).
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], plus vision projector load errors.
+    pub fn open_with_all_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        vision_path: Option<&Path>,
+        cap: usize,
+        metal: bool,
+        steering: Option<&SteeringInit>,
+    ) -> Result<Arc<Self>, EngineError> {
         let model = Arc::new(Model::open_with_mtp(path, mtp_path).map_err(|e| nemo_err(&e))?);
         let cfg = model.config();
         let steering_spec = match steering {
@@ -921,12 +939,17 @@ impl NemoModel {
                 }
             }
         };
+        let vision = match vision_path {
+            Some(vp) => Some(Arc::new(PixtralVision::open(vp).map_err(|e| nemo_err(&e))?)),
+            None => None,
+        };
         Ok(Arc::new(Self {
             model,
             backend,
             ctx_cap,
             kv_bytes_per_token,
             steering: steering_spec,
+            vision,
         }))
     }
 
@@ -1036,6 +1059,7 @@ impl NemoModel {
             steer_held: false,
             steer_loaded,
             target_ffn,
+            vision: model.vision.clone(),
         })
     }
 }
@@ -1093,6 +1117,7 @@ pub struct NemoSession {
     steer_held: bool,
     steer_loaded: bool,
     target_ffn: f32,
+    vision: Option<Arc<PixtralVision>>,
 }
 
 macro_rules! nemo_session {
@@ -1245,6 +1270,53 @@ impl NativeSession for NemoSession {
 
     fn supports_steering(&self) -> bool {
         true
+    }
+
+    fn has_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    fn vision_encode_file(
+        &mut self,
+        path: &str,
+    ) -> Result<engine_api::engine::VisionEmbedding, EngineError> {
+        let Some(v) = &self.vision else {
+            return Err(EngineError::unsupported());
+        };
+        let out = v.encode_file(Path::new(path)).map_err(|e| nemo_err(&e))?;
+        Ok(engine_api::engine::VisionEmbedding {
+            data: out.data,
+            token_count: out.token_count,
+            layout: 0,
+            grid_width: out.grid_width,
+            grid_height: out.grid_height,
+            width: out.width,
+            height: out.height,
+            content_width: out.content_width,
+            content_height: out.content_height,
+            fingerprint: out.fingerprint,
+        })
+    }
+
+    fn prefill_vision(
+        &mut self,
+        emb: &engine_api::engine::VisionEmbedding,
+        placeholder_tok: u32,
+        interrupt: &dyn Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if interrupt() {
+            return Ok(None);
+        }
+        let data: Arc<[f32]> = Arc::from(emb.data.as_slice());
+        nemo_session_mut!(self, s => s.prefill_vision(
+            data,
+            emb.token_count as usize,
+            emb.grid_width,
+            emb.grid_height,
+            placeholder_tok,
+            true,
+        ))
+        .map_err(|e| nemo_err(&e))
     }
 
     fn kv_variant(&self) -> String {
@@ -1420,8 +1492,23 @@ pub fn open_with_options(
     backend: Option<Backend>,
     steering: Option<&SteeringInit>,
 ) -> Result<NemoEngine, EngineError> {
+    open_with_all_options(path, mtp_path, None, ctx, backend, steering)
+}
+
+/// As [`open_with_options`], also loading an optional Pixtral vision projector.
+///
+/// # Errors
+/// As [`open_with_options`], plus vision projector load errors.
+pub fn open_with_all_options(
+    path: &Path,
+    mtp_path: Option<&Path>,
+    vision_path: Option<&Path>,
+    ctx: i32,
+    backend: Option<Backend>,
+    steering: Option<&SteeringInit>,
+) -> Result<NemoEngine, EngineError> {
     NemoEngine::open_with(path, ctx, backend, |p, dev, cap| {
-        NemoFamily::open_with_options(p, mtp_path, dev, cap, steering)
+        NemoFamily::open_with_all_options(p, mtp_path, vision_path, dev, cap, steering)
     })
 }
 
@@ -1450,6 +1537,22 @@ impl NemoFamily {
         cap: usize,
         steering: Option<&SteeringInit>,
     ) -> Result<(Arc<NemoModel>, Self), EngineError> {
+        Self::open_with_all_options(path, mtp_path, None, device, cap, steering)
+    }
+
+    /// As [`Self::open_with_options`], also loading an optional Pixtral vision
+    /// projector.
+    ///
+    /// # Errors
+    /// As [`Self::open_with_options`], plus vision projector load errors.
+    pub fn open_with_all_options(
+        path: &Path,
+        mtp_path: Option<&Path>,
+        vision_path: Option<&Path>,
+        device: &Device,
+        cap: usize,
+        steering: Option<&SteeringInit>,
+    ) -> Result<(Arc<NemoModel>, Self), EngineError> {
         let (g, _) = Gguf::open_all(path).map_err(|e| nemo_err(&e))?;
         let vocab = Vocab::from_gguf(&g).map_err(|e| nemo_err(&e))?;
         let ids = NemoIds::from_gguf(&g, &vocab)?;
@@ -1458,7 +1561,14 @@ impl NemoFamily {
             .filter(|n| n.starts_with("NemoChonk"))
             .unwrap_or(MODEL_NAME)
             .to_owned();
-        let model = NemoModel::open_with_options(path, mtp_path, cap, device.is_metal(), steering)?;
+        let model = NemoModel::open_with_all_options(
+            path,
+            mtp_path,
+            vision_path,
+            cap,
+            device.is_metal(),
+            steering,
+        )?;
         let prefill_chunk = if model.on_metal() {
             METAL_PREFILL_CHUNK
         } else {
@@ -1554,6 +1664,43 @@ impl NativeFamily for NemoFamily {
         _trusted_len: usize,
     ) -> Vec<u32> {
         render_section(&self.vocab, &self.ids, kind, text, prev, self.effort, think)
+    }
+
+    fn vision_placeholder_token(&self) -> Option<u32> {
+        self.vocab.lookup_token("[IMG]")
+    }
+
+    fn render_with_images(
+        &self,
+        kind: Kind,
+        text: &str,
+        prev: Option<Kind>,
+        think: bool,
+        trusted_len: usize,
+        image_token_counts: &[usize],
+    ) -> Option<(Vec<u32>, Vec<usize>)> {
+        let img_tok = self.vocab.lookup_token("[IMG]")?;
+        let img_end = self.vocab.lookup_token("[IMG_END]")?;
+        let close_tok = match kind {
+            Kind::ToolResult => self.vocab.lookup_token("[/TOOL_RESULTS]"),
+            _ => self.vocab.lookup_token("[/INST]"),
+        };
+        let base = self.render(kind, text, prev, think, trusted_len);
+        let insert_at = close_tok
+            .and_then(|c| base.iter().rposition(|&t| t == c))
+            .unwrap_or(base.len());
+        let mut out = Vec::with_capacity(
+            base.len() + image_token_counts.iter().sum::<usize>() + image_token_counts.len(),
+        );
+        out.extend_from_slice(&base[..insert_at]);
+        let mut offsets = Vec::with_capacity(image_token_counts.len());
+        for &n in image_token_counts {
+            offsets.push(out.len());
+            out.extend(std::iter::repeat_n(img_tok, n));
+            out.push(img_end);
+        }
+        out.extend_from_slice(&base[insert_at..]);
+        Some((out, offsets))
     }
 
     /// The reply starts right after `[/INST]` or `[/TOOL_RESULTS]`; under

@@ -163,13 +163,11 @@ fn block(
     Ok(())
 }
 
-/// Runs one token through every block; `sums`, when given, gets each block's
-/// stream sum added at its index.
-fn trunk(
+fn trunk_embd(
     m: &Model,
     pool: &Pool,
     st: &mut State,
-    token: u32,
+    x: &[f32],
     mut sums: Option<&mut [f64]>,
     steering: Option<&SteeringConfig>,
 ) -> Result<Vec<f32>> {
@@ -177,8 +175,12 @@ fn trunk(
     // Refuse before any block mutates its state.
     attn::check_room(cfg, st.pos)?;
     let (n, ns) = (cfg.n_embd, cfg.n_stream);
-    let mut x = vec![0f32; n];
-    m.embedding(token, &mut x)?;
+    if x.len() != n {
+        return Err(crate::Error::Format(format!(
+            "nemochonk vision: expected {n} floats, got {}",
+            x.len()
+        )));
+    }
     let mut streams: Vec<f32> = x.iter().flat_map(|&v| std::iter::repeat_n(v, ns)).collect();
     for (il, ls) in st.layers.iter_mut().enumerate() {
         block(m, pool, il, ls, &mut streams, steering)?;
@@ -188,6 +190,53 @@ fn trunk(
     }
     st.pos += 1;
     Ok(streams)
+}
+
+/// Runs one token through every block; `sums`, when given, gets each block's
+/// stream sum added at its index.
+fn trunk(
+    m: &Model,
+    pool: &Pool,
+    st: &mut State,
+    token: u32,
+    sums: Option<&mut [f64]>,
+    steering: Option<&SteeringConfig>,
+) -> Result<Vec<f32>> {
+    let cfg = m.config();
+    attn::check_room(cfg, st.pos)?;
+    let mut x = vec![0f32; cfg.n_embd];
+    m.embedding(token, &mut x)?;
+    trunk_embd(m, pool, st, &x, sums, steering)
+}
+
+/// Runs one external embedding vector (`n_embd` floats); returns logits when `want_logits`.
+///
+/// # Errors
+/// Context overflow, embedding dimension mismatch, or weight read failure.
+pub fn step_embd_with_steering(
+    m: &Model,
+    pool: &Pool,
+    st: &mut State,
+    embd: &[f32],
+    want_logits: bool,
+    steering: Option<&SteeringConfig>,
+) -> Result<Option<Vec<f32>>> {
+    let streams = trunk_embd(m, pool, st, embd, None, steering)?;
+    if !want_logits {
+        return Ok(None);
+    }
+    let mut h = vec![0f32; m.config().n_embd];
+    hc_read(
+        &mut h,
+        &streams,
+        &m.f32s(m.head_read())?,
+        &m.f32s(m.output_norm())?,
+        m.config().rms_eps,
+    );
+    let out = m.rows(m.output())?;
+    let mut logits = vec![0f32; out.rows];
+    pool.matvec(&out, &h, &mut logits);
+    Ok(Some(logits))
 }
 
 /// Runs one token; returns the logits (`n_vocab`) when `want_logits`.

@@ -5002,7 +5002,7 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 
 [[package]]
 name = "plank"
-version = "8.0.7"
+version = "8.0.8"
 dependencies = [
  "blake2",
  "crt-off",
@@ -5392,6 +5392,7 @@ dependencies = [
 name = "qwen4-engine"
 version = "0.1.0"
 dependencies = [
+ "image",
  "objc2",
  "objc2-foundation",
  "objc2-metal",

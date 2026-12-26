@@ -45,6 +45,8 @@ pub enum Value {
     U32s(Vec<u32>),
     /// An array of `i32` (`compress_ratios`).
     I32s(Vec<i32>),
+    /// An array of `f32` (vision image mean/std).
+    F32s(Vec<f32>),
     /// An array of `u64` (the Engram hash multipliers).
     U64s(Vec<u64>),
     /// An array of another scalar type, not kept.
@@ -212,6 +214,13 @@ fn read_array<R: Read>(c: &mut Counting<R>, depth: u32) -> Result<Value> {
                 v.push(i32::from_le_bytes(c.u32()?.to_le_bytes()));
             }
             Value::I32s(v)
+        }
+        6 => {
+            let mut v = Vec::with_capacity(n.min(1 << 16));
+            for _ in 0..n {
+                v.push(f32::from_bits(c.u32()?));
+            }
+            Value::F32s(v)
         }
         10 => {
             let mut v = Vec::with_capacity(n.min(1 << 16));

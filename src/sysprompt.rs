@@ -44,8 +44,6 @@ A whole-file read may fail if the result would not fit the current context; then
 ///   Its other claims do hold (bash `timeout_sec` 3600, `refresh_sec` 60,
 ///   search `max_results` 50 in 1-500, `context` 0 in 0-5), so the block is a
 ///   candidate for adoption sentence by sentence once those two are settled.
-/// - The vision schema, because a Qwen run is text-only here (see
-///   `Ds4Model::open`).
 pub const TOOLS_PROMPT_QWEN: &str = r#"You are a coding agent running in a local workspace. Use tools for local file and system work. Avoid printing large file contents or large code blocks as answers; create or edit files with tools, then summarize results briefly.
 
 # Tools
@@ -64,6 +62,7 @@ You have access to the following functions:
 {"type": "function", "function": {"name":"edit","description":"Replace one exact old text match.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}
 {"type": "function", "function": {"name":"search","description":"Search files.","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"mode":{"type":"string","enum":["literal","regex"]},"glob":{"type":"string"},"context":{"type":"integer"},"max_results":{"type":"integer"},"case_sensitive":{"type":"boolean"}},"required":["query"]}}}
 {"type": "function", "function": {"name":"list","description":"List one directory.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+{"type": "function", "function": {"name":"view_image","description":"Open a local PNG or JPEG as a visual observation.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
 </tools>
 
 Inside string values only, escape a literal </parameter> as &lt;/parameter>. To write that escaped spelling literally, use &amp;lt;/parameter>. Other HTML entities are unchanged.

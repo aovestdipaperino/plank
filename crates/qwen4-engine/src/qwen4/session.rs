@@ -58,6 +58,26 @@ pub trait Stepper: Send + std::fmt::Debug + 'static {
     /// A backend failure; the state is then undefined until `restore_ckpt`
     /// or `reset`.
     fn forward(&mut self, toks: &[u32], want_logits: bool) -> Result<Option<Vec<f32>>>;
+    /// Runs a visual embedding span `[n_tokens × n_embd]` starting at `len()`.
+    /// `grid_w` and `grid_h` give the 2D M-RoPE grid (ignored on 1D-RoPE
+    /// backends); `placeholder_tok` is fed to PLE tables (Qwen4 `<|image_pad|>`).
+    ///
+    /// # Errors
+    /// `Error::Unsupported` on backends without multimodal prefill, or a
+    /// backend failure.
+    fn forward_vision(
+        &mut self,
+        _embd: &[f32],
+        _n_tokens: usize,
+        _grid_w: u32,
+        _grid_h: u32,
+        _placeholder_tok: u32,
+        _want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        Err(Error::Unsupported(
+            "vision prefill is not supported by this backend".into(),
+        ))
+    }
     /// Runs one token and returns the argmax of its logits
     /// (`kernel_qwen4_argmax`'s rule, [`argmax`]).
     ///
@@ -380,6 +400,56 @@ impl Stepper for CpuStepper {
                 fwd.token_session(&mut self.st, t, None, &mut NoHooks)?;
             }
         }
+        Ok(logits)
+    }
+
+    fn forward_vision(
+        &mut self,
+        embd: &[f32],
+        n_tokens: usize,
+        grid_w: u32,
+        grid_h: u32,
+        placeholder_tok: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        self.check_room(n_tokens)?;
+        self.pending_draft = None;
+        self.active_verify = None;
+        self.last_r = None;
+        let dim = self.model.config().n_embd;
+        if n_tokens == 0 || embd.len() != n_tokens * dim {
+            return Err(Error::Format(format!(
+                "qwen4 cpu vision: bad embd len {} for {n_tokens}x{dim}",
+                embd.len()
+            )));
+        }
+        let fwd = Forward::new(&self.model, &self.pool, self.yarn_factor)
+            .with_steering(self.steering.as_ref());
+        let start_pos = i64::try_from(self.st.len()).expect("pos fits i64");
+        let pos0 = u32::try_from(start_pos + i64::from(self.st.mrope_delta))
+            .expect("vision pos0 fits u32");
+        let gx = grid_w.max(1);
+        let mut logits = want_logits.then(|| vec![0.0f32; self.model.config().n_vocab]);
+        for i in 0..n_tokens {
+            let iu = u32::try_from(i).expect("vision token index fits u32");
+            let pos3 = [pos0, pos0 + (iu / gx), pos0 + (iu % gx)];
+            let dst = if i + 1 == n_tokens {
+                logits.as_deref_mut()
+            } else {
+                None
+            };
+            fwd.vision_token_session(
+                &mut self.st,
+                &embd[i * dim..(i + 1) * dim],
+                pos3,
+                placeholder_tok,
+                dst,
+            )?;
+        }
+        let max_side = i64::from(grid_w.max(grid_h));
+        let delta = i32::try_from(max_side - i64::try_from(n_tokens).expect("n_tokens fits i64"))
+            .expect("mrope_delta fits i32");
+        self.st.mrope_delta += delta;
         Ok(logits)
     }
 
@@ -811,6 +881,18 @@ impl SessionConfig {
     }
 }
 
+/// A recorded visual embedding span inside a [`Session`], kept so exact
+/// truncation and checkpoint replay reproduce multimodal states identically.
+#[derive(Debug, Clone)]
+pub struct VisionSpanRecord {
+    pub start: usize,
+    pub len: usize,
+    pub embd: Arc<[f32]>,
+    pub grid_w: u32,
+    pub grid_h: u32,
+    pub placeholder_tok: u32,
+}
+
 /// A Qwen4 session over a backend: the token transcript, the span log (each
 /// `prefill` call one span, each `step` a span of 1), recurrent checkpoints
 /// at span ends, and exact truncation by restoring the newest checkpoint at
@@ -821,6 +903,7 @@ pub struct Session<S: Stepper> {
     cfg: SessionConfig,
     tokens: Vec<u32>,
     spans: Vec<u32>,
+    vision_spans: Vec<VisionSpanRecord>,
     ckpts: Vec<S::Ckpt>,
     logits: Option<Vec<f32>>,
     last_replay: usize,
@@ -872,6 +955,7 @@ impl<S: Stepper> Session<S> {
             cfg,
             tokens: Vec::new(),
             spans: Vec::new(),
+            vision_spans: Vec::new(),
             ckpts: Vec::new(),
             logits: None,
             last_replay: 0,
@@ -1159,6 +1243,7 @@ impl<S: Stepper> Session<S> {
         }
         self.spans = kept;
         self.tokens.truncate(n);
+        self.vision_spans.retain(|v| v.start + v.len <= n);
         self.logits = None;
         self.last_replay = n - c;
         // Replay [c, n) span piece by span piece.
@@ -1173,7 +1258,24 @@ impl<S: Stepper> Session<S> {
         }
         let last = pieces.len();
         for (i, (from, to)) in pieces.into_iter().enumerate() {
-            match self.s.forward(&self.tokens[from..to], i + 1 == last) {
+            let vspan = self
+                .vision_spans
+                .iter()
+                .find(|v| v.start == from && v.start + v.len == to)
+                .cloned();
+            let res = if let Some(vs) = vspan {
+                self.s.forward_vision(
+                    &vs.embd,
+                    vs.len,
+                    vs.grid_w,
+                    vs.grid_h,
+                    vs.placeholder_tok,
+                    i + 1 == last,
+                )
+            } else {
+                self.s.forward(&self.tokens[from..to], i + 1 == last)
+            };
+            match res {
                 Ok(l) => {
                     if i + 1 == last {
                         self.logits = l;
@@ -1193,9 +1295,59 @@ impl<S: Stepper> Session<S> {
         self.s.reset();
         self.tokens.clear();
         self.spans.clear();
+        self.vision_spans.clear();
         self.ckpts.clear();
         self.logits = None;
         self.pending_spec = None;
+    }
+
+    /// Prefills a visual embedding span (`n_tokens × n_embd`) into the session,
+    /// recording `n_tokens` copies of `placeholder_tok` in `tokens()` and
+    /// checkpointing immediately afterwards.
+    ///
+    /// # Errors
+    /// Context overflow or a backend failure (leaving the session rolled back).
+    pub fn prefill_vision(
+        &mut self,
+        embd: Arc<[f32]>,
+        n_tokens: usize,
+        grid_w: u32,
+        grid_h: u32,
+        placeholder_tok: u32,
+        want_logits: bool,
+    ) -> Result<Option<Vec<f32>>> {
+        self.pending_spec = None;
+        self.s.invalidate_spec();
+        if n_tokens == 0 {
+            return Ok(None);
+        }
+        self.check_room(n_tokens)?;
+        let old_len = self.tokens.len();
+        let logits = match self.s.forward_vision(
+            &embd,
+            n_tokens,
+            grid_w,
+            grid_h,
+            placeholder_tok,
+            want_logits,
+        ) {
+            Ok(l) => l,
+            Err(e) => return Err(self.undo(old_len, e)),
+        };
+        self.vision_spans.push(VisionSpanRecord {
+            start: old_len,
+            len: n_tokens,
+            embd,
+            grid_w,
+            grid_h,
+            placeholder_tok,
+        });
+        let placeholders = vec![placeholder_tok; n_tokens];
+        if let Err(e) = self.after_span(&placeholders, true) {
+            return Err(self.undo(old_len, e));
+        }
+        self.logits.clone_from(&logits);
+        Ok(logits)
     }
 
     fn check_room(&self, n: usize) -> Result<()> {

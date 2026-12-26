@@ -21,6 +21,7 @@ pub mod nemochonk;
 pub mod quant;
 pub mod qwen4;
 pub mod tokenizer;
+pub mod vision;
 
 #[cfg(test)]
 mod testgguf;
