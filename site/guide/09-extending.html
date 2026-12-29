@@ -459,12 +459,14 @@ that misses the response deadline is dropped along with all of its
 tools, so check <code>mcp.timeoutSecs</code> if one is slow to
 start.</p>
 <h3 id="reading-images-with-ocr-mcp">Reading images with ocr-mcp</h3>
-<p>plank sees images natively now, through the bundled vision encoder
-and the <code>view_image</code> tool, so this is no longer the only way
-to get a screenshot in front of the model. It is still the better way to
-get <em>text</em> out of one. Vision describes an image within a
-384-token budget; OCR transcribes it. For a full-page stack trace, a
-scanned invoice or a wall of log output, you want the transcription.</p>
+<p>With a model that can see (<code>leanqwen</code> or
+<code>nemochonk-nano</code> from v8.0.8, or a hosted one), the
+<code>view_image</code> tool shows it images directly, so this is not
+the only way to get a screenshot in front of the model. It is still the
+better way to get <em>text</em> out of one. Vision works from a
+scaled-down image and describes it; OCR transcribes it. For a full-page
+stack trace, a scanned invoice or a wall of log output, you want the
+transcription.</p>
 <p><a
 href="https://github.com/aovestdipaperino/ocr-mcp"><code>ocr-mcp</code></a>
 is a small MCP server that runs a local GLM-OCR model and exposes one

@@ -110,7 +110,7 @@ The manifest's `profile` block describes the agent:
 | `settings` | a settings layer, anything but `engine.*` | none |
 | `folderContext` | whether the session starts with the launch folder's git status and `.plank/MEMORY.md` | `false` |
 | `agentsMd` | whether `AGENTS.md` is read, offered and linked | `false` |
-| `recommendedModel` | an engine to run, such as `"qwen"`, used only when its model file and every companion it declares are already on disk | the usual model choice |
+| `recommendedModel` | an engine to run, such as `"leanqwen"`, used only when its model file and every companion it declares are already on disk | the usual model choice |
 | `verbs` | the status-bar verbs, replacing plank's own | plank's verbs |
 | `additionalVerbs` | status-bar verbs added to plank's own; cannot be combined with `verbs` | nothing added |
 
@@ -120,7 +120,7 @@ A malformed optional field warns and falls back to its default rather than stopp
 
 `recommendedModel` lets a profile suggest the engine it works best with, and plank takes the suggestion only if that engine is locally available: its main model file and every companion it declares must already exist on disk. It outranks `engine.model` in your settings but never a `--model` you typed, and it never starts a download: when the engine is not installed (main or a companion missing), or is not an engine at all, plank prints one line saying so and picks the model the usual way.
 
-A `steering` block, which paired a named direction with that engine, is ignored like any other unknown key: directional steering ran only on the removed C engine.
+A `steering` block pairs a named direction with that engine, for example `"steering": {"direction": "NAME", "ffn": 1}`. It needs a `recommendedModel`, since a stored direction belongs to one model, and a `--dir-steering` on the command line wins over it. See [Directional steering](08-configuration.md#directional-steering).
 
 `verbs` and `additionalVerbs` give a profile its own voice in the status bar, the word that says what the agent is doing while you wait. `verbs` swaps plank's vocabulary out and `additionalVerbs` mixes more into it; declare one or the other, since a manifest with both gets a warning and plank's own verbs. Either can be a plain list, used whatever the agent is doing, or an object that sorts the words by moment: `thinking`, `generating`, `tool` (a tool is running), `prefill` (reading the context) and `fun` (the rare one-in-twenty surprise). A moment the object leaves out keeps plank's words for it. The three published profiles each replace the lot: d3v1l schemes and smites, EAP muses and versifies, HAL computes and actuates.
 

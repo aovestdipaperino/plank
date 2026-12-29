@@ -134,8 +134,8 @@
 <h1 id="plank-user-guide">plank user guide</h1>
 <p>plank is an interactive coding agent for the terminal: a full-screen
 TUI, a plain line REPL, and a headless one-shot mode, driving a local
-model (Qwen4, Gemma 4, Flint or Inkling 2) or a hosted OpenAI-compatible
-or Anthropic provider.</p>
+model (LeanQwen, Qwen4, Gemma 4, Flint, Inkling 2 or NemoChonk) or a
+hosted OpenAI-compatible or Anthropic provider.</p>
 <p>This guide is for people <em>using</em> plank. For how it is built,
 see <a
 href="https://github.com/aovestdipaperino/plank/blob/main/docs/ARCHITECTURE.md"><code>docs/ARCHITECTURE.md</code></a>;
@@ -145,9 +145,9 @@ href="https://github.com/aovestdipaperino/plank/blob/main/docs/FEATURES.md"><cod
 <p><strong>macOS is the primary platform.</strong> Every local engine
 runs there, on Metal. v8 ships for macOS only: Linux and Windows are
 neither built nor tested, though building from source there may still
-work (Qwen4, Gemma 4 and Flint have CPU paths, Inkling does not), and a
-build with no real engine falls back to the echo stub, which is useful
-for development but not for real work.</p>
+work (Qwen4, Gemma 4, Flint and NemoChonk have CPU paths, Inkling does
+not), and a build with no real engine falls back to the echo stub, which
+is useful for development but not for real work.</p>
 </blockquote>
 
     <h2>Contents</h2>

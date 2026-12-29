@@ -7,6 +7,23 @@ has every last fix; this page has the ones you will actually notice.
 
 ## Just landed
 
+v8.0.7 and v8.0.8 are tagged but not on Homebrew yet, where the beta is still
+v8.0.6. To run them now,
+[build from source](/guide/01-installation.html#building-from-source).
+
+**v8.0.8: LeanQwen and NemoChonk can see.**
+Paste a screenshot and `leanqwen` or `nemochonk-nano` looks at it through the
+`view_image` tool, with the image encoder running on your own machine. Memory
+notes can now be taken while your next turn runs instead of waiting for a quiet
+moment, and `visit_page` can open pages on localhost, so the model can check the
+dev server it just started.
+
+**v8.0.7: NemoChonk Nano, and `/btw` alongside the main turn.**
+`plank --model nemochonk-nano` runs Mistral's 95B mixture-of-experts preview on
+plank's own Metal engine, with MTP speculation and directional steering. It is
+a 59 GB download for Macs with 96 GB of memory or more. On local engines, a
+`/btw` question is now answered while the main turn keeps generating.
+
 **v8.0.6: parallel sub-agents share one batch on Qwen4.**
 When the model calls several `agent` tools at once, plank no longer runs the
 sub-agents one after another: they decode together as slots of one batch, so

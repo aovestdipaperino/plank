@@ -164,7 +164,7 @@ Paste an image (or a path to one) into the prompt and plank attaches it. On macO
 
 **The bytes are cached exactly as you pasted them.** plank does not resample or re-encode, which it used to do to satisfy an image-upload limit it never actually had. Nothing uploads your pixels anywhere, so shrinking them only threw away the pixel density and DPI metadata that anything reading the image later would want. The vision encoder does its own resizing at encode time, from the original file.
 
-**Whether the model can see it depends on the model.** None of the local engines in 8.0 (Qwen4, Gemma, Flint, Inkling) has a vision encoder, so for them a pasted screenshot arrives as a filename and nothing more; transcribe the part that matters, or use OCR as below. A hosted provider whose model accepts images can look at the picture through the `view_image` tool.
+**Whether the model can see it depends on the model.** From v8.0.8, two local engines have a vision encoder: `leanqwen` and `nemochonk-nano`. For every other local engine, and for any engine before that release, a pasted screenshot arrives as a filename and nothing more; transcribe the part that matters, or use OCR as below. A hosted provider whose model accepts images can look at the picture through the `view_image` tool.
 
 For a page of dense text, an OCR pass is still the better tool: [ocr-mcp](09-extending.md#reading-images-with-ocr-mcp) transcribes an image to text instead of describing it, which is what you want for a full-page stack trace or a scanned document.
 

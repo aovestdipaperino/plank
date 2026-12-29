@@ -46,7 +46,7 @@ Changes write `./.plank/settings.json` and apply immediately. The one-key form b
 
 | Key | Default | What |
 |---|---|---|
-| `model` | `qwen4fast` (or `default` in `engines.json` / `engines.local.json`) | an engine name from `engines.json`, or a model file path (`~` expanded). Same as `-m`. |
+| `model` | the catalog `default`: `leanqwen` on the beta, `qwen4fast` on stable (or `default` in `engines.local.json`) | an engine name from `engines.json`, or a model file path (`~` expanded). Same as `-m`. |
 | `threads` | engine default | worker threads. Same as `-t`. |
 | `backend` | platform default | `metal`, `cuda`, or `cpu`. Same as `--backend`. |
 | `power` | unset | GPU power cap percent. Same as `--power`. |
@@ -165,7 +165,7 @@ One limitation: settings come from the directory plank launches in, so project s
 
 | Flag | What |
 |---|---|
-| `-m, --model NAME\|PATH` | run a named engine (`qwen4fast`, `qwen4`, `gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`, or one of yours from `~/.plank/engines.local.json`) with its companions, or load a GGUF file on its own |
+| `-m, --model NAME\|PATH` | run a named engine (`leanqwen`, `qwen4fast`, `qwen4`, `gemma4-e4b`, `gemma4-12b`, `flint`, `inkling2`, `inkling2-fast`, `nemochonk-nano`, or one of yours from `~/.plank/engines.local.json`) with its companions, or load a GGUF file on its own |
 | `--model:NAME` | run a named engine, and fail rather than read `NAME` as a path |
 | `--pick-engine` | open the engine menu at launch even when the selected engine is installed |
 | `-t, --threads N` | worker thread count |
@@ -218,13 +218,26 @@ One limitation: settings come from the directory plank launches in, so project s
 | `--mtp` | speculative decoding (multi-token prediction), on by default |
 | `--mtp-off` | disable speculative decoding (target-only decode) |
 
-Speculative decoding is **on by default** under one name, `--mtp`. It runs only on an engine that ships a drafter: the Inkling engines declare a DSpark draft checkpoint as their `mtp` companion, which proposes tokens ahead for the main model to verify, committing only the prefix it agrees with. The companion is offered for download through the same resumable path as the main model. Every other engine, and a model loaded by a bare path, decodes target-only. `--mtp-off` turns speculation off explicitly. When speculation turns out not to run, the temperature you would have been sampling at is restored rather than left pinned at 0.
+Speculative decoding is **on by default** under one name, `--mtp`. It runs on the engines that have a drafter: `leanqwen` carries an MTP head inside its main file, `qwen4fast`, `qwen4` and `nemochonk-nano` use an MTP companion file (on stable, the two Qwen4 engines carry it in the main file too), and the Inkling engines use a DSpark one. The drafter proposes tokens ahead for the main model to verify, and only the prefix it agrees with is kept. A companion is offered for download through the same resumable path as the main model. Gemma and Flint have no drafter and decode one token at a time. `--mtp-off` turns speculation off explicitly. When speculation turns out not to run, the temperature you would have been sampling at is restored rather than left pinned at 0.
 
 Verification is argmax, so proposals are only used at `--temp 0`; sampled decoding ignores them. The peak rates in the exit message are the way to check whether it pays on your own hardware.
 
+### Directional steering
+
+Steering pushes the model along a named direction stored in `~/.plank/models/vectors.json`, which `pt vectorize -n NAME` writes. It works on `leanqwen`, `qwen4fast` and `qwen4`, and on `nemochonk-nano` from v8.0.7.
+
+| Flag | What |
+|---|---|
+| `--dir-steering NAME` | steer along the stored direction `NAME` |
+| `--dir-steering-ffn F` | scale on the feed-forward output (-100..100); 1 when you name a direction and set no scale |
+| `--dir-steering-attn F` | scale on the attention output (-100..100) |
+| `--dir-steering-from all\|user` | `user` (the default) leaves the system prompt unsteered and starts at your first message; `all` steers every token. Setting an attention scale implies `all` |
+
+`/steer` lists the stored directions, switches between them and changes the scale. A profile can set one too, with a `steering` block; see [Profiles](14-profiles.md).
+
 ### Removed engine flags
 
-The ds4 C engine took a set of tuning flags that no engine plank runs today understands. They were removed with it and are now refused as unknown options: `--mtp-model`, `--mtp-draft`, `--mtp-margin`, `--mtp-confidence`, `--mtp-strict`, `--quality`, `--warm-weights`, `--ssd-streaming` and its `--ssd-streaming-*` companions, `--simulate-used-memory`, `--gpu-vram`, `--gpu-devices`, and the directional-steering flags `--dir-steering`, `--dir-steering-ffn`, `--dir-steering-attn` and `--dir-steering-from`. The `/steer` command went with them. A `steering` block left in a profile or in an `engines.local.json` entry is ignored like any other unknown key, and the rest of the file loads as before. The `~/.plank/models/vectors.json` file itself is untouched; `pt` still reads and writes it.
+The ds4 C engine took a set of tuning flags that no engine plank runs today understands. They were removed with it and are now refused as unknown options: `--mtp-model`, `--mtp-draft`, `--mtp-margin`, `--mtp-confidence`, `--mtp-strict`, `--quality`, `--warm-weights`, `--ssd-streaming` and its `--ssd-streaming-*` companions, `--simulate-used-memory`, `--gpu-vram`, `--gpu-devices`, and `--dir-steering-file` (store the vector by name and pass `--dir-steering NAME` instead).
 
 Remote, control, and provider flags are covered in [Remote and hosted engines](10-remote-and-providers.md).
 

@@ -210,7 +210,7 @@ what was my last published article on medium?
 
 ### Reading images with ocr-mcp
 
-plank sees images natively now, through the bundled vision encoder and the `view_image` tool, so this is no longer the only way to get a screenshot in front of the model. It is still the better way to get *text* out of one. Vision describes an image within a 384-token budget; OCR transcribes it. For a full-page stack trace, a scanned invoice or a wall of log output, you want the transcription.
+With a model that can see (`leanqwen` or `nemochonk-nano` from v8.0.8, or a hosted one), the `view_image` tool shows it images directly, so this is not the only way to get a screenshot in front of the model. It is still the better way to get *text* out of one. Vision works from a scaled-down image and describes it; OCR transcribes it. For a full-page stack trace, a scanned invoice or a wall of log output, you want the transcription.
 
 [`ocr-mcp`](https://github.com/aovestdipaperino/ocr-mcp) is a small MCP server that runs a local GLM-OCR model and exposes one tool, `transcribe_image`. Paste a screenshot, ask what it says, and the model calls the tool on the path and reads the answer back. Nothing leaves the machine and there is no API key.
 

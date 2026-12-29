@@ -132,7 +132,7 @@ The engine writes its own diagnosis just above that message, on the line plank h
 
 The model download streams to a `.part` file next to the destination and resumes on the next launch, so an interrupted transfer is not lost.
 
-It refuses outright below 96 GB of RAM, because the default quant needs about 82 GB resident. That is a hard guard, not a warning — you find out before spending hours on the transfer rather than after.
+An engine that is dimmed in the menu cannot run on this machine, and the reason is beside it: not enough memory, not enough free disk, or not in this build. Pick a smaller one; [Installation](01-installation.md#which-one-to-pick) lists which model suits how much memory.
 
 With stdin not attached to a terminal there is nobody to answer the download prompt, so plank exits with instructions rather than hanging your script.
 

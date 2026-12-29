@@ -90,13 +90,13 @@ Everything else behaves normally: paging, line numbers, and `more` continuation 
 
 PDF is currently the only converted format.
 
-`view_image` hands the model an actual picture instead of a path. It is served unconditionally, backed by the vision encoder plank keeps beside the main model, and it works on the usual formats:
+`view_image` hands the model an actual picture instead of a path. It needs a model that can see: `leanqwen` or `nemochonk-nano` from v8.0.8, or a hosted model that accepts images. It opens PNG and JPEG files:
 
 ```
 what does the error in screenshot.png say?
 ```
 
-The image is encoded locally within a 384 visual token budget, so a large screenshot is scaled down before the model sees it. Pasting an image into the prompt is the same road: your message carries the cached path, and the model calls `view_image` on it. See [The interface](03-the-interface.md#pasting-images).
+With a local model the image is encoded on your machine, and a large screenshot is scaled down before the model sees it. Pasting an image into the prompt is the same road: your message carries the cached path, and the model calls `view_image` on it. See [The interface](03-the-interface.md#pasting-images).
 
 ### Web
 

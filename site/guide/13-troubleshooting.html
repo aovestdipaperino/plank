@@ -321,9 +321,11 @@ stopped, or won't start</h2>
 <p>The model download streams to a <code>.part</code> file next to the
 destination and resumes on the next launch, so an interrupted transfer
 is not lost.</p>
-<p>It refuses outright below 96 GB of RAM, because the default quant
-needs about 82 GB resident. That is a hard guard, not a warning — you
-find out before spending hours on the transfer rather than after.</p>
+<p>An engine that is dimmed in the menu cannot run on this machine, and
+the reason is beside it: not enough memory, not enough free disk, or not
+in this build. Pick a smaller one; <a
+href="01-installation.html#which-one-to-pick">Installation</a> lists which
+model suits how much memory.</p>
 <p>With stdin not attached to a terminal there is nobody to answer the
 download prompt, so plank exits with instructions rather than hanging
 your script.</p>

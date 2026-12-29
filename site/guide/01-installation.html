@@ -144,8 +144,8 @@ brew install aovestdipaperino/tap/plank-agent-beta   # beta</code></pre>
 collides. <strong>The installed binary is still just
 <code>plank</code></strong> — only the install name carries the
 suffix.</p>
-<p>Prebuilt bottles exist for Apple Silicon and Intel Macs. On anything
-else Homebrew builds from source, which needs a Rust toolchain.</p>
+<p>Prebuilt bottles exist for Apple Silicon Macs, which is all the v8
+formulas support.</p>
 <pre class="sh"><code>brew upgrade plank-agent</code></pre>
 <h2 id="stable-and-beta-channels">Stable and beta channels</h2>
 <p>The patch number <em>is</em> the channel:</p>
@@ -172,10 +172,15 @@ well. Clone with the submodules:</p>
 <pre class="sh"><code>git clone --recurse-submodules https://github.com/aovestdipaperino/plank
 cd plank
 cargo build --release</code></pre>
-<p>No engine compiles any C. Every engine plank runs is Rust: Qwen4,
-Gemma 4 and Flint on any platform (Metal on a Mac, the CPU elsewhere),
-and Inkling on Metal. With no model selected, plank runs on an echo
-stub, which is fine for working on the UI and tools.</p>
+<p>This is also how to get v8.0.7 and v8.0.8 at the moment: Homebrew's
+beta formula is still at v8.0.6. Run
+<code>git checkout v8.0.8 &amp;&amp; git submodule update --init --recursive</code>
+before building to land on that release.</p>
+<p>No engine compiles any C. Every engine plank runs is Rust: Qwen4
+(LeanQwen included), NemoChonk, Gemma 4 and Flint use Metal on a Mac and
+have a CPU path elsewhere, and Inkling needs Metal. With no model
+selected, plank runs on an echo stub, which is fine for working on the
+UI and tools.</p>
 <h2 id="getting-the-model">Getting the model</h2>
 <p>plank knows its models as named <em>engines</em>: a main model plus
 the companions it runs with, a drafter for speculative decoding
@@ -187,66 +192,132 @@ built in:</p>
 <thead>
 <tr>
 <th>Engine</th>
-<th>What</th>
+<th>Model</th>
+<th>Download</th>
+<th>Suggested memory</th>
+<th>Available in</th>
 </tr>
 </thead>
 <tbody>
 <tr>
+<td><code>leanqwen</code></td>
+<td>LeanQwen-35B-A3B (Q4_K_M), Headroom's coding-agent fine-tune of
+Qwen4</td>
+<td>36 GB</td>
+<td>48 GB+</td>
+<td>beta, where it is the default</td>
+</tr>
+<tr>
 <td><code>qwen4fast</code></td>
-<td>Qwen4-35B-A3B (<code>Q4_K</code> experts, ~20 GiB resident), on
-plank's own Rust engine with MTP speculation and directional steering.
-The default.</td>
+<td>Qwen4-35B-A3B (<code>Q4_K</code> experts)</td>
+<td>35 GB, or 63 GB on stable</td>
+<td>48 GB+</td>
+<td>stable, where it is the default, and beta</td>
 </tr>
 <tr>
 <td><code>qwen4</code></td>
-<td>Qwen4-35B-A3B (<code>Q8_0</code> experts), on the same engine.</td>
+<td>Qwen4-35B-A3B (<code>Q8_0</code> experts)</td>
+<td>51 GB, or 80 GB on stable</td>
+<td>64 GB+</td>
+<td>stable and beta</td>
 </tr>
 <tr>
 <td><code>gemma4-e4b</code></td>
-<td>Gemma 4 E4B instruct (Q4_K_M), on plank's own Rust engine. The
-small, portable choice.</td>
+<td>Gemma 4 E4B instruct (Q4_K_M)</td>
+<td>5 GB</td>
+<td>16 GB+</td>
+<td>stable and beta</td>
 </tr>
 <tr>
 <td><code>gemma4-12b</code></td>
-<td>Gemma 4 12B instruct (QAT Q4_0), on the same engine.</td>
+<td>Gemma 4 12B instruct (QAT Q4_0)</td>
+<td>7 GB</td>
+<td>24 GB+</td>
+<td>stable and beta</td>
 </tr>
 <tr>
 <td><code>flint</code></td>
-<td>Flint, Recursive's 40B mixture-of-experts (NVFP4), on plank's own
-Rust engine.</td>
-</tr>
-<tr>
-<td><code>inkling2</code></td>
-<td>Inkling-2-Mini (Q8_0) with its DSpark drafter, on Metal.</td>
+<td>Flint, Recursive's 40B mixture-of-experts (NVFP4)</td>
+<td>23 GB</td>
+<td>48 GB+</td>
+<td>stable and beta</td>
 </tr>
 <tr>
 <td><code>inkling2-fast</code></td>
-<td>Inkling-2-Mini (IQ4_NL experts) with its DSpark drafter, on
-Metal.</td>
+<td>Inkling-2-Mini (IQ4_NL experts) with its DSpark drafter</td>
+<td>18 GB</td>
+<td>48 GB+</td>
+<td>stable and beta</td>
+</tr>
+<tr>
+<td><code>inkling2</code></td>
+<td>Inkling-2-Mini (Q8_0) with its DSpark drafter</td>
+<td>28 GB</td>
+<td>64 GB+</td>
+<td>stable and beta</td>
+</tr>
+<tr>
+<td><code>nemochonk-nano</code></td>
+<td>NemoChonk Nano 95B-A7B preview (MXFP4), from Mistral's NemoChonk
+family</td>
+<td>59 GB</td>
+<td>96 GB+</td>
+<td>v8.0.7 and later, from source for now</td>
 </tr>
 </tbody>
 </table>
+<h3 id="which-one-to-pick">Which one to pick</h3>
+<p>Go by memory. On a 16 GB Mac take <code>gemma4-e4b</code>, and with
+24 or 32 GB take <code>gemma4-12b</code>. From 48 GB up, take the
+default: <code>leanqwen</code> on the beta, <code>qwen4fast</code> on
+stable. With 96 GB or more, <code>nemochonk-nano</code> is the largest
+model plank runs. The memory column is a suggestion that leaves room for
+a useful context and your other apps. The engine menu applies its own,
+lower limits, so it may offer you an engine one size up from these.</p>
 <p>Pick one with <code>--model &lt;name&gt;</code>, for example
 <code>plank --model gemma4-12b</code>. Real inference with no choice at
-all runs the default engine (<code>qwen4fast</code>, the catalog
-<code>default</code> in <code>engines.json</code>). On first run, with
-nothing at its path, plank opens an engine menu on a terminal: every
-engine is listed, the ones this machine cannot run are dimmed with the
-reason beside them (not enough RAM, not enough free disk, not in this
-build), and the one you pick downloads in the background while a wait
-screen shows its progress. When it finishes, plank installs it and
-records it as your <code>engine.model</code>. Esc leaves the download
-running; a later launch tells you once it has finished, and picking it
-then installs it. With <code>--model</code> on the command line plank
-offers just that engine, and with no terminal it exits with
-instructions. <code>--pick-engine</code> opens the menu even when the
-selected engine is installed, and <code>/engines</code> restarts into it
-from a running session.</p>
+all runs the default engine (<code>leanqwen</code> on the beta,
+<code>qwen4fast</code> on stable: the catalog <code>default</code> in
+<code>engines.json</code>). On first run, with nothing at its path,
+plank opens an engine menu on a terminal: every engine is listed, the
+ones this machine cannot run are dimmed with the reason beside them (not
+enough RAM, not enough free disk, not in this build), and the one you
+pick downloads in the background while a wait screen shows its progress.
+When it finishes, plank installs it and records it as your
+<code>engine.model</code>. Esc leaves the download running; a later
+launch tells you once it has finished, and picking it then installs it.
+With <code>--model</code> on the command line plank offers just that
+engine, and with no terminal it exits with instructions.
+<code>--pick-engine</code> opens the menu even when the selected engine
+is installed, and <code>/engines</code> restarts into it from a running
+session.</p>
 <p>Downloads come from Hugging Face. With <code>HF_API_KEY</code> set,
 plank authenticates to Hugging Face (and only to Hugging Face) and
 fetches four ranges of a file in parallel, resuming a partial range
 rather than starting over and checking the whole file again at the
 end.</p>
+<h3 id="leanqwen-and-qwen4">LeanQwen and Qwen4</h3>
+<p><code>leanqwen</code>, <code>qwen4fast</code> and <code>qwen4</code>
+share one engine and one session family (<code>.qwn.kv</code>). All
+three speculate with Qwen4's own MTP head, which on an M5 Max takes
+<code>qwen4fast</code> from about 83 to 115 tokens a second, and all
+three support <a
+href="08-configuration.html#directional-steering">directional
+steering</a>. Part of each file, the n-gram embedding table, is read
+from disk as needed, so they use less memory than the download
+suggests.</p>
+<p>LeanQwen is Headroom's fine-tune of Qwen4-35B-A3B, trained to finish
+coding-agent tasks in fewer turns with less thinking. From v8.0.8 it
+also has a vision encoder, a further 0.6 GB, so it can look at the
+images you paste.</p>
+<h3 id="nemochonk">NemoChonk</h3>
+<p>NemoChonk Nano is a preview from Mistral: 95B parameters, about 7B of
+them active per token. <code>plank --model nemochonk-nano</code> fetches
+59 GB, including its MTP drafter and vision encoder. plank does not
+offer it on a 64 GB Mac, because the weights do not fit in the memory
+macOS gives the GPU. It supports steering, and its sessions are their
+own family (<code>.nemochonk.kv</code>). It arrived in v8.0.7, and image
+support followed in v8.0.8.</p>
 <h3 id="gemma-4">Gemma 4</h3>
 <p>Gemma is the small, portable choice. It runs on Metal on a Mac and on
 the CPU elsewhere, on a Rust engine that needs no macOS, so a plain
@@ -296,10 +367,11 @@ counters, plus a rotation of two hundred status messages.</li>
 there is nobody to answer the prompt, so plank exits with instructions
 rather than hanging your script.</li>
 </ul>
-<p>An Inkling engine's DSpark draft checkpoint follows the same path.
-Speculative decoding is on by default, so the drafter is offered for
-download with the same prompt, resume and progress
-(<code>--mtp-off</code> skips it). See <a
+<p>A drafter that ships as its own file (Inkling's DSpark checkpoint, or
+the MTP file of <code>qwen4fast</code>, <code>qwen4</code> and
+<code>nemochonk-nano</code>) follows the same path. Speculative decoding
+is on by default, so the drafter is offered for download with the same
+prompt, resume and progress (<code>--mtp-off</code> skips it). See <a
 href="08-configuration.html#speculative-decoding">Configuration</a>.</p>
 <h2 id="staying-on-the-current-model">Staying on the current model</h2>
 <p>Once a model is installed, plank checks for a newer one at most once
@@ -393,9 +465,9 @@ if you launch on an unsupported platform.</p>
 <tbody>
 <tr>
 <td><code>~/.plank/&lt;engine&gt;.gguf</code></td>
-<td>an engine's main model, for example <code>qwen4fast.gguf</code>,
-<code>gemma4-e4b.gguf</code>, <code>flint.gguf</code> or
-<code>inkling2.gguf</code></td>
+<td>an engine's main model, for example <code>leanqwen.gguf</code>,
+<code>qwen4fast.gguf</code>, <code>gemma4-e4b.gguf</code>,
+<code>flint.gguf</code> or <code>inkling2.gguf</code></td>
 </tr>
 <tr>
 <td><code>~/.plank/&lt;engine&gt;.mtp.gguf</code></td>
@@ -404,8 +476,8 @@ if you launch on an unsupported platform.</p>
 </tr>
 <tr>
 <td><code>~/.plank/&lt;engine&gt;.vision.gguf</code></td>
-<td>an engine's vision encoder, for an engine that declares one (none in
-the catalog does today)</td>
+<td>an engine's vision encoder, for an engine that declares one:
+<code>leanqwen</code> and <code>nemochonk-nano</code>, from v8.0.8</td>
 </tr>
 <tr>
 <td><code>~/.plank/engines/</code></td>
@@ -423,9 +495,10 @@ recording which version is on disk</td>
 <tr>
 <td><code>~/.plank/kvcache/</code></td>
 <td>saved sessions (<code>&lt;name&gt;.&lt;family&gt;.kv</code>, such as
-<code>.qwn.kv</code>, <code>.gemma.kv</code> or <code>.flint.kv</code>)
-plus the KV snapshots (<code>*.kv_raw</code>) and their metadata
-(<code>*.json</code>). Browse it with <code>/kvcache</code>.</td>
+<code>.qwn.kv</code>, <code>.gemma.kv</code>, <code>.flint.kv</code> or
+<code>.nemochonk.kv</code>) plus the KV snapshots
+(<code>*.kv_raw</code>) and their metadata (<code>*.json</code>). Browse
+it with <code>/kvcache</code>.</td>
 </tr>
 <tr>
 <td><code>~/.plank/settings.json</code></td>

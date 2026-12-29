@@ -176,8 +176,9 @@ form.</p>
 <tbody>
 <tr>
 <td><code>model</code></td>
-<td><code>qwen4fast</code> (or <code>default</code> in
-<code>engines.json</code> / <code>engines.local.json</code>)</td>
+<td>the catalog <code>default</code>: <code>leanqwen</code> on the beta,
+<code>qwen4fast</code> on stable (or <code>default</code> in
+<code>engines.local.json</code>)</td>
 <td>an engine name from <code>engines.json</code>, or a model file path
 (<code>~</code> expanded). Same as <code>-m</code>.</td>
 </tr>
@@ -623,9 +624,10 @@ likely to want:</p>
 <tbody>
 <tr>
 <td><code>-m, --model NAME|PATH</code></td>
-<td>run a named engine (<code>qwen4fast</code>, <code>qwen4</code>,
-<code>gemma4-e4b</code>, <code>gemma4-12b</code>, <code>flint</code>,
-<code>inkling2</code>, <code>inkling2-fast</code>, or one of yours from
+<td>run a named engine (<code>leanqwen</code>, <code>qwen4fast</code>,
+<code>qwen4</code>, <code>gemma4-e4b</code>, <code>gemma4-12b</code>,
+<code>flint</code>, <code>inkling2</code>, <code>inkling2-fast</code>,
+<code>nemochonk-nano</code>, or one of yours from
 <code>~/.plank/engines.local.json</code>) with its companions, or load a
 GGUF file on its own</td>
 </tr>
@@ -812,20 +814,61 @@ explicit flag wins whichever order you give them in.</p>
 </tbody>
 </table>
 <p>Speculative decoding is <strong>on by default</strong> under one
-name, <code>--mtp</code>. It runs only on an engine that ships a
-drafter: the Inkling engines declare a DSpark draft checkpoint as their
-<code>mtp</code> companion, which proposes tokens ahead for the main
-model to verify, committing only the prefix it agrees with. The
-companion is offered for download through the same resumable path as the
-main model. Every other engine, and a model loaded by a bare path,
-decodes target-only. <code>--mtp-off</code> turns speculation off
-explicitly. When speculation turns out not to run, the temperature you
-would have been sampling at is restored rather than left pinned at
-0.</p>
+name, <code>--mtp</code>. It runs on the engines that have a drafter:
+<code>leanqwen</code> carries an MTP head inside its main file,
+<code>qwen4fast</code>, <code>qwen4</code> and
+<code>nemochonk-nano</code> use an MTP companion file (on stable, the
+two Qwen4 engines carry it in the main file too), and the Inkling
+engines use a DSpark one. The drafter proposes tokens ahead for the main
+model to verify, and only the prefix it agrees with is kept. A companion
+is offered for download through the same resumable path as the main
+model. Gemma and Flint have no drafter and decode one token at a time.
+<code>--mtp-off</code> turns speculation off explicitly. When
+speculation turns out not to run, the temperature you would have been
+sampling at is restored rather than left pinned at 0.</p>
 <p>Verification is argmax, so proposals are only used at
 <code>--temp 0</code>; sampled decoding ignores them. The peak rates in
 the exit message are the way to check whether it pays on your own
 hardware.</p>
+<h3 id="directional-steering">Directional steering</h3>
+<p>Steering pushes the model along a named direction stored in
+<code>~/.plank/models/vectors.json</code>, which
+<code>pt vectorize -n NAME</code> writes. It works on
+<code>leanqwen</code>, <code>qwen4fast</code> and <code>qwen4</code>,
+and on <code>nemochonk-nano</code> from v8.0.7.</p>
+<table>
+<thead>
+<tr>
+<th>Flag</th>
+<th>What</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>--dir-steering NAME</code></td>
+<td>steer along the stored direction <code>NAME</code></td>
+</tr>
+<tr>
+<td><code>--dir-steering-ffn F</code></td>
+<td>scale on the feed-forward output (-100..100); 1 when you name a
+direction and set no scale</td>
+</tr>
+<tr>
+<td><code>--dir-steering-attn F</code></td>
+<td>scale on the attention output (-100..100)</td>
+</tr>
+<tr>
+<td><code>--dir-steering-from all|user</code></td>
+<td><code>user</code> (the default) leaves the system prompt unsteered
+and starts at your first message; <code>all</code> steers every token.
+Setting an attention scale implies <code>all</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>/steer</code> lists the stored directions, switches between
+them and changes the scale. A profile can set one too, with a
+<code>steering</code> block; see <a
+href="14-profiles.html">Profiles</a>.</p>
 <h3 id="removed-engine-flags">Removed engine flags</h3>
 <p>The ds4 C engine took a set of tuning flags that no engine plank runs
 today understands. They were removed with it and are now refused as
@@ -835,14 +878,9 @@ unknown options: <code>--mtp-model</code>, <code>--mtp-draft</code>,
 <code>--warm-weights</code>, <code>--ssd-streaming</code> and its
 <code>--ssd-streaming-*</code> companions,
 <code>--simulate-used-memory</code>, <code>--gpu-vram</code>,
-<code>--gpu-devices</code>, and the directional-steering flags
-<code>--dir-steering</code>, <code>--dir-steering-ffn</code>,
-<code>--dir-steering-attn</code> and <code>--dir-steering-from</code>.
-The <code>/steer</code> command went with them. A <code>steering</code>
-block left in a profile or in an <code>engines.local.json</code> entry
-is ignored like any other unknown key, and the rest of the file loads as
-before. The <code>~/.plank/models/vectors.json</code> file itself is
-untouched; <code>pt</code> still reads and writes it.</p>
+<code>--gpu-devices</code>, and <code>--dir-steering-file</code> (store
+the vector by name and pass <code>--dir-steering NAME</code>
+instead).</p>
 <p>Remote, control, and provider flags are covered in <a
 href="10-remote-and-providers.html">Remote and hosted engines</a>.</p>
 <h2 id="environment-variables">Environment variables</h2>

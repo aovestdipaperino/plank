@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>plank — a coding agent for local and remote models</title>
-<meta name="description" content="A feature-rich coding agent harness for local and remote models. Run Qwen4, Gemma, Flint or Inkling on your own machine, or point it at an OpenAI-compatible or Anthropic endpoint. Same tools, same sessions, same cache, and a very good piece of wood.">
+<meta name="description" content="A feature-rich coding agent harness for local and remote models. Run LeanQwen, Qwen4, Gemma 4, Flint, Inkling 2 or NemoChonk on your own Mac, or point it at an OpenAI-compatible or Anthropic endpoint. Same tools, same sessions, same cache, and a very good piece of wood.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%AA%B5%3C/text%3E%3C/svg%3E">
 <style>
   :root{
@@ -163,6 +163,15 @@
   .card h3{margin:12px 0 5px;font-size:19px;font-weight:800}
   .card p{margin:0;color:var(--bark-soft);font-size:15px}
 
+  /* model table */
+  .tablewrap{overflow-x:auto;border:2px solid var(--line);border-radius:16px;background:var(--paper)}
+  .models{border-collapse:collapse;width:100%;min-width:760px;font-size:14px}
+  .models th,.models td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid var(--line)}
+  .models tr:last-child td{border-bottom:0}
+  .models th{font-weight:800;color:var(--bark-soft)}
+  .models td.mono{font-size:13px;white-space:nowrap;font-weight:700}
+  .card p .mono{font-size:13px}
+
   /* terminal */
   .term{background:#161009;border-radius:16px;overflow:hidden;border:2px solid #000;box-shadow:0 14px 0 rgb(var(--shadow) / .14)}
   .term .top{display:flex;gap:8px;align-items:center;padding:11px 14px;background:#22190f}
@@ -211,7 +220,8 @@
   <header>
     <div class="bar">
       <div class="brand rounded"><span class="chip">🪵</span> plank</div>
-      <div style="display:flex;gap:10px;align-items:center">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+        <a class="ghost" href="#models">Models</a>
         <a class="ghost" href="/whats-new">What's new</a>
         <a class="ghost" href="/guide/">Guide</a>
         <a class="ghost" href="/guide/14-profiles">Profiles</a>
@@ -281,9 +291,65 @@
         <div class="why">
           <div class="big">⚡</div>
           <h3>Bring any engine</h3>
-          <p>Qwen4, Gemma 4, Flint and Inkling 2 run on your own hardware on plank's own Rust engines, no C required, and any OpenAI-compatible or Anthropic endpoint works too. Swap models without changing how you work.</p>
+          <p>LeanQwen, Qwen4, Gemma 4, Flint, Inkling 2 and NemoChonk run on plank's own Rust engines, and any OpenAI-compatible or Anthropic endpoint works too. <a href="#models">See which one fits your Mac</a>.</p>
         </div>
       </div>
+    </section>
+
+    <section id="models">
+      <p class="kicker">Which model should I run?</p>
+      <h2 class="rounded">Pick by how much memory your Mac has.</h2>
+      <p style="color:var(--bark-soft);margin:0 0 18px;max-width:640px">Every local model runs
+      on plank's own Rust engines, on Metal. These are our suggestions. Leave
+      <span class="mono">--model</span> out on first launch and plank opens a menu that dims
+      whatever your machine cannot hold.</p>
+      <div class="cards" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr))">
+        <div class="card">
+          <div class="ico">🌱</div>
+          <h3 class="rounded">16 GB: Gemma 4 E4B</h3>
+          <p>The small one, a 5 GB download.<br><span class="mono">plank --model gemma4-e4b</span></p>
+        </div>
+        <div class="card">
+          <div class="ico">🌿</div>
+          <h3 class="rounded">24 to 32 GB: Gemma 4 12B</h3>
+          <p>A bigger Gemma in 7 GB, with room left for your editor.<br><span class="mono">plank --model gemma4-12b</span></p>
+        </div>
+        <div class="card">
+          <div class="ico">🌳</div>
+          <h3 class="rounded">48 GB and up: LeanQwen</h3>
+          <p>The beta's default: Qwen4-35B-A3B fine-tuned for coding agents. On stable, the default is its parent, <span class="mono">qwen4fast</span>.<br><span class="mono">plank --model leanqwen</span></p>
+        </div>
+        <div class="card">
+          <div class="ico">🏔️</div>
+          <h3 class="rounded">96 GB and up: NemoChonk Nano</h3>
+          <p>Mistral's 95B mixture-of-experts preview. Needs v8.0.7 or later, which is a source build for now.<br><span class="mono">plank --model nemochonk-nano</span></p>
+        </div>
+      </div>
+
+      <h3 class="rounded" style="margin:30px 0 10px;font-size:21px">Every supported model</h3>
+      <div class="tablewrap" tabindex="0" role="region" aria-label="Supported local models">
+      <table class="models">
+        <thead><tr><th>Engine</th><th>Model</th><th>Download</th><th>Suggested memory</th><th>Extras</th><th>Available in</th></tr></thead>
+        <tbody>
+          <tr><td class="mono">leanqwen</td><td><a href="https://huggingface.co/headroomlabs/LeanQwen-35B-A3B-GGUF" target="_blank" rel="noopener">LeanQwen-35B-A3B</a>, Q4_K_M</td><td>36 GB</td><td>48 GB+</td><td>MTP, steering, vision*</td><td>Beta (default)</td></tr>
+          <tr><td class="mono">qwen4fast</td><td><a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF" target="_blank" rel="noopener">Qwen4-35B-A3B</a>, Q4_K experts</td><td>35 GB (63 GB on stable)</td><td>48 GB+</td><td>MTP, steering</td><td>Stable (default), beta</td></tr>
+          <tr><td class="mono">qwen4</td><td><a href="https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF" target="_blank" rel="noopener">Qwen4-35B-A3B</a>, Q8_0 experts</td><td>51 GB (80 GB on stable)</td><td>64 GB+</td><td>MTP, steering</td><td>Stable, beta</td></tr>
+          <tr><td class="mono">gemma4-e4b</td><td><a href="https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF" target="_blank" rel="noopener">Gemma 4 E4B</a>, Q4_K_M</td><td>5 GB</td><td>16 GB+</td><td></td><td>Stable, beta</td></tr>
+          <tr><td class="mono">gemma4-12b</td><td><a href="https://huggingface.co/google/gemma-4-12B-it-qat-q4_0-gguf" target="_blank" rel="noopener">Gemma 4 12B</a>, QAT Q4_0</td><td>7 GB</td><td>24 GB+</td><td></td><td>Stable, beta</td></tr>
+          <tr><td class="mono">flint</td><td><a href="https://huggingface.co/RecursiveSI/flint-nvfp4-gguf" target="_blank" rel="noopener">Flint 40B MoE</a>, NVFP4</td><td>23 GB</td><td>48 GB+</td><td></td><td>Stable, beta</td></tr>
+          <tr><td class="mono">inkling2-fast</td><td><a href="https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF" target="_blank" rel="noopener">Inkling-2-Mini</a>, IQ4_NL experts</td><td>18 GB</td><td>48 GB+</td><td>DSpark drafter</td><td>Stable, beta</td></tr>
+          <tr><td class="mono">inkling2</td><td><a href="https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF" target="_blank" rel="noopener">Inkling-2-Mini</a>, Q8_0</td><td>28 GB</td><td>64 GB+</td><td>DSpark drafter</td><td>Stable, beta</td></tr>
+          <tr><td class="mono">nemochonk-nano</td><td><a href="https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF" target="_blank" rel="noopener">NemoChonk Nano 95B-A7B</a> preview, MXFP4</td><td>59 GB</td><td>96 GB+</td><td>MTP, steering, vision*</td><td>Source, v8.0.7+</td></tr>
+        </tbody>
+      </table>
+      </div>
+      <p style="color:var(--bark-soft);font-size:14.5px;margin:12px 0 0;max-width:680px">MTP and DSpark
+      are speculative decoding: on an M5 Max, <span class="mono">qwen4fast</span> goes from about 83 to
+      115 tokens a second with it. *Local vision arrived in v8.0.8. Homebrew's beta is still v8.0.6, so
+      anything newer means <a href="/guide/01-installation.html#building-from-source">building from
+      source</a>. DeepSeek is no longer supported since 8.0. Prefer a hosted model? Any
+      <a href="/guide/10-remote-and-providers.html">OpenAI-compatible or Anthropic endpoint</a> works too.</p>
+      <p style="margin:16px 0 0"><a class="ghost" href="/guide/01-installation.html#getting-the-model">More about the models →</a></p>
     </section>
 
     <section>
@@ -318,7 +384,7 @@
         <div class="card">
           <div class="ico">👁️</div>
           <h3 class="rounded">Looks at your screenshots</h3>
-          <p>Paste a picture and ask what broke. With a local vision model the pixels never leave your machine.</p>
+          <p>Paste a picture and ask what broke. Hosted models that take images can see it, and from v8.0.8 so can LeanQwen and NemoChonk, with the pixels staying on your Mac.</p>
         </div>
         <div class="card">
           <div class="ico">🔔</div>
@@ -337,23 +403,22 @@
       <p class="kicker">Since you were last here</p>
       <h2 class="rounded">The plank has been busy.</h2>
       <p style="color:var(--bark-soft);margin:0 0 18px;max-width:640px">A few of the
-      newest arrivals. Turns that used to wander now finish, what you type mid-turn stays
-      where you can see it, and a question you disagree with is no longer a forced choice.</p>
+      newest arrivals in the beta.</p>
       <div class="cards">
         <div class="card">
-          <div class="ico">⏱️</div>
-          <h3 class="rounded">Minutes, not hours</h3>
-          <p>A repetition guard stops a turn the moment its reasoning starts looping, and low-effort thinking is the default. Measured on one real request: from two hours with nothing to show, to a tested change in 16 minutes.</p>
+          <div class="ico">🏃</div>
+          <h3 class="rounded">LeanQwen by default</h3>
+          <p>The beta now starts on LeanQwen-35B-A3B, a Qwen4 fine-tune its authors trained to finish coding tasks in fewer turns with less thinking.</p>
         </div>
         <div class="card">
-          <div class="ico">⌨️</div>
-          <h3 class="rounded">Type while it works</h3>
-          <p>A prompt you write mid-turn waits in a region pinned under the status bar, in view until the turn takes it. It survives a resize — and a turn that errors out hands it back to you instead of dropping it.</p>
+          <div class="ico">🧑‍🤝‍🧑</div>
+          <h3 class="rounded">Sub-agents in parallel</h3>
+          <p>When a Qwen4 model hands work to several sub-agents at once, they decode together as one batch instead of queuing one behind another.</p>
         </div>
         <div class="card">
-          <div class="ico">💬</div>
-          <h3 class="rounded">&ldquo;Chat about this&rdquo;</h3>
-          <p>When the model asks you a multiple-choice question, one row is always yours: none of these, talk to me first. It stops and waits instead of picking for you.</p>
+          <div class="ico">✍️</div>
+          <h3 class="rounded">Watch it take notes</h3>
+          <p>Click the ✍️ in the footer, or press Ctrl+B, to see what plank is saving to memory. Press it during a pass and the pass stops.</p>
         </div>
       </div>
       <p style="margin:16px 0 0"><a class="ghost" href="/whats-new">Everything new since v2.5 →</a></p>
@@ -399,7 +464,7 @@
     <section id="guide">
       <p class="kicker">Read the manual</p>
       <h2 class="rounded">The whole thing, explained.</h2>
-      <p style="color:var(--bark-soft);margin:0 0 18px;max-width:640px">Thirteen chapters, from
+      <p style="color:var(--bark-soft);margin:0 0 18px;max-width:640px">Fourteen chapters, from
       <em>brew install</em> to branching a session mid-turn. Written for people using plank, not
       building it.</p>
       <ul class="guidelist">
@@ -416,6 +481,7 @@
         <li><a href="/guide/11-arcade.html"><span class="gn">11</span>The arcade<span class="gd">the games that run over a live turn</span></a></li>
         <li><a href="/guide/12-advanced-workflows.html"><span class="gn">12</span>Advanced workflows<span class="gd">branching, delegation, long sessions, repeatability</span></a></li>
         <li><a href="/guide/13-troubleshooting.html"><span class="gn">13</span>Troubleshooting<span class="gd">when something goes wrong</span></a></li>
+        <li><a href="/guide/14-profiles.html"><span class="gn">14</span>Profiles<span class="gd">launching plank as a different agent</span></a></li>
       </ul>
       <p style="margin:16px 0 0"><a class="ghost" href="/guide/">Open the guide →</a></p>
     </section>

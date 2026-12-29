@@ -504,11 +504,13 @@ metadata that anything reading the image later would want. The vision
 encoder does its own resizing at encode time, from the original
 file.</p>
 <p><strong>Whether the model can see it depends on the model.</strong>
-None of the local engines in 8.0 (Qwen4, Gemma, Flint, Inkling) has a
-vision encoder, so for them a pasted screenshot arrives as a filename
-and nothing more; transcribe the part that matters, or use OCR as below.
-A hosted provider whose model accepts images can look at the picture
-through the <code>view_image</code> tool.</p>
+From v8.0.8, two local engines have a vision encoder:
+<code>leanqwen</code> and <code>nemochonk-nano</code>. For every other
+local engine, and for any engine before that release, a pasted
+screenshot arrives as a filename and nothing more; transcribe the part
+that matters, or use OCR as below. A hosted provider whose model accepts
+images can look at the picture through the <code>view_image</code>
+tool.</p>
 <p>For a page of dense text, an OCR pass is still the better tool: <a
 href="09-extending.html#reading-images-with-ocr-mcp">ocr-mcp</a>
 transcribes an image to text instead of describing it, which is what you
